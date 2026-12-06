@@ -29,7 +29,7 @@ use common_telemetry::info;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::prelude::DataType;
+use datatypes::prelude::{ConcreteDataType, DataType};
 use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
@@ -116,6 +116,17 @@ impl WriteRequest {
                     reason: format!("duplicate column {}", column.column_name),
                 }
             );
+            // Converting the type checks its extensions (e.g. decimal precision and scale) on
+            // every path, including sparse writes that skip `check_schema`.
+            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
+                .map_err(|err| {
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: format!("invalid type for column {}: {err}", column.column_name),
+                    }
+                    .build()
+                })?;
         }
 
         let mut has_null = vec![false; rows.schema.len()];
@@ -1960,14 +1971,10 @@ mod tests {
 
     #[test]
     fn test_write_request_invalid_nested_decimal_value() {
-        let (datatype, datatype_extension) = ColumnDataTypeWrapper::list_datatype(
-            ColumnDataTypeWrapper::decimal128_datatype(65, 30),
-        )
-        .to_parts();
-        let rows = Rows {
+        let list_rows = |datatype_extension| Rows {
             schema: vec![ColumnSchema {
                 column_name: "c0".to_string(),
-                datatype: datatype as i32,
+                datatype: ColumnDataType::List as i32,
                 semantic_type: SemanticType::Field as i32,
                 datatype_extension,
                 ..Default::default()
@@ -1986,13 +1993,29 @@ mod tests {
             }],
         };
 
-        let err = WriteRequest::new(RegionId::new(1, 1), OpType::Put, rows, None).unwrap_err();
-        let Error::InvalidRequest { reason, .. } = &err else {
-            panic!("Unexpected error {err}");
-        };
-        assert!(
-            reason.starts_with("invalid value for column c0"),
-            "{reason}"
+        // The column type itself is invalid.
+        let (_, invalid_extension) = ColumnDataTypeWrapper::list_datatype(
+            ColumnDataTypeWrapper::decimal128_datatype(65, 30),
+        )
+        .to_parts();
+        let err = WriteRequest::new(
+            RegionId::new(1, 1),
+            OpType::Put,
+            list_rows(invalid_extension),
+            None,
+        )
+        .unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid type for column c0: Invalid decimal precision 65 or scale 30",
+        );
+
+        // The column type converts, but the list value can't be decoded without its extension.
+        let err =
+            WriteRequest::new(RegionId::new(1, 1), OpType::Put, list_rows(None), None).unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid value for column c0: Missing type extension for list value",
         );
     }
 
