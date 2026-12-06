@@ -19,7 +19,7 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::value::ValueRef;
 use memcomparable::Deserializer;
 use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
-use store_api::metadata::RegionMetadata;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::SequenceNumber;
 
 use crate::row_converter::{COLUMN_ID_ENCODE_SIZE, SortField};
@@ -96,6 +96,32 @@ impl KeyValues {
 
         sequence
     }
+}
+
+/// Returns the index in `rows.schema` of each column that [KeyValue] decodes for a region, with
+/// the region column it is read as. Other columns of `rows` are never decoded. The encoded
+/// primary key of sparse rows has no region column.
+pub fn decoded_columns<'a>(
+    metadata: &'a RegionMetadata,
+    rows: &Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> Vec<(usize, Option<&'a ColumnMetadata>)> {
+    let helper = SparseReadRowHelper::new(metadata, rows, primary_key_encoding);
+    let is_sparse = primary_key_encoding == PrimaryKeyEncoding::Sparse;
+    let encoded_key = is_sparse.then_some(None);
+    let key_columns = (!is_sparse)
+        .then(|| metadata.primary_key_columns().map(Some))
+        .into_iter()
+        .flatten();
+    // The same order as `SparseReadRowHelper::indices`.
+    encoded_key
+        .into_iter()
+        .chain(key_columns)
+        .chain([Some(metadata.time_index_column())])
+        .chain(metadata.field_columns().map(Some))
+        .zip(helper.indices)
+        .filter_map(|(region_column, index)| Some((index?, region_column)))
+        .collect()
 }
 
 /// Key value view of a row.
@@ -193,8 +219,8 @@ impl KeyValue<'_> {
 
 /// Decodes a value of rows that mito2 already validated: `WriteRequest::new` converts every column
 /// type, which checks its type extension, and decodes every list and struct value once, whatever
-/// the primary key encoding. WAL replay does the same for entries written by older releases,
-/// replacing a column type that doesn't convert with the region column's type.
+/// the primary key encoding. WAL replay gives each decoded column of entries written by older
+/// releases the region column's type, and decodes their list and struct values once.
 fn decode_validated_value<'a>(value: &'a api::v1::Value, column: &'a ColumnSchema) -> ValueRef<'a> {
     api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).expect(
         "column types and list/struct values are validated by WriteRequest::new and WAL replay",

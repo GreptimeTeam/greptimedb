@@ -27,18 +27,18 @@ use arrow_schema::extension::ExtensionType;
 use common_telemetry::{debug, error, info, warn};
 use common_wal::options::WalOptions;
 use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
-use datatypes::prelude::ConcreteDataType;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
+use mito_codec::key_values::decoded_columns;
 use object_store::ObjectStore;
 use object_store::manager::ObjectStoreManagerRef;
 use object_store::util::{is_object_storage, normalize_dir};
 use parquet::file::metadata::PageIndexPolicy;
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::codec::PrimaryKeyEncoding;
+use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -1086,7 +1086,8 @@ pub(crate) async fn replay_entry(
     let region_metadata = region_write_ctx.version().metadata.clone();
     for mut mutation in entry.mutations {
         if let Some(rows) = &mut mutation.rows {
-            normalize_replayed_rows(region_id, &region_metadata, rows)?;
+            let encoding = infer_primary_key_encoding_from_hint(mutation.write_hint.as_ref());
+            normalize_replayed_rows(region_id, &region_metadata, rows, encoding)?;
         }
         rows_replayed += mutation
             .rows
@@ -1138,62 +1139,53 @@ pub(crate) async fn replay_entry(
     Ok(rows_replayed)
 }
 
-/// Replaces each column type of a replayed mutation that doesn't convert with the type of the
-/// region column of the same name, then checks that the list and struct values decode.
+/// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
+/// region column it is read as, then checks that its list and struct values decode.
 ///
 /// Releases before gRPC column types were converted with `TryFrom` truncated a decimal precision
 /// or scale (`as u8`, `as i8`) when they compared a put with the region schema, and didn't compare
-/// sparse puts at all. Their WAL entries can carry type extensions that `WriteRequest::new` now
-/// refuses, while the memtable stored those rows with the region column's type, so the replay
-/// keeps that type. A column that still can't be decoded fails the replay with an error, since
-/// `KeyValues` decodes values that are known to be valid.
+/// sparse puts at all. So their WAL entries can carry column types that `WriteRequest::new` now
+/// refuses, or that `ConcreteDataType::try_from` can't even convert without panicking (a native
+/// JSON type of a decimal). The replay never converts those types: the memtable stores the rows
+/// with the region column types anyway, and a dense put was only accepted when its type matched
+/// the region type, so taking the region type keeps the values those releases replayed. Columns
+/// that `KeyValues` doesn't decode are left as they are. A value that can't be decoded with the
+/// region type fails the replay with an error, since `KeyValues` expects decodable values.
 fn normalize_replayed_rows(
     region_id: RegionId,
     metadata: &RegionMetadata,
     rows: &mut Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
 ) -> Result<()> {
-    for column in &mut rows.schema {
-        let is_valid_type =
-            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
-                .and_then(ConcreteDataType::try_from)
-                .is_ok();
-        if is_valid_type {
-            continue;
-        }
-        let region_column = metadata
-            .column_by_name(&column.column_name)
-            .with_context(|| RegionCorruptedSnafu {
-                region_id,
-                reason: format!(
-                    "WAL column {} has an invalid type and is not in the region",
-                    column.column_name
-                ),
-            })?;
+    let region_columns: Vec<_> = decoded_columns(metadata, rows, primary_key_encoding)
+        .into_iter()
+        .filter_map(|(index, region_column)| Some((index, region_column?)))
+        .collect();
+    for &(index, region_column) in &region_columns {
         let region_type = &region_column.column_schema.data_type;
         let (datatype, datatype_extension) = ColumnDataTypeWrapper::try_from(region_type.clone())
             .with_context(|_| ConvertColumnDataTypeSnafu {
                 reason: format!(
                     "no protobuf type for column {} ({region_type:?})",
-                    column.column_name
+                    region_column.column_schema.name
                 ),
             })?
             .into_parts();
-        warn!(
-            "Replaying WAL of region {}: column {} has an invalid type, using the region type {:?}",
-            region_id, column.column_name, region_type
-        );
+        let column = &mut rows.schema[index];
         column.datatype = datatype as i32;
         column.datatype_extension = datatype_extension;
     }
 
     for row in &rows.rows {
-        for (value, column) in row.values.iter().zip(&rows.schema) {
+        for &(index, _) in &region_columns {
+            let value = &row.values[index];
             if !matches!(
                 value.value_data,
                 Some(ValueData::ListValue(_) | ValueData::StructValue(_))
             ) {
                 continue;
             }
+            let column = &rows.schema[index];
             pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
                 RegionCorruptedSnafu {
                     region_id,
