@@ -35,11 +35,22 @@ remote datanodes via `operator`/`client`.
 | `server` | `src/frontend/src/server.rs` | `Services`: builds and wires the protocol servers |
 | `heartbeat` | `src/frontend/src/heartbeat.rs` | Heartbeat to metasrv; handles suspend / cache invalidation |
 | `service_config` | `src/frontend/src/service_config/` | Per-protocol option structs |
+| `promql_query_cache` | `src/frontend/src/promql_query_cache.rs` | The PromQL rollup cache: chunk keys, per-source-table probes, fills |
+| `instance/promql_rollup_cache` | `src/frontend/src/instance/promql_rollup_cache.rs` | Cache-aware execution of one PromQL range query |
+| `instance/sequence_range` | `src/frontend/src/instance/sequence_range.rs` | The background refresher that probes source-table sequences |
 
 Shared frontend cache counters live in `src/common/frontend/src/metrics.rs`,
 including caches owned by pipeline and protocol handlers.
 
 ## Request lifecycles
+
+- **PromQL range query with the rollup cache** (`instance/promql_rollup_cache.rs`,
+  `promql_query_cache.rs`, `instance/sequence_range.rs`): a windowable range query is cut
+  into canonical chunks; a chunk is served only while a background round has proved its
+  source table's sequence, and a fill publishes only a read that reported the region
+  sequences it opened at and named exactly the admitted table. `Frontend::start` starts the
+  refresher (`Instance::start_rollup_cache_refresher`) and `shutdown` stops it without
+  waiting; `refresh_interval` is the freshness bound and `max_age` only a backstop.
 
 - **SQL query** (`instance.rs`): `do_query_inner` handles parsing, interceptors,
   permission checks, timeout/cancellation, and delegates planning/execution to

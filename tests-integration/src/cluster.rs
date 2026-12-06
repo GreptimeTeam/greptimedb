@@ -55,7 +55,7 @@ use frontend::frontend::{Frontend, FrontendOptions};
 use frontend::instance::Instance as FeInstance;
 use frontend::instance::builder::FrontendBuilder;
 use frontend::server::Services;
-use frontend::service_config::BatcherOptions;
+use frontend::service_config::{BatcherOptions, PromqlRollupCacheOptions};
 use futures::TryStreamExt;
 use meta_client::client::MetaClientBuilder;
 use meta_srv::gc::GcSchedulerOptions;
@@ -221,6 +221,7 @@ pub struct GreptimeDbClusterBuilder {
     metasrv_gc_config: GcSchedulerOptions,
     frontend_auto_create_table: bool,
     table_batcher: BatcherOptions,
+    promql_rollup_cache: Option<PromqlRollupCacheOptions>,
     shared_home_dir: Option<Arc<TempDir>>,
     meta_selector: Option<SelectorRef>,
     plugins: Plugins,
@@ -266,6 +267,7 @@ impl GreptimeDbClusterBuilder {
             metasrv_gc_config: GcSchedulerOptions::default(),
             frontend_auto_create_table: true,
             table_batcher: BatcherOptions::default(),
+            promql_rollup_cache: None,
             shared_home_dir: None,
             meta_selector: None,
             plugins: Plugins::default(),
@@ -353,6 +355,15 @@ impl GreptimeDbClusterBuilder {
     #[must_use]
     pub fn with_table_batcher(mut self, options: BatcherOptions) -> Self {
         self.table_batcher = options;
+        self
+    }
+
+    /// Enables the frontend-local rollup cache of the cluster's frontend with `options`.
+    ///
+    /// The cache stays disabled unless a test sets it, like the production default.
+    #[must_use]
+    pub fn with_promql_rollup_cache(mut self, options: PromqlRollupCacheOptions) -> Self {
+        self.promql_rollup_cache = Some(options);
         self
     }
 
@@ -768,7 +779,13 @@ impl GreptimeDbClusterBuilder {
         }
     }
 
-    fn build_frontend_options(&self) -> FrontendOptions {
+    /// The options the cluster's frontend is built with.
+    ///
+    /// A test that builds a second frontend by hand over the handles of a cluster (see
+    /// `tests::instance_test::test_rollup_cache_probe_across_frontends`) starts from these, so
+    /// that the two frontends read and write the same way and differ only where the test
+    /// overrides them.
+    pub(crate) fn build_frontend_options(&self) -> FrontendOptions {
         let mut fe_opts = FrontendOptions {
             auto_create_table: self.frontend_auto_create_table,
             event_recorder: self.event_recorder_options.clone(),
@@ -776,6 +793,9 @@ impl GreptimeDbClusterBuilder {
             ..Default::default()
         };
         fe_opts.pending_rows_batcher.table = self.table_batcher.clone();
+        if let Some(promql_rollup_cache) = &self.promql_rollup_cache {
+            fe_opts.promql_rollup_cache = promql_rollup_cache.clone();
+        }
 
         // Choose a random unused port between [14000, 24000] for local test to avoid conflicts.
         let port_range = 14000..=24000;

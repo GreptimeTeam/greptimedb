@@ -1085,7 +1085,8 @@ mod tests {
         use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
         use crate::promql_query_cache::{
-            Insert, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
+            DirtySpan, Insert, PlanSchema, QueryIdentity, QueryRoute, SourceTable, TableProof,
+            TimeChunk, TimeChunkKey,
         };
 
         let options = FrontendOptions {
@@ -1140,9 +1141,29 @@ mod tests {
             },
             TimeChunk::new(0, 300_000),
         );
+        // The endpoint only resets entries; this one is published the way a fill of a
+        // proved table is, so the reset is observable through `entry_count`.
+        let table = SourceTable::from(key.identity());
+        cache.admit(&table, std::time::Instant::now());
+        cache.record_refresh(
+            &table,
+            TableProof {
+                cursors: std::collections::BTreeMap::from([(1, 11)]),
+                source_version: 1,
+                dirty: DirtySpan::Everything,
+            },
+        );
+        let admission = cache.admit(&table, std::time::Instant::now());
+        let fill = cache.begin_fill(&admission, key.chunk(), std::time::SystemTime::now());
         assert_eq!(
             Insert::Stored,
-            cache.insert(&key, Arc::new(RecordBatches::empty()), Arc::default())
+            cache.insert(
+                &fill,
+                &key,
+                &std::collections::BTreeMap::from([(1, 100)]),
+                Arc::new(RecordBatches::empty()),
+                Arc::default()
+            )
         );
         assert_eq!(1, cache.entry_count());
 

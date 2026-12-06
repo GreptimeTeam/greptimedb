@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use catalog::process_manager::ProcessManager;
 use client::{DEFAULT_SCHEMA_NAME, OutputData};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, METRICS_EXEMPLARS_TABLE};
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
+use common_meta::cache::LayeredCacheRegistryBuilder;
 use common_query::Output;
 use common_recordbatch::util;
 use common_test_util::recordbatch::check_output_stream;
@@ -29,6 +32,7 @@ use datatypes::arrow::array::{
 };
 use frontend::error::Error;
 use frontend::instance::Instance;
+use frontend::instance::builder::FrontendBuilder;
 use frontend::service_config::PromqlRollupCacheOptions;
 use operator::error::Error as OperatorError;
 use query::datafusion::QUERY_PARALLELISM_HINT;
@@ -38,14 +42,17 @@ use rstest_reuse::apply;
 use servers::error as server_error;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
+use store_api::storage::RegionId;
+use table::table_name::TableName;
 
+use crate::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use crate::tests::test_util::{
     MockInstance, PromRangeQuery, both_instances_cases, both_instances_cases_with_custom_storages,
     check_unordered_output_stream, create_local_file_test_dir, distributed,
     distributed_with_multiple_object_stores, find_testing_resource, prepare_path,
-    prometheus_http_app, promql_range_points, rollup_cache_options, standalone,
-    standalone_instance_case, standalone_with_multiple_object_stores, standalone_with_rollup_cache,
-    standalone_with_rollup_cache_options,
+    prometheus_http_app, promql_range_points, refresh_rollup_cache, rollup_cache_options,
+    standalone, standalone_instance_case, standalone_with_multiple_object_stores,
+    standalone_with_rollup_cache, standalone_with_rollup_cache_options,
 };
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
@@ -143,10 +150,13 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
 /// 20..39 minute points are one whole chunk, 40..43 the partial chunk that is never
 /// keyed as a whole one, and 44..65 the tail.
 ///
-/// A row written after the fill separates the two paths: the tail re-reads storage
-/// and reports it, the cached chunk keeps answering what it read.
+/// A row written after the fill separates the two paths, and a background round separates
+/// the two freshness models: until a round proves the write, the cached chunk keeps
+/// answering what it read — no request and no write tells it otherwise — and the round that
+/// does prove it drops that chunk, so the next request reports the new value. `max_age` is
+/// not what does that: an entry only reaches it when nothing else would ever replace it.
 #[tokio::test]
-async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
+async fn test_rollup_cache_hit_tail_bypass_and_late_write() {
     let instance =
         standalone_with_rollup_cache_options(cache_options_with_tail(cache_tail_ending_at_4330()))
             .await;
@@ -159,9 +169,23 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_hit)");
 
+    // No round has proved the table yet, so the first request serves nothing from memory
+    // and publishes nothing: a fill of an unproved table is refused rather than stored.
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "a table no round has proved keeps no chunk"
+    );
+
+    // One round proves the table — its baseline — and the request after it is the real
+    // fill of the one whole chunk before the tail.
+    refresh_rollup_cache(&frontend).await;
+    let filled = promql_range_points(&app, &query).await;
+    assert_eq!(cache_answer(1.0, &[]), filled);
+    assert_eq!(0, cache.hit_count(), "the request that filled hit nothing");
     assert_eq!(
         1,
         cache.entry_count(),
@@ -185,18 +209,42 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
         "the write reached storage"
     );
 
-    let after_write = promql_range_points(&app, &query).await;
+    // Before any round the chunk still answers what it read: freshness is what a round
+    // proves, not what a write announces, so the write into the chunk is invisible until
+    // the next round.
+    let before_round = promql_range_points(&app, &query).await;
     assert_eq!(
         cache_answer(1.0, &[(44, 2.5)]),
-        after_write,
-        "the tail re-read storage, the cached chunk answered what it read"
+        before_round,
+        "the tail re-read storage, and the chunk answered what it read"
     );
     assert_eq!(
         2,
         cache.hit_count(),
-        "the second repeat hit the chunk again"
+        "the third request hit the chunk again"
     );
     assert_eq!(1, cache.entry_count(), "the tail filled nothing");
+
+    // The round that probes the table finds the row inside the chunk's span and drops that
+    // chunk; the next request reports both writes and refills what it read.
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped the chunk the write reaches"
+    );
+    let after_round = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 2.5), (44, 2.5)]),
+        after_round,
+        "the request after the round reports both writes"
+    );
+    assert_eq!(
+        2,
+        cache.hit_count(),
+        "that request found nothing to serve and hit nothing"
+    );
+    assert_eq!(1, cache.entry_count(), "and refilled the chunk it read");
 }
 
 /// The internal reset drops every entry, so the next request reads storage again;
@@ -220,6 +268,16 @@ async fn test_rollup_cache_reset_and_nocache() {
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "a table no round has proved keeps no chunk"
+    );
+    // One round proves the table, and the request after it fills both chunks.
+    refresh_rollup_cache(&frontend).await;
+    let filled = promql_range_points(&app, &query).await;
+    assert_eq!(cache_answer(1.0, &[]), filled, "the fill answers the same");
+    assert_eq!(0, cache.hit_count(), "the request that filled hit nothing");
     assert_eq!(chunks, cache.entry_count(), "and fills both chunks");
 
     let warm = promql_range_points(&app, &query).await;
@@ -271,6 +329,871 @@ async fn test_rollup_cache_reset_and_nocache() {
         2 * chunks,
         cache.hit_count(),
         "the request after it hit both chunks"
+    );
+}
+
+#[apply(standalone_instance_case)]
+async fn test_sequence_range_probe_standalone(instance: Arc<dyn MockInstance>) {
+    use query::options::FLOW_SINK_TABLE_ID;
+
+    let frontend = instance.frontend();
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE sequence_probe (host STRING PRIMARY KEY, "observed""At" TIMESTAMP(3) TIME INDEX, val DOUBLE) WITH (append_mode = 'true', preserve_row_sequence = 'true')"#,
+    ).await;
+    let table = get_table(&frontend, "sequence_probe").await;
+    let table_id = table.table_info().table_id();
+    let region = RegionId::new(table_id, 0).as_u64();
+    let lower = BTreeMap::from([(region, 0)]);
+    let name = TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "sequence_probe");
+
+    // A caller's snapshot and Flow sink marker must not suppress the scan-open probe.
+    let mut context = QueryContext::with_db_name(None);
+    context.set_snapshot(region, u64::MAX);
+    context.set_extension(FLOW_SINK_TABLE_ID, table_id.to_string());
+    let context = Arc::new(context);
+    // The grouping width the frontend derives from the rollup cache's chunk target.
+    let chunk = Duration::from_secs(300);
+    let (initial, spans) = frontend
+        .probe_sequence_range(&name, &lower, chunk, &context)
+        .await
+        .unwrap();
+    assert!(spans.is_empty());
+    assert!(initial.contains_key(&region));
+    assert_eq!(context.get_snapshot(region), Some(u64::MAX));
+
+    execute_sql(&frontend, r#"INSERT INTO sequence_probe (host, "observed""At", val) VALUES ('a', 3000, 1), ('b', 1000, 2), ('c', 2000, 3)"#).await;
+    let (high, spans) = frontend
+        .probe_sequence_range(&name, &lower, chunk, &context)
+        .await
+        .unwrap();
+    assert!(high[&region] > lower[&region]);
+    // Three timestamps inside one five-minute bucket answer one span, its extrema padded
+    // to a half-open millisecond range.
+    assert_eq!(
+        bounds(spans.iter().map(|span| (span.start_ms(), span.end_ms()))),
+        vec![(1000, 3001)]
+    );
+    assert_eq!(context.get_snapshot(region), Some(u64::MAX));
+
+    let (unchanged, spans) = frontend
+        .probe_sequence_range(&name, &high, chunk, &context)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, high);
+    assert!(spans.is_empty());
+    let above = BTreeMap::from([(region, high[&region] + 1)]);
+    assert!(
+        frontend
+            .probe_sequence_range(&name, &above, chunk, &context)
+            .await
+            .is_err()
+    );
+    let missing = BTreeMap::from([(RegionId::new(table_id, 99).as_u64(), 0)]);
+    assert!(
+        frontend
+            .probe_sequence_range(&name, &missing, chunk, &context)
+            .await
+            .is_err()
+    );
+
+    // Two late writes far apart in time: the delta is grouped, so the probe answers one
+    // span per occupied bucket instead of one hull over everything between them. The gap
+    // between the spans is what keeps an entry in the middle from being invalidated.
+    execute_sql(&frontend, r#"INSERT INTO sequence_probe (host, "observed""At", val) VALUES ('d', 1000, 4), ('e', 3600000, 5)"#).await;
+    let (_, spans) = frontend
+        .probe_sequence_range(&name, &high, chunk, &context)
+        .await
+        .unwrap();
+    assert_eq!(
+        bounds(spans.iter().map(|span| (span.start_ms(), span.end_ms()))),
+        vec![(1000, 1001), (3_600_000, 3_600_001)]
+    );
+
+    // The internal probe opts non-append deduplicating tables into a
+    // superset timestamp scan. Regular sequence reads remain fail-closed.
+    execute_sql(&frontend, "CREATE TABLE sequence_probe_dedup (host STRING PRIMARY KEY, observed_at TIMESTAMP(3) TIME INDEX, val DOUBLE)").await;
+    execute_sql(
+        &frontend,
+        "INSERT INTO sequence_probe_dedup VALUES ('a', 1000, 1), ('a', 1000, 2)",
+    )
+    .await;
+    let dedup = get_table(&frontend, "sequence_probe_dedup").await;
+    let dedup_region = RegionId::new(dedup.table_info().table_id(), 0).as_u64();
+    let dedup_name = TableName::new(
+        DEFAULT_CATALOG_NAME,
+        DEFAULT_SCHEMA_NAME,
+        "sequence_probe_dedup",
+    );
+    let (_, spans) = frontend
+        .probe_sequence_range(
+            &dedup_name,
+            &BTreeMap::from([(dedup_region, 0)]),
+            chunk,
+            &QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bounds(spans.iter().map(|span| (span.start_ms(), span.end_ms()))),
+        vec![(1000, 1001)]
+    );
+}
+
+/// The half-open bounds of the spans a probe answered, as pairs a test can compare
+/// without naming the cache-internal span type.
+fn bounds(spans: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+    spans.into_iter().collect()
+}
+
+/// An ordinary table, end to end.
+///
+/// Every request asks `sum(cache_e2e)`: `sum` over a named selector is in the window
+/// allowlist, so the request is admitted and its chunks fill and hit. A bare selector
+/// bypasses the cache by design (before admission, so it neither fills nor serves), which
+/// this test would otherwise measure instead of the cache.
+///
+/// Nothing on the request path probes, so what a request may serve is decided by the last
+/// background round: a cold request serves nothing from memory and publishes nothing, one
+/// round proves the table, the request after that round is a real fill, and only the request
+/// after it is served from memory. A write the next round sees drops exactly the chunk it
+/// reaches.
+#[tokio::test]
+async fn test_rollup_cache_end_to_end_overwrites() {
+    let instance = standalone_with_rollup_cache().await;
+    let frontend = instance.frontend();
+    create_cache_table(&frontend, "cache_e2e").await;
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let app = prometheus_http_app(&frontend);
+    let query = cache_range_query("sum(cache_e2e)");
+    let expected = cache_answer(1.0, &[]);
+
+    // No round has proved the table yet, so no chunk may be served from memory and no read
+    // may be published: the cold request executes storage and reports no hit.
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(expected, cold, "one point per minute");
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "a table no round has proved serves nothing from memory"
+    );
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "a fill of an unproved table is refused rather than stored"
+    );
+
+    // One background round proves the table. Its cursors start at sequence zero, so its delta
+    // covers every row the table has ever had, and the cold request filled nothing in the
+    // first place.
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the first round covers the whole history and keeps no unproved chunk"
+    );
+
+    // The request after the round is a real fill: the table is proved and nothing is
+    // resident, so the request reads storage for every chunk it keeps.
+    let filled_answer = promql_range_points(&app, &query).await;
+    assert_eq!(expected, filled_answer);
+    let filled = cache.entry_count();
+    assert_eq!(
+        2, filled,
+        "the request filled the two whole chunks of the range"
+    );
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "the request that filled the chunks served none of them from memory"
+    );
+
+    // The same request again is served from memory.
+    let hit_answer = promql_range_points(&app, &query).await;
+    assert_eq!(expected, hit_answer);
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "the second request filled nothing new"
+    );
+    assert_eq!(
+        filled,
+        cache.hit_count(),
+        "the second request served each of the {filled} chunks from memory"
+    );
+
+    // A round over a quiet table proves an unchanged delta, so it invalidates nothing.
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "a quiet round kept every chunk"
+    );
+    let quiet = promql_range_points(&app, &query).await;
+    assert_eq!(expected, quiet);
+    assert_eq!(
+        filled * 2,
+        cache.hit_count(),
+        "the request after the quiet round served each of the {filled} chunks again"
+    );
+
+    // Overwrite the sample the request evaluates at 30:00, inside the first chunk. The round
+    // finds the new row inside that chunk's span, so it drops that chunk and keeps the other.
+    write_cache_point(&frontend, "cache_e2e", 30, 9.0).await;
+    let before_overwrite = cache.hit_count();
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped every chunk of the run the write reaches"
+    );
+    let overwritten_answer = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 9.0)]),
+        overwritten_answer,
+        "the overwritten point answers the new value, every other point the old one"
+    );
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "the request refilled every chunk it read"
+    );
+    assert_eq!(
+        before_overwrite,
+        cache.hit_count(),
+        "the request after the round found nothing resident to serve"
+    );
+
+    // The refilled chunks are entries, not a bypass: repeating the request serves every chunk
+    // from memory and still answers the overwritten value.
+    let repeated = promql_range_points(&app, &query).await;
+    assert_eq!(
+        overwritten_answer, repeated,
+        "the refilled answer is served again"
+    );
+    assert_eq!(filled, cache.entry_count(), "the repeat filled nothing new");
+    assert_eq!(
+        before_overwrite + filled,
+        cache.hit_count(),
+        "the repeat served each of the {filled} chunks from memory"
+    );
+
+    // A schema change must not break the query. Whether the cache can still answer it under
+    // its own plan or hands the whole request back, the request answers the numbers it
+    // answered before the change.
+    //
+    // `note` is added and dropped again before the round: a PromQL aggregate folds every
+    // field column of its input, so a lingering `note STRING` would make the cacheable
+    // `sum(cache_e2e)` fold plan `sum(note)` and answer a plan error instead of numbers.
+    // Both ALTERs still move the table's schema version under the chunks filled above, so
+    // the round has a schema change to prove before the request reads it.
+    execute_sql(&frontend, "ALTER TABLE cache_e2e ADD COLUMN note STRING").await;
+    execute_sql(&frontend, "ALTER TABLE cache_e2e DROP COLUMN note").await;
+    refresh_rollup_cache(&frontend).await;
+    let after_alter = promql_range_points(&app, &query).await;
+    assert_eq!(
+        overwritten_answer, after_alter,
+        "the query answers the same numbers after the schema change"
+    );
+}
+
+/// A schema-only ALTER, end to end: dropping and re-adding the value column changes what
+/// every stored row reads as, while no row's sequence moves.
+///
+/// The round is the only thing that may drop the chunks the old schema filled, so a cache
+/// that keys nothing but the source sequence would answer the dropped column's values
+/// forever. The answer after the round must be the new default, and the request after it must
+/// be a real hit of the refilled chunks rather than a second read.
+#[tokio::test]
+async fn test_rollup_cache_schema_only_alter() {
+    let instance = standalone_with_rollup_cache().await;
+    let frontend = instance.frontend();
+    create_cache_table(&frontend, "cache_schema").await;
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let app = prometheus_http_app(&frontend);
+    let query = cache_range_query("sum(cache_schema)");
+    let before = cache_answer(1.0, &[]);
+
+    // A cold request of the cacheable `sum(cache_schema)` fold, one round that proves the
+    // table, and the request that really fills.
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(before, cold, "the cold answer is one point per minute");
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "a table no round has proved serves nothing from memory"
+    );
+    refresh_rollup_cache(&frontend).await;
+    let filled_answer = promql_range_points(&app, &query).await;
+    assert_eq!(before, filled_answer);
+    let filled = cache.entry_count();
+    assert_eq!(
+        2, filled,
+        "the request filled the two whole chunks of the range"
+    );
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "the request that filled the chunks served none of them from memory"
+    );
+
+    // The repeat is served from memory: the chunks the ALTER must not vouch for are resident.
+    let hit_answer = promql_range_points(&app, &query).await;
+    assert_eq!(before, hit_answer);
+    assert_eq!(filled, cache.entry_count(), "the repeat filled nothing new");
+    assert_eq!(
+        filled,
+        cache.hit_count(),
+        "the repeat served each of the {filled} chunks from memory"
+    );
+    let hits_before_alter = cache.hit_count();
+
+    // A schema-only change: `val` goes away and comes back with a default, so every stored
+    // row reads as the default instead of the value it was written with. No row moves.
+    execute_sql(&frontend, "ALTER TABLE cache_schema DROP COLUMN val").await;
+    execute_sql(
+        &frontend,
+        "ALTER TABLE cache_schema ADD COLUMN val DOUBLE DEFAULT 0",
+    )
+    .await;
+
+    // The round reads the table's metadata version, so it proves the new schema and drops the
+    // chunks the old one filled even though no sequence moved.
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped every chunk filled under the old schema"
+    );
+
+    let after = cache_answer(0.0, &[]);
+    let after_alter = promql_range_points(&app, &query).await;
+    assert_eq!(
+        after, after_alter,
+        "the request answers the new default for every point"
+    );
+    assert_eq!(
+        0,
+        after_alter
+            .iter()
+            .filter(|(_, value)| *value == 1.0)
+            .count(),
+        "no point answers the dropped column's value: {after_alter:?}"
+    );
+    assert_eq!(
+        before.len(),
+        after_alter.len(),
+        "every grid point the range evaluates is answered: {after_alter:?}"
+    );
+    assert_eq!(
+        hits_before_alter,
+        cache.hit_count(),
+        "no chunk filled under the dropped schema answered the request"
+    );
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "the request refilled the chunks under the new schema"
+    );
+
+    // The refilled chunks are entries, not a bypass: the repeat is served from memory and
+    // still answers the new default.
+    let repeated = promql_range_points(&app, &query).await;
+    assert_eq!(after, repeated, "the refilled answer is served again");
+    assert_eq!(filled, cache.entry_count(), "the repeat filled nothing new");
+    assert_eq!(
+        hits_before_alter + filled,
+        cache.hit_count(),
+        "the repeat served each of the {filled} refilled chunks from memory"
+    );
+}
+
+/// A metric engine logical table, end to end.
+///
+/// The requests ask the cacheable `sum(cache_metric_logical)` / `sum(cache_metric_other)`
+/// folds, because a bare selector bypasses the cache by design and would fill nothing to fill
+/// or serve.
+///
+/// A logical table is read through the physical table underneath, so the round proves a table
+/// ID the scan does not name; and two logical tables of one physical table keep their chunks
+/// apart, because each is filled and served under its own identity.
+#[tokio::test]
+async fn test_rollup_cache_metric_logical_table() {
+    let instance = standalone_with_rollup_cache().await;
+    let frontend = instance.frontend();
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE cache_metric_phy (
+            host STRING PRIMARY KEY,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX
+        ) ENGINE = metric WITH (physical_metric_table = 'true')"#,
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE cache_metric_logical (
+            host STRING PRIMARY KEY,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX
+        ) ENGINE = metric WITH (on_physical_table = 'cache_metric_phy')"#,
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        r#"CREATE TABLE cache_metric_other (
+            host STRING PRIMARY KEY,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX
+        ) ENGINE = metric WITH (on_physical_table = 'cache_metric_phy')"#,
+    )
+    .await;
+    let points = cache_ts_ms()
+        .into_iter()
+        .map(|ts| format!("('a', {ts}, 1.0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_sql(
+        &frontend,
+        &format!("INSERT INTO cache_metric_logical (host, ts, val) VALUES {points}"),
+    )
+    .await;
+
+    let app = prometheus_http_app(&frontend);
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let query = cache_range_query("sum(cache_metric_logical)");
+    let expected = cache_answer(1.0, &[]);
+
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(expected, cold, "the cold answer is one point per minute");
+    assert_eq!(0, cache.entry_count(), "an unproved table stores nothing");
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round proves the logical table and keeps nothing of the cold request"
+    );
+
+    let filled_answer = promql_range_points(&app, &query).await;
+    assert_eq!(expected, filled_answer);
+    let filled = cache.entry_count();
+    assert_eq!(
+        2, filled,
+        "the logical table filled the two whole chunks of the range"
+    );
+    assert_eq!(0, cache.hit_count(), "the fill served nothing");
+
+    let warm = promql_range_points(&app, &query).await;
+    assert_eq!(expected, warm);
+    assert_eq!(2, cache.hit_count(), "the repeat served both chunks");
+
+    // The second logical table of the same physical table is another identity: what it fills
+    // is keyed under its own name and id, and never answers the first one's requests. Its rows
+    // hold another value, so an answer cannot be mistaken for the other table's.
+    let other_points = cache_ts_ms()
+        .into_iter()
+        .map(|ts| format!("('a', {ts}, 5.0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_sql(
+        &frontend,
+        &format!("INSERT INTO cache_metric_other (host, ts, val) VALUES {other_points}"),
+    )
+    .await;
+    let other_query = cache_range_query("sum(cache_metric_other)");
+    let other_expected = cache_answer(5.0, &[]);
+
+    let other_cold = promql_range_points(&app, &other_query).await;
+    assert_eq!(
+        other_expected, other_cold,
+        "the second table answers its own rows"
+    );
+    // Both logical tables read the same physical region, so its sequence is one: the write
+    // through the second table advances the cursors the first table's round tracks, and that
+    // round drops what it can no longer attribute.
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped the chunks of a table whose region moved under it"
+    );
+
+    let hits_before_other_fill = cache.hit_count();
+    let other_filled = promql_range_points(&app, &other_query).await;
+    assert_eq!(other_expected, other_filled);
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "the second logical table filled its own two chunks"
+    );
+    assert_eq!(
+        hits_before_other_fill,
+        cache.hit_count(),
+        "the fill served nothing"
+    );
+
+    let first_again = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[]),
+        first_again,
+        "the first table still answers its own rows"
+    );
+    assert_eq!(
+        2 * filled,
+        cache.entry_count(),
+        "the two logical tables hold their chunks apart"
+    );
+
+    // Each table is served from its own chunks: the second one's request hits, and answers its
+    // own value, never the other's.
+    let hits_before = cache.hit_count();
+    let other_warm = promql_range_points(&app, &other_query).await;
+    assert_eq!(other_expected, other_warm);
+    assert_eq!(
+        hits_before + filled,
+        cache.hit_count(),
+        "the second logical table served its own chunks from memory"
+    );
+
+    // A write through the first logical table moves the shared region again: the next round
+    // drops both tables' chunks, and each request refills its own.
+    write_cache_point(&frontend, "cache_metric_logical", 30, 9.0).await;
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped both tables' chunks of the moved region"
+    );
+    let after_write = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 9.0)]),
+        after_write,
+        "the written table answers the new value"
+    );
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "the written table refilled its own chunks"
+    );
+    let other_after_write = promql_range_points(&app, &other_query).await;
+    assert_eq!(
+        other_expected, other_after_write,
+        "the other logical table still answers its own rows"
+    );
+    assert_eq!(
+        2 * filled,
+        cache.entry_count(),
+        "and refilled its own chunks beside the written table's"
+    );
+}
+
+/// Concurrent writes, queries and rounds over one cached table.
+///
+/// The invariants do not depend on the interleaving: every request answers either the old or
+/// the new value of the one overwritten point, every point beside it is untouched, and a
+/// quiescent cache converges on the written value.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollup_cache_concurrent_writes_queries_and_refresh() {
+    const RACY_MINUTE: i64 = 30;
+
+    fn assert_answer(answer: &[(i64, f64)], final_value: Option<f64>) {
+        assert_eq!(46, answer.len(), "one point per minute: {answer:?}");
+        for (ts, value) in answer {
+            if *ts == RACY_MINUTE * 60_000 {
+                match final_value {
+                    Some(expected) => assert_eq!(expected, *value, "at {ts}: {answer:?}"),
+                    None => assert!(
+                        *value == 1.0 || *value == 9.0,
+                        "the race may serve the old or the new value at {ts}, got {answer:?}"
+                    ),
+                }
+            } else {
+                assert_eq!(
+                    1.0, *value,
+                    "only the overwritten point changes at {ts}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    let instance = standalone_with_rollup_cache().await;
+    let frontend = instance.frontend();
+    create_cache_table(&frontend, "cache_racy").await;
+    let app = prometheus_http_app(&frontend);
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let query = cache_range_query("sum(cache_racy)");
+
+    // Warm the cache before the race: a cold request admits the table (and fills nothing,
+    // because no round has proved it yet), one round proves it, and the request after that
+    // really fills its two chunks.
+    let cold = promql_range_points(&app, &query).await;
+    assert_answer(&cold, Some(1.0));
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "a table no round has proved serves nothing from memory"
+    );
+    refresh_rollup_cache(&frontend).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round proved the table and kept nothing of the cold request"
+    );
+    let initial = promql_range_points(&app, &query).await;
+    assert_answer(&initial, Some(1.0));
+    assert!(
+        cache.entry_count() > 0,
+        "the warm-up filled the two chunks: a cold fill is refused, only the request after the round fills"
+    );
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let writer = {
+        let frontend = frontend.clone();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            for i in 0..10 {
+                let value = if i % 2 == 0 { 9.0 } else { 1.0 };
+                write_cache_point(&frontend, "cache_racy", RACY_MINUTE, value).await;
+                tokio::task::yield_now().await;
+            }
+            // Leave the final value deterministic for the convergence assertion.
+            write_cache_point(&frontend, "cache_racy", RACY_MINUTE, 9.0).await;
+        })
+    };
+    let reader = {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            for _ in 0..10 {
+                let answer = promql_range_points(&app, &cache_range_query("sum(cache_racy)")).await;
+                assert_answer(&answer, None);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let refresher = {
+        let frontend = frontend.clone();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            for _ in 0..10 {
+                refresh_rollup_cache(&frontend).await;
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    writer.await.expect("the writer finishes");
+    reader.await.expect("the reader finishes");
+    refresher.await.expect("the refresher finishes");
+
+    // Quiescent: one last round and one last request converge on what storage holds.
+    refresh_rollup_cache(&frontend).await;
+    let settled = promql_range_points(&app, &query).await;
+    assert_answer(&settled, Some(9.0));
+
+    // The first post-quiescence query may have refilled; the next is a real hit.
+    let hits_before = cache.hit_count();
+    let repeated = promql_range_points(&app, &query).await;
+    assert_answer(&repeated, Some(9.0));
+    assert!(
+        cache.hit_count() > hits_before,
+        "the repeated final query served a resident chunk from memory"
+    );
+}
+
+/// A second frontend of `cluster` that has no rollup cache.
+///
+/// It is built by hand from the cluster's own handles, the way `crate::otlp` builds the extra
+/// frontends of its standalone tests: the same catalog, node manager and procedure executor, so
+/// its writes land in the same mito regions, with the cluster's own frontend options except the
+/// rollup cache, which stays disabled. Only an instance is built — B serves no protocol,
+/// announces nothing and runs no refresher, because the test writes through it directly.
+async fn cache_free_frontend(
+    builder: &GreptimeDbClusterBuilder,
+    cluster: &GreptimeDbCluster,
+) -> Arc<Instance> {
+    let source = cluster.fe_instance();
+    let cache_registry = Arc::new(
+        cache::with_default_composite_cache_registry(
+            LayeredCacheRegistryBuilder::default().add_cache_registry(
+                cache::build_fundamental_cache_registry(cluster.kv_backend.clone()),
+            ),
+        )
+        .unwrap()
+        .build(),
+    );
+    let mut options = builder.build_frontend_options();
+    options.promql_rollup_cache = PromqlRollupCacheOptions::default();
+    let instance = FrontendBuilder::new(
+        options,
+        cluster.kv_backend.clone(),
+        cache_registry,
+        source.catalog_manager().clone(),
+        source.node_manager().clone(),
+        source.procedure_executor().clone(),
+        Arc::new(ProcessManager::new("rollup_cache_probe_b".into(), None)),
+    )
+    .try_build()
+    .await
+    .unwrap();
+    assert!(
+        instance.promql_rollup_cache().is_none(),
+        "the second frontend must cache nothing"
+    );
+    Arc::new(instance)
+}
+
+/// A late write through a second frontend, proved by the caching frontend's own round.
+///
+/// Two frontends share one in-process datanode: A installs the rollup cache, B
+/// ([`cache_free_frontend`]) has none and writes into the same mito region. A write through B
+/// is exactly the case a write-side invalidation would have to broadcast, because nothing else
+/// tells A that B wrote: no request touches the cache and no frontend announces its writes. A
+/// therefore keeps answering what it read until its own round probes the region sequence and
+/// finds the new row, and this test is that round, end to end.
+///
+/// The rounds are the ones the test runs (`refresh_rollup_cache`) rather than ones it waits
+/// for: A's own refresher is stopped first, so the round whose effect is asserted cannot be
+/// confused with a round a timer happened to run.
+///
+/// What it establishes, in order:
+///
+/// - the fill: one round proves the table, and one request fills the two chunks of the range;
+/// - the stale read: after B's late write and before any round, A still answers the cached
+///   value, which is what shows that no write-side invalidation exists to mask the probe;
+/// - the invalidation: exactly one A round drops the chunk the write reaches and keeps the
+///   one it does not;
+/// - the refill: the next request answers the value B wrote and leaves both chunks resident.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_rollup_cache_probe_across_frontends() {
+    let cluster_name = format!("rollup_probe_{}", uuid::Uuid::new_v4());
+    let builder = GreptimeDbClusterBuilder::new(&cluster_name)
+        .await
+        .with_datanodes(1)
+        .with_promql_rollup_cache(rollup_cache_options());
+    let cluster = builder.build(false).await;
+    let a = cluster.fe_instance().clone();
+    let b = cache_free_frontend(&builder, &cluster).await;
+    // The round this test asserts on has to be the round it ran, not one the refresher ran
+    // between a write and an assertion.
+    a.stop_rollup_cache_refresher().await.unwrap();
+
+    // One series of one-minute samples over 20..65 minutes, and a range query over the same
+    // window: two whole twenty-step chunks (20..40 and 40..60) plus the span that starts the
+    // next one.
+    create_cache_table(&a, "cache_probe").await;
+
+    let app = prometheus_http_app(&a);
+    let cache = a
+        .promql_rollup_cache()
+        .expect("the cluster frontend installs the cache")
+        .clone();
+    let query = cache_range_query("sum(cache_probe)");
+    let expected = cache_answer(1.0, &[]);
+
+    // The first request registers the table for the refresher, but no round has proved it yet,
+    // so it executes storage and stores nothing.
+    let cold = promql_range_points(&app, &query).await;
+    assert_eq!(expected, cold, "the cold answer is one point per minute");
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "a table no round has proved keeps no chunk"
+    );
+    assert_eq!(0, cache.hit_count(), "the cold request hit nothing");
+
+    // The first round proves the table: its cursors start at sequence zero, so its delta is the
+    // whole history and nothing is kept.
+    refresh_rollup_cache(&a).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the first round proves the whole history and keeps no chunk"
+    );
+
+    // The request after the round is a real fill.
+    let filled_answer = promql_range_points(&app, &query).await;
+    assert_eq!(
+        expected, filled_answer,
+        "the request after the round answers the same numbers"
+    );
+    let filled = cache.entry_count();
+    assert_eq!(
+        2, filled,
+        "the request filled the two whole chunks of the range"
+    );
+    assert_eq!(
+        0,
+        cache.hit_count(),
+        "the request that filled the chunks served none of them from memory"
+    );
+
+    // The late write through the other frontend: 30:00, inside the first chunk. A is told
+    // nothing about it — there is no write-side broadcast to tell it with.
+    write_cache_point(&b, "cache_probe", 30, 9.0).await;
+
+    // Before A's round, A still answers what it read. A write that invalidated on the write
+    // path would have taken this away, so this is the control the round is measured against.
+    let stale = promql_range_points(&app, &query).await;
+    assert_eq!(
+        expected, stale,
+        "A answers the values it read: the write through B is invisible until a round probes it"
+    );
+    let hits_after_stale = cache.hit_count();
+    assert_eq!(
+        filled, hits_after_stale,
+        "both chunks answered from memory while the region held the new row"
+    );
+
+    // Exactly one A round, the production one invoked directly instead of waited for.
+    refresh_rollup_cache(&a).await;
+    assert_eq!(
+        0,
+        cache.entry_count(),
+        "the round dropped every chunk of the run the write reaches"
+    );
+
+    // The request after the round answers the value written through B and refills what it
+    // read.
+    let after_round = promql_range_points(&app, &query).await;
+    assert_eq!(
+        cache_answer(1.0, &[(30, 9.0)]),
+        after_round,
+        "the request after the round answers the value written through the other frontend"
+    );
+    assert_eq!(
+        filled,
+        cache.entry_count(),
+        "it refilled every chunk it read"
+    );
+    assert_eq!(
+        hits_after_stale,
+        cache.hit_count(),
+        "the request after the round found nothing resident to serve"
+    );
+
+    // The refilled answer is an entry: the repeat serves every chunk from memory.
+    let repeated = promql_range_points(&app, &query).await;
+    assert_eq!(after_round, repeated, "the refilled answer is served again");
+    assert_eq!(filled, cache.entry_count(), "the repeat filled nothing new");
+    assert_eq!(
+        hits_after_stale + filled,
+        cache.hit_count(),
+        "the repeat served each of the {filled} chunks from memory"
     );
 }
 
