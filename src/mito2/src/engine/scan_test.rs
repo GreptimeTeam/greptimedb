@@ -290,40 +290,27 @@ async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
 /// Releases before gRPC types were checked read a decimal precision with `as u8`, so a column of
 /// `Decimal(266, 2)` was taken for the region's `Decimal(10, 2)` and the put reached the WAL.
 const PRE_CHECK_TRUNCATED_PRECISION: i32 = 266;
+/// The precision of the region's decimal field in the replay tests.
+const REGION_DECIMAL_PRECISION: i32 = 10;
+/// The unscaled decimal written by the replay tests, 123.45 as `Decimal(10, 2)`.
+const UNSCALED_DECIMAL: i64 = 12345;
 
 /// A WAL entry that an older release accepted with a decimal type extension it truncated
 /// replays after the upgrade, on the dense and the sparse path, and keeps its value.
 #[tokio::test]
 async fn test_replay_wal_entry_with_truncated_decimal_type() -> WhateverResult<()> {
-    use datatypes::arrow::datatypes::Decimal128Type;
-
-    const UNSCALED_VALUE: i64 = 12345;
-
     for is_sparse in [false, true] {
-        let decimal = ValueData::Decimal128Value(api::v1::Decimal128 {
-            hi: 0,
-            lo: UNSCALED_VALUE,
-        });
-        let (_env, engine, field, opened) =
-            open_region_after_pre_check_wal_entry(is_sparse, decimal).await?;
-        opened?;
-        let batches = RecordBatches::try_collect(
-            engine
-                .scan_to_stream(RegionId::new(1024, 0), ScanRequest::default())
-                .await?,
-        )
+        let (_env, engine, field, opened) = open_region_after_wal_entry(is_sparse, |field| {
+            vec![(
+                decimal_column(field, PRE_CHECK_TRUNCATED_PRECISION),
+                decimal_value(),
+            )]
+        })
         .await?;
-        let decimals: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| {
-                let column = batch.column_by_name(&field).unwrap();
-                assert_eq!(&DataType::Decimal128(10, 2), column.data_type());
-                column.as_primitive::<Decimal128Type>().values().to_vec()
-            })
-            .collect();
+        opened?;
         assert_eq!(
-            vec![i128::from(UNSCALED_VALUE)],
-            decimals,
+            vec![Some(i128::from(UNSCALED_DECIMAL))],
+            scan_decimals(&engine, &field).await?,
             "sparse: {is_sparse}"
         );
     }
@@ -334,8 +321,13 @@ async fn test_replay_wal_entry_with_truncated_decimal_type() -> WhateverResult<(
 /// open with an error instead of panicking the region worker.
 #[tokio::test]
 async fn test_replay_wal_entry_with_undecodable_value() -> WhateverResult<()> {
-    let list = ValueData::ListValue(api::v1::ListValue { items: vec![] });
-    let (_env, _engine, field, opened) = open_region_after_pre_check_wal_entry(false, list).await?;
+    let (_env, _engine, field, opened) = open_region_after_wal_entry(false, |field| {
+        vec![(
+            decimal_column(field, PRE_CHECK_TRUNCATED_PRECISION),
+            Some(ValueData::ListValue(api::v1::ListValue { items: vec![] })),
+        )]
+    })
+    .await?;
     // The open error wraps the replay error, which `Debug` prints with its sources.
     let error = format!("{:?}", opened.unwrap_err());
     assert!(
@@ -345,22 +337,141 @@ async fn test_replay_wal_entry_with_undecodable_value() -> WhateverResult<()> {
     Ok(())
 }
 
-/// Creates a region whose field is `Decimal(10, 2)`, writes a WAL entry whose field column is
-/// `Decimal(266, 2)` and holds `field_value`, then reopens the region with WAL replay. Returns
-/// the field name and the result of the open.
-async fn open_region_after_pre_check_wal_entry(
+/// Sparse puts weren't checked against the region schema, so a field column could claim a native
+/// JSON type holding a decimal, which JSON can't represent. Its replay keeps the null value.
+#[tokio::test]
+async fn test_replay_sparse_wal_entry_with_json_of_decimal_type() -> WhateverResult<()> {
+    use api::v1::column_data_type_extension::TypeExt;
+    use api::v1::{ColumnDataTypeExtension, JsonNativeTypeExtension};
+
+    let (_env, engine, field, opened) = open_region_after_wal_entry(true, |field| {
+        let decimal = decimal_column(field, REGION_DECIMAL_PRECISION);
+        let json_of_decimal = api::v1::ColumnSchema {
+            datatype: ColumnDataType::Json as i32,
+            datatype_extension: Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                    datatype: decimal.datatype,
+                    datatype_extension: decimal.datatype_extension.clone().map(Box::new),
+                }))),
+            }),
+            ..decimal
+        };
+        vec![(json_of_decimal, None)]
+    })
+    .await?;
+    opened?;
+    assert_eq!(vec![None], scan_decimals(&engine, &field).await?);
+    Ok(())
+}
+
+/// Sparse rows are read by column name, or by position when the region has a single field. A
+/// replayed column the region doesn't have is ignored, and a single field is read whatever its
+/// name, as before the upgrade.
+#[tokio::test]
+async fn test_replay_sparse_wal_entry_with_unknown_column_name() -> WhateverResult<()> {
+    let (_env, engine, field, opened) = open_region_after_wal_entry(true, |field| {
+        vec![
+            (
+                decimal_column(field, REGION_DECIMAL_PRECISION),
+                decimal_value(),
+            ),
+            (
+                decimal_column("extra_field", PRE_CHECK_TRUNCATED_PRECISION),
+                decimal_value(),
+            ),
+        ]
+    })
+    .await?;
+    opened?;
+    assert_eq!(
+        vec![Some(i128::from(UNSCALED_DECIMAL))],
+        scan_decimals(&engine, &field).await?
+    );
+
+    let (_env, engine, field, opened) = open_region_after_wal_entry(true, |_| {
+        vec![(
+            decimal_column("renamed_field", PRE_CHECK_TRUNCATED_PRECISION),
+            decimal_value(),
+        )]
+    })
+    .await?;
+    opened?;
+    assert_eq!(
+        vec![Some(i128::from(UNSCALED_DECIMAL))],
+        scan_decimals(&engine, &field).await?
+    );
+    Ok(())
+}
+
+/// A `Decimal(precision, 2)` field column.
+fn decimal_column(name: &str, precision: i32) -> api::v1::ColumnSchema {
+    use api::v1::column_data_type_extension::TypeExt;
+    use api::v1::{ColumnDataTypeExtension, DecimalTypeExtension};
+
+    api::v1::ColumnSchema {
+        column_name: name.to_string(),
+        datatype: ColumnDataType::Decimal128 as i32,
+        semantic_type: SemanticType::Field as i32,
+        datatype_extension: Some(ColumnDataTypeExtension {
+            type_ext: Some(TypeExt::DecimalType(DecimalTypeExtension {
+                precision,
+                scale: 2,
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+fn decimal_value() -> Option<ValueData> {
+    Some(ValueData::Decimal128Value(api::v1::Decimal128 {
+        hi: 0,
+        lo: UNSCALED_DECIMAL,
+    }))
+}
+
+/// Scans the region of the replay tests and returns the unscaled values of its decimal `field`.
+async fn scan_decimals(
+    engine: &crate::engine::MitoEngine,
+    field: &str,
+) -> WhateverResult<Vec<Option<i128>>> {
+    use datatypes::arrow::datatypes::Decimal128Type;
+
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(RegionId::new(1024, 0), ScanRequest::default())
+            .await?,
+    )
+    .await?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column_by_name(field).unwrap();
+            assert_eq!(
+                &DataType::Decimal128(REGION_DECIMAL_PRECISION as u8, 2),
+                column.data_type()
+            );
+            column
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+/// Creates a region whose field is `Decimal(10, 2)` and writes one WAL entry directly, as an older
+/// release could have written it: a row with the primary key, the time index and the columns that
+/// `columns` returns for the field name. Then reopens the region with WAL replay. Returns the field
+/// name and the result of the open.
+async fn open_region_after_wal_entry(
     is_sparse: bool,
-    field_value: ValueData,
+    columns: impl FnOnce(&str) -> Vec<(api::v1::ColumnSchema, Option<ValueData>)>,
 ) -> WhateverResult<(
     TestEnv,
     crate::engine::MitoEngine,
     String,
     Result<(), common_error::ext::BoxedError>,
 )> {
-    use api::v1::column_data_type_extension::TypeExt;
-    use api::v1::{
-        ColumnDataTypeExtension, DecimalTypeExtension, Mutation, OpType, Row, Value, WalEntry,
-    };
+    use api::v1::{Mutation, OpType, Row, Value, WalEntry};
     use store_api::logstore::provider::Provider;
     use store_api::region_request::{PathType, RegionCloseRequest};
 
@@ -384,7 +495,7 @@ async fn open_region_after_pre_check_wal_entry(
         .unwrap();
     field.column_schema = ColumnSchema::new(
         field.column_schema.name.clone(),
-        ConcreteDataType::decimal128_datatype(10, 2),
+        ConcreteDataType::decimal128_datatype(REGION_DECIMAL_PRECISION as u8, 2),
         true,
     );
     let field = field.column_schema.name.clone();
@@ -420,37 +531,29 @@ async fn open_region_after_pre_check_wal_entry(
             None,
         )
     };
-    let schema = vec![
-        key_column,
-        api::v1::ColumnSchema {
-            column_name: "ts".into(),
-            datatype: ColumnDataType::TimestampMillisecond as i32,
-            semantic_type: SemanticType::Timestamp as i32,
-            ..Default::default()
-        },
-        api::v1::ColumnSchema {
-            column_name: field.clone(),
-            datatype: ColumnDataType::Decimal128 as i32,
-            semantic_type: SemanticType::Field as i32,
-            datatype_extension: Some(ColumnDataTypeExtension {
-                type_ext: Some(TypeExt::DecimalType(DecimalTypeExtension {
-                    precision: PRE_CHECK_TRUNCATED_PRECISION,
-                    scale: 2,
-                })),
-            }),
-            ..Default::default()
-        },
-    ];
-    let values = [
-        key_value,
-        ValueData::TimestampMillisecondValue(1000),
-        field_value,
-    ]
-    .into_iter()
-    .map(|value| Value {
-        value_data: Some(value),
-    })
-    .collect();
+    let (mut schema, mut values) = (
+        vec![
+            key_column,
+            api::v1::ColumnSchema {
+                column_name: "ts".into(),
+                datatype: ColumnDataType::TimestampMillisecond as i32,
+                semantic_type: SemanticType::Timestamp as i32,
+                ..Default::default()
+            },
+        ],
+        vec![
+            Value {
+                value_data: Some(key_value),
+            },
+            Value {
+                value_data: Some(ValueData::TimestampMillisecondValue(1000)),
+            },
+        ],
+    );
+    for (column, value_data) in columns(&field) {
+        schema.push(column);
+        values.push(Value { value_data });
+    }
     let entry = WalEntry {
         mutations: vec![Mutation {
             op_type: OpType::Put as i32,
