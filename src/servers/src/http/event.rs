@@ -245,7 +245,7 @@ pub async fn query_pipeline_ddl(
     query_ctx.set_channel(Channel::Log);
     let query_ctx = Arc::new(query_ctx);
 
-    handler.check_pipeline_query_permission(&query_ctx)?;
+    handler.check_pipeline_query_permission(&query_ctx, Some(&pipeline_name))?;
     let pipeline = handler
         .get_pipeline(&pipeline_name, version, query_ctx.clone())
         .await?;
@@ -627,7 +627,7 @@ pub async fn pipeline_dryrun(
 
     query_ctx.set_channel(Channel::Log);
     let query_ctx = Arc::new(query_ctx);
-    handler.check_pipeline_query_permission(&query_ctx)?;
+    handler.check_pipeline_query_permission(&query_ctx, None)?;
 
     let ignore_errors = query_params
         .ignore_errors
@@ -648,6 +648,7 @@ pub async fn pipeline_dryrun(
                     let version = to_pipeline_version(params.pipeline_version.as_deref())
                         .context(PipelineSnafu)?;
                     let pipeline_name = check_pipeline_name_exists(params.pipeline_name)?;
+                    handler.check_pipeline_query_permission(&query_ctx, Some(&pipeline_name))?;
                     let pipeline = handler
                         .get_pipeline(&pipeline_name, version, query_ctx.clone())
                         .await?;
@@ -685,6 +686,7 @@ pub async fn pipeline_dryrun(
             // where the payload is just data (JSON or plain text) and the pipeline name
             // is specified using query param.
             let pipeline_name = check_pipeline_name_exists(query_params.pipeline_name)?;
+            handler.check_pipeline_query_permission(&query_ctx, Some(&pipeline_name))?;
 
             let version =
                 to_pipeline_version(query_params.version.as_deref()).context(PipelineSnafu)?;

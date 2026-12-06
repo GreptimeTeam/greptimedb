@@ -1096,6 +1096,24 @@ impl Instance {
         vec![result]
     }
 
+    /// Returns whether `show_statement_dataframe` produces a [`DataFrame`] for `stmt`.
+    fn is_describable_show_statement(stmt: &Statement) -> bool {
+        matches!(
+            stmt,
+            Statement::ShowDatabases(_)
+                | Statement::ShowTables(_)
+                | Statement::ShowViews(_)
+                | Statement::ShowFlows(_)
+                | Statement::ShowColumns(_)
+                | Statement::ShowTableStatus(_)
+                | Statement::ShowCharset(_)
+                | Statement::ShowCollation(_)
+                | Statement::ShowIndex(_)
+                | Statement::ShowRegion(_)
+                | Statement::ShowProcesslist(_)
+        )
+    }
+
     /// Builds the [`DataFrame`] for an information-schema-backed `SHOW`
     /// statement; `None` for other statements. The future is boxed to keep
     /// `do_describe_inner`'s state machine small.
@@ -1162,6 +1180,17 @@ impl Instance {
         self.check_unselected_mysql_database(&stmt, &query_ctx)
             .await?;
 
+        let query_interceptor_opt = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
+        let query_interceptor = query_interceptor_opt.as_ref();
+        let mut stmts = query_interceptor.post_parsing(vec![stmt], query_ctx.clone())?;
+        ensure!(
+            stmts.len() == 1,
+            InvalidSqlSnafu {
+                err_msg: "prepared statement must rewrite to a single statement"
+            }
+        );
+        let stmt = stmts.remove(0);
+
         // EXPLAIN / EXPLAIN ANALYZE wrap an inner statement; describe them when the
         // wrapped statement is something we already plan (so that bind parameters
         // in the inner query get their types inferred). See #8029.
@@ -1190,13 +1219,13 @@ impl Instance {
         }
 
         // Describe SHOW statements from the same projection the executor builds.
-        if let Some(dataframe) = self
-            .show_statement_dataframe(&stmt, &query_ctx)
-            .await
-            .transpose()
-            .context(PlanStatementSnafu)?
-        {
+        if Self::is_describable_show_statement(&stmt) {
             self.check_sql_permission(&stmt, &query_ctx).await?;
+            let dataframe = self
+                .show_statement_dataframe(&stmt, &query_ctx)
+                .await
+                .expect("checked by is_describable_show_statement")
+                .context(PlanStatementSnafu)?;
             let plan = dataframe.into_unoptimized_plan();
             return self
                 .query_engine
@@ -2853,6 +2882,7 @@ mod tests {
     struct CheckedAction {
         action: PermissionAction,
         targets: Option<PermissionTableTargets>,
+        resource_name: Option<String>,
     }
 
     #[derive(Default)]
@@ -2865,11 +2895,13 @@ mod tests {
             &self,
             action: PermissionAction,
             targets: Option<PermissionTableTargets>,
+            resource_name: Option<&str>,
         ) -> PermissionResp {
-            self.checks
-                .lock()
-                .unwrap()
-                .push(CheckedAction { action, targets });
+            self.checks.lock().unwrap().push(CheckedAction {
+                action,
+                targets,
+                resource_name: resource_name.map(str::to_owned),
+            });
             PermissionResp::Reject
         }
 
@@ -2887,7 +2919,9 @@ mod tests {
             req: PermissionReq,
         ) -> auth::error::Result<PermissionResp> {
             Ok(match req {
-                PermissionReq::Action(action) => self.reject(action, None),
+                PermissionReq::Action(action) => self.reject(action, None, None),
+                PermissionReq::Pipeline { action, name }
+                | PermissionReq::Dashboard { action, name } => self.reject(action, None, name),
                 _ => PermissionResp::Allow,
             })
         }
@@ -2900,7 +2934,11 @@ mod tests {
             _current_schema: Option<&str>,
         ) -> auth::error::Result<PermissionResp> {
             Ok(match req {
-                PermissionReq::Action(action) => self.reject(action, Some(targets)),
+                PermissionReq::Action(action) => self.reject(action, Some(targets), None),
+                PermissionReq::Pipeline { action, name }
+                | PermissionReq::Dashboard { action, name } => {
+                    self.reject(action, Some(targets), name)
+                }
                 _ => PermissionResp::Allow,
             })
         }
@@ -4356,7 +4394,29 @@ mod tests {
         action: PermissionAction,
         targets: Option<PermissionTableTargets>,
     ) {
-        assert_eq!(CheckedAction { action, targets }, checker.take_check());
+        assert_eq!(
+            CheckedAction {
+                action,
+                targets,
+                resource_name: None,
+            },
+            checker.take_check()
+        );
+    }
+
+    fn assert_resource_action_checked(
+        checker: &RejectEndpointPermissionChecker,
+        action: PermissionAction,
+        resource_name: Option<&str>,
+    ) {
+        assert_eq!(
+            CheckedAction {
+                action,
+                targets: None,
+                resource_name: resource_name.map(str::to_owned),
+            },
+            checker.take_check()
+        );
     }
 
     #[tokio::test]
@@ -4697,7 +4757,7 @@ mod tests {
         assert_permission_denied(
             PipelineHandler::get_pipeline_str(&instance, "pipeline", None, ctx.clone()).await,
         );
-        assert_action_checked(&checker, PIPELINE_QUERY, None);
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, Some("pipeline"));
         assert_permission_denied(
             PipelineHandler::insert_pipeline(
                 &instance,
@@ -4708,11 +4768,11 @@ mod tests {
             )
             .await,
         );
-        assert_action_checked(&checker, PIPELINE_INSERT, None);
+        assert_resource_action_checked(&checker, PIPELINE_INSERT, Some("pipeline"));
         assert_permission_denied(
             PipelineHandler::delete_pipeline(&instance, "pipeline", None, ctx.clone()).await,
         );
-        assert_action_checked(&checker, PIPELINE_DELETE, None);
+        assert_resource_action_checked(&checker, PIPELINE_DELETE, Some("pipeline"));
         let app = axum::Router::new()
             .route(
                 "/pipelines/_dryrun",
@@ -4734,18 +4794,153 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(axum::http::StatusCode::FORBIDDEN, response.status());
-        assert_action_checked(&checker, PIPELINE_QUERY, None);
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, None);
 
         assert_permission_denied(
             DashboardHandler::save(&instance, "dashboard", "{}", ctx.clone()).await,
         );
-        assert_action_checked(&checker, DASHBOARD_SAVE, None);
+        assert_resource_action_checked(&checker, DASHBOARD_SAVE, Some("dashboard"));
         assert_permission_denied(DashboardHandler::list(&instance, ctx.clone()).await);
-        assert_action_checked(&checker, DASHBOARD_QUERY, None);
+        assert_resource_action_checked(&checker, DASHBOARD_QUERY, None);
         assert_permission_denied(
             DashboardHandler::delete(&instance, "dashboard", ctx.clone()).await,
         );
-        assert_action_checked(&checker, DASHBOARD_DELETE, None);
+        assert_resource_action_checked(&checker, DASHBOARD_DELETE, Some("dashboard"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dashboard_list_and_named_pipeline_dryrun_enforce_targets() -> TestResult<()> {
+        struct NamedResourcePermissionChecker;
+
+        impl PermissionChecker for NamedResourcePermissionChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(match req {
+                    PermissionReq::Dashboard {
+                        action: DASHBOARD_QUERY,
+                        name: None,
+                    }
+                    | PermissionReq::Dashboard {
+                        action: DASHBOARD_QUERY,
+                        name: Some("ops_overview"),
+                    }
+                    | PermissionReq::Pipeline {
+                        action: PIPELINE_QUERY,
+                        name: None,
+                    }
+                    | PermissionReq::Pipeline {
+                        action: PIPELINE_QUERY,
+                        name: Some("allowed_pipe"),
+                    } => PermissionResp::Allow,
+                    _ => PermissionResp::Reject,
+                })
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                user_info: UserInfoRef,
+                req: PermissionReq,
+                _targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                self.check_permission(user_info, req)
+            }
+        }
+
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(NamedResourcePermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let dashboard_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("definition", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                "created_at",
+                ConcreteDataType::timestamp_nanosecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        ]));
+        let dashboard_batch = RecordBatch::new(
+            dashboard_schema,
+            vec![
+                Arc::new(StringVector::from(vec!["ops_overview", "exec_secret"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["{\"a\":1}", "{\"b\":2}"])) as VectorRef,
+                Arc::new(TimestampNanosecondVector::from_vec(vec![1000, 2000])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        instance
+            .catalog_manager()
+            .as_any()
+            .downcast_ref::<catalog::memory::MemoryCatalogManager>()
+            .unwrap()
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: DEFAULT_PRIVATE_SCHEMA_NAME.to_string(),
+                table_name: "dashboard".to_string(),
+                table_id: 2050,
+                table: MemTable::table("dashboard", dashboard_batch),
+            })
+            .with_context(|_| RegisterTableSnafu {
+                table_name: "dashboard".to_string(),
+            })?;
+
+        let ctx = test_query_ctx(1);
+        let listed = DashboardHandler::list(&instance, ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(1, listed.len());
+        assert_eq!("ops_overview", listed[0].name);
+
+        let app = axum::Router::new()
+            .route(
+                "/pipelines/_dryrun",
+                axum::routing::post(servers::http::event::pipeline_dryrun),
+            )
+            .with_state(servers::http::event::LogState {
+                log_handler: Arc::new(instance.clone()),
+                log_validator: None,
+                ingest_interceptor: None,
+            })
+            .layer(axum::Extension((*ctx).clone()));
+        let denied_named = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"secret_pipe","data":"[{\"a\":1}]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, denied_named.status());
+
+        let denied_query_param = app
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun?pipeline_name=secret_pipe")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"[{"a":1}]"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            denied_query_param.status()
+        );
 
         Ok(())
     }
@@ -8507,6 +8702,217 @@ mod tests {
             assert_eq!("greptime", flow_task.catalog_name);
             assert_eq!(expected_sink, flow_task.sink_table_name);
         }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_describe_applies_post_parsing_and_permission_before_show_plan()
+    -> TestResult<()> {
+        struct ShowRewriteInterceptor;
+
+        impl SqlQueryInterceptor for ShowRewriteInterceptor {
+            type Error = Error;
+
+            fn post_parsing(
+                &self,
+                statements: Vec<Statement>,
+                query_ctx: QueryContextRef,
+            ) -> Result<Vec<Statement>> {
+                Ok(statements
+                    .into_iter()
+                    .map(|stmt| match stmt {
+                        Statement::ShowTables(mut show) => {
+                            if show.database.is_none() {
+                                show.database = Some(query_ctx.current_schema());
+                            }
+                            let Statement::ShowTables(filtered) =
+                                parse_one_sql("SHOW TABLES WHERE Tables_in_public = 'source'")
+                            else {
+                                unreachable!()
+                            };
+                            show.kind = filtered.kind;
+                            Statement::ShowTables(show)
+                        }
+                        Statement::ShowFlows(_) => {
+                            parse_one_sql("SHOW FLOWS WHERE Flows = 'allowed_flow'")
+                        }
+                        other => other,
+                    })
+                    .collect())
+            }
+        }
+
+        struct RejectShowFlowsChecker;
+
+        impl auth::PermissionChecker for RejectShowFlowsChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                if matches!(req, PermissionReq::SqlStatement(Statement::ShowFlows(_))) {
+                    Ok(PermissionResp::Reject)
+                } else {
+                    Ok(PermissionResp::Allow)
+                }
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                user_info: UserInfoRef,
+                req: PermissionReq,
+                _targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                self.check_permission(user_info, req)
+            }
+        }
+
+        let flows_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("flow_name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("table_catalog", ConcreteDataType::string_datatype(), false),
+        ]));
+        let flows_batch = RecordBatch::new(
+            flows_schema,
+            vec![
+                Arc::new(StringVector::from(vec!["allowed_flow", "secret_flow"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["greptime", "greptime"])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let flows_table = MemTable::new_with_catalog(
+            "flows",
+            flows_batch,
+            2049,
+            "greptime".to_string(),
+            "information_schema".to_string(),
+        );
+
+        let catalog_manager =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "source")?);
+        let _ = catalog_manager.deregister_table_sync(catalog::DeregisterTableRequest {
+            catalog: "greptime".to_string(),
+            schema: "information_schema".to_string(),
+            table_name: "flows".to_string(),
+        });
+        catalog_manager
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "information_schema".to_string(),
+                table_name: "flows".to_string(),
+                table_id: 2049,
+                table: flows_table,
+            })
+            .unwrap();
+
+        let tables_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("table_name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("table_schema", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("table_catalog", ConcreteDataType::string_datatype(), false),
+        ]));
+        let tables_batch = RecordBatch::new(
+            tables_schema,
+            vec![
+                Arc::new(StringVector::from(vec!["source", "target"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["public", "public"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["greptime", "greptime"])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let tables_table = MemTable::new_with_catalog(
+            "tables",
+            tables_batch,
+            2048,
+            "greptime".to_string(),
+            "information_schema".to_string(),
+        );
+
+        let plugins = Plugins::new();
+        plugins.insert::<SqlQueryInterceptorRef<Error>>(Arc::new(ShowRewriteInterceptor));
+        let instance = test_instance_with_catalog_manager(
+            catalog_manager.clone(),
+            test_table(1025, "target")?,
+            plugins,
+            Some(tables_table),
+            Arc::new(NoopProcedureExecutor),
+        )
+        .await?;
+
+        async fn exec_prepared_first_col(
+            instance: &Instance,
+            sql: &str,
+            ctx: QueryContextRef,
+        ) -> Vec<String> {
+            let stmt = parse_one_sql(sql);
+            let described = instance
+                .do_describe_inner(stmt.clone(), ctx.clone())
+                .await
+                .unwrap()
+                .expect("expected SHOW statement to produce a logical plan");
+            let output = instance
+                .do_exec_plan_inner(described.logical_plan, Some(stmt), ctx)
+                .await
+                .unwrap();
+            let batches = match output.data {
+                OutputData::RecordBatches(rbs) => rbs.take(),
+                OutputData::Stream(stream) => {
+                    common_recordbatch::util::collect(stream).await.unwrap()
+                }
+                other => panic!("unexpected output: {other:?}"),
+            };
+            batches
+                .into_iter()
+                .flat_map(|batch| {
+                    let col = batch.column(0);
+                    (0..col.len())
+                        .map(|i| {
+                            datatypes::arrow::util::display::array_value_to_string(col.as_ref(), i)
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
+        let ctx = test_query_ctx(1);
+        assert_eq!(
+            exec_prepared_first_col(&instance, "SHOW FLOWS", ctx.clone()).await,
+            vec!["allowed_flow".to_string()]
+        );
+        assert_eq!(
+            exec_prepared_first_col(&instance, "SHOW TABLES", ctx.clone()).await,
+            vec!["source".to_string()]
+        );
+
+        // MySQL unselected database check must run BEFORE post_parsing binds show.database.
+        let mysql_empty_ctx: QueryContextRef = QueryContextBuilder::default()
+            .current_catalog("greptime".to_string())
+            .current_schema(String::new())
+            .channel(Channel::Mysql)
+            .build()
+            .into();
+        let err = instance
+            .do_describe_inner(parse_one_sql("SHOW TABLES"), mysql_empty_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::DatabaseNotFound);
+
+        // Permission check must run BEFORE show_statement_dataframe builds a SHOW plan.
+        let deny_plugins = Plugins::new();
+        deny_plugins.insert::<SqlQueryInterceptorRef<Error>>(Arc::new(ShowRewriteInterceptor));
+        deny_plugins.insert::<PermissionCheckerRef>(Arc::new(RejectShowFlowsChecker));
+        let deny_instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            deny_plugins,
+        )
+        .await?;
+        let deny_err = deny_instance
+            .do_describe_inner(parse_one_sql("SHOW FLOWS"), ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(deny_err.status_code(), StatusCode::PermissionDenied);
 
         Ok(())
     }
