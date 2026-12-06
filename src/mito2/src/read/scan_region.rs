@@ -22,12 +22,13 @@ pub use aggr::overlap as metadata_aggr_overlap;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
+use std::ops::BitAnd;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
-use common_recordbatch::adapter::RegionQueryStatCounters;
+use common_recordbatch::adapter::{PieceWatermarkAccumulator, RegionQueryStatCounters};
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_recordbatch::{QueryMemoryTracker, SendableRecordBatchStream};
 use common_telemetry::tracing::Instrument;
@@ -36,12 +37,14 @@ use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::DisplayFormatType;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
 use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::expr_to_columns;
-use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
@@ -68,8 +71,8 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
-    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    ComputeArrowSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -77,6 +80,7 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::piece_cursor::PieceCursorBound;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -98,6 +102,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::flat_format::sequence_column_index;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -459,18 +464,25 @@ impl ScanRegion {
     /// The cursor shards this exact read filters with: validated against the request's own exact
     /// range, and capped by this region's snapshot `H`.
     ///
-    /// Four checks happen here, before any file is pruned or any row is read:
+    /// Five checks happen here, before any file is pruned or any row is read:
     ///
-    /// 1. a shard whose upper bound sits below its own cursor is an invalid request, not an empty
+    /// 1. a physical-sequence read must state at least one shard: a map that names no region
+    ///    bounds no file, so it cannot tell which rows the caller already consumed;
+    /// 2. a shard whose upper bound sits below its own cursor is an invalid request, not an empty
     ///    range: it would silently deliver nothing for a piece that claims to owe rows;
-    /// 2. a physical-sequence read needs the exact `(C, H]` it is a row-level form of, so a scan
+    /// 3. a physical-sequence read needs the exact `(C, H]` it is a row-level form of, so a scan
     ///    that could not prove one fails closed instead of reading through the non-exact path;
-    /// 3. the request floor `C` is the region-level lower bound used to prune files, and it is a
+    /// 4. the request floor `C` is the region-level lower bound used to prune files, and it is a
     ///    *conservative* one only while it does not exceed a shard's own floor: a shard consumed
     ///    less than `C` still owes the rows in between, and pruning them away would truncate the
     ///    delta. Such a request is refused rather than narrowed;
-    /// 4. a shard states its value domain by an identity this build must be able to read back, so
+    /// 5. a shard states its value domain by an identity this build must be able to read back, so
     ///    a malformed one fails the request itself instead of the pruning of a file later on.
+    ///
+    /// Only the shards the map names are validated: a map that merely lacks the scanned region
+    /// passes, because that region's own files are bounded from `0` up to `H`
+    /// ([`ScanInput::row_sequence_filter`]) and the files it adopted are bounded by the shard of
+    /// their creator, or refused when the map names no creator either.
     ///
     /// The own region's shards are then capped at `H`: a row this region numbered above the
     /// read's own snapshot does not exist yet in this read, so no piece owes it. A creator's
@@ -480,18 +492,20 @@ impl ScanRegion {
         &self,
         sequence_range: Option<SequenceRange>,
     ) -> Result<Option<CreatorCursorShards>> {
-        let Some(shards) = self.request.creator_cursor_shards.clone() else {
-            if self.request.read_row_sequence {
-                return SequenceRangeUnsupportedSnafu {
-                    region_id: self.region_id(),
-                    min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
-                    max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
-                    reason: "a physical-sequence read states no cursor shard, so it cannot tell \
-                             which rows it already consumed"
-                        .to_string(),
-                }
-                .fail();
+        let shards = self.request.creator_cursor_shards.clone();
+        let states_no_shard = shards.as_ref().is_none_or(|shards| shards.is_empty());
+        if self.request.read_row_sequence && states_no_shard {
+            return SequenceRangeUnsupportedSnafu {
+                region_id: self.region_id(),
+                min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
+                max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
+                reason: "a physical-sequence read states no cursor shard, so it cannot tell \
+                         which rows it already consumed"
+                    .to_string(),
             }
+            .fail();
+        }
+        let Some(shards) = shards else {
             return Ok(None);
         };
         if !self.request.read_row_sequence {
@@ -791,6 +805,14 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
+        // The sequence the read closed at bounds its whole domain, whether the rows carry their
+        // own numbers or not: a read that delivers nothing still advanced to it.
+        if let Some(terminal) = self.request.memtable_max_sequence {
+            let partition_expr = input.holder_partition_identity()?;
+            input
+                .piece_watermarks
+                .name_whole_domain(terminal, partition_expr);
+        }
         if self.experimental_metadata_aggr
             && self.request.metadata_aggr_hint
             && !(input.append_mode
@@ -1206,6 +1228,13 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// What this scan delivered, piece by piece: the region that ran it collects the greatest
+    /// sequence it handed out of each `(creator, expression)` piece, plus the terminal sequence it
+    /// bound for its own whole domain.
+    ///
+    /// It is registered as one of the scan's plan metrics ([`Self::register_piece_watermarks`]),
+    /// so a consumer reads it once the scan ran without the report entering any figure.
+    pub(crate) piece_watermarks: Arc<PieceWatermarkAccumulator>,
     #[cfg(feature = "enterprise")]
     extension_ranges: Vec<BoxedExtensionRange>,
 }
@@ -1276,6 +1305,7 @@ impl ScanInput {
             sequence_range: self.sequence_range,
             read_row_sequence: self.read_row_sequence,
             creator_slice_cursors: self.creator_slice_cursors.clone(),
+            piece_watermarks: self.piece_watermarks.clone(),
             compaction: self.compaction,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
@@ -1291,6 +1321,7 @@ impl ScanInput {
         access_layer: AccessLayerRef,
         mapper: FlatProjectionMapper,
     ) -> ScanInputBuilder {
+        let scanned_region = mapper.metadata().region_id.as_u64();
         ScanInputBuilder {
             input: ScanInput {
                 exact_num_rows: None,
@@ -1327,6 +1358,7 @@ impl ScanInput {
                 sequence_range: None,
                 read_row_sequence: false,
                 creator_slice_cursors: None,
+                piece_watermarks: Arc::new(PieceWatermarkAccumulator::new(scanned_region)),
                 compaction: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
@@ -2173,6 +2205,115 @@ impl ScanInput {
         self.mapper.metadata()
     }
 
+    /// Registers what this scan delivers, piece by piece, as one of `metrics_set`'s metrics.
+    ///
+    /// A scan that neither reads rows' physical sequences nor bound a terminal sequence states
+    /// nothing about its deliveries, so it registers no report at all.
+    pub(crate) fn register_piece_watermarks(&self, metrics_set: &ExecutionPlanMetricsSet) {
+        if !self.read_row_sequence && self.piece_watermarks.whole_domain_sequence().is_none() {
+            return;
+        }
+        self.piece_watermarks.register(metrics_set);
+    }
+
+    /// Records that `batch`, read from `file`, was delivered.
+    ///
+    /// The sequences it carries belong to the region that allocated the file's rows, and each row
+    /// is credited to the pieces the scan was **asked** to read of that region: the expression
+    /// that selects the row and the range its piece still owes. The report then mirrors the
+    /// request — one entry per piece the request named of a region whose file delivered rows,
+    /// carrying the greatest sequence that piece delivered, or the piece's own cursor when it
+    /// delivered nothing.
+    ///
+    /// A request that names no piece of a region reads it as one whole domain, which is what the
+    /// rows of that region are then reported as.
+    pub(crate) fn record_delivered_piece(
+        &self,
+        file: &FileHandle,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        if !self.read_row_sequence {
+            return Ok(());
+        }
+        let creator = file.meta_ref().region_id.as_u64();
+        let shards = self
+            .creator_slice_cursors
+            .as_ref()
+            .and_then(|cursors| cursors.get(&creator))
+            .filter(|shards| !shards.is_empty());
+        let Some(shards) = shards else {
+            let Some(seq) = delivered_sequence(batch) else {
+                return Ok(());
+            };
+            let partition_expr = self.holder_partition_identity()?;
+            self.piece_watermarks
+                .record(creator, partition_expr.as_deref(), seq);
+            return Ok(());
+        };
+
+        if shards.len() == 1 {
+            // One piece reads every row the file delivers, whichever region wrote it.
+            let Some(seq) = delivered_sequence(batch) else {
+                return Ok(());
+            };
+            self.piece_watermarks
+                .record(creator, shards[0].partition_expr.as_deref(), seq);
+            return Ok(());
+        }
+
+        self.record_delivered_shards(creator, shards, batch)
+    }
+
+    /// Reports the pieces of `creator` the request named, `batch` being the rows delivered from a
+    /// file of that region.
+    fn record_delivered_shards(
+        &self,
+        creator: u64,
+        shards: &[CursorShard],
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        let Some(sequence_column) = delivered_sequences(batch) else {
+            return Ok(());
+        };
+        let selecting = piece_expression_masks(shards, batch)?;
+        let owed = shards
+            .iter()
+            .map(|shard| shard.rows_owed().filter(sequence_column))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(ComputeArrowSnafu)?;
+
+        let mut delivered: Vec<Option<u64>> = vec![None; shards.len()];
+        for row in 0..batch.num_rows() {
+            // A row no piece expression selects has no piece of its own: it was delivered by the
+            // range the candidate pieces agree on, so every piece that still owes it takes it.
+            let attributed = selecting
+                .iter()
+                .any(|mask| mask.as_ref().is_none_or(|mask| mask.value(row)));
+            for (index, mask) in selecting.iter().enumerate() {
+                let selects = mask.as_ref().is_none_or(|mask| mask.value(row));
+                let takes_the_row = (selects || !attributed) && owed[index].value(row);
+                if !takes_the_row {
+                    continue;
+                }
+                let seq = sequence_column.value(row);
+                delivered[index] = Some(delivered[index].map_or(seq, |current| current.max(seq)));
+            }
+        }
+
+        for (index, shard) in shards.iter().enumerate() {
+            let seq_h = delivered[index].unwrap_or(shard.seq);
+            self.piece_watermarks
+                .record(creator, shard.partition_expr.as_deref(), seq_h);
+        }
+        Ok(())
+    }
+
+    /// This region's partition expression, in the identity form the report and the cursor shards
+    /// name it: the domain the region is held in, `None` for a whole domain.
+    fn holder_partition_identity(&self) -> Result<Option<String>> {
+        partition_identity(self.region_partition_expr.as_ref())
+    }
+
     /// Whether `file` was created by another region, i.e. its rows carry a number this region
     /// never allocated.
     pub(crate) fn is_foreign_file(&self, file: &FileHandle) -> bool {
@@ -2194,7 +2335,8 @@ impl ScanInput {
     /// file stays unbounded above instead.
     ///
     /// `None` means this scan has no cursor of the file's region (or is not a
-    /// physical-sequence read at all).
+    /// physical-sequence read at all). An own file of a region the map never named keeps the
+    /// scan's own bound instead ([`ScanInput::row_sequence_filter`]).
     pub(crate) fn creator_domain_sequence_range(
         &self,
         file: &FileHandle,
@@ -2271,9 +2413,12 @@ impl ScanInput {
     /// A file of **this** region whose region states no cursor keeps the scan's own `(C, H]`: its
     /// rows carry this region's numbers, and the selection proved the column holds them
     /// (`FileMeta::has_original_row_sequences`), so the bound applies without asking the
-    /// target-effective marker, which states nothing about the encoded bytes. For a file of
-    /// another region that bound is no answer — the holder's `(C, H]` states nothing about a
-    /// number another region allocated — so a file whose creator states no cursor fails closed.
+    /// target-effective marker, which states nothing about the encoded bytes. A region the cursor
+    /// map never named states no floor, so `C` is `0` there: every row it numbered itself is
+    /// still owed up to the snapshot, which is what a region the map has never seen owes. For a
+    /// file of another region that bound is no answer — the holder's `(C, H]` states nothing
+    /// about a number another region allocated — so a file whose creator states no cursor fails
+    /// closed.
     ///
     /// `Ok(None)` only when the scan is not a physical-sequence read.
     pub(crate) fn row_sequence_filter(&self, file: &FileHandle) -> Result<Option<SequenceRange>> {
@@ -2315,6 +2460,91 @@ impl ScanInput {
 
         pre_filter_mode(self.append_mode, self.merge_mode)
     }
+}
+
+/// `expr` in the identity form the report and the cursor shards name a piece by: `None` for a
+/// whole domain.
+///
+/// An expression this build cannot write back is an error rather than an absent domain: a
+/// delivered piece must never be reported as if its region were not partitioned.
+fn partition_identity(expr: Option<&PartitionExpr>) -> Result<Option<String>> {
+    expr.map(|expr| {
+        expr.as_json_str().context(InvalidPartitionExprSnafu {
+            expr: expr.to_string(),
+        })
+    })
+    .transpose()
+}
+
+/// The rows of `batch` each piece expression selects, in shard order: `None` for a piece that
+/// names no expression, which selects every row.
+fn piece_expression_masks(
+    shards: &[CursorShard],
+    batch: &RecordBatch,
+) -> Result<Vec<Option<BooleanBuffer>>> {
+    let mut masks = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let Some(identity) = shard.partition_expr.as_deref() else {
+            masks.push(None);
+            continue;
+        };
+        let expr = PartitionExpr::from_json_str(identity).context(InvalidPartitionExprSnafu {
+            expr: identity.to_string(),
+        })?;
+        // An identity that names no expression reads back as the whole domain, the way the reader
+        // collapses such a piece.
+        let Some(expr) = expr else {
+            masks.push(None);
+            continue;
+        };
+        masks.push(Some(selected_rows(&expr, batch)?));
+    }
+    Ok(masks)
+}
+
+/// The rows of `batch` that `expr` selects, a null result counting as unselected the way the
+/// reader's own piece filter counts it.
+fn selected_rows(expr: &PartitionExpr, batch: &RecordBatch) -> Result<BooleanBuffer> {
+    let physical_expr =
+        expr.try_as_physical_expr(&batch.schema())
+            .context(InvalidPartitionExprSnafu {
+                expr: expr.to_string(),
+            })?;
+    let selected = physical_expr
+        .evaluate(batch)
+        .context(EvalPartitionFilterSnafu)?
+        .into_array(batch.num_rows())
+        .context(EvalPartitionFilterSnafu)?;
+    let selected = selected
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .with_context(|| UnexpectedSnafu {
+            reason: format!("the piece expression {expr} does not select a boolean column"),
+        })?;
+    let mut mask = selected.values().clone();
+    if let Some(nulls) = selected.nulls() {
+        mask = mask.bitand(nulls.inner());
+    }
+    Ok(mask)
+}
+
+/// The `__sequence` column of a flat batch, one value per delivered row.
+///
+/// The internal columns trail the flat format, so the sequence column is the second to last one.
+fn delivered_sequences(batch: &RecordBatch) -> Option<&UInt64Array> {
+    let num_columns = batch.num_columns();
+    if num_columns < 2 || batch.num_rows() == 0 {
+        return None;
+    }
+    batch
+        .column(sequence_column_index(num_columns))
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+}
+
+/// The greatest `__sequence` a flat batch carries, if it carries the column.
+pub(crate) fn delivered_sequence(batch: &RecordBatch) -> Option<u64> {
+    delivered_sequences(batch).and_then(|sequences| sequences.values().iter().copied().max())
 }
 
 #[cfg(feature = "enterprise")]
@@ -2587,14 +2817,24 @@ pub(crate) fn exact_sequence_range(
         files.push(file.clone());
     }
 
+    // A physical-sequence read of a region the cursor map has never named states no floor of its
+    // own, yet every row it numbered itself is still owed: its own files are bounded from 0 up to
+    // the scan's own `H`, and the rows of a file it adopted are bounded by that file's creator.
+    let floor = match min {
+        Some(min) => Some(min),
+        None if physical_read => Some(0),
+        None => None,
+    };
     let sequence_range = match (
         request.exact_sequence_range,
-        min,
+        floor,
         version.options.preserve_row_sequence,
         request.memtable_max_sequence,
         files_allow_exact_range,
     ) {
-        (true, Some(min), true, Some(max), true) => Some(SequenceRange::GtLtEq { min, max }),
+        (true, Some(floor), true, Some(max), true) => {
+            Some(SequenceRange::GtLtEq { min: floor, max })
+        }
         _ => None,
     };
     Ok((files, sequence_range))

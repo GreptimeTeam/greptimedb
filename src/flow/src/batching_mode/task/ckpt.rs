@@ -97,7 +97,7 @@ impl BatchingTask {
         state.after_query_exec(elapsed, true);
         let checkpoint_mode = state.checkpoint_mode();
         if let (Some(participating_regions), Some(watermark_map)) =
-            (res.participating_regions(), res.region_watermark_map())
+            (res.participating_regions(), res.holder_watermark_map())
         {
             let participating_region_count = participating_regions.len();
             let watermark_count = watermark_map.len();

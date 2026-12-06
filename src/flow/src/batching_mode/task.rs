@@ -916,7 +916,7 @@ impl BatchingTask {
         let participating = metrics.participating_regions().context(UnexpectedSnafu {
             reason: "Recovery timestamp projection has no participating-region proof".to_string(),
         })?;
-        let high = metrics.region_watermark_map().context(UnexpectedSnafu {
+        let high = metrics.holder_watermark_map().context(UnexpectedSnafu {
             reason: "Recovery timestamp projection has no terminal watermark proof".to_string(),
         })?;
         if participating.len() != lower.len()
@@ -1497,7 +1497,7 @@ impl BatchingTask {
                 debug!(
                     "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}",
                     elapsed,
-                    res.region_watermark_map()
+                    res.holder_watermark_map()
                 );
                 METRIC_FLOW_ROWS
                     .with_label_values(&[format!("{}-out-batching", flow_id).as_str()])
