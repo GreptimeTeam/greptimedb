@@ -204,6 +204,7 @@ fn test_load_datanode_example_config() {
                     write_cache_ttl: Some(Duration::from_secs(60 * 60 * 8)),
                     scan_memory_limit: MemoryLimit::Percentage(25),
                     scan_memory_mode: mito2::config::ScanMemoryMode::Basic,
+                    experimental_metadata_aggr: true,
                     ..Default::default()
                 }),
                 RegionEngineConfig::File(FileEngineConfig {}),
@@ -445,6 +446,7 @@ fn test_load_standalone_example_config() {
                     write_cache_ttl: Some(Duration::from_secs(60 * 60 * 8)),
                     scan_memory_limit: MemoryLimit::Percentage(25),
                     scan_memory_mode: mito2::config::ScanMemoryMode::Basic,
+                    experimental_metadata_aggr: true,
                     ..Default::default()
                 }),
                 RegionEngineConfig::File(FileEngineConfig {}),
