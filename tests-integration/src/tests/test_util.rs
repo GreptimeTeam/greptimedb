@@ -569,15 +569,7 @@ pub fn prepare_path(p: &str) -> String {
     p.to_string()
 }
 
-/// Creates a temporary local-file test directory inside the standalone test sandbox.
-pub fn create_local_file_test_dir(prefix: &str) -> tempfile::TempDir {
-    let parent = find_workspace_path("target/local-file-tests");
-    std::fs::create_dir_all(&parent).unwrap();
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(parent)
-        .unwrap()
-}
+pub use crate::test_util::create_local_file_test_dir;
 
 /// Find the testing file resource under workspace root to be used in object store.
 pub fn find_testing_resource(path: &str) -> String {
