@@ -23,9 +23,9 @@ use api::v1::{OpType, SemanticType};
 use common_telemetry::error;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
-use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray};
+use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray, BooleanBufferBuilder};
 use datatypes::arrow::buffer::BooleanBuffer;
-use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::schema::Schema;
 use mito_codec::row_converter::PrimaryKeyCodec;
 use parquet::arrow::arrow_reader::RowSelection;
@@ -33,7 +33,7 @@ use parquet::file::metadata::ParquetMetaData;
 use snafu::{OptionExt, ResultExt};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{ColumnId, TimeSeriesRowSelector};
+use store_api::storage::{ColumnId, SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 
 use crate::cache::CacheStrategy;
@@ -43,10 +43,12 @@ use crate::error::{
 };
 use crate::read::compat::FlatCompatBatch;
 use crate::read::last_row::FlatRowGroupLastRowCachedReader;
+use crate::read::piece_cursor::agreed_piece_rows_or_refuse;
 use crate::read::prune::FlatPruneReader;
 use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
-    DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
+    DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, sequence_column_index,
+    time_index_column_index,
 };
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
@@ -355,10 +357,35 @@ impl PreFilterMode {
 
 /// Context for partition expression filtering.
 pub(crate) struct PartitionFilterContext {
-    pub(crate) region_partition_physical_expr: Arc<dyn PhysicalExpr>,
-    /// Schema containing only columns referenced by the partition expression.
+    /// Physical expression that selects the rows belonging to this region, or `None` when the
+    /// file states this region's own expression (every row of it belongs here).
+    pub(crate) region_partition_physical_expr: Option<Arc<dyn PhysicalExpr>>,
+    /// Schema containing only the columns referenced by the expressions of this context.
     /// This is used to build a minimal RecordBatch for partition filter evaluation.
     pub(crate) partition_schema: Arc<Schema>,
+    /// The piece cursors a physical-sequence read filters the file's rows with, compiled for
+    /// per-row evaluation.
+    ///
+    /// The pieces are slices of one region's value domain, so at most one of them selects a
+    /// given row, except a whole-domain piece ([`CreatorSliceFilter::filter`]), which selects
+    /// every row. Empty for every other read.
+    pub(crate) creator_slices: Vec<CreatorSliceFilter>,
+    /// The sequence range a row of this file takes when no piece expression selects it: the
+    /// range every candidate piece carries, or `None` when the candidates disagree.
+    ///
+    /// `None` makes the read fail on such a row instead of bounding it by the least advanced
+    /// cursor, which would deliver the rows a more advanced piece has already consumed.
+    pub(crate) fallback_range: Option<SequenceRange>,
+}
+
+/// One piece cursor of a file, compiled for per-row evaluation.
+pub(crate) struct CreatorSliceFilter {
+    /// Physical expression selecting the piece, or `None` for the region's whole value domain,
+    /// which selects every row of the file.
+    pub(crate) filter: Option<Arc<dyn PhysicalExpr>>,
+    /// The rows the piece still owes: `cursor < number <= until`, or `cursor < number` when
+    /// the piece states no upper bound.
+    pub(crate) range: SequenceRange,
 }
 
 /// Common fields for a range to read and filter batches.
@@ -429,8 +456,22 @@ impl RangeBase {
                 &partition_filter.partition_schema,
                 &mut tag_decode_state,
             )?;
-            let partition_mask = self.evaluate_partition_filter(&record_batch, partition_filter)?;
-            mask = mask.bitand(&partition_mask);
+            if let Some(region_partition_physical_expr) =
+                &partition_filter.region_partition_physical_expr
+            {
+                let partition_mask = self.evaluate_partition_filter(
+                    &record_batch,
+                    region_partition_physical_expr.as_ref(),
+                )?;
+                mask = mask.bitand(&partition_mask);
+            }
+            // Which rows of the file this read has already consumed: decided per row by the
+            // piece the row belongs to, not by one bound for the whole file.
+            if !partition_filter.creator_slices.is_empty() {
+                let sequence_mask =
+                    self.evaluate_creator_slices(&input, &record_batch, partition_filter, &mask)?;
+                mask = mask.bitand(&sequence_mask);
+            }
         }
 
         let num_selected = mask.count_set_bits();
@@ -658,10 +699,9 @@ impl RangeBase {
     fn evaluate_partition_filter(
         &self,
         record_batch: &RecordBatch,
-        partition_filter: &PartitionFilterContext,
+        physical_expr: &dyn PhysicalExpr,
     ) -> Result<BooleanBuffer> {
-        let columnar_value = partition_filter
-            .region_partition_physical_expr
+        let columnar_value = physical_expr
             .evaluate(record_batch)
             .context(EvalPartitionFilterSnafu)?;
         let array = columnar_value
@@ -682,6 +722,105 @@ impl RangeBase {
         }
 
         Ok(mask)
+    }
+
+    /// Computes the mask of rows this read still owes, resolved per row by the piece the row
+    /// belongs to.
+    ///
+    /// The pieces are slices of the file's region, so at most one of them selects a row: the
+    /// row is kept when its own sequence lies in that piece's range, which is why a file that
+    /// straddles several pieces delivers each row once, from the piece that row belongs to.
+    /// Bounding the whole file by one cursor cannot do that — the least advanced one
+    /// re-delivers the rows a more advanced piece has already consumed, the most advanced one
+    /// drops the rows a lagging piece still owes.
+    ///
+    /// A piece that names no expression ([`CreatorSliceFilter::filter`]) selects every row, so a
+    /// row two pieces select is kept while either still owes it under its own range.
+    ///
+    /// A row no piece expression selects has no piece to attribute it to, so it takes
+    /// [`PartitionFilterContext::fallback_range`], which exists only when every candidate
+    /// carries the same range. Otherwise the read fails rather than guessing.
+    ///
+    /// Only a row the read still delivers is attributed: `surviving` holds the rows the earlier
+    /// filters of `precise_filter_flat` kept, and a row they excluded — another region's row in
+    /// a shared file, say — has no piece here because this region's shard map says nothing about
+    /// it.
+    fn evaluate_creator_slices(
+        &self,
+        input: &RecordBatch,
+        record_batch: &RecordBatch,
+        partition_filter: &PartitionFilterContext,
+        surviving: &BooleanBuffer,
+    ) -> Result<BooleanBuffer> {
+        let num_rows = input.num_rows();
+        let slices = &partition_filter.creator_slices;
+        let sequence_column = input.column(sequence_column_index(input.num_columns()));
+
+        // Per piece, the rows whose own sequence lies in the range it owes.
+        let mut owed = Vec::with_capacity(slices.len());
+        for slice in slices {
+            owed.push(
+                slice
+                    .range
+                    .filter(sequence_column)
+                    .context(ComputeArrowSnafu)?,
+            );
+        }
+        // Per row, the piece whose expression selects it; `None` is a whole-domain piece, which
+        // selects every row.
+        let mut selected = Vec::with_capacity(slices.len());
+        for slice in slices {
+            selected.push(
+                slice
+                    .filter
+                    .as_ref()
+                    .map(|filter| self.evaluate_partition_filter(record_batch, filter.as_ref()))
+                    .transpose()?,
+            );
+        }
+        let fallback = match &partition_filter.fallback_range {
+            Some(range) => Some(range.filter(sequence_column).context(ComputeArrowSnafu)?),
+            None => None,
+        };
+
+        let mut kept = BooleanBufferBuilder::new(num_rows);
+        for row in 0..num_rows {
+            if !surviving.value(row) {
+                kept.append(false);
+                continue;
+            }
+            // The pieces are disjoint, so at most one expression selects a row, and a whole-domain
+            // piece selects every row. If more than one selects it, a piece that still owes the
+            // row is enough: one piece's range never widens another's.
+            let mut attributed = false;
+            let mut keep = false;
+            for (index, mask) in selected.iter().enumerate() {
+                if mask.as_ref().is_none_or(|mask| mask.value(row)) {
+                    attributed = true;
+                    keep |= owed[index].value(row);
+                }
+            }
+            if !attributed {
+                keep = match &fallback {
+                    Some(fallback) => fallback.value(row),
+                    None => {
+                        // The reader states no fallback exactly while the candidates disagree,
+                        // which the refusal proves.
+                        let region_id = self.read_format.metadata().region_id;
+                        agreed_piece_rows_or_refuse(
+                            region_id,
+                            &format!("a file of region {region_id}"),
+                            slices,
+                            &format!("row {} of {} matches no candidate piece", row + 1, num_rows),
+                        )?;
+                        false
+                    }
+                };
+            }
+            kept.append(keep);
+        }
+
+        Ok(kept.finish())
     }
 
     /// Projects the input `RecordBatch` to match the given schema.
@@ -742,6 +881,17 @@ impl RangeBase {
             .fail();
         }
 
+        if columns.is_empty() {
+            // A context carrying only whole-domain piece cursors references no column, so there is
+            // nothing to project: the row count has to be stated instead.
+            return RecordBatch::try_new_with_options(
+                arrow_schema.clone(),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(input.num_rows())),
+            )
+            .context(NewRecordBatchSnafu);
+        }
+
         RecordBatch::try_new(arrow_schema.clone(), columns).context(NewRecordBatchSnafu)
     }
 }
@@ -758,9 +908,11 @@ mod tests {
         new_record_batch_with_custom_sequence, sst_region_metadata,
         sst_region_metadata_with_encoding,
     };
+    use api::v1::OpType;
     use datafusion_expr::{col, lit};
     use datatypes::arrow::array::{
-        BinaryDictionaryBuilder, TimestampMillisecondArray, UInt8Array, UInt64Array,
+        BinaryDictionaryBuilder, StringDictionaryBuilder, TimestampMillisecondArray, UInt8Array,
+        UInt64Array,
     };
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::prelude::ConcreteDataType;
@@ -939,7 +1091,9 @@ mod tests {
                 pre_filter_mode: PreFilterMode::All,
                 partition_filter: Some(PartitionFilterContext {
                     partition_schema: partition_schema.clone(),
-                    region_partition_physical_expr: partition_expr.clone(),
+                    region_partition_physical_expr: Some(partition_expr.clone()),
+                    creator_slices: Vec::new(),
+                    fallback_range: None,
                 }),
             };
             for (skip_fields, skip_tags, expected) in [
@@ -1029,11 +1183,15 @@ mod tests {
                 true,
             )]));
             base.partition_filter = Some(PartitionFilterContext {
-                region_partition_physical_expr: partition_col("tag_0")
-                    .eq(Value::String("".into()))
-                    .try_as_physical_expr(schema.arrow_schema())
-                    .unwrap(),
+                region_partition_physical_expr: Some(
+                    partition_col("tag_0")
+                        .eq(Value::String("".into()))
+                        .try_as_physical_expr(schema.arrow_schema())
+                        .unwrap(),
+                ),
                 partition_schema: schema.clone(),
+                creator_slices: Vec::new(),
+                fallback_range: None,
             });
             let temporary = base
                 .project_record_batch_for_pruning_flat(&batch, &schema, &mut TagDecodeState::new())
@@ -1046,6 +1204,108 @@ mod tests {
                 .unwrap();
             assert_eq!(filtered, batch.slice(1, 1));
         }
+    }
+
+    /// A flat batch of `(tag_0, sequence)` rows, encoded the way a file states the numbers its
+    /// allocating region assigned.
+    fn piece_batch(rows: &[(&str, u64)]) -> RecordBatch {
+        let metadata = Arc::new(sst_region_metadata());
+        let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let mut tag_0 = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut tag_1 = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut pk = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let mut field = Vec::with_capacity(rows.len());
+        let mut ts = Vec::with_capacity(rows.len());
+        let mut sequences = Vec::with_capacity(rows.len());
+        let mut op_types = Vec::with_capacity(rows.len());
+        for (index, (tag, sequence)) in rows.iter().enumerate() {
+            tag_0.append_value(tag);
+            tag_1.append_value(tag);
+            pk.append(crate::test_util::sst_util::new_primary_key(&[tag, tag]))
+                .unwrap();
+            field.push(index as u64);
+            ts.push(index as i64);
+            sequences.push(*sequence);
+            op_types.push(OpType::Put as u8);
+        }
+
+        RecordBatch::try_new(
+            flat_schema,
+            vec![
+                Arc::new(tag_0.finish()),
+                Arc::new(tag_1.finish()),
+                Arc::new(UInt64Array::from(field)),
+                Arc::new(TimestampMillisecondArray::from(ts)),
+                Arc::new(pk.finish()),
+                Arc::new(UInt64Array::from(sequences)),
+                Arc::new(UInt8Array::from(op_types)),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A shared file holds the rows of several regions' value domains, and the region filter is
+    /// what excludes the rows of the others. Those rows carry no cursor of this region's shard
+    /// map, so attributing them would refuse a read whose own rows are all attributable.
+    ///
+    /// The pieces `[0, 3)` and `[3, 5)` are cursors 0 and 1 of the region that allocated the file's
+    /// numbers, which owns the series `1` and `4` but not the series `7`.
+    #[test]
+    fn test_precise_filter_flat_attributes_only_the_rows_the_filters_keep() {
+        // The series `1`, `4` and `7`, numbered 1..3 by their creator.
+        let batch = piece_batch(&[("1", 1), ("4", 2), ("7", 3)]);
+
+        let batch_schema = batch.schema();
+        let tag_field = batch_schema.field(0);
+        let partition_schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "tag_0".to_string(),
+            ConcreteDataType::from_arrow_type(tag_field.data_type()),
+            tag_field.is_nullable(),
+        )]));
+        let piece = |lo: &str, hi: &str, seq: u64| CreatorSliceFilter {
+            filter: Some(
+                partition_col("tag_0")
+                    .gt_eq(Value::String(lo.into()))
+                    .and(partition_col("tag_0").lt(Value::String(hi.into())))
+                    .try_as_physical_expr(partition_schema.arrow_schema())
+                    .unwrap(),
+            ),
+            range: SequenceRange::Gt { min: seq },
+        };
+        let base = |owned_until: &str| {
+            let mut base = new_test_range_base(vec![]);
+            base.partition_filter = Some(PartitionFilterContext {
+                region_partition_physical_expr: Some(
+                    partition_col("tag_0")
+                        .gt_eq(Value::String("0".into()))
+                        .and(partition_col("tag_0").lt(Value::String(owned_until.into())))
+                        .try_as_physical_expr(partition_schema.arrow_schema())
+                        .unwrap(),
+                ),
+                partition_schema: partition_schema.clone(),
+                creator_slices: vec![piece("0", "3", 0), piece("3", "5", 1)],
+                fallback_range: None,
+            });
+            base
+        };
+
+        // The region owns the series `1` and `4`: the row of series `7` is excluded before
+        // anything attributes it to a piece, so the read keeps the two rows it owes.
+        let filtered = base("5")
+            .precise_filter_flat(batch.clone(), false, false)
+            .unwrap()
+            .expect("the rows of the region's own domain are delivered");
+        assert_eq!(2, filtered.num_rows());
+
+        // A region window that owns the series `7` as well leaves its row unattributed, and the
+        // candidates disagree on the rows they owe, so the read refuses instead of delivering it.
+        let err = base("9")
+            .precise_filter_flat(batch, false, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::SequenceRangeUnsupported { .. }),
+            "a row inside the region window that no piece selects must fail the read: {err}"
+        );
     }
 
     #[test]
@@ -1095,10 +1355,14 @@ mod tests {
             .gt_eq(Value::String("a".into()))
             .and(partition_col("tag_0").lt(Value::String("c".into())));
         base.partition_filter = Some(PartitionFilterContext {
-            region_partition_physical_expr: partition_expr
-                .try_as_physical_expr(partition_schema.arrow_schema())
-                .unwrap(),
+            region_partition_physical_expr: Some(
+                partition_expr
+                    .try_as_physical_expr(partition_schema.arrow_schema())
+                    .unwrap(),
+            ),
             partition_schema,
+            creator_slices: Vec::new(),
+            fallback_range: None,
         });
 
         let filtered = base
