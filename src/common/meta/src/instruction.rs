@@ -182,6 +182,12 @@ pub struct DowngradeRegionReply {
     /// both are upgraded. Omitted from the serialized form when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_skip_wal_writes: bool,
+    /// Whether this downgrade's change to DowngradingLeader ended in an invalid transition or an
+    /// error, so the engine did not confirm that the region stopped accepting writes. A datanode
+    /// that predates the field never sets it, and a metasrv that predates it ignores it. Omitted
+    /// from the serialized form when false.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub may_accept_writes: bool,
 }
 
 impl Display for DowngradeRegionReply {
@@ -1739,6 +1745,7 @@ mod tests {
                 exists: true,
                 error: None,
                 has_skip_wal_writes: false,
+                may_accept_writes: false,
             }),
         );
 
@@ -1763,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn test_has_skip_wal_writes_wire() {
+    fn test_downgrade_region_reply_flags_wire() {
         // A generated encoding in the layout before the field (see the fixture's README), not a
         // capture from a release.
         let legacy: &[u8] = include_bytes!(
@@ -1773,9 +1780,11 @@ mod tests {
         assert_eq!(serde_json::to_vec(&reply).unwrap(), legacy);
         let replies = reply.expect_downgrade_regions_reply();
         assert!(!replies[0].has_skip_wal_writes);
+        assert!(!replies[0].may_accept_writes);
 
         let flagged = DowngradeRegionReply {
             has_skip_wal_writes: true,
+            may_accept_writes: true,
             ..replies[0].clone()
         };
         let encoded = serde_json::to_value(&flagged).unwrap();
@@ -1783,6 +1792,7 @@ mod tests {
             encoded["has_skip_wal_writes"],
             serde_json::Value::Bool(true)
         );
+        assert_eq!(encoded["may_accept_writes"], serde_json::Value::Bool(true));
         #[allow(dead_code)]
         #[derive(Deserialize)]
         struct LegacyDowngradeRegionReply {
@@ -1908,6 +1918,7 @@ mod tests {
                 exists: true,
                 error: None,
                 has_skip_wal_writes: false,
+                may_accept_writes: false,
             }),
         );
         assert_eq!(downgrade_region_instruction_reply, downgrade_region_reply);
