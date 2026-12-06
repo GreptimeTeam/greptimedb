@@ -239,7 +239,7 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    fn is_parquet(&self) -> bool {
+    pub(crate) fn is_parquet(&self) -> bool {
         matches!(self, Self::Parquet)
     }
 }
@@ -353,8 +353,9 @@ pub struct NarthexSeriesIndexMeta {
 ///
 /// A statement about the encoded bytes, not a read guarantee. Absence means
 /// unproved, never "not original": a missing value states nothing.
-/// `FileMeta::has_original_row_sequences` is the predicate for [`Self::Original`],
-/// and [`FileMeta::preserve_row_sequence`] is the unrelated target-effective marker.
+/// `FileMeta::physical_row_sequence_proof` returns the statement this file carries,
+/// `FileMeta::has_original_row_sequences` is the predicate for [`Self::Original`], and
+/// [`FileMeta::preserve_row_sequence`] is the unrelated target-effective marker.
 ///
 /// The statement is metadata of the file that carries it: admission keeps it for an object
 /// the region already shows, and an external caller states nothing about an unseen object,
@@ -372,6 +373,13 @@ pub enum RowSequenceProvenance {
         /// Highest physical number a writer may have substituted.
         cut: SequenceNumber,
     },
+}
+
+impl RowSequenceProvenance {
+    /// States that the file's bytes substitute no number above `cut`.
+    pub(crate) fn substituted_up_to(cut: SequenceNumber) -> Self {
+        Self::SubstitutedUpTo { cut }
+    }
 }
 
 /// Metadata of a SST file.
@@ -745,6 +753,18 @@ impl FileMeta {
         }
     }
 
+    /// Returns the row-sequence statement this file carries about its own encoded bytes.
+    ///
+    /// `None` unless the producer stated one and the encoding has a `__sequence` column to
+    /// describe. It is not [`Self::preserve_row_sequence`] and must not be derived from the
+    /// target barrier, dedup markers, or footer statistics.
+    pub(crate) fn physical_row_sequence_proof(&self) -> Option<RowSequenceProvenance> {
+        self.format
+            .is_parquet()
+            .then_some(self.row_sequence_provenance)
+            .flatten()
+    }
+
     /// Returns whether this file's encoded rows carry the sequence numbers its own
     /// region's allocator assigned to them.
     ///
@@ -927,6 +947,46 @@ pub(crate) fn known_max_input_sequence<'a>(
         max = Some(max.map_or(sequence, |current| current.max(sequence)));
     }
     max
+}
+
+/// The bound at or below which a row of `input` may carry a number a substitution produced, when
+/// the rows are written into `target_region_id`'s sequence domain; `None` when no row of it can.
+///
+/// The statement is per input file, not per row: a merge either keeps every number an input
+/// carries or replaces a whole file's column with that file's admission barrier, so one bound
+/// covers every row the input contributes. A writer stamps it on every object it writes, which is
+/// what lets a later exact read refuse the object instead of guessing which of its rows a cursor
+/// already consumed.
+pub(crate) fn input_substitution_bound(
+    input: &FileMeta,
+    target_region_id: RegionId,
+) -> Option<SequenceNumber> {
+    // A row of another region is written with the barrier the file was admitted at, whatever
+    // numbers its own bytes carry, so the barrier is the bound that covers it.
+    if input.region_id != target_region_id {
+        return input.sequence.map(|sequence| sequence.get());
+    }
+    match input.physical_row_sequence_proof() {
+        // Numbers at or below the cut the file inherited may be substitution values.
+        Some(RowSequenceProvenance::SubstitutedUpTo { cut }) => Some(cut),
+        // A proven or unproved local file adds no substituted number of its own: an unproved one
+        // leaves the whole output unproved under A's rule, and a proven one keeps its numbers.
+        _ => None,
+    }
+}
+
+/// Folds one input's bound into the bound the object already carries.
+///
+/// `0` is the widest bound and not the least one, so it absorbs every other bound whatever the
+/// order of the inputs.
+pub(crate) fn fold_input_bound(
+    bound: Option<SequenceNumber>,
+    at: SequenceNumber,
+) -> SequenceNumber {
+    if at == 0 || bound == Some(0) {
+        return 0;
+    }
+    bound.map_or(at, |current| current.max(at))
 }
 
 impl FileHandle {
@@ -2366,5 +2426,46 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+    }
+
+    /// The substitution bound survives the wire form including the zero sentinel, and a
+    /// non-Parquet encoding never states it.
+    #[test]
+    fn test_file_meta_substituted_up_to_cut_and_format() {
+        let region_id = RegionId::from_u64(4294967297);
+        let file_id = FileId::from_str("4b220a70-2b03-4641-9687-b65d94641208").unwrap();
+        for cut in [0, 7] {
+            let substituted = FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::substituted_up_to(cut)),
+                ..Default::default()
+            };
+            // A bound never passes for the affirmative statement, whatever its cut is.
+            assert!(!substituted.has_original_row_sequences());
+            assert_eq!(
+                Some(RowSequenceProvenance::SubstitutedUpTo { cut }),
+                substituted.physical_row_sequence_proof()
+            );
+
+            let value = serde_json::to_value(&substituted).unwrap();
+            assert_eq!(
+                serde_json::json!({"substituted_up_to": {"cut": cut}}),
+                value["row_sequence_provenance"]
+            );
+            assert_eq!(
+                substituted,
+                serde_json::from_value::<FileMeta>(value).unwrap()
+            );
+
+            let non_parquet = FileMeta {
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    parts: Default::default(),
+                })),
+                ..substituted.clone()
+            };
+            assert_eq!(None, non_parquet.physical_row_sequence_proof());
+            assert!(!non_parquet.has_original_row_sequences());
+        }
     }
 }
