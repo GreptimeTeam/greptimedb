@@ -38,10 +38,11 @@ pub struct Admission {
 /// A published record plus the charges and observer owned by its caller.
 ///
 /// Dropping this value releases its payload charge, but it does not settle the
-/// completion entry. If the completion handle was taken, it keeps the
-/// completion entry and the record slot alive, so both charges stay accounted
-/// until this value and that handle are released; otherwise dropping this value
-/// releases both charges.
+/// completion entry. Settlement releases the retained record and payload
+/// charge before publishing the terminal completion state. If a completion
+/// handle was taken, that handle keeps the completion entry and record-slot
+/// charge alive after this value is dropped. Otherwise, dropping this value
+/// releases the remaining completion and record-slot charges.
 ///
 /// Settlement is the queue owner's responsibility through this value and is
 /// not transferred with the handle. If the handle was taken, dropping this
@@ -221,11 +222,21 @@ impl AdmittedRecord {
         self.completion.take()
     }
 
-    /// Settles once, notifies waiters, releases the payload charge, and drops the
-    /// record (including its retained request and sidecar). If
-    /// [`Self::take_completion`] moved the handle out, the handle keeps the
-    /// remaining references, so both charges stay accounted until it is
-    /// dropped; otherwise both charges are released here.
+    /// Settles once, releasing the record and its payload charge before publishing
+    /// the terminal completion state.
+    ///
+    /// The record is dropped before its [`RecordCharge`](crate::write_queue::record::RecordCharge)
+    /// so its request and sidecar references are released before shared charges.
+    /// The per-record payload [`ChargeGuard`] is also dropped before publication.
+    /// Shared allocations remain charged while other records retain them.
+    ///
+    /// The completion entry retains its completion charge until its last
+    /// reference is dropped. The record-slot charge is shared by the admitted
+    /// record and its completion handle, so a retained handle keeps it charged
+    /// after settlement.
+    ///
+    /// The record and payload charge are released even if settlement returns
+    /// [`CompletionError::AlreadySettled`] or [`CompletionError::Poisoned`].
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     /// The `Result` is defensive under the current publication contract: the
@@ -233,25 +244,32 @@ impl AdmittedRecord {
     /// path that mutates a published record must preserve a single terminal
     /// completion outcome.
     pub fn settle(self, settlement: FinalSettlement) -> Result<(), CompletionError> {
-        let mut this = self;
-        this.entry.settle(settlement)?;
-        let charge = this.record.take_charge();
-
         let AdmittedRecord {
-            record,
-            entry: _,
+            mut record,
+            entry,
             record_slot,
             payload,
             completion,
-        } = this;
-        // Shared charges may cover memory still referenced by the record's
-        // request or sidecar, so they are released after the record is
-        // dropped.
+        } = self;
+
+        // Release the settled record's payload ownership before publishing the
+        // settlement: a waiter woken by `entry.settle` must not observe this
+        // record's payload ownership or payload charge as retained.
+        let charge = record.take_charge();
         drop(record);
+        // Shared charges may cover memory still referenced by the record's
+        // request or sidecar, so they are released after the record is dropped.
         drop(charge);
         drop(payload);
+
+        entry.settle(settlement)?;
+
+        // Completion and record-slot charges retain their separate ownership:
+        // the entry owns the completion charge, while the record-slot charge is
+        // shared with any retained completion handle.
         drop(record_slot);
         drop(completion);
+        drop(entry);
 
         Ok(())
     }

@@ -14,7 +14,7 @@
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,6 +52,38 @@ struct CountingWaker(AtomicBool);
 impl Wake for CountingWaker {
     fn wake(self: Arc<Self>) {
         self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Records the ledger's retained state from inside a completion wake-up.
+///
+/// `Notify::notify_waiters` invokes registered wakers before it returns, so
+/// this records ledger accounting during settlement notification.
+struct LedgerObservingWaker {
+    ledger: MemoryLedger,
+    observed: Mutex<Option<(u64, u64)>>,
+}
+
+impl LedgerObservingWaker {
+    fn observation(&self) -> Option<(u64, u64)> {
+        *self
+            .observed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl Wake for LedgerObservingWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let observation = (self.ledger.retained_bytes(), self.ledger.retained_records());
+        *self
+            .observed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(observation);
     }
 }
 
@@ -1118,6 +1150,48 @@ fn test_settle_releases_charges_with_attached_handle() {
     assert_eq!(ledger.retained_records(), 1);
 
     admitted.settle(FinalSettlement::Applied).unwrap();
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[tokio::test]
+async fn test_settle_releases_payload_charge_before_publishing_completion() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+    let mut admitted = admission.publish(record(0)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+
+    assert_eq!(ledger.retained_bytes(), expected_record_bytes(0));
+    assert_eq!(ledger.retained_records(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut wait = Box::pin(completion.wait(deadline));
+    let observer = Arc::new(LedgerObservingWaker {
+        ledger: ledger.clone(),
+        observed: Mutex::new(None),
+    });
+    let waker = Waker::from(Arc::clone(&observer));
+    let mut context = Context::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(observer.observation(), None);
+
+    admitted.settle(FinalSettlement::Applied).unwrap();
+
+    // The waker runs synchronously inside settlement, before `settle` returns,
+    // so this is the state a notified waiter can observe: the payload charge is
+    // already released while completion-entry and record-slot accounting remains.
+    assert_eq!(observer.observation(), Some((TEST_COMPLETION_OVERHEAD, 1)));
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    assert_eq!(ledger.retained_records(), 1);
+
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(CompletionWait::Applied)
+    );
+    drop(wait);
+
+    // The final observer releases the remaining completion-entry and record-slot charges.
+    drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }

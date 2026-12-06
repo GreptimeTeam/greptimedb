@@ -59,6 +59,9 @@ pub enum CompletionWait {
 /// Settlement is published once by the queue owner; a handle only observes it.
 /// It never cancels or settles the record. The handle is not `Clone`: multiple
 /// concurrent waiters share one handle by reference, or through an `Arc`.
+///
+/// The handle retains the completion entry and a shared reference to the
+/// record-slot charge. It does not retain the record or its payload charge.
 pub struct CompletionHandle {
     entry: Arc<CompletionEntry>,
     /// Keeps the record slot charged until the handle is dropped.
@@ -68,9 +71,10 @@ pub struct CompletionHandle {
 /// The completion state shared by the queue owner and every observer of one
 /// record.
 ///
-/// Settlement is published once; waiters only observe it. The entry holds the
-/// completion charge, released with the last reference to the entry; the
-/// record-slot charge is shared with [`CompletionHandle`].
+/// Settlement is published once; waiters only observe it. The queue owner
+/// publishes it after dropping the settled record and releasing its payload
+/// charge. The entry owns the completion charge, while the record-slot charge
+/// is shared by the admitted record and [`CompletionHandle`].
 pub(crate) struct CompletionEntry {
     state: Mutex<Option<CompletionState>>,
     notify: Notify,

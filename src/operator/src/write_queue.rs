@@ -18,6 +18,9 @@
 //! state needed to replay it. [`Admission::publish`] charges the retained
 //! footprint against a [`MemoryLedger`] before the record becomes eligible for
 //! replay, and each charge is released when its last holder drops it.
+//! Settlement releases the settled record's payload ownership and payload
+//! charge before the terminal completion state becomes observable, so a
+//! notified observer never sees that record's payload as retained.
 //!
 //! A poisoned mutex means a previous holder panicked while mutating the guarded
 //! state. Ordinary queue paths fail closed instead of reading or mutating that
