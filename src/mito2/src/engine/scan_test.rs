@@ -287,6 +287,166 @@ async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
     Ok(())
 }
 
+/// Releases before gRPC types were checked read a decimal precision with `as u8`, so a column of
+/// `Decimal(266, 2)` was taken for the region's `Decimal(10, 2)` and the put reached the WAL.
+const PRE_CHECK_TRUNCATED_PRECISION: i32 = 266;
+
+/// A WAL entry that an older release accepted with a decimal type extension it truncated
+/// replays after the upgrade, on the dense and the sparse path, and keeps its value.
+#[tokio::test]
+async fn test_replay_wal_entry_with_truncated_decimal_type() -> WhateverResult<()> {
+    replay_wal_entry_with_truncated_decimal_type(false).await?;
+    replay_wal_entry_with_truncated_decimal_type(true).await
+}
+
+async fn replay_wal_entry_with_truncated_decimal_type(is_sparse: bool) -> WhateverResult<()> {
+    use api::v1::column_data_type_extension::TypeExt;
+    use api::v1::{
+        ColumnDataTypeExtension, DecimalTypeExtension, Mutation, OpType, Row, Value, WalEntry,
+    };
+    use datatypes::arrow::datatypes::Decimal128Type;
+    use store_api::logstore::provider::Provider;
+
+    use crate::test_util::LogStoreImpl;
+    use crate::wal::Wal;
+
+    const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+    const UNSCALED_VALUE: i64 = 12345;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    let mut request = if is_sparse {
+        sparse_metric_create_request("flat")
+    } else {
+        CreateRequestBuilder::new().tag_num(1).field_num(1).build()
+    };
+    let field = request
+        .column_metadatas
+        .iter_mut()
+        .find(|c| c.semantic_type == SemanticType::Field)
+        .unwrap();
+    field.column_schema = ColumnSchema::new(
+        field.column_schema.name.clone(),
+        ConcreteDataType::decimal128_datatype(10, 2),
+        true,
+    );
+    let field = field.column_schema.name.clone();
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+
+    let (key_column, key_value, write_hint) = if is_sparse {
+        let metadata = engine.get_region(region_id).unwrap().metadata();
+        (
+            api::v1::ColumnSchema {
+                column_name: PRIMARY_KEY_COLUMN_NAME.into(),
+                datatype: ColumnDataType::Binary as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            },
+            ValueData::BinaryValue(new_sparse_primary_key(&["api"], &metadata, 42, 7)),
+            Some(WriteHint {
+                primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
+            }),
+        )
+    } else {
+        (
+            api::v1::ColumnSchema {
+                column_name: "tag_0".into(),
+                datatype: ColumnDataType::String as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            },
+            ValueData::StringValue("a".into()),
+            None,
+        )
+    };
+    let schema = vec![
+        key_column,
+        api::v1::ColumnSchema {
+            column_name: "ts".into(),
+            datatype: ColumnDataType::TimestampMillisecond as i32,
+            semantic_type: SemanticType::Timestamp as i32,
+            ..Default::default()
+        },
+        api::v1::ColumnSchema {
+            column_name: field.clone(),
+            datatype: ColumnDataType::Decimal128 as i32,
+            semantic_type: SemanticType::Field as i32,
+            datatype_extension: Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::DecimalType(DecimalTypeExtension {
+                    precision: PRE_CHECK_TRUNCATED_PRECISION,
+                    scale: 2,
+                })),
+            }),
+            ..Default::default()
+        },
+    ];
+    let values = [
+        key_value,
+        ValueData::TimestampMillisecondValue(1000),
+        ValueData::Decimal128Value(api::v1::Decimal128 {
+            hi: 0,
+            lo: UNSCALED_VALUE,
+        }),
+    ]
+    .into_iter()
+    .map(|value| Value {
+        value_data: Some(value),
+    })
+    .collect();
+    let entry = WalEntry {
+        mutations: vec![Mutation {
+            op_type: OpType::Put as i32,
+            sequence: 1,
+            rows: Some(Rows {
+                schema,
+                rows: vec![Row { values }],
+            }),
+            write_hint,
+        }],
+        bulk_entries: vec![],
+    };
+    let LogStoreImpl::RaftEngine(log_store) = env.get_log_store().unwrap() else {
+        unreachable!()
+    };
+    let wal = Wal::new(log_store);
+    let mut writer = wal.writer();
+    writer.add_entry(
+        region_id,
+        1,
+        &entry,
+        &Provider::raft_engine_provider(region_id.as_u64()),
+    )?;
+    writer.write_to_wal().await?;
+
+    tokio::time::timeout(
+        REPLAY_TIMEOUT,
+        reopen_region(&engine, region_id, table_dir, true, options),
+    )
+    .await
+    .expect("WAL replay must open the region");
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await?,
+    )
+    .await?;
+    let decimals: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column_by_name(&field).unwrap();
+            assert_eq!(&DataType::Decimal128(10, 2), column.data_type());
+            column.as_primitive::<Decimal128Type>().values().to_vec()
+        })
+        .collect();
+    assert_eq!(vec![i128::from(UNSCALED_VALUE)], decimals, "sparse: {is_sparse}");
+    Ok(())
+}
+
 /// The bulk path refuses an oversized native histogram sample before its WAL entry or memtable
 /// write, while a sample that fits takes the same path to the memtable and a flushed file.
 #[tokio::test]
