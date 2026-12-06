@@ -462,14 +462,9 @@ mod tests {
             map_mysql_column_type(&MySqlColumnType::new("text")).unwrap(),
             ConcreteDataType::string_datatype()
         );
-        assert_eq!(
-            map_mysql_column_type(&MySqlColumnType::new("enum")).unwrap(),
-            ConcreteDataType::string_datatype()
-        );
-        assert_eq!(
-            map_mysql_column_type(&MySqlColumnType::new("set")).unwrap(),
-            ConcreteDataType::string_datatype()
-        );
+        // ENUM and SET are intentionally unsupported.
+        assert!(map_mysql_column_type(&MySqlColumnType::new("enum")).is_err());
+        assert!(map_mysql_column_type(&MySqlColumnType::new("set")).is_err());
         assert_eq!(
             map_mysql_column_type(&MySqlColumnType::new("blob")).unwrap(),
             ConcreteDataType::binary_datatype()
