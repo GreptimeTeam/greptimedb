@@ -167,6 +167,7 @@ impl TestEnv {
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
             self.selector.clone(),
+            None,
             persistent_ctx,
         )
     }
@@ -193,6 +194,7 @@ impl TestEnv {
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
             self.selector.clone(),
+            None,
         )
     }
 

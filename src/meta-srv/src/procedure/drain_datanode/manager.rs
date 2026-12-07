@@ -17,6 +17,7 @@ use std::collections::hash_map::Entry;
 use std::sync::{Arc, RwLock};
 
 use common_meta::DatanodeId;
+use common_meta::affinity::AffinityResolverRef;
 use common_meta::key::TableMetadataManagerRef;
 use common_procedure::{ProcedureContext, ProcedureId, ProcedureManagerRef, ProcedureWithId};
 use common_telemetry::info;
@@ -97,6 +98,7 @@ pub struct DrainDatanodeManager {
     region_migration_manager: RegionMigrationManagerRef,
     selector_ctx: SelectorContext,
     selector: SelectorRef,
+    affinity_resolver: Option<AffinityResolverRef>,
 
     tracker: DrainDatanodeProcedureTracker,
     /// Serializes submissions with restoring scheduling, including their KV operations.
@@ -112,6 +114,7 @@ impl DrainDatanodeManager {
         region_migration_manager: RegionMigrationManagerRef,
         selector_ctx: SelectorContext,
         selector: SelectorRef,
+        affinity_resolver: Option<AffinityResolverRef>,
     ) -> Self {
         Self {
             procedure_manager,
@@ -120,6 +123,7 @@ impl DrainDatanodeManager {
             region_migration_manager,
             selector_ctx,
             selector,
+            affinity_resolver,
 
             tracker: DrainDatanodeProcedureTracker::default(),
             admission: Mutex::new(()),
@@ -134,6 +138,7 @@ impl DrainDatanodeManager {
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
             self.selector.clone(),
+            self.affinity_resolver.clone(),
             persistent_ctx,
         )
     }
@@ -237,6 +242,7 @@ impl DrainDatanodeManager {
         let region_migration_manager = self.region_migration_manager.clone();
         let selector_ctx = self.selector_ctx.clone();
         let selector = self.selector.clone();
+        let affinity_resolver = self.affinity_resolver.clone();
         let tracker = self.tracker.clone();
         self.procedure_manager
             .register_loader(
@@ -247,6 +253,7 @@ impl DrainDatanodeManager {
                     let region_migration_manager = region_migration_manager.clone();
                     let selector_ctx = selector_ctx.clone();
                     let selector = selector.clone();
+                    let affinity_resolver = affinity_resolver.clone();
                     let factory = move |persistent_ctx| {
                         DrainDatanodeContext::new(
                             table_metadata_manager,
@@ -254,6 +261,7 @@ impl DrainDatanodeManager {
                             region_migration_manager,
                             selector_ctx,
                             selector,
+                            affinity_resolver,
                             persistent_ctx,
                         )
                     };
@@ -492,6 +500,7 @@ mod tests {
             env.region_migration_manager.clone(),
             env.selector_ctx.clone(),
             env.selector.clone(),
+            None,
         );
         manager.try_start().unwrap();
         let start = tokio::spawn({
@@ -666,6 +675,7 @@ mod tests {
             env.region_migration_manager.clone(),
             env.selector_ctx.clone(),
             env.selector.clone(),
+            None,
         );
         assert!(matches!(
             manager.submit_procedure(Default::default(), task()).await,

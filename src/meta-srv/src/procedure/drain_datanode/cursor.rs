@@ -26,9 +26,7 @@ use crate::procedure::drain_datanode::drain_datanode_end::DrainDatanodeEnd;
 use crate::procedure::drain_datanode::utils::batch_aggregator::BatchAggregator;
 use crate::procedure::drain_datanode::{Context, MAX_RESCAN_ROUNDS, State, utils};
 use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
-use crate::procedure::region_migration::manager::{
-    RegionMigrationProcedureTask, RegionMigrationTriggerReason,
-};
+use crate::procedure::region_migration::manager::RegionMigrationTriggerReason;
 use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 
 /// Buffers a multiple of the round budget to gather same-topic regions while bounding memory.
@@ -107,10 +105,11 @@ impl DrainDatanodeCursor {
 
     /// Fills this round's region budget, retaining partial work on retryable errors.
     async fn prepare_batches(&mut self, ctx: &mut Context) -> Result<()> {
+        let mut placement = None;
         loop {
             utils::ensure_drain_deadline(ctx)?;
             if !self.region_group.is_empty() {
-                let batches = self.prepare_migrations(ctx).await?;
+                let batches = self.prepare_migrations(ctx, &mut placement).await?;
                 self.batches.extend(batches);
                 self.region_group.clear();
             }
@@ -140,59 +139,52 @@ impl DrainDatanodeCursor {
     async fn prepare_migrations(
         &mut self,
         ctx: &mut Context,
+        placement: &mut Option<utils::AutomaticPlacement>,
     ) -> Result<Vec<RegionMigrationTaskBatch>> {
-        let regions = self.region_group.clone();
-        let mut tasks = Vec::new();
-        for region_id in regions {
+        let mut automatic_routes = Vec::new();
+        let mut targets = Vec::new();
+        for region_id in self.region_group.iter().copied() {
             // The scan emitted this group, so busy regions will be revisited on its confirmation scan.
             if ctx.volatile_ctx.failed_regions.contains(&region_id)
                 || ctx.region_migration_manager.tracker().contains(region_id)
             {
                 continue;
             }
-            match self.prepare_migration_task(ctx, region_id).await {
-                Ok(Some(task)) => tasks.push(task),
-                Ok(None) => {}
-                Err(e) => ctx.handle_migration_error(e, &[region_id])?,
+            let route = match utils::region_to_drain(ctx, region_id).await {
+                Ok(Some(route)) => route,
+                Ok(None) => continue,
+                Err(error) => {
+                    ctx.handle_migration_error(error, &[region_id])?;
+                    continue;
+                }
+            };
+            if let Some(target) = ctx.persistent_ctx.target_node_id {
+                match utils::select_pinned_target(ctx, target, &route).await {
+                    Ok(peer) => targets.push((region_id, peer)),
+                    Err(error) => ctx.handle_migration_error(error, &[region_id])?,
+                }
+            } else {
+                automatic_routes.push(route);
             }
         }
-        let groups = BatchAggregator::group(tasks.into_iter().map(|task| (task.to_peer.id, task)));
+        targets.extend(utils::select_automatic_targets(ctx, placement, automatic_routes).await?);
+        let groups =
+            BatchAggregator::group(targets.into_iter().map(|(id, peer)| (peer.id, (id, peer))));
         let batches = groups
             .into_iter()
             .map(|(_, tasks)| {
-                let first = &tasks[0];
                 RegionMigrationTaskBatch {
-                    region_ids: tasks.iter().map(|task| task.region_id).collect(),
-                    from_peer: first.from_peer.clone(),
-                    to_peer: first.to_peer.clone(),
+                    region_ids: tasks.iter().map(|(id, _)| *id).collect(),
+                    from_peer: Peer::empty(ctx.persistent_ctx.node_id),
+                    to_peer: tasks[0].1.clone(),
                     // Downgrade and catchup share this batch budget; downgrade requests run
                     // concurrently rather than receiving a separate budget per region.
-                    timeout: first.timeout,
-                    trigger_reason: first.trigger_reason,
+                    timeout: DEFAULT_REGION_MIGRATION_TIMEOUT,
+                    trigger_reason: RegionMigrationTriggerReason::Manual,
                 }
             })
             .collect();
         Ok(batches)
-    }
-
-    async fn prepare_migration_task(
-        &self,
-        ctx: &mut Context,
-        region_id: RegionId,
-    ) -> Result<Option<RegionMigrationProcedureTask>> {
-        let node_id = ctx.persistent_ctx.node_id;
-        let Some(region_route) = utils::region_to_drain(ctx, region_id).await? else {
-            return Ok(None);
-        };
-        let to_peer = utils::select_migration_target(ctx, &region_route).await?;
-
-        Ok(Some(RegionMigrationProcedureTask::new(
-            region_id,
-            Peer::empty(node_id),
-            to_peer,
-            DEFAULT_REGION_MIGRATION_TIMEOUT,
-            RegionMigrationTriggerReason::Manual,
-        )))
     }
 }
 
@@ -315,6 +307,128 @@ mod tests {
             _filter: Option<for<'a> fn(&'a NodeWorkloads) -> bool>,
         ) -> MetaResult<Vec<NodeInfo>> {
             unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_automatic_drain_prefers_affinity_and_selects_once_per_group() {
+        use std::collections::HashSet;
+
+        use common_meta::affinity::{
+            Affinity, AffinityReference, AffinityRequirements, AffinityResolver,
+        };
+
+        use crate::metasrv::SelectorContext;
+        use crate::selector::round_robin::RoundRobinSelector;
+        use crate::selector::{Selector, SelectorOptions};
+
+        struct ZoneAffinity;
+
+        impl Affinity for ZoneAffinity {
+            fn matches(&self, requirements: &AffinityRequirements, node: &NodeInfo) -> bool {
+                assert_eq!(
+                    Some("a"),
+                    requirements.attributes().get("zone").map(String::as_str)
+                );
+                node.peer.id != 2
+            }
+        }
+
+        struct ZoneResolver {
+            result: Option<bool>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl AffinityResolver for ZoneResolver {
+            async fn resolve(
+                &self,
+                references: &[AffinityReference],
+            ) -> MetaResult<Vec<Option<AffinityRequirements>>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(&[AffinityReference::Datanode(1)], references);
+                let Some(has_affinity) = self.result else {
+                    return common_meta::error::ElectionNoLeaderSnafu.fail();
+                };
+                Ok(vec![has_affinity.then(|| {
+                    AffinityRequirements::new(HashMap::from([("zone".into(), "a".into())])).unwrap()
+                })])
+            }
+        }
+
+        struct RecordingSelector {
+            selector: RoundRobinSelector,
+            calls: AtomicUsize,
+            excluded: HashSet<u64>,
+            has_affinity: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Selector for RecordingSelector {
+            type Context = SelectorContext;
+            type Output = Vec<Peer>;
+
+            async fn select(
+                &self,
+                ctx: &SelectorContext,
+                opts: SelectorOptions<'_>,
+            ) -> crate::error::Result<Vec<Peer>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(2, opts.min_required_items());
+                assert!(opts.allow_duplication());
+                assert_eq!(&self.excluded, opts.exclude_peer_ids());
+                assert_eq!(self.has_affinity, opts.affinity().is_some());
+                self.selector.select(ctx, opts).await
+            }
+        }
+
+        for (resolver_result, fence_zone_a, target) in [
+            (Some(true), false, 3),
+            (Some(true), true, 2),
+            (Some(false), true, 2),
+            (None, true, 2),
+        ] {
+            let env = TestEnv::new().await;
+            create_kafka_table(&env, 1024, 2, 1).await;
+            let mut excluded = HashSet::from([1]);
+            if fence_zone_a {
+                env.node_scheduling_manager
+                    .mark_unschedulable(NodeSchedulingRole::Datanode, 3)
+                    .await
+                    .unwrap();
+                excluded.insert(3);
+            }
+            let resolver = Arc::new(ZoneResolver {
+                result: resolver_result,
+                calls: AtomicUsize::new(0),
+            });
+            let selector = Arc::new(RecordingSelector {
+                selector: RoundRobinSelector::default(),
+                calls: AtomicUsize::new(0),
+                excluded,
+                has_affinity: resolver_result == Some(true),
+            });
+            let mut ctx = env.context(new_persistent_context(
+                None,
+                DrainDatanodeStrategy::FailFast,
+            ));
+            ctx.selector_ctx.affinity = Arc::new(ZoneAffinity);
+            ctx.affinity_resolver = Some(resolver.clone());
+            ctx.selector = selector.clone();
+
+            let (state, _) = DrainDatanodeCursor::default()
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await
+                .unwrap();
+            let dispatch = state.as_any().downcast_ref::<Dispatch>().unwrap();
+            assert_eq!(1, dispatch.batches.len());
+            assert_eq!(target, dispatch.batches[0].to_peer.id);
+            assert_eq!(
+                vec![RegionId::new(1024, 0), RegionId::new(1024, 1)],
+                dispatch.batches[0].region_ids
+            );
+            assert_eq!(1, resolver.calls.load(Ordering::Relaxed));
+            assert_eq!(1, selector.calls.load(Ordering::Relaxed));
         }
     }
 

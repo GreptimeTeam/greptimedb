@@ -340,7 +340,7 @@ mod tests {
     async fn test_lease_based_selector_skips_unschedulable() {
         use crate::error;
         use crate::selector::lease_based::LeaseBasedSelector;
-        use crate::selector::{Selector, SelectorOptions};
+        use crate::selector::{SelectionAffinity, Selector, SelectorOptionsBuilder};
 
         let ctx = new_selector_context().await;
         let selector = LeaseBasedSelector;
@@ -348,10 +348,10 @@ mod tests {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptions {
-                    min_required_items: 2,
-                    ..Default::default()
-                },
+                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                    .min_required_items(2)
+                    .build()
+                    .unwrap(),
             )
             .await
             .unwrap();
@@ -363,10 +363,10 @@ mod tests {
         let err = selector
             .select(
                 &ctx,
-                SelectorOptions {
-                    min_required_items: 3,
-                    ..Default::default()
-                },
+                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                    .min_required_items(3)
+                    .build()
+                    .unwrap(),
             )
             .await
             .unwrap_err();
@@ -380,7 +380,7 @@ mod tests {
     async fn test_round_robin_selector_skips_unschedulable() {
         use crate::metasrv::SelectTarget;
         use crate::selector::round_robin::RoundRobinSelector;
-        use crate::selector::{Selector, SelectorOptions};
+        use crate::selector::{SelectionAffinity, Selector, SelectorOptionsBuilder};
 
         let ctx = new_selector_context().await;
         let selector = RoundRobinSelector::new(SelectTarget::Datanode);
@@ -388,10 +388,10 @@ mod tests {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptions {
-                    min_required_items: 2,
-                    ..Default::default()
-                },
+                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                    .min_required_items(2)
+                    .build()
+                    .unwrap(),
             )
             .await
             .unwrap();

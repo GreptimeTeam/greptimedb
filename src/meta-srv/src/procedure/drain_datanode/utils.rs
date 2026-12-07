@@ -15,7 +15,10 @@
 pub(crate) mod batch_aggregator;
 pub(crate) mod scan;
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
 use common_meta::DatanodeId;
+use common_meta::affinity::AffinityRequirements;
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
@@ -29,7 +32,7 @@ use crate::error::{self, Result};
 use crate::key::NodeSchedulingRole;
 use crate::procedure::drain_datanode::Context;
 use crate::procedure::region_migration::utils as migration_utils;
-use crate::selector::{SelectorOptions, common};
+use crate::selector::{SelectionAffinity, SelectorOptionsBuilder, common};
 
 /// Returns the datanode's current role in the region.
 pub(super) fn region_role(route: &RegionRoute, node_id: DatanodeId) -> Option<RegionRole> {
@@ -93,52 +96,112 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
     .fail()
 }
 
-/// Resolves a pinned target or asks the configured selector for a migration destination.
-pub(super) async fn select_migration_target(
+/// Resolves the explicit destination if it can receive this region.
+pub(super) async fn select_pinned_target(
     ctx: &mut Context,
+    target: DatanodeId,
     route: &RegionRoute,
 ) -> Result<Peer> {
-    let node_id = ctx.persistent_ctx.node_id;
-    let target = if let Some(target) = ctx.persistent_ctx.target_node_id {
-        common::active_schedulable_datanodes(&ctx.selector_ctx, None)
-            .await?
-            .into_iter()
-            .map(|datanode| datanode.peer)
-            .find(|peer| {
-                peer.id == target && !migration_utils::datanode_hosts_region(route, peer.id)
-            })
-    } else {
-        let mut exclude_peer_ids = ctx
+    let peer = common::active_schedulable_datanodes(&ctx.selector_ctx, None)
+        .await?
+        .into_iter()
+        .map(|datanode| datanode.peer)
+        .find(|peer| peer.id == target && !migration_utils::datanode_hosts_region(route, peer.id));
+    peer.ok_or_else(|| no_migration_target(ctx.persistent_ctx.node_id, &[route.region.id]))
+}
+
+/// Inputs shared by automatic selections in a dispatch round.
+pub(super) struct AutomaticPlacement {
+    affinity: Option<AffinityRequirements>,
+    excluded: HashSet<DatanodeId>,
+}
+
+impl AutomaticPlacement {
+    async fn new(ctx: &mut Context) -> Result<Self> {
+        let source = ctx.persistent_ctx.node_id;
+        let affinity =
+            common::resolve_migration_affinity(ctx.affinity_resolver.as_deref(), source).await?;
+        let mut excluded = ctx
             .node_scheduling_manager
             .list_unschedulable_node_ids(NodeSchedulingRole::Datanode)
             .await?;
-        exclude_peer_ids.insert(node_id);
-        exclude_peer_ids.extend(
-            route
-                .leader_peer
-                .iter()
-                .chain(&route.follower_peers)
-                .map(|peer| peer.id),
-        );
-        let options = SelectorOptions {
-            exclude_peer_ids,
-            ..Default::default()
-        };
-        match ctx.selector.select(&ctx.selector_ctx, options).await {
-            Ok(peers) => peers.into_iter().next(),
-            Err(error::Error::NoEnoughAvailableNode { .. }) => None,
-            Err(error) => return Err(error),
-        }
+        excluded.insert(source);
+        Ok(Self { affinity, excluded })
+    }
+}
+
+/// Selects together regions in a scan group that have the same existing peers.
+pub(super) async fn select_automatic_targets(
+    ctx: &mut Context,
+    placement: &mut Option<AutomaticPlacement>,
+    routes: Vec<RegionRoute>,
+) -> Result<Vec<(RegionId, Peer)>> {
+    if routes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placement = match placement {
+        Some(placement) => placement,
+        None => match AutomaticPlacement::new(ctx).await {
+            Ok(inputs) => placement.insert(inputs),
+            Err(error) => {
+                let regions = routes
+                    .iter()
+                    .map(|route| route.region.id)
+                    .collect::<Vec<_>>();
+                ctx.handle_migration_error(error, &regions)?;
+                return Ok(Vec::new());
+            }
+        },
     };
 
-    match target {
-        Some(peer) => Ok(peer),
-        None => error::DrainDatanodeAbortSnafu {
-            node_id,
-            failed_regions: vec![route.region.id],
-        }
-        .fail(),
+    let mut groups = BTreeMap::<BTreeSet<_>, Vec<_>>::new();
+    for route in routes {
+        let excluded = route
+            .leader_peer
+            .iter()
+            .chain(&route.follower_peers)
+            .map(|peer| peer.id)
+            .filter(|id| !placement.excluded.contains(id))
+            .collect();
+        groups.entry(excluded).or_default().push(route.region.id);
     }
+
+    let mut targets = Vec::new();
+    for (excluded, regions) in groups {
+        let mut excluded: HashSet<_> = excluded.into_iter().collect();
+        excluded.extend(&placement.excluded);
+        let options = SelectorOptionsBuilder::new(placement.affinity.as_ref().map_or(
+            SelectionAffinity::Unconstrained,
+            SelectionAffinity::WithRequirements,
+        ))
+        .min_required_items(regions.len())
+        .allow_duplication(true)
+        .exclude_peer_ids(excluded)
+        .build()?;
+        let peers = match ctx.selector.select(&ctx.selector_ctx, options).await {
+            Ok(peers) => peers,
+            Err(error::Error::NoEnoughAvailableNode { .. }) => Vec::new(),
+            Err(error) => {
+                ctx.handle_migration_error(error, &regions)?;
+                continue;
+            }
+        };
+        if peers.len() < regions.len() {
+            let unplaced = &regions[peers.len()..];
+            let error = no_migration_target(ctx.persistent_ctx.node_id, unplaced);
+            ctx.handle_migration_error(error, unplaced)?;
+        }
+        targets.extend(regions.into_iter().zip(peers));
+    }
+    Ok(targets)
+}
+
+fn no_migration_target(node_id: DatanodeId, regions: &[RegionId]) -> error::Error {
+    error::DrainDatanodeAbortSnafu {
+        node_id,
+        failed_regions: regions.to_vec(),
+    }
+    .build()
 }
 
 #[cfg(test)]
@@ -147,6 +210,7 @@ mod tests {
     use std::sync::Arc;
 
     use common_meta::peer::Peer;
+    use common_meta::rpc::router::RegionRoute;
     use store_api::storage::RegionId;
 
     use crate::error;
@@ -155,8 +219,17 @@ mod tests {
     use crate::procedure::drain_datanode::test_util::{
         TestEnv, follower_region, leader_region, new_persistent_context,
     };
-    use crate::procedure::drain_datanode::{DrainDatanodeStrategy, utils};
+    use crate::procedure::drain_datanode::{Context, DrainDatanodeStrategy, utils};
     use crate::selector::{Selector, SelectorOptions};
+
+    async fn select_target(ctx: &mut Context, route: RegionRoute) -> error::Result<Peer> {
+        if let Some(target) = ctx.persistent_ctx.target_node_id {
+            return utils::select_pinned_target(ctx, target, &route).await;
+        }
+        let mut targets = utils::select_automatic_targets(ctx, &mut None, vec![route]).await?;
+        assert_eq!(targets.len(), 1);
+        Ok(targets.remove(0).1)
+    }
 
     #[tokio::test]
     async fn test_automatic_migration_target_uses_configured_selector() {
@@ -172,7 +245,7 @@ mod tests {
                 _ctx: &SelectorContext,
                 opts: SelectorOptions<'_>,
             ) -> error::Result<Vec<Peer>> {
-                assert_eq!(HashSet::from([1, 3, 4]), opts.exclude_peer_ids);
+                assert_eq!(&HashSet::from([1, 3, 4]), opts.exclude_peer_ids());
                 Ok(vec![Peer {
                     id: 5,
                     addr: "dn5:3001".to_string(),
@@ -192,9 +265,7 @@ mod tests {
         ctx.selector = Arc::new(ConfiguredSelector);
 
         let route = follower_region(RegionId::new(1024, 1), 1, 3);
-        let peer = utils::select_migration_target(&mut ctx, &route)
-            .await
-            .unwrap();
+        let peer = select_target(&mut ctx, route).await.unwrap();
         assert_eq!(5, peer.id);
         assert_eq!("dn5:3001", peer.addr);
     }
@@ -208,18 +279,18 @@ mod tests {
             None,
             DrainDatanodeStrategy::FailFast,
         ));
-        let peer = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+        let peer = select_target(&mut ctx, leader_region(region_id, 1))
             .await
             .unwrap();
         assert_eq!(2, peer.id);
 
-        let peer = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+        let peer = select_target(&mut ctx, leader_region(region_id, 1))
             .await
             .unwrap();
         assert_eq!(3, peer.id);
 
         // The existing followers and the drained datanode are excluded.
-        let peer = utils::select_migration_target(&mut ctx, &follower_region(region_id, 1, 2))
+        let peer = select_target(&mut ctx, follower_region(region_id, 1, 2))
             .await
             .unwrap();
         assert_eq!(3, peer.id);
@@ -227,7 +298,7 @@ mod tests {
 
         // A pinned target is resolved to the active peer, so it carries its address.
         ctx.persistent_ctx.target_node_id = Some(2);
-        let peer = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+        let peer = select_target(&mut ctx, leader_region(region_id, 1))
             .await
             .unwrap();
         assert_eq!(2, peer.id);
@@ -236,13 +307,13 @@ mod tests {
         // A target that is already a follower, the drained datanode itself or an
         // unschedulable datanode is rejected.
         ctx.persistent_ctx.target_node_id = Some(2);
-        let error = utils::select_migration_target(&mut ctx, &follower_region(region_id, 1, 2))
+        let error = select_target(&mut ctx, follower_region(region_id, 1, 2))
             .await
             .unwrap_err();
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));
 
         ctx.persistent_ctx.target_node_id = Some(1);
-        let error = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+        let error = select_target(&mut ctx, leader_region(region_id, 1))
             .await
             .unwrap_err();
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));
@@ -252,7 +323,7 @@ mod tests {
             .await
             .unwrap();
         ctx.persistent_ctx.target_node_id = Some(3);
-        let error = utils::select_migration_target(&mut ctx, &leader_region(region_id, 1))
+        let error = select_target(&mut ctx, leader_region(region_id, 1))
             .await
             .unwrap_err();
         assert!(matches!(error, error::Error::DrainDatanodeAbort { .. }));

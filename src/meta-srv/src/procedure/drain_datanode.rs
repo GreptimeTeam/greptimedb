@@ -27,6 +27,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use common_meta::DatanodeId;
+use common_meta::affinity::{AffinityFallback, AffinityResolverRef};
 use common_meta::key::TableMetadataManagerRef;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
@@ -151,6 +152,8 @@ pub struct Context {
     pub selector_ctx: SelectorContext,
     /// The configured selector for drains that leave the target unspecified.
     pub selector: SelectorRef,
+    /// Resolves affinity for the drained node when automatic placement is requested.
+    pub affinity_resolver: Option<AffinityResolverRef>,
 }
 
 impl Context {
@@ -164,7 +167,7 @@ impl Context {
         region_migration_manager: RegionMigrationManagerRef,
         selector_ctx: SelectorContext,
         selector: SelectorRef,
-
+        affinity_resolver: Option<AffinityResolverRef>,
         persistent_ctx: PersistentContext,
     ) -> Self {
         Self {
@@ -173,8 +176,14 @@ impl Context {
             table_metadata_manager,
             node_scheduling_manager,
             region_migration_manager,
-            selector_ctx,
+            // Prefer matching peers, but allow an operator to evacuate a node even
+            // when there is no eligible destination in its affinity group.
+            selector_ctx: SelectorContext {
+                affinity_fallback: AffinityFallback::Unconstrained,
+                ..selector_ctx
+            },
             selector,
+            affinity_resolver,
         }
     }
 }
