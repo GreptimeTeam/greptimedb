@@ -463,14 +463,32 @@ fn extrapolated_rate<const IS_COUNTER: bool, const IS_RATE: bool>(
 /// The arithmetic of [`extrapolated_rate`], over a window's endpoints and the previous values of
 /// its resets. Shared by the per-window and batch forms so their results stay equal.
 fn extrapolated_rate_of(
-    (first_t, last_t): (i64, i64),
-    (first, last): (f64, f64),
+    timestamps: (i64, i64),
+    values: (f64, f64),
     samples_minus_one: usize,
     resets: impl Iterator<Item = f64>,
     eval_ts: i64,
     range_ms: i64,
     (is_counter, is_rate): (bool, bool),
 ) -> Option<f64> {
+    Some(extrapolated_change(
+        timestamps,
+        values,
+        samples_minus_one,
+        resets,
+        is_counter,
+        |span, zero| extrapolation_factor(span, eval_ts, range_ms, is_counter, is_rate, zero),
+    ))
+}
+
+fn extrapolated_change(
+    (first_t, last_t): (i64, i64),
+    (first, last): (f64, f64),
+    samples_minus_one: usize,
+    resets: impl Iterator<Item = f64>,
+    is_counter: bool,
+    scale: impl FnOnce(ExtrapolationSpan, Option<f64>) -> f64,
+) -> f64 {
     let mut result = last - first;
     if is_counter {
         // Same additions in the same order as scanning the window for resets.
@@ -483,7 +501,7 @@ fn extrapolated_rate_of(
         && first >= 0.0
         && !(first >= result && samples_minus_one >= 2 && last_t.wrapping_sub(first_t) >= 0))
         .then(|| first / result);
-    let factor = extrapolation_factor(
+    let factor = scale(
         ExtrapolationSpan {
             // A float sample carries no start timestamp, so both intervals start at the first
             // sample.
@@ -492,13 +510,9 @@ fn extrapolated_rate_of(
             last: last_t,
             samples_minus_one,
         },
-        eval_ts,
-        range_ms,
-        is_counter,
-        is_rate,
         zero_point,
     );
-    Some(result * factor)
+    result * factor
 }
 
 /// The batch form of [`extrapolated_rate`] over consecutive windows of one field; bit-identical
@@ -507,8 +521,65 @@ pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: boo
     batch: &FloatWindows<'_>,
     out: &mut Vec<Option<f64>>,
 ) {
+    // A batch with frequent counter resets is more likely to need value-dependent correction.
+    let rare_resets = !IS_COUNTER || batch.resets.len() <= batch.windows.len() / 8;
+    if rare_resets && repeated_window_shape(batch) {
+        extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, true>(batch, out);
+    } else {
+        extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, false>(batch, out);
+    }
+}
+
+/// Probe the middle of long batches to keep memoization overhead out of irregular windows.
+/// The kernel still checks every reused factor against the actual window.
+fn repeated_window_shape(batch: &FloatWindows<'_>) -> bool {
+    if batch.windows.len() < 64 {
+        return false;
+    }
+    let shape_at = |index: usize| {
+        let span = &batch.windows[index];
+        if span.len() < 2 {
+            return None;
+        }
+        Some(window_shape(
+            batch.timestamps[span.start],
+            batch.timestamps[span.end - 1],
+            batch.eval_ts[index],
+            batch.range_ms,
+            span.len() - 1,
+        ))
+    };
+    let middle = batch.windows.len() / 2;
+    let shape = shape_at(middle);
+    shape.is_some() && shape_at(middle - 1) == shape && shape_at(middle + 1) == shape
+}
+
+fn window_shape(
+    first: i64,
+    last: i64,
+    eval_ts: i64,
+    range_ms: i64,
+    samples_minus_one: usize,
+) -> (i64, i64, i64, usize) {
+    (
+        last.wrapping_sub(first),
+        first.wrapping_sub(eval_ts.wrapping_sub(range_ms)),
+        eval_ts.wrapping_sub(last),
+        samples_minus_one,
+    )
+}
+
+fn extrapolated_rate_batch_with<
+    const IS_COUNTER: bool,
+    const IS_RATE: bool,
+    const REUSE_FACTOR: bool,
+>(
+    batch: &FloatWindows<'_>,
+    out: &mut Vec<Option<f64>>,
+) {
     out.clear();
     out.reserve(batch.windows.len());
+    let mut previous_factor = None;
     let mut reset_start = 0;
     let mut reset_end = 0;
     let index_resets = IS_COUNTER && !batch.resets.is_empty();
@@ -529,15 +600,50 @@ pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: boo
         } else {
             &[]
         };
-        out.push(extrapolated_rate_of(
+        let eval_ts = batch.eval_ts[index];
+        out.push(Some(extrapolated_change(
             (batch.timestamps[start], batch.timestamps[last]),
             (batch.values[start], batch.values[last]),
             samples_minus_one,
             resets.iter().map(|reset| reset.previous_value),
-            batch.eval_ts[index],
-            batch.range_ms,
-            (IS_COUNTER, IS_RATE),
-        ));
+            IS_COUNTER,
+            |span, zero| {
+                // With a fixed range, the factor uses only the relative sample positions and
+                // their count. Zero extrapolation also depends on the counter values.
+                if !REUSE_FACTOR || zero.is_some() {
+                    return extrapolation_factor(
+                        span,
+                        eval_ts,
+                        batch.range_ms,
+                        IS_COUNTER,
+                        IS_RATE,
+                        zero,
+                    );
+                }
+                let signature = window_shape(
+                    span.average_from,
+                    span.last,
+                    eval_ts,
+                    batch.range_ms,
+                    span.samples_minus_one,
+                );
+                match previous_factor {
+                    Some((previous, factor)) if previous == signature => factor,
+                    _ => {
+                        let factor = extrapolation_factor(
+                            span,
+                            eval_ts,
+                            batch.range_ms,
+                            IS_COUNTER,
+                            IS_RATE,
+                            zero,
+                        );
+                        previous_factor = Some((signature, factor));
+                        factor
+                    }
+                }
+            },
+        )));
     }
 }
 
@@ -766,9 +872,49 @@ impl std::hash::Hash for RangeFunction {
 #[cfg(test)]
 mod tests {
     use super::{
-        CounterReset, ExtrapolationSpan, extrapolated_rate_of, extrapolation_factor,
-        reset_count_through,
+        CounterReset, ExtrapolationSpan, FloatWindows, extrapolated_rate_batch_with,
+        extrapolated_rate_of, extrapolation_factor, reset_count_through,
     };
+
+    #[test]
+    fn rate_batch_reuses_factors_only_for_the_same_time_shape() {
+        let timestamps = [
+            0, 1000, 2000, 5000, 6000, 7000, 10000, 11000, 12000, 15000, 15850, 17000,
+        ];
+        let values = [
+            10.0, 12.0, 14.0, 0.25, 3.0, 4.25, 100.0, 103.0, 107.0, 200.0, 205.0, 211.0,
+        ];
+        let windows = [0..3, 3..6, 6..9, 9..12];
+        let eval_ts = [2250, 7250, 12250, 17200];
+        let range_ms = 3500;
+        let batch = FloatWindows {
+            timestamps: &timestamps,
+            values: &values,
+            resets: &[CounterReset {
+                position: 3,
+                previous_value: 14.0,
+            }],
+            base: 0,
+            windows: &windows,
+            eval_ts: &eval_ts,
+            range_ms,
+        };
+        let mut actual = Vec::new();
+        extrapolated_rate_batch_with::<true, true, true>(&batch, &mut actual);
+        for ((window, end), value) in windows.into_iter().zip(eval_ts).zip(actual) {
+            let (first, last) = (window.start, window.end - 1);
+            let expected = extrapolated_rate_of(
+                (timestamps[first], timestamps[last]),
+                (values[first], values[last]),
+                last - first,
+                std::iter::empty(),
+                end,
+                range_ms,
+                (true, true),
+            );
+            assert_eq!(value.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+    }
 
     #[test]
     fn reset_cursor_matches_partition_point() {
