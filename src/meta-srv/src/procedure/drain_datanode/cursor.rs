@@ -138,12 +138,12 @@ impl DrainDatanodeCursor {
         ctx: &mut Context,
         selection_inputs: &mut Option<utils::SelectionInputs>,
     ) -> Result<Vec<RegionMigrationTaskBatch>> {
-        let routes = self.routes_to_drain(ctx).await?;
+        let routes = self.read_routes_to_drain(ctx).await?;
         if routes.is_empty() {
             return Ok(Vec::new());
         }
         let targets = match ctx.persistent_ctx.target_node_id {
-            Some(target) => utils::select_pinned_targets(ctx, target, routes).await?,
+            Some(target) => utils::assign_pinned_peer(ctx, target, routes).await?,
             None => {
                 let inputs = match selection_inputs {
                     Some(inputs) => inputs,
@@ -165,14 +165,17 @@ impl DrainDatanodeCursor {
                         }
                     },
                 };
-                utils::select_automatic_targets(ctx, inputs, routes).await?
+                utils::select_peers(ctx, inputs, routes).await?
             }
         };
-        Ok(utils::into_batches(ctx.persistent_ctx.node_id, targets))
+        Ok(utils::build_migration_batches(
+            ctx.persistent_ctx.node_id,
+            targets,
+        ))
     }
 
     /// Reads the current routes of regions eligible for drain in this scan group.
-    async fn routes_to_drain(&self, ctx: &mut Context) -> Result<Vec<RegionRoute>> {
+    async fn read_routes_to_drain(&self, ctx: &mut Context) -> Result<Vec<RegionRoute>> {
         let mut routes = Vec::new();
         for region_id in self.region_group.iter().copied() {
             // The scan emitted this group, so busy regions will be revisited on its confirmation scan.
@@ -181,7 +184,7 @@ impl DrainDatanodeCursor {
             {
                 continue;
             }
-            match utils::region_to_drain(
+            match utils::read_route_to_drain(
                 &ctx.table_metadata_manager,
                 &ctx.region_migration_manager,
                 ctx.persistent_ctx.node_id,
@@ -906,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pinned_selection_checks_the_target_once_per_scan_group() {
+    async fn test_pinned_drain_resolves_peer_once_per_scan_group() {
         use common_meta::peer::PeerDiscoveryRef;
 
         struct CountingDiscovery {

@@ -77,7 +77,7 @@ pub(super) async fn get_region_route(
 }
 
 /// Returns the route if the source still hosts a role covered by this drain.
-pub(crate) async fn region_to_drain(
+pub(crate) async fn read_route_to_drain(
     metadata: &TableMetadataManagerRef,
     migration_manager: &RegionMigrationManager,
     node_id: DatanodeId,
@@ -107,7 +107,7 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
 }
 
 /// Resolves a pinned destination once for the group and checks each region for conflicts.
-pub(crate) async fn select_pinned_targets(
+pub(crate) async fn assign_pinned_peer(
     ctx: &mut Context,
     target: DatanodeId,
     routes: Vec<RegionRoute>,
@@ -149,7 +149,7 @@ pub(crate) async fn select_pinned_targets(
 /// Inputs shared by selection groups in a dispatch round.
 pub(crate) struct SelectionInputs {
     affinity: Option<AffinityRequirements>,
-    unavailable_node_ids: HashSet<DatanodeId>,
+    excluded_peer_ids: HashSet<DatanodeId>,
 }
 
 impl SelectionInputs {
@@ -160,19 +160,19 @@ impl SelectionInputs {
         node_id: DatanodeId,
     ) -> Result<Self> {
         let affinity = common::resolve_datanode_affinity(resolver, node_id).await?;
-        let mut unavailable_node_ids = scheduling_manager
+        let mut excluded_peer_ids = scheduling_manager
             .list_unschedulable_node_ids(NodeSchedulingRole::Datanode)
             .await?;
-        unavailable_node_ids.insert(node_id);
+        excluded_peer_ids.insert(node_id);
         Ok(Self {
             affinity,
-            unavailable_node_ids,
+            excluded_peer_ids,
         })
     }
 }
 
-/// Selects targets for regions with identical exclusions in the current scan group.
-pub(crate) async fn select_automatic_targets(
+/// Uses the configured selector to find targets when the drain has no pinned destination.
+pub(crate) async fn select_peers(
     ctx: &mut Context,
     inputs: &SelectionInputs,
     routes: Vec<RegionRoute>,
@@ -183,15 +183,16 @@ pub(crate) async fn select_automatic_targets(
         ..ctx.selector_ctx.clone()
     };
     let mut targets = Vec::new();
-    for (host_ids, regions) in group_by_hosts(inputs, routes) {
-        targets
-            .extend(select_automatic_group(ctx, &selector_ctx, inputs, host_ids, regions).await?);
+    for (region_exclusions, regions) in group_regions_by_exclusions(inputs, routes) {
+        targets.extend(
+            select_peers_for_group(ctx, &selector_ctx, inputs, region_exclusions, regions).await?,
+        );
     }
     Ok(targets)
 }
 
 /// Groups selected regions by their destination for dispatch.
-pub(crate) fn into_batches(
+pub(crate) fn build_migration_batches(
     node_id: DatanodeId,
     targets: Vec<(RegionId, Peer)>,
 ) -> Vec<RegionMigrationTaskBatch> {
@@ -212,34 +213,37 @@ pub(crate) fn into_batches(
     .collect()
 }
 
-fn group_by_hosts(
+fn group_regions_by_exclusions(
     inputs: &SelectionInputs,
     routes: Vec<RegionRoute>,
 ) -> BTreeMap<BTreeSet<DatanodeId>, Vec<RegionId>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for route in routes {
         // Hosts already excluded for the whole round do not distinguish selection groups.
-        let host_ids = route
+        let region_exclusions = route
             .leader_peer
             .iter()
             .chain(&route.follower_peers)
             .map(|peer| peer.id)
-            .filter(|id| !inputs.unavailable_node_ids.contains(id))
+            .filter(|id| !inputs.excluded_peer_ids.contains(id))
             .collect();
-        groups.entry(host_ids).or_default().push(route.region.id);
+        groups
+            .entry(region_exclusions)
+            .or_default()
+            .push(route.region.id);
     }
     groups
 }
 
-async fn select_automatic_group(
+async fn select_peers_for_group(
     ctx: &mut Context,
     selector_ctx: &SelectorContext,
     inputs: &SelectionInputs,
-    host_ids: BTreeSet<DatanodeId>,
+    region_exclusions: BTreeSet<DatanodeId>,
     regions: Vec<RegionId>,
 ) -> Result<Vec<(RegionId, Peer)>> {
-    let mut exclude_peer_ids = inputs.unavailable_node_ids.clone();
-    exclude_peer_ids.extend(host_ids);
+    let mut exclude_peer_ids = inputs.excluded_peer_ids.clone();
+    exclude_peer_ids.extend(region_exclusions);
     let peers = match common::select_peers_for_group(
         &ctx.selector,
         selector_ctx,
@@ -295,7 +299,7 @@ mod tests {
 
     async fn select_target(ctx: &mut Context, route: RegionRoute) -> error::Result<Peer> {
         let mut targets = if let Some(target) = ctx.persistent_ctx.target_node_id {
-            utils::select_pinned_targets(ctx, target, vec![route]).await?
+            utils::assign_pinned_peer(ctx, target, vec![route]).await?
         } else {
             let inputs = utils::SelectionInputs::load(
                 ctx.affinity_resolver.as_deref(),
@@ -303,7 +307,7 @@ mod tests {
                 ctx.persistent_ctx.node_id,
             )
             .await?;
-            utils::select_automatic_targets(ctx, &inputs, vec![route]).await?
+            utils::select_peers(ctx, &inputs, vec![route]).await?
         };
         assert_eq!(targets.len(), 1);
         Ok(targets.remove(0).1)
