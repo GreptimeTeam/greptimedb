@@ -20,7 +20,8 @@ use datafusion::execution::SessionState;
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
 use datafusion_expr::utils::{conjunction, disjunction};
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, col, lit, not,
+    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, col, ident, lit,
+    not,
 };
 use datatypes::schema::Schema;
 use log_query::{AggFunc, BinaryOperator, EqualValue, LogExpr, LogQuery, TimeFilter};
@@ -120,14 +121,15 @@ impl LogQueryPlanner {
             .clone();
 
         let start_time = ScalarValue::Utf8(time_filter.start.clone());
-        let expr = col(timestamp_col.clone())
-            .gt_eq(lit(start_time))
-            .and(match &time_filter.end {
-                Some(end) => col(timestamp_col).lt(lit(ScalarValue::Utf8(Some(end.clone())))),
-                None => col(timestamp_col).lt_eq(lit(ScalarValue::Utf8(Some(
-                    "9999-12-31T23:59:59Z".to_string(),
-                )))),
-            });
+        let expr =
+            ident(timestamp_col.clone())
+                .gt_eq(lit(start_time))
+                .and(match &time_filter.end {
+                    Some(end) => ident(timestamp_col).lt(lit(ScalarValue::Utf8(Some(end.clone())))),
+                    None => ident(timestamp_col).lt_eq(lit(ScalarValue::Utf8(Some(
+                        "9999-12-31T23:59:59Z".to_string(),
+                    )))),
+                });
 
         Ok(expr)
     }
@@ -347,7 +349,7 @@ impl LogQueryPlanner {
     fn log_expr_to_df_expr(&self, expr: &LogExpr, schema: &DFSchema) -> Result<Expr> {
         match expr {
             LogExpr::NamedIdent(name) => Ok(col(name)),
-            LogExpr::PositionalIdent(index) => Ok(col(schema.field(*index).name())),
+            LogExpr::PositionalIdent(index) => Ok(ident(schema.field(*index).name())),
             LogExpr::Literal(literal) => Ok(lit(ScalarValue::Utf8(Some(literal.clone())))),
             LogExpr::BinaryOp { left, op, right } => {
                 // For binary operations, always use type inference (matches original behavior)
@@ -552,6 +554,7 @@ impl LogQueryPlanner {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use catalog::RegisterTableRequest;
@@ -559,6 +562,11 @@ mod tests {
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
     use common_query::test_util::DummyDecoder;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use datafusion_common::Column;
+    use datafusion_expr::utils::expr_to_columns;
+    use datatypes::arrow::array::{Array, ArrayRef, StringArray};
+    use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaRef};
     use log_query::{
@@ -783,6 +791,97 @@ mod tests {
             )))));
 
         assert_eq!(format!("{:?}", expr), format!("{:?}", expected_expr));
+    }
+
+    /// The time index is a stored schema name, so it is referenced as it is stored: `col` would
+    /// re-parse it as identifier text and bind the lowercase sibling.
+    #[tokio::test]
+    async fn test_build_time_filter_keeps_a_mixed_case_time_index() {
+        let table_provider =
+            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let planner = LogQueryPlanner::new(table_provider, session_state);
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                true,
+            ),
+            ColumnSchema::new(
+                "Timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        ]));
+
+        for end in [Some("2021-01-02T00:00:00Z".to_string()), None] {
+            let expr = planner
+                .build_time_filter(
+                    &TimeFilter {
+                        start: Some("2021-01-01T00:00:00Z".to_string()),
+                        end: end.clone(),
+                        span: None,
+                    },
+                    &schema,
+                )
+                .unwrap();
+
+            let mut columns = HashSet::new();
+            expr_to_columns(&expr, &mut columns).unwrap();
+            assert_eq!(
+                columns,
+                HashSet::from([Column::from_name("Timestamp")]),
+                "end={end:?}"
+            );
+        }
+    }
+
+    /// A positional filter names the field at that position, not the field its text resolves to as
+    /// an identifier: `Tag` and `tag` are different columns carrying different values.
+    #[tokio::test]
+    async fn test_positional_filter_binds_the_field_at_that_position() {
+        let table_provider =
+            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema::Field::new("tag", DataType::Utf8, true),
+            arrow_schema::Field::new("Tag", DataType::Utf8, true),
+        ]));
+        let df_schema = DFSchema::try_from(schema.clone()).unwrap();
+        let tag = planner
+            .log_expr_to_df_expr(&LogExpr::PositionalIdent(1), &df_schema)
+            .unwrap();
+        let filter = tag.eq(lit(ScalarValue::Utf8(Some("keep".to_string()))));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["drop"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["keep"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let ctx = SessionContext::new();
+        let batches = ctx
+            .read_batch(batch)
+            .unwrap()
+            .filter(filter)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        let rows: Vec<_> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(rows, vec![1], "the filter selects on `Tag`, not on `tag`");
+        let tags = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(tags.value(0), "keep");
     }
 
     #[tokio::test]
