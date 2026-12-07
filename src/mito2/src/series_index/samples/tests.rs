@@ -583,6 +583,7 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         vec![1, 1, 1],
         vec![-10, -5, 0],
         vec![i64::MIN, i64::MAX],
+        vec![i64::MIN, -1, i64::MAX - 1],
         vec![-100, 0, 1, 999],
     ] {
         let (id, bytes) = codec::encode_time(&times);
@@ -776,10 +777,19 @@ async fn shuffled_float_sst_and_bulk_round_trip() {
 }
 
 #[rstest::rstest]
-#[case(31, FLOAT64_ENCODING)]
-#[case(32, SHUFFLED_FLOAT64_ENCODING)]
+#[case(31, FLOAT64_ENCODING, false, false)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING, false, false)]
+#[case(31, FLOAT64_ENCODING, true, false)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING, true, true)]
 #[tokio::test]
-async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] encoding: u16) {
+async fn float_put_matches_generic_float_reads(
+    #[case] count: usize,
+    #[case] encoding: u16,
+    #[case] per_row_sequence: bool,
+    #[case] irregular_timestamps: bool,
+) {
+    use crate::series_index::format::PutSequence;
+
     let store = store();
     let metadata = metadata();
     let format = ColumnarSamplesFormat::default();
@@ -795,8 +805,12 @@ async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] en
             (
                 1,
                 7,
-                index as i64,
-                1,
+                (index + if irregular_timestamps { index / 3 } else { 0 }) as i64,
+                if per_row_sequence {
+                    index as u64 + 1
+                } else {
+                    1
+                },
                 api::v1::OpType::Put as u8,
                 Some(bits[index % bits.len()]),
             )
@@ -820,8 +834,8 @@ async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] en
         .await
         .unwrap();
     let mut scalar = reader.read_for_merge(request, true).unwrap();
-    let Some(MergeSamples::ScalarPut { block, .. }) = scalar.try_next().await.unwrap() else {
-        panic!("expected a scalar Put block");
+    let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
+        panic!("expected a float Put block");
     };
     let actual = block
         .time
@@ -829,12 +843,27 @@ async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] en
         .copied()
         .zip(block.values.iter().map(|value| value.to_bits()))
         .collect::<Vec<_>>();
-    let expected = collect_rows(&generic)
-        .into_iter()
-        .map(|row| (row.2, row.5.unwrap()))
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected);
-    assert_eq!(block.sequence, 1);
+    let expected = collect_rows(&generic);
+    assert!(
+        actual
+            .into_iter()
+            .eq(expected.iter().map(|row| (row.2, row.5.unwrap())))
+    );
+    match block.sequence {
+        PutSequence::Constant(sequence) => {
+            assert!(!per_row_sequence);
+            assert!(expected.iter().all(|row| row.3 == sequence));
+        }
+        PutSequence::PerRow(sequences) => {
+            assert!(per_row_sequence);
+            assert!(
+                sequences
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().map(|row| row.3))
+            );
+        }
+    }
     assert!(scalar.try_next().await.unwrap().is_none());
 }
 
