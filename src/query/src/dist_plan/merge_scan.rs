@@ -27,6 +27,7 @@ use common_catalog::parse_catalog_and_schema_from_db_string;
 use common_error::ext::BoxedError;
 use common_plugins::GREPTIME_EXEC_READ_COST;
 use common_query::request::QueryRequest;
+use common_query::series_frame::series_frame_ordering;
 use common_recordbatch::adapter::{RecordBatchMetrics, region_scan_output_bytes};
 use common_telemetry::tracing_context::TracingContext;
 use datafusion::execution::{SessionState, TaskContext};
@@ -48,12 +49,14 @@ use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
 use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
+use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::SeriesFrameDeclaration;
 use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
-use promql::extension_plan::RawSeriesSource;
+use promql::extension_plan::{FusedSeries, RawSeriesSource, tree_source_fields};
+use promql::native::plan::{AggregateStage, NativeExpr};
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -73,7 +76,8 @@ use crate::dist_plan::dyn_filter_bridge::{
     resolve_scalar_subquery_dyn_filters,
 };
 use crate::dist_plan::{
-    FilterId, RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
+    Categorizer, Commutativity, FilterId, RemoteDynFilterProducerId, RemoteDynFilterRegistryLease,
+    Subscriber,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions};
@@ -656,6 +660,75 @@ impl MergeScanExec {
             );
         }
         Ok(self)
+    }
+
+    /// Runs the per-series prefix and partial fold in each region when the scan
+    /// owns complete series. The final fold still sees every region's state.
+    pub(crate) fn try_push_partial_aggregate(
+        &self,
+        session: &SessionState,
+        fused: &FusedSeries,
+    ) -> Result<Option<Self>> {
+        if !matches!(&fused.tree().root().expr,
+            NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial)
+        {
+            return Ok(None);
+        }
+        let LogicalPlan::Extension(extension) = &self.plan else {
+            return Ok(None);
+        };
+        let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>() else {
+            return Ok(None);
+        };
+        if source.merges_label_sets()
+            || series_frame_ordering(self.arrow_schema.as_ref())? == SeriesOrdering::Interleaved
+        {
+            return Ok(None);
+        }
+        let inputs = extension.node.inputs();
+        let [scan] = inputs.as_slice() else {
+            return Ok(None);
+        };
+        let fields = tree_source_fields(fused.tree())?;
+        let mut binding = fused.binding().clone();
+        if binding.tags != source.tags()
+            || binding
+                .metric_name
+                .as_deref()
+                .is_some_and(|name| name != source.metric_name())
+            || !matches!(fields.as_slice(), [fields] if fields.as_slice() == source.fields())
+        {
+            return Ok(None);
+        }
+        binding.metric_name = Some(Arc::from(source.metric_name()));
+        let region_plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(FusedSeries::try_new_state_export(
+                Arc::from(fused.promql()),
+                fused.tree().clone(),
+                binding,
+                vec![(**scan).clone()],
+            )?),
+        });
+        if !matches!(
+            Categorizer::check_plan(&region_plan, None)?,
+            Commutativity::Commutative
+        ) {
+            return Ok(None);
+        }
+        let schema = region_plan.schema().as_arrow().clone();
+        Self::new(
+            session,
+            self.table.clone(),
+            self.regions.clone(),
+            region_plan,
+            &schema,
+            Arc::clone(&self.region_query_handler),
+            Arc::clone(&self.query_ctx),
+            self.target_partition,
+            self.remote_dyn_filter_producer_id,
+            self.enable_per_region_metrics,
+        )
+        .map(Some)
     }
 
     /// Conservative row-count upper bound for all selected regions.
