@@ -162,7 +162,10 @@ impl RegionEdit {
     pub(crate) fn series_window_seconds(&self) -> Option<i64> {
         self.series_indexes_to_add
             .iter()
-            .find_map(FileMeta::series_window)
+            .find_map(|file| match &file.format {
+                file::FileFormat::NarthexSeriesIndex(index) => Some(index.window),
+                _ => None,
+            })
             .map(|window| window.end - window.start)
     }
 
@@ -1656,6 +1659,8 @@ mod tests {
         assert_eq!(edit.files_to_add.len(), 2);
         assert_eq!(edit.series_indexes_to_add.len(), 1);
         let index = edit.series_indexes_to_add[0].clone();
+        assert!(index.series_window().is_none());
+        assert!(!index.valid_inventory());
         let first = edit.files_to_add[0].clone();
         // Sequence trust follows file ownership without format-specific metadata.
         assert!(!first.is_effective_target_sequence_trusted(first.region_id));
@@ -1692,6 +1697,7 @@ mod tests {
         builder.apply_edit(3, edit);
         let current = builder.try_build().unwrap();
         assert_eq!(current.series_indexes.len(), 1);
+        assert!(current.series_indexes[&id.file_id()].valid_inventory());
         assert_eq!(
             current.series_indexes[&id.file_id()]
                 .series_window()

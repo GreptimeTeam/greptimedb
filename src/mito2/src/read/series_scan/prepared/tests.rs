@@ -1873,9 +1873,13 @@ async fn narthex_index_open_error_falls_back_to_samples() {
     let version = region.version();
     let index = version.ssts.series_indexes().values().next().unwrap();
     let dir = region.access_layer.build_region_dir(id);
-    *failed_path.lock().unwrap() = crate::sst::location::narthex_manifest_path(
-        &crate::sst::location::narthex_file_dir(&dir, index.meta_ref().file_id),
-    );
+    *failed_path.lock().unwrap() = index
+        .meta_ref()
+        .narthex_objects(&dir)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
@@ -2253,7 +2257,6 @@ async fn authoritative_copy_failure_cleans_only_planned_objects() {
         source: source.into(),
         target: target.into(),
         size: 7,
-        manifest: None,
     };
     let copier = RegionFileCopier::new(region.access_layer.clone());
     assert!(

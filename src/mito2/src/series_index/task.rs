@@ -851,6 +851,22 @@ mod tests {
                     .series_indexes
                     .is_empty()
             );
+            let store = region.access_layer.object_store();
+            let dir = region.access_layer.build_region_dir(id);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while store
+                    .list_with(&dir)
+                    .recursive(true)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.path().ends_with(".series"))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("unpublished series parts must be purged");
         } else {
             result.unwrap();
         }
@@ -959,13 +975,13 @@ mod tests {
     enum BrokenIndex {
         MissingPart,
         TruncatedPart,
-        IncompatibleSchema,
+        InvalidCatalog,
     }
 
     #[rstest::rstest]
     #[case::missing_part(BrokenIndex::MissingPart)]
     #[case::truncated_part(BrokenIndex::TruncatedPart)]
-    #[case::incompatible_schema(BrokenIndex::IncompatibleSchema)]
+    #[case::incompatible_schema(BrokenIndex::InvalidCatalog)]
     #[tokio::test]
     async fn test_unreadable_merge_does_not_starve_another_window(#[case] broken: BrokenIndex) {
         let mut env = TestEnv::new().await;
@@ -1024,16 +1040,12 @@ mod tests {
             })
             .unwrap();
         let broken_window = cheapest.meta_ref().series_window().unwrap().start;
-        let suffix = match broken {
-            BrokenIndex::IncompatibleSchema => "manifest.json",
-            BrokenIndex::MissingPart | BrokenIndex::TruncatedPart => ".series",
-        };
         let path = cheapest
             .meta_ref()
             .narthex_objects(&region.access_layer.build_region_dir(id))
             .unwrap()
             .into_iter()
-            .find(|o| o.path.ends_with(suffix))
+            .find(|o| o.tail_size.is_some())
             .unwrap()
             .path;
         let store = region.access_layer.object_store();
@@ -1043,22 +1055,18 @@ mod tests {
             BrokenIndex::TruncatedPart => {
                 store.write(&path, saved.slice(..1)).await.unwrap();
             }
-            BrokenIndex::IncompatibleSchema => {
-                let mut manifest: crate::series_index::columnar::Manifest =
-                    serde_json::from_slice(&saved).unwrap();
-                manifest.tags[0].column_id = 9;
-                assert!(metadata.column_by_id(9).is_none());
-                let incompatible = serde_json::to_vec(&manifest).unwrap();
-                assert_eq!(saved.len(), incompatible.len());
-                store.write(&path, incompatible).await.unwrap();
+            BrokenIndex::InvalidCatalog => {
+                let mut bytes = saved.to_vec();
+                *bytes.last_mut().unwrap() ^= 1;
+                store.write(&path, bytes).await.unwrap();
             }
         }
         drop(version);
         flush_windows(3).await;
         let error = reconcile().await.unwrap_err();
-        if matches!(broken, BrokenIndex::IncompatibleSchema) {
+        if matches!(broken, BrokenIndex::InvalidCatalog) {
             assert!(
-                format!("{error:?}").contains("series tag absent from scan schema"),
+                format!("{error:?}").contains("series trailer magic mismatch"),
                 "{error:?}"
             );
         }
@@ -1092,7 +1100,7 @@ mod tests {
                     file_id: FileId::from_bytes([id; 16]),
                     file_size: mib * (1u64 << 20),
                     format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-                        manifest_size: 0,
+                        catalog_tail_size: 1,
                         parts: Default::default(),
                         window: WindowSequence {
                             start,

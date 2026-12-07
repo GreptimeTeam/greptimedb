@@ -740,7 +740,6 @@ async fn test_narthex_copy_and_remap(
         })
         .await;
     let source = RegionId::new(2, 1);
-    // Different decimal width exercises the rewritten manifest's byte counts.
     let target = RegionId::new(2, u32::MAX);
     let mut request = CreateRequestBuilder::new()
         .tag_num(1)
@@ -785,6 +784,49 @@ async fn test_narthex_copy_and_remap(
     let source_dir = owner.access_layer.build_region_dir(source);
     let before = owner.manifest_ctx.manifest().await;
     assert_eq!(before.series_indexes.len(), usize::from(with_index));
+    if with_index && !remap && !fail_copy {
+        use crate::region::{FileDescriptor, RegionFileCopier};
+        use crate::series_index::columnar::reader::ColumnarReader;
+        use futures::TryStreamExt;
+        let source_meta = before.series_indexes.values().next().unwrap().as_ref();
+        let mut copied_meta = source_meta.clone();
+        copied_meta.region_id = target;
+        let target_dir = owner.access_layer.build_region_dir(target);
+        let sources = source_meta.narthex_objects(&source_dir).unwrap();
+        let targets = copied_meta.narthex_objects(&target_dir).unwrap();
+        let descriptors = sources
+            .iter()
+            .zip(&targets)
+            .map(|(source, target)| FileDescriptor::NarthexObject {
+                source: source.path.clone(),
+                target: target.path.clone(),
+                size: target.file_size,
+            })
+            .collect();
+        RegionFileCopier::new(owner.access_layer.clone())
+            .copy_files(source, target, descriptors, 2)
+            .await
+            .unwrap();
+        let store = owner.access_layer.object_store();
+        for (source, target) in sources.iter().zip(&targets) {
+            assert_eq!(
+                store.read(&source.path).await.unwrap().to_bytes(),
+                store.read(&target.path).await.unwrap().to_bytes()
+            );
+        }
+        let handle = crate::sst::file::FileHandle::new(
+            copied_meta,
+            crate::test_util::new_noop_file_purger(),
+        );
+        let reader = ColumnarReader::open(store.clone(), handle, &target_dir)
+            .await
+            .unwrap();
+        let keys: Vec<_> = reader.read_full_keys().try_collect().await.unwrap();
+        assert_eq!(keys.len(), 2);
+        for target in targets {
+            store.delete(&target.path).await.unwrap();
+        }
+    }
     if fail_copy {
         let missing = before
             .files
@@ -1272,7 +1314,7 @@ async fn test_region_storage_format_admission(
         FileFormat::Parquet
     } else {
         FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            manifest_size: 1,
+            catalog_tail_size: 1,
             parts: Default::default(),
             window: crate::sst::file::WindowSequence {
                 start: 0,

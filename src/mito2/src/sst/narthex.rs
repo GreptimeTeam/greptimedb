@@ -321,7 +321,7 @@ pub(crate) async fn write_series(
                 crate::series_index::columnar::invalid("empty narthex index source set")
             })?,
         format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            manifest_size: 0,
+            catalog_tail_size: 0,
             parts: Default::default(),
             window,
         })),
@@ -407,12 +407,15 @@ pub(crate) async fn write_series(
         .observe(finish.elapsed().as_secs_f64());
     file.file_size = artifact.file_size;
     if let FileFormat::NarthexSeriesIndex(index) = &mut file.format {
-        // The series codec returns its manifest after the ordered parts.
-        let (manifest, parts) = artifact.objects.split_last().ok_or_else(|| {
-            crate::series_index::columnar::invalid("missing Narthex series manifest")
-        })?;
-        index.manifest_size = manifest.file_size;
-        index.parts = parts
+        index.catalog_tail_size = artifact
+            .objects
+            .last()
+            .and_then(|part| part.tail_size)
+            .ok_or_else(|| {
+                crate::series_index::columnar::invalid("missing Narthex series catalog")
+            })?;
+        index.parts = artifact
+            .objects
             .iter()
             .map(|part| NarthexPartMeta {
                 file_size: part.file_size,

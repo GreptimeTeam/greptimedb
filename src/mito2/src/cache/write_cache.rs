@@ -619,17 +619,18 @@ impl NarthexUpload {
         }
     }
 
-    /// Each codec closes parts in ID order and closes the manifest last.
+    /// Each codec closes parts in ID order.
     pub(crate) async fn upload_closed(&mut self, path: &str) -> Result<()> {
         let mut key = self.manifest_key;
-        if !path.ends_with("/manifest.json") {
-            let part = Some(self.uploaded.len() as u32);
-            key.file_type = match key.file_type {
-                FileType::Samples(_) => FileType::Samples(part),
-                FileType::Series(_) => FileType::Series(part),
-                _ => unreachable!(),
-            };
-        }
+        let part = Some(
+            u32::try_from(self.uploaded.len())
+                .map_err(|_| crate::series_index::columnar::invalid("too many Narthex parts"))?,
+        );
+        key.file_type = match key.file_type {
+            FileType::Samples(_) => FileType::Samples(part),
+            FileType::Series(_) => FileType::Series(part),
+            _ => unreachable!(),
+        };
         self.uploaded.push(key);
         let disk = self.cache.file_cache();
         disk.local_store()
@@ -980,8 +981,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::failed_manifest(false)]
-    #[case::cancelled_manifest(true)]
+    #[case::failed_final_part(false)]
+    #[case::cancelled_final_part(true)]
     #[tokio::test]
     async fn narthex_upload_cleans_staged_and_uploaded_parts(#[case] cancel: bool) {
         use crate::series_index::artifact::ArtifactObject;
@@ -993,12 +994,12 @@ mod tests {
             .await;
         let local = cache.file_cache().local_store();
         let signal = CancellationToken::new();
-        let on_manifest = signal.clone();
+        let on_final_part = signal.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if path.ends_with("manifest.json") {
+                if path.ends_with("part-2.series") {
                     if cancel {
-                        on_manifest.cancel();
+                        on_final_part.cancel();
                     }
                     return Box::new(FailingUploadWriter {
                         inner,
@@ -1020,7 +1021,7 @@ mod tests {
         for (part, name) in [
             (Some(0), "part-0.series"),
             (Some(1), "part-1.series"),
-            (None, "manifest.json"),
+            (Some(2), "part-2.series"),
         ] {
             let path = format!("{artifact_dir}{name}");
             local

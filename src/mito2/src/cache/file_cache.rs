@@ -825,7 +825,7 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
-    /// The Narthex inventory ends with its manifest; all preceding objects are in part-ID order.
+    /// Narthex objects are in part-ID order.
     pub(crate) fn narthex_objects(
         file: &crate::sst::file::FileMeta,
         region_dir: &str,
@@ -833,16 +833,11 @@ impl IndexKey {
         let Some(objects) = file.narthex_objects(region_dir) else {
             return Vec::new();
         };
-        let has_manifest = matches!(
-            &file.format,
-            crate::sst::file::FileFormat::NarthexSeriesIndex(_)
-        );
-        let manifest_index = has_manifest.then(|| objects.len() - 1);
         objects
             .into_iter()
             .enumerate()
             .map(|(i, object)| {
-                let part = (Some(i) != manifest_index).then_some(i as u32);
+                let part = Some(i as u32);
                 let kind = match &file.format {
                     crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part),
                     crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part),

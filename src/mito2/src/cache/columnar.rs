@@ -43,7 +43,7 @@ pub(crate) struct MetadataPart {
 // even when its source SST is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
-    SeriesManifest(FileId),
+    SeriesCatalog(FileId),
     SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
@@ -63,7 +63,7 @@ pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
 
 #[derive(Clone)]
 pub(crate) enum NarthexMetadata {
-    SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
+    SeriesCatalog(Arc<(Arc<series::Catalog>, SchemaRef)>),
     SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
@@ -91,7 +91,7 @@ macro_rules! metadata_value {
         }
     };
 }
-metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
+metadata_value!((Arc<series::Catalog>, SchemaRef), SeriesCatalog);
 metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
