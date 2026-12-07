@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use datatypes::arrow::array::{Float64Array, UInt32Array};
 use datatypes::arrow::buffer::{NullBuffer, ScalarBuffer};
@@ -278,10 +277,10 @@ fn a_selection_reads_its_axis_once() {
     let times: Vec<i64> = (0..rows).map(|row| row as i64).collect();
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0; rows])));
     let read = |range: RangeInclusive<i64>, step: i64| -> u64 {
-        AXIS_ROWS_READ.store(0, Ordering::Relaxed);
+        AXIS_ROWS_READ.set(0);
         let (selected, _) = select(&times, &fields, range, step, 10, 0).unwrap();
         assert!(!selected.is_empty(), "the selection is what reads the axis");
-        AXIS_ROWS_READ.load(Ordering::Relaxed)
+        AXIS_ROWS_READ.get()
     };
     assert_eq!(
         read(0..=rows as i64 - 1, 1),
@@ -295,6 +294,31 @@ fn a_selection_reads_its_axis_once() {
             "step {step} read {visited} rows of a {} row axis",
             rows
         );
+    }
+}
+
+#[test]
+fn regular_dense_selection_matches_scalar_across_stale_rows_and_duplicate_times() {
+    let mut times: Vec<i64> = (0..160).map(|index| 50 + index * 30).collect();
+    times[64] = times[63];
+    times[121] += 2;
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let mut samples: Vec<_> = (0..times.len()).map(|index| Some(index as f64)).collect();
+    samples[81] = Some(stale);
+    samples[90] = None;
+    let first = Samples::from_float(Float64Array::from(samples));
+    let dense = SeriesFields::one(first.clone());
+    let reference = SeriesFields::try_from_vec(vec![
+        first,
+        Samples::from_float(Float64Array::from(vec![0.0; times.len()])),
+    ])
+    .unwrap();
+    for (start, step, lookback, offset) in [(73, 30, 90, 12), (62, 30, 12, 0), (58, 60, 10, 0)] {
+        let range = start..=4_500;
+        let want =
+            select_instants(&times, &reference, range.clone(), step, lookback, offset).unwrap();
+        let got = select_instants(&times, &dense, range, step, lookback, offset).unwrap();
+        assert_eq!(got, want);
     }
 }
 
