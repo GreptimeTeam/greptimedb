@@ -472,7 +472,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 for bytes in keys {
                     let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(&key)) {
+                        && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
                             .context(NewRecordBatchSnafu)?;
@@ -502,7 +502,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     while end < batch.num_rows() && values.value(keys.keys().value(end) as usize) == bytes { end += 1; }
                     let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(&key)) {
+                        && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
                         yield SamplesBatch::Series { batch: projected.slice(start, end-start), key };
                     }
                     start = end;
