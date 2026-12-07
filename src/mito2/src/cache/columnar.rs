@@ -14,9 +14,10 @@
 
 //! Immutable Narthex reader metadata shares the decoded SST reservation.
 
-use datatypes::arrow::datatypes::SchemaRef;
+use std::ops::Range;
 use std::sync::Arc;
 
+use datatypes::arrow::datatypes::SchemaRef;
 use snafu::IntoError;
 use store_api::storage::FileId;
 
@@ -321,23 +322,10 @@ impl PartArea {
         ))
     }
 
-    /// Peak temporary bytes for aligned pages and the requested slices.
-    pub(crate) fn page_fetch_bytes(&self, ranges: &[std::ops::Range<u64>]) -> Option<usize> {
+    /// Peak temporary bytes for aligned pages and slices of ranges sorted by start.
+    pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[Range<u64>]) -> Option<usize> {
         let pages = self.cache.as_ref()?.memory.as_ref()?.page_cache.as_ref()?;
-        let size = pages.page_size();
-        let area_size = self.bounds.end - self.bounds.start;
-        let aligned = ranges
-            .iter()
-            .filter(|r| !r.is_empty())
-            .map(|r| {
-                let start = r.start - self.bounds.start;
-                let end = r.end - self.bounds.start;
-                start / size * size..(end.div_ceil(size) * size).min(area_size)
-            })
-            .collect::<Vec<_>>();
-        let bytes = 2 * common_cache::paged::unique_requested_bytes(&aligned)
-            + ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-        usize::try_from(bytes).ok()
+        aligned_page_fetch_bytes(&self.bounds, pages.page_size(), ranges)
     }
 
     /// A worker can outlive the requesting stream. Keep its read guard until I/O finishes.
@@ -415,6 +403,28 @@ impl common_base::range_read::RangeReader for NarthexPageReader {
             .await
             .map_err(narthex_page_io_error)
     }
+}
+
+fn aligned_page_fetch_bytes(
+    bounds: &Range<u64>,
+    size: u64,
+    ranges: &[Range<u64>],
+) -> Option<usize> {
+    let area_size = bounds.end - bounds.start;
+    debug_assert!(ranges.is_sorted_by_key(|range| range.start));
+    let mut covered_end = 0;
+    let mut aligned_bytes = 0;
+    let mut requested_bytes = 0;
+    for range in ranges.iter().filter(|range| !range.is_empty()) {
+        let start = range.start - bounds.start;
+        let end = range.end - bounds.start;
+        let aligned_start = start / size * size;
+        let aligned_end = (end.div_ceil(size) * size).min(area_size);
+        aligned_bytes += aligned_end.saturating_sub(aligned_start.max(covered_end));
+        covered_end = covered_end.max(aligned_end);
+        requested_bytes += end - start;
+    }
+    usize::try_from(2 * aligned_bytes + requested_bytes).ok()
 }
 
 fn narthex_page_io_error(error: object_store::Error) -> std::io::Error {
@@ -531,6 +541,24 @@ where
 mod tests {
     use super::*;
     use crate::cache::CacheManager;
+
+    #[test]
+    fn page_fetch_charge_counts_shared_pages_once() {
+        let part = 100..125;
+        assert_eq!(
+            aligned_page_fetch_bytes(
+                &part,
+                8,
+                &[101..103, 106..113, 113..115, 118..118, 124..125]
+            ),
+            Some(46)
+        );
+        assert_eq!(
+            aligned_page_fetch_bytes(&part, 8, &[101..110, 103..114, 103..104]),
+            Some(53)
+        );
+        assert_eq!(aligned_page_fetch_bytes(&part, 8, &[]), Some(0));
+    }
 
     #[tokio::test]
     async fn decoded_series_can_use_the_only_page_load_worker() {
