@@ -541,16 +541,22 @@ pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: boo
     }
 }
 
-/// Advances a reset cursor by one when the next window only crosses that reset.
+/// Finds the reset boundary with work proportional to the logarithm of the cursor advance.
 fn reset_count_through(resets: &[CounterReset], position: u64) -> usize {
-    match resets {
-        [] => 0,
-        [first, ..] if first.position > position => 0,
-        [_, second, rest @ ..] if second.position <= position => {
-            2 + rest.partition_point(|reset| reset.position <= position)
-        }
-        _ => 1,
+    if resets.first().is_none_or(|reset| reset.position > position) {
+        return 0;
     }
+    let mut upper = 1;
+    while resets
+        .get(upper)
+        .is_some_and(|reset| reset.position <= position)
+    {
+        upper *= 2;
+    }
+    // The last probed position below the boundary was upper / 2.
+    let lower = upper / 2 + 1;
+    lower
+        + resets[lower..upper.min(resets.len())].partition_point(|reset| reset.position <= position)
 }
 
 /// The span one window's extrapolation factor is measured over. A float window starts both
@@ -759,7 +765,27 @@ impl std::hash::Hash for RangeFunction {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtrapolationSpan, extrapolated_rate_of, extrapolation_factor};
+    use super::{
+        CounterReset, ExtrapolationSpan, extrapolated_rate_of, extrapolation_factor,
+        reset_count_through,
+    };
+
+    #[test]
+    fn reset_cursor_matches_partition_point() {
+        let resets: Vec<_> = (1..=65)
+            .map(|index| CounterReset {
+                position: index * 3,
+                previous_value: 0.0,
+            })
+            .collect();
+        for len in 0..=resets.len() {
+            let prefix = &resets[..len];
+            for position in 0..=200 {
+                let expected = prefix.partition_point(|reset| reset.position <= position);
+                assert_eq!(reset_count_through(prefix, position), expected);
+            }
+        }
+    }
 
     #[derive(Clone, Copy, Debug)]
     struct Window {
