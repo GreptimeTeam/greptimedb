@@ -1085,7 +1085,7 @@ fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
 fn matches(
     bounds: Bounds,
     request: &SamplesReadRequest,
-    ids: Option<&BTreeSet<MetricSeriesId>>,
+    ids: Option<&[MetricSeriesId]>,
 ) -> bool {
     if !overlaps_time(bounds.min, bounds.max, request) {
         return false;
@@ -1099,8 +1099,20 @@ fn matches(
             tsid: u64::MAX,
         });
     }
-    first <= last && ids.is_none_or(|ids| ids.range(first..=last).next().is_some())
+    if first > last {
+        return false;
+    }
+    ids.is_none_or(|ids| {
+        if let [id] = ids {
+            return first <= *id && *id <= last;
+        }
+        ids.get(ids.partition_point(|id| *id < first))
+            .is_some_and(|id| *id <= last)
+    })
 }
+/// Lists the physical positions that overlap this request. The decoded page size bounds
+/// the output, so selection can use one stream-local buffer without a heap allocation.
+
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
     cache: Option<&MetadataCache>,
@@ -1907,7 +1919,7 @@ async fn prefetch_blocks(
     start: usize,
     field_ids: &HashSet<u32>,
     request: &SamplesReadRequest,
-    ids: Option<&BTreeSet<MetricSeriesId>>,
+    ids: Option<&[MetricSeriesId]>,
     projection: &[usize],
     areas: Areas,
     metrics: &mut ColumnarReadMetrics,
