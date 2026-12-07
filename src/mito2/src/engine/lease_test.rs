@@ -442,6 +442,23 @@ async fn test_leader_grant_exits_staging() {
     assert!(!grant_at(&engine, RegionRole::Leader, sent_before, None));
     assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
 
+    // A rolled back repartition leaves the region staging, and the next one repeats the entry.
+    let sent_before_repeat = Instant::now();
+    let request = EnterStagingRequest {
+        partition_directive: StagingPartitionDirective::RejectAllWrites,
+    };
+    engine
+        .handle_request(REGION_ID, RegionRequest::EnterStaging(request))
+        .await
+        .unwrap();
+    assert!(!grant_at(
+        &engine,
+        RegionRole::Leader,
+        sent_before_repeat,
+        None
+    ));
+    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+
     grant(&engine, RegionRole::Leader, Instant::now() + LEASE);
     assert_eq!(
         RegionRoleState::Leader(RegionLeaderState::Writable),

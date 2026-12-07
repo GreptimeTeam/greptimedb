@@ -706,6 +706,19 @@ impl MitoRegion {
         Ok(())
     }
 
+    /// Raises the fence of [Self::set_entering_staging] again for an EnterStaging repeated on a
+    /// staging region: a Leader lease granted before the repeated request marked the route staging
+    /// must not end the session. Returns false if a Leader lease ended staging in the meantime.
+    pub(crate) fn refresh_staging_fence(&self) -> bool {
+        let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
+        // A Leader lease changes the state under this lock.
+        if !self.is_staging() {
+            return false;
+        }
+        fence.staging_started_at = Instant::now();
+        true
+    }
+
     /// Exits the staging state back to writable.
     ///
     /// You should call this method in the worker loop.

@@ -59,9 +59,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
 
-            // If the partition expr matches, return success.
-            sender.send(Ok(0));
-            return;
+            if region.refresh_staging_fence() {
+                sender.send(Ok(0));
+                return;
+            }
         }
         if let Err(e) = region.version().ensure_no_pending_tails() {
             sender.send(Err(e));

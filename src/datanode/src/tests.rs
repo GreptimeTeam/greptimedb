@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -139,6 +140,8 @@ pub struct MockRegionEngine {
     pub(crate) mock_skip_wal_writes: bool,
     /// The candidate lease ids of the leases the engine received.
     pub(crate) candidate_lease_ids: Mutex<Vec<Option<u64>>>,
+    /// How many times the backfilled metadata was persisted.
+    pub(crate) persisted_backfills: AtomicUsize,
     engine: String,
 }
 
@@ -159,6 +162,7 @@ impl MockRegionEngine {
                 mock_confirmed_leader: None,
                 mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
+                persisted_backfills: AtomicUsize::default(),
                 engine: engine.to_string(),
             }),
             rx,
@@ -184,6 +188,7 @@ impl MockRegionEngine {
                 mock_confirmed_leader: None,
                 mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
+                persisted_backfills: AtomicUsize::default(),
                 engine: engine.to_string(),
             }),
             rx,
@@ -209,6 +214,7 @@ impl MockRegionEngine {
                 mock_confirmed_leader: None,
                 mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
+                persisted_backfills: AtomicUsize::default(),
                 engine: engine.to_string(),
             }),
             rx,
@@ -235,6 +241,7 @@ impl MockRegionEngine {
             mock_confirmed_leader: None,
             mock_skip_wal_writes: false,
             candidate_lease_ids: Mutex::default(),
+            persisted_backfills: AtomicUsize::default(),
             engine: engine.to_string(),
         };
 
@@ -319,6 +326,11 @@ impl RegionEngine for MockRegionEngine {
             .push(candidate_lease_id);
         // A mocked role stays, so a grant of another role is not applied.
         Ok(self.mock_role.flatten().is_none_or(|mocked| mocked == role))
+    }
+
+    async fn persist_backfilled_metadata(&self, _region_id: RegionId) -> Result<(), BoxedError> {
+        self.persisted_backfills.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn set_region_role_state_gracefully(

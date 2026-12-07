@@ -26,7 +26,7 @@ use common_meta::heartbeat::handler::{
 };
 use common_telemetry::{debug, error, info, trace, warn};
 use snafu::OptionExt;
-use store_api::region_engine::{GrantedRegion, RegionRole, SettableRegionRoleState};
+use store_api::region_engine::{GrantedRegion, RegionRole};
 use store_api::region_request::{RegionCloseRequest, RegionRequest};
 use store_api::storage::RegionId;
 #[cfg(test)]
@@ -522,18 +522,13 @@ impl CountdownTask {
 
 #[cfg(test)]
 mod test {
-
-    use std::sync::atomic::AtomicUsize;
-
     use api::v1::Rows;
     use api::v1::meta::{HeartbeatResponse, RegionLease};
     use common_meta::heartbeat::mailbox::HeartbeatMailbox;
     use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
     use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
-    use store_api::region_engine::{
-        RegionEngine, SetRegionRoleStateResponse, SetRegionRoleStateSuccess,
-    };
+    use store_api::region_engine::{RegionEngine, SettableRegionRoleState};
     use store_api::region_request::{
         EnterStagingRequest, RegionPutRequest, StagingPartitionDirective,
     };
@@ -573,24 +568,15 @@ mod test {
         alive_keeper.handle(&mut ctx).await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ignored_leader_grant_does_not_finalize_leadership() {
-        common_telemetry::init_default_ut_logging();
+    /// Grants Leader to a follower whose engine reports `mock_role`, and returns how many times
+    /// the datanode finalized the promotion.
+    async fn finalizations_after_leader_grant(mock_role: Option<RegionRole>) -> usize {
         let region_server = mock_region_server();
-        let finalized = Arc::new(AtomicUsize::new(0));
         let (engine, _) = MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |engine| {
-            // The engine ignores the grant, so the region stays a follower.
-            engine.mock_role = Some(Some(RegionRole::Follower));
-            let finalized = finalized.clone();
-            engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(move |_| {
-                finalized.fetch_add(1, Ordering::Relaxed);
-                Ok(SetRegionRoleStateResponse::success(
-                    SetRegionRoleStateSuccess::mito(0),
-                ))
-            }));
+            engine.mock_role = Some(mock_role);
         });
         let region_id = RegionId::new(1024, 1);
-        region_server.register_test_region(region_id, engine);
+        region_server.register_test_region(region_id, engine.clone());
         let alive_keeper =
             RegionAliveKeeper::new(region_server.clone(), None, Duration::from_millis(100));
         alive_keeper.register_region(region_id).await;
@@ -603,7 +589,19 @@ mod test {
         handle_lease_response(&alive_keeper, vec![grant]).await;
         // The countdown task has handled the grant once it answers.
         alive_keeper.deadline(region_id).await.unwrap();
-        assert_eq!(0, finalized.load(Ordering::Relaxed));
+        engine.persisted_backfills.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_applied_leader_grant_finalizes_leadership() {
+        common_telemetry::init_default_ut_logging();
+        // The engine ignores the grant and the region stays a follower.
+        assert_eq!(
+            0,
+            finalizations_after_leader_grant(Some(RegionRole::Follower)).await
+        );
+        // The engine applies the grant to a region that was not a leader.
+        assert_eq!(1, finalizations_after_leader_grant(None).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
