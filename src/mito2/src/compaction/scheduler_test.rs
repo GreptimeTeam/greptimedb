@@ -1213,8 +1213,10 @@ async fn test_pick_result_refreshes_replaced_selected_file() {
         .await;
 
     assert_eq!(job_scheduler.num_jobs(), 1);
-    assert!(!stale.compacting());
+    // The reservation belongs to the SST, not to one metadata view of it: the plan
+    // takes it on the refreshed handle, and the replaced one reports the same state.
     assert!(current.compacting());
+    assert!(stale.compacting());
     assert_eq!(current.meta_ref().index_version, 1);
 }
 
