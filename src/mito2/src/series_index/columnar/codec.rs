@@ -208,33 +208,28 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 
 pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
-    offset: usize,
 }
 impl<'a> Cursor<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+        Self { bytes }
     }
     pub(crate) fn remaining(&self) -> usize {
-        self.bytes.len() - self.offset
+        self.bytes.len()
     }
     pub(crate) fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let end = self
-            .offset
-            .checked_add(count)
-            .ok_or_else(|| invalid("series length overflow"))?;
-        let result = self
+        let (result, rest) = self
             .bytes
-            .get(self.offset..end)
+            .split_at_checked(count)
             .ok_or_else(|| invalid("truncated series payload"))?;
-        self.offset = end;
+        self.bytes = rest;
         Ok(result)
     }
     #[inline(always)]
     pub(crate) fn u8(&mut self) -> Result<u8> {
-        let Some(&byte) = self.bytes.get(self.offset) else {
+        let Some((&byte, rest)) = self.bytes.split_first() else {
             return Err(invalid("truncated series payload"));
         };
-        self.offset += 1;
+        self.bytes = rest;
         Ok(byte)
     }
     pub(crate) fn u16(&mut self) -> Result<u16> {
@@ -261,16 +256,23 @@ impl<'a> Cursor<'a> {
             .map_err(|_| invalid("invalid series UTF-8"))
     }
     pub(crate) fn varint(&mut self) -> Result<u64> {
-        let mut value = 0;
-        for shift in (0..70).step_by(7) {
-            let byte = self.u8()?;
-            require(shift != 63 || byte <= 1, "series varint overflow")?;
-            value |= u64::from(byte & 127) << shift;
-            if byte & 128 == 0 {
+        let first = self.u8()?;
+        if first < 128 {
+            return Ok(u64::from(first));
+        }
+        let mut value = u64::from(first & 127);
+        for (index, &byte) in self.bytes.iter().take(9).enumerate() {
+            // At the tenth byte, only the top bit of a u64 can still be set.
+            if index == 8 && byte > 1 {
+                return Err(invalid("series varint overflow"));
+            }
+            value |= u64::from(byte & 127) << (7 * (index + 1));
+            if byte < 128 {
+                self.bytes = &self.bytes[index + 1..];
                 return Ok(value);
             }
         }
-        Err(invalid("series varint overflow"))
+        Err(invalid("truncated series payload"))
     }
     pub(crate) fn end(self) -> Result<()> {
         require(self.remaining() == 0, "trailing series payload bytes")

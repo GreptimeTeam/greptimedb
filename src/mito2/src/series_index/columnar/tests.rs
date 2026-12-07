@@ -45,6 +45,33 @@ use crate::sst::file::{
 use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 
+#[test]
+fn varint_boundaries_and_truncated_values() {
+    let mut encoded = Vec::new();
+    let mut values = vec![0, u64::MAX];
+    for shift in (7..64).step_by(7) {
+        values.extend([(1 << shift) - 1, 1 << shift]);
+    }
+    for &value in &values {
+        codec::put_varint(&mut encoded, value);
+    }
+    let mut cursor = codec::Cursor::new(&encoded);
+    for value in values {
+        assert_eq!(cursor.varint().unwrap(), value);
+    }
+    cursor.end().unwrap();
+
+    for len in 0..10 {
+        assert!(codec::Cursor::new(&[0x80; 10][..len]).varint().is_err());
+    }
+    for last in [2, 0x80, 0xff] {
+        let mut overflow = [0x80; 10];
+        overflow[9] = last;
+        assert!(codec::Cursor::new(&overflow).varint().is_err());
+    }
+    assert_eq!(codec::Cursor::new(&[0x80, 0]).varint().unwrap(), 0);
+}
+
 fn metadata() -> RegionMetadataRef {
     Arc::new(sst_region_metadata_with_encoding(
         PrimaryKeyEncoding::Sparse,
