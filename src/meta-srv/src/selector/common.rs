@@ -213,10 +213,9 @@ mod tests {
         ];
 
         for i in 1..=5 {
-            let opts = SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+            let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                 .min_required_items(i)
-                .build()
-                .unwrap();
+                .build();
 
             let selected_peers: HashSet<_> =
                 choose_items(&opts, &mut RandomWeightedChoose::new(weight_array.clone()))
@@ -227,21 +226,19 @@ mod tests {
             assert_eq!(i, selected_peers.len());
         }
 
-        let opts = SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+        let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
             .min_required_items(6)
-            .build()
-            .unwrap();
+            .build();
 
         let selected_result =
             choose_items(&opts, &mut RandomWeightedChoose::new(weight_array.clone()));
         assert!(selected_result.is_err());
 
         for i in 1..=50 {
-            let opts = SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+            let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                 .min_required_items(i)
                 .allow_duplication(true)
-                .build()
-                .unwrap();
+                .build();
 
             let selected_peers =
                 choose_items(&opts, &mut RandomWeightedChoose::new(weight_array.clone())).unwrap();
@@ -401,17 +398,13 @@ mod tests {
                 let peers = selector
                     .select(
                         &ctx,
-                        SelectorOptionsBuilder::new(
-                            has_requirements.then_some(&affinity_requirements).map_or(
-                                SelectionAffinity::Unconstrained,
-                                SelectionAffinity::WithRequirements,
-                            ),
-                        )
+                        SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                            has_requirements.then_some(&affinity_requirements),
+                        ))
                         .min_required_items(if enabled { 1 } else { 3 })
                         .exclude_peer_ids(HashSet::from([3]))
                         .workload_filter(accept_ingest_workload)
-                        .build()
-                        .unwrap(),
+                        .build(),
                     )
                     .await
                     .unwrap();
@@ -456,8 +449,7 @@ mod tests {
             let opts = SelectorOptionsBuilder::new(SelectionAffinity::WithRequirements(
                 &affinity_requirements,
             ))
-            .build()
-            .unwrap();
+            .build();
             for _ in 0..2 {
                 assert_eq!(
                     selector.select(&ctx, opts.clone()).await.unwrap(),
@@ -488,15 +480,13 @@ mod tests {
                     let peers = selector
                         .select(
                             &ctx,
-                            SelectorOptionsBuilder::new(affinity.map_or(
-                                SelectionAffinity::Unconstrained,
-                                SelectionAffinity::WithRequirements,
+                            SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                                affinity,
                             ))
                             .min_required_items(2)
                             .allow_duplication(true)
                             .exclude_peer_ids(excluded.into_iter().collect())
-                            .build()
-                            .unwrap(),
+                            .build(),
                         )
                         .await
                         .unwrap();
@@ -509,13 +499,9 @@ mod tests {
                 let error = selector
                     .select(
                         &ctx,
-                        SelectorOptionsBuilder::new(affinity.map_or(
-                            SelectionAffinity::Unconstrained,
-                            SelectionAffinity::WithRequirements,
-                        ))
-                        .exclude_peer_ids(HashSet::from([1, 2]))
-                        .build()
-                        .unwrap(),
+                        SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(affinity))
+                            .exclude_peer_ids(HashSet::from([1, 2]))
+                            .build(),
                     )
                     .await
                     .unwrap_err();
@@ -557,17 +543,13 @@ mod tests {
                         let result = selector
                             .select(
                                 &ctx,
-                                SelectorOptionsBuilder::new(
-                                    has_requirements.then_some(&affinity_requirements).map_or(
-                                        SelectionAffinity::Unconstrained,
-                                        SelectionAffinity::WithRequirements,
-                                    ),
-                                )
+                                SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                                    has_requirements.then_some(&affinity_requirements),
+                                ))
                                 .min_required_items(required)
                                 .exclude_peer_ids(HashSet::from([3]))
                                 .workload_filter(accept_ingest_workload)
-                                .build()
-                                .unwrap(),
+                                .build(),
                             )
                             .await;
                         let retries =
@@ -625,8 +607,7 @@ mod tests {
                     SelectorOptionsBuilder::new(SelectionAffinity::WithRequirements(
                         &affinity_requirements,
                     ))
-                    .build()
-                    .unwrap(),
+                    .build(),
                 )
                 .await
                 .unwrap_err();
@@ -760,17 +741,13 @@ mod tests {
             let result = selector
                 .select(
                     &ctx,
-                    SelectorOptionsBuilder::new(
-                        has_requirements.then_some(&affinity_requirements).map_or(
-                            SelectionAffinity::Unconstrained,
-                            SelectionAffinity::WithRequirements,
-                        ),
-                    )
+                    SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                        has_requirements.then_some(&affinity_requirements),
+                    ))
                     .min_required_items(required)
                     .exclude_peer_ids(HashSet::from([3]))
                     .workload_filter(accept_ingest_workload)
-                    .build()
-                    .unwrap(),
+                    .build(),
                 )
                 .await;
             assert_eq!(discovery.reads.load(Ordering::Relaxed), expected_reads);

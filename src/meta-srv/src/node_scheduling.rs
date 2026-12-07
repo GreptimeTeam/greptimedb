@@ -348,10 +348,9 @@ mod tests {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                     .min_required_items(2)
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .await
             .unwrap();
@@ -363,10 +362,9 @@ mod tests {
         let err = selector
             .select(
                 &ctx,
-                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                     .min_required_items(3)
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .await
             .unwrap_err();
@@ -388,10 +386,9 @@ mod tests {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                     .min_required_items(2)
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .await
             .unwrap();

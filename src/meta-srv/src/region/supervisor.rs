@@ -711,15 +711,14 @@ impl RegionSupervisor {
                 for (excluded, regions) in groups {
                     let mut exclude_peer_ids = exclude_peer_ids.clone();
                     exclude_peer_ids.extend(excluded);
-                    let opts = SelectorOptionsBuilder::new(affinity.as_ref().map_or(
-                        SelectionAffinity::Unconstrained,
-                        SelectionAffinity::WithRequirements,
+                    let opts = SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+                        affinity.as_ref(),
                     ))
                     .min_required_items(regions.len())
                     .allow_duplication(true)
                     .exclude_peer_ids(exclude_peer_ids)
                     .workload_filter(accept_ingest_workload)
-                    .build()?;
+                    .build();
                     match selector.select(&self.selector_context, opts).await {
                         Ok(peers) => region_peers.extend(regions.into_iter().zip(peers)),
                         // Other groups may still have candidates.

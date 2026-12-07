@@ -65,14 +65,13 @@ impl MetasrvPeerAllocator {
             );
         }
 
-        let options = SelectorOptionsBuilder::new(alloc_context.affinity.as_ref().map_or(
-            SelectionAffinity::Unconstrained,
-            SelectionAffinity::WithRequirements,
+        let options = SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+            alloc_context.affinity.as_ref(),
         ))
         .min_required_items(min_required_items)
         .allow_duplication(true)
         .workload_filter(accept_ingest_workload)
-        .build()?;
+        .build();
         let peers = self.selector.select(&self.ctx, options).await?;
         ensure!(
             peers.len() >= min_required_items,
@@ -98,7 +97,6 @@ impl PeerAllocator for MetasrvPeerAllocator {
 
 #[cfg(test)]
 mod tests {
-    use crate::selector::SelectorOptions;
     use std::collections::HashMap;
     use std::ptr;
     use std::sync::Arc;
@@ -110,8 +108,8 @@ mod tests {
     use common_meta::cluster::NodeInfo;
 
     use super::*;
-    use crate::selector::Selector;
     use crate::selector::round_robin::RoundRobinSelector;
+    use crate::selector::{Selector, SelectorOptions};
     use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
 
     struct OnlySecondNode;

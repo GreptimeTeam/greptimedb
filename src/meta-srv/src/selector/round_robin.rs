@@ -185,11 +185,10 @@ mod test {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                     .min_required_items(4)
                     .allow_duplication(true)
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .await
             .unwrap();
@@ -202,11 +201,10 @@ mod test {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                     .min_required_items(2)
                     .allow_duplication(true)
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .await
             .unwrap();
@@ -245,11 +243,10 @@ mod test {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptionsBuilder::new(SelectionAffinity::Unconstrained)
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
                     .allow_duplication(true)
                     .exclude_peer_ids(HashSet::from([2, 5]))
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .await
             .unwrap();

@@ -97,7 +97,7 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
 }
 
 /// Resolves the explicit destination if it can receive this region.
-pub(super) async fn select_pinned_target(
+pub(crate) async fn select_pinned_target(
     ctx: &mut Context,
     target: DatanodeId,
     route: &RegionRoute,
@@ -111,73 +111,59 @@ pub(super) async fn select_pinned_target(
 }
 
 /// Inputs shared by automatic selections in a dispatch round.
-pub(super) struct AutomaticPlacement {
+pub(crate) struct AutomaticSelectionInputs {
     affinity: Option<AffinityRequirements>,
-    excluded: HashSet<DatanodeId>,
+    unavailable_node_ids: HashSet<DatanodeId>,
 }
 
-impl AutomaticPlacement {
-    async fn new(ctx: &mut Context) -> Result<Self> {
+impl AutomaticSelectionInputs {
+    /// Loads affinity and the node exclusions shared by the dispatch round.
+    pub(crate) async fn load(ctx: &mut Context) -> Result<Self> {
         let source = ctx.persistent_ctx.node_id;
         let affinity =
             common::resolve_migration_affinity(ctx.affinity_resolver.as_deref(), source).await?;
-        let mut excluded = ctx
+        let mut unavailable_node_ids = ctx
             .node_scheduling_manager
             .list_unschedulable_node_ids(NodeSchedulingRole::Datanode)
             .await?;
-        excluded.insert(source);
-        Ok(Self { affinity, excluded })
+        unavailable_node_ids.insert(source);
+        Ok(Self {
+            affinity,
+            unavailable_node_ids,
+        })
     }
 }
 
 /// Selects together regions in a scan group that have the same existing peers.
-pub(super) async fn select_automatic_targets(
+pub(crate) async fn select_automatic_targets(
     ctx: &mut Context,
-    placement: &mut Option<AutomaticPlacement>,
+    inputs: &AutomaticSelectionInputs,
     routes: Vec<RegionRoute>,
 ) -> Result<Vec<(RegionId, Peer)>> {
-    if routes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placement = match placement {
-        Some(placement) => placement,
-        None => match AutomaticPlacement::new(ctx).await {
-            Ok(inputs) => placement.insert(inputs),
-            Err(error) => {
-                let regions = routes
-                    .iter()
-                    .map(|route| route.region.id)
-                    .collect::<Vec<_>>();
-                ctx.handle_migration_error(error, &regions)?;
-                return Ok(Vec::new());
-            }
-        },
-    };
-
     let mut groups = BTreeMap::<BTreeSet<_>, Vec<_>>::new();
     for route in routes {
-        let excluded = route
+        // Hosts already excluded for the whole round do not distinguish selection groups.
+        let host_ids = route
             .leader_peer
             .iter()
             .chain(&route.follower_peers)
             .map(|peer| peer.id)
-            .filter(|id| !placement.excluded.contains(id))
+            .filter(|id| !inputs.unavailable_node_ids.contains(id))
             .collect();
-        groups.entry(excluded).or_default().push(route.region.id);
+        groups.entry(host_ids).or_default().push(route.region.id);
     }
 
     let mut targets = Vec::new();
-    for (excluded, regions) in groups {
-        let mut excluded: HashSet<_> = excluded.into_iter().collect();
-        excluded.extend(&placement.excluded);
-        let options = SelectorOptionsBuilder::new(placement.affinity.as_ref().map_or(
-            SelectionAffinity::Unconstrained,
-            SelectionAffinity::WithRequirements,
+    for (host_ids, regions) in groups {
+        let mut exclude_peer_ids = inputs.unavailable_node_ids.clone();
+        exclude_peer_ids.extend(host_ids);
+        let options = SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+            inputs.affinity.as_ref(),
         ))
         .min_required_items(regions.len())
         .allow_duplication(true)
-        .exclude_peer_ids(excluded)
-        .build()?;
+        .exclude_peer_ids(exclude_peer_ids)
+        .build();
         let peers = match ctx.selector.select(&ctx.selector_ctx, options).await {
             Ok(peers) => peers,
             Err(error::Error::NoEnoughAvailableNode { .. }) => Vec::new(),
@@ -226,7 +212,8 @@ mod tests {
         if let Some(target) = ctx.persistent_ctx.target_node_id {
             return utils::select_pinned_target(ctx, target, &route).await;
         }
-        let mut targets = utils::select_automatic_targets(ctx, &mut None, vec![route]).await?;
+        let inputs = utils::AutomaticSelectionInputs::load(ctx).await?;
+        let mut targets = utils::select_automatic_targets(ctx, &inputs, vec![route]).await?;
         assert_eq!(targets.len(), 1);
         Ok(targets.remove(0).1)
     }

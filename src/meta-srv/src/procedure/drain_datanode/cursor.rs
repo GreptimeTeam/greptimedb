@@ -105,11 +105,13 @@ impl DrainDatanodeCursor {
 
     /// Fills this round's region budget, retaining partial work on retryable errors.
     async fn prepare_batches(&mut self, ctx: &mut Context) -> Result<()> {
-        let mut placement = None;
+        let mut automatic_selection_inputs = None;
         loop {
             utils::ensure_drain_deadline(ctx)?;
             if !self.region_group.is_empty() {
-                let batches = self.prepare_migrations(ctx, &mut placement).await?;
+                let batches = self
+                    .prepare_migrations(ctx, &mut automatic_selection_inputs)
+                    .await?;
                 self.batches.extend(batches);
                 self.region_group.clear();
             }
@@ -139,7 +141,7 @@ impl DrainDatanodeCursor {
     async fn prepare_migrations(
         &mut self,
         ctx: &mut Context,
-        placement: &mut Option<utils::AutomaticPlacement>,
+        automatic_selection_inputs: &mut Option<utils::AutomaticSelectionInputs>,
     ) -> Result<Vec<RegionMigrationTaskBatch>> {
         let mut automatic_routes = Vec::new();
         let mut targets = Vec::new();
@@ -167,7 +169,23 @@ impl DrainDatanodeCursor {
                 automatic_routes.push(route);
             }
         }
-        targets.extend(utils::select_automatic_targets(ctx, placement, automatic_routes).await?);
+        if !automatic_routes.is_empty() {
+            let inputs = match automatic_selection_inputs {
+                Some(inputs) => inputs,
+                None => match utils::AutomaticSelectionInputs::load(ctx).await {
+                    Ok(inputs) => automatic_selection_inputs.insert(inputs),
+                    Err(error) => {
+                        let regions = automatic_routes
+                            .iter()
+                            .map(|route| route.region.id)
+                            .collect::<Vec<_>>();
+                        ctx.handle_migration_error(error, &regions)?;
+                        return Ok(Vec::new());
+                    }
+                },
+            };
+            targets.extend(utils::select_automatic_targets(ctx, inputs, automatic_routes).await?);
+        }
         let groups =
             BatchAggregator::group(targets.into_iter().map(|(id, peer)| (peer.id, (id, peer))));
         let batches = groups
@@ -318,7 +336,12 @@ mod tests {
             Affinity, AffinityReference, AffinityRequirements, AffinityResolver,
         };
 
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+        use common_meta::rpc::store::RangeResponse;
+
+        use crate::key::NodeSchedulingKey;
         use crate::metasrv::SelectorContext;
+        use crate::node_scheduling::NodeSchedulingManager;
         use crate::selector::round_robin::RoundRobinSelector;
         use crate::selector::{Selector, SelectorOptions};
 
@@ -382,14 +405,16 @@ mod tests {
             }
         }
 
-        for (resolver_result, fence_zone_a, target) in [
-            (Some(true), false, 3),
-            (Some(true), true, 2),
-            (Some(false), true, 2),
-            (None, true, 2),
+        for (resolver_result, fence_zone_a, target, topic_count) in [
+            (Some(true), false, 3, 1),
+            (Some(true), true, 2, 1),
+            (Some(false), true, 2, 1),
+            (None, true, 2, 1),
+            (Some(true), false, 3, 2),
         ] {
             let env = TestEnv::new().await;
-            create_kafka_table(&env, 1024, 2, 1).await;
+            let region_count = topic_count * 2;
+            create_kafka_table(&env, 1024, region_count, topic_count).await;
             let mut excluded = HashSet::from([1]);
             if fence_zone_a {
                 env.node_scheduling_manager
@@ -415,20 +440,52 @@ mod tests {
             ctx.selector_ctx.affinity = Arc::new(ZoneAffinity);
             ctx.affinity_resolver = Some(resolver.clone());
             ctx.selector = selector.clone();
+            let scheduling_reads = Arc::new(AtomicUsize::new(0));
+            if !fence_zone_a {
+                // The selector still uses the ordinary scheduling-aware discovery. Count
+                // the explicit read that populates the shared dispatch-round exclusions.
+                let reads = scheduling_reads.clone();
+                ctx.node_scheduling_manager = Arc::new(NodeSchedulingManager::new(Arc::new(
+                    MockKvBackendBuilder::default()
+                        .range_fn(Arc::new(move |request| {
+                            assert_eq!(
+                                request.key,
+                                NodeSchedulingKey::prefix_key(NodeSchedulingRole::Datanode)
+                            );
+                            reads.fetch_add(1, Ordering::Relaxed);
+                            Ok(RangeResponse {
+                                kvs: Vec::new(),
+                                more: false,
+                            })
+                        }))
+                        .build()
+                        .unwrap(),
+                )));
+            }
 
             let (state, _) = DrainDatanodeCursor::default()
                 .next(&mut ctx, &TestingEnv::procedure_context())
                 .await
                 .unwrap();
             let dispatch = state.as_any().downcast_ref::<Dispatch>().unwrap();
-            assert_eq!(1, dispatch.batches.len());
-            assert_eq!(target, dispatch.batches[0].to_peer.id);
+            assert_eq!(topic_count as usize, dispatch.batches.len());
+            let mut regions = Vec::new();
+            for batch in &dispatch.batches {
+                assert_eq!(target, batch.to_peer.id);
+                regions.extend(batch.region_ids.iter().copied());
+            }
+            regions.sort_unstable();
             assert_eq!(
-                vec![RegionId::new(1024, 0), RegionId::new(1024, 1)],
-                dispatch.batches[0].region_ids
+                (0..region_count)
+                    .map(|index| RegionId::new(1024, index))
+                    .collect::<Vec<_>>(),
+                regions,
             );
             assert_eq!(1, resolver.calls.load(Ordering::Relaxed));
-            assert_eq!(1, selector.calls.load(Ordering::Relaxed));
+            assert_eq!(topic_count as usize, selector.calls.load(Ordering::Relaxed));
+            if !fence_zone_a {
+                assert_eq!(1, scheduling_reads.load(Ordering::Relaxed));
+            }
         }
     }
 

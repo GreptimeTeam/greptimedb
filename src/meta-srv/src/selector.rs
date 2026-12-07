@@ -15,6 +15,7 @@
 pub mod common;
 pub mod lease_based;
 pub mod load_based;
+mod options;
 pub mod round_robin;
 #[cfg(test)]
 pub(crate) mod test_utils;
@@ -29,6 +30,8 @@ use strum::AsRefStr;
 
 use crate::error;
 use crate::error::Result;
+
+pub use options::{SelectionAffinity, SelectorOptions, SelectorOptionsBuilder};
 
 #[async_trait::async_trait]
 pub trait Selector: Send + Sync {
@@ -60,92 +63,6 @@ pub trait RegionStatAwareSelector: Send + Sync {
         exclude_peer_ids_by_region: &HashMap<RegionId, BTreeSet<u64>>,
         affinity: Option<&AffinityRequirements>,
     ) -> Result<Self::Output>;
-}
-
-pub use options::{SelectionAffinity, SelectorOptions, SelectorOptionsBuilder};
-
-mod options {
-    use std::collections::HashSet;
-
-    use api::v1::meta::heartbeat_request::NodeWorkloads;
-    use common_meta::affinity::AffinityRequirements;
-    use derive_builder::Builder;
-
-    use crate::error::{self, Result};
-
-    /// The caller's affinity requirements for the initial selection.
-    #[derive(Clone, Copy, Debug)]
-    pub enum SelectionAffinity<'a> {
-        Unconstrained,
-        WithRequirements(&'a AffinityRequirements),
-    }
-
-    /// Options passed to a node selector.
-    #[derive(Debug, Clone, Builder)]
-    #[builder(
-        pattern = "owned",
-        custom_constructor,
-        build_fn(private, name = "try_build")
-    )]
-    pub struct SelectorOptions<'a> {
-        #[builder(private)]
-        affinity: Option<&'a AffinityRequirements>,
-        #[builder(default = "1")]
-        min_required_items: usize,
-        #[builder(default)]
-        allow_duplication: bool,
-        #[builder(default)]
-        exclude_peer_ids: HashSet<u64>,
-        #[builder(default, setter(strip_option))]
-        workload_filter: Option<fn(&NodeWorkloads) -> bool>,
-    }
-
-    impl<'a> SelectorOptionsBuilder<'a> {
-        /// Starts a selection with an explicit affinity choice.
-        pub fn new(affinity: SelectionAffinity<'a>) -> Self {
-            Self::create_empty().affinity(match affinity {
-                SelectionAffinity::Unconstrained => None,
-                SelectionAffinity::WithRequirements(requirements) => Some(requirements),
-            })
-        }
-
-        pub fn build(self) -> Result<SelectorOptions<'a>> {
-            self.try_build().map_err(|error| {
-                error::UnexpectedSnafu {
-                    violated: error.to_string(),
-                }
-                .build()
-            })
-        }
-    }
-
-    impl<'a> SelectorOptions<'a> {
-        pub fn affinity(&self) -> Option<&'a AffinityRequirements> {
-            self.affinity
-        }
-
-        pub fn min_required_items(&self) -> usize {
-            self.min_required_items
-        }
-
-        pub fn allow_duplication(&self) -> bool {
-            self.allow_duplication
-        }
-
-        pub fn exclude_peer_ids(&self) -> &HashSet<u64> {
-            &self.exclude_peer_ids
-        }
-
-        pub fn workload_filter(&self) -> Option<fn(&NodeWorkloads) -> bool> {
-            self.workload_filter
-        }
-
-        /// Preserves all placement constraints except affinity for a fallback attempt.
-        pub(super) fn without_affinity(mut self) -> Self {
-            self.affinity = None;
-            self
-        }
-    }
 }
 
 /// [`SelectorType`] refers to the load balancer used when creating tables.
