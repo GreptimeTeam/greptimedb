@@ -9145,6 +9145,73 @@ fn a_ranking_above_the_final_gathers_the_state_it_ranks() {
     );
 }
 
+#[tokio::test]
+async fn nested_aggregate_folds_inner_groups_before_the_outer_aggregate() {
+    let aggregate = |input: NativeNode, kind, labels: &[&str]| NativeNode {
+        output: input.output.clone(),
+        expr: NativeExpr::Aggregate {
+            input: Box::new(input),
+            op: BoundAggregate {
+                kind,
+                group: Grouping::By(labels.iter().map(|&name| Arc::from(name)).collect()),
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+    };
+    let maximum = aggregate(rate_tree().root().clone(), AggregateKind::Max, &[JOB, HOST]);
+    let tree = NativeTree::try_new(aggregate(maximum, AggregateKind::Sum, &[JOB])).unwrap();
+    let (partial, final_tree) = FusedSeries::split_aggregate(&tree, TIME).unwrap().unwrap();
+    assert_eq!(
+        Some((super::StateGroup::Single, SeriesRouting::CanonicalLabels)),
+        super::state_routing(final_tree.root())
+    );
+
+    let chunk = |key: &str, host: &str, rate| {
+        labelled_chunk(
+            key,
+            &[(JOB, "api"), (HOST, host)],
+            &series_samples(rate),
+            true,
+        )
+    };
+    let partitions = vec![
+        frames(&[chunk("a-1", "a", 1.0), chunk("b-1", "b", 5.0)]),
+        frames(&[chunk("a-2", "a", 4.0), chunk("b-2", "b", 2.0)]),
+    ];
+    let reference = plan_of(frame_node(&tree), memory_exec(partitions.concat())).unwrap();
+    let producer = plan_of(
+        state_export_node(&partial),
+        memory_exec_partitioned(partitions),
+    )
+    .unwrap();
+    let split = plan_of(final_node(&partial, &final_tree), producer).unwrap();
+    assert_eq!(split.properties().partitioning.partition_count(), 1);
+
+    let values = |frames: Vec<(Series, bool)>| {
+        let [(series, true)] = frames.as_slice() else {
+            panic!("expected one completed aggregate");
+        };
+        assert_eq!(series.metric.get(JOB), Some("api"));
+        assert_eq!(series.metric.get(HOST), None);
+        series
+            .fields
+            .get(0)
+            .unwrap()
+            .iter()
+            .map(|value| {
+                let SampleRef::Float(value) = value else {
+                    panic!("expected a float value");
+                };
+                value.to_bits()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = values(frame_decode(reference).await);
+    assert!(!expected.is_empty());
+    assert_eq!(values(frame_decode(split).await), expected);
+}
+
 #[test]
 fn histogram_final_replaces_incompatible_state_router() {
     for (group, old_width, target_width, required_width, old_policy, reuse) in [
