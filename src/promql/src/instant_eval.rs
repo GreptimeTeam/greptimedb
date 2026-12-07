@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::error::{DataFusionError, Result};
-use datatypes::arrow::array::Array;
+use datatypes::arrow::array::{Array, Float64Array};
 use datatypes::series::SeriesLabels;
 use datatypes::series::samples::{DenseSamplesRef, SampleRef, Series, SeriesFields, SeriesSchema};
 
@@ -202,6 +202,12 @@ pub fn select_instants(
         },
         _ => None,
     };
+    if let Some(values) = dense_float
+        && let Some(selection) =
+            select_dense_instants(timestamps, values, &span, step_ms, lookback_ms, offset_ms)
+    {
+        return Ok(selection);
+    }
     let mut sample_cursors = if dense_float.is_some() {
         Vec::new()
     } else {
@@ -255,6 +261,50 @@ pub fn select_instants(
         }
     }
     Ok((indices, evaluation_timestamps))
+}
+
+/// The dense path compares in source milliseconds when the lookback and both
+/// ends of the shifted span fit in i64. Other inputs use the wide comparisons.
+fn select_dense_instants(
+    timestamps: &[i64],
+    values: &Float64Array,
+    span: &InstantCandidateSpan,
+    step_ms: i64,
+    lookback_ms: i64,
+    offset_ms: i64,
+) -> Option<(Vec<u64>, Vec<i64>)> {
+    let start = i64::try_from(span.start - i128::from(offset_ms)).ok()?;
+    let end = i64::try_from(span.end - i128::from(offset_ms)).ok()?;
+    start.checked_sub(lookback_ms)?;
+
+    let nulls = values.nulls();
+    let values = values.values().as_ref();
+    let mut indices = Vec::with_capacity(span.count as usize);
+    let mut evaluation_timestamps = Vec::with_capacity(span.count as usize);
+    let mut cursor = 0;
+    for expected in (start..=end).step_by(step_ms as usize) {
+        while cursor < timestamps.len() && timestamps[cursor] <= expected {
+            row_read();
+            cursor += 1;
+        }
+        let Some(candidate) = cursor.checked_sub(1) else {
+            continue;
+        };
+        let timestamp = timestamps[candidate];
+        if timestamp != expected && timestamp <= expected - lookback_ms {
+            continue;
+        }
+        if is_prometheus_stale_nan(values[candidate])
+            && nulls.is_none_or(|valid| valid.is_valid(candidate))
+        {
+            continue;
+        }
+        indices.push(candidate as u64);
+        // Shifting back recovers a point within the original evaluation span.
+        evaluation_timestamps.push(expected + offset_ms);
+    }
+
+    Some((indices, evaluation_timestamps))
 }
 
 /// `timestamp(v)` over an instant selector: at each point the selection holds, the original time of
