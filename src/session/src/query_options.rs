@@ -39,6 +39,20 @@ pub fn canonical_query_option_name(key: &str) -> Option<String> {
     }
 }
 
+/// The query options `information_schema.session_variables` reports, in the
+/// order it reports them.
+///
+/// Kept next to [`canonical_query_option_name`] so the two cannot drift: the
+/// table produces a row by resolving each name through that function, and an
+/// option missing from this list is absent from the table rather than reported
+/// with its default.
+pub const REPORTED_QUERY_OPTIONS: &[&str] = &[
+    "query.parallelism",
+    "query.allow_query_fallback",
+    "query.enable_remote_dynamic_filter_pushdown",
+    "query.experimental_native_promql",
+];
+
 /// Maximum query parallelism accepted through public query-option inputs.
 pub const MAX_PUBLIC_PARALLELISM: u16 = 1024;
 
@@ -122,4 +136,20 @@ pub fn parse_query_option(
         }
     };
     Ok(Some((canonical, normalized)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_every_reported_query_option_resolves() {
+        for name in REPORTED_QUERY_OPTIONS {
+            assert_eq!(
+                Some(name.to_string()),
+                canonical_query_option_name(name),
+                "{name}"
+            );
+        }
+    }
 }

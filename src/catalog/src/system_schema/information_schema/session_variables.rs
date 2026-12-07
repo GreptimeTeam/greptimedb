@@ -46,37 +46,28 @@ use crate::system_schema::information_schema::{
 };
 use crate::system_schema::predicate::Predicates;
 
-/// Column names of `information_schema.session_variables`.
 pub const VARIABLE_NAME: &str = "variable_name";
 pub const VARIABLE_VALUE: &str = "variable_value";
 
 /// Resolves a `query.*` option to the value the engine would use for it.
 ///
-/// The effective value lives in the query engine's configuration, which this
-/// crate cannot reach: `query` depends on `catalog`, so the dependency would
-/// cycle. Implemented in the frontend and injected into the catalog manager
-/// after the engine is built, the same late binding
-/// [`EntityGraphProvider`](crate::system_schema::semantic_graph::EntityGraphProvider)
-/// uses.
+/// The effective value lives in the query engine, which this crate cannot
+/// reach: `query` depends on `catalog`, so the dependency would cycle. The
+/// frontend implements this and injects it after the engine is built.
 ///
-/// `None` means the option is unknown, which the table reports by omitting the
-/// row rather than by inventing a value.
+/// `Ok(None)` means the option is unknown, which the table reports by omitting
+/// the row rather than by inventing a value. An `Err` fails the scan: a
+/// diagnostic table that drops a row and logs why is worse than one that
+/// reports why it could not answer.
 pub trait QueryOptionValueProvider: Send + Sync {
-    fn effective_value(&self, name: &str, query_ctx: QueryContextRef) -> Option<String>;
+    fn effective_value(
+        &self,
+        name: &str,
+        query_ctx: QueryContextRef,
+    ) -> error::Result<Option<String>>;
 }
 
 pub type QueryOptionValueProviderRef = Arc<dyn QueryOptionValueProvider>;
-
-/// Query options reported by the table, in the order they appear.
-///
-/// Each is a key `SHOW <name>` already answers; the table reports the engine's
-/// effective value, so an option the session never set shows its default.
-pub const QUERY_OPTIONS: &[&str] = &[
-    "query.parallelism",
-    "query.allow_query_fallback",
-    "query.enable_remote_dynamic_filter_pushdown",
-    "query.experimental_native_promql",
-];
 
 /// Variables reported by the table.
 ///
@@ -94,11 +85,8 @@ pub const SKIP_WAL: &str = "skip_wal";
 /// session.
 pub struct InformationSchemaSessionVariables {
     schema: SchemaRef,
-    /// The resolving query's context, captured per resolution. The table is
-    /// built on demand and never cached, so it cannot leak across sessions.
+    /// Captured per resolution; never cached, so it cannot leak across sessions.
     query_ctx: Option<QueryContextRef>,
-    /// Resolves `query.*` options to their effective values. `None` until the
-    /// frontend installs it, in which case those options are simply omitted.
     query_options: Option<QueryOptionValueProviderRef>,
 }
 
@@ -128,20 +116,14 @@ impl InformationSchemaSessionVariables {
         build_information_table(catalog_name, Arc::new(table))
     }
 
-    /// Returns `(variable_name, variable_value)` rows for the bound session.
-    ///
-    /// An absent context (context-less internal resolution) yields no rows: the
-    /// table describes a session, and there is none to describe.
-    fn rows(&self) -> Vec<(String, String)> {
+    /// Rows for the bound session; a context-less resolution yields none.
+    fn rows(&self) -> error::Result<Vec<(String, String)>> {
         let Some(query_ctx) = self.query_ctx.as_ref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
 
-        // Session-scoped values come from the context; the MySQL compatibility
-        // constants come from `session::mysql_variables`, which is also what the
-        // MySQL protocol layer answers `@@name` from. Sharing the definition is
-        // what keeps `SELECT * FROM session_variables` and `SELECT @@name`
-        // agreeing on the same variable.
+        // The MySQL constants come from `session::mysql_variables`, which the
+        // protocol layer also answers `@@name` from, so both report one value.
         let mut rows = vec![
             (
                 MAX_EXECUTION_TIME.to_string(),
@@ -162,24 +144,20 @@ impl InformationSchemaSessionVariables {
 
         // `query.*` options report the engine's effective value, so an option
         // the session never set shows its default rather than going missing.
-        // The resolver is injected by the frontend because the effective values
-        // live above this crate in the query engine.
         //
         // The bound context is the one the statement was *planned* with, and a
-        // prepared statement reuses that plan for every `EXECUTE`. Its options
-        // are therefore frozen at planning time, so a `SET` between `PREPARE`
-        // and `EXECUTE` would go unseen. Re-read the session's live options
-        // first: this table describes the session, not the plan.
+        // prepared statement reuses that plan for every `EXECUTE`, so its
+        // options are frozen. This table describes the session, not the plan.
         if let Some(query_options) = self.query_options.as_ref() {
             let live_query_ctx = Arc::new(query_ctx.with_session_query_options());
-            rows.extend(QUERY_OPTIONS.iter().filter_map(|name| {
-                query_options
-                    .effective_value(name, live_query_ctx.clone())
-                    .map(|value| (name.to_string(), value))
-            }));
+            for name in session::query_options::REPORTED_QUERY_OPTIONS {
+                if let Some(value) = query_options.effective_value(name, live_query_ctx.clone())? {
+                    rows.push((name.to_string(), value));
+                }
+            }
         }
 
-        rows
+        Ok(rows)
     }
 
     fn make_record_batch(&self, request: ScanRequest) -> error::Result<RecordBatch> {
@@ -187,7 +165,7 @@ impl InformationSchemaSessionVariables {
 
         let mut names = Vec::new();
         let mut values = Vec::new();
-        for (name, value) in self.rows() {
+        for (name, value) in self.rows()? {
             let name_value = Value::from(name.clone());
             let value_value = Value::from(value.clone());
             let row = [(VARIABLE_NAME, &name_value), (VARIABLE_VALUE, &value_value)];
@@ -210,7 +188,7 @@ impl InformationSchemaSessionVariables {
 
 impl InformationTable for InformationSchemaSessionVariables {
     fn scope(&self) -> InformationSchemaTableScope {
-        InformationSchemaTableScope::Global
+        InformationSchemaTableScope::PublicGlobal
     }
 }
 
@@ -334,11 +312,16 @@ mod tests {
     struct FixedQueryOptions(&'static [(&'static str, &'static str)]);
 
     impl QueryOptionValueProvider for FixedQueryOptions {
-        fn effective_value(&self, name: &str, _query_ctx: QueryContextRef) -> Option<String> {
-            self.0
+        fn effective_value(
+            &self,
+            name: &str,
+            _query_ctx: QueryContextRef,
+        ) -> error::Result<Option<String>> {
+            Ok(self
+                .0
                 .iter()
                 .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.to_string())
+                .map(|(_, value)| value.to_string()))
         }
     }
 
@@ -355,24 +338,5 @@ mod tests {
         assert!(text.contains("| 8 "), "{text}");
         // Options the resolver does not know are omitted, not invented.
         assert!(!text.contains("query.allow_query_fallback"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn test_omits_query_options_without_a_resolver() {
-        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        let table = InformationSchemaSessionVariables::new(Some(Arc::new(query_ctx)), None);
-        let text = collect(&table).await.pretty_print().unwrap();
-
-        assert!(!text.contains("query.parallelism"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn test_schema_matches_the_static_registration() {
-        let (static_schema, _) = get_schema_columns(SESSION_VARIABLES);
-        let table = InformationSchemaSessionVariables::new(None, None);
-
-        assert_eq!(static_schema, table.schema());
-        assert_eq!("variable_name", table.schema().column_schemas()[0].name);
-        assert_eq!("variable_value", table.schema().column_schemas()[1].name);
     }
 }

@@ -852,10 +852,6 @@ pub async fn show_charsets_dataframe(
 /// fall through to the legacy `SHOW` handling. The value comes from the
 /// engine's effective configuration, so an option the session never set reports
 /// the engine default rather than nothing.
-///
-/// Split out of [`show_query_option`] so that
-/// `information_schema.session_variables` can report the same values without
-/// depending on this crate's output types.
 pub fn effective_query_option_value(
     name: &str,
     query_ctx: QueryContextRef,
