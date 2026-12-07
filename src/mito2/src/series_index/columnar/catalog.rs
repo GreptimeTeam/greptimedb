@@ -22,11 +22,11 @@ use bytes::Bytes;
 use snafu::ResultExt;
 use tokio::sync::mpsc;
 
-use super::codec::{self, Compression, Cursor, put_u64, put_varint};
-use super::{Descriptor, Part, Tag, invalid, require};
 use crate::cache::columnar::ObjectReader;
 use crate::error::{JoinSnafu, OpenDalSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
+use crate::series_index::columnar::codec::{self, Compression, Cursor, put_u64, put_varint};
+use crate::series_index::columnar::{Descriptor, Part, Tag, invalid, require};
 use crate::sst::file::FileTimeRange;
 
 pub(crate) const IO_CHUNK: u64 = 256 * 1024;
