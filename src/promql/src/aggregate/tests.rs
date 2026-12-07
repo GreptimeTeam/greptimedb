@@ -1228,6 +1228,47 @@ fn state_blocks_keep_absolute_indices_across_boundaries_and_gaps() {
     assert_eq!(values_of(&output, 1, 512), (60, b));
 }
 
+#[test]
+fn single_field_dense_sum_matches_nullable_sum() {
+    let schema = schema_with_grid_len(&["value"], 128);
+    let mut dense = Vec::new();
+    let mut nullable = Vec::new();
+    for [a, b, c, d] in [
+        [1e16, f64::INFINITY, -0.0, 7.0],
+        [1.0, f64::NEG_INFINITY, -0.0, 9.0],
+        [-1e16, 3.0, 0.0, f64::MAX],
+    ] {
+        dense.push(sparse_input(
+            &schema,
+            metric("m", &[]),
+            &[62, 63, 64, 66],
+            &[vec![Some(a), Some(b), Some(c), Some(d)]],
+        ));
+        nullable.push(sparse_input(
+            &schema,
+            metric("m", &[]),
+            &[62, 63, 64, 65, 66],
+            &[vec![Some(a), Some(b), Some(c), None, Some(d)]],
+        ));
+    }
+    let fold = |samples| {
+        let output =
+            aggregate_float(&schema, samples, AggregateOp::Sum, Grouping::By(&[])).unwrap();
+        values_of(&output, 0, 128)
+    };
+    let (first, dense) = fold(&dense);
+    let (nullable_first, nullable) = fold(&nullable);
+    assert_eq!(first, nullable_first);
+    assert_eq!(dense.len(), nullable.len());
+    for (a, b) in dense.into_iter().zip(nullable) {
+        assert!(match (a, b) {
+            (Some(a), Some(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            (None, None) => true,
+            _ => false,
+        });
+    }
+}
+
 /// Every float aggregate, over inputs that cross block boundaries with holes, nulls and
 /// non-finite values in two fields, folded as one series each and as the runs those series are
 /// made of.
