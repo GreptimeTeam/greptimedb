@@ -31,13 +31,15 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
-use datatypes::arrow::array::{Float64Array, UInt32Array};
+use datatypes::arrow::array::{Array, Float64Array, UInt32Array};
 use datatypes::series::SeriesLabels;
 use datatypes::series::aggregate_state::{HistogramState, StatePayload};
 use datatypes::series::histogram::{
     CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
-use datatypes::series::samples::{SampleRef, Samples, Series, SeriesFields, SeriesSchema};
+use datatypes::series::samples::{
+    DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+};
 use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::functions::kahan_inc;
@@ -1197,9 +1199,23 @@ impl Group {
                 field_index,
                 op,
             };
+            let dense = field.dense();
+            if let Some(DenseSamplesRef::Float(values)) = dense
+                && values.null_count() == 0
+            {
+                retained = self.accumulate_dense_float(
+                    &series.time,
+                    values.values(),
+                    fold,
+                    budget,
+                    retained,
+                )?;
+                continue;
+            }
             // The branch is per field, but `finish_histogram_group` refuses a group holding both
             // float and histogram state in any field.
             let folds_histograms = histogram_samples(op) == HistogramSamples::Folded
+                && !matches!(dense, Some(DenseSamplesRef::Float(_)))
                 && field
                     .iter()
                     .any(|sample| matches!(sample, SampleRef::Histogram(_)));
@@ -1251,6 +1267,40 @@ impl Group {
                     let start = fold.state_start(at % BLOCK_POINTS);
                     FloatState::new(&mut states[start..start + words], fold.op).update(sample);
                 }
+            }
+        }
+        Ok(retained)
+    }
+
+    /// Updates one block slice at a time using the absolute positions of each grid run.
+    fn accumulate_dense_float(
+        &mut self,
+        time: &TimeAxis,
+        values: &[f64],
+        fold: FieldFold,
+        budget: &mut impl FnMut(usize) -> Result<()>,
+        mut retained: usize,
+    ) -> Result<usize> {
+        let words = fold.op.state_words();
+        let point_words = fold.point_words();
+        let field_words = fold.field_index * words;
+        for run in time.runs() {
+            let mut position = run.position;
+            let mut remaining = &values[run.row..run.row + run.len];
+            while !remaining.is_empty() {
+                let offset = position % BLOCK_POINTS;
+                let len = remaining.len().min(BLOCK_POINTS - offset);
+                let (samples, rest) = remaining.split_at(len);
+                let (states, admitted) =
+                    self.block_states(position / BLOCK_POINTS, fold, budget, retained)?;
+                retained = admitted;
+                let run_states = &mut states[offset * point_words..(offset + len) * point_words];
+                for (point, &sample) in run_states.chunks_exact_mut(point_words).zip(samples) {
+                    FloatState::new(&mut point[field_words..field_words + words], fold.op)
+                        .update(sample);
+                }
+                position += len;
+                remaining = rest;
             }
         }
         Ok(retained)
