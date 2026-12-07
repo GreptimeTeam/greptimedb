@@ -634,15 +634,8 @@ impl SamplesReader {
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let allow_float_put = allow_float_put && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond);
             let samples = samples_meta(&handle)?;
-            // One decoder and one scratch per stream, reused by every block. The decoder holds
-            // the only zstd context this stream builds, and the scratch keeps its containers
-            // instead of rebuilding them per block. Neither is shared with another stream.
-            //
-            // What the stream keeps between blocks is one decompression context (bounded by a
-            // frame's window, which the writer caps at the block's chunk limit) plus the output
-            // scratch its release keeps. It is deliberately not charged to the pool: the native
-            // prepared-samples path supplies an unbounded pool today (TODO: forward
-            // `QueryScanContext`), so a charge here would report rather than enforce.
+            // The stream reuses its output and read buffers. Only the synchronous decoder
+            // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
             // Only the consumer identity is hoisted: a reservation still belongs to one block's
@@ -1490,8 +1483,6 @@ async fn read_block(
     }
     metrics.add_elapsed("columnar_decode", decode_started.elapsed());
     if boundary {
-        // Release the decoder's context and oversized scratch before waiting for the remaining
-        // payloads, and keep the decoder itself: the stream owns one, it is not rebuilt.
         decoder.release();
         let remaining = columns
             .into_iter()
