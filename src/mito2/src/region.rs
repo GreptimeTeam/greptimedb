@@ -50,6 +50,7 @@ use store_api::region_request::{PathType, StagingPartitionDirective};
 use store_api::sst_entry::{self, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use tokio::sync::RwLockWriteGuard;
+use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
@@ -385,9 +386,11 @@ impl MitoRegion {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(labels);
     }
 
-    /// Stops background managers for this region and fences off further promotions.
+    /// Stops background managers for this region, fences off further promotions and cancels an
+    /// in-flight metadata-path catchup replay (see [Self::replays_source_before_writable]).
     pub(crate) async fn stop(&self) {
         self.manifest_ctx.promotion_fence.lock().unwrap().stopped = true;
+        self.manifest_ctx.stopped.cancel();
         self.manifest_ctx
             .manifest_manager
             .write()
@@ -504,6 +507,16 @@ impl MitoRegion {
         self.access_layer.path_type()
     }
 
+    /// Returns whether a handover or takeover of the region replays the entries its source left
+    /// unflushed before it makes the region writable, instead of recording them as a pending tail:
+    /// the region is the metadata region of a metric engine table ([PathType::Metadata]), whose
+    /// rows the metric engine loads once the catchup ends. A range of the source's WAL that cannot
+    /// be read therefore blocks the catchup, which is retried, and `DiscardPendingTails` does not
+    /// apply to it, as no tail is recorded.
+    pub(crate) fn replays_source_before_writable(&self) -> bool {
+        self.path_type() == PathType::Metadata
+    }
+
     /// Returns whether the region is writable.
     pub(crate) fn is_writable(&self) -> bool {
         matches!(
@@ -552,10 +565,10 @@ impl MitoRegion {
     }
 
     /// Returns whether a downgrade's flush has to write the region's memtable. It may skip the
-    /// rows logged in this node's WAL only where the next leader's handover or takeover records a
-    /// tail of this node, as the catchup of a conditionally published region that names its
-    /// source does; a caller whose catchup names no source, such as the metric engine's metadata
-    /// region, asks for a full flush instead.
+    /// rows logged in this node's WAL only where the next leader's handover or takeover recovers
+    /// them from this node's WAL, as the catchup of a conditionally published region that names
+    /// its source does; a caller that wants the region flushed regardless, such as the metric
+    /// engine for its metadata region, asks for a full flush instead.
     pub(crate) fn downgrade_needs_flush(&self) -> bool {
         !self.manifest_ctx.is_conditional_publication()
             || self.version().memtables.has_skip_wal_writes()
@@ -1660,6 +1673,8 @@ pub(crate) struct ManifestContext {
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
+    /// Cancelled once the region is stopped, see [MitoRegion::stop].
+    pub(crate) stopped: CancellationToken,
     /// Notifications that the region became writable sent to its worker.
     #[cfg(test)]
     pub(crate) writable_notifications: std::sync::atomic::AtomicUsize,
@@ -1689,6 +1704,7 @@ impl ManifestContext {
             node_lease,
             staging_partition_info: Mutex::new(None),
             hook,
+            stopped: CancellationToken::new(),
             #[cfg(test)]
             writable_notifications: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -2668,6 +2684,7 @@ impl ManifestContext {
     #[cfg(test)]
     pub(crate) fn mark_stopped_for_test(&self) {
         self.promotion_fence.lock().unwrap().stopped = true;
+        self.stopped.cancel();
     }
 
     /// Promotes the region unless it waits for a reload or was stopped. The caller holds the fence

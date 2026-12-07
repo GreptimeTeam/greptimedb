@@ -60,7 +60,9 @@ use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
     TimeSeriesRowSelector,
 };
-use table::predicate::{Predicate, build_time_range_predicate, extract_time_range_from_expr};
+use table::predicate::{
+    Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -1270,15 +1272,15 @@ impl ScanInputBuilder {
                 _ => false,
             };
 
-            // Route time-only exprs that the legacy extractor recognizes into
-            // `time_only_exprs` so the implication walker
-            // (`implied_time_range_from_exprs`, called below) can attempt to drop
-            // them from the cache key when the partition's `FileTimeRange` is fully
-            // covered, then stringify them into the fingerprint's `time_filters`
-            // bucket. Time-only exprs that the extractor doesn't recognize stay in
-            // `filters` and never get stripped — conservatively correct.
+            // `date_bin`/`date_trunc` are recognized by the derive extractor but
+            // skipped by this one. They stay in `filters` (the fingerprint) because
+            // `implied_time_range_from_exprs` cannot use them, and putting them in
+            // `time_only_exprs` would make the walker return `None` and prevent it
+            // from stripping sibling plain time bounds. Other shapes, including
+            // `OR`, keep the previous `time_only_exprs` routing.
             if is_time_only
-                && extract_time_range_from_expr(&time_index_name, ts_col_unit, expr).is_some()
+                && extract_time_range_without_bucketing(&time_index_name, ts_col_unit, expr)
+                    .is_some()
             {
                 time_only_exprs.push(expr);
             } else {
@@ -3163,6 +3165,37 @@ mod tests {
         assert_eq!(
             input.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_scan_fingerprint_keeps_date_trunc_and_plain_bound_separate() {
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let date_trunc =
+            datafusion::functions::datetime::date_trunc().call(vec![lit("day"), col("ts")]);
+        let input = new_scan_input(
+            metadata,
+            vec![
+                date_trunc.gt_eq(ts_lit(1000)),
+                col("ts").gt_eq(ts_lit(2000)),
+                col("k0").eq(lit("foo")),
+            ],
+        )
+        .await
+        .build();
+
+        let fingerprint = input.scan_fingerprint().unwrap();
+        // The implication walker cannot use `date_trunc`, so it stays in the
+        // fingerprint and must not disable stripping of the sibling plain bound.
+        assert!(
+            fingerprint
+                .filters()
+                .iter()
+                .any(|filter| filter.contains("date_trunc"))
+        );
+        assert_eq!(
+            vec![col("ts").gt_eq(ts_lit(2000)).to_string()],
+            fingerprint.time_filters().to_vec()
         );
     }
 
