@@ -139,8 +139,9 @@ impl MailboxReceiver {
                 }.build())?
             }
             _ = pusher_deregister_signal_receiver.changed() => {
-                // A result delivered before the close is observed is returned instead of being
-                // dropped.
+                // `select!` is unbiased: it polls its branches in a random order, so this branch
+                // can win even when the reply is already delivered. Takes a delivered reply
+                // before reporting the channel closed.
                 match rx.try_recv() {
                     Ok(res) => res,
                     Err(_) => Err(error::MailboxChannelClosedSnafu {
@@ -266,6 +267,8 @@ mod tests {
     /// waiting receiver observes first.
     #[tokio::test]
     async fn test_mailbox_receiver_returns_reply_delivered_with_close() {
+        // `select!` polls its branches in a random order, so an attempt reaches the close branch
+        // about half the time; all 64 attempts miss it with probability 2^-64.
         for _ in 0..64 {
             let (tx, rx) = oneshot::channel();
             let (deregister_signal_tx, deregister_signal_rx) = watch::channel(false);
