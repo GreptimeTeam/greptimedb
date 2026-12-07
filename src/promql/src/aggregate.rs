@@ -25,6 +25,7 @@ pub(crate) use state::merge_count_values;
 pub use state::{AccumulatorState, FloatMerger, PartialAggregate, StateField};
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::mem::size_of;
@@ -1317,27 +1318,20 @@ impl Group {
         budget: &mut impl FnMut(usize) -> Result<()>,
         retained: usize,
     ) -> Result<(&'a mut [f64], usize)> {
-        let new_block = !self.blocks.contains_key(&block);
-        let (states_bytes, backing_delta) = if new_block {
-            (
-                block_bytes(fold.width, fold.op),
-                btree_backing_bytes(self.blocks.len() + 1)
-                    .saturating_sub(btree_backing_bytes(self.blocks.len())),
-            )
-        } else {
-            (0, 0)
-        };
-        let retained = retained
-            .saturating_add(backing_delta)
-            .saturating_add(states_bytes);
-        if new_block {
-            budget(retained)?;
+        let blocks = self.blocks.len();
+        match self.blocks.entry(block) {
+            BTreeEntry::Occupied(entry) => Ok((entry.into_mut().as_mut(), retained)),
+            BTreeEntry::Vacant(entry) => {
+                let backing_delta =
+                    btree_backing_bytes(blocks + 1).saturating_sub(btree_backing_bytes(blocks));
+                let retained = retained
+                    .saturating_add(backing_delta)
+                    .saturating_add(block_bytes(fold.width, fold.op));
+                budget(retained)?;
+                let states = entry.insert(vec![0.0; BLOCK_POINTS * fold.point_words()].into());
+                Ok((states.as_mut(), retained))
+            }
         }
-        let states = self
-            .blocks
-            .entry(block)
-            .or_insert_with(|| vec![0.0; BLOCK_POINTS * fold.point_words()].into_boxed_slice());
-        Ok((&mut states[..], retained))
     }
 }
 
