@@ -824,8 +824,12 @@ mod tests {
     }
 
     #[test]
-    fn test_add_column_after_roundtrips_quoted_column_name() {
-        for (after, expected) in [("\"Prev.Col\"", "Prev.Col"), ("\"A\"\"B\"", "A\"B")] {
+    fn test_add_column_after_roundtrips_column_name() {
+        for (after, expected, rendered) in [
+            ("prev", "prev", r#"AFTER prev"#),
+            (r#""Prev.Col""#, "Prev.Col", r#"AFTER "Prev.Col""#),
+            (r#""A""B""#, "A\"B", r#"AFTER "A""B""#),
+        ] {
             let parse = |sql: &str| {
                 ParserContext::create_with_dialect(
                     sql,
@@ -841,6 +845,10 @@ mod tests {
             else {
                 unreachable!()
             };
+            assert!(
+                alter.to_string().ends_with(rendered),
+                "expected suffix {rendered}, got: {alter}"
+            );
 
             let Statement::AlterTable(reparsed) = parse(&alter.to_string()) else {
                 unreachable!()

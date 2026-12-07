@@ -281,12 +281,26 @@ pub enum AddColumnLocation {
     After { column_name: String },
 }
 
+/// Renders a stored name so that re-parsing it yields the same name: plain
+/// lowercase identifiers stay bare, anything else is delimited.
+pub fn ident_for_name(quote: char, name: &str) -> Ident {
+    let mut chars = name.chars();
+    let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+
+    if plain {
+        Ident::new(name)
+    } else {
+        Ident::with_quote(quote, name)
+    }
+}
+
 impl Display for AddColumnLocation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             AddColumnLocation::First => write!(f, r#"FIRST"#),
             AddColumnLocation::After { column_name } => {
-                write!(f, r#"AFTER {}"#, Ident::with_quote('"', column_name))
+                write!(f, r#"AFTER {}"#, ident_for_name('"', column_name))
             }
         }
     }

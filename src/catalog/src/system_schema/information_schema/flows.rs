@@ -21,6 +21,7 @@ use common_meta::key::FlowId;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_info::FlowInfoValue;
 use common_meta::key::flow::flow_state::FlowStat;
+use common_query::ident_for_name;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{DfSendableRecordBatchStream, RecordBatch, SendableRecordBatchStream};
 use datafusion::execution::TaskContext;
@@ -36,7 +37,6 @@ use datatypes::vectors::{
 };
 use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
-use sql::ast::Ident;
 use sql::dialect::GreptimeDbDialect;
 use sql::parser::ParserContext;
 use sql::statements::create::{CreateFlow, SqlOrTql};
@@ -162,13 +162,10 @@ impl InformationSchemaFlows {
         };
 
         let stmt = CreateFlow {
-            flow_name: sql::ast::ObjectName::from(vec![Ident::with_quote(
-                '"',
-                flow_info.flow_name(),
-            )]),
+            flow_name: sql::ast::ObjectName::from(vec![ident_for_name('"', flow_info.flow_name())]),
             sink_table_name: sql::ast::ObjectName::from(vec![
-                Ident::with_quote('"', flow_info.sink_table_name().schema_name.as_str()),
-                Ident::with_quote('"', flow_info.sink_table_name().table_name.as_str()),
+                ident_for_name('"', flow_info.sink_table_name().schema_name.as_str()),
+                ident_for_name('"', flow_info.sink_table_name().table_name.as_str()),
             ]),
             or_replace: false,
             if_not_exists: true,
@@ -511,28 +508,43 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_show_create_flow_quotes_flow_and_sink_names() {
-        let mut flow_info =
-            flow_info_for_show_create("SELECT max(c1) FROM public.src", None, 0, HashMap::new());
-        flow_info.flow_name = "DailyFlow".to_string();
-        flow_info.sink_table_name = TableName::new("greptime", "public", "Roll.Up");
-
-        let sql = InformationSchemaFlows::generate_show_create_flow(&flow_info).unwrap();
-
-        let stmts = ParserContext::create_with_dialect(
-            &sql,
-            &GreptimeDbDialect {},
-            ParseOptions::default(),
-        )
-        .unwrap();
-        let Statement::CreateFlow(reparsed) = &stmts[0] else {
-            panic!("unexpected stmt: {:?}", stmts[0]);
+    fn test_generate_show_create_flow_renders_flow_and_sink_names() {
+        let sql_of = |flow_name: &str, sink_table: &str| {
+            let mut flow_info = flow_info_for_show_create(
+                "SELECT max(c1) FROM public.src",
+                None,
+                0,
+                HashMap::new(),
+            );
+            flow_info.flow_name = flow_name.to_string();
+            flow_info.sink_table_name = TableName::new("greptime", "public", sink_table);
+            InformationSchemaFlows::generate_show_create_flow(&flow_info).unwrap()
         };
-        assert_eq!(ident_values(&reparsed.flow_name), ["DailyFlow"]);
-        assert_eq!(
-            ident_values(&reparsed.sink_table_name),
-            ["public", "Roll.Up"]
+
+        let plain = sql_of("my_flow", "out_num_cnt");
+        assert!(
+            plain.contains("CREATE FLOW IF NOT EXISTS my_flow"),
+            "{plain}"
         );
+        assert!(plain.contains("SINK TO public.out_num_cnt"), "{plain}");
+
+        for (flow_name, sink_table) in [("my_flow", "out_num_cnt"), ("DailyFlow", "Roll.Up")] {
+            let sql = sql_of(flow_name, sink_table);
+            let stmts = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            let Statement::CreateFlow(reparsed) = &stmts[0] else {
+                panic!("unexpected stmt: {:?}", stmts[0]);
+            };
+            assert_eq!(ident_values(&reparsed.flow_name), [flow_name]);
+            assert_eq!(
+                ident_values(&reparsed.sink_table_name),
+                ["public", sink_table]
+            );
+        }
     }
 
     fn ident_values(name: &sql::ast::ObjectName) -> Vec<String> {

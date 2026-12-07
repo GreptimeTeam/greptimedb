@@ -29,14 +29,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = '1s'                                |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = '1s'                              |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER DATABASE test_ttl_db SET ttl = '1 day';
 
@@ -61,14 +61,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = '1day'                              |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = '1day'                            |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER TABLE test_ttl SET 'ttl' = '6 hours';
 
@@ -156,14 +156,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = '1day'                              |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = '1day'                            |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER TABLE test_ttl UNSET 'ttl';
 
@@ -188,14 +188,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = '1day'                              |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = '1day'                            |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER DATABASE test_ttl_db SET 'ttl' = 'forever';
 
@@ -220,14 +220,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = 'forever'                           |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = 'forever'                         |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER DATABASE test_ttl_db SET 'ttl' = '0s';
 
@@ -252,14 +252,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = 'forever'                           |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = 'forever'                         |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER DATABASE test_ttl_db SET 'ttl' = 'instant';
 
@@ -284,14 +284,14 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-|             | WITH(                                       |
-|             |   ttl = 'forever'                           |
-|             | )                                           |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
+|             | WITH(                                     |
+|             |   ttl = 'forever'                         |
+|             | )                                         |
++-------------+-------------------------------------------+
 
 ALTER DATABASE test_ttl_db UNSET 'ttl';
 
@@ -314,11 +314,11 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
++-------------+-------------------------------------------+
 
 ALTER TABLE test_ttl UNSET 'ttl';
 
@@ -341,11 +341,11 @@ SHOW CREATE TABLE test_ttl;
 
 SHOW CREATE DATABASE test_ttl_db;
 
-+-------------+---------------------------------------------+
-| Database    | Create Database                             |
-+-------------+---------------------------------------------+
-| test_ttl_db | CREATE DATABASE IF NOT EXISTS "test_ttl_db" |
-+-------------+---------------------------------------------+
++-------------+-------------------------------------------+
+| Database    | Create Database                           |
++-------------+-------------------------------------------+
+| test_ttl_db | CREATE DATABASE IF NOT EXISTS test_ttl_db |
++-------------+-------------------------------------------+
 
 DROP TABLE test_ttl;
 
