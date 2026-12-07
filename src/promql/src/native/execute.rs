@@ -752,8 +752,17 @@ impl InstantRuntime {
             ));
         };
         let metric = first.metric.clone().ok_or_else(no_labels)?;
-        let ticks = buffered_time(&self.chunks)?;
-        let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
+        let field_count = self.schema.fields.len();
+        let (ticks, fields) = if let [chunk] = self.chunks.as_slice()
+            && chunk.fields.len() == field_count
+        {
+            (chunk.time.clone(), chunk.fields.clone())
+        } else {
+            (
+                buffered_time(&self.chunks)?,
+                buffered_fields(&self.chunks, field_count)?,
+            )
+        };
         // The selection compares window times, and `timestamp()` reports payloads; on a millisecond
         // input both are the stored ticks.
         let (mut payloads, mut windows) = (Vec::new(), Vec::new());
