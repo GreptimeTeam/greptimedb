@@ -1074,7 +1074,7 @@ mod test {
     use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
-    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryLimit};
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
 
     use crate::Session;
     use crate::context::{Channel, *};
