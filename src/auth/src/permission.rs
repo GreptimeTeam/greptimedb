@@ -202,12 +202,14 @@ pub enum PermissionReq<'a> {
     /// Accesses a catalog-scoped pipeline management endpoint.
     /// `name` is `None` for untargeted preflight checks such as inline `_dryrun`.
     Pipeline {
+        catalog: &'a str,
         action: PermissionAction,
         name: Option<&'a str>,
     },
     /// Accesses a catalog-scoped dashboard management endpoint.
     /// `name` is `None` for the initial list-endpoint gate before per-item filtering.
     Dashboard {
+        catalog: &'a str,
         action: PermissionAction,
         name: Option<&'a str>,
     },
@@ -737,6 +739,37 @@ mod tests {
                 "{}",
                 action.name()
             );
+
+            if matches!(action, PIPELINE_QUERY | PIPELINE_INSERT | PIPELINE_DELETE) {
+                for name in [None, Some("etl")] {
+                    let pipeline_req = PermissionReq::Pipeline {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        pipeline_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
+            if matches!(action, DASHBOARD_QUERY | DASHBOARD_SAVE | DASHBOARD_DELETE) {
+                for name in [None, Some("ops")] {
+                    let dashboard_req = PermissionReq::Dashboard {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        dashboard_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
 
             for (permission_mode, allowed) in [
                 (PermissionMode::ReadOnly, access_mode == AccessMode::Read),

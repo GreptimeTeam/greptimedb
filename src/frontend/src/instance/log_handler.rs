@@ -99,6 +99,7 @@ impl PipelineHandler for Instance {
         self.check_permission(
             query_ctx,
             PermissionReq::Pipeline {
+                catalog: query_ctx.current_catalog(),
                 action: PIPELINE_QUERY,
                 name,
             },
@@ -127,6 +128,7 @@ impl PipelineHandler for Instance {
         self.check_permission(
             &query_ctx,
             PermissionReq::Pipeline {
+                catalog: query_ctx.current_catalog(),
                 action: PIPELINE_INSERT,
                 name: Some(name),
             },
@@ -146,6 +148,7 @@ impl PipelineHandler for Instance {
         self.check_permission(
             &ctx,
             PermissionReq::Pipeline {
+                catalog: ctx.current_catalog(),
                 action: PIPELINE_DELETE,
                 name: Some(name),
             },
@@ -187,6 +190,7 @@ impl PipelineHandler for Instance {
         self.check_permission(
             &query_ctx,
             PermissionReq::Pipeline {
+                catalog: query_ctx.current_catalog(),
                 action: PIPELINE_QUERY,
                 name: Some(name),
             },

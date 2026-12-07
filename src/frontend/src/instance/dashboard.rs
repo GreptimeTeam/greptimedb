@@ -23,7 +23,8 @@ use api::v1::{
 use async_trait::async_trait;
 use auth::{DASHBOARD_DELETE, DASHBOARD_QUERY, DASHBOARD_SAVE, PermissionReq};
 use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, default_engine};
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt};
+use common_error::status_code::StatusCode;
 use common_meta::rpc::ddl::TriggerReason;
 use common_query::OutputData;
 use common_recordbatch::util as record_util;
@@ -402,6 +403,7 @@ impl servers::query_handler::DashboardHandler for Instance {
         self.check_permission(
             &ctx,
             PermissionReq::Dashboard {
+                catalog: ctx.current_catalog(),
                 action: DASHBOARD_SAVE,
                 name: Some(name),
             },
@@ -413,28 +415,36 @@ impl servers::query_handler::DashboardHandler for Instance {
         self.check_permission(
             &ctx,
             PermissionReq::Dashboard {
+                catalog: ctx.current_catalog(),
                 action: DASHBOARD_QUERY,
                 name: None,
             },
         )?;
-        let mut dashboards = self.list_dashboards(ctx.clone()).await?;
-        dashboards.retain(|d| {
-            self.check_permission(
+        let dashboards = self.list_dashboards(ctx.clone()).await?;
+        let catalog = ctx.current_catalog();
+        let mut allowed = Vec::with_capacity(dashboards.len());
+        for dashboard in dashboards {
+            match self.check_permission(
                 &ctx,
                 PermissionReq::Dashboard {
+                    catalog,
                     action: DASHBOARD_QUERY,
-                    name: Some(&d.name),
+                    name: Some(&dashboard.name),
                 },
-            )
-            .is_ok()
-        });
-        Ok(dashboards)
+            ) {
+                Ok(()) => allowed.push(dashboard),
+                Err(error) if error.status_code() == StatusCode::PermissionDenied => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(allowed)
     }
 
     async fn delete(&self, name: &str, ctx: QueryContextRef) -> servers::error::Result<()> {
         self.check_permission(
             &ctx,
             PermissionReq::Dashboard {
+                catalog: ctx.current_catalog(),
                 action: DASHBOARD_DELETE,
                 name: Some(name),
             },
