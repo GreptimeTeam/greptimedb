@@ -36,6 +36,16 @@ pub(crate) struct SstVersion {
 
 pub(crate) type SstVersionRef = Arc<SstVersion>;
 
+/// Statistics for files visible in an SST version.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SstStatistics {
+    pub(crate) num_rows: u64,
+    pub(crate) num_files: u64,
+    pub(crate) sst_size: u64,
+    pub(crate) index_size: u64,
+    pub(crate) time_range: Option<FileTimeRange>,
+}
+
 impl SstVersion {
     /// Returns a new [SstVersion].
     pub(crate) fn new(metadata: RegionMetadataRef) -> SstVersion {
@@ -199,84 +209,31 @@ impl SstVersion {
         }
     }
 
-    /// Returns the number of rows in SST files owned by `region_id`.
-    ///
-    /// Rows from SST files referenced from other regions, for example after
-    /// repartition, are not counted.
-    /// For historical reasons, the result is not precise for old SST files.
-    pub(crate) fn owned_num_rows(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .map(|file_handle| {
-                        let meta = file_handle.meta_ref();
-                        meta.num_rows
-                    })
-                    .sum::<u64>()
-            })
-            .sum()
-    }
-
-    /// Returns the number of SST files owned by `region_id`.
-    pub(crate) fn owned_num_files(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .count() as u64
-            })
-            .sum()
-    }
-
-    /// Returns the time range covered by every file in this version, including
-    /// files referenced from other regions after a repartition.
-    pub(crate) fn time_range(&self) -> Option<FileTimeRange> {
-        self.levels
-            .iter()
-            .flat_map(|level_meta| level_meta.files.values())
-            .map(|file_handle| file_handle.time_range())
-            .reduce(|(min_a, max_a), (min_b, max_b)| (min_a.min(min_b), max_a.max(max_b)))
-    }
-
-    /// Returns the space occupied by SST data files owned by `region_id`.
-    pub(crate) fn owned_sst_usage(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .map(|file_handle| {
-                        let meta = file_handle.meta_ref();
-                        meta.file_size
-                    })
-                    .sum::<u64>()
-            })
-            .sum()
-    }
-
-    /// Returns the space occupied by SST index files owned by `region_id`.
-    pub(crate) fn owned_index_usage(&self, region_id: RegionId) -> u64 {
-        let parquet = self
-            .levels
-            .iter()
-            .flat_map(|level| level.files.values())
-            .filter(|handle| handle.region_id() == region_id)
-            .map(|handle| handle.meta_ref().index_file_size);
-        let series = self
-            .series_indexes()
-            .values()
-            .filter(|handle| handle.region_id() == region_id)
-            .map(|handle| handle.meta_ref().file_size);
-        parquet.chain(series).sum()
+    /// Counts rows, files and bytes owned by the region. The time range also
+    /// includes SSTs referenced from other regions after repartition.
+    pub(crate) fn statistics(&self, region_id: RegionId) -> SstStatistics {
+        let mut stats = SstStatistics::default();
+        for handle in self.levels.iter().flat_map(LevelMeta::files) {
+            let meta = handle.meta_ref();
+            let (start, end) = meta.time_range;
+            stats.time_range = Some(match stats.time_range {
+                Some((min, max)) => (min.min(start), max.max(end)),
+                None => (start, end),
+            });
+            if meta.region_id == region_id {
+                stats.num_files += 1;
+                stats.num_rows += meta.num_rows;
+                stats.sst_size += meta.file_size;
+                stats.index_size += meta.index_file_size;
+            }
+        }
+        for handle in self.series_indexes.values() {
+            let meta = handle.meta_ref();
+            if meta.region_id == region_id {
+                stats.index_size += meta.file_size;
+            }
+        }
+        stats
     }
 }
 
@@ -370,7 +327,7 @@ mod tests {
         version.add_files(purger, [owned, referenced].into_iter());
 
         assert_eq!(
-            version.time_range(),
+            version.statistics(RegionId::new(1, 1)).time_range,
             Some((
                 Timestamp::new_millisecond(50),
                 Timestamp::new_millisecond(300)
@@ -399,7 +356,7 @@ mod tests {
         version.add_files(purger, [seconds, millis].into_iter());
 
         assert_eq!(
-            version.time_range(),
+            version.statistics(RegionId::new(1, 1)).time_range,
             Some((
                 Timestamp::new_millisecond(500),
                 Timestamp::new_millisecond(2500)
@@ -410,7 +367,7 @@ mod tests {
     #[test]
     fn time_range_is_none_without_files() {
         let version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
-        assert_eq!(version.time_range(), None);
+        assert_eq!(version.statistics(RegionId::new(1, 1)).time_range, None);
     }
 
     #[rstest::rstest]
@@ -617,15 +574,38 @@ mod tests {
         ];
 
         let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
-        version.add_files(purger, files.iter().cloned());
+        version.add_files(purger.clone(), files.iter().cloned());
+        version.add_series_indexes(
+            purger,
+            [FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                file_size: 45,
+                ..Default::default()
+            }]
+            .into_iter(),
+        );
 
-        assert_eq!(3, version.owned_num_rows(region_id));
-        assert_eq!(2, version.owned_num_files(region_id));
-        assert_eq!(300, version.owned_sst_usage(region_id));
-        assert_eq!(30, version.owned_index_usage(region_id));
-        assert_eq!(3, version.owned_num_rows(other_region_id));
-        assert_eq!(1, version.owned_num_files(other_region_id));
-        assert_eq!(300, version.owned_sst_usage(other_region_id));
-        assert_eq!(30, version.owned_index_usage(other_region_id));
+        let time_range = Some(files[0].time_range);
+        assert_eq!(
+            version.statistics(region_id),
+            SstStatistics {
+                num_rows: 3,
+                num_files: 2,
+                sst_size: 300,
+                index_size: 75,
+                time_range,
+            }
+        );
+        assert_eq!(
+            version.statistics(other_region_id),
+            SstStatistics {
+                num_rows: 3,
+                num_files: 1,
+                sst_size: 300,
+                index_size: 30,
+                time_range,
+            }
+        );
     }
 }
