@@ -80,14 +80,20 @@ pub(crate) struct SamplesReadRequest {
 #[derive(Debug)]
 pub(crate) struct SampleKeySelection {
     keys: BTreeSet<ExactSeriesKey>,
-    ids: BTreeSet<MetricSeriesId>,
+    /// Sorted, distinct series IDs for probing the bounds of sample files and pages.
+    ids: Box<[MetricSeriesId]>,
 }
 
 impl FromIterator<ExactSeriesKey> for SampleKeySelection {
     fn from_iter<T: IntoIterator<Item = ExactSeriesKey>>(keys: T) -> Self {
         let keys: BTreeSet<_> = keys.into_iter().collect();
-        let ids = keys.iter().map(ExactSeriesKey::id).collect();
-        Self { keys, ids }
+        let mut ids: Vec<_> = keys.iter().map(ExactSeriesKey::id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self {
+            keys,
+            ids: ids.into_boxed_slice(),
+        }
     }
 }
 
@@ -96,7 +102,7 @@ impl SampleKeySelection {
         &self.keys
     }
 
-    pub(crate) fn ids(&self) -> &BTreeSet<MetricSeriesId> {
+    pub(crate) fn ids(&self) -> &[MetricSeriesId] {
         &self.ids
     }
 }
