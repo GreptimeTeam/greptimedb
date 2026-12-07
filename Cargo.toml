@@ -31,6 +31,7 @@ members = [
     "src/common/procedure",
     "src/common/procedure-test",
     "src/common/query",
+    "src/common/relational",
     "src/common/recordbatch",
     "src/common/runtime",
     "src/common/session",
@@ -344,6 +345,7 @@ common-procedure = { path = "src/common/procedure" }
 common-procedure-test = { path = "src/common/procedure-test" }
 common-query = { path = "src/common/query" }
 common-recordbatch = { path = "src/common/recordbatch" }
+common-relational = { path = "src/common/relational" }
 common-runtime = { path = "src/common/runtime" }
 common-session = { path = "src/common/session" }
 common-sketch = { path = "src/common/sketch" }
