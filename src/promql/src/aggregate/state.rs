@@ -199,8 +199,15 @@ impl FloatAggregator {
                 });
                 continue;
             }
-            if width == 1 && op == AggregateOp::Sum {
-                export_single_sum(&group, grid_len, &mut spans, &mut states[0])?;
+            if width == 1 {
+                let export = match words {
+                    1 => export_single_field::<1>,
+                    2 => export_single_field::<2>,
+                    3 => export_single_field::<3>,
+                    5 => export_single_field::<5>,
+                    _ => unreachable!("unsupported aggregate state width"),
+                };
+                export(&group, op, grid_len, &mut spans, &mut states[0])?;
             } else {
                 for (&block, block_states) in &group.blocks {
                     for (offset, point) in block_states.chunks_exact(point_words).enumerate() {
@@ -269,22 +276,21 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     )
 }
 
-const SUM_STATE_WORDS: usize = AggregateOp::Sum.state_words();
-
-/// Exports the sum and compensation together and emits one span per contiguous run of states.
-fn export_single_sum(
+/// Emits one span per contiguous run of single-field states.
+fn export_single_field<const WORDS: usize>(
     group: &Group,
+    op: AggregateOp,
     grid_len: usize,
     spans: &mut Vec<GridSpan>,
     states: &mut Vec<Option<StatePayload>>,
 ) -> Result<()> {
     let mut run = 0..0;
     for (&block, block_states) in &group.blocks {
-        let (points, _) = block_states.as_chunks::<SUM_STATE_WORDS>();
+        let (points, _) = block_states.as_chunks::<WORDS>();
         for (offset, point) in points.iter().enumerate() {
-            let Some(state) = state_partial(point, AggregateOp::Sum) else {
+            if point[WORDS - 1] == 0.0 {
                 continue;
-            };
+            }
             let position = block * BLOCK_POINTS + offset;
             if position >= grid_len {
                 return Err(DataFusionError::Execution(format!(
@@ -298,7 +304,7 @@ fn export_single_sum(
                 run.start = position;
             }
             run.end = position + 1;
-            states.push(Some(StatePayload::Float(state)));
+            states.push(Some(StatePayload::Float(state_partial_value(point, op))));
         }
     }
     if !run.is_empty() {
@@ -310,13 +316,12 @@ fn export_single_sum(
 /// The number of points of `group` that carry a float state.
 fn seen_points(group: &Group, width: usize, op: AggregateOp) -> usize {
     let words = op.state_words();
-    if width == 1 && op == AggregateOp::Sum {
+    if width == 1 {
         return group.blocks.values().fold(0usize, |count, states| {
-            let (points, _) = states.as_chunks::<SUM_STATE_WORDS>();
             count.saturating_add(
-                points
-                    .iter()
-                    .filter(|point| state_seen(*point, AggregateOp::Sum))
+                states
+                    .chunks_exact(words)
+                    .filter(|point| point[words - 1] != 0.0)
                     .count(),
             )
         });
@@ -915,10 +920,11 @@ fn state_at(
 /// The exported form of the state in `words`, or `None` if it has seen no sample. Components the
 /// op does not keep stay at their defaults.
 fn state_partial(words: &[f64], op: AggregateOp) -> Option<AccumulatorState> {
-    if !state_seen(words, op) {
-        return None;
-    }
-    Some(match op {
+    state_seen(words, op).then(|| state_partial_value(words, op))
+}
+
+fn state_partial_value(words: &[f64], op: AggregateOp) -> AccumulatorState {
+    match op {
         AggregateOp::Sum => AccumulatorState {
             value: words[0],
             compensation: words[1],
@@ -946,7 +952,7 @@ fn state_partial(words: &[f64], op: AggregateOp) -> Option<AccumulatorState> {
             count: words[2],
             ..Default::default()
         },
-    })
+    }
 }
 
 impl<'a> FloatState<'a> {
