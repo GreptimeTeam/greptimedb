@@ -234,8 +234,13 @@ impl<'a> Cursor<'a> {
         self.offset = end;
         Ok(result)
     }
+    #[inline(always)]
     pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        let Some(&byte) = self.bytes.get(self.offset) else {
+            return Err(invalid("truncated series payload"));
+        };
+        self.offset += 1;
+        Ok(byte)
     }
     pub(crate) fn u16(&mut self) -> Result<u16> {
         let b = self.take(2)?;

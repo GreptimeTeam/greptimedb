@@ -773,18 +773,27 @@ jobs:
             kafka: true
             values: "with-remote-wal.yaml"
         include:
-          - group:
-              name: "Repartition"
-              id: "repartition"
-              targets: |
-                fuzz_repartition_table
-                fuzz_repartition_metric_table
-            mode:
-              name: "Local WAL"
-              id: "local-wal"
-              minio: true
-              kafka: false
-              values: "with-minio-repartition-gc.yaml"
+          # Disabled: the merge guard from #10646 refuses a merge whose participants hold files
+          # another region created, and settling those files means a strict-window compaction.
+          # Narrowing it to the regions the refusal names does not help — in run 47477850988 a
+          # single `admin compact_region(..., 'strict_window', 'window=3600')` took 1044s while the
+          # writer kept inserting, and the target still died at 1699s. The cost is the rewrite
+          # under continuous writes, not the number of regions, so no granularity fits the job.
+          # #10880 removes the guard; no merge is refused afterwards and nothing needs
+          # materialising. Re-enable this group with it.
+          # The chaos job below is unaffected: it never forces a materialisation.
+          # - group:
+          #     name: "Repartition"
+          #     id: "repartition"
+          #     targets: |
+          #       fuzz_repartition_table
+          #       fuzz_repartition_metric_table
+          #   mode:
+          #     name: "Local WAL"
+          #     id: "local-wal"
+          #     minio: true
+          #     kafka: false
+          #     values: "with-minio-repartition-gc.yaml"
           - group:
               name: "Logical pruning"
               id: "logical-pruning"

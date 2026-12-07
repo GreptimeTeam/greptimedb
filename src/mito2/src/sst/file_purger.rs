@@ -159,22 +159,19 @@ impl LocalFilePurger {
         let sst_layer = self.sst_layer.clone();
         let cache_manager = self.cache_manager.clone();
         if let Err(e) = self.scheduler.schedule(Box::pin(async move {
-            match sst_layer.is_file_protected(file_meta.file_id()).await {
-                Ok(false) => {}
-                Ok(true) => return,
-                Err(error) => {
-                    error!(error; "File protection unavailable; retaining SST {}", file_meta.file_id());
-                    return;
-                }
-            }
             if !matches!(file_meta.format, file::FileFormat::Parquet) {
                 if let Some(write_cache) = cache_manager.as_ref().and_then(|c| c.write_cache()) {
                     let dir = sst_layer.build_region_dir(file_meta.region_id);
-                    for (key, _) in crate::cache::file_cache::IndexKey::narthex_objects(&file_meta, &dir) {
+                    for (key, _) in
+                        crate::cache::file_cache::IndexKey::narthex_objects(&file_meta, &dir)
+                    {
                         write_cache.remove(key).await;
                     }
                 }
-                if let Err(error) = sst_layer.delete_narthex_artifact(file_meta.region_id, file_meta.file_id).await {
+                if let Err(error) = sst_layer
+                    .delete_narthex_artifact(file_meta.region_id, file_meta.file_id)
+                    .await
+                {
                     error!(error; "Failed to delete Narthex artifact {}", file_meta.file_id());
                 }
                 return;
@@ -204,9 +201,6 @@ impl FilePurger for LocalFilePurger {
     }
 
     fn purge_file(&self, file_meta: FileMeta) {
-        if file_meta.level == file::LEVEL_SHARED {
-            return;
-        }
         self.delete_file(file_meta);
     }
 
@@ -260,8 +254,8 @@ mod tests {
     use crate::access_layer::AccessLayer;
     use crate::schedule::scheduler::{LocalScheduler, Scheduler};
     use crate::sst::file::{
-        ColumnIndexMetadata, FileHandle, FileMeta, FileTimeRange, IndexType, LEVEL_SHARED,
-        RegionFileId, RegionIndexId,
+        ColumnIndexMetadata, FileHandle, FileMeta, FileTimeRange, IndexType, RegionFileId,
+        RegionIndexId,
     };
     use crate::sst::index::intermediate::IntermediateManager;
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
@@ -462,12 +456,12 @@ mod tests {
     #[case(false)]
     #[case(true)]
     #[tokio::test]
-    async fn test_shared_sst_purge_on_handle_release(
+    async fn test_sst_purge_on_handle_release(
         #[case] gc_enabled: bool,
         #[values(false, true)] is_delete: bool,
         #[values(false, true)] update_index: bool,
-        #[values(0, LEVEL_SHARED)] level: u8,
     ) {
+        let level = 0;
         let env = PurgeTestEnv::new().await;
         let object_store = env.layer.object_store();
         let path = env.sst_path();
@@ -506,9 +500,7 @@ mod tests {
                 crate::test_util::memtable_util::metadata_for_test(),
             );
             version.add_files(file_purger, [meta].into_iter());
-            let reader = version.levels()[crate::sst::file::level_slot(level).unwrap()].files
-                [&sst_file_id.file_id()]
-                .clone();
+            let reader = version.levels()[level as usize].files[&sst_file_id.file_id()].clone();
             if update_index {
                 for index_version in 1..=2 {
                     let mut meta = reader.meta_ref().clone();
@@ -540,14 +532,14 @@ mod tests {
 
         assert_eq!(
             object_store.exists(&path).await.unwrap(),
-            gc_enabled || !is_delete || level == LEVEL_SHARED
+            gc_enabled || !is_delete
         );
         if update_index {
             for index_version in 1..=2 {
                 let path = env.index_path(index_version);
                 assert_eq!(
                     object_store.exists(&path).await.unwrap(),
-                    gc_enabled || !is_delete || level == LEVEL_SHARED
+                    gc_enabled || !is_delete
                 );
             }
         }
@@ -555,10 +547,8 @@ mod tests {
 
     #[rstest::rstest]
     #[tokio::test]
-    async fn test_file_purge_with_index(
-        #[values(0, LEVEL_SHARED)] level: u8,
-        #[values(false, true)] sketch_only: bool,
-    ) {
+    async fn test_file_purge_with_index(#[values(false, true)] sketch_only: bool) {
+        let level = 0;
         let env = PurgeTestEnv::new().await;
         let object_store = env.layer.object_store();
         let sst_file_id = env.file_id;
@@ -618,19 +608,12 @@ mod tests {
                     .contains(&IndexType::HllIndex),
                 sketch_only
             );
-            // Shared SSTs and their indexes require global GC even after local release.
             handle.mark_deleted();
         }
 
         scheduler.stop(true).await.unwrap();
 
-        assert_eq!(
-            level == LEVEL_SHARED,
-            object_store.exists(&path).await.unwrap()
-        );
-        assert_eq!(
-            level == LEVEL_SHARED,
-            object_store.exists(&index_path).await.unwrap()
-        );
+        assert!(!object_store.exists(&path).await.unwrap());
+        assert!(!object_store.exists(&index_path).await.unwrap());
     }
 }

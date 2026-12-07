@@ -29,7 +29,7 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::vectors::VectorRef;
 use snafu::ResultExt;
 use snafu::prelude::*;
-use table::metadata::TableInfo;
+use table::metadata::{TableInfo, TableMeta};
 
 use crate::error::{
     ColumnDataTypeSnafu, ColumnNotFoundSnafu, InvalidInsertRequestSnafu, InvalidJsonFormatSnafu,
@@ -354,51 +354,53 @@ pub fn column_schema(
                 .context(ColumnNotFoundSnafu {
                     msg: format!("unable to find column {column_name} in table schema"),
                 })?;
-
-            let (datatype, datatype_extension) =
-                ColumnDataTypeWrapper::try_from(column_schema.data_type.clone())
-                    .context(ColumnDataTypeSnafu)?
-                    .to_parts();
-
-            Ok(ColumnSchema {
-                column_name: column_name.clone(),
-                datatype: datatype as i32,
-                semantic_type: semantic_type(table_info, column_name)?.into(),
-                datatype_extension,
-                options: options_from_column_schema(column_schema),
-            })
+            grpc_column_schema(column_schema, semantic_type(table_info, column_name)?)
         })
         .collect::<Result<Vec<_>>>()
 }
 
-fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {
-    let table_meta = &table_info.meta;
-    let table_schema = &table_meta.schema;
+fn grpc_column_schema(
+    column_schema: &datatypes::schema::ColumnSchema,
+    semantic_type: SemanticType,
+) -> Result<ColumnSchema> {
+    let (datatype, datatype_extension) =
+        ColumnDataTypeWrapper::try_from(column_schema.data_type.clone())
+            .context(ColumnDataTypeSnafu)?
+            .to_parts();
 
-    let time_index_column = &table_schema
+    Ok(ColumnSchema {
+        column_name: column_schema.name.clone(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type.into(),
+        datatype_extension,
+        options: options_from_column_schema(column_schema),
+    })
+}
+
+fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {
+    let table_schema = &table_info.meta.schema;
+    table_schema
         .timestamp_column()
         .with_context(|| table::error::MissingTimeIndexColumnSnafu {
             table_name: table_info.name.clone(),
         })
-        .context(MissingTimeIndexColumnSnafu)?
-        .name;
-
-    let semantic_type = if column == time_index_column {
-        SemanticType::Timestamp
-    } else {
-        let column_index = table_schema.column_index_by_name(column);
-        let column_index = column_index.context(ColumnNotFoundSnafu {
+        .context(MissingTimeIndexColumnSnafu)?;
+    let column_index = table_schema
+        .column_index_by_name(column)
+        .context(ColumnNotFoundSnafu {
             msg: format!("unable to find column {column} in table schema"),
         })?;
+    Ok(semantic_type_at(&table_info.meta, column_index))
+}
 
-        if table_meta.primary_key_indices.contains(&column_index) {
-            SemanticType::Tag
-        } else {
-            SemanticType::Field
-        }
-    };
-
-    Ok(semantic_type)
+fn semantic_type_at(table_meta: &TableMeta, column_index: usize) -> SemanticType {
+    if table_meta.schema.timestamp_index() == Some(column_index) {
+        SemanticType::Timestamp
+    } else if table_meta.primary_key_indices.contains(&column_index) {
+        SemanticType::Tag
+    } else {
+        SemanticType::Field
+    }
 }
 
 #[cfg(test)]

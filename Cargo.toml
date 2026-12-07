@@ -31,6 +31,7 @@ members = [
     "src/common/procedure",
     "src/common/procedure-test",
     "src/common/query",
+    "src/common/relational",
     "src/common/recordbatch",
     "src/common/runtime",
     "src/common/session",
@@ -171,7 +172,7 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "8aa45418597636516410c0c892dbd0269754a02c" }
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "67dcc5efc2a87756401b7ad852cc59e340e5bf9f" }
 hdfs-native = "0.14.6"
 hex = "0.4"
 hostname = "0.4.0"
@@ -344,6 +345,7 @@ common-procedure = { path = "src/common/procedure" }
 common-procedure-test = { path = "src/common/procedure-test" }
 common-query = { path = "src/common/query" }
 common-recordbatch = { path = "src/common/recordbatch" }
+common-relational = { path = "src/common/relational" }
 common-runtime = { path = "src/common/runtime" }
 common-session = { path = "src/common/session" }
 common-sketch = { path = "src/common/sketch" }

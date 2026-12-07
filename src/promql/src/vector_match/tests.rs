@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datafusion::error::DataFusionError;
-use datatypes::series::Label;
 use datatypes::series::histogram::HistogramBatchBuilder;
 use datatypes::series::samples::{
     FieldSpec, HistogramSamples, RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
+use datatypes::series::{Label, SeriesLabels};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -3724,4 +3724,65 @@ fn a_column_reservation_over_the_limit_reaches_the_caller() {
         !refused.is_empty(),
         "the refusal is a reservation past the phase figure"
     );
+}
+
+#[test]
+fn sort_rows_matches_stepwise_duplicate_detection() {
+    let make_rows = |host, entries: &[(usize, usize)]| {
+        let metric = SeriesLabels::try_new(
+            Some(Arc::from("m")),
+            vec![Label {
+                name: Arc::from("host"),
+                value: Arc::from(host),
+            }],
+        )
+        .unwrap();
+        (
+            key_of(&metric),
+            ResultRows {
+                metric,
+                points: entries.iter().map(|(point, _)| *point).collect(),
+                groups: entries.iter().map(|(_, group)| *group).collect(),
+                values: (0..entries.len()).map(|_| None).collect(),
+            },
+        )
+    };
+    let scenarios: [[&[(usize, usize)]; 2]; 3] = [
+        [&[], &[(4, 0), (0, 0), (3, 0)]],
+        [&[(9, 0), (2, 0), (9, 0), (2, 1)], &[(8, 0), (3, 0), (8, 0)]],
+        [&[(8, 0), (2, 0), (2, 1)], &[(4, 0), (2, 7), (2, 6), (2, 7)]],
+    ];
+    for scenario in scenarios {
+        let mut results = Results {
+            series: scenario
+                .iter()
+                .zip(["a", "b"])
+                .map(|(rows, host)| make_rows(host, rows))
+                .collect(),
+            ..Default::default()
+        };
+        let expected = (0..=9).find_map(|point| {
+            results
+                .series
+                .iter()
+                .filter_map(|(key, rows)| {
+                    let mut groups = HashSet::new();
+                    let mut count = 0;
+                    let mut same_group = false;
+                    for (&index, &group) in rows.points.iter().zip(&rows.groups) {
+                        if index == point {
+                            count += 1;
+                            same_group |= !groups.insert(group);
+                        }
+                    }
+                    (count >= 2).then(|| (point, same_group, key.clone()))
+                })
+                .max_by_key(|(_, same_group, _)| *same_group)
+        });
+        let actual = results
+            .sort_rows()
+            .map(|d| (d.point, d.within_group, d.key));
+        assert_eq!(actual, expected);
+        assert!(results.series.values().all(|rows| rows.points.is_sorted()));
+    }
 }
