@@ -541,7 +541,7 @@ impl BatchingTask {
                 self.config.allow_sink_create,
                 crate::error::PermissionDeniedSnafu {
                     reason: format!(
-                        "Permission denied to auto-create missing flow sink table `{}`",
+                        "auto-create is not permitted for missing flow sink table `{}`",
                         self.config.sink_table_name.join(".")
                     ),
                 }

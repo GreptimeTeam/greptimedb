@@ -704,6 +704,7 @@ impl StreamingEngine {
             batch_datatypes,
             &self.query_engine,
             &self.frontend_client,
+            &self.table_info_source,
             latest,
         )
         .await
@@ -874,7 +875,7 @@ impl StreamingEngine {
             if create_sink && !allow_sink_create {
                 return crate::error::PermissionDeniedSnafu {
                     reason: format!(
-                        "Permission denied to auto-create missing flow sink table `{sink_table_name:?}`"
+                        "auto-create is not permitted for missing flow sink table `{sink_table_name:?}`"
                     ),
                 }
                 .fail();
@@ -978,6 +979,7 @@ impl StreamingEngine {
             sink_primary_keys,
             auto_columns,
             plan,
+            allow_sink_create,
             query_ctx,
             create_args: args.clone(),
         })
