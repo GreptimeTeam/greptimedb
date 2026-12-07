@@ -17,6 +17,13 @@ use servers::tls::TlsOption;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MysqlOptions {
+    /// Enterprise PROXY protocol policy for the MySQL listener.
+    #[cfg(feature = "enterprise")]
+    #[serde(
+        default,
+        skip_serializing_if = "servers::proxy_protocol::ProxyProtocolOptions::is_off"
+    )]
+    pub proxy_protocol: servers::proxy_protocol::ProxyProtocolOptions,
     pub enable: bool,
     pub addr: String,
     #[serde(default = "Default::default")]
@@ -34,6 +41,8 @@ pub struct MysqlOptions {
 impl Default for MysqlOptions {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Default::default(),
             enable: true,
             addr: "127.0.0.1:4002".to_string(),
             tls: TlsOption::default(),

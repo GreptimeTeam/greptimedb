@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 dashboard = ["dep:rust-embed"]
-enterprise = ["sql/enterprise"]
+enterprise = ["dep:ipnet", "dep:ppp", "operator/enterprise", "sql/enterprise"]
 mem-prof = ["dep:common-mem-prof"]
 pprof = ["dep:common-pprof"]
 testing = []
@@ -77,6 +77,7 @@ humantime-serde.workspace = true
 hyper = { workspace = true, features = ["full"] }
 indexmap = "2.8"
 influxdb_line_protocol = { git = "https://github.com/evenyag/influxdb_iox", branch = "feat/line-protocol" }
+ipnet = { workspace = true, optional = true, features = ["serde"] }
 itertools.workspace = true
 jsonb.workspace = true
 lazy_static.workspace = true
@@ -105,6 +106,7 @@ pgwire = { version = "0.42.2", default-features = false, features = [
 pin-project = "1.0"
 pipeline.workspace = true
 postgres-types = { version = "0.2", features = ["with-chrono-0_4", "with-serde_json-1"] }
+ppp = { workspace = true, optional = true }
 prometheus.workspace = true
 promql-parser.workspace = true
 prost.workspace = true

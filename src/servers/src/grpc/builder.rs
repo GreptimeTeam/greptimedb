@@ -266,6 +266,8 @@ impl GrpcServerBuilder {
             name: self.name,
             config: self.config,
             cors_allowed_origins: self.cors_allowed_origins,
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Default::default(),
         }
     }
 }

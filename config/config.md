@@ -39,8 +39,14 @@
 | `http.body_limit` | String | `64MB` | HTTP request body limit.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable limit. |
 | `http.enable_cors` | Bool | `true` | HTTP CORS support, it's turned on by default<br/>This allows browser to access http APIs without CORS restrictions |
 | `http.cors_allowed_origins` | Array | Unset | Customize allowed origins for HTTP CORS. |
-| `http.enable_api_server` | Bool | `false` | Whether to start the dedicated public HTTP **API** server. This server serves<br/>only the `v1` interfaces plus the dashboard, and shares every other `[http]`<br/>option with the main server. It is disabled by default; set to `true` to enable. |
+| `http.enable_api_server` | Bool | `false` | Whether to start the dedicated public HTTP **API** server. This server serves<br/>only the `v1` interfaces plus the dashboard, and shares the main server's TLS and request settings.<br/>It is disabled by default; set to `true` to enable. |
 | `http.api_server_addr` | String | `127.0.0.1:4006` | The address to bind the dedicated HTTP API server, in the same form as `addr`.<br/>Defaults to `127.0.0.1:4006`. |
+| `http.proxy_protocol` | -- | -- | Enterprise only: HAProxy PROXY v1/v2 on the main HTTP port. Configure the backend with<br/>`send-proxy` or `send-proxy-v2`; application-level probes must send a header too. |
+| `http.proxy_protocol.mode` | String | off | Use `required` to reject connections without a header; default is `off`. |
+| `http.proxy_protocol.proxy_networks` | Array | Unset | Trusted proxy peer CIDRs, not client CIDRs. Must be nonempty in required mode. |
+| `http.api_proxy_protocol` | -- | -- | Enterprise only: independent trust policy for the dedicated HTTP API port. |
+| `http.api_proxy_protocol.mode` | String | off | -- |
+| `http.api_proxy_protocol.proxy_networks` | Array | Unset | -- |
 | `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC.<br/>Both http.addr and the optional http.api_server_addr use these settings.<br/>Use HTTPS for /health and /metrics on the main listener when TLS is required.<br/>The --tls-* CLI flags do not configure HTTP TLS. |
 | `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
 | `http.tls.cert_path` | String | Unset | Certificate file path. |
@@ -52,6 +58,9 @@
 | `grpc.enable_cors` | Bool | `false` | Enable CORS for gRPC-Web clients in browsers. Disabled by default. |
 | `grpc.cors_allowed_origins` | Array | Unset | Origins allowed by gRPC CORS. An empty list allows any origin. |
 | `grpc.max_connection_age` | String | Unset | The maximum connection age for gRPC connection.<br/>The value can be a human-readable time string. For example: `10m` for ten minutes or `1h` for one hour.<br/>Refer to https://grpc.io/docs/guides/keepalive/ for more details. |
+| `grpc.proxy_protocol` | -- | -- | Enterprise only: same policy as `http.proxy_protocol`, for public frontend gRPC only. |
+| `grpc.proxy_protocol.mode` | String | off | -- |
+| `grpc.proxy_protocol.proxy_networks` | Array | Unset | -- |
 | `grpc.tls` | -- | -- | gRPC server TLS options, see `mysql.tls` section. |
 | `grpc.tls.mode` | String | `disable` | TLS mode. |
 | `grpc.tls.cert_path` | String | Unset | Certificate file path. |
@@ -62,6 +71,9 @@
 | `mysql.addr` | String | `127.0.0.1:4002` | The addr to bind the MySQL server. |
 | `mysql.keep_alive` | String | `0s` | Server-side keep-alive time.<br/>Set to 0 (default) to disable. |
 | `mysql.prepared_stmt_cache_size` | Integer | `10000` | Maximum entries in the MySQL prepared statement cache; default is 10,000. |
+| `mysql.proxy_protocol` | -- | -- | Enterprise only: same policy as `http.proxy_protocol`, checked before the MySQL greeting. |
+| `mysql.proxy_protocol.mode` | String | off | -- |
+| `mysql.proxy_protocol.proxy_networks` | Array | Unset | -- |
 | `mysql.tls` | -- | -- | -- |
 | `mysql.tls.mode` | String | `disable` | TLS mode, refer to https://www.postgresql.org/docs/current/libpq-ssl.html<br/>- `disable` (default value)<br/>- `prefer`<br/>- `require`<br/>- `verify-ca`<br/>- `verify-full` |
 | `mysql.tls.cert_path` | String | Unset | Certificate file path. |
@@ -322,8 +334,14 @@
 | `http.body_limit` | String | `64MB` | HTTP request body limit.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable limit. |
 | `http.enable_cors` | Bool | `true` | HTTP CORS support, it's turned on by default<br/>This allows browser to access http APIs without CORS restrictions |
 | `http.cors_allowed_origins` | Array | Unset | Customize allowed origins for HTTP CORS. |
-| `http.enable_api_server` | Bool | `false` | Whether to start the dedicated public HTTP **API** server. This server serves<br/>only the `v1` interfaces plus the dashboard, and shares every other `[http]`<br/>option with the main server. It is disabled by default; set to `true` to enable. |
+| `http.enable_api_server` | Bool | `false` | Whether to start the dedicated public HTTP **API** server. This server serves<br/>only the `v1` interfaces plus the dashboard, and shares the main server's TLS and request settings.<br/>It is disabled by default; set to `true` to enable. |
 | `http.api_server_addr` | String | `127.0.0.1:4006` | The address to bind the dedicated HTTP API server, in the same form as `addr`.<br/>Defaults to `127.0.0.1:4006`. |
+| `http.proxy_protocol` | -- | -- | Enterprise only: HAProxy PROXY v1/v2 on the main HTTP port. Configure the backend with<br/>`send-proxy` or `send-proxy-v2`; application-level probes must send a header too. |
+| `http.proxy_protocol.mode` | String | off | Use `required` to reject connections without a header; default is `off`. |
+| `http.proxy_protocol.proxy_networks` | Array | Unset | Trusted proxy peer CIDRs, not client CIDRs. Must be nonempty in required mode. |
+| `http.api_proxy_protocol` | -- | -- | Enterprise only: independent trust policy for the dedicated HTTP API port. |
+| `http.api_proxy_protocol.mode` | String | off | -- |
+| `http.api_proxy_protocol.proxy_networks` | Array | Unset | -- |
 | `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC.<br/>Both http.addr and the optional http.api_server_addr use these settings.<br/>Use HTTPS for /health and /metrics on the main listener when TLS is required.<br/>The --tls-* CLI flags do not configure HTTP TLS. |
 | `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
 | `http.tls.cert_path` | String | Unset | Certificate file path. |
@@ -337,6 +355,9 @@
 | `grpc.enable_cors` | Bool | `false` | Enable CORS for gRPC-Web clients in browsers. Disabled by default. |
 | `grpc.cors_allowed_origins` | Array | Unset | Origins allowed by gRPC CORS. An empty list allows any origin. |
 | `grpc.max_connection_age` | String | Unset | The maximum connection age for gRPC connection.<br/>The value can be a human-readable time string. For example: `10m` for ten minutes or `1h` for one hour.<br/>Refer to https://grpc.io/docs/guides/keepalive/ for more details. |
+| `grpc.proxy_protocol` | -- | -- | Enterprise only: same policy as `http.proxy_protocol`, for public frontend gRPC only. |
+| `grpc.proxy_protocol.mode` | String | off | -- |
+| `grpc.proxy_protocol.proxy_networks` | Array | Unset | -- |
 | `grpc.tls` | -- | -- | gRPC server TLS options, see `mysql.tls` section. |
 | `grpc.tls.mode` | String | `disable` | TLS mode. |
 | `grpc.tls.cert_path` | String | Unset | Certificate file path. |
@@ -357,6 +378,9 @@
 | `mysql.addr` | String | `127.0.0.1:4002` | The addr to bind the MySQL server. |
 | `mysql.keep_alive` | String | `0s` | Server-side keep-alive time.<br/>Set to 0 (default) to disable. |
 | `mysql.prepared_stmt_cache_size` | Integer | `10000` | Maximum entries in the MySQL prepared statement cache; default is 10,000. |
+| `mysql.proxy_protocol` | -- | -- | Enterprise only: same policy as `http.proxy_protocol`, checked before the MySQL greeting. |
+| `mysql.proxy_protocol.mode` | String | off | -- |
+| `mysql.proxy_protocol.proxy_networks` | Array | Unset | -- |
 | `mysql.tls` | -- | -- | -- |
 | `mysql.tls.mode` | String | `disable` | TLS mode, refer to https://www.postgresql.org/docs/current/libpq-ssl.html<br/>- `disable` (default value)<br/>- `prefer`<br/>- `require`<br/>- `verify-ca`<br/>- `verify-full` |
 | `mysql.tls.cert_path` | String | Unset | Certificate file path. |

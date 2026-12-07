@@ -65,6 +65,15 @@ the flag existed, and that a reply with the flag decodes in the layout before it
 cargo nextest run -p common-meta -E 'test(test_has_skip_wal_writes_wire)'
 ```
 
+The [Enterprise PROXY protocol v2 fixture](wire/proxy_protocol/tcp6-v2.hex) is a fixed
+TCP6 header forwarding `[2001:db8::8]:443` to `[2001:db8::1]:80`, followed within the
+header by a one-byte `PP2_TYPE_NOOP` TLV. The test appends application data and checks
+that the listener consumes exactly the header, not the first bytes of the application protocol:
+
+```shell
+cargo nextest run -p servers --features enterprise -E 'test(proxy_protocol)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of

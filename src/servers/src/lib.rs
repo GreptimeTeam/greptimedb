@@ -43,6 +43,8 @@ pub(crate) mod prom_row_builder;
 pub mod prom_store;
 pub mod prometheus;
 pub mod prometheus_handler;
+#[cfg(feature = "enterprise")]
+pub mod proxy_protocol;
 pub mod query_handler;
 pub mod repeated_field;
 pub mod request_memory_limiter;

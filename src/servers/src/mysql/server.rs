@@ -77,6 +77,8 @@ impl MysqlSpawnRef {
 /// [`MysqlSpawnConfig`] stores config values
 /// which are used to initialize [`MysqlInstanceShim`]s.
 pub struct MysqlSpawnConfig {
+    #[cfg(feature = "enterprise")]
+    proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions,
     // tls config
     force_tls: bool,
     tls: Arc<ReloadableTlsServerConfig>,
@@ -104,12 +106,24 @@ impl MysqlSpawnConfig {
             reject_no_database,
             prepared_stmt_cache_size,
             batching_enabled: false,
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Default::default(),
         }
     }
 
     /// Enables ordinary-table batching for connections accepted by this server.
     pub fn with_batching_enabled(mut self, enabled: bool) -> Self {
         self.batching_enabled = enabled;
+        self
+    }
+
+    /// Sets the trust policy applied before the MySQL greeting.
+    #[cfg(feature = "enterprise")]
+    pub fn with_proxy_protocol(
+        mut self,
+        options: crate::proxy_protocol::ProxyProtocolOptions,
+    ) -> Self {
+        self.proxy_protocol = options;
         self
     }
 
@@ -215,10 +229,20 @@ impl MysqlServer {
         spawn_config: Arc<MysqlSpawnConfig>,
         process_id: u32,
     ) -> Result<()> {
+        let addr = stream.peer_addr()?;
+        #[cfg(feature = "enterprise")]
+        let (stream, addr) = {
+            let mut stream = stream;
+            let client = spawn_config
+                .proxy_protocol
+                .client_addr(&mut stream, addr)
+                .await?;
+            (stream, client)
+        };
         let mut shim = MysqlInstanceShim::create(
             spawn_ref.query_handler(),
             spawn_ref.user_provider(),
-            stream.peer_addr()?,
+            addr,
             process_id,
             spawn_config.prepared_stmt_cache_size,
         )

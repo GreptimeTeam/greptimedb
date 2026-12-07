@@ -7350,6 +7350,9 @@ name = "ipnet"
 version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "469fb0b9cefa57e3ef31275ee7cacb78f2fdca44e4765491884a2b119d4eb130"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is-terminal"
@@ -11314,6 +11317,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
+name = "ppp"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a7a2049cd2570bd67bf0228e86bf850f8ceb5190a345c471d03a909da6049e0"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "pprof"
 version = "0.15.0"
 source = "git+https://github.com/tikv/pprof-rs?rev=01cff82dbe6fe110a707bf2b38d8ebb1d14a18f8#01cff82dbe6fe110a707bf2b38d8ebb1d14a18f8"
@@ -13803,6 +13815,7 @@ dependencies = [
  "hyper 1.6.0",
  "indexmap 2.14.2",
  "influxdb_line_protocol",
+ "ipnet",
  "itertools 0.14.0",
  "json5",
  "jsonb",
@@ -13832,6 +13845,7 @@ dependencies = [
  "pin-project",
  "pipeline",
  "postgres-types",
+ "ppp",
  "pprof",
  "prometheus",
  "promql-parser",

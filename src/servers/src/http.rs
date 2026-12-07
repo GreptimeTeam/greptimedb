@@ -280,6 +280,14 @@ impl HttpServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HttpOptions {
+    /// Enterprise PROXY protocol policy for the main HTTP listener.
+    #[cfg(feature = "enterprise")]
+    #[serde(skip_serializing_if = "crate::proxy_protocol::ProxyProtocolOptions::is_off")]
+    pub proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions,
+    /// Independent trust policy for the optional public HTTP API port.
+    #[cfg(feature = "enterprise")]
+    #[serde(skip_serializing_if = "crate::proxy_protocol::ProxyProtocolOptions::is_off")]
+    pub api_proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions,
     pub addr: String,
 
     /// TLS options, using the same mode semantics as gRPC.
@@ -300,9 +308,8 @@ pub struct HttpOptions {
     pub enable_cors: bool,
 
     /// Whether to start the dedicated public HTTP **API** server, which serves
-    /// only the `v1` interfaces plus the dashboard. It shares every other
-    /// `[http]` option with the main server and only differs by its bound
-    /// address (see `api_server_addr`).
+    /// only the `v1` interfaces plus the dashboard. The two listeners share
+    /// TLS and request settings but have independent addresses and trust policies.
     pub enable_api_server: bool,
     /// The address to bind the dedicated HTTP API server, in the same form as
     /// `addr` (e.g. `127.0.0.1:4006`).
@@ -312,6 +319,10 @@ pub struct HttpOptions {
 impl Default for HttpOptions {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Default::default(),
+            #[cfg(feature = "enterprise")]
+            api_proxy_protocol: Default::default(),
             addr: "127.0.0.1:4000".to_string(),
             tls: TlsOption::default(),
             timeout: Duration::from_secs(0),
@@ -966,10 +977,11 @@ impl HttpServerBuilder {
         };
 
         let api = if api_enabled {
-            // The API server shares every option with the full server except the
-            // bound address.
+            // Address and proxy trust are listener-specific; request settings are shared.
             let api_options = HttpOptions {
                 addr: api_addr,
+                #[cfg(feature = "enterprise")]
+                proxy_protocol: internal.options.api_proxy_protocol.clone(),
                 ..internal.options.clone()
             };
             Some(HttpServer {
@@ -1717,7 +1729,7 @@ impl Server for HttpServer {
             );
 
             let app = self.build(self.make_app())?;
-            let listener = HttpListener::bind(listening, &self.options.tls)
+            let listener = HttpListener::bind(listening, &self.options)
                 .await?
                 // TapIo preserves SocketAddr connect-info for a custom listener.
                 .tap_io(|_| {});
