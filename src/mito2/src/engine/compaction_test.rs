@@ -28,7 +28,7 @@ use common_time::Timestamp;
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::TimestampMillisecondType;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use store_api::region_engine::{RegionEngine, RegionRole, RegionScanner};
+use store_api::region_engine::{PrepareRequest, RegionEngine, RegionRole, RegionScanner};
 use store_api::region_request::AlterKind::SetRegionOptions;
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionAlterRequest, RegionCloseRequest, RegionCompactRequest,
@@ -4387,6 +4387,19 @@ async fn test_scanner_time_range_fingerprint() {
     let flushed = fp(&before_late_write, 0, 10).unwrap();
     assert_eq!(Some(empty.clone()), fp(&before_late_write, 20, 30));
 
+    // Regrouping the ranges keeps the rows the scan reads; a subset of them does not,
+    // although the files stay the same.
+    let mut prepared = scanner().await;
+    let ranges = prepared.properties().partitions[0].clone();
+    prepared
+        .prepare(PrepareRequest::default().with_ranges(vec![vec![], ranges]))
+        .unwrap();
+    assert_eq!(Some(flushed.clone()), fp(&prepared, 0, 10));
+    prepared
+        .prepare(PrepareRequest::default().with_ranges(vec![vec![]]))
+        .unwrap();
+    assert_eq!(None, fp(&prepared, 0, 10));
+
     // A late write into the flushed range, then flushed.
     put(5, 6).await;
     assert_eq!(None, fp(&scanner().await, 0, 10));
@@ -4446,8 +4459,13 @@ async fn test_scanner_time_range_fingerprint() {
 /// by the scan would not match the files the fingerprint lists.
 #[tokio::test]
 async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
-    // Flat regions use bulk memtables; the others can use time series memtables.
-    for (flat, memtable) in [(true, None), (false, Some("time_series"))] {
+    // Flat regions use bulk memtables. The others can use time series memtables, which
+    // are simple bulk memtables when the region has no primary key.
+    for (flat, memtable, tag_num) in [
+        (true, None, 1),
+        (false, Some("time_series"), 1),
+        (false, Some("time_series"), 0),
+    ] {
         let mut env = TestEnv::new().await;
         let engine = env
             .create_engine(MitoConfig {
@@ -4456,7 +4474,7 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
             })
             .await;
         let region_id = RegionId::new(1, 1);
-        let mut builder = CreateRequestBuilder::new();
+        let mut builder = CreateRequestBuilder::new().tag_num(tag_num);
         if let Some(memtable) = memtable {
             builder = builder.insert_option("memtable.type", memtable);
         }
@@ -4466,7 +4484,19 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
             .handle_request(region_id, RegionRequest::Create(request))
             .await
             .unwrap();
-        let put = |rows| {
+        let put = |key: &str, start: usize, end: usize, value: usize| {
+            let rows = if tag_num == 0 {
+                (start..end)
+                    .map(|ts| {
+                        api::v1::helper::row(vec![
+                            api::v1::value::ValueData::F64Value((value + ts - start) as f64),
+                            api::v1::value::ValueData::TimestampMillisecondValue(ts as i64 * 1000),
+                        ])
+                    })
+                    .collect()
+            } else {
+                crate::test_util::build_rows_for_key(key, start, end, value)
+            };
             put_rows(
                 &engine,
                 region_id,
@@ -4476,9 +4506,9 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
                 },
             )
         };
-        put(crate::test_util::build_rows(0, 10)).await;
+        put("0", 0, 10, 0).await;
         crate::test_util::flush_region(&engine, region_id, None).await;
-        put(crate::test_util::build_rows(20, 22)).await;
+        put("20", 20, 22, 20).await;
 
         let mut scanner = engine
             .scanner(region_id, ScanRequest::default())
@@ -4490,21 +4520,21 @@ async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
             Scanner::Unordered(s) => s.time_range_fingerprint(start, end),
             Scanner::Series(s) => s.time_range_fingerprint(start, end),
         };
-        assert!(fingerprint.is_some(), "{memtable:?}");
+        assert!(fingerprint.is_some(), "{memtable:?} {tag_num}");
         // Into a series the memtable holds, and into a new one.
-        put(crate::test_util::build_rows_for_key("20", 3, 4, 7777)).await;
-        put(crate::test_util::build_rows_for_key("late", 4, 5, 8888)).await;
+        put("20", 3, 4, 7777).await;
+        put("late", 4, 5, 8888).await;
         scanner.set_target_partitions(1);
         let output = RecordBatches::try_collect(scanner.scan().await.unwrap())
             .await
             .unwrap()
             .pretty_print()
             .unwrap();
-        assert!(!output.contains("7777"), "{memtable:?}: {output}");
-        assert!(!output.contains("8888"), "{memtable:?}: {output}");
+        assert!(!output.contains("7777"), "{memtable:?} {tag_num}: {output}");
+        assert!(!output.contains("8888"), "{memtable:?} {tag_num}: {output}");
         assert!(
             output.contains("1970-01-01T00:00:21"),
-            "{memtable:?}: {output}"
+            "{memtable:?} {tag_num}: {output}"
         );
     }
 }

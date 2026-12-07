@@ -486,7 +486,7 @@ impl ScannerProperties {
 }
 
 /// Checks that range assignment only reordered or regrouped the original ranges.
-fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRange>]) -> bool {
+pub fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRange>]) -> bool {
     let mut left: Vec<_> = left.iter().flatten().collect();
     let mut right: Vec<_> = right.iter().flatten().collect();
     if left.len() != right.len() {
@@ -846,7 +846,12 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// scanner was built on, not the region's current state, so states computed by this
     /// scan always match the fingerprint it reports. A scanner therefore returns `None` for
     /// a range that its memtable reads can add rows to, including rows written while it
-    /// runs.
+    /// runs, and for every range once [RegionScanner::prepare] has replaced its ranges
+    /// with anything other than a regrouping of the ranges it was built with.
+    ///
+    /// The fingerprint does not cover dynamic filters added after the scanner is built,
+    /// which can prune what it reads. Callers that reuse states computed from the rows
+    /// must not do so for a scanner with dynamic filters.
     fn time_range_fingerprint(
         &self,
         _start: common_time::Timestamp,
