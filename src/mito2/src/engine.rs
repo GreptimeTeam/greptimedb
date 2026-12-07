@@ -82,15 +82,11 @@ mod sequence_test;
 #[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]
-mod shared_file_test;
-#[cfg(test)]
 mod skip_wal_test;
 #[cfg(test)]
 mod staging_test;
 #[cfg(test)]
 mod sync_test;
-#[cfg(feature = "enterprise")]
-pub mod table_compaction;
 #[cfg(test)]
 mod tail_replay_test;
 #[cfg(test)]
@@ -669,6 +665,14 @@ impl MitoEngine {
     #[cfg(test)]
     pub(crate) fn get_region(&self, id: RegionId) -> Option<crate::region::MitoRegionRef> {
         self.find_region(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
+        self.inner
+            .workers
+            .worker(region_id)
+            .has_pending_series_index_wake(region_id)
     }
 
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {

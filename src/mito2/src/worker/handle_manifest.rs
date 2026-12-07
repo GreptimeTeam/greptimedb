@@ -104,11 +104,7 @@ impl RegionEditQueue {
 
     fn dequeue(&mut self) -> Option<RegionEditRequest> {
         fn mergeable_import(request: &RegionEditRequest) -> Option<bool> {
-            let external = match request.kind {
-                RegionEditKind::Import { external } => external,
-                #[cfg(feature = "enterprise")]
-                RegionEditKind::Compaction(_) => return None,
-            };
+            let RegionEditKind::Import { external } = request.kind;
             let edit = &request.edit;
             // Only the `RegionEdit`:
             // 1. contains the "raw" (file without a sequence) files to add,
@@ -453,18 +449,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             preload_sst_cache,
             staging_partition_expr: _,
         } = request;
-        #[cfg(feature = "enterprise")]
-        if matches!(kind, RegionEditKind::Compaction(_)) && region.is_staging() {
-            waiters.reply_with(|| RegionBusySnafu { region_id }.fail());
-            return RegionEditDispatch::Rejected;
-        }
-        let preparation = match kind {
-            RegionEditKind::Import { external } => {
-                prepare_region_edit(&region, &mut edit, external)
-            }
-            #[cfg(feature = "enterprise")]
-            RegionEditKind::Compaction(_) => Ok(()),
-        };
+        let RegionEditKind::Import { external } = kind;
+        let preparation = prepare_region_edit(&region, &mut edit, external);
         if let Err(error) = preparation {
             let error = Arc::new(error);
             waiters.reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
@@ -494,23 +480,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Now the region is in editing state.
         // Updates manifest in background.
         common_runtime::spawn_global(async move {
-            let result = match kind {
-                RegionEditKind::Import { .. } => edit_region(
-                    &region,
-                    &mut edit,
-                    cache_manager,
-                    listener,
-                    is_staging,
-                    preload_sst_cache,
-                )
-                .await
-                .map(|()| RegionEditOutcome::Written),
-                #[cfg(feature = "enterprise")]
-                RegionEditKind::Compaction(context) => {
-                    crate::worker::handle_table_compaction::publish(&region, &context, edit.clone())
-                        .await
-                }
-            }
+            let result = edit_region(
+                &region,
+                &mut edit,
+                cache_manager,
+                listener,
+                is_staging,
+                preload_sst_cache,
+            )
+            .await
+            .map(|()| RegionEditOutcome::Written)
             .map_err(Arc::new);
             let notify = WorkerRequest::Background {
                 region_id,
@@ -604,13 +583,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             false
         } else {
             let written = matches!(edit_result.result, Ok(RegionEditOutcome::Written));
-            let need_compaction = self.config.schedule_compaction_after_edit
-                && written
+            let wake_series_index = written
+                && edit_result.update_region_state
                 && edit_result
                     .edit
                     .files_to_add
                     .iter()
-                    .any(|file| file.level < file::LEVEL_SHARED);
+                    .any(|file| matches!(file.format, file::FileFormat::NarthexSamples(_)));
+            let need_compaction = self.config.schedule_compaction_after_edit
+                && written
+                && !edit_result.edit.files_to_add.is_empty();
 
             if written {
                 let mut edit = edit_result.edit;
@@ -654,6 +636,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             if edit_result.update_region_state {
                 region.switch_state_to_writable(RegionLeaderState::Editing);
+                if wake_series_index && let Some(state) = &self.series_index_task_state {
+                    state.wake(region.region_id);
+                }
             }
 
             need_compaction
@@ -1058,70 +1043,19 @@ fn prepare_region_edit(
             reason: "only a pinned Narthex maintenance build can publish sequence coverage",
         }
     );
-    edit.validate_shared_reclassification(region_id)?;
     let current = region.version_control.current();
-    let shared = &current.version.ssts.levels()[file::SHARED_LEVEL_SLOT].files;
-    // Shared adoption is L0-only. The manifest is keyed by FileId and would
-    // replace an existing reference, but installing a shared handle detaches
-    // only the L0 handle, so an existing L1 reference would leave two live
-    // handles for one file and duplicate its rows until reopen.
-    let l1_files = &current.version.ssts.levels()[1].files;
-    snafu::ensure!(
-        edit.files_to_add
-            .iter()
-            .all(|file| file.level != file::LEVEL_SHARED || !l1_files.contains_key(&file.file_id)),
-        crate::error::InvalidRequestSnafu {
-            region_id,
-            reason: "Cannot adopt an existing L1 SST as shared; adoption is L0-only",
-        }
-    );
     snafu::ensure!(
         edit.files_to_remove
             .iter()
-            .all(|file| file.level < file::LEVEL_SHARED && !shared.contains_key(&file.file_id))
-            && edit
-                .files_to_add
-                .iter()
-                .all(|file| file::is_supported_level(file.level)
-                    && (file.level != file::LEVEL_SHARED
-                        || file.region_id.table_id() == region_id.table_id())),
+            .chain(&edit.files_to_add)
+            .all(|file| file::is_supported_level(file.level)),
         crate::error::InvalidRequestSnafu {
             region_id,
-            reason: "Invalid shared SST import or removal"
+            reason: "Unsupported SST level",
         }
     );
-    for file in &edit.files_to_add {
-        if let Some(existing) = shared.get(&file.file_id) {
-            let existing = existing.meta_ref();
-            let mut imported = file.clone();
-            imported.sequence = existing.sequence;
-            imported.preserve_row_sequence = false;
-            imported.dedup_marker_trusted = existing.dedup_marker_trusted;
-            imported.row_sequence_provenance = existing.row_sequence_provenance;
-            snafu::ensure!(
-                &imported == existing,
-                crate::error::InvalidRequestSnafu {
-                    region_id,
-                    reason: "Shared SST import conflicts with a visible reference",
-                }
-            );
-        }
-    }
-    let existing_sequence = |file: &file::FileMeta| {
-        shared
-            .get(&file.file_id)
-            .and_then(|handle| handle.meta_ref().sequence)
-    };
-    // A repeat of a still-visible shared import is not a new admission. Retired
-    // imports are not tracked: compaction retries must never re-import old inputs.
-    let same_import = !edit.files_to_add.is_empty()
-        && edit.files_to_remove.is_empty()
-        && edit
-            .files_to_add
-            .iter()
-            .all(|file| existing_sequence(file).is_some());
     let sequence =
-        if same_import || (edit.files_to_add.is_empty() && edit.files_to_remove.is_empty()) {
+        if edit.files_to_add.is_empty() {
             None
         } else {
             let sequence = current.last_sequence.checked_add(1).context(
@@ -1134,12 +1068,9 @@ fn prepare_region_edit(
             NonZeroU64::new(sequence)
         };
     for file in &mut edit.files_to_add {
-        let existing_shared = shared.get(&file.file_id).map(|handle| handle.meta_ref());
-        file.sequence = existing_shared.and_then(|meta| meta.sequence).or(sequence);
+        file.sequence = sequence;
         file.preserve_row_sequence = false;
-        let trusted = !external && file.dedup_marker_trusted;
-        file.dedup_marker_trusted =
-            existing_shared.map_or(trusted, |meta| meta.dedup_marker_trusted);
+        file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
         // The proof is a statement about the bytes, so a visible object keeps whatever it already
         // states; an external caller proves nothing about an object this region has not seen.
         let visible = current
@@ -1328,7 +1259,10 @@ fn preload_narthex_files(
                 .series_indexes()
                 .get(&id.file_id())
                 .or_else(|| {
-                    version.ssts.levels()[file::level_slot(level)?]
+                    version
+                        .ssts
+                        .levels()
+                        .get(level as usize)?
                         .files
                         .get(&id.file_id())
                 })
@@ -1353,7 +1287,7 @@ mod tests {
     use store_api::storage::FileId;
 
     use super::*;
-    use crate::sst::file::{FileMeta, LEVEL_SHARED};
+    use crate::sst::file::FileMeta;
     use crate::test_util::{CreateRequestBuilder, TestEnv};
 
     #[test]
@@ -1452,61 +1386,11 @@ mod tests {
         );
     }
 
-    /// A shared reference reclassifies a file this region already shows without moving its
-    /// bytes, so the reference keeps the proof the visible object states, not the caller's.
-    #[cfg(feature = "enterprise")]
-    #[tokio::test]
-    async fn test_shared_reclassification_keeps_the_visible_row_sequence_proof() {
-        use crate::sst::file::RowSequenceProvenance;
-
-        let mut env = TestEnv::new().await;
-        let engine = env.create_engine(Default::default()).await;
-        let region_id = RegionId::new(1, 1);
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Create(CreateRequestBuilder::new().build()),
-            )
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
-        let file_id = FileId::random();
-        let produced = FileMeta {
-            region_id,
-            file_id,
-            row_sequence_provenance: Some(RowSequenceProvenance::Original),
-            ..Default::default()
-        };
-        region.version_control.apply_edit(
-            Some(RegionEdit {
-                files_to_add: vec![produced.clone()],
-                ..Default::default()
-            }),
-            &[],
-            region.file_purger.clone(),
-        );
-
-        let mut reclassified = RegionEdit {
-            files_to_add: vec![FileMeta {
-                level: LEVEL_SHARED,
-                row_sequence_provenance: None,
-                ..produced.clone()
-            }],
-            ..Default::default()
-        };
-        prepare_region_edit(&region, &mut reclassified, true).unwrap();
-        assert_eq!(
-            Some(RowSequenceProvenance::Original),
-            reclassified.files_to_add[0].row_sequence_provenance,
-            "the visible object keeps its proof; the caller states nothing"
-        );
-    }
-
     #[rstest::rstest]
-    #[case::shared_removal(false)]
-    #[case::unsupported_level(true)]
+    #[case(false)]
+    #[case(true)]
     #[tokio::test]
-    async fn test_rejected_edit_does_not_stop_manifest(#[case] unsupported_level: bool) {
+    async fn test_rejected_edit_does_not_stop_manifest(#[case] remove: bool) {
         let mut env = TestEnv::new().await;
         let engine = env.create_engine(Default::default()).await;
         let region_id = RegionId::new(1, 1);
@@ -1522,22 +1406,17 @@ mod tests {
         let file = FileMeta {
             region_id,
             file_id: FileId::random(),
-            level: if unsupported_level {
-                // An ordinary-looking but unallocated level; rejected in every build.
-                2
-            } else {
-                LEVEL_SHARED
-            },
+            level: 2,
             ..Default::default()
         };
-        let mut edit = if unsupported_level {
+        let mut edit = if remove {
             RegionEdit {
-                files_to_add: vec![file],
+                files_to_remove: vec![file],
                 ..Default::default()
             }
         } else {
             RegionEdit {
-                files_to_remove: vec![file],
+                files_to_add: vec![file],
                 ..Default::default()
             }
         };

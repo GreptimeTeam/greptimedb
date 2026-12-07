@@ -12414,14 +12414,14 @@ async fn native_promql_repeated_selector_binary_uses_independent_scans() {
                 "the statement reads no prepared series scan: child={child:?}; plan={bounded_plan:?}"
             )
         });
-    let scan_frame_rows = series_scan
+    let scan_samples = series_scan
         .metrics()
         .expect("series scan metrics")
         .output_rows()
         .expect("series scan reports output rows");
     assert_eq!(
-        scan_frame_rows, 1,
-        "the anchored range returns one packed raw-series frame"
+        scan_samples, 3,
+        "the typed scan emits the three samples in the anchored range"
     );
     let root_values = fused_metric_set(&bounded_plan)
         .iter()
