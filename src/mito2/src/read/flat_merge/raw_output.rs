@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use async_stream::try_stream;
 use datatypes::arrow::array::{
-    Array, Float64Array, Int64Array, TimestampMillisecondArray, UInt8Array, UInt64Array,
+    Array, BinaryArray, Float64Array, Int64Array, TimestampMillisecondArray, UInt8Array,
+    UInt64Array,
 };
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow::{
@@ -40,6 +41,8 @@ use crate::read::flat_merge::{
 };
 use crate::read::scan_util::PartitionMetrics;
 use crate::series_index::format::{DeferredPutSequence, FloatPutBlock, PutSequence};
+use crate::sst::parquet::flat_format::{primary_key_column_index, time_index_column_index};
+use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray};
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -136,9 +139,14 @@ impl RawInput {
             if incoming.is_none() && competing.is_none() {
                 continue;
             }
-            if let (Some((key, first, last)), Some((peer_key, peer_first, peer_last))) =
-                (self.uniform_bounds()?, peer.uniform_bounds()?)
-                && (key != peer_key || last < peer_first || peer_last < first)
+            // An unresolved sequence always belongs to a single exact series.
+            let (deferred, other) = if incoming.is_some() {
+                (self, peer)
+            } else {
+                (peer, self)
+            };
+            if let Some((key, first, last)) = deferred.uniform_bounds()?
+                && !other.may_tie(key, first, last)?
             {
                 continue;
             }
@@ -150,6 +158,20 @@ impl RawInput {
             }
         }
         Ok(resolved)
+    }
+
+    fn may_tie(&self, key: &Buffer, first: i64, last: i64) -> Result<bool> {
+        if let Self::Flat(batch) = self {
+            return Ok(flat_may_contain_key_time(
+                batch,
+                key.as_slice(),
+                first,
+                last,
+            ));
+        }
+        Ok(self
+            .uniform_bounds()?
+            .is_none_or(|(other, low, high)| other == key && first <= high && low <= last))
     }
 
     fn float_rows(&self) -> Result<FloatRows<'_>> {
@@ -238,6 +260,59 @@ impl RawInput {
             }),
         }
     }
+}
+
+/// A flat input is ordered by exact key and then time, even when its dictionary
+/// stores keys in a different order. A surviving candidate must have a row in the
+/// inclusive interval `[(key, first), (key, last)]`.
+fn flat_may_contain_key_time(batch: &RecordBatch, key: &[u8], first: i64, last: i64) -> bool {
+    let columns = batch.num_columns();
+    if columns < FIXED_POS_COLUMN_NUM {
+        return true;
+    }
+    let Some(indices) = batch
+        .column(primary_key_column_index(columns))
+        .as_any()
+        .downcast_ref::<PrimaryKeyArray>()
+    else {
+        return true;
+    };
+    let Some(keys) = indices.values().as_any().downcast_ref::<BinaryArray>() else {
+        return true;
+    };
+    let Some(times) = batch
+        .column(time_index_column_index(columns))
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+    else {
+        return true;
+    };
+    if indices.null_count() != 0 || keys.null_count() != 0 || times.null_count() != 0 {
+        return true;
+    }
+
+    let at = |row| {
+        (
+            keys.value(indices.keys().value(row) as usize),
+            times.value(row),
+        )
+    };
+    let low = (key, first);
+    let high = (key, last);
+    let rows = batch.num_rows();
+    if rows == 0 || at(0) > high || at(rows - 1) < low {
+        return false;
+    }
+    let (mut left, mut right) = (0, rows);
+    while left < right {
+        let mid = left + (right - left) / 2;
+        if at(mid) < low {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    left < rows && at(left) <= high
 }
 
 type RawNode = GenericNode<RawInputStream>;
@@ -650,6 +725,72 @@ mod tests {
         assert_eq!(another_key.load(Ordering::Relaxed), 0);
         assert_eq!(arrives_later.load(Ordering::Relaxed), 1);
         assert_eq!(already_live.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn resolves_deferred_sequences_only_for_matching_flat_rows() {
+        let dictionary = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(vec![1, 2, 2, 0]),
+            Arc::new(BinaryArray::from_iter_values([b"z", b"a", b"c"])),
+        )
+        .unwrap();
+        let flat = RecordBatch::try_from_iter([
+            (
+                "value",
+                Arc::new(Float64Array::from(vec![9.0, 3.0, 7.0, 1.0])) as ArrayRef,
+            ),
+            (
+                "time",
+                Arc::new(TimestampMillisecondArray::from(vec![9, 3, 7, 1])),
+            ),
+            ("key", Arc::new(dictionary)),
+            ("sequence", Arc::new(UInt64Array::from(vec![1; 4]))),
+            (
+                "operation",
+                Arc::new(UInt8Array::from(vec![api::v1::OpType::Put as u8; 4])),
+            ),
+        ])
+        .unwrap();
+        let deferred = |key: &[u8], time: Vec<i64>, values: Vec<f64>| {
+            let sequence = Arc::new(DeferredPutSequence::new(128, || {
+                Ok(ScalarBuffer::from(vec![10; 2]))
+            }));
+            let input = RawInput::FloatPut {
+                key: Buffer::from(key.to_vec()),
+                block: FloatPutBlock {
+                    time: time.into(),
+                    values: values.into(),
+                    sequence: PutSequence::Deferred(sequence.clone()),
+                },
+            };
+            (input, sequence)
+        };
+        let (other_time, other_time_seq) = deferred(b"a", vec![1, 7], vec![1.0, 7.0]);
+        let (matching_row, matching_seq) = deferred(b"c", vec![3, 5], vec![30.0, 50.0]);
+        let (absent_key, absent_key_seq) = deferred(b"d", vec![3, 7], vec![300.0, 700.0]);
+        // The flat batch begins after the deferred cursors are already live.
+        let inputs: Vec<RawInputStream> =
+            [other_time, matching_row, absent_key, RawInput::Flat(flat)]
+                .into_iter()
+                .map(|page| Box::pin(stream::iter([Ok(page)])) as RawInputStream)
+                .collect();
+        let chunks = merge_raw_float(inputs, 1024, None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert!(other_time_seq.values().is_none());
+        assert!(absent_key_seq.values().is_none());
+        assert!(matching_seq.values().is_some());
+        let chunk = chunks
+            .iter()
+            .find(|chunk| chunk.primary_key.as_slice() == b"c")
+            .unwrap();
+        assert_eq!(chunk.time.as_ref(), &[3, 5, 7]);
+        let Some(DenseSamplesRef::Float(values)) = chunk.fields.get(0).unwrap().dense() else {
+            panic!("expected float samples");
+        };
+        assert_eq!(values.values().as_ref(), &[30.0, 50.0, 7.0]);
     }
 
     #[tokio::test]
