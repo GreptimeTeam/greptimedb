@@ -1460,6 +1460,26 @@ impl oio::List for FailingLister {
     }
 }
 
+/// Blocks the first `next()` call so a test can commit a manifest edit while
+/// GC is listing objects.
+struct BlockingLister {
+    inner: oio::Lister,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    blocked: bool,
+}
+
+impl oio::List for BlockingLister {
+    async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        if !self.blocked {
+            self.blocked = true;
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.next().await
+    }
+}
+
 #[rstest::rstest]
 #[case::pending_tails("pending_tails")]
 #[case::newer_manifest("newer_manifest")]
@@ -1530,6 +1550,141 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     run_gc().await;
 
     assert_eq!(1, hook.gc_calls.load(Ordering::Relaxed));
+}
+
+/// A manifest edit committed while GC is listing objects (for example an
+/// ordinary `/v1/sst/ingest` admission) must make GC skip the deletion batch
+/// and retry later, instead of deleting the just-admitted file as an orphan.
+#[tokio::test]
+async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first_block = Arc::new(AtomicBool::new(true));
+    let entered_factory = entered.clone();
+    let release_factory = release.clone();
+    let first_block_factory = first_block.clone();
+    let region_id = RegionId::new(1, 1);
+    let region_dir_marker = format!(
+        "{}_{:010}",
+        region_id.table_id(),
+        region_id.region_sequence()
+    );
+    let mock_layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, inner| {
+            let blocks = path.contains(&region_dir_marker)
+                && !path.contains("/manifest")
+                && first_block_factory.swap(false, Ordering::Relaxed);
+            if blocks {
+                Box::new(BlockingLister {
+                    inner,
+                    entered: entered_factory.clone(),
+                    release: release_factory.clone(),
+                    blocked: false,
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        ..Default::default()
+    };
+    let path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        file.file_id(),
+        region.access_layer.path_type(),
+    );
+    region
+        .access_layer
+        .object_store()
+        .write(&path, Bytes::from_static(b"admitted SST"))
+        .await
+        .unwrap();
+    // Make the file a recently removed candidate so the pass would delete it.
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![file.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_remove: vec![file.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+    let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
+    let worker = create_gc_worker(&engine, regions, &file_ref_manifest, true).await;
+
+    let tmp_ref_files = HashSet::new();
+    let (outcome, ()) = tokio::join!(
+        worker.do_region_gc(region_id, Some(region.clone()), &tmp_ref_files),
+        async {
+            entered.notified().await;
+            // Admit the same SST into the manifest while GC is still listing.
+            engine
+                .edit_region(
+                    region_id,
+                    RegionEdit {
+                        files_to_add: vec![file],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            release.notify_one();
+        }
+    );
+    let outcome = outcome.unwrap();
+    assert!(outcome.snapshot_changed);
+    assert!(outcome.removed_files.is_empty());
+    assert!(
+        region
+            .access_layer
+            .object_store()
+            .exists(&path)
+            .await
+            .unwrap(),
+        "the admitted SST must not be deleted"
+    );
 }
 
 #[tokio::test]
