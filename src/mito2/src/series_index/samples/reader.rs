@@ -43,7 +43,8 @@ use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result}
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
-    FloatPutBlock, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    DeferredPutSequence, FloatPutBlock, MergeSamples, PutSequence, SamplesBatch,
+    SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
@@ -1225,11 +1226,24 @@ async fn read_block(
     // cannot add output rows, so no per-row term is needed for identity at all.
     let key_bytes =
         std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT;
+    let sequence_payload = block.columns[1].payload;
+    let retained_sequence = if allow_float_put
+        && request.defer_sequences
+        && sequence_payload.encoding == 4
+        && sequence_payload.compression == 1
+    {
+        sequence_payload.stored as usize
+            + std::mem::size_of::<DeferredPutSequence>()
+            + 3 * BUFFER_ALIGNMENT
+    } else {
+        0
+    };
     let bytes = 2 * gap_bytes as usize
         + columns
             .iter()
             .map(|column| column.payload.stored as usize + column.payload.decoded as usize)
             .sum::<usize>()
+        + retained_sequence
         + block.rows as usize * (32 * (projection.len() + 1) + std::mem::size_of::<usize>())
         + key_bytes
         // Each projected column also retains one array header and one allocation rounded up to
@@ -1359,6 +1373,7 @@ async fn read_block(
             let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
             let start = selected.start;
             let len = selected.len();
+            let sequence_column = &block.columns[1];
             let sequence = if request.sequence_ties.as_ref().is_some_and(|ties| {
                 !ties.may_tie(time[start] as i64, time[selected.end - 1] as i64)
             }) {
@@ -1367,8 +1382,30 @@ async fn read_block(
                     .entry("float_put_sequences_elided")
                     .or_default() += 1;
                 PutSequence::Constant(0)
+            } else if retained_sequence != 0 {
+                *metrics
+                    .counts
+                    .entry("float_put_sequences_deferred")
+                    .or_default() += 1;
+                let payload = sequence_column.payload;
+                let bytes = payload_buffer(&scratch.buffers, payload.offset)
+                    .ok_or_else(|| invalid("missing prefetched sample column"))?;
+                // Retaining a slice would pin the entire shared read-ahead allocation.
+                let bytes = bytes::Bytes::copy_from_slice(bytes);
+                let reserved_bytes = retained_sequence
+                    + payload.decoded as usize
+                    + rows * std::mem::size_of::<u64>();
+                PutSequence::Deferred(Arc::new(DeferredPutSequence::new(
+                    reserved_bytes,
+                    move || {
+                        let mut decoder = codec::PayloadDecoder::default();
+                        let sequence = payload.unpack_with_decoder(&bytes, &mut decoder)?;
+                        let values = codec::decode_numbers(sequence, payload.encoding, rows)?;
+                        Ok(ScalarBuffer::from(values).slice(start, len))
+                    },
+                )))
             } else {
-                let column = &block.columns[1];
+                let column = sequence_column;
                 let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
                 if column.payload.encoding == 3 {
                     PutSequence::Constant(u64::from_le_bytes(

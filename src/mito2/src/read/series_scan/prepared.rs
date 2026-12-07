@@ -924,6 +924,7 @@ impl ColumnarPreparedSource {
                         memory_pool: Some(scan_pool.clone()),
                         keys: Some(keys),
                         sequence_ties: if allow_float_put { sequence_ties } else { None },
+                        defer_sequences: allow_float_put,
                         start,
                         end,
                         ..Default::default()
@@ -940,6 +941,7 @@ impl ColumnarPreparedSource {
                                 let sequence_bytes = match &block.sequence {
                                     format::PutSequence::Constant(_) => 0,
                                     format::PutSequence::PerRow(values) => values.inner().capacity(),
+                                    format::PutSequence::Deferred(sequence) => sequence.reserved_bytes,
                                 };
                                 let bytes = block.time.inner().capacity()
                                     .saturating_add(block.values.inner().capacity())

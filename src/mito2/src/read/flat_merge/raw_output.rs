@@ -33,12 +33,13 @@ use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::TryStreamExt;
 
 use crate::error::{InvalidRecordBatchSnafu, Result};
+use crate::metrics::COLUMNAR_READ_COUNT;
 use crate::read::dedup::DedupMetrics;
 use crate::read::flat_merge::{
     GenericNode, MergeAlgo, MergeMetrics, RowCursor, SortColumns, SortKeys, SortSequence,
 };
 use crate::read::scan_util::PartitionMetrics;
-use crate::series_index::format::{FloatPutBlock, PutSequence};
+use crate::series_index::format::{DeferredPutSequence, FloatPutBlock, PutSequence};
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -87,6 +88,68 @@ impl RawInput {
             Self::Flat(batch) | Self::Dense { batch, .. } => batch.num_rows(),
             Self::FloatPut { block, .. } => block.time.len(),
         }
+    }
+
+    fn unresolved_sequence(&self) -> Option<&DeferredPutSequence> {
+        if let Self::FloatPut { block, .. } = self
+            && let PutSequence::Deferred(sequence) = &block.sequence
+            && sequence.values().is_none()
+        {
+            return Some(sequence);
+        }
+        None
+    }
+
+    fn uniform_bounds(&self) -> Result<Option<(&Buffer, i64, i64)>> {
+        let (key, timestamps): (&Buffer, &[i64]) = match self {
+            Self::Flat(_) => return Ok(None),
+            Self::Dense {
+                batch,
+                key,
+                columns,
+            } => {
+                let time = batch
+                    .column(columns[1])
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .ok_or_else(|| invalid("invalid raw merge timestamp"))?;
+                (key, time.values().as_ref())
+            }
+            Self::FloatPut { key, block } => (key, block.time.as_ref()),
+        };
+        let first = *timestamps
+            .first()
+            .ok_or_else(|| invalid("empty raw merge input"))?;
+        let last = *timestamps
+            .last()
+            .ok_or_else(|| invalid("empty raw merge input"))?;
+        Ok(Some((key, first, last)))
+    }
+
+    /// Resolves the new block and any live peer that can compare a sequence with it.
+    /// A pair of cursors can acquire a new tie only when one loads a new block.
+    fn resolve_sequences(&self, active: &[Option<Self>]) -> Result<u64> {
+        let incoming = self.unresolved_sequence();
+        let mut resolved = 0;
+        for peer in active.iter().flatten() {
+            let competing = peer.unresolved_sequence();
+            if incoming.is_none() && competing.is_none() {
+                continue;
+            }
+            if let (Some((key, first, last)), Some((peer_key, peer_first, peer_last))) =
+                (self.uniform_bounds()?, peer.uniform_bounds()?)
+                && (key != peer_key || last < peer_first || peer_last < first)
+            {
+                continue;
+            }
+            if let Some(sequence) = incoming {
+                resolved += u64::from(sequence.resolve()?);
+            }
+            if let Some(sequence) = competing {
+                resolved += u64::from(sequence.resolve()?);
+            }
+        }
+        Ok(resolved)
     }
 
     fn float_rows(&self) -> Result<FloatRows<'_>> {
@@ -168,6 +231,7 @@ impl RawInput {
                     PutSequence::PerRow(values) => {
                         SortSequence::Array(UInt64Array::new(values.clone(), None))
                     }
+                    PutSequence::Deferred(sequence) => SortSequence::Deferred(sequence.clone()),
                 },
                 #[cfg(test)]
                 primary_key_lookups: Cell::new(0),
@@ -178,10 +242,19 @@ impl RawInput {
 
 type RawNode = GenericNode<RawInputStream>;
 
-async fn advance(node: &mut RawNode) -> Result<Option<RawInput>> {
+async fn advance(
+    node: &mut RawNode,
+    active: &[Option<RawInput>],
+    has_deferred_sequences: &mut bool,
+    metrics: &mut RawMergeMetrics,
+) -> Result<Option<RawInput>> {
     node.cursor = None;
     while let Some(page) = node.iter.try_next().await? {
         if page.num_rows() != 0 {
+            *has_deferred_sequences |= page.unresolved_sequence().is_some();
+            if *has_deferred_sequences {
+                metrics.sequence_decodes += page.resolve_sequences(active)?;
+            }
             node.cursor = Some(RowCursor::new(page.sort_columns()?));
             return Ok(Some(page));
         }
@@ -262,10 +335,11 @@ pub(crate) fn merge_raw_float(
         let mut metrics = RawMergeMetrics::new(partition_metrics);
         let batch_size = batch_size.max(1);
         let mut current_inputs: Vec<_> = (0..inputs.len()).map(|_| None).collect();
+        let mut has_deferred_sequences = false;
         let mut nodes = Vec::with_capacity(inputs.len());
         for (node_index, iter) in inputs.into_iter().enumerate() {
             let mut node = RawNode { node_index, iter, cursor: None };
-            let batch = advance(&mut node).await?;
+            let batch = advance(&mut node, &current_inputs, &mut has_deferred_sequences, &mut metrics).await?;
             if batch.is_some() {
                 current_inputs[node_index] = batch;
                 nodes.push(node);
@@ -348,7 +422,7 @@ pub(crate) fn merge_raw_float(
                 let mut node = algo.pop_hot_for_batch_transition().ok_or_else(|| invalid("missing raw merge winner"))?;
                 current_inputs[source_id] = None;
                 node.cursor = None;
-                current_inputs[source_id] = advance(&mut node).await?;
+                current_inputs[source_id] = advance(&mut node, &current_inputs, &mut has_deferred_sequences, &mut metrics).await?;
                 algo.reheap_after_batch_transition(node);
             } else {
                 let cursor = algo.hottest_mut().and_then(|node| node.cursor.as_mut()).ok_or_else(|| invalid("missing raw merge cursor"))?;
@@ -371,6 +445,7 @@ struct RawMergeMetrics {
     started: Option<Instant>,
     merge: MergeMetrics,
     dedup: DedupMetrics,
+    sequence_decodes: u64,
 }
 
 impl RawMergeMetrics {
@@ -380,6 +455,7 @@ impl RawMergeMetrics {
             partition,
             merge: MergeMetrics::default(),
             dedup: DedupMetrics::default(),
+            sequence_decodes: 0,
         }
     }
 
@@ -397,6 +473,11 @@ impl RawMergeMetrics {
 impl Drop for RawMergeMetrics {
     fn drop(&mut self) {
         self.pause();
+        if self.sequence_decodes != 0 {
+            COLUMNAR_READ_COUNT
+                .with_label_values(&["float_put_sequences_resolved"])
+                .inc_by(self.sequence_decodes);
+        }
         if let Some(partition) = &self.partition {
             partition.merge_metrics_reporter().report(&mut self.merge);
             partition.dedup_metrics_reporter().report(&mut self.dedup);
@@ -501,6 +582,74 @@ mod tests {
         };
         assert_eq!(values.values().as_ref(), &[10.0, 21.0, 30.0]);
         assert!(output[0].is_last);
+    }
+
+    #[tokio::test]
+    async fn defers_sequences_until_a_later_block_can_tie() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let block = |key: &[u8],
+                     time: Vec<i64>,
+                     values: Vec<f64>,
+                     seq: [u64; 2],
+                     decodes: &Arc<AtomicUsize>| {
+            let decodes = decodes.clone();
+            RawInput::FloatPut {
+                key: Buffer::from(key.to_vec()),
+                block: FloatPutBlock {
+                    time: time.into(),
+                    values: values.into(),
+                    sequence: PutSequence::Deferred(Arc::new(DeferredPutSequence::new(
+                        128,
+                        move || {
+                            decodes.fetch_add(1, Ordering::Relaxed);
+                            Ok(ScalarBuffer::from(seq.to_vec()))
+                        },
+                    ))),
+                },
+            }
+        };
+        let before_tie = Arc::new(AtomicUsize::new(0));
+        let arrives_later = Arc::new(AtomicUsize::new(0));
+        let already_live = Arc::new(AtomicUsize::new(0));
+        let another_key = Arc::new(AtomicUsize::new(0));
+        let inputs: Vec<RawInputStream> = [
+            vec![
+                block(b"a", vec![1, 2], vec![1.0, 2.0], [2, 2], &before_tie),
+                block(b"a", vec![3, 5], vec![30.0, 50.0], [9, 2], &arrives_later),
+            ],
+            vec![block(
+                b"a",
+                vec![3, 6],
+                vec![3.0, 6.0],
+                [5, 7],
+                &already_live,
+            )],
+            vec![block(
+                b"z",
+                vec![3, 6],
+                vec![300.0, 600.0],
+                [10, 10],
+                &another_key,
+            )],
+        ]
+        .into_iter()
+        .map(|blocks| Box::pin(stream::iter(blocks.into_iter().map(Ok))) as RawInputStream)
+        .collect();
+        let chunks = merge_raw_float(inputs, 1024, None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].time.as_buffer().as_ref(), &[1, 2, 3, 5, 6]);
+        let Some(DenseSamplesRef::Float(values)) = chunks[0].fields.get(0).unwrap().dense() else {
+            panic!("expected float values");
+        };
+        assert_eq!(values.values().as_ref(), &[1.0, 2.0, 30.0, 50.0, 6.0]);
+        assert_eq!(before_tie.load(Ordering::Relaxed), 0);
+        assert_eq!(another_key.load(Ordering::Relaxed), 0);
+        assert_eq!(arrives_later.load(Ordering::Relaxed), 1);
+        assert_eq!(already_live.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

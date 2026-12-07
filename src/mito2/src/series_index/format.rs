@@ -15,7 +15,7 @@
 //! Reader and writer interfaces for native series and samples files.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
@@ -76,6 +76,8 @@ pub(crate) struct SamplesReadRequest {
     /// Inclusive timestamp spans where multiple inputs may contain versions of one sample.
     /// Absent when the complete set of inputs or their timestamp bounds is unknown.
     pub(crate) sequence_ties: Option<Arc<SequenceTieRanges>>,
+    /// The raw merge resolves compressed sequences when live inputs can tie.
+    pub(crate) defer_sequences: bool,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
@@ -178,6 +180,40 @@ impl std::ops::Deref for SamplesBatch {
 pub(crate) enum PutSequence {
     Constant(u64),
     PerRow(ScalarBuffer<u64>),
+    Deferred(Arc<DeferredPutSequence>),
+}
+
+/// Compressed sequence data owned by one live merge input. Reserve the encoded
+/// data and decoded workspace before handing the block to the raw merge.
+pub(crate) struct DeferredPutSequence {
+    decode: Box<dyn Fn() -> Result<ScalarBuffer<u64>> + Send + Sync>,
+    values: OnceLock<ScalarBuffer<u64>>,
+    pub(crate) reserved_bytes: usize,
+}
+
+impl DeferredPutSequence {
+    pub(crate) fn new(
+        reserved_bytes: usize,
+        decode: impl Fn() -> Result<ScalarBuffer<u64>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            decode: Box::new(decode),
+            values: OnceLock::new(),
+            reserved_bytes,
+        }
+    }
+
+    /// Called by the merge stream when a second cursor might tie with this one.
+    pub(crate) fn resolve(&self) -> Result<bool> {
+        if self.values.get().is_none() {
+            return Ok(self.values.set((self.decode)()?).is_ok());
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn values(&self) -> Option<&ScalarBuffer<u64>> {
+        self.values.get()
+    }
 }
 
 /// Strictly increasing millisecond timestamps and non-null Float64 Put values.

@@ -863,6 +863,7 @@ async fn float_put_matches_generic_float_reads(
                     .eq(expected.iter().map(|row| row.3))
             );
         }
+        PutSequence::Deferred(_) => panic!("sequence deferral was disabled"),
     }
     assert!(scalar.try_next().await.unwrap().is_none());
 
