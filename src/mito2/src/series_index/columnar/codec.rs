@@ -113,7 +113,7 @@ impl PayloadDecoder {
     /// buffer survives, so consecutive blocks of one stream still share it.
     pub(crate) fn release(&mut self) {
         self.context = None;
-        self.output.clear();
+        self.output.truncate(RELEASED_OUTPUT_BYTES);
         self.output.shrink_to(RELEASED_OUTPUT_BYTES);
     }
 
@@ -158,15 +158,18 @@ impl PayloadDecoder {
                 };
                 // The validated metadata length bounds the destination, even if the reused
                 // allocation is larger or the frame declares a different decoded size.
-                self.output
-                    .try_reserve_exact(decoded.saturating_sub(self.output.len()))
-                    .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
-                self.output.resize(decoded, 0);
+                if decoded > self.output.len() {
+                    self.output
+                        .try_reserve_exact(decoded - self.output.len())
+                        .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
+                    self.output.resize(decoded, 0);
+                }
+                let output = &mut self.output[..decoded];
                 let written = context
-                    .decompress(self.output.as_mut_slice(), bytes)
+                    .decompress(output, bytes)
                     .map_err(|e| invalid(format!("series decompression: {e}")))?;
                 require(written == decoded, "series decoded length mismatch")?;
-                Ok(&self.output)
+                Ok(output)
             }
             id => Err(unsupported(format!("series compression {id}"))),
         }
