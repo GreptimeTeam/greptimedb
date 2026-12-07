@@ -130,12 +130,18 @@ pub enum RecordCharge {
         /// allocation: the `Arc` control block (strong and weak counts), the
         /// inline `RegionRequest` value, and every nested heap allocation
         /// (insert and delete chains, bulk requests, and their row data). It
-        /// also covers the record-only dynamic allocations: the sidecar's
-        /// column vector and the heap allocations inside each column schema,
-        /// the planned policy's `engine` string, the row-attribution span
-        /// vector, and the backing buffer of the `shared` guard vector. It
-        /// excludes every allocation represented by a [`SharedCharge`], which
-        /// is charged once through that shared guard instead.
+        /// also covers the record-only dynamic allocations: the
+        /// `first_peer.addr` string buffer, the sidecar's column vector and
+        /// the heap allocations inside each column schema, the planned
+        /// policy's `engine` string, the row-attribution span vector, and the
+        /// backing buffer of the `shared` guard vector. It excludes every
+        /// allocation represented by a [`SharedCharge`], which is charged once
+        /// through that shared guard instead.
+        ///
+        /// Estimate each dynamically sized buffer by its retained capacity,
+        /// not by its current length: use `String::capacity` and
+        /// `Vec::capacity`. Allocator metadata and usable-size rounding are
+        /// outside this model and must not be added.
         ///
         /// The fixed overheads cover object layouts and no dynamic
         /// allocation; those layouts must not be counted here again. The

@@ -27,12 +27,12 @@ use crate::write_queue::record::RetainedRequest;
 /// allocator's rounded allocation size.
 ///
 /// It covers no dynamically allocated memory. The retained `RegionRequest` and
-/// its nested body, the sidecar's column vector and schema strings, the
-/// planned policy's `engine` string, the row-attribution span vector, and the
-/// `shared` guard vector's backing buffer must be covered by
-/// `RecordCharge::Estimated::exclusive_bytes` or by the `SharedCharge`s. The
-/// completion entry (which owns the record-slot charge) and the
-/// retained-request allocations are charged separately by
+/// its nested body, the `first_peer.addr` string buffer, the sidecar's column
+/// vector and schema strings, the planned policy's `engine` string, the
+/// row-attribution span vector, and the `shared` guard vector's backing buffer
+/// must be covered by `RecordCharge::Estimated::exclusive_bytes` or by the
+/// `SharedCharge`s. The completion entry (which owns the record-slot charge)
+/// and the retained-request allocations are charged separately by
 /// `PER_COMPLETION_OVERHEAD` and `PER_REQUEST_OVERHEAD` and are not counted
 /// again here. A compile-time assertion pins it to at least
 /// `size_of::<AdmittedRecord>()` on every target, but that assertion only
@@ -153,9 +153,10 @@ pub enum RejectReason {
 ///
 /// The accounting is conservative, not exact. After settlement, exclusive
 /// bytes that covered only record-owned allocations (sidecar, attribution
-/// spans, the policy string) stay charged while a request handle outlives the
-/// record, even though that memory is already freed. Allocation sizes are
-/// layout estimates and do not model allocator rounding. The ledger can
+/// spans, the policy string, the `first_peer.addr` buffer) stay charged while
+/// a request handle outlives the record, even though that memory is already
+/// freed. Allocation sizes are layout estimates and do not model allocator
+/// rounding. The ledger can
 /// therefore reject with [`RejectReason::FullBytes`] earlier than the actual
 /// retained bytes require, reducing usable queue capacity while handles
 /// outlive records. PR1 keeps this direction because the caller supplies one
