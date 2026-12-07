@@ -6205,7 +6205,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=67dcc5efc2a87756401b7ad852cc59e340e5bf9f#67dcc5efc2a87756401b7ad852cc59e340e5bf9f"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=5ff9edfe0f209d18007654abdf21f73743549012#5ff9edfe0f209d18007654abdf21f73743549012"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -15538,6 +15538,7 @@ dependencies = [
  "frontend",
  "futures",
  "futures-util",
+ "greptime-proto",
  "hex",
  "http 1.5.0",
  "hyper-util",

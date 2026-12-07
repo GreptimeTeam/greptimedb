@@ -126,6 +126,7 @@ pub(crate) async fn build_datanode_clients(
     instances: &HashMap<DatanodeId, Datanode>,
     options: &[DatanodeOptions],
     rpc_stats: &HashMap<DatanodeId, Arc<DatanodeRpcStats>>,
+    frontend_tcp_datanode_clients: bool,
 ) {
     for opts in options {
         let datanode_id = opts.node_id.unwrap();
@@ -134,6 +135,7 @@ pub(crate) async fn build_datanode_clients(
             instance,
             &opts.grpc.server_addr,
             rpc_stats.get(&datanode_id).cloned(),
+            frontend_tcp_datanode_clients,
         )
         .await;
         clients
@@ -187,8 +189,11 @@ fn serve_datanode_region_server<I, IO>(
 
 /// Serves the region server of `datanode` and returns the address and the client of the address.
 ///
-/// The returned client is always an in-process duplex client, keeping its traffic out of
-/// `rpc_stats`. The frontend can instead use separate TCP clients when opted in.
+/// The returned client is in-process by default: the frontend and the datanodes of the test
+/// process reach the region server through a duplex stream, no matter which address they use, which
+/// keeps the in-process traffic out of `rpc_stats`. With `frontend_tcp` the client dials the
+/// datanode's real TCP address instead, so a test that counts the frontend's own Flight requests
+/// sees them.
 ///
 /// [`test_util::PEER_PLACEHOLDER_ADDR`] is not a real address, so it cannot be served over the
 /// network at all. Any other address is a real one: the region server is additionally served on
@@ -197,13 +202,18 @@ pub(crate) async fn create_datanode_client(
     datanode: &Datanode,
     addr: &str,
     rpc_stats: Option<Arc<DatanodeRpcStats>>,
+    frontend_tcp: bool,
 ) -> (String, Client) {
-    let (client, server) = tokio::io::duplex(1024);
-    serve_datanode_region_server(
-        datanode,
-        futures::stream::iter(vec![Ok::<_, std::io::Error>(server)]),
-        None,
-    );
+    let mut in_process = None;
+    if !frontend_tcp {
+        let (client, server) = tokio::io::duplex(1024);
+        serve_datanode_region_server(
+            datanode,
+            futures::stream::iter(vec![Ok::<_, std::io::Error>(server)]),
+            None,
+        );
+        in_process = Some(client);
+    }
 
     if addr != test_util::PEER_PLACEHOLDER_ADDR {
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -211,22 +221,23 @@ pub(crate) async fn create_datanode_client(
         serve_datanode_region_server(datanode, incoming, rpc_stats);
     }
 
-    let mut client = Some(client);
     let channel_manager = ChannelManager::new();
-    channel_manager
-        .reset_with_connector(
-            addr,
-            service_fn(move |_| {
-                let client = client.take();
+    if !frontend_tcp {
+        channel_manager
+            .reset_with_connector(
+                addr,
+                service_fn(move |_| {
+                    let client = in_process.take();
 
-                async move {
-                    client
-                        .map(TokioIo::new)
-                        .ok_or_else(|| std::io::Error::other("Client already taken"))
-                }
-            }),
-        )
-        .unwrap();
+                    async move {
+                        client
+                            .map(TokioIo::new)
+                            .ok_or_else(|| std::io::Error::other("Client already taken"))
+                    }
+                }),
+            )
+            .unwrap();
+    }
 
     (
         addr.to_string(),
