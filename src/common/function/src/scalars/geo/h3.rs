@@ -834,13 +834,16 @@ impl Function for H3ChildPosToCell {
 
         for i in 0..size {
             let cell = ScalarValue::try_from_array(&cell_vec, i).and_then(cell_from_value)?;
-            let pos = ScalarValue::try_from_array(&pos_vec, i).and_then(value_to_position)?;
+            let pos = pos_vec
+                .is_valid(i)
+                .then(|| ScalarValue::try_from_array(&pos_vec, i).and_then(value_to_position))
+                .transpose()?;
             let resolution = resolutions
                 .is_valid(i)
                 .then(|| value_to_resolution(resolutions.value(i)))
                 .transpose()?;
-            let result = match (cell, resolution) {
-                (Some(c), Some(r)) => c.child_at(pos, r).map(u64::from),
+            let result = match (cell, pos, resolution) {
+                (Some(c), Some(p), Some(r)) => c.child_at(p, r).map(u64::from),
                 _ => None,
             };
             builder.append_option(result);
@@ -893,9 +896,12 @@ impl Function for H3GridDisk {
 
         for i in 0..size {
             let cell = ScalarValue::try_from_array(&cell_vec, i).and_then(cell_from_value)?;
-            let k = ScalarValue::try_from_array(&k_vec, i).and_then(value_to_distance)?;
+            let k = k_vec
+                .is_valid(i)
+                .then(|| ScalarValue::try_from_array(&k_vec, i).and_then(value_to_distance))
+                .transpose()?;
 
-            if let Some(cell) = cell {
+            if let (Some(cell), Some(k)) = (cell, k) {
                 for x in cell.grid_disk::<Vec<_>>(k) {
                     builder.values().append_value(u64::from(x));
                 }
@@ -952,9 +958,12 @@ impl Function for H3GridDiskDistances {
 
         for i in 0..size {
             let cell = ScalarValue::try_from_array(&cell_vec, i).and_then(cell_from_value)?;
-            let k = ScalarValue::try_from_array(&k_vec, i).and_then(value_to_distance)?;
+            let k = k_vec
+                .is_valid(i)
+                .then(|| ScalarValue::try_from_array(&k_vec, i).and_then(value_to_distance))
+                .transpose()?;
 
-            if let Some(cell) = cell {
+            if let (Some(cell), Some(k)) = (cell, k) {
                 for (x, _) in cell.grid_disk_distances::<Vec<_>>(k) {
                     builder.values().append_value(u64::from(x));
                 }
@@ -1319,6 +1328,10 @@ macro_rules! ensure_then_coerce {
     }};
 }
 
+fn unsupported_integer_argument(v: &ScalarValue) -> DataFusionError {
+    DataFusionError::Execution(format!("Expected a non-NULL integer argument, got {v:?}"))
+}
+
 fn value_to_position(v: ScalarValue) -> datafusion_common::Result<u64> {
     match v {
         ScalarValue::Int8(Some(v)) => ensure_then_coerce!(v >= 0, v as u64),
@@ -1329,7 +1342,7 @@ fn value_to_position(v: ScalarValue) -> datafusion_common::Result<u64> {
         ScalarValue::UInt16(Some(v)) => Ok(v as u64),
         ScalarValue::UInt32(Some(v)) => Ok(v as u64),
         ScalarValue::UInt64(Some(v)) => Ok(v),
-        _ => unreachable!(),
+        _ => Err(unsupported_integer_argument(&v)),
     }
 }
 
@@ -1338,12 +1351,12 @@ fn value_to_distance(v: ScalarValue) -> datafusion_common::Result<u32> {
         ScalarValue::Int8(Some(v)) => ensure_then_coerce!(v >= 0, v as u32),
         ScalarValue::Int16(Some(v)) => ensure_then_coerce!(v >= 0, v as u32),
         ScalarValue::Int32(Some(v)) => ensure_then_coerce!(v >= 0, v as u32),
-        ScalarValue::Int64(Some(v)) => ensure_then_coerce!(v >= 0, v as u32),
+        ScalarValue::Int64(Some(v)) => ensure_then_coerce!(u32::try_from(v).is_ok(), v as u32),
         ScalarValue::UInt8(Some(v)) => Ok(v as u32),
         ScalarValue::UInt16(Some(v)) => Ok(v as u32),
         ScalarValue::UInt32(Some(v)) => Ok(v),
-        ScalarValue::UInt64(Some(v)) => Ok(v as u32),
-        _ => unreachable!(),
+        ScalarValue::UInt64(Some(v)) => ensure_then_coerce!(u32::try_from(v).is_ok(), v as u32),
+        _ => Err(unsupported_integer_argument(&v)),
     }
 }
 
