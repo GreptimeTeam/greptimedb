@@ -295,6 +295,10 @@ impl DatafusionQueryEngine {
                                 .meta
                                 .row_key_column_names()
                                 .any(|name| name == &column.name)
+                            || table_info
+                                .meta
+                                .partition_column_names()
+                                .any(|name| name == &column.name)
                     })
                     .map(|(index, _)| index)
                     .collect::<Vec<_>>();
@@ -1547,6 +1551,7 @@ mod tests {
         async fn compact_region(
             &self,
             _region_id: store_api::storage::RegionId,
+            _request: store_api::region_request::RegionCompactRequest,
             _ctx: session::context::QueryContextRef,
         ) -> common_query::error::Result<common_base::AffectedRows> {
             unimplemented!("unexpected compact_region")

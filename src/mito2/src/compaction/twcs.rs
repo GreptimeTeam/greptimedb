@@ -41,7 +41,7 @@ use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
 use crate::region::options::MergeMode;
-use crate::sst::file::{self, FileHandle, Level, overlaps};
+use crate::sst::file::{FileHandle, Level, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
 
@@ -394,11 +394,7 @@ impl TwcsPicker {
         } = *context;
         // Shared files remain in the window map for overlap/tombstone safety,
         // but only the table executor may rewrite them.
-        let mut files: Vec<_> = window
-            .files()
-            .filter(|file| file.level() < file::LEVEL_SHARED)
-            .cloned()
-            .collect();
+        let mut files: Vec<_> = window.files().cloned().collect();
         let quiet = is_quiet_window(&files, region_sequence);
 
         // Filter out large files in append mode - they won't benefit from compaction
@@ -803,7 +799,7 @@ impl Candidate {
     /// A large historical file is only rewritten once its peers contribute at least
     /// the same amount of data, so every rewrite moves it into a larger size tier.
     fn is_balanced(&self) -> bool {
-        self.largest_file_size <= self.total_size - self.largest_file_size
+        crate::compaction::bytes_balanced(self.largest_file_size as u128, self.total_size as u128)
     }
 
     /// Bounds rewrite amplification for mixed L0/L1 candidates. Legacy files with
@@ -1161,8 +1157,7 @@ impl TwcsPicker {
                 // Compute activity from the candidate files so expired or
                 // compacting files cannot identify a window absent from `windows`.
                 let active_window = find_active_window_by_sequence(
-                    windows.values().flat_map(Window::files)
-                        .filter(|file| file.level() < file::LEVEL_SHARED),
+                    windows.values().flat_map(Window::files),
                     time_window_size,
                 )
                 .or_else(|| {

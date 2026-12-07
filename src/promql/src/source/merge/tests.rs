@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datafusion::arrow::buffer::Buffer;
 use datatypes::series::histogram::{BucketSideView, CounterResetHint, HistogramBatchBuilder};
@@ -21,7 +22,7 @@ use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{Samples, SeriesFields, SeriesSchema};
 use datatypes::series::{Label, SeriesLabels};
 
-use super::merge_raw_identity_charging;
+use super::{merge_raw_identity_charging, merge_raw_label_set_charging};
 
 /// The same merge, with accounting the tests do not measure.
 fn merge_raw_identity(
@@ -41,34 +42,6 @@ fn schema(count: usize) -> SeriesSchema {
             .into(),
         eval_grid: None,
     }
-}
-
-fn histogram(sum: f64, threshold: f64) -> Samples {
-    let mut builder = HistogramBatchBuilder::new();
-    let side = BucketSideView {
-        span_offsets: &[],
-        span_lengths: &[],
-        buckets: &[],
-    };
-    let index = builder
-        .push(datatypes::series::histogram::HistogramView {
-            schema: 1,
-            zero_threshold: threshold,
-            sum,
-            count: 1.0,
-            zero_count: 0.0,
-            reset_hint: CounterResetHint::Unknown,
-            start_timestamp: None,
-            custom_values: &[],
-            positive: side,
-            negative: side,
-        })
-        .unwrap();
-    Samples::try_from_histogram(
-        UInt32Array::from(vec![Some(index)]),
-        builder.finish().unwrap(),
-    )
-    .unwrap()
 }
 
 fn labels(value: &str) -> SeriesLabels {
@@ -281,40 +254,6 @@ fn rejects_different_keys_labels_and_internal_duplicates() {
     assert!(merge_raw_identity(&schema(1), &[no_labels]).is_err());
 }
 
-#[test]
-fn histogram_duplicates_compare_every_float_property() {
-    let schema = schema(1);
-    let make = |sample| RawSeriesChunk {
-        primary_key: Buffer::from(b"k".to_vec()),
-        metric: Some(labels("v")),
-        time: RawTimestamps::try_new(vec![1].into()).unwrap(),
-        fields: SeriesFields::one(sample),
-        is_last: false,
-    };
-    assert!(
-        merge_raw_identity(
-            &schema,
-            &[make(histogram(2.0, 0.5)), make(histogram(2.0, 0.5))]
-        )
-        .is_ok()
-    );
-    assert!(
-        merge_raw_identity(
-            &schema,
-            &[make(histogram(2.0, 0.5)), make(histogram(3.0, 0.5))]
-        )
-        .is_err()
-    );
-    assert!(
-        merge_raw_identity(
-            &schema,
-            &[make(histogram(2.0, 0.5)), make(histogram(2.0, -0.0))]
-        )
-        .is_err()
-    );
-}
-
-/// Builds a histogram with configurable comparison properties for duplicate-conflict tests.
 fn histogram_with(view: datatypes::series::histogram::HistogramView<'_>) -> Samples {
     let mut builder = HistogramBatchBuilder::new();
     let index = builder.push(view).unwrap();
@@ -325,12 +264,8 @@ fn histogram_with(view: datatypes::series::histogram::HistogramView<'_>) -> Samp
     .unwrap()
 }
 
-/// Two histograms are duplicates only when every property matches.
-///
-/// Bucket values are independently free within a valid layout and are compared directly. The
-/// span/cursor layout cannot be varied independently of bucket count: each layout must have
-/// nonnegative lengths summing to the bucket count and a valid cursor. The cases below vary each
-/// offset and length while preserving valid layouts and equal bucket counts.
+/// Two histograms are duplicates only when every property matches. Span offsets and lengths are
+/// varied while keeping the layout valid and the bucket count equal.
 #[test]
 fn histogram_duplicates_compare_every_property() {
     let schema = schema(1);
@@ -401,7 +336,6 @@ fn histogram_duplicates_compare_every_property() {
         buckets: &[3.0, 4.5],
         ..negative
     };
-    // Same span count and lengths as the baseline, different cursors: only the offsets differ.
     let positive_offsets_changed = BucketSideView {
         span_offsets: &[1, 0],
         ..positive
@@ -410,8 +344,6 @@ fn histogram_duplicates_compare_every_property() {
         span_offsets: &[1, 0],
         ..negative
     };
-    // Same cursors and same total bucket count (2), different split into spans. A zero-length
-    // span is a valid layout, so only the lengths differ here.
     let positive_lengths_changed = BucketSideView {
         span_lengths: &[2, 0],
         ..positive
@@ -699,4 +631,107 @@ fn merge_releases_transient_row_workspace() {
     let retained = reserved - shrunk;
     assert!(retained < reserved);
     assert!(retained >= result.time.len() * std::mem::size_of::<i64>());
+}
+
+/// Stored series of one label set chain into one series; a timestamp several of them hold keeps
+/// the sample of the smallest key whatever order the pieces arrived in, while two pieces of any one
+/// key still have to agree.
+#[test]
+fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
+    let schema = schema(1);
+    let merge = |chunks: &mut Vec<RawSeriesChunk>| {
+        merge_raw_label_set_charging(&schema, chunks, &mut |_| Ok(()), &mut |_| {})
+    };
+    let pieces = || {
+        vec![
+            chunk(
+                b"b",
+                "x",
+                vec![1, 3, 4],
+                vec![vec![Some(20.0), Some(40.0), Some(50.0)]],
+            ),
+            chunk(b"a", "x", vec![1, 2], vec![vec![Some(1.0), Some(2.0)]]),
+        ]
+    };
+    for mut chunks in [pieces(), pieces().into_iter().rev().collect()] {
+        let merged = merge(&mut chunks).unwrap();
+        assert_eq!(merged.primary_key.as_slice(), b"a");
+        assert_eq!(merged.time.as_buffer().as_ref(), &[1, 2, 3, 4]);
+        assert_eq!(
+            merged
+                .fields
+                .get(0)
+                .unwrap()
+                .iter()
+                .map(|s| match s {
+                    datatypes::series::samples::SampleRef::Float(v) => v,
+                    _ => f64::NAN,
+                })
+                .collect::<Vec<_>>(),
+            vec![1., 2., 40., 50.]
+        );
+    }
+
+    let mut conflicting = vec![
+        chunk(b"a", "x", vec![1], vec![vec![Some(1.0)]]),
+        chunk(b"b", "x", vec![1], vec![vec![Some(9.0)]]),
+        chunk(b"a", "x", vec![1], vec![vec![Some(2.0)]]),
+    ];
+    assert!(merge(&mut conflicting).is_err());
+
+    // The pieces of a key that does not win still have to agree.
+    let mut conflicting_loser = vec![
+        chunk(b"a", "x", vec![1], vec![vec![Some(1.0)]]),
+        chunk(b"b", "x", vec![1], vec![vec![Some(9.0)]]),
+        chunk(b"b", "x", vec![1], vec![vec![Some(8.0)]]),
+    ];
+    assert!(merge(&mut conflicting_loser).is_err());
+
+    let mut other_labels = vec![
+        chunk(b"a", "x", vec![1], vec![vec![Some(1.0)]]),
+        chunk(b"b", "y", vec![2], vec![vec![Some(2.0)]]),
+    ];
+    assert!(merge(&mut other_labels).is_err());
+}
+
+/// A stale marker of one stored series does not hide another series' sample at the same
+/// timestamp, as the legacy range path filters stale markers before collapsing timestamps; a
+/// timestamp every series marks stale stays stale.
+#[test]
+fn label_set_merge_prefers_a_live_sample_over_a_stale_marker() {
+    let stale = f64::from_bits(PROMETHEUS_STALE_NAN_BITS);
+    let schema = schema(2);
+    let mut chunks = vec![
+        chunk(
+            b"a",
+            "x",
+            vec![1, 2],
+            vec![vec![Some(1.0), Some(stale)], vec![Some(stale), Some(2.0)]],
+        ),
+        chunk(
+            b"b",
+            "x",
+            vec![1, 2],
+            vec![vec![Some(10.0), Some(stale)], vec![Some(11.0), Some(stale)]],
+        ),
+    ];
+    let merged =
+        merge_raw_label_set_charging(&schema, &mut chunks, &mut |_| Ok(()), &mut |_| {}).unwrap();
+    assert_eq!(merged.primary_key.as_slice(), b"a");
+    let bits = |field: usize| {
+        merged
+            .fields
+            .get(field)
+            .unwrap()
+            .iter()
+            .map(|s| match s {
+                datatypes::series::samples::SampleRef::Float(v) => v.to_bits(),
+                _ => 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    // At 1 `a`'s row is stale through its second field, so `b`'s row wins; at 2 both are stale
+    // and `a`'s marker is kept.
+    assert_eq!(bits(0), vec![10f64.to_bits(), PROMETHEUS_STALE_NAN_BITS]);
+    assert_eq!(bits(1), vec![11f64.to_bits(), 2f64.to_bits()]);
 }

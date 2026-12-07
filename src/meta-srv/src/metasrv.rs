@@ -23,6 +23,7 @@ use api::v1::meta::{HeartbeatConfig, Role};
 use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
+use common_base::secrets::SecretString;
 use common_config::{Configurable, DEFAULT_DATA_HOME};
 use common_event_recorder::EventRecorderOptions;
 use common_greptimedb_telemetry::GreptimeDBTelemetryTask;
@@ -249,6 +250,9 @@ pub struct MetasrvOptions {
     pub grpc: GrpcOptions,
     /// The HTTP server options.
     pub http: HttpOptions,
+    /// Provider for admin authentication. Inline credentials are redacted on serialization.
+    #[serde(serialize_with = "auth::serialize_user_provider_option")]
+    pub user_provider: Option<SecretString>,
     /// The logging options.
     pub logging: LoggingOptions,
     /// The procedure options.
@@ -323,6 +327,7 @@ impl fmt::Debug for MetasrvOptions {
             )
             .field("grpc", &self.grpc)
             .field("http", &self.http)
+            .field("user_provider", &self.user_provider)
             .field("logging", &self.logging)
             .field("procedure", &self.procedure)
             .field("failure_detector", &self.failure_detector)
@@ -375,6 +380,7 @@ impl Default for MetasrvOptions {
                 ..Default::default()
             },
             http: HttpOptions::default(),
+            user_provider: None,
             logging: LoggingOptions::default(),
             procedure: ProcedureConfig {
                 max_retry_times: 12,
@@ -585,6 +591,7 @@ impl MetaStateHandler {
 }
 
 pub struct Metasrv {
+    node_expiry_listener: Arc<NodeExpiryListener>,
     state: StateRef,
     started: Arc<AtomicBool>,
     start_time_ms: u64,
@@ -684,10 +691,7 @@ impl Metasrv {
             leadership_change_notifier.add_listener(self.wal_provider.clone());
             leadership_change_notifier
                 .add_listener(Arc::new(ProcedureManagerListenerAdapter(procedure_manager)));
-            leadership_change_notifier.add_listener(Arc::new(NodeExpiryListener::new(
-                self.options.node_max_idle_time,
-                self.in_memory.clone(),
-            )));
+            leadership_change_notifier.add_listener(self.node_expiry_listener.clone());
             if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
                 leadership_change_notifier.add_listener(region_supervisor_ticker.clone() as _);
             }
@@ -790,6 +794,7 @@ impl Metasrv {
                 .start()
                 .await
                 .context(StartProcedureManagerSnafu)?;
+            self.node_expiry_listener.start();
         }
 
         info!("Metasrv started");
@@ -807,6 +812,7 @@ impl Metasrv {
             return Ok(());
         }
 
+        self.node_expiry_listener.stop();
         self.procedure_manager
             .stop()
             .await
@@ -1010,6 +1016,23 @@ mod tests {
 
     use super::*;
     use crate::metasrv::MetasrvNodeInfo;
+
+    #[test]
+    fn test_admin_provider_configuration_redaction() {
+        use common_base::secrets::ExposeSecret;
+        let opts: super::MetasrvOptions =
+            toml::from_str(r#"user_provider = "static_user_provider:cmd:root:rw=admin-secret""#)
+                .unwrap();
+        assert_eq!(
+            opts.user_provider.as_ref().unwrap().expose_secret(),
+            "static_user_provider:cmd:root:rw=admin-secret"
+        );
+        let serialized = toml::to_string(&opts).unwrap();
+        assert!(!serialized.contains("admin-secret"));
+        assert!(serialized.contains("user_provider = \"[REDACTED]\""));
+        assert!(!format!("{opts:?}").contains("admin-secret"));
+        assert!(super::MetasrvOptions::default().user_provider.is_none());
+    }
 
     #[test]
     fn test_store_addresses_are_redacted() {

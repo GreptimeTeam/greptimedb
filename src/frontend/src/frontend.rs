@@ -39,7 +39,8 @@ use crate::heartbeat::HeartbeatTask;
 use crate::instance::Instance;
 use crate::service_config::{
     InfluxdbOptions, JaegerOptions, MysqlOptions, OpentsdbOptions, OtlpOptions,
-    PendingRowsBatcherOptions, PostgresOptions, PromStoreOptions, WriteRetryOptions,
+    PendingRowsBatcherOptions, PostgresOptions, PromStoreOptions, PromqlRollupCacheOptions,
+    WriteRetryOptions,
 };
 
 /// Configures frontend protocols, query execution, and distributed write retries.
@@ -104,6 +105,8 @@ pub struct FrontendOptions {
     pub pipeline: PipelineOptions,
     /// The event recorder options.
     pub event_recorder: EventRecorderOptions,
+    /// The frontend-local cache of PromQL range-query chunks.
+    pub promql_rollup_cache: PromqlRollupCacheOptions,
     /// Environment variable keys to read and report in heartbeat messages.
     pub heartbeat_env_vars: Vec<String>,
 }
@@ -140,6 +143,7 @@ impl Default for FrontendOptions {
             memory: MemoryOptions::default(),
             pipeline: PipelineOptions::default(),
             event_recorder: EventRecorderOptions::default(),
+            promql_rollup_cache: PromqlRollupCacheOptions::default(),
             heartbeat_env_vars: vec![],
         }
     }
@@ -178,6 +182,7 @@ impl Configurable for FrontendOptions {
             "heartbeat_env_vars",
             "meta_client.metasrv_addrs",
             "event_recorder.event_types",
+            "query.remote_allowed_hosts",
             "pending_rows_batcher.protocols",
             "pending_rows_batcher.logical_table.protocols",
         ])

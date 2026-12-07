@@ -514,14 +514,6 @@ pub enum Error {
         error: regex::Error,
     },
 
-    #[snafu(display("Failed to insert value into table: {}", table_name))]
-    Insert {
-        table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-        source: table::error::Error,
-    },
-
     #[snafu(display("Unsupported format: {:?}", format))]
     UnsupportedFormat {
         #[snafu(implicit)]
@@ -891,13 +883,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to decode arrow flight data"))]
-    DecodeFlightData {
-        source: common_grpc::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to perform arrow compute"))]
     ComputeArrow {
         #[snafu(source)]
@@ -973,9 +958,12 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to connect to remote database, connection: {}", connection))]
+    #[snafu(display(
+        "Failed to connect to remote database, connection: {}",
+        redacted_connection
+    ))]
     ConnectRemote {
-        connection: String,
+        redacted_connection: String,
         #[snafu(implicit)]
         location: Location,
         source: BoxedError,
@@ -1022,6 +1010,14 @@ pub enum Error {
     ))]
     ReservedTimeIndexColumn {
         name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Relational external tables do not support designating a remote column as TIME INDEX; the synthetic `greptime_timestamp` is added automatically"
+    ))]
+    RelationalTimeIndexNotSupported {
         #[snafu(implicit)]
         location: Location,
     },
@@ -1100,7 +1096,7 @@ impl ErrorExt for Error {
             Error::ParseFileFormat { source, .. } | Error::InferSchema { source, .. } => {
                 source.status_code()
             }
-            Error::Table { source, .. } | Error::Insert { source, .. } => source.status_code(),
+            Error::Table { source, .. } => source.status_code(),
             Error::ConvertColumnDefaultConstraint { source, .. }
             | Error::IntoVectors { source, .. } => source.status_code(),
             Error::RequestInserts { source, .. } | Error::FindViewInfo { source, .. } => {
@@ -1171,7 +1167,6 @@ impl ErrorExt for Error {
             Error::BuildRecordBatch { source, .. } => source.status_code(),
             Error::UpgradeCatalogManagerRef { .. } => StatusCode::Internal,
             Error::ColumnOptions { source, .. } => source.status_code(),
-            Error::DecodeFlightData { source, .. } => source.status_code(),
             Error::ComputeArrow { .. } => StatusCode::Internal,
             Error::InvalidTimeIndexType { .. } | Error::InvalidTimezone { .. } => {
                 StatusCode::InvalidArguments
@@ -1190,6 +1185,7 @@ impl ErrorExt for Error {
             Error::MissingRelationalOption { .. }
             | Error::ConnectRemote { .. }
             | Error::ReservedTimeIndexColumn { .. }
+            | Error::RelationalTimeIndexNotSupported { .. }
             | Error::InvalidRemoteTable { .. }
             | Error::MissingRemoteSchema { .. } => StatusCode::InvalidArguments,
             Error::FetchMetadata { .. } => StatusCode::Internal,
@@ -1251,9 +1247,9 @@ impl ErrorExt for Error {
             | Error::InvalidColumnDef { source, .. }
             | Error::ColumnOptions { source, .. } => source.retry_hint(),
 
-            Error::Table { source, .. }
-            | Error::Insert { source, .. }
-            | Error::MissingTimeIndexColumn { source, .. } => source.retry_hint(),
+            Error::Table { source, .. } | Error::MissingTimeIndexColumn { source, .. } => {
+                source.retry_hint()
+            }
 
             Error::Cast { source, .. } => source.retry_hint(),
             Error::ExecuteAdminFunction { error, .. } => admin_external_error(error)
@@ -1265,7 +1261,6 @@ impl ErrorExt for Error {
             Error::External { source, .. } => source.retry_hint(),
             Error::BatchFlush { source, .. } => source.retry_hint(),
             Error::BuildRecordBatch { source, .. } => source.retry_hint(),
-            Error::DecodeFlightData { source, .. } => source.retry_hint(),
             Error::SqlCommon { source, .. } => source.retry_hint(),
             Error::ConvertSchema { source, .. } => source.retry_hint(),
             Error::WriteStreamToFile { source, .. } => source.retry_hint(),

@@ -39,6 +39,7 @@ use crate::engine::MitoEngine;
 use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::listener::NotifyRegionChangeResultListener;
 use crate::engine::object_store_wal_test;
+use crate::engine::object_store_wal_test::CANDIDATE_LEASE_ID;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
 use crate::request::WorkerRequest;
@@ -319,7 +320,7 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
 
     // Final flush publishes a normal delta, but Downgrading must not start a
     // checkpoint after the barrier.
-    blocker.arm_next_close();
+    blocker.set_armed(true);
     engine
         .handle_request(
             region_id,
@@ -1567,6 +1568,8 @@ async fn test_downgrade_during_alter_keeps_acknowledged_writes_with_local_wal() 
                 entry_id: Some(reported),
                 metadata_entry_id: None,
                 checkpoint: None,
+                source_node_id: None,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             }),
         )
         .await

@@ -55,8 +55,9 @@ use tests_fuzz::utils::csv_dump_writer::{CsvDumpMetadata, CsvDumpSession};
 use tests_fuzz::utils::retry::retry_with_backoff;
 use tests_fuzz::utils::sql_dump_writer::SqlDumpSession;
 use tests_fuzz::utils::{
-    Connections, get_fuzz_override, get_gt_fuzz_input_max_alter_actions,
-    get_gt_fuzz_input_max_tables, init_greptime_connections_via_env,
+    Connections, compact_region_strict_window, compact_table_strict_window, get_fuzz_override,
+    get_gt_fuzz_input_max_alter_actions, get_gt_fuzz_input_max_tables,
+    init_greptime_connections_via_env, parse_refused_regions,
 };
 use tests_fuzz::validator::row::count_values;
 use tokio::sync::{mpsc, oneshot};
@@ -229,6 +230,113 @@ async fn execute_insert_with_retry(ctx: &FuzzContext, sql: &str) -> Result<()> {
             }
         }
     }
+}
+
+/// The repartition guard refuses a merge while a participant holds a file another region created,
+/// and the message names the offending region and file.
+const MERGE_REFUSAL: &str = "Cannot remap regions that hold files they did not create";
+
+fn is_merge_refusal(err: &sqlx::Error) -> bool {
+    err.to_string().contains(MERGE_REFUSAL)
+}
+
+/// Rounds of settle-and-retry a refused repartition gets before it counts as a failure.
+const MAX_SETTLE_ROUNDS: usize = 3;
+
+/// Runs one repartition statement, settling the regions a merge refusal names and retrying the
+/// same statement.
+///
+/// Logical tables share the physical table's regions, so a region settled here is settled for
+/// every logical table over it. Recovery is gated on `is_merge`: the guard only ever refuses a
+/// merge, so a split that reports the same error is a bug and fails on the first attempt instead
+/// of being settled away.
+async fn execute_repartition(
+    ctx: &FuzzContext,
+    table_name: &Ident,
+    sql: &str,
+    is_merge: bool,
+    refusals: &mut usize,
+) -> Result<()> {
+    for round in 1..=MAX_SETTLE_ROUNDS {
+        match sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&ctx.greptime)
+            .await
+        {
+            Ok(result) => {
+                info!("Repartition result: {result:?}");
+                return Ok(());
+            }
+            // Only a merge is supposed to be refused. A split that returns this error is
+            // wrong on its own account and must fail here, not be settled away.
+            Err(err) if is_merge && is_merge_refusal(&err) => {
+                *refusals += 1;
+                settle_refusal(ctx, table_name, &err, round, *refusals).await?;
+            }
+            Err(err) => return Err(err).context(error::ExecuteQuerySnafu { sql }),
+        }
+    }
+
+    // The last round has settled the regions it could name, so a refusal here is the final answer.
+    match sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(&ctx.greptime)
+        .await
+    {
+        Ok(result) => {
+            info!("Repartition result: {result:?}");
+            Ok(())
+        }
+        Err(err) => {
+            warn!(
+                "Repartition still failing after {MAX_SETTLE_ROUNDS} settle rounds, table: \
+                 {table_name}, error: {err:?}"
+            );
+            Err(err).context(error::ExecuteQuerySnafu { sql })
+        }
+    }
+}
+
+/// Settles one refusal: the regions its message names, or the whole table when the named list is
+/// truncated or this is the last round.
+async fn settle_refusal(
+    ctx: &FuzzContext,
+    table_name: &Ident,
+    err: &sqlx::Error,
+    round: usize,
+    refusals: usize,
+) -> Result<()> {
+    let refused = parse_refused_regions(&err.to_string());
+    let table_fallback = if refused.is_truncated() {
+        Some("truncated")
+    } else if refused.regions.is_empty() {
+        // Nothing parsed: the message is not the shape we match on, so settle broadly rather
+        // than spin through the remaining rounds without compacting anything.
+        Some("unparsed")
+    } else if round == MAX_SETTLE_ROUNDS {
+        Some("final fallback")
+    } else {
+        None
+    };
+
+    if let Some(reason) = table_fallback {
+        info!(
+            "Merge refused, settling the whole table ({reason}), table: {table_name}, \
+             round: {round}/{MAX_SETTLE_ROUNDS}, named regions: {:?}, elided: {} more, \
+             refusals+retries: {refusals}",
+            refused.regions, refused.more
+        );
+        compact_table_strict_window(&ctx.greptime, table_name).await?;
+    } else {
+        info!(
+            "Merge refused, settling the named regions, table: {table_name}, \
+             round: {round}/{MAX_SETTLE_ROUNDS}, regions: {:?}, refusals+retries: {refusals}",
+            refused.regions
+        );
+        for region_id in &refused.regions {
+            compact_region_strict_window(&ctx.greptime, *region_id).await?;
+        }
+    }
+
+    Ok(())
 }
 
 struct SharedState {
@@ -552,6 +660,7 @@ async fn execute_repartition_metric_table(ctx: FuzzContext, input: FuzzInput) ->
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    let mut refused_merges = 0usize;
     for i in 0..input.actions {
         let partition_num = physical_table_ctx
             .partition
@@ -572,12 +681,16 @@ async fn execute_repartition_metric_table(ctx: FuzzContext, input: FuzzInput) ->
         info!("Repartition sql: {sql}");
         let started_at_ms = current_time_millis();
         let now = Instant::now();
-        let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .execute(&ctx.greptime)
-            .await
-            .context(error::ExecuteQuerySnafu { sql: &sql })?;
+        execute_repartition(
+            &ctx,
+            &physical_table_ctx.name,
+            &sql,
+            matches!(repartition_expr, RepartitionExpr::Merge(_)),
+            &mut refused_merges,
+        )
+        .await?;
         let elapsed = now.elapsed();
-        info!("Repartition result: {result:?}, elapsed: {elapsed:?}");
+        info!("Repartition finished, elapsed: {elapsed:?}");
 
         physical_table_ctx = Arc::new(
             Arc::unwrap_or_clone(physical_table_ctx)
@@ -642,6 +755,10 @@ async fn execute_repartition_metric_table(ctx: FuzzContext, input: FuzzInput) ->
             .send(WriterControl::Resume { epoch: i + 1 })
             .expect("resume control send must succeed");
     }
+    info!(
+        "Repartition actions finished, table: {}, actions: {}, refusals+retries: {refused_merges}",
+        physical_table_ctx.name, input.actions
+    );
 
     let _ = control_tx.send(WriterControl::Stop);
     shared_state.lock().unwrap().running = false;

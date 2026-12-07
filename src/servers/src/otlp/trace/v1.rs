@@ -43,24 +43,25 @@ const APPROXIMATE_COLUMN_COUNT: usize = 30;
 // Use a timestamp(2100-01-01 00:00:00) as large as possible.
 const MAX_TIMESTAMP: i64 = 4102444800000000000;
 
-struct FixedTraceColumnIndexes {
-    timestamp: usize,
-    timestamp_end: usize,
-    duration_nano: usize,
-    parent_span_id: usize,
-    trace_id: usize,
-    span_id: usize,
-    span_kind: usize,
-    span_name: usize,
-    span_status_code: usize,
-    span_status_message: usize,
-    trace_state: usize,
-    scope_name: usize,
-    scope_version: usize,
+/// Column indexes of the span columns shared by the v1 and v2 data models.
+pub(super) struct FixedTraceColumnIndexes {
+    pub(super) timestamp: usize,
+    pub(super) timestamp_end: usize,
+    pub(super) duration_nano: usize,
+    pub(super) parent_span_id: usize,
+    pub(super) trace_id: usize,
+    pub(super) span_id: usize,
+    pub(super) span_kind: usize,
+    pub(super) span_name: usize,
+    pub(super) span_status_code: usize,
+    pub(super) span_status_message: usize,
+    pub(super) trace_state: usize,
+    pub(super) scope_name: usize,
+    pub(super) scope_version: usize,
 }
 
 impl FixedTraceColumnIndexes {
-    fn resolve(writer: &mut TableData) -> Result<Self> {
+    pub(super) fn resolve(writer: &mut TableData) -> Result<Self> {
         let timestamp = writer.ensure_column(time_index_column_schema(
             TIMESTAMP_COLUMN,
             ColumnDataType::TimestampNanosecond,
@@ -330,12 +331,6 @@ pub fn build_aux_table_requests(
     Ok(multi_table_writer.into_row_insert_requests())
 }
 
-pub fn write_span_to_row(writer: &mut TableData, span: TraceSpan) -> Result<()> {
-    let row_index = writer.num_rows();
-    let fixed_columns = FixedTraceColumnIndexes::resolve(writer)?;
-    write_span_to_row_inner(writer, span, row_index, &fixed_columns, None)
-}
-
 /// Computes the span duration as the signed `duration_nano` value written by
 /// the v1 data model.
 ///
@@ -475,7 +470,6 @@ fn write_span_to_row_inner(
 fn write_trace_services_to_row(writer: &mut TableData, services: HashSet<String>) -> Result<()> {
     for service_name in services {
         let mut row = writer.alloc_one_row();
-        // Write the timestamp as 0.
         row_writer::write_ts_to_nanos(
             writer,
             TIMESTAMP_COLUMN,
@@ -502,7 +496,6 @@ fn write_trace_operations_to_row(
 ) -> Result<()> {
     for (service_name, span_name, span_kind) in operations {
         let mut row = writer.alloc_one_row();
-        // Write the timestamp as 0.
         row_writer::write_ts_to_nanos(
             writer,
             TIMESTAMP_COLUMN,

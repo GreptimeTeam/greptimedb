@@ -14,6 +14,7 @@
 
 #![no_main]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use common_time::Timestamp;
 use libfuzzer_sys::fuzz_target;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaChaRng;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use sqlx::{Executor, MySql, Pool};
 use tests_fuzz::context::{TableContext, TableContextRef};
 use tests_fuzz::error::{self, Result};
@@ -39,7 +40,7 @@ use tests_fuzz::generator::repartition_expr::{
     MergePartitionExprGeneratorBuilder, SplitPartitionExprGeneratorBuilder,
 };
 use tests_fuzz::ir::{
-    AlterTablePartitionsExpr, CreateTableExpr, InsertIntoExpr, MySQLTsColumnTypeGenerator,
+    AlterTablePartitionsExpr, CreateTableExpr, Ident, InsertIntoExpr, MySQLTsColumnTypeGenerator,
     PartitionDef, RepartitionExpr, RowValue, SimplePartitions, generate_partition_value,
     generate_unique_timestamp_for_mysql_with_clock,
 };
@@ -48,8 +49,8 @@ use tests_fuzz::translator::mysql::create_expr::CreateTableExprTranslator;
 use tests_fuzz::translator::mysql::insert_expr::InsertIntoExprTranslator;
 use tests_fuzz::translator::mysql::repartition_expr::RepartitionExprTranslator;
 use tests_fuzz::utils::{
-    Connections, get_fuzz_override, get_gt_fuzz_input_max_alter_actions,
-    init_greptime_connections_via_env,
+    Connections, compact_region_strict_window, compact_table_strict_window, get_fuzz_override,
+    get_gt_fuzz_input_max_alter_actions, init_greptime_connections_via_env, parse_refused_regions,
 };
 use tests_fuzz::validator;
 use tests_fuzz::validator::row::count_values;
@@ -107,6 +108,10 @@ fn generate_create_expr<R: Rng + 'static>(
         .partition(input.partitions)
         .partition_column(input.partitions <= 1)
         .engine("mito")
+        .with_clause(HashMap::from([(
+            "append_mode".to_string(),
+            "true".to_string(),
+        )]))
         .ts_column_type_generator(Box::new(MySQLTsColumnTypeGenerator))
         .build()
         .unwrap();
@@ -206,6 +211,113 @@ async fn execute_insert_with_retry(ctx: &FuzzContext, sql: &str) -> Result<()> {
     }
 }
 
+/// The repartition guard refuses a merge while a participant holds a file another region created,
+/// and the message names the offending region and file.
+const MERGE_REFUSAL: &str = "Cannot remap regions that hold files they did not create";
+
+fn is_merge_refusal(err: &sqlx::Error) -> bool {
+    err.to_string().contains(MERGE_REFUSAL)
+}
+
+/// Rounds of settle-and-retry a refused repartition gets before it counts as a failure.
+const MAX_SETTLE_ROUNDS: usize = 3;
+
+/// Runs one repartition statement, settling the regions a merge refusal names and retrying the
+/// same statement.
+///
+/// The compaction is what materialises the foreign files the guard refuses on. Recovery is gated on
+/// `is_merge`: the guard only ever refuses a merge, so a split that reports the same error is a bug
+/// and fails on the first attempt instead of being settled away. A merge that fails for any other
+/// reason is a test failure too.
+async fn execute_repartition(
+    ctx: &FuzzContext,
+    table_name: &Ident,
+    sql: &str,
+    is_merge: bool,
+    refusals: &mut usize,
+) -> Result<()> {
+    for round in 1..=MAX_SETTLE_ROUNDS {
+        match sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&ctx.greptime)
+            .await
+        {
+            Ok(result) => {
+                info!("result: {result:?}");
+                return Ok(());
+            }
+            // Only a merge is supposed to be refused. A split that returns this error is
+            // wrong on its own account and must fail here, not be settled away.
+            Err(err) if is_merge && is_merge_refusal(&err) => {
+                *refusals += 1;
+                settle_refusal(ctx, table_name, &err, round, *refusals).await?;
+            }
+            Err(err) => return Err(err).context(error::ExecuteQuerySnafu { sql }),
+        }
+    }
+
+    // The last round has settled the regions it could name, so a refusal here is the final answer.
+    match sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(&ctx.greptime)
+        .await
+    {
+        Ok(result) => {
+            info!("result: {result:?}");
+            Ok(())
+        }
+        Err(err) => {
+            warn!(
+                "Repartition still failing after {MAX_SETTLE_ROUNDS} settle rounds, table: \
+                 {table_name}, error: {err:?}"
+            );
+            Err(err).context(error::ExecuteQuerySnafu { sql })
+        }
+    }
+}
+
+/// Settles one refusal: the regions its message names, or the whole table when the named list is
+/// truncated or this is the last round.
+async fn settle_refusal(
+    ctx: &FuzzContext,
+    table_name: &Ident,
+    err: &sqlx::Error,
+    round: usize,
+    refusals: usize,
+) -> Result<()> {
+    let refused = parse_refused_regions(&err.to_string());
+    let table_fallback = if refused.is_truncated() {
+        Some("truncated")
+    } else if refused.regions.is_empty() {
+        // Nothing parsed: the message is not the shape we match on, so settle broadly rather
+        // than spin through the remaining rounds without compacting anything.
+        Some("unparsed")
+    } else if round == MAX_SETTLE_ROUNDS {
+        Some("final fallback")
+    } else {
+        None
+    };
+
+    if let Some(reason) = table_fallback {
+        info!(
+            "Merge refused, settling the whole table ({reason}), table: {table_name}, \
+             round: {round}/{MAX_SETTLE_ROUNDS}, named regions: {:?}, elided: {} more, \
+             refusals+retries: {refusals}",
+            refused.regions, refused.more
+        );
+        compact_table_strict_window(&ctx.greptime, table_name).await?;
+    } else {
+        info!(
+            "Merge refused, settling the named regions, table: {table_name}, \
+             round: {round}/{MAX_SETTLE_ROUNDS}, regions: {:?}, refusals+retries: {refusals}",
+            refused.regions
+        );
+        for region_id in &refused.regions {
+            compact_region_strict_window(&ctx.greptime, *region_id).await?;
+        }
+    }
+
+    Ok(())
+}
+
 async fn write_loop<R: Rng + 'static>(
     mut rng: R,
     ctx: FuzzContext,
@@ -240,6 +352,36 @@ async fn write_loop<R: Rng + 'static>(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     info!("Write loop ended");
+    Ok(())
+}
+
+/// Fails on any (primary key, time index) row that occurs more than once.
+///
+/// The table is created in append mode so that the scan does not apply last-row dedup: under
+/// dedup two copies of one row collapse before a `COUNT(1)` can see them.
+async fn assert_no_duplicate_rows(ctx: &FuzzContext, table_ctx: &TableContextRef) -> Result<()> {
+    let key_columns = table_ctx
+        .columns
+        .iter()
+        .filter(|column| column.is_primary_key() || column.is_time_index())
+        .map(|column| column.name.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {key_columns}, COUNT(1) AS count FROM {} GROUP BY {key_columns} HAVING COUNT(1) > 1",
+        table_ctx.name
+    );
+    let duplicates = validator::row::fetch_values(&ctx.greptime, &sql).await?;
+    info!("Validate no duplicated rows: sql={sql}, duplicates={duplicates:?}");
+    ensure!(
+        duplicates.is_empty(),
+        error::AssertSnafu {
+            reason: format!(
+                "found duplicated (primary key, time index) rows: sql={sql}, duplicates={duplicates:?}"
+            )
+        }
+    );
+
     Ok(())
 }
 
@@ -294,6 +436,7 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
 
     let writer_rng = ChaChaRng::seed_from_u64(input.seed);
     let writer_task = tokio::spawn(write_loop(writer_rng, ctx.clone(), shared_state.clone()));
+    let mut refused_merges = 0usize;
     for i in action_start..input.actions {
         let partition_num = table_ctx.partition.as_ref().unwrap().exprs.len();
         info!(
@@ -306,11 +449,14 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
         let translator = RepartitionExprTranslator;
         let sql = translator.translate(&expr)?;
         info!("Repartition sql: {sql}");
-        let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .execute(&ctx.greptime)
-            .await
-            .context(error::ExecuteQuerySnafu { sql: &sql })?;
-        info!("result: {result:?}");
+        execute_repartition(
+            &ctx,
+            &table_ctx.name,
+            &sql,
+            matches!(expr, RepartitionExpr::Merge(_)),
+            &mut refused_merges,
+        )
+        .await?;
         table_ctx = Arc::new(Arc::unwrap_or_clone(table_ctx).repartition(expr).unwrap());
         // Updates the table partition in the shared state.
         shared_state.lock().unwrap().table_ctx = table_ctx.clone();
@@ -355,9 +501,16 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
             &partition_entries,
         )?;
     }
+    info!(
+        "Repartition actions finished, table: {}, actions: {}, refusals+retries: {refused_merges}",
+        table_ctx.name, input.actions
+    );
     shared_state.lock().unwrap().running = false;
     writer_task.await.unwrap().unwrap();
     let count_sql = format!("SELECT COUNT(1) AS count FROM {}", table_ctx.name);
+    // Runs before the count assertions: a duplicate is the interesting failure, and its
+    // diagnostic names the offending key, while a count mismatch would panic first and hide it.
+    assert_no_duplicate_rows(&ctx, &table_ctx).await?;
     let count = count_values(&ctx.greptime, &count_sql).await?;
     assert_eq!(
         count.count as usize,

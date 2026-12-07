@@ -315,6 +315,8 @@ fn file_meta_from_sst_info(
         primary_key_min: None,
         primary_key_max: None,
         preserve_row_sequence: false,
+        dedup_marker_trusted: false,
+        row_sequence_provenance: None,
         format: Default::default(),
     }
 }
@@ -475,6 +477,9 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
             ..Default::default()
         };
         let infos = match format {
+            FormatType::Narthex => {
+                unimplemented!("direct SST fixtures only support Parquet formats")
+            }
             FormatType::Flat => writer.write_all_flat(source, Some(sequence), &opts).await,
             FormatType::PrimaryKey => {
                 writer
@@ -516,6 +521,7 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
         append_mode: table.append_mode,
         pending_tails: Default::default(),
         series_indexes: Default::default(),
+        series_window_seconds: None,
         handoff_floors: Default::default(),
     };
     let checkpoint = RegionCheckpoint {

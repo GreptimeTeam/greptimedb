@@ -247,7 +247,6 @@ macro_rules! define_from_tonic_status {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or($crate::ext::RetryHint::NonRetryable);
 
-                // TODO(LFC): Make the error variant defined automatically.
                 Self::$Variant {
                     code,
                     msg,

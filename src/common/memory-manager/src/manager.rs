@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use snafu::ensure;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{
     MemoryAcquireTimeoutSnafu, MemoryLimitExceededSnafu, MemorySemaphoreClosedSnafu, Result,
@@ -48,6 +48,8 @@ impl<M: MemoryMetrics + Default> Default for MemoryManager<M> {
 #[derive(Clone)]
 pub(crate) struct MemoryQuota<M: MemoryMetrics> {
     pub(crate) semaphore: Arc<Semaphore>,
+    // Pools without contended stream admissions need no notification lock on release.
+    released: Arc<OnceLock<Notify>>,
     pub(crate) limit_permits: u32,
     pub(crate) granularity: PermitGranularity,
     pub(crate) metrics: M,
@@ -91,6 +93,7 @@ impl<M: MemoryMetrics> MemoryManager<M> {
         Self {
             quota: MemoryQuotaState::Limited(MemoryQuota {
                 semaphore: Arc::new(Semaphore::new(limit_permits as usize)),
+                released: Arc::default(),
                 limit_permits,
                 granularity,
                 metrics,
@@ -145,12 +148,7 @@ impl<M: MemoryMetrics> MemoryManager<M> {
                     }
                 );
 
-                let permit = quota
-                    .semaphore
-                    .clone()
-                    .acquire_many_owned(permits)
-                    .await
-                    .map_err(|_| MemorySemaphoreClosedSnafu.build())?;
+                let permit = quota.acquire_permits(permits).await?;
                 quota.update_in_use_metric();
                 Ok(MemoryGuard::limited(quota.clone(), permit))
             }
@@ -159,6 +157,18 @@ impl<M: MemoryMetrics> MemoryManager<M> {
 
     /// Tries to acquire memory. Returns Some(guard) on success, None if insufficient.
     pub fn try_acquire(&self, bytes: u64) -> Option<MemoryGuard<M>> {
+        let grant = self.probe(bytes);
+        if grant.is_none()
+            && let MemoryQuotaState::Limited(quota) = &self.quota
+        {
+            quota.metrics.inc_exhausted("try_acquire");
+        }
+        grant
+    }
+
+    /// Tries to acquire immediately, without recording a rejection on a miss.
+    /// Use for speculative checks when the caller can still wait for a grant.
+    pub fn probe(&self, bytes: u64) -> Option<MemoryGuard<M>> {
         match &self.quota {
             MemoryQuotaState::Unlimited(quota) => {
                 Some(MemoryGuard::unlimited(quota.clone(), bytes))
@@ -166,18 +176,59 @@ impl<M: MemoryMetrics> MemoryManager<M> {
             MemoryQuotaState::Limited(quota) => {
                 let permits = quota.bytes_to_permits(bytes);
 
-                match quota.semaphore.clone().try_acquire_many_owned(permits) {
-                    Ok(permit) => {
-                        quota.update_in_use_metric();
-                        Some(MemoryGuard::limited(quota.clone(), permit))
-                    }
-                    Err(TryAcquireError::NoPermits) | Err(TryAcquireError::Closed) => {
-                        quota.metrics.inc_exhausted("try_acquire");
-                        None
-                    }
-                }
+                let permit = quota
+                    .semaphore
+                    .clone()
+                    .try_acquire_many_owned(permits)
+                    .ok()?;
+                quota.update_in_use_metric();
+                Some(MemoryGuard::limited(quota.clone(), permit))
             }
         }
+    }
+
+    /// Admits a new stream without letting its FIFO waiter claim partial permits.
+    /// Existing streams can still use available capacity to finish and release memory.
+    pub async fn acquire_unqueued_with_policy(
+        &self,
+        bytes: u64,
+        policy: OnExhaustedPolicy,
+    ) -> Result<MemoryGuard<M>> {
+        let (MemoryQuotaState::Limited(quota), OnExhaustedPolicy::Wait { timeout }) =
+            (&self.quota, policy)
+        else {
+            return self.acquire_with_policy(bytes, policy).await;
+        };
+        ensure!(
+            bytes <= self.limit_bytes(),
+            MemoryLimitExceededSnafu {
+                requested_bytes: bytes,
+                limit_bytes: self.limit_bytes()
+            }
+        );
+        if let Some(guard) = self.probe(bytes) {
+            return Ok(guard);
+        }
+        let notify = quota.released.get_or_init(Notify::new);
+        tokio::time::timeout(timeout, async {
+            loop {
+                // Register before checking: notify_waiters also wakes Notified
+                // futures created before the notification but not yet polled.
+                let released = notify.notified();
+                if let Some(guard) = self.probe(bytes) {
+                    return guard;
+                }
+                released.await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            MemoryAcquireTimeoutSnafu {
+                requested_bytes: bytes,
+                waited: timeout,
+            }
+            .build()
+        })
     }
 
     /// Acquires memory based on the given policy.
@@ -245,8 +296,33 @@ impl<M: MemoryMetrics> MemoryQuota<M> {
         self.metrics.set_in_use(bytes as i64);
     }
 
+    pub(crate) async fn acquire_permits(&self, permits: u32) -> Result<OwnedSemaphorePermit> {
+        // Cancelling a FIFO waiter can return partially assigned permits without
+        // ever constructing a MemoryGuard. Wake unqueued admissions then too.
+        struct WakeOnCancel<'a>(Option<&'a OnceLock<Notify>>);
+        impl Drop for WakeOnCancel<'_> {
+            fn drop(&mut self) {
+                if let Some(notify) = self.0.and_then(OnceLock::get) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let mut wake = WakeOnCancel(Some(&self.released));
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| MemorySemaphoreClosedSnafu.build())?;
+        wake.0 = None;
+        Ok(permit)
+    }
+
     pub(crate) fn release_permit(&self, permit: OwnedSemaphorePermit) {
         drop(permit);
+        if let Some(notify) = self.released.get() {
+            notify.notify_waiters();
+        }
         self.update_in_use_metric();
     }
 }

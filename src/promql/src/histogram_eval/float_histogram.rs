@@ -17,9 +17,13 @@
 //! `CopyToSchema`, `DetectReset` and `Equals`, including zero bucket reconciliation, resolution
 //! reduction and the intersection of mismatched custom bounds.
 //!
-//! Each side is a list of `(bucket index, count)` sorted by index. Go splices span layouts in
-//! place; the bucket indices and the order of additions to each bucket do not depend on the
-//! layout, so the results are the same.
+//! Each side is a list of `(bucket index, count)` sorted by index. Consecutive indices may share
+//! a span. An explicitly represented zero can affect the order of compensated additions when
+//! several indices map to one bucket.
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::ops::Range;
 
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::histogram::{
@@ -30,26 +34,230 @@ use crate::functions::kahan_inc;
 use crate::histogram_eval::native::{CUSTOM_BUCKETS_SCHEMA, bound};
 
 type Buckets = Vec<(i32, f64)>;
+// Only the signs are needed to restore the two zero operands bit for bit.
+type EmptySide = BTreeMap<i32, (bool, bool)>;
+
+/// Whether a fold keeps explicitly represented empty buckets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucketLayout {
+    Preserve,
+    Compact,
+}
+
+/// Explicit zero pairs omitted from a range accumulator while a later sample can still rebin it.
+#[derive(Default)]
+pub(super) struct EmptyBuckets {
+    positive: EmptySide,
+    negative: EmptySide,
+}
+
+impl EmptyBuckets {
+    pub(super) fn take_from(
+        &mut self,
+        value: &mut FloatHistogram,
+        c: &mut FloatHistogram,
+        sample: &FloatHistogram,
+        all: bool,
+    ) {
+        for (empty, side, correction, incoming) in [
+            (
+                &mut self.positive,
+                &mut value.positive,
+                &mut c.positive,
+                &sample.positive,
+            ),
+            (
+                &mut self.negative,
+                &mut value.negative,
+                &mut c.negative,
+                &sample.negative,
+            ),
+        ] {
+            let range = if all {
+                0..side.len()
+            } else if let (Some(first), Some(last)) = (incoming.first(), incoming.last()) {
+                let first = target_index(first.0, sample.schema, value.schema);
+                let last = target_index(last.0, sample.schema, value.schema);
+                side.partition_point(|b| b.0 < first)..side.partition_point(|b| b.0 <= last)
+            } else {
+                continue;
+            };
+            compact_range(side, correction, range, |idx, count, residual| {
+                empty.insert(idx, (count.is_sign_negative(), residual.is_sign_negative()));
+            });
+        }
+    }
+
+    /// Restores the zeros needed for this addition and skips redundant zeros in the incoming sample.
+    /// Reducing the accumulator or widening its zero bucket visits the whole old layout.
+    pub(super) fn prepare_for_add(
+        &mut self,
+        value: &mut FloatHistogram,
+        c: &mut FloatHistogram,
+        sample: &mut FloatHistogram,
+    ) -> Result<()> {
+        if self.positive.is_empty() && self.negative.is_empty() {
+            return Ok(());
+        }
+        let restore_all = sample.schema < value.schema
+            || sample.zero_threshold > value.zero_threshold
+            || (sample.zero_threshold < value.zero_threshold
+                && sample
+                    .zero_count_for_larger_threshold(value.zero_threshold, None)?
+                    .1
+                    > value.zero_threshold);
+        let widen_input_to =
+            (sample.zero_threshold < value.zero_threshold).then_some(value.zero_threshold);
+        for (empty, side, correction, incoming) in [
+            (
+                &mut self.positive,
+                &mut value.positive,
+                &mut c.positive,
+                &mut sample.positive,
+            ),
+            (
+                &mut self.negative,
+                &mut value.negative,
+                &mut c.negative,
+                &mut sample.negative,
+            ),
+        ] {
+            if empty.is_empty() {
+                continue;
+            }
+            if restore_all {
+                merge_empty_buckets(side, correction, std::mem::take(empty).into_iter());
+                continue;
+            }
+            let original_len = incoming.len();
+            let restored =
+                take_touched_zeros(empty, incoming, sample.schema, value.schema, widen_input_to)?;
+            if incoming.len() != original_len {
+                sample.layout = None;
+                sample.start_timestamp = None;
+            }
+            merge_empty_buckets(side, correction, restored.into_iter());
+        }
+        Ok(())
+    }
+}
+
+/// Takes the deferred destinations needed for the add. Outside zero-bucket reconciliation, an
+/// all-zero source group can be omitted when it preserves the signs of the count and correction.
+fn take_touched_zeros(
+    empty: &mut EmptySide,
+    incoming: &mut Buckets,
+    schema: i32,
+    target_schema: i32,
+    mut widen_input_to: Option<f64>,
+) -> Result<Vec<(i32, (bool, bool))>> {
+    let mut restored = Vec::new();
+    let mut kept = 0;
+    let mut start = 0;
+    while start < incoming.len() {
+        let target = target_index(incoming[start].0, schema, target_schema);
+        let mut end = start + 1;
+        while end < incoming.len() && target_index(incoming[end].0, schema, target_schema) == target
+        {
+            end += 1;
+        }
+        if let Entry::Occupied(entry) = empty.entry(target) {
+            // From the first lower bound beyond the widened zero bucket, no later group is visited.
+            if let Some(threshold) = widen_input_to
+                && bound(incoming[start].0.saturating_sub(1), schema, &[])? >= threshold
+            {
+                widen_input_to = None;
+            }
+            let (negative_count, negative_correction) = *entry.get();
+            // A lone -0 preserves a -0 count. Reducing multiple buckets also adds their corrections.
+            let keeps_count_sign =
+                !negative_count || (end == start + 1 && incoming[start].1.is_sign_negative());
+            // A zero beside a nonzero can affect rounding when the source group is reduced.
+            if widen_input_to.is_none()
+                && !negative_correction
+                && keeps_count_sign
+                && incoming[start..end].iter().all(|&(_, count)| count == 0.0)
+            {
+                start = end;
+                continue;
+            }
+            restored.push(entry.remove_entry());
+        }
+        if kept != start {
+            incoming.copy_within(start..end, kept);
+        }
+        kept += end - start;
+        start = end;
+    }
+    incoming.truncate(kept);
+    Ok(restored)
+}
+
+fn merge_empty_buckets(
+    side: &mut Buckets,
+    correction: &mut Buckets,
+    restored: impl DoubleEndedIterator<Item = (i32, (bool, bool))> + ExactSizeIterator,
+) {
+    let mut live = side.len();
+    let mut dest = live + restored.len();
+    side.resize(dest, (0, 0.0));
+    correction.resize(dest, (0, 0.0));
+    // The two runs are ordered and disjoint. Filling from the end moves each live pair at most once.
+    for (idx, (negative_count, negative_residual)) in restored.rev() {
+        while live > 0 && side[live - 1].0 > idx {
+            live -= 1;
+            dest -= 1;
+            side[dest] = side[live];
+            correction[dest] = correction[live];
+        }
+        dest -= 1;
+        side[dest] = (idx, if negative_count { -0.0 } else { 0.0 });
+        correction[dest] = (idx, if negative_residual { -0.0 } else { 0.0 });
+    }
+}
+
+/// Counts owned histograms built from views on this thread, so a test can assert that a path
+/// borrows instead of copying; the values alone cannot tell the two apart.
+#[cfg(test)]
+pub(crate) mod copies {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Owned histograms [`super::FloatHistogram::try_from_view`] built on this thread.
+        static MATERIALIZED: Cell<usize> = const { Cell::new(0) };
+        static CLONED_BUCKETS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record_materialized() {
+        MATERIALIZED.with(|built| built.set(built.get() + 1));
+    }
+
+    /// Returns the count since the last call and resets it.
+    pub(crate) fn take_materialized() -> usize {
+        MATERIALIZED.with(|built| built.replace(0))
+    }
+
+    pub(super) fn record_cloned_buckets(count: usize) {
+        CLONED_BUCKETS.with(|total| total.set(total.get() + count));
+    }
+
+    pub(crate) fn take_cloned_buckets() -> usize {
+        CLONED_BUCKETS.replace(0)
+    }
+}
 
 /// A native histogram with absolute bucket counts.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct FloatHistogram {
     pub(crate) reset_hint: CounterResetHint,
     /// The start timestamp of the sample this histogram was read from, in milliseconds.
     ///
-    /// It is metadata of GreptimeDB's histogram row, not part of the histogram value that
-    /// Prometheus's `FloatHistogram` models. This owned form preserves it -- [`Self::try_from_view`]
-    /// reads it off the sample and [`Self::push_to`] writes it back -- while every operation that
-    /// derives a histogram from its input ([`Self::add`], [`Self::kahan_add`], [`Self::mul`],
-    /// [`Self::div`], [`Self::compact`], [`Self::copy_to_schema`], with the constructors beside
-    /// them) clears it. [`Self::equals`] does not compare it.
-    ///
-    /// Both halves are this module's own policy and say nothing about how Prometheus propagates
-    /// these timestamps: its `FloatHistogram` does not carry the field, while its rate and reset
-    /// evaluation receives start timestamps through a separate channel. This crate's native range
-    /// kernel does not read the field; the legacy extrapolation path does, to synthesize a zero
-    /// point. So a selection that keeps the field preserves what was stored, and does not by itself
-    /// make a native rate agree with the legacy one.
+    /// GreptimeDB row metadata; Prometheus `FloatHistogram` has no such field. [`Self::try_from_view`]
+    /// reads it and [`Self::push_to`] writes it back. A histogram derived by an operation
+    /// ([`Self::add`], [`Self::kahan_add`], [`Self::sub`], [`Self::mul`], [`Self::div`],
+    /// [`Self::compact`], [`Self::copy_to_schema`], [`Self::empty_like`]) has none, and
+    /// [`Self::equals`] ignores it. The native range kernels read it to detect counter resets
+    /// ([`Self::detect_counter_reset_shifted`]) and to extrapolate `rate`/`increase` to a zero point.
     pub(crate) start_timestamp: Option<i64>,
     pub(crate) schema: i32,
     pub(crate) zero_threshold: f64,
@@ -74,8 +282,30 @@ pub(crate) struct AddOutcome {
     pub(crate) custom_bounds_reconciled: bool,
 }
 
+impl Clone for FloatHistogram {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        copies::record_cloned_buckets(self.positive.len() + self.negative.len());
+        Self {
+            reset_hint: self.reset_hint,
+            start_timestamp: self.start_timestamp,
+            schema: self.schema,
+            zero_threshold: self.zero_threshold,
+            zero_count: self.zero_count,
+            count: self.count,
+            sum: self.sum,
+            positive: self.positive.clone(),
+            negative: self.negative.clone(),
+            custom_values: self.custom_values.clone(),
+            layout: self.layout.clone(),
+        }
+    }
+}
+
 impl FloatHistogram {
     pub(crate) fn try_from_view(view: &HistogramView<'_>) -> Result<Self> {
+        #[cfg(test)]
+        copies::record_materialized();
         Ok(Self {
             reset_hint: view.reset_hint,
             start_timestamp: view.start_timestamp,
@@ -97,10 +327,8 @@ impl FloatHistogram {
         })
     }
 
-    /// Estimates the heap held by the bucket lists, custom bounds and preserved span layout.
-    ///
-    /// A histogram can own tens of kilobytes of buckets that its struct size does not include.
-    /// Capacity slack and small header overestimates are acceptable for window reservations.
+    /// Estimated heap bytes of the bucket lists, custom bounds and span layout, for memory
+    /// reservations; may overestimate slightly.
     pub(crate) fn heap_bytes(&self) -> usize {
         fn buckets(side: &Buckets) -> usize {
             side.capacity() * std::mem::size_of::<(i32, f64)>()
@@ -124,11 +352,7 @@ impl FloatHistogram {
     }
 
     /// The spans of each side: the layout a view was read with, or the compacted layout of a
-    /// histogram this crate derived.
-    ///
-    /// [`crate::histogram_eval::legacy_bridge`] reads them to build the legacy
-    /// `NativeHistogram`, whose spans are explicit where this type keeps them in the bucket
-    /// indices.
+    /// derived histogram.
     pub(crate) fn spans(&self) -> [Vec<(i32, i32)>; 2] {
         self.layout
             .clone()
@@ -192,7 +416,6 @@ impl FloatHistogram {
 
     /// Go `Mul`.
     pub(crate) fn mul(&mut self, factor: f64) {
-        // A result this operation derived, so it carries no start timestamp of its own.
         self.start_timestamp = None;
         self.zero_count *= factor;
         self.count *= factor;
@@ -207,7 +430,6 @@ impl FloatHistogram {
 
     /// Go `Div`; dividing by zero removes every bucket.
     pub(crate) fn div(&mut self, scalar: f64) {
-        // A result this operation derived, so it carries no start timestamp of its own.
         self.start_timestamp = None;
         self.zero_count /= scalar;
         self.count /= scalar;
@@ -242,18 +464,23 @@ impl FloatHistogram {
 
     /// Go `Compact(0)`: drops empty buckets.
     pub(crate) fn compact(&mut self) {
-        // A result this operation derived, so it carries no start timestamp of its own.
         self.start_timestamp = None;
         self.positive.retain(|&(_, count)| count != 0.0);
         self.negative.retain(|&(_, count)| count != 0.0);
         self.layout = None;
     }
 
+    /// Drops buckets whose value and correction are both zero, keeping the two lists aligned.
+    pub(super) fn compact_with_compensation(&mut self, c: &mut Self) {
+        compact_with(&mut self.positive, &mut c.positive);
+        if !self.uses_custom_buckets() {
+            compact_with(&mut self.negative, &mut c.negative);
+        }
+    }
+
     /// Go `CopyToSchema`; `target` must not exceed the schema.
     pub(crate) fn copy_to_schema(&self, target: i32) -> Result<Self> {
         if target == self.schema {
-            // The copy is a histogram this call produced, like the reduced one below: a start
-            // timestamp belongs to the sample that carried it, not to a value derived from it.
             return Ok(Self {
                 start_timestamp: None,
                 ..self.clone()
@@ -290,7 +517,6 @@ impl FloatHistogram {
     fn add_or_sub(&mut self, other: &Self, subtract: bool) -> Result<AddOutcome> {
         check_schemas(self, other)?;
         self.layout = None;
-        // A result this operation derived, so it carries no start timestamp of its own.
         self.start_timestamp = None;
         let mut outcome = AddOutcome {
             counter_reset_collision: self.adjust_counter_reset(other),
@@ -358,9 +584,19 @@ impl FloatHistogram {
         other: &Self,
         c: Option<Self>,
     ) -> Result<(Self, AddOutcome)> {
+        self.kahan_add_with_layout(other, c, BucketLayout::Preserve)
+    }
+
+    /// A compact range fold may discard empty pairs when both operands share a schema.
+    pub(super) fn kahan_add_with_layout(
+        &mut self,
+        other: &Self,
+        c: Option<Self>,
+        layout: BucketLayout,
+    ) -> Result<(Self, AddOutcome)> {
+        debug_assert!(layout == BucketLayout::Preserve || self.schema == other.schema);
         check_schemas(self, other)?;
         self.layout = None;
-        // A result this operation derived, so it carries no start timestamp of its own.
         self.start_timestamp = None;
         let mut outcome = AddOutcome {
             counter_reset_collision: self.adjust_counter_reset(other),
@@ -380,7 +616,14 @@ impl FloatHistogram {
 
         if self.uses_custom_buckets() {
             if self.custom_values == other.custom_values {
-                add_buckets(self, &other.positive, 1.0, Some(&mut c), None, true)?;
+                add_buckets(
+                    self,
+                    &other.positive,
+                    1.0,
+                    Some((&mut c, layout)),
+                    None,
+                    true,
+                )?;
             } else {
                 outcome.custom_bounds_reconciled = true;
                 let bounds = intersect_custom_bounds(&self.custom_values, &other.custom_values);
@@ -434,12 +677,26 @@ impl FloatHistogram {
             Some((buckets, c)) => (buckets, Some(c)),
             None => (&other.positive, None),
         };
-        add_buckets(self, positive, 1.0, Some(&mut c), positive_c, true)?;
+        add_buckets(
+            self,
+            positive,
+            1.0,
+            Some((&mut c, layout)),
+            positive_c,
+            true,
+        )?;
         let (negative, negative_c) = match &other_negative {
             Some((buckets, c)) => (buckets, Some(c)),
             None => (&other.negative, None),
         };
-        add_buckets(self, negative, 1.0, Some(&mut c), negative_c, false)?;
+        add_buckets(
+            self,
+            negative,
+            1.0,
+            Some((&mut c, layout)),
+            negative_c,
+            false,
+        )?;
         c.schema = self.schema;
         c.zero_threshold = self.zero_threshold;
         Ok((c, outcome))
@@ -447,9 +704,8 @@ impl FloatHistogram {
 
     /// Go `newCompensationHistogram`: the layout of `self` with zero counts.
     ///
-    /// This is the zero compensation a fold starts from, and the only zero a compensated add may be
-    /// seeded with: an [`Self::empty_like`] histogram has no bucket indices, while the Kahan update
-    /// indexes the compensation by the value's positions.
+    /// A compensated add must start from this, not from [`Self::empty_like`]: the Kahan update
+    /// indexes the compensation by the value's bucket positions.
     pub(crate) fn new_compensation(&self) -> Self {
         Self {
             reset_hint: self.reset_hint,
@@ -576,8 +832,7 @@ impl FloatHistogram {
                 for bucket in &mut c.negative[..trimmed_negative] {
                     bucket.1 = 0.0;
                 }
-                compact_with(&mut self.positive, &mut c.positive);
-                compact_with(&mut self.negative, &mut c.negative);
+                self.compact_with_compensation(c);
             }
             None => self.compact(),
         }
@@ -617,53 +872,13 @@ impl FloatHistogram {
         bound(idx, self.schema, &self.custom_values)
     }
 
-    /// The reset a pair of start timestamps witnesses, given the window timestamps they are
-    /// compared against.
+    /// Detects a counter reset from `previous` to `self`, by start timestamp (Prometheus
+    /// `isStartTimestampReset`) or by `detect_reset`. `previous_ts` and `current_ts` are sample
+    /// times already shifted by `offset_ms`, as `range_eval` hands them.
     ///
-    /// Separate from the payload so a caller whose window timestamps have been moved by an
-    /// `offset` can shift the stored timestamps onto the same axis without cloning either
-    /// histogram: `range_eval` keeps its samples at `timestamp + offset_ms` while the stored start
-    /// timestamp stays where the sender put it, and comparing across those two axes reports a
-    /// reset for a pair that never restarted.
-    pub(crate) fn start_timestamp_reset(
-        current_start: i64,
-        previous_start: i64,
-        previous_ts: i64,
-        current_ts: i64,
-    ) -> bool {
-        if current_start == 0 || current_start >= current_ts || current_start < previous_ts {
-            return false;
-        }
-        if current_start > previous_ts {
-            return true;
-        }
-
-        // The previous sample's own start timestamp witnesses a restart between it and the one
-        // before, which the current sample inherits. Requiring it to be at or before `previous_ts`
-        // keeps a start later than its own sample — which no sender can have observed — from being
-        // read as one.
-        //
-        // What this does NOT implement is the rule that two adjacent samples sharing the same
-        // non-zero start timestamp never restarted between them: here only the previous sample's
-        // start is compared with its own time, so equal starts are not excluded. The existing
-        // planner's `detect_start_timestamp_reset` has the same gap, so the two routes agree, which
-        // is what this route owes it; closing the gap is a change to both.
-        previous_start <= previous_ts && previous_start != 0 && previous_start != previous_ts
-    }
-
-    /// Detects a counter reset for a window whose timestamps an `offset` has already moved.
-    ///
-    /// `range_eval` hands its windows at `timestamp + offset_ms` while a histogram's start
-    /// timestamp stays on the axis the sender wrote it on, so one of the two has to move. The
-    /// window timestamps are moved back here rather than the start timestamps forward, because a
-    /// start of `0` means "the sender stated none" and moving it forward can cancel the offset
-    /// into a real instant: a start of 2500ms under `offset -2.5s` would become that `0` and stop
-    /// being read as a reset. Restoring the sample times keeps the absence meaning what it means.
-    ///
-    /// The subtraction wraps, which is what Go's `int64` arithmetic does and what
-    /// [`crate::range_eval::function::extrapolation_factor`] relies on for the same reason: real
-    /// timestamps are nowhere near the range where the two disagree, and wrapping cannot turn a
-    /// missing start timestamp into a present one.
+    /// The sample times are shifted back rather than the start timestamps forward: a start of `0`
+    /// means none was stated, and shifting could turn a real start into `0` (2500ms under
+    /// `offset -2.5s`). The subtraction wraps, like Go `int64` arithmetic.
     pub(crate) fn detect_counter_reset_shifted(
         &self,
         previous: &Self,
@@ -671,10 +886,10 @@ impl FloatHistogram {
         current_ts: i64,
         offset_ms: i64,
     ) -> bool {
-        Self::start_timestamp_reset(
-            self.start_timestamp.unwrap_or_default(),
+        common_query::native_histogram::is_start_timestamp_reset(
             previous.start_timestamp.unwrap_or_default(),
             previous_ts.wrapping_sub(offset_ms),
+            self.start_timestamp.unwrap_or_default(),
             current_ts.wrapping_sub(offset_ms),
         ) || self.detect_reset(previous).unwrap_or(false)
     }
@@ -897,15 +1112,30 @@ fn zero_compensation(side: &Buckets) -> Buckets {
 
 /// Go `kahanCompact(0)`: drops the buckets whose count and compensation are both zero.
 fn compact_with(side: &mut Buckets, compensation: &mut Buckets) {
-    let keep: Vec<bool> = side
-        .iter()
-        .zip(compensation.iter())
-        .map(|(&(_, count), &(_, c))| count != 0.0 || c != 0.0)
-        .collect();
-    let mut flags = keep.iter();
-    side.retain(|_| *flags.next().unwrap());
-    let mut flags = keep.iter();
-    compensation.retain(|_| *flags.next().unwrap());
+    compact_range(side, compensation, 0..side.len(), |_, _, _| {});
+}
+
+fn compact_range(
+    side: &mut Buckets,
+    compensation: &mut Buckets,
+    range: Range<usize>,
+    mut on_empty: impl FnMut(i32, f64, f64),
+) {
+    let mut kept = range.start;
+    let end = range.end;
+    for i in range {
+        if side[i].1 != 0.0 || compensation[i].1 != 0.0 {
+            side[kept] = side[i];
+            compensation[kept] = compensation[i];
+            kept += 1;
+        } else {
+            on_empty(side[i].0, side[i].1, compensation[i].1);
+        }
+    }
+    if kept < end {
+        side.drain(kept..end);
+        compensation.drain(kept..end);
+    }
 }
 
 /// Go `addBuckets` and `kahanAddBuckets`: adds `sign * other` to one side of `h`, inserting the
@@ -914,7 +1144,7 @@ fn add_buckets(
     h: &mut FloatHistogram,
     other: &Buckets,
     sign: f64,
-    c: Option<&mut FloatHistogram>,
+    c: Option<(&mut FloatHistogram, BucketLayout)>,
     other_c: Option<&Buckets>,
     positive: bool,
 ) -> Result<()> {
@@ -926,6 +1156,8 @@ fn add_buckets(
     } else {
         &mut h.negative
     };
+    let (c, layout) = c.unzip();
+    let compact = layout == Some(BucketLayout::Compact);
     let mut side_c = c.map(|c| {
         if positive {
             &mut c.positive
@@ -935,6 +1167,7 @@ fn add_buckets(
     });
     let mut below_threshold = true;
     let mut position = 0;
+    let mut cancelled = false;
     for (k, &(idx, count)) in other.iter().enumerate() {
         if below_threshold && exponential && bound(idx, schema, &[])? <= threshold {
             continue;
@@ -942,6 +1175,9 @@ fn add_buckets(
         below_threshold = false;
         let value = count * sign;
         let value_c = other_c.map_or(0.0, |other_c| other_c[k].1) * sign;
+        if compact && value == 0.0 && value_c == 0.0 {
+            continue;
+        }
         while position < side.len() && side[position].0 < idx {
             position += 1;
         }
@@ -953,6 +1189,7 @@ fn add_buckets(
                     if value_c != 0.0 {
                         (*sum, *comp) = kahan_inc(value_c, *sum, *comp);
                     }
+                    cancelled |= compact && *sum == 0.0 && *comp == 0.0;
                 }
                 None => side[position].1 += value,
             }
@@ -962,6 +1199,10 @@ fn add_buckets(
                 side_c.insert(position, (idx, value_c));
             }
         }
+    }
+    // Remove all cancellations together so a dense subtraction moves each surviving bucket once.
+    if cancelled && let Some(side_c) = side_c {
+        compact_with(side, side_c);
     }
     Ok(())
 }

@@ -282,14 +282,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to decode protobuf"))]
-    DecodeProto {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: prost::DecodeError,
-    },
-
     #[snafu(display("Failed to decode packed file references"))]
     DecodePackedFileRefs {
         #[snafu(implicit)]
@@ -896,14 +888,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Invalid TLS configuration: {}", reason))]
-    InvalidTlsConfig {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "mysql_kvbackend")]
     #[snafu(display("Failed to execute via MySql, sql: {}", sql))]
     MySqlExecution {
@@ -1141,6 +1125,51 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Authority is closed"))]
+    AuthorityClosed {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority Head requires operator recovery"))]
+    AuthorityRecoveryRequired {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority operation was not executed: {}", reason))]
+    AuthorityRejected {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Authority Head write sequence mismatch: expected {}, actual {}",
+        expected,
+        actual
+    ))]
+    AuthorityWriteSeqMismatch {
+        expected: u64,
+        actual: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority {} timed out", operation))]
+    AuthorityTimeout {
+        operation: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority PUT outcome is unknown"))]
+    AuthorityUnknown {
+        source: Box<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to open Authority storage"))]
     AuthorityOpen {
         #[snafu(source)]
@@ -1334,7 +1363,13 @@ impl ErrorExt for Error {
             AuthorityMissing { .. }
             | AuthorityMetadata { .. }
             | AuthorityStorage { .. }
-            | AuthorityOpen { .. } => StatusCode::StorageUnavailable,
+            | AuthorityOpen { .. }
+            | AuthorityClosed { .. }
+            | AuthorityRecoveryRequired { .. }
+            | AuthorityTimeout { .. }
+            | AuthorityUnknown { .. } => StatusCode::StorageUnavailable,
+            AuthorityRejected { .. } => StatusCode::IllegalState,
+            AuthorityWriteSeqMismatch { .. } => StatusCode::RequestOutdated,
             NoLeader { .. } => StatusCode::TableUnavailable,
             ValueNotExist { .. }
             | ProcedurePoisonConflict { .. }
@@ -1363,7 +1398,6 @@ impl ErrorExt for Error {
             | DecodeJson { .. }
             | PayloadNotExist { .. }
             | ConvertRawKey { .. }
-            | DecodeProto { .. }
             | DecodePackedFileRefs { .. }
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
@@ -1468,8 +1502,7 @@ impl ErrorExt for Error {
             | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
-            | PostgresTlsConfig { .. }
-            | InvalidTlsConfig { .. } => StatusCode::Internal,
+            | PostgresTlsConfig { .. } => StatusCode::Internal,
             #[cfg(feature = "mysql_kvbackend")]
             MySqlExecution { .. }
             | CreateMySqlPool { .. }
@@ -1557,6 +1590,7 @@ impl Error {
             Self::AuthorityStorage { error, .. } | Self::AuthorityMissing { error, .. } => {
                 Some(error)
             }
+            Self::AuthorityUnknown { source, .. } => source.authority_storage_error(),
             _ => None,
         }
     }

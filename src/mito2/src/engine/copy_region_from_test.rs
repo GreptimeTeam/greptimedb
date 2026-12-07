@@ -32,162 +32,56 @@ use crate::test_util::{
     CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, put_rows, rows_schema,
 };
 
-/// A copy must publish the shared references it installs inside the publish window it
-/// holds, exactly like physically copied files. Handing them to the region edit lane
-/// instead queues them behind that window (the region is `Editing` for the whole copy) and
-/// waits for a completion the worker only produces after the window is released, which
-/// deadlocked both copy cases below.
-#[cfg(feature = "enterprise")]
-#[rstest::rstest]
-#[case::shared_only(false, false)]
-#[case::mixed(true, false)]
-#[case::metadata_rejected_before_copy(true, true)]
+/// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
+/// numbers inside them: the copy states nothing about the numbering it carries.
 #[tokio::test]
-async fn test_copy_shared_reference_contract(#[case] mixed: bool, #[case] metadata: bool) {
-    use crate::manifest::action::RegionEdit;
-    use crate::sst::file::{FileMeta, LEVEL_SHARED, RegionFileId};
-    use crate::test_util::flush_region;
-    use std::collections::HashSet;
-    use store_api::region_request::PathType;
+async fn test_copy_region_from_drops_the_row_sequence_proof() {
+    use crate::test_util::{build_rows_for_key, flush_region};
 
-    let mut env = TestEnv::new().await;
+    let mut env = TestEnv::with_prefix("copy-region-row-sequence-proof").await;
     let engine = env
         .create_engine(MitoConfig {
             schedule_compaction_after_edit: false,
             ..Default::default()
         })
         .await;
-    let owner_id = RegionId::new(1, 0);
     let source_id = RegionId::new(1, 1);
     let target_id = RegionId::new(1, 2);
-    let path_type = if metadata {
-        PathType::Metadata
-    } else {
-        PathType::Bare
-    };
-    let mut create = CreateRequestBuilder::new().build();
-    create.path_type = path_type;
-    for id in [owner_id, source_id, target_id] {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let schema = rows_schema(&request);
+    for id in [source_id, target_id] {
         engine
-            .handle_request(id, RegionRequest::Create(create.clone()))
+            .handle_request(id, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
     }
-    for (id, start) in [(owner_id, 0), (source_id, 10)] {
-        if id == source_id && !mixed {
-            continue;
-        }
-        put_rows(
-            &engine,
-            id,
-            Rows {
-                schema: rows_schema(&create),
-                rows: build_rows(start, start + 3),
-            },
-        )
-        .await;
-        flush_region(&engine, id, None).await;
-    }
-    let owner = engine.get_region(owner_id).unwrap();
-    let shared = FileMeta {
-        level: LEVEL_SHARED,
-        ..owner.version().ssts.levels()[0]
-            .files()
-            .next()
-            .unwrap()
-            .meta_ref()
-            .clone()
-    };
-    for id in [owner_id, source_id] {
-        engine
-            .edit_region(
-                id,
-                RegionEdit {
-                    files_to_add: vec![shared.clone()],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let source = engine
+    put_rows(
+        &engine,
+        source_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("0", 0, 3, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, source_id, None).await;
+    let source_file = engine
         .get_region(source_id)
         .unwrap()
-        .manifest_ctx
-        .manifest()
-        .await;
-    let target = engine.get_region(target_id).unwrap();
-    let before = target.manifest_ctx.manifest().await;
-    let target_path = |file_id| {
-        crate::sst::location::sst_file_path(
-            target.access_layer.table_dir(),
-            RegionFileId::new(target_id, file_id),
-            path_type,
-        )
-    };
-    let result = engine
-        .copy_region_from(
-            target_id,
-            MitoCopyRegionFromRequest {
-                source_region_id: source_id,
-                parallelism: 1,
-            },
-        )
-        .await;
-    if metadata {
-        assert!(matches!(result, Err(Error::InvalidRequest { .. })));
-        let after = target.manifest_ctx.manifest().await;
-        assert_eq!(before.manifest_version, after.manifest_version);
-        assert_eq!(before.files, after.files);
-        assert_eq!(0, target.version_control.current().last_sequence);
-        for id in source.files.keys() {
-            assert!(
-                !target
-                    .access_layer
-                    .object_store()
-                    .exists(&target_path(*id))
-                    .await
-                    .unwrap()
-            );
-        }
-        return;
-    }
-    let expected_ids = source.files.keys().copied().collect::<HashSet<_>>();
-    assert_eq!(
-        expected_ids,
-        result
-            .unwrap()
-            .copied_file_ids
-            .into_iter()
-            .collect::<HashSet<_>>()
-    );
-    let installed = target.manifest_ctx.manifest().await;
-    assert_eq!(
-        expected_ids,
-        installed.files.keys().copied().collect::<HashSet<_>>()
-    );
-    for file in installed.files.values() {
-        assert_eq!(
-            if file.level == LEVEL_SHARED {
-                owner_id
-            } else {
-                target_id
-            },
-            file.region_id
-        );
-        assert_eq!(
-            file.level != LEVEL_SHARED,
-            target
-                .access_layer
-                .object_store()
-                .exists(&target_path(file.file_id))
-                .await
-                .unwrap()
-        );
-        assert_eq!(Some(1), file.sequence.map(|sequence| sequence.get()));
-    }
-    let sequence = target.version_control.current().last_sequence;
-    let retry = engine
+        .version()
+        .ssts
+        .levels()[0]
+        .files()
+        .next()
+        .expect("the preserving flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(source_file.has_original_row_sequences());
+
+    let copied = engine
         .copy_region_from(
             target_id,
             MitoCopyRegionFromRequest {
@@ -197,24 +91,147 @@ async fn test_copy_shared_reference_contract(#[case] mixed: bool, #[case] metada
         )
         .await
         .unwrap();
+    assert_eq!(vec![source_file.file_id], copied.copied_file_ids);
+
+    let target = engine.get_region(target_id).unwrap();
+    let installed = target.version();
+    let copy = installed.ssts.levels()[0].files[&source_file.file_id].meta_ref();
+    assert_eq!(target_id, copy.region_id);
+    assert_eq!(None, copy.row_sequence_provenance);
+    assert!(!copy.has_original_row_sequences());
+    let manifest = target.manifest_ctx.manifest().await;
     assert_eq!(
-        expected_ids,
-        retry.copied_file_ids.into_iter().collect::<HashSet<_>>()
+        None,
+        manifest.files[&source_file.file_id].row_sequence_provenance
     );
-    assert_eq!(installed.files, target.manifest_ctx.manifest().await.files);
-    assert_eq!(sequence, target.version_control.current().last_sequence);
-    let rows = RecordBatches::try_collect(
+}
+
+/// A copy keeps the source's `FileId` but names itself the creator. Re-importing the source's own
+/// `(source, file_id)` metadata is an add-only edit whose slot already holds the copy's
+/// `(target, file_id)` handle: admission looks the slot up, misses on the creator, and drops the
+/// caller's proof, so the slot must end up naming the creator the manifest commits.
+#[tokio::test]
+async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::RegionFileId;
+    use crate::test_util::{build_rows_for_key, flush_region};
+
+    let mut env = TestEnv::with_prefix("copy-region-reimport").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let source_id = RegionId::new(1, 1);
+    let target_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build_with_index();
+    let schema = rows_schema(&request);
+    for id in [source_id, target_id] {
         engine
-            .scan_to_stream(target_id, Default::default())
+            .handle_request(id, RegionRequest::Create(request.clone()))
             .await
-            .unwrap(),
+            .unwrap();
+    }
+    put_rows(
+        &engine,
+        source_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("0", 0, 3, 0),
+        },
     )
-    .await
-    .unwrap();
+    .await;
+    flush_region(&engine, source_id, None).await;
+    let source_file = engine
+        .get_region(source_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()[0]
+        .files()
+        .next()
+        .expect("the flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(source_file.has_original_row_sequences());
+    // The copy carries the source's index, so the slot refresh for an up-to-date index must not
+    // keep the copied handle.
+    assert!(source_file.exists_index());
+
+    engine
+        .copy_region_from(
+            target_id,
+            MitoCopyRegionFromRequest {
+                source_region_id: source_id,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let target = engine.get_region(target_id).unwrap();
+    let copy = target.version().ssts.levels()[0].files[&source_file.file_id]
+        .meta_ref()
+        .clone();
+    assert_eq!(target_id, copy.region_id);
+    assert_eq!(None, copy.row_sequence_provenance);
+
+    // The admission lookup runs and misses on the creator, so the incoming `(source, file_id)`
+    // replaces the copy's `(target, file_id)` handle.
+    engine
+        .edit_region(
+            target_id,
+            RegionEdit {
+                files_to_add: vec![source_file.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let target = engine.get_region(target_id).unwrap();
+    let version = target.version();
+    for level in version.ssts.levels() {
+        if let Some(handle) = level.files.get(&source_file.file_id) {
+            assert_eq!(
+                RegionFileId::new(source_id, source_file.file_id),
+                handle.file_id(),
+                "the copy's handle must leave its slot instead of staying under another creator"
+            );
+        }
+    }
     assert_eq!(
-        if mixed { 6 } else { 3 },
-        rows.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        source_id,
+        version.ssts.levels()[0].files[&source_file.file_id].region_id()
     );
+    let manifest = target.manifest_ctx.manifest().await;
+    assert_eq!(
+        source_id, manifest.files[&source_file.file_id].region_id,
+        "the re-imported creator is what the manifest commits"
+    );
+
+    // The inverse order is handled the same way: re-installing the copy's own metadata takes the
+    // slot back, so the version never names a creator the manifest does not.
+    engine
+        .edit_region(
+            target_id,
+            RegionEdit {
+                files_to_add: vec![copy.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let target = engine.get_region(target_id).unwrap();
+    assert_eq!(
+        target_id,
+        target.version().ssts.levels()[0].files[&source_file.file_id].region_id()
+    );
+    let manifest = target.manifest_ctx.manifest().await;
+    assert_eq!(target_id, manifest.files[&source_file.file_id].region_id);
 }
 
 #[tokio::test]
@@ -695,6 +712,621 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
         5, row_count,
         "source exact range should return rows with sequence 3..=7"
     );
+}
+
+#[rstest::rstest]
+#[case::samples_only(false, false, false)]
+#[case::physical_copy(false, true, false)]
+#[case::remap_references(true, true, false)]
+#[case::copy_retry(false, true, true)]
+#[tokio::test]
+async fn test_narthex_copy_and_remap(
+    #[case] remap: bool,
+    #[case] with_index: bool,
+    #[case] fail_copy: bool,
+) {
+    use crate::sst::file::FileFormat;
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+    use crate::test_util::{flush_region, reopen_region};
+    use datatypes::value::Value;
+    use partition::expr::col;
+    use std::collections::HashMap;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::region_engine::{RemapManifestsRequest, SettableRegionRoleState};
+    use store_api::region_request::{
+        ApplyStagingManifestRequest, EnterStagingRequest, RegionDropRequest,
+        StagingPartitionDirective,
+    };
+
+    let mut env = TestEnv::new().await.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_enable_series_index: with_index,
+            experimental_series_index_min_files: 1,
+            schedule_compaction_after_edit: false,
+            gc: crate::gc::GcConfig {
+                enable: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let source = RegionId::new(2, 1);
+    // Different decimal width exercises the rewritten manifest's byte counts.
+    let target = RegionId::new(2, u32::MAX);
+    let mut request = CreateRequestBuilder::new()
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    for region in [source, target] {
+        engine
+            .handle_request(region, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let metadata = engine.get_region(source).unwrap().metadata();
+    let put = |label: &str, tsid, value| {
+        let key = crate::test_util::sst_util::new_sparse_primary_key(&[label], &metadata, 42, tsid);
+        crate::test_util::sparse_metric_put(key, 1000, Some(value))
+    };
+    for (label, tsid) in [("api", 7), ("worker", 8)] {
+        engine
+            .handle_request(source, put(label, tsid, 1.0))
+            .await
+            .unwrap();
+        flush_region(&engine, source, None).await;
+    }
+    let owner = engine.get_region(source).unwrap();
+    if with_index {
+        engine
+            .handle_request(source, crate::test_util::build_series_index_request())
+            .await
+            .unwrap();
+    }
+    let source_dir = owner.access_layer.build_region_dir(source);
+    let before = owner.manifest_ctx.manifest().await;
+    assert_eq!(before.series_indexes.len(), usize::from(with_index));
+    if fail_copy {
+        let missing = before
+            .files
+            .values()
+            .next()
+            .unwrap()
+            .narthex_objects(&source_dir)
+            .unwrap()[0]
+            .path
+            .clone();
+        let store = owner.access_layer.object_store();
+        let saved = store.read(&missing).await.unwrap().to_bytes();
+        store.delete(&missing).await.unwrap();
+        assert!(
+            engine
+                .copy_region_from(
+                    target,
+                    MitoCopyRegionFromRequest {
+                        source_region_id: source,
+                        parallelism: 2,
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let destination = engine.get_region(target).unwrap();
+        let failed = destination.manifest_ctx.manifest().await;
+        assert!(failed.files.is_empty());
+        assert!(failed.series_indexes.is_empty());
+        let from = owner.access_layer.build_region_dir(source);
+        let to = owner.access_layer.build_region_dir(target);
+        for object in before
+            .all_files()
+            .flat_map(|file| file.narthex_objects(&source_dir).unwrap())
+        {
+            let target_path = format!("{to}{}", object.path.strip_prefix(&from).unwrap());
+            assert!(
+                !store.exists(&target_path).await.unwrap(),
+                "partial copy leaked {target_path}"
+            );
+        }
+        for file in before.all_files() {
+            let dir = crate::sst::location::narthex_file_dir(&to, file.file_id);
+            assert!(
+                !store.exists(&dir).await.unwrap(),
+                "partial copy leaked {dir}"
+            );
+        }
+        store.write(&missing, saved).await.unwrap();
+    }
+    if remap {
+        engine
+            .set_region_role_state_gracefully(source, SettableRegionRoleState::StagingLeader)
+            .await
+            .unwrap();
+        let partition_expr = col("tag_0")
+            .eq(Value::String("api".into()))
+            .as_json_str()
+            .unwrap();
+        let result = engine
+            .remap_manifests(RemapManifestsRequest {
+                validate_only: false,
+                region_id: source,
+                input_regions: vec![source],
+                region_mapping: HashMap::from([(source, vec![target])]),
+                new_partition_exprs: HashMap::from([(target, partition_expr.clone())]),
+            })
+            .await
+            .unwrap();
+        engine
+            .handle_request(
+                target,
+                RegionRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                        partition_expr.clone(),
+                    ),
+                }),
+            )
+            .await
+            .unwrap();
+        engine
+            .handle_request(
+                target,
+                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                    partition_expr,
+                    central_region_id: source,
+                    manifest_path: result.manifest_paths[&target].clone(),
+                }),
+            )
+            .await
+            .unwrap();
+    } else {
+        let results = futures::future::join_all((0..2).map(|_| {
+            engine.copy_region_from(
+                target,
+                MitoCopyRegionFromRequest {
+                    source_region_id: source,
+                    parallelism: 2,
+                },
+            )
+        }))
+        .await;
+        for result in results {
+            assert_eq!(result.unwrap().copied_file_ids.len(), 2);
+        }
+    }
+    let destination = engine.get_region(target).unwrap();
+    let after = destination.manifest_ctx.manifest().await;
+    assert_eq!(after.files.len(), 2);
+    // The publish stamps the files at the admission barrier it allocates, one above the
+    // region's own last sequence: `1` for a copy into a fresh region, `2` when the staged
+    // apply of a repartition took `1` first. The barrier is the committed watermark too.
+    let barrier = if remap { 2 } else { 1 };
+    assert_eq!(after.committed_sequence, Some(barrier));
+    for file in after.files.values() {
+        assert_eq!(file.sequence.map(|s| s.get()), Some(barrier));
+        assert!(!file.preserve_row_sequence);
+        assert!(matches!(file.format, FileFormat::NarthexSamples(_)));
+        assert_eq!(file.is_effective_target_sequence_trusted(target), remap);
+    }
+
+    assert!(after.series_indexes.is_empty());
+    let physical_owner = if remap { source } else { target };
+    for meta in after.all_files() {
+        assert_eq!(meta.region_id, physical_owner);
+        let prefix = crate::sst::location::narthex_file_dir(
+            &destination.access_layer.build_region_dir(physical_owner),
+            meta.file_id,
+        );
+        assert!(
+            meta.narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
+                .unwrap()
+                .iter()
+                .all(|object| object.path.starts_with(&prefix))
+        );
+        for object in meta
+            .narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
+            .unwrap()
+        {
+            let actual = destination
+                .access_layer
+                .object_store()
+                .stat(&object.path)
+                .await
+                .unwrap();
+            assert_eq!(actual.content_length(), object.file_size);
+        }
+    }
+    // Physical copies survive complete deletion of their source. Remaps retain
+    // source-owned objects via references and use the partial-drop contract.
+    drop(owner);
+    engine
+        .handle_request(
+            source,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: remap,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    if !remap {
+        let paths: Vec<_> = before
+            .all_files()
+            .flat_map(|file| file.narthex_objects(&source_dir).unwrap())
+            .map(|object| object.path.clone())
+            .collect();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let mut exists = false;
+                for path in &paths {
+                    exists |= destination
+                        .access_layer
+                        .object_store()
+                        .exists(path)
+                        .await
+                        .unwrap();
+                }
+                if !exists {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    reopen_region(
+        &engine,
+        target,
+        request.table_dir.clone(),
+        true,
+        request.options.clone(),
+    )
+    .await;
+    // The repartition's rows are virtualized at the barrier the publish allocated above the
+    // staged apply's admission, so they are in `(1, 2]`. A copy keeps them at its own barrier,
+    // which the exact range refuses to place in any target-domain window.
+    let (min_sequence, max_sequence) = if remap { (1, 2) } else { (0, 1) };
+    let exact = engine
+        .scan_to_stream(
+            target,
+            ScanRequest {
+                memtable_min_sequence: Some(min_sequence),
+                memtable_max_sequence: Some(max_sequence),
+                exact_sequence_range: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let stream = if remap {
+        exact.unwrap()
+    } else {
+        assert!(exact.is_err());
+        engine
+            .scan_to_stream(target, ScanRequest::default())
+            .await
+            .unwrap()
+    };
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        if remap { 1 } else { 2 }
+    );
+    let text = batches.pretty_print().unwrap();
+    assert!(text.contains("api"));
+    assert_eq!(text.contains("worker"), !remap);
+    // Reopening wakes maintenance, which may already have built fresh target indexes.
+    // Neither reopen nor sample compaction may restore a source index reference.
+    let assert_target_indexes = || {
+        let version = engine.get_region(target).unwrap().version();
+        for (id, file) in version.ssts.series_indexes() {
+            assert!(remap && with_index);
+            assert_eq!(file.region_id(), target);
+            assert!(!before.series_indexes.contains_key(id));
+        }
+    };
+    assert_target_indexes();
+    crate::engine::compaction_test::compact(&engine, target).await;
+    assert_target_indexes();
+    let compacted = engine.get_region(target).unwrap();
+    assert!(
+        compacted
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .all(|file| file.meta_ref().region_id == target
+                && matches!(file.meta_ref().format, FileFormat::NarthexSamples(_)))
+    );
+    let result = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(
+                target,
+                ScanRequest {
+                    memtable_min_sequence: remap.then_some(1),
+                    memtable_max_sequence: remap.then_some(2),
+                    exact_sequence_range: remap,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.pretty_print().unwrap(), text);
+    if with_index && !remap && !fail_copy {
+        // A second copy uses the compacted samples.
+        let next = RegionId::new(2, 3);
+        engine
+            .handle_request(next, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+        engine
+            .copy_region_from(
+                next,
+                MitoCopyRegionFromRequest {
+                    source_region_id: target,
+                    parallelism: 2,
+                },
+            )
+            .await
+            .unwrap();
+        let stream = engine
+            .scan_to_stream(next, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            RecordBatches::try_collect(stream)
+                .await
+                .unwrap()
+                .pretty_print()
+                .unwrap(),
+            text
+        );
+    }
+    if remap {
+        // Repartition admission remains target-local: a subsequent write wins
+        // over imported rows even though the source had larger sequences.
+        use futures::TryStreamExt;
+        use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource};
+        engine
+            .handle_request(target, put("api", 7, 99.0))
+            .await
+            .unwrap();
+        // The write is numbered above the barrier the publish allocated (2).
+        assert_eq!(
+            engine
+                .get_region(target)
+                .unwrap()
+                .version_control
+                .committed_sequence(),
+            3
+        );
+        for compact in [false, true] {
+            if compact {
+                flush_region(&engine, target, None).await;
+                crate::engine::compaction_test::compact(&engine, target).await;
+            }
+            let scan = engine
+                .handle_query(
+                    target,
+                    ScanRequest {
+                        distribution: Some(store_api::storage::TimeSeriesDistribution::PerSeries),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let binding = RawLabelSource::PrimaryKey {
+                metric_name: Arc::from("copy"),
+                physical_metadata: scan.metadata(),
+                logical_tags: vec![BoundTag {
+                    column_id: 0,
+                    name: Arc::from("tag_0"),
+                }]
+                .into(),
+            };
+            let source = scan
+                .prepare_series(
+                    &QueryScanContext::default(),
+                    &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+                    &binding,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let chunks = source
+                .read_series(0..source.num_series())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let values: Vec<_> = chunks
+                .iter()
+                .flat_map(|chunk| {
+                    (0..chunk.time.len()).map(|i| {
+                        let datatypes::series::samples::SampleRef::Float(value) =
+                            chunk.fields.get(0).unwrap().sample(i)
+                        else {
+                            panic!("expected float")
+                        };
+                        value
+                    })
+                })
+                .collect();
+            assert_eq!(values, vec![99.0]);
+        }
+    }
+    engine.stop().await.unwrap();
+}
+
+// Storage-family rejection must happen before publication, including empty regions.
+#[rstest::rstest]
+#[case::parquet_to_narthex("flat", "narthex")]
+#[case::narthex_to_parquet("narthex", "flat")]
+#[tokio::test]
+async fn test_region_storage_format_admission(
+    #[case] source_format: &str,
+    #[case] target_format: &str,
+) {
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::{FileFormat, FileMeta, NarthexSamplesMeta, NarthexSeriesIndexMeta};
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::region_request::{AlterKind, RegionAlterRequest, SetRegionOption};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(Default::default()).await;
+    let source = RegionId::new(42, 0);
+    let target = RegionId::new(42, 1);
+    for (id, format) in [(source, source_format), (target, target_format)] {
+        let mut request = CreateRequestBuilder::new()
+            .tag_num(1)
+            .field_num(1)
+            .insert_option("primary_key_encoding", "sparse")
+            .insert_option("sst_format", format)
+            .build();
+        let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+        request
+            .column_metadatas
+            .extend(reserved.column_metadatas.into_iter().take(2));
+        request
+            .primary_key
+            .splice(0..0, reserved.primary_key.into_iter().take(2));
+        engine
+            .handle_request(id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(target).unwrap();
+    let before = region.manifest_ctx.manifest().await;
+    let sequence = region.version_control.current().last_sequence;
+
+    let error = engine
+        .handle_request(
+            target,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::Format(source_format.to_string())],
+                },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.output_msg().contains("to or from Narthex"), "{error}");
+
+    // Reapplying the selected storage format is an idempotent operation.
+    engine
+        .handle_request(
+            target,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::Format(target_format.to_string())],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
+    let error = engine
+        .copy_region_from(
+            target,
+            MitoCopyRegionFromRequest {
+                source_region_id: source,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .output_msg()
+            .contains("Cannot copy between Parquet and Narthex"),
+        "{error}"
+    );
+
+    let foreign_format = if source_format == "narthex" {
+        FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            parts: Default::default(),
+        }))
+    } else {
+        FileFormat::Parquet
+    };
+    let error = engine
+        .edit_region(
+            target,
+            RegionEdit {
+                files_to_add: vec![FileMeta {
+                    region_id: target,
+                    format: foreign_format,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .output_msg()
+            .contains("does not match the region storage format"),
+        "{error}"
+    );
+
+    // Index metadata must not bypass the region's storage-family admission.
+    let invalid_index_format = if target_format == "narthex" {
+        FileFormat::Parquet
+    } else {
+        FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+            manifest_size: 1,
+            parts: Default::default(),
+            window: crate::sst::file::WindowSequence {
+                start: 0,
+                end: 10,
+                max_sequence: 7,
+            },
+        }))
+    };
+    let error = engine
+        .edit_region(
+            target,
+            RegionEdit {
+                series_indexes_to_add: vec![FileMeta {
+                    region_id: target,
+                    format: invalid_index_format,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .output_msg()
+            .contains("Series indexes require Narthex"),
+        "{error}"
+    );
+    let after = region.manifest_ctx.manifest().await;
+    assert_eq!(before.manifest_version, after.manifest_version);
+    assert_eq!(before.sst_format, after.sst_format);
+    assert!(after.files.is_empty());
+    assert!(after.series_indexes.is_empty());
+    assert_eq!(sequence, region.version_control.current().last_sequence);
 }
 
 async fn wait_until_region_state(region: &MitoRegionRef, state: RegionLeaderState) {

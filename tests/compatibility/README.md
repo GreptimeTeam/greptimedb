@@ -57,6 +57,14 @@ region statistic without pending tails decodes and encodes as before the flag ex
 cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
+The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
+that a downgrade reply that reports `has_skip_wal_writes` as false decodes and encodes as before
+the flag existed, and that a reply with the flag decodes in the layout before it:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_has_skip_wal_writes_wire)'
+```
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of
@@ -65,9 +73,8 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 
 ## Manifest fixtures
 
-[Table-compaction fixtures](manifest/table_compaction/README.md) are exercised by
-mito2's Rust tests. They cover ordinary file-edit compatibility, supported SST
-levels, and explicit rejection of unpublished prototype task-state records.
+[Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
+They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
 
 The inline sketch-index fixtures in `src/mito2/src/manifest/action.rs` cover both
 file-level and column-level descriptors and mixed builtin/sketch indexes. They run without the enterprise feature:
@@ -98,7 +105,7 @@ cargo run -p sqlness-runner -- compat --from-version v0.9.5
 cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/old --to-bins-dir ./bins/new
 
 # Test a downgrade from the current build to a released binary:
-cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/current --to-version v1.1.4
+cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/current --to-version v1.2.1
 
 # Run a compatibility case in standalone mode:
 cargo run -p sqlness-runner -- compat --topology standalone --test-filter "downgrade_compatibility"
@@ -227,7 +234,10 @@ wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
 PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies.
+both distributed and standalone topologies. The oldest supported target is
+v1.2.0: SSTs written since #10528 can have inverted index segments that cross
+row group boundaries, and older readers return fewer rows for indexed queries
+on them without an error.
 
 ### `setup.sql` — Setup Phase (From Version)
 

@@ -29,7 +29,7 @@ use object_store::layers::mock::{
 };
 use object_store::{Entry, ObjectStore, services};
 use store_api::metadata::RegionMetadataRef;
-use store_api::region_engine::{RegionEngine as _, RegionRole};
+use store_api::region_engine::{RegionEngine as _, RegionManifestInfo, RegionRole};
 use store_api::region_request::{RegionCompactRequest, RegionRequest};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, IndexVersion, RegionId};
 
@@ -37,7 +37,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::{delete_and_flush, put_and_flush};
-use crate::engine::pending_tail_test::{set_pending_tails, tail};
+use crate::engine::pending_tail_test::set_pending_tails;
 use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef};
 use crate::error::UnexpectedSnafu;
 use crate::gc::{GcConfig, LocalGcWorker, should_delete_file};
@@ -48,7 +48,7 @@ use crate::region::{MitoRegionRef, RegionLeaderState};
 use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionIndexId};
 use crate::sst::location;
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema,
+    CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema, tail,
 };
 use crate::worker::DROPPING_MARKER_FILE;
 
@@ -219,10 +219,11 @@ async fn test_gc_keeps_sst_across_index_versions(
             .into_iter()
             .map(|f| (f.file_id, f.index_version))
             .collect();
-        let (deleted, _deferred_unknown) = env
+        let deleted = env
             .worker
             .list_to_be_deleted_files(
                 region_id,
+                false,
                 &HashMap::new(),
                 &tmp_refs,
                 env.removed_files.clone(),
@@ -262,10 +263,11 @@ async fn test_gc_reference_protects_parquet_and_only_its_index(
     } else {
         (HashMap::new(), HashSet::from([(file_id, index_version)]))
     };
-    let (deleted, _deferred_unknown) = env
+    let deleted = env
         .worker
         .list_to_be_deleted_files(
             env.meta.region_id,
+            false,
             &manifest_refs,
             &tmp_refs,
             env.removed_files.clone(),
@@ -526,6 +528,14 @@ async fn test_gc_worker_basic_truncate() {
         "Manifest after truncate: {:?}",
         manifest
     );
+    // Truncate committed the files it removed, so the reported count is not zero yet.
+    let RegionManifestInfo::Mito {
+        file_removed_cnt, ..
+    } = region.region_statistic().manifest
+    else {
+        unreachable!("mito region reports a mito manifest");
+    };
+    assert!(file_removed_cnt > 0, "manifest: {manifest:?}");
     let version = manifest.manifest_version;
 
     let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
@@ -544,6 +554,16 @@ async fn test_gc_worker_basic_truncate() {
 
     let manifest = region.manifest_ctx.manifest().await;
     assert!(manifest.removed_files.removed_files.is_empty() && manifest.files.is_empty());
+
+    // GC cleared the records without any new write, flush or manifest commit for this region, so
+    // the reported count must follow the manifest.
+    let RegionManifestInfo::Mito {
+        file_removed_cnt, ..
+    } = region.region_statistic().manifest
+    else {
+        unreachable!("mito region reports a mito manifest");
+    };
+    assert_eq!(0, file_removed_cnt, "manifest: {manifest:?}");
 }
 
 /// Truncate with file refs should not delete files
@@ -869,7 +889,7 @@ async fn test_unknown_file_within_ttl_not_deleted() {
 
     let threshold = chrono::DateTime::from_timestamp(0, 0).unwrap();
     assert!(!should_delete_file(
-        false, false, false, false, &entry, threshold
+        false, false, false, false, false, &entry, threshold
     ));
 }
 
@@ -883,32 +903,21 @@ async fn test_unknown_file_exceeded_ttl_deleted() {
 
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
     assert!(should_delete_file(
-        false, false, false, false, &entry, threshold
+        false, false, false, false, false, &entry, threshold
     ));
 }
 
-/// Without a region manifest (dropped, or not hosted here) an unknown file must
-/// still pass `unknown_file_lingering_time` instead of being deleted immediately,
-/// because a young object may still belong to an unpublished table-compaction
-/// attempt.
+/// Unknown files in a dropped region are reclaimed immediately, regardless of age.
 #[tokio::test]
-async fn test_unknown_file_without_region_manifest_lingers() {
-    let tmp_dir = common_test_util::temp_dir::create_temp_dir("gc_no_manifest");
-    let root = tmp_dir.path().to_string_lossy().to_string();
-    let store = ObjectStore::new(services::Fs::default().root(&root)).unwrap();
-    let entry = write_and_list_entry(&store, "no_manifest.parquet").await;
+async fn test_unknown_file_dropped_region_deleted() {
+    let store = ObjectStore::new(services::Memory::default()).unwrap();
+    let entry = write_and_list_entry(&store, "test/3.parquet").await;
 
-    let young_cutoff = chrono::DateTime::from_timestamp(0, 0).unwrap();
-    assert!(
-        !should_delete_file(false, false, false, false, &entry, young_cutoff),
-        "a young unknown file must be kept even without a region manifest"
-    );
-
-    let old_cutoff = chrono::Utc::now() + chrono::Duration::days(1);
-    assert!(
-        should_delete_file(false, false, false, false, &entry, old_cutoff),
-        "an unknown file older than the lingering window is reclaimed"
-    );
+    // Even with a threshold far in the past (epoch), a dropped region deletes immediately.
+    let threshold = chrono::DateTime::from_timestamp(0, 0).unwrap();
+    assert!(should_delete_file(
+        false, false, false, false, true, &entry, threshold
+    ));
 }
 
 /// A live or referenced file is never deleted, even when its object is old.
@@ -921,11 +930,11 @@ async fn test_referenced_file_kept_with_old_mtime() {
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
 
     assert!(
-        !should_delete_file(true, false, false, false, &entry, threshold),
+        !should_delete_file(true, false, false, false, false, &entry, threshold),
         "a file in the manifest must be kept"
     );
     assert!(
-        !should_delete_file(false, true, false, false, &entry, threshold),
+        !should_delete_file(false, true, false, false, false, &entry, threshold),
         "a file referenced by a temporary reader must be kept"
     );
 }
@@ -938,11 +947,11 @@ async fn test_known_removed_file_respects_linger() {
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
 
     assert!(
-        !should_delete_file(false, false, true, false, &entry, threshold),
+        !should_delete_file(false, false, true, false, false, &entry, threshold),
         "a removed file that is still lingering must be kept"
     );
     assert!(
-        should_delete_file(false, false, true, true, &entry, threshold),
+        should_delete_file(false, false, true, true, false, &entry, threshold),
         "a removed file past its lingering period is reclaimed"
     );
 }
@@ -960,7 +969,7 @@ async fn test_unknown_file_at_cutoff_kept() {
             .unwrap();
 
     assert!(
-        !should_delete_file(false, false, false, false, &entry, threshold),
+        !should_delete_file(false, false, false, false, false, &entry, threshold),
         "a file at the exact cutoff is kept"
     );
 }
@@ -998,177 +1007,6 @@ impl RegionHook for GcCountingHook {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ProtectionOutcome {
-    Protected,
-    Unavailable,
-    PublishedDuringLookup,
-    Unprotected,
-}
-
-#[derive(Debug)]
-struct BlockingProtectionHook {
-    outcome: ProtectionOutcome,
-    entered: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
-}
-
-#[async_trait]
-impl RegionHook for BlockingProtectionHook {
-    async fn protected_sst_files(
-        &self,
-        _access: &crate::access_layer::AccessLayer,
-        files: &[crate::sst::file::RegionFileId],
-    ) -> crate::error::Result<HashSet<crate::sst::file::RegionFileId>> {
-        self.entered.notify_one();
-        self.resume.notified().await;
-        match self.outcome {
-            ProtectionOutcome::Protected => Ok(files.iter().copied().collect()),
-            ProtectionOutcome::Unavailable => UnexpectedSnafu {
-                reason: "protection service unavailable",
-            }
-            .fail(),
-            _ => Ok(HashSet::new()),
-        }
-    }
-}
-
-#[rstest::rstest]
-#[case::protected(ProtectionOutcome::Protected)]
-#[case::unavailable(ProtectionOutcome::Unavailable)]
-#[case::published(ProtectionOutcome::PublishedDuringLookup)]
-#[case::unprotected(ProtectionOutcome::Unprotected)]
-#[tokio::test]
-async fn test_gc_protection_and_manifest_recheck(#[case] outcome: ProtectionOutcome) {
-    let mut env = TestEnv::new().await;
-    let hook = Arc::new(BlockingProtectionHook {
-        outcome,
-        entered: Default::default(),
-        resume: Default::default(),
-    });
-    let plugins = Plugins::new();
-    plugins.insert(hook.clone() as RegionHookRef);
-    let engine = env
-        .create_engine_with_plugins(
-            MitoConfig {
-                schedule_compaction_after_edit: false,
-                gc: GcConfig {
-                    enable: true,
-                    lingering_time: None,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            plugins,
-        )
-        .await;
-    let region_id = RegionId::new(1, 1);
-    env.get_schema_metadata_manager()
-        .register_region_table_info(
-            region_id.table_id(),
-            "test_table",
-            "test_catalog",
-            "test_schema",
-            None,
-            env.get_kv_backend(),
-        )
-        .await;
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    let file = crate::sst::file::FileMeta {
-        region_id,
-        file_id: store_api::storage::FileId::random(),
-        ..Default::default()
-    };
-    let path = crate::sst::location::sst_file_path(
-        region.access_layer.table_dir(),
-        file.file_id(),
-        region.access_layer.path_type(),
-    );
-    region
-        .access_layer
-        .object_store()
-        .write(&path, Bytes::from_static(b"unreferenced SST"))
-        .await
-        .unwrap();
-    engine
-        .edit_region(
-            region_id,
-            crate::manifest::action::RegionEdit {
-                files_to_add: vec![file.clone()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    engine
-        .edit_region(
-            region_id,
-            crate::manifest::action::RegionEdit {
-                files_to_remove: vec![file.clone()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let refs = FileRefsManifest {
-        manifest_version: [(region_id, region.manifest_ctx.manifest_version().await)].into(),
-        file_refs: Default::default(),
-        cross_region_refs: Default::default(),
-    };
-    let worker = create_gc_worker(
-        &engine,
-        [(region_id, Some(region.clone()))].into(),
-        &refs,
-        false,
-    )
-    .await;
-    let temporary_refs = HashSet::new();
-    let (gc, ()) = tokio::join!(
-        worker.do_region_gc(region_id, Some(region.clone()), &temporary_refs),
-        async {
-            hook.entered.notified().await;
-            if matches!(outcome, ProtectionOutcome::PublishedDuringLookup) {
-                engine
-                    .edit_region(
-                        region_id,
-                        crate::manifest::action::RegionEdit {
-                            files_to_add: vec![file],
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-            }
-            hook.resume.notify_one();
-        }
-    );
-    if matches!(outcome, ProtectionOutcome::Unavailable) {
-        assert!(gc.is_err());
-    } else {
-        let gc = gc.unwrap();
-        assert_eq!(
-            usize::from(matches!(outcome, ProtectionOutcome::Unprotected)),
-            gc.removed_files.len()
-        );
-    }
-    assert_eq!(
-        !matches!(outcome, ProtectionOutcome::Unprotected),
-        region
-            .access_layer
-            .object_store()
-            .exists(&path)
-            .await
-            .unwrap()
-    );
 }
 
 /// `on_region_gc` is **skipped** for a live region in **fast mode** (no full
@@ -1435,189 +1273,6 @@ async fn test_on_region_gc_fires_for_dropped_region() {
         hook.last_is_region_dropped.load(Ordering::Relaxed),
         "a dropped region's GC pass must report is_region_dropped=true"
     );
-}
-
-/// Protects every candidate it is asked about; used to exercise deferrals on
-/// the dropped-region reclamation path.
-#[derive(Debug)]
-struct ProtectAllHook;
-
-#[async_trait]
-impl RegionHook for ProtectAllHook {
-    async fn protected_sst_files(
-        &self,
-        _access: &crate::access_layer::AccessLayer,
-        files: &[crate::sst::file::RegionFileId],
-    ) -> crate::error::Result<HashSet<crate::sst::file::RegionFileId>> {
-        Ok(files.iter().copied().collect())
-    }
-}
-
-/// Shared setup: create a region with one flushed SST, then hand its access
-/// layer to a dropped-region GC worker (region absent) built from `config` and
-/// `hook`. Returns the worker and the region's SST/index object paths.
-async fn dropped_region_gc_env(
-    config: GcConfig,
-    hook: Option<RegionHookRef>,
-) -> (TestEnv, MitoEngine, LocalGcWorker, RegionId, Vec<String>) {
-    let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            schedule_compaction_after_edit: false,
-            gc: config,
-            ..Default::default()
-        })
-        .await;
-    let region_id = RegionId::new(3, 1);
-    env.get_schema_metadata_manager()
-        .register_region_table_info(
-            region_id.table_id(),
-            "test_table",
-            "test_catalog",
-            "test_schema",
-            None,
-            env.get_kv_backend(),
-        )
-        .await;
-    let request = CreateRequestBuilder::new().build();
-    engine
-        .handle_request(region_id, RegionRequest::Create(request.clone()))
-        .await
-        .unwrap();
-    put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema: rows_schema(&request),
-            rows: build_rows(0, 3),
-        },
-    )
-    .await;
-    flush_region(&engine, region_id, None).await;
-
-    let region = engine.get_region(region_id).unwrap();
-    let access_layer = region.access_layer.clone();
-    let manifest = region.manifest_ctx.manifest().await;
-    let version = manifest.manifest_version;
-    let store = access_layer.object_store();
-    let mut paths = Vec::new();
-    for meta in manifest.files.values() {
-        for path in [
-            location::sst_file_path(
-                access_layer.table_dir(),
-                crate::sst::file::RegionFileId::new(meta.region_id, meta.file_id),
-                access_layer.path_type(),
-            ),
-            location::index_file_path(
-                access_layer.table_dir(),
-                meta.index_id(),
-                access_layer.path_type(),
-            ),
-        ] {
-            if store.exists(&path).await.unwrap() {
-                paths.push(path);
-            }
-        }
-    }
-    assert!(!paths.is_empty(), "the flushed SST objects must be listed");
-    let file_ref_manifest = FileRefsManifest {
-        file_refs: Default::default(),
-        manifest_version: [(region_id, version)].into(),
-        cross_region_refs: HashMap::new(),
-    };
-    let worker = LocalGcWorker::try_new(
-        access_layer,
-        Some(engine.cache_manager()),
-        BTreeMap::from([(region_id, None)]),
-        engine.mito_config().gc.clone(),
-        file_ref_manifest,
-        &engine.gc_limiter(),
-        true,
-        hook,
-    )
-    .await
-    .unwrap();
-    // Keep the env (and its data-home TempDir) alive for the caller: dropping
-    // it removes the on-disk objects that the dropped-region pass must list.
-    (env, engine, worker, region_id, paths)
-}
-
-/// A dropped region's young unknown objects are deferred by
-/// `unknown_file_lingering_time`; the pass must report `needs_retry` so the
-/// meta tombstone survives and a later pass can reclaim them.
-#[tokio::test]
-async fn test_dropped_region_young_unknown_files_need_retry() {
-    init_default_ut_logging();
-    let (_env, _engine, worker, region_id, paths) = dropped_region_gc_env(
-        GcConfig {
-            enable: true,
-            ..Default::default()
-        },
-        None,
-    )
-    .await;
-
-    let outcome = worker
-        .do_region_gc(region_id, None, &HashSet::new())
-        .await
-        .unwrap();
-
-    assert!(outcome.removed_files.is_empty());
-    assert!(
-        outcome.needs_retry,
-        "deferred young unknown objects must keep the dropped-region tombstone"
-    );
-    let store = worker.access_layer.object_store();
-    for path in &paths {
-        assert!(store.exists(path).await.unwrap(), "{path} must survive");
-    }
-}
-
-/// Hook-protected candidates on a dropped region must also keep the tombstone;
-/// once nothing defers the pass any longer the report clears so the procedure
-/// can drop the tombstone.
-#[tokio::test]
-async fn test_dropped_region_hook_deferral_needs_retry_until_reclaimed() {
-    init_default_ut_logging();
-    let config = GcConfig {
-        enable: true,
-        lingering_time: None,
-        unknown_file_lingering_time: std::time::Duration::ZERO,
-        ..Default::default()
-    };
-    let (_env, _engine, worker, region_id, paths) =
-        dropped_region_gc_env(config.clone(), Some(Arc::new(ProtectAllHook))).await;
-
-    let store = worker.access_layer.object_store();
-    let protected = worker
-        .do_region_gc(region_id, None, &HashSet::new())
-        .await
-        .unwrap();
-    assert!(protected.removed_files.is_empty());
-    assert!(
-        protected.needs_retry,
-        "hook-deferred candidates must keep the dropped-region tombstone"
-    );
-    for path in &paths {
-        assert!(store.exists(path).await.unwrap(), "{path} must survive");
-    }
-
-    // Nothing defers any more: objects are old enough and no hook retains them,
-    // so this pass reclaims them and clears the retry flag.
-    let (_env, _engine, worker, region_id, paths) = dropped_region_gc_env(config, None).await;
-    let store = worker.access_layer.object_store();
-    let reclaimed = worker
-        .do_region_gc(region_id, None, &HashSet::new())
-        .await
-        .unwrap();
-    assert!(
-        !reclaimed.needs_retry,
-        "nothing defers any more, so the tombstone can be dropped"
-    );
-    assert!(!reclaimed.removed_files.is_empty());
-    for path in &paths {
-        assert!(!store.exists(path).await.unwrap(), "{path} must be gone");
-    }
 }
 
 /// `on_region_gc` **fires** on a full-listing pass even when mito itself deleted
@@ -1913,7 +1568,8 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
         (HashMap::from([(id, None)]), HashSet::new()),
         (HashMap::new(), HashSet::from([(id, None)])),
     ] {
-        let (delete, _) = env.worker.filter_deletable_files(
+        let delete = env.worker.filter_deletable_files(
+            false,
             entries.clone(),
             &manifest,
             &readers,
@@ -1923,7 +1579,8 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
         );
         assert!(delete.is_empty());
     }
-    let (delete, _) = env.worker.filter_deletable_files(
+    let delete = env.worker.filter_deletable_files(
+        false,
         entries,
         &HashMap::new(),
         &HashSet::new(),
@@ -1953,9 +1610,10 @@ async fn test_narthex_artifact_gc_requires_age_for_every_object() {
     let unknown = write_and_list_entry(&memory, &format!("{prefix}manifest.json")).await;
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
     assert!(should_delete_file(
-        false, false, false, false, &old, threshold
+        false, false, false, false, false, &old, threshold
     ));
-    let (delete, deferred) = env.worker.filter_deletable_files(
+    let delete = env.worker.filter_deletable_files(
+        false,
         vec![old, unknown],
         &HashMap::new(),
         &HashSet::new(),
@@ -1964,5 +1622,272 @@ async fn test_narthex_artifact_gc_requires_age_for_every_object() {
         threshold,
     );
     assert!(delete.is_empty());
-    assert!(deferred);
+}
+
+#[tokio::test]
+async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
+    use crate::series_index::format::{FormatReader, SamplesFormatReader};
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+    use common_recordbatch::RecordBatches;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::region_request::RegionDropRequest;
+    use store_api::storage::ScanRequest;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_enable_series_index: true,
+            experimental_series_index_min_files: 1,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let owner = RegionId::new(1024, 1);
+    let destination = RegionId::new(1024, 2);
+    let mut request = CreateRequestBuilder::new()
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    for region in [owner, destination] {
+        engine
+            .handle_request(region, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    for (label, tsid, time) in [("api", 7, 1000), ("worker", 8, 2000)] {
+        let key = crate::test_util::sst_util::new_sparse_primary_key(
+            &[label],
+            &engine.get_region(owner).unwrap().metadata(),
+            42,
+            tsid,
+        );
+        engine
+            .handle_request(
+                owner,
+                crate::test_util::sparse_metric_put(key, time, Some(1.0)),
+            )
+            .await
+            .unwrap();
+        flush_region(&engine, owner, None).await;
+    }
+    let region = engine.get_region(owner).unwrap();
+    let layer = region.access_layer.clone();
+    let sources: Vec<_> = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values().cloned())
+        .collect();
+    assert_eq!(sources.len(), 2);
+    engine
+        .handle_request(owner, crate::test_util::build_series_index_request())
+        .await
+        .unwrap();
+    let index = region
+        .version()
+        .ssts
+        .series_indexes()
+        .values()
+        .next()
+        .unwrap()
+        .meta_ref()
+        .clone();
+    let sample_metas: Vec<_> = sources.iter().map(|file| file.meta_ref().clone()).collect();
+    engine
+        .edit_region(
+            destination,
+            RegionEdit {
+                files_to_add: sample_metas.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let samples_only = engine
+        .scan_to_stream(destination, ScanRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        RecordBatches::try_collect(samples_only)
+            .await
+            .unwrap()
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>(),
+        2
+    );
+    let mut sample_reader = Some(
+        crate::series_index::samples::reader::SamplesReader::open(
+            layer.object_store().clone(),
+            sources[0].clone(),
+            &layer.build_region_dir(owner),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut index_reader = Some(
+        crate::series_index::columnar::reader::ColumnarReader::open(
+            layer.object_store().clone(),
+            region.version().ssts.series_indexes()[&index.file_id].clone(),
+            &layer.build_region_dir(owner),
+        )
+        .await
+        .unwrap(),
+    );
+    let inventories: Vec<Vec<String>> = sample_metas
+        .iter()
+        .chain(std::iter::once(&index))
+        .map(|file| {
+            file.narthex_objects(&layer.build_region_dir(file.region_id))
+                .unwrap()
+                .iter()
+                .map(|object| object.path.clone())
+                .collect()
+        })
+        .collect();
+    drop(sources);
+    drop(region);
+    engine
+        .handle_request(
+            owner,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(engine.find_region(owner).is_none());
+
+    for paths in &inventories {
+        for path in paths {
+            assert!(
+                layer.object_store().exists(path).await.unwrap(),
+                "after drop: {path}"
+            );
+        }
+    }
+    for phase in 0..4 {
+        match phase {
+            1 => engine
+                .edit_region(
+                    destination,
+                    RegionEdit {
+                        files_to_remove: sample_metas.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            2 => drop(sample_reader.take()),
+            3 => drop(index_reader.take()),
+            _ => {}
+        }
+        let refs = engine
+            .get_snapshot_of_file_refs(
+                [owner],
+                HashMap::from([(owner, HashSet::from([destination]))]),
+            )
+            .await
+            .unwrap();
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(owner, None)]),
+            engine.mito_config().gc.clone(),
+            refs,
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        worker.run().await.unwrap();
+        let expected = match phase {
+            0 => [true, true, true],
+            1 => [true, false, true], // Series coverage does not own the unpinned samples.
+            2 => [false, false, true],
+            _ => [false, false, false],
+        };
+        for (paths, exists) in inventories.iter().zip(expected) {
+            for path in paths {
+                assert_eq!(
+                    layer.object_store().exists(path).await.unwrap(),
+                    exists,
+                    "phase {phase}: {path}"
+                );
+            }
+        }
+        if phase == 0 {
+            let stream = engine
+                .scan_to_stream(
+                    destination,
+                    ScanRequest {
+                        memtable_min_sequence: Some(0),
+                        memtable_max_sequence: Some(1),
+                        exact_sequence_range: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let batches = RecordBatches::try_collect(stream).await.unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                2
+            );
+        }
+        if let Some(reader) = &sample_reader {
+            assert!(
+                reader
+                    .read(Default::default())
+                    .unwrap()
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        if let Some(reader) = &index_reader {
+            assert!(
+                reader
+                    .read(crate::series_index::format::SeriesReadRequest {
+                        projection: reader
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|field| field.name().clone())
+                            .collect(),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+    engine.stop().await.unwrap();
 }

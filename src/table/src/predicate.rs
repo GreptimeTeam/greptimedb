@@ -631,11 +631,7 @@ fn extract_from_binary_expr(
             let (ts, reverse) = get_timestamp_filter(ts_col_name, left, right)?;
             if reverse {
                 // [lit] < ts_col
-                let ts_val = ts.convert_to(ts_col_unit)?.value();
-                Some(TimestampRange::from_start(Timestamp::new(
-                    ts_val + 1,
-                    ts_col_unit,
-                )))
+                strictly_after(ts, ts_col_unit)
             } else {
                 // ts_col < [lit]
                 ts.convert_to_ceil(ts_col_unit)
@@ -662,11 +658,7 @@ fn extract_from_binary_expr(
                     .map(|t| TimestampRange::until_end(t, false))
             } else {
                 // ts_col > [lit]
-                let ts_val = ts.convert_to(ts_col_unit)?.value();
-                Some(TimestampRange::from_start(Timestamp::new(
-                    ts_val + 1,
-                    ts_col_unit,
-                )))
+                strictly_after(ts, ts_col_unit)
             }
         }
         Operator::GtEq => {
@@ -797,6 +789,16 @@ fn date_bin_range(
     }
 }
 
+/// Returns the timestamps after `ts` in `unit`. The range is empty when `ts`
+/// is the largest representable timestamp, rather than wrapping around.
+fn strictly_after(ts: Timestamp, unit: TimeUnit) -> Option<TimestampRange> {
+    let ts_val = ts.convert_to(unit)?.value();
+    Some(match ts_val.checked_add(1) {
+        Some(next) => TimestampRange::from_start(Timestamp::new(next, unit)),
+        None => TimestampRange::empty(),
+    })
+}
+
 fn get_timestamp_filter(ts_col_name: &str, left: &Expr, right: &Expr) -> Option<(Timestamp, bool)> {
     let (col, lit, reverse) = match (left, right) {
         (Expr::Column(column), Expr::Literal(scalar, _)) => (column, scalar, false),
@@ -894,6 +896,14 @@ fn extract_from_in_list_expr(
 
     if list.is_empty() {
         return Some(TimestampRange::empty());
+    }
+    // A list with any non-literal item (e.g. `ts IN (1, 2, 3, 4, other_ts)`) makes the
+    // literal-only envelope unsound: the non-literal item may match any timestamp, so a
+    // range built from the literals alone can be narrower than the filter's satisfying set
+    // and the scan would prune rows that satisfy the predicate. `InList` survives above
+    // DataFusion's inline threshold, so abandon the whole `IN` instead of narrowing.
+    if !list.iter().all(|expr| matches!(expr, Expr::Literal(_, _))) {
+        return None;
     }
     let mut init_range = TimestampRange::empty();
     for expr in list {
@@ -1177,6 +1187,31 @@ mod tests {
             col("ts").gt(lit(ScalarValue::TimestampSecond(Some(1), None))),
             TimestampRange::from_start(Timestamp::new_millisecond(1001)),
         );
+
+        // No timestamp is after the maximum, in either operand order. The
+        // successor must not wrap around to the minimum.
+        let max = || lit(ScalarValue::TimestampMillisecond(Some(i64::MAX), None));
+        for expr in [col("ts").gt(max()), max().lt(col("ts"))] {
+            let range = build_time_range_predicate("ts", TimeUnit::Millisecond, &[expr]);
+            assert!(range.is_empty(), "{range:?}");
+        }
+        for (literal, successor) in [
+            (
+                ScalarValue::TimestampMillisecond(Some(i64::MIN), None),
+                i64::MIN + 1,
+            ),
+            (ScalarValue::TimestampMicrosecond(Some(-1001), None), -1),
+            (ScalarValue::TimestampMicrosecond(Some(-1), None), 0),
+            (ScalarValue::TimestampSecond(Some(0), None), 1),
+        ] {
+            let literal = lit(literal);
+            for expr in [col("ts").gt(literal.clone()), literal.lt(col("ts"))] {
+                check_build_predicate(
+                    expr,
+                    TimestampRange::from_start(Timestamp::new_millisecond(successor)),
+                );
+            }
+        }
     }
 
     #[test]
@@ -1293,6 +1328,44 @@ mod tests {
         check_build_predicate(
             col("ts").lt_eq(lit(ScalarValue::TimestampSecond(Some(1), None))),
             TimestampRange::until_end(Timestamp::new_millisecond(1000), true),
+        );
+    }
+
+    #[test]
+    fn test_in_list_with_non_literal_item_is_not_extracted() {
+        // `ts IN (10ms, v)`: the non-literal item can match any timestamp, so the whole
+        // list must be abandoned instead of being narrowed to the literal's range.
+        check_build_predicate(
+            col("ts").in_list(
+                vec![
+                    lit(ScalarValue::TimestampMillisecond(Some(10), None)),
+                    col("v"),
+                ],
+                false,
+            ),
+            TimestampRange::min_to_max(),
+        );
+
+        // A lone non-literal item is just as unsound.
+        check_build_predicate(
+            col("ts").in_list(vec![col("v")], false),
+            TimestampRange::min_to_max(),
+        );
+
+        // All-literal lists still extract the envelope covering every listed value.
+        check_build_predicate(
+            col("ts").in_list(
+                vec![
+                    lit(ScalarValue::TimestampMillisecond(Some(10), None)),
+                    lit(ScalarValue::TimestampMillisecond(Some(20), None)),
+                ],
+                false,
+            ),
+            TimestampRange::new(
+                Timestamp::new_millisecond(10),
+                Timestamp::new_millisecond(21),
+            )
+            .unwrap(),
         );
     }
 

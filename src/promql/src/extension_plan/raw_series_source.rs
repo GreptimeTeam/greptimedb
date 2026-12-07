@@ -67,6 +67,7 @@ use table::table::scan::SeriesScanExec;
 use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesChunk, SeriesExecutionPlan,
 };
+use crate::extension_plan::series_repartition::{SeriesRepartitionExec, SeriesRouting};
 use crate::source::materialize_raw_labels;
 
 /// The ordering every frame of this node declares.
@@ -86,6 +87,14 @@ pub struct RawSeriesSource {
     tags: Vec<String>,
     /// The field columns each frame carries, in the order the tree reading them was compiled with.
     fields: Vec<String>,
+    /// Whether stored series that share a label set are answered as one series; see
+    /// [`Self::with_label_set_merge`].
+    ///
+    /// Not part of the wire binding. A distributed planner hands regions the source without it
+    /// ([`Self::for_regions`]) and merges above its merge scan, where every region's answer
+    /// arrives; standalone passes the logical plan to the region without serializing it, so the
+    /// flag would otherwise reach the region too.
+    merges_label_sets: bool,
     input: LogicalPlan,
     schema: DFSchemaRef,
 }
@@ -106,9 +115,54 @@ impl RawSeriesSource {
             metric_name,
             tags,
             fields,
+            merges_label_sets: false,
             input,
             schema,
         })
+    }
+
+    /// Answers every stored series that shares a label set as one series, samples chained by
+    /// timestamp, for a table whose storage keys carry identity its labels do not. A metric-engine
+    /// physical table is that table: each logical table keys its series by `__table_id` and
+    /// `__tsid`, so two logical tables with equal labels store two series Prometheus would see as
+    /// one.
+    pub fn with_label_set_merge(mut self) -> Self {
+        self.merges_label_sets = true;
+        self
+    }
+
+    pub fn merges_label_sets(&self) -> bool {
+        self.merges_label_sets
+    }
+
+    /// This source as a region runs it: the region answers its own stored series, and the label-set
+    /// merge stays with the planner above the regions.
+    pub fn for_regions(&self) -> Self {
+        Self {
+            metric_name: Arc::clone(&self.metric_name),
+            tags: self.tags.clone(),
+            fields: self.fields.clone(),
+            merges_label_sets: false,
+            input: self.input.clone(),
+            schema: Arc::clone(&self.schema),
+        }
+    }
+
+    /// `frames` - the physical plan delivering this source's frames from every region it reads -
+    /// with the label-set merge this source asks for above it.
+    pub fn merged_by_label_set(
+        &self,
+        frames: Arc<dyn ExecutionPlan>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if !self.merges_label_sets {
+            return Ok(frames);
+        }
+        let outputs = frames.properties().partitioning.partition_count().max(1);
+        Ok(Arc::new(SeriesRepartitionExec::try_new_with_routing(
+            frames,
+            outputs,
+            SeriesRouting::RawLabelSet,
+        )?))
     }
 
     pub fn metric_name(&self) -> &str {
@@ -195,8 +249,18 @@ fn frame_schema(fields: &[String]) -> DataFusionResult<SchemaRef> {
 impl PartialOrd for RawSeriesSource {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         // The schema is derived from the fields, so it adds nothing to the order.
-        (&self.metric_name, &self.tags, &self.fields)
-            .partial_cmp(&(&other.metric_name, &other.tags, &other.fields))
+        (
+            &self.metric_name,
+            &self.tags,
+            &self.fields,
+            self.merges_label_sets,
+        )
+            .partial_cmp(&(
+                &other.metric_name,
+                &other.tags,
+                &other.fields,
+                other.merges_label_sets,
+            ))
             .and_then(|ordering| match ordering {
                 std::cmp::Ordering::Equal => self.input.partial_cmp(&other.input),
                 ordering => Some(ordering),
@@ -228,7 +292,11 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
             self.metric_name,
             self.tags.join(", "),
             self.fields.join(", ")
-        )
+        )?;
+        if self.merges_label_sets {
+            write!(f, ", identity=label_set")?;
+        }
+        Ok(())
     }
 
     fn with_exprs_and_inputs(
@@ -245,6 +313,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
             metric_name: Arc::clone(&self.metric_name),
             tags: self.tags.clone(),
             fields: self.fields.clone(),
+            merges_label_sets: self.merges_label_sets,
             input: inputs.swap_remove(0),
             schema: Arc::clone(&self.schema),
         })
@@ -315,18 +384,39 @@ impl RawSeriesStream for DeclaredSeries {
 /// That rule wraps the scan and rebuilds this node over the wrapper, which forwards each partition
 /// unchanged, so the scan's partition-per-identity guarantee still holds behind it.
 fn is_series_scan(plan: &dyn ExecutionPlan) -> bool {
+    series_scan(plan).is_some()
+}
+
+fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
     match plan.downcast_ref::<CooperativeExec>() {
-        Some(cooperative) => is_series_scan(cooperative.input().as_ref()),
-        None => plan.downcast_ref::<SeriesScanExec>().is_some(),
+        Some(cooperative) => series_scan(cooperative.input().as_ref()),
+        None => plan.downcast_ref::<SeriesScanExec>(),
     }
+}
+
+pub(super) fn typed_scan_chunks(
+    plan: &dyn ExecutionPlan,
+    partition: usize,
+    context: &TaskContext,
+) -> DataFusionResult<Option<SendableSeriesStream>> {
+    let Some(scan) = series_scan(plan) else {
+        return Ok(None);
+    };
+    let Some(raw) = scan.execute_raw_series(partition, context)? else {
+        return Ok(None);
+    };
+    let raw =
+        materialize_raw_labels(raw).map_err(|error| DataFusionError::External(Box::new(error)))?;
+    Ok(Some(
+        raw.map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
+            .boxed(),
+    ))
 }
 
 /// The physical node: the region's raw-series leaf, re-labelling each scan partition in place.
 ///
-/// It decodes the scan's frames once. A consumer behind a boundary reads the frames it publishes; a
-/// consumer in this process asks for the chunks instead
-/// ([`SeriesExecutionPlan::execute_series`]),
-/// which is that same decode without the encode on the way out.
+/// Local consumers can hand over the scan's validated chunks directly. Frame inputs are decoded
+/// when the child requires frame execution.
 #[derive(Debug)]
 pub struct RawSeriesSourceExec {
     input: Arc<dyn ExecutionPlan>,
@@ -573,17 +663,16 @@ impl SeriesExecutionPlan for RawSeriesSourceExec {
         self
     }
 
-    /// The child's frames decoded once, named by their complete labels, and handed over as the
-    /// chunks they are.
-    ///
-    /// [`ExecutionPlan::execute`] packs exactly this stream when its consumer reads frames, so the two
-    /// entry points cannot decode differently: there is one decode, and the in-process one skips
-    /// only the encode at the end of it.
+    /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
+    /// materialization after decoding.
     fn execute_series(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableSeriesStream> {
+        if let Some(chunks) = typed_scan_chunks(self.input.as_ref(), partition, &context)? {
+            return Ok(chunks);
+        }
         let frames = self.child_frames(partition, context)?;
         let raw = unpack_raw_series(frames, Some(Arc::clone(&self.series_schema)))?;
         let relabelled = materialize_raw_labels(raw)
@@ -612,7 +701,7 @@ pub(crate) mod tests {
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
     use datafusion::prelude::SessionContext;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::prelude::Value;
@@ -1294,6 +1383,31 @@ pub(crate) mod tests {
             published,
             "forwarding re-declares a batch, it never rewrites one"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cooperative_scan_hands_over_the_original_timestamp_buffer() {
+        let input = series_chunk("a", &[1000, 2000], true);
+        let timestamps = input.time.as_buffer().clone();
+        let scan = per_series_scan_with(1, vec![input], true, SeriesOrdering::KeyThenTime);
+        let root = raw_source(Arc::new(CooperativeExec::new(Arc::clone(&scan))));
+        let raw_source = root.downcast_ref::<RawSeriesSourceExec>().unwrap();
+        let mut chunks = raw_source
+            .execute_series(0, SessionContext::new().task_ctx())
+            .unwrap();
+
+        let first = chunks.next().await.unwrap().unwrap();
+        let SeriesChunk::Raw(raw) = first.chunk() else {
+            panic!("expected raw series");
+        };
+        assert_eq!(raw.time.as_buffer().as_ptr(), timestamps.as_ptr());
+        assert_eq!(raw.time.as_buffer(), &timestamps);
+        assert!(raw.is_last);
+        assert!(chunks.next().await.is_none());
+        let metrics = scan.metrics().unwrap();
+        assert!(metrics.iter().any(|metric| {
+            matches!(metric.value(), MetricValue::OutputBytes(bytes) if bytes.value() > 0)
+        }));
     }
 
     /// A child whose frame is this node's own is still decoded when nothing vouches for it.
