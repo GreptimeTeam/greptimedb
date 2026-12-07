@@ -33,7 +33,6 @@ use crate::error::Result;
 /// renamed does not exist. The `renames` parameter is a `Vector` with elements
 /// in the form of `(old_name, new_name)`.
 pub fn rename_logical_plan_columns(
-    _enable_ident_normalization: bool,
     plan: LogicalPlan,
     renames: Vec<(&str, &str)>,
 ) -> DatafusionResult<LogicalPlan> {
@@ -174,8 +173,7 @@ mod tests {
     #[test]
     fn test_rename_logical_plan_columns() {
         let plan = mock_plan();
-        let new_plan =
-            rename_logical_plan_columns(true, plan, vec![("id", "a"), ("name", "b")]).unwrap();
+        let new_plan = rename_logical_plan_columns(plan, vec![("id", "a"), ("name", "b")]).unwrap();
 
         assert_eq!(
             r#"
@@ -203,8 +201,7 @@ Projection: person.id AS a, person.name AS b
             .unwrap();
 
         let new_plan =
-            rename_logical_plan_columns(true, plan, vec![("Tag", "upper"), ("tag", "lower")])
-                .unwrap();
+            rename_logical_plan_columns(plan, vec![("Tag", "upper"), ("tag", "lower")]).unwrap();
 
         assert_eq!(
             r#"

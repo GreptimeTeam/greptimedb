@@ -20,8 +20,7 @@ use datafusion::execution::SessionState;
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
 use datafusion_expr::utils::{conjunction, disjunction};
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, col, ident, lit,
-    not,
+    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, ident, lit, not,
 };
 use datatypes::schema::Schema;
 use log_query::{AggFunc, BinaryOperator, EqualValue, LogExpr, LogQuery, TimeFilter};
@@ -89,7 +88,7 @@ impl LogQueryPlanner {
 
         // Apply projections
         if !query.columns.is_empty() {
-            let projected_columns = query.columns.iter().map(col).collect::<Vec<_>>();
+            let projected_columns = query.columns.iter().map(ident).collect::<Vec<_>>();
             plan_builder = plan_builder
                 .project(projected_columns)
                 .context(DataFusionPlanningSnafu)?;
@@ -348,7 +347,7 @@ impl LogQueryPlanner {
     /// Converts a LogExpr to a DataFusion Expr, handling all expression types.
     fn log_expr_to_df_expr(&self, expr: &LogExpr, schema: &DFSchema) -> Result<Expr> {
         match expr {
-            LogExpr::NamedIdent(name) => Ok(col(name)),
+            LogExpr::NamedIdent(name) => Ok(ident(name)),
             LogExpr::PositionalIdent(index) => Ok(ident(schema.field(*index).name())),
             LogExpr::Literal(literal) => Ok(lit(ScalarValue::Utf8(Some(literal.clone())))),
             LogExpr::BinaryOp { left, op, right } => {
@@ -564,6 +563,7 @@ mod tests {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::SessionContext;
     use datafusion_common::Column;
+    use datafusion_expr::col;
     use datafusion_expr::utils::expr_to_columns;
     use datatypes::arrow::array::{Array, ArrayRef, StringArray};
     use datatypes::arrow::record_batch::RecordBatch;
@@ -698,7 +698,6 @@ mod tests {
             false,
             QueryContext::arc(),
             DummyDecoder::arc(),
-            false,
         )
     }
 
@@ -835,6 +834,65 @@ mod tests {
                 "end={end:?}"
             );
         }
+    }
+
+    /// A named column is a stored name, in a projection as in a filter: `Tag` and `tag` are two
+    /// different columns.
+    #[tokio::test]
+    async fn test_named_column_binds_the_stored_name() {
+        let table_provider = build_test_table_provider_with_schema(
+            &[("public".to_string(), "test_table".to_string())],
+            Arc::new(Schema::new(vec![
+                ColumnSchema::new(
+                    "timestamp".to_string(),
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new("tag".to_string(), ConcreteDataType::string_datatype(), true),
+                ColumnSchema::new("Tag".to_string(), ConcreteDataType::string_datatype(), true),
+            ])),
+        )
+        .await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let log_query = LogQuery {
+            table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
+            time_filter: TimeFilter {
+                start: Some("2021-01-01T00:00:00Z".to_string()),
+                end: None,
+                span: None,
+            },
+            filters: Filters::Single(ColumnFilters {
+                expr: Box::new(LogExpr::NamedIdent("Tag".to_string())),
+                filters: vec![ContentFilter::Equal(EqualValue::String("keep".to_string()))],
+            }),
+            limit: Limit {
+                skip: None,
+                fetch: None,
+            },
+            context: Context::None,
+            columns: vec!["Tag".to_string()],
+            exprs: vec![],
+        };
+
+        let plan = planner.query_to_plan(log_query).await.unwrap();
+
+        assert_eq!(plan.schema().field(0).name(), "Tag");
+        let plan = plan.to_string();
+        assert!(
+            plan.contains(r#"greptime.public.test_table.Tag = Utf8("keep")"#),
+            "the filter names `Tag`: {plan}"
+        );
+        assert!(
+            plan.contains("Projection: greptime.public.test_table.Tag\n"),
+            "the projection names `Tag`: {plan}"
+        );
+        assert!(
+            !plan.contains("test_table.tag"),
+            "nothing binds the lowercase sibling: {plan}"
+        );
     }
 
     /// A positional filter names the field at that position, not the field its text resolves to as

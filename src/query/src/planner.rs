@@ -593,10 +593,6 @@ impl DfLogicalPlanner {
                 scheduled_state.clone(),
                 &query_ctx,
             )?),
-            scheduled_state
-                .config_options()
-                .sql_parser
-                .enable_ident_normalization,
         );
 
         let context_provider = DfContextProviderAdapter::try_new(
@@ -722,10 +718,6 @@ impl DfLogicalPlanner {
                 self.engine_state.disallow_cross_catalog_query(),
                 query_ctx.clone(),
                 plan_decoder.clone(),
-                scheduled_state
-                    .config_options()
-                    .sql_parser
-                    .enable_ident_normalization,
             )
         };
         let native_requested = native_route_allowed && native_promql;
@@ -1169,7 +1161,6 @@ impl LogicalPlanner for DfLogicalPlanner {
             self.engine_state.disallow_cross_catalog_query(),
             query_ctx,
             plan_decoder,
-            state.config_options().sql_parser.enable_ident_normalization,
         );
 
         let mut planner = LogQueryPlanner::new(table_provider, state);

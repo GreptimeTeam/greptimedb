@@ -1352,7 +1352,6 @@ mod test {
                                 false,
                                 QueryContext::arc(),
                                 DummyDecoder::arc(),
-                                false,
                             )
                         };
                         // Construct the plans of 400 branches joined by `UNION ALL` directly
