@@ -1243,7 +1243,7 @@ fn every_aggregate_folds_a_series_whole_and_as_its_runs() {
     let schema = schema_with_grid_len(&["a", "b"], 256);
     // Every row holds a value in at least one field. The positions straddle the 64-point block
     // edges, leave whole blocks empty, and repeat non-finite and signed-zero values.
-    let inputs: [(&str, &[Sample]); 2] = [
+    let inputs: [(&str, &[Sample]); 3] = [
         (
             "h1",
             &[
@@ -1266,6 +1266,17 @@ fn every_aggregate_folds_a_series_whole_and_as_its_runs() {
                 (64, None, Some(11.0)),
                 (128, Some(12.0), Some(-0.0)),
                 (129, Some(13.0), Some(0.0)),
+            ],
+        ),
+        (
+            "h3",
+            &[
+                (62, Some(-0.0), Some(3.0)),
+                (63, Some(4.0), Some(f64::NEG_INFINITY)),
+                (64, Some(5.0), Some(f64::NAN)),
+                (65, Some(f64::INFINITY), Some(5.0)),
+                (128, Some(6.0), Some(7.0)),
+                (255, Some(8.0), Some(8.0)),
             ],
         ),
     ];
