@@ -64,9 +64,11 @@ Mito2 data region. Queries against a physical region pass straight through.
 - **Physical column rules** (`engine/alter/`): ordinary metric fields stay on
   logical tables; shared physical field adds are only for the native histogram
   Struct field.
-- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names no source
-  and so takes no WAL tail, which is why `flush_region` (`engine/flush.rs`) flushes the metadata
-  region in full on a downgrade. Change the two together.
+- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names the source;
+  where the manifest is published conditionally (object store WAL with write leases), a
+  metadata-path region replays the source's tail before it is writable (see mito2), and a source WAL
+  range that cannot be read blocks that catchup. `flush_region` (`engine/flush.rs`) flushes the
+  metadata region in full on a downgrade. Change the two together.
 
 ## Testing
 
