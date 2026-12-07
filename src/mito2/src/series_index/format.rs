@@ -73,8 +73,62 @@ pub(crate) struct SamplesReadRequest {
     /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
     /// from these keys, so the selection cannot disagree with itself.
     pub(crate) keys: Option<Arc<BTreeSet<ExactSeriesKey>>>,
+    /// Inclusive timestamp spans where multiple inputs may contain versions of one sample.
+    /// Absent when the complete set of inputs or their timestamp bounds is unknown.
+    pub(crate) sequence_ties: Option<Arc<SequenceTieRanges>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+}
+
+/// Non-overlapping, ordered spans where at least two input ranges overlap, in the
+/// stored timestamp unit. The raw LastRow merge compares sequences only on timestamp ties.
+#[derive(Debug)]
+pub(crate) struct SequenceTieRanges {
+    overlaps: Vec<(i64, i64)>,
+}
+
+impl SequenceTieRanges {
+    pub(crate) fn try_from_sources(
+        ranges: impl IntoIterator<Item = Option<(i64, i64)>>,
+    ) -> Option<Self> {
+        let mut events = Vec::new();
+        for range in ranges {
+            let (start, end) = range?;
+            if start > end {
+                return None;
+            }
+            // Starts sort ahead of ends at the same timestamp: both bounds are inclusive.
+            events.push((start, false));
+            events.push((end, true));
+        }
+        events.sort_unstable();
+        let mut overlaps = Vec::new();
+        let mut active = 0usize;
+        let mut overlap_start = 0;
+        for (timestamp, closes) in events {
+            if closes {
+                if active == 2 {
+                    overlaps.push((overlap_start, timestamp));
+                }
+                active -= 1;
+            } else {
+                active += 1;
+                if active == 2 {
+                    overlap_start = timestamp;
+                }
+            }
+        }
+        Some(Self { overlaps })
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.overlaps.capacity() * std::mem::size_of::<(i64, i64)>()
+    }
+
+    pub(crate) fn may_tie(&self, start: i64, end: i64) -> bool {
+        let index = self.overlaps.partition_point(|range| range.1 < start);
+        self.overlaps.get(index).is_some_and(|range| range.0 <= end)
+    }
 }
 
 /// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
@@ -203,6 +257,26 @@ fn invalid(reason: impl Into<String>) -> crate::error::Error {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sequence_tie_ranges_keep_closed_bounds_and_require_known_sources() {
+        let ties = super::SequenceTieRanges::try_from_sources([
+            Some((i64::MIN, -2)),
+            Some((-5, 8)),
+            Some((-2, -2)),
+            Some((9, 10)),
+            Some((11, i64::MAX)),
+            Some((i64::MAX, i64::MAX)),
+        ])
+        .unwrap();
+        assert!(ties.may_tie(-10, -5));
+        assert!(ties.may_tie(-2, -2));
+        assert!(ties.may_tie(i64::MAX, i64::MAX));
+        assert!(!ties.may_tie(i64::MIN, -6));
+        assert!(!ties.may_tie(-1, i64::MAX - 1));
+        assert!(super::SequenceTieRanges::try_from_sources([Some((0, 1)), None]).is_none());
+        assert!(super::SequenceTieRanges::try_from_sources([Some((2, 1))]).is_none());
+    }
     use datatypes::arrow::datatypes::{DataType, Schema};
     use datatypes::prelude::DataType as _;
     use store_api::codec::PrimaryKeyEncoding;

@@ -68,7 +68,7 @@ use crate::read::stream::ScanBatch;
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
-    SeriesReadRequest,
+    SequenceTieRanges, SeriesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -270,6 +270,7 @@ pub(crate) struct ColumnarPreparedSource {
     sample_partition: Option<Arc<SamplePartitionFilter>>,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
+    sequence_ties: Option<Arc<SequenceTieRanges>>,
     metrics: PartitionMetrics,
     scan_pool: Arc<dyn MemoryPool>,
     // Readers retain this reservation with the candidate set.
@@ -280,6 +281,7 @@ pub(crate) struct PreparedSamplesSource {
     reader: Arc<dyn SamplesFormatReader>,
     // The SST reader clips the requested bounds before yielding rows.
     clips_time_range: bool,
+    file_time_range: Option<FileTimeRange>,
 }
 
 /// Only Narthex index readers carry a coverage window. A failed index read can
@@ -688,6 +690,21 @@ impl ColumnarPreparedSource {
         let mut candidates: Vec<_> = candidates.into_values().collect();
         candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
+        let sequence_ties =
+            if !batch_output && input.snapshot_sequence.is_none() && input.sequence_range.is_none()
+            {
+                let unit = metadata.time_index_type().unit();
+                SequenceTieRanges::try_from_sources(samples.iter().map(|source| {
+                    let (first, last) = source.file_time_range?;
+                    Some((
+                        first.convert_to_ceil(unit)?.value(),
+                        last.convert_to(unit)?.value(),
+                    ))
+                }))
+                .map(Arc::new)
+            } else {
+                None
+            };
         Ok(Self {
             context,
             labels,
@@ -698,6 +715,7 @@ impl ColumnarPreparedSource {
             sample_partition: sample_partition.map(Arc::new),
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
+            sequence_ties,
             metrics,
             scan_pool,
             reservation: Arc::new(reservation),
@@ -776,6 +794,7 @@ impl ColumnarPreparedSource {
         let sample_schema = self.sample_schema.clone();
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
+        let sequence_ties = self.sequence_ties.clone();
         let metrics = self.metrics.clone();
         let reservation = self.reservation.clone();
         let scan_pool = self.scan_pool.clone();
@@ -833,6 +852,7 @@ impl ColumnarPreparedSource {
                 let context = context.clone();
                 let reader = source.reader.clone();
                 let clips_time_range = source.clips_time_range;
+                let sequence_ties = sequence_ties.clone();
                 let sample_schema = sample_schema.clone();
                 let scan_pool = scan_pool.clone();
                 let sample_partition = sample_partition.clone();
@@ -896,16 +916,17 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
+                    let allow_float_put = time_range_applied && direct_columns.is_some();
                     let request = SamplesReadRequest {
                         projection,
                         page_batches,
                         memory_pool: Some(scan_pool.clone()),
                         keys: Some(keys),
+                        sequence_ties: if allow_float_put { sequence_ties } else { None },
                         start,
                         end,
                         ..Default::default()
                     };
-                    let allow_float_put = time_range_applied && direct_columns.is_some();
                     let mut batches = reader.read_for_merge(request, allow_float_put)?;
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {

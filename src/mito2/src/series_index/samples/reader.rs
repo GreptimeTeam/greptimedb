@@ -1356,24 +1356,34 @@ async fn read_block(
             "invalid constant sample operation",
         )?;
         if operation[0] == api::v1::OpType::Put as u8 {
-            let column = &block.columns[1];
-            let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+            let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
             let start = selected.start;
             let len = selected.len();
-            let sequence = if column.payload.encoding == 3 {
-                PutSequence::Constant(u64::from_le_bytes(
-                    sequence
-                        .try_into()
-                        .map_err(|_| invalid("invalid constant sample sequence"))?,
-                ))
+            let sequence = if request.sequence_ties.as_ref().is_some_and(|ties| {
+                !ties.may_tie(time[start] as i64, time[selected.end - 1] as i64)
+            }) {
+                *metrics
+                    .counts
+                    .entry("float_put_sequences_elided")
+                    .or_default() += 1;
+                PutSequence::Constant(0)
             } else {
-                let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
-                PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
+                let column = &block.columns[1];
+                let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+                if column.payload.encoding == 3 {
+                    PutSequence::Constant(u64::from_le_bytes(
+                        sequence
+                            .try_into()
+                            .map_err(|_| invalid("invalid constant sample sequence"))?,
+                    ))
+                } else {
+                    let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
+                    PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
+                }
             };
             let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
             let values =
                 decode_nonnull_float_column(payload, value.payload.encoding, rows, selected)?;
-            let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
             let time = ScalarBuffer::from(Buffer::from_vec(time)).slice(start, len);
             *metrics.counts.entry("float_put_blocks").or_default() += 1;
             metrics.add_elapsed("columnar_decode", decode_started.elapsed());

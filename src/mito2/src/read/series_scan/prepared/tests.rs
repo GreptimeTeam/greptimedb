@@ -479,6 +479,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         candidates: source.candidates.clone(),
         metrics: source.metrics.clone(),
         reservation: source.reservation.clone(),
+        sequence_ties: source.sequence_ties.clone(),
         samples: Arc::new(
             source
                 .samples
@@ -489,6 +490,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                         requests: requests.clone(),
                     }),
                     clips_time_range: source.clips_time_range,
+                    file_time_range: source.file_time_range,
                 })
                 .collect(),
         ),

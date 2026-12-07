@@ -788,7 +788,7 @@ async fn float_put_matches_generic_float_reads(
     #[case] per_row_sequence: bool,
     #[case] irregular_timestamps: bool,
 ) {
-    use crate::series_index::format::PutSequence;
+    use crate::series_index::format::{PutSequence, SequenceTieRanges};
 
     let store = store();
     let metadata = metadata();
@@ -833,7 +833,7 @@ async fn float_put_matches_generic_float_reads(
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let mut scalar = reader.read_for_merge(request, true).unwrap();
+    let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
     let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
         panic!("expected a float Put block");
     };
@@ -865,6 +865,43 @@ async fn float_put_matches_generic_float_reads(
         }
     }
     assert!(scalar.try_next().await.unwrap().is_none());
+
+    if per_row_sequence {
+        let last = expected.last().unwrap().2;
+        for (other_start, elided) in [(last, false), (last + 1, true)] {
+            let mut request = request.clone();
+            request.sequence_ties = Some(Arc::new(
+                SequenceTieRanges::try_from_sources([
+                    Some((rows[0].2, rows.last().unwrap().2)),
+                    Some((other_start, other_start)),
+                ])
+                .unwrap(),
+            ));
+            let mut stream = reader.read_for_merge(request, true).unwrap();
+            let Some(MergeSamples::FloatPut { block, .. }) = stream.try_next().await.unwrap()
+            else {
+                panic!("expected a float Put block");
+            };
+            assert_eq!(
+                block.time.as_ref(),
+                expected.iter().map(|row| row.2).collect::<Vec<_>>()
+            );
+            match block.sequence {
+                PutSequence::Constant(0) => assert!(elided),
+                PutSequence::PerRow(sequence) => {
+                    assert!(!elided);
+                    assert!(
+                        sequence
+                            .iter()
+                            .copied()
+                            .eq(expected.iter().map(|row| row.3))
+                    );
+                }
+                _ => panic!("unexpected sample sequence encoding"),
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }
 }
 
 #[test]
