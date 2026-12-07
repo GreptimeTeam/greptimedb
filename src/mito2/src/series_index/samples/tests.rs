@@ -35,7 +35,8 @@ use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_T
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
-    FormatWriter, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    FormatWriter, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
@@ -1079,7 +1080,12 @@ async fn equal_timestamps_cross_leaves_and_parts() {
     let reader = format.reader(store, handle).await.unwrap();
     for (start, end) in [(99, 100), (100, 101), (101, 102), (50, 101)] {
         let mut req = full_request();
-        req.keys = Some(Arc::new(BTreeSet::from([exact(&m, &["a", "b"], 7, 42)])));
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
+            &m,
+            &["a", "b"],
+            7,
+            42,
+        )])));
         req.start = Some(start);
         req.end = Some(end);
         let out = reader
@@ -1120,7 +1126,7 @@ fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -
 /// Reads the samples selected by one exact series key.
 async fn read_key(reader: &dyn SamplesFormatReader, key: ExactSeriesKey) -> Vec<Sample> {
     let mut req = full_request();
-    req.keys = Some(Arc::new(BTreeSet::from([key])));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter([key])));
     let out = reader
         .read(req)
         .unwrap()
@@ -1226,7 +1232,7 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         );
         // Selecting both owners reads both, even though they share one identifier.
         let mut req = full_request();
-        req.keys = Some(Arc::new(BTreeSet::from([
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([
             first_key.clone(),
             partner_key.clone(),
         ])));
@@ -1239,7 +1245,7 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         assert_eq!(collect_rows(&out).len(), 4);
         // Selecting one owner never reads the partner's block.
         let mut req = full_request();
-        req.keys = Some(Arc::new(BTreeSet::from([partner_key])));
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([partner_key])));
         let out = reader
             .read(req)
             .unwrap()
@@ -1425,7 +1431,7 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(Arc::new(BTreeSet::new()));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter([])));
     assert!(
         reader
             .read(req)
@@ -1562,7 +1568,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         .await
         .unwrap();
     let mut req = full_request();
-    req.keys = Some(Arc::new(BTreeSet::from([selected.clone()])));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter([selected.clone()])));
     req.start = Some(50);
     let batches = reader
         .read(req)
@@ -2697,7 +2703,7 @@ async fn exact_key_is_emitted_once_per_batch() {
     .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(Arc::new(BTreeSet::from([exact(
+    request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
         &m,
         &[label.as_str(), "z"],
         1,
@@ -2759,7 +2765,7 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
     );
     let pool = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(Arc::new(BTreeSet::from([exact(
+    request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
         &m,
         &[label.as_str(), "z"],
         1,
@@ -2908,7 +2914,12 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
         .await
         .unwrap();
         let mut request = full_request();
-        request.keys = Some(Arc::new([exact(&m, &["a", "b"], 1, id)].into()));
+        request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
+            &m,
+            &["a", "b"],
+            1,
+            id,
+        )])));
         request.start = Some(1);
         request.end = Some(3);
         let rows = reader
@@ -3521,7 +3532,9 @@ async fn ipc_pages_round_trip_with_series_spanning_parts() {
         .unwrap();
     assert_eq!(collect_rows(&batches), rows);
     let request = SamplesReadRequest {
-        keys: Some(Arc::new(BTreeSet::from([batches[0].key().clone()]))),
+        keys: Some(Arc::new(SampleKeySelection::from_iter([batches[0]
+            .key()
+            .clone()]))),
         start: Some(1023),
         end: Some(1025),
         ..full_request()

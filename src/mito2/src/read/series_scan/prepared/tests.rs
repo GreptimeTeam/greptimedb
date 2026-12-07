@@ -509,7 +509,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     {
         let requests = requests.lock().unwrap();
         assert_eq!(source.samples.len(), requests.len());
-        // Selection is exact and key-only: the reader derives its coarse bounds from it.
+        // All sample readers share the exact selection and its derived coarse keys.
         let keys = source
             .candidates
             .iter()
@@ -520,10 +520,15 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                 .keys
                 .as_ref()
                 .unwrap()
+                .keys()
                 .iter()
                 .map(|key| key.bytes().to_vec())
                 .collect::<BTreeSet<_>>();
             assert_eq!(keys, requested);
+            assert!(Arc::ptr_eq(
+                request.keys.as_ref().unwrap(),
+                requests[0].keys.as_ref().unwrap(),
+            ));
             assert_eq!(Some(1001), request.start);
             assert_eq!(Some(1601), request.end);
         }
@@ -552,7 +557,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             .lock()
             .unwrap()
             .iter()
-            .all(|r| r.keys.as_ref().unwrap().len() == 2)
+            .all(|r| r.keys.as_ref().unwrap().keys().len() == 2)
     );
     engine.stop().await.unwrap();
 }
