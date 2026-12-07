@@ -127,21 +127,9 @@ impl FileCacheInner {
             if !meta.is_file() {
                 continue;
             }
-            let Some((region_id, file_id, suffix)) = cache_file_name_fields(entry.name()) else {
+            let Some(key) = parse_index_key(entry.name()) else {
                 continue;
             };
-            if matches!(suffix, "samples" | "series") {
-                // Older preview caches stored their JSON sidecars without a part number.
-                self.local_store
-                    .delete(entry.path())
-                    .await
-                    .context(OpenDalSnafu)?;
-                continue;
-            }
-            let Some(file_type) = FileType::parse(suffix) else {
-                continue;
-            };
-            let key = IndexKey::new(region_id, file_id, file_type);
 
             let meta = self
                 .local_store
@@ -953,20 +941,16 @@ fn cache_file_path(cache_file_dir: &str, key: IndexKey) -> String {
     join_path(cache_file_dir, &key.to_string())
 }
 
-fn cache_file_name_fields(name: &str) -> Option<(RegionId, FileId, &str)> {
+/// Parses the key from a cache filename.
+fn parse_index_key(name: &str) -> Option<IndexKey> {
     let mut split = name.splitn(3, '.');
     let region_id = split.next().and_then(|s| {
         let id = s.parse::<u64>().ok()?;
         Some(RegionId::from_u64(id))
     })?;
     let file_id = split.next().and_then(|s| FileId::parse_str(s).ok())?;
-    Some((region_id, file_id, split.next()?))
-}
-
-#[cfg(test)]
-fn parse_index_key(name: &str) -> Option<IndexKey> {
-    let (region_id, file_id, suffix) = cache_file_name_fields(name)?;
-    Some(IndexKey::new(region_id, file_id, FileType::parse(suffix)?))
+    let file_type = split.next().and_then(FileType::parse)?;
+    Some(IndexKey::new(region_id, file_id, file_type))
 }
 
 #[cfg(test)]
@@ -1159,16 +1143,6 @@ mod tests {
             .unwrap();
         total_size += 4;
 
-        let obsolete = ["samples", "series"].map(|suffix| {
-            join_path(
-                FILE_DIR,
-                &format!("{}.{}.{}", region_id.as_u64(), native.file_id, suffix),
-            )
-        });
-        for path in &obsolete {
-            local_store.write(path, "sidecar").await.unwrap();
-        }
-
         // Recover the cache.
         let cache = FileCache::new(
             local_store.clone(),
@@ -1186,9 +1160,6 @@ mod tests {
         );
         cache.recover(true, None).await;
         assert!(cache.contains_key(&native));
-        for path in obsolete {
-            assert!(!local_store.exists(&path).await.unwrap());
-        }
 
         // Check size.
         cache.inner.parquet_index.run_pending_tasks().await;

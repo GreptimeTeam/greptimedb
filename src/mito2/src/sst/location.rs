@@ -211,18 +211,18 @@ mod tests {
         assert_eq!(dir, format!("table/region/{id}/"));
         {
             assert!(is_narthex_file_dir(&dir));
-            for name in ["manifest.json", "part-0.samples", "part-0.series"] {
+            for name in ["part-0.samples", "part-0.series"] {
                 let path = format!("{dir}{name}");
                 assert_eq!(parse_narthex_file_id(&path), Some(id));
             }
             assert_eq!(parse_narthex_file_id(&dir), None);
         }
         assert_eq!(
-            parse_narthex_file_id("table/region/index/manifest.json"),
+            parse_narthex_file_id("table/region/index/part-0.series"),
             None
         );
         assert_eq!(
-            parse_narthex_file_id(&format!("{dir}../manifest.json")),
+            parse_narthex_file_id(&format!("{dir}../part-0.series")),
             None
         );
         assert!(!is_narthex_file_dir("table/region/index/"));

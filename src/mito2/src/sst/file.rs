@@ -638,9 +638,7 @@ fn is_zero(version: &u8) -> bool {
 impl FileMeta {
     pub(crate) fn series_window(&self) -> Option<WindowSequence> {
         match &self.format {
-            FileFormat::NarthexSeriesIndex(meta) if meta.catalog_tail_size != 0 => {
-                Some(meta.window)
-            }
+            FileFormat::NarthexSeriesIndex(meta) => Some(meta.window),
             _ => None,
         }
     }

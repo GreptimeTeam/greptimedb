@@ -39,8 +39,7 @@ pub(crate) struct MetadataPart {
     pub(crate) part_id: u32,
 }
 
-// Published generations are immutable. A sample sidecar rebuild gets a new UUID
-// even when its source SST is unchanged.
+// Published Narthex file generations are immutable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesCatalog(FileId),
