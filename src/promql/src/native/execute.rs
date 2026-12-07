@@ -726,42 +726,38 @@ impl InstantRuntime {
         {
             return Err(series_changed());
         }
-        let closing = chunk.is_last;
-        self.held = self.held.saturating_add(raw_bytes(&chunk));
-        self.chunks.push(chunk);
-        if !closing {
+        if !chunk.is_last {
+            self.held = self.held.saturating_add(raw_bytes(&chunk));
+            self.chunks.push(chunk);
             return Ok(None);
         }
-        self.gather().map(Some)
-    }
-
-    /// Selects the instants of the buffered series and frees the buffer.
-    fn gather(&mut self) -> Result<EvaluatedChunk> {
-        let chunk = self.select()?;
-        self.chunks.clear();
-        self.chunks.shrink_to_fit();
+        if self.chunks.is_empty() {
+            return self.select(std::slice::from_ref(&chunk)).map(Some);
+        }
+        let mut chunks = std::mem::take(&mut self.chunks);
+        chunks.push(chunk);
         self.held = 0;
-        Ok(chunk)
+        self.select(&chunks).map(Some)
     }
 
-    /// The last sample at or before each grid point of the buffered series, as one chunk.
-    fn select(&mut self) -> Result<EvaluatedChunk> {
-        let Some(first) = self.chunks.first() else {
+    /// The last sample at or before each grid point of the complete series, as one chunk.
+    fn select(&mut self, chunks: &[RawSeriesChunk]) -> Result<EvaluatedChunk> {
+        let Some(first) = chunks.first() else {
             return Err(DataFusionError::Execution(
                 "the instant selection holds no series to select".to_string(),
             ));
         };
         let metric = first.metric.clone().ok_or_else(no_labels)?;
         let field_count = self.schema.fields.len();
-        let (ticks, fields) = if let [chunk] = self.chunks.as_slice()
+        let (owned_ticks, owned_fields);
+        let (ticks, fields) = if let [chunk] = chunks
             && chunk.fields.len() == field_count
         {
-            (chunk.time.clone(), chunk.fields.clone())
+            (&chunk.time, &chunk.fields)
         } else {
-            (
-                buffered_time(&self.chunks)?,
-                buffered_fields(&self.chunks, field_count)?,
-            )
+            owned_ticks = buffered_time(chunks)?;
+            owned_fields = buffered_fields(chunks, field_count)?;
+            (&owned_ticks, &owned_fields)
         };
         // The selection compares window times, and `timestamp()` reports payloads; on a millisecond
         // input both are the stored ticks.
@@ -787,13 +783,14 @@ impl InstantRuntime {
         };
         // Matrix rows follow `SeriesNormalize`, which drops a row stale in any field; every other
         // selection follows `InstantManipulate`, which reads the marker from the first field only.
-        let staleness = if self.selection.value == InstantValue::MatrixRows {
-            fields.clone()
+        let first_field;
+        let staleness = if self.selection.value != InstantValue::MatrixRows
+            && let [first, _, ..] = fields.as_slice()
+        {
+            first_field = SeriesFields::one(first.clone());
+            &first_field
         } else {
             fields
-                .get(0)
-                .cloned()
-                .map_or_else(|| fields.clone(), SeriesFields::one)
         };
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
@@ -827,7 +824,7 @@ impl InstantRuntime {
             };
             let Some(index) = select_instant_at(
                 window_time,
-                &staleness,
+                staleness,
                 selection_at,
                 selection_lookback,
                 selection_offset,
@@ -848,7 +845,7 @@ impl InstantRuntime {
                     .timestamps()
                     .map_err(crate::grid_series::external)?
                     .to_vec();
-                return self.project(&metric, time, &fields, &indices, &timestamps);
+                return self.project(&metric, time, fields, &indices, &timestamps);
             }
             self.output.begin_series();
             let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -878,7 +875,7 @@ impl InstantRuntime {
         }
         let (mut indices, mut timestamps) = select_instants(
             window_time,
-            &staleness,
+            staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
@@ -893,7 +890,7 @@ impl InstantRuntime {
                 .unzip();
         }
         if !self.selection.value.reports_samples() {
-            return self.project(&metric, time, &fields, &indices, &timestamps);
+            return self.project(&metric, time, fields, &indices, &timestamps);
         }
         if let [field] = fields.as_slice()
             && let Some(DenseSamplesRef::Float(values)) = field.dense()
