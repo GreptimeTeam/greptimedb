@@ -17,7 +17,7 @@ SHOW CREATE FLOW pending_with_defer;
 | Flow               | Create Flow                                      |
 +--------------------+--------------------------------------------------+
 | pending_with_defer | CREATE FLOW IF NOT EXISTS pending_with_defer     |
-|                    | SINK TO public.pending_sink                      |
+|                    | SINK TO "public"."pending_sink"                  |
 |                    | WITH (defer_on_missing_source = 'true')          |
 |                    | AS SELECT val FROM pending_source WHERE val > 10 |
 +--------------------+--------------------------------------------------+
@@ -35,8 +35,8 @@ WHERE flow_name = 'pending_with_defer';
 +--------------------------------------------------+------------------+--------------------+--------------+------------------+----------------------+
 | flow_definition                                  | source_table_ids | source_table_names | flownode_ids | has_defer_option | has_flow_type_option |
 +--------------------------------------------------+------------------+--------------------+--------------+------------------+----------------------+
-| CREATE FLOW IF NOT EXISTS pending_with_defer     | []               |                    | {}           | true             | true                 |
-| SINK TO public.pending_sink                      |                  |                    |              |                  |                      |
+| CREATE FLOW IF NOT EXISTS "pending_with_defer"   | []               |                    | {}           | true             | true                 |
+| SINK TO "public"."pending_sink"                  |                  |                    |              |                  |                      |
 | WITH (defer_on_missing_source = 'true')          |                  |                    |              |                  |                      |
 | AS SELECT val FROM pending_source WHERE val > 10 |                  |                    |              |                  |                      |
 +--------------------------------------------------+------------------+--------------------+--------------+------------------+----------------------+

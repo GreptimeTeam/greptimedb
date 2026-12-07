@@ -26,7 +26,7 @@ SHOW CREATE FLOW eval_offset_phase_flow;
 | Flow                   | Create Flow                                                                                                            |
 +------------------------+------------------------------------------------------------------------------------------------------------------------+
 | eval_offset_phase_flow | CREATE FLOW IF NOT EXISTS eval_offset_phase_flow                                                                       |
-|                        | SINK TO public.eval_offset_phase_sink                                                                                  |
+|                        | SINK TO "public"."eval_offset_phase_sink"                                                                              |
 |                        | EVAL INTERVAL '2 s'                                                                                                    |
 |                        | EVAL OFFSET '1 s'                                                                                                      |
 |                        | AS SELECT date_trunc('second', now()) AS ts, count(v) AS c FROM eval_offset_input GROUP BY date_trunc('second', now()) |
@@ -37,8 +37,8 @@ SELECT flow_definition FROM information_schema.flows WHERE flow_name = 'eval_off
 +------------------------------------------------------------------------------------------------------------------------+
 | flow_definition                                                                                                        |
 +------------------------------------------------------------------------------------------------------------------------+
-| CREATE FLOW IF NOT EXISTS eval_offset_phase_flow                                                                       |
-| SINK TO public.eval_offset_phase_sink                                                                                  |
+| CREATE FLOW IF NOT EXISTS "eval_offset_phase_flow"                                                                     |
+| SINK TO "public"."eval_offset_phase_sink"                                                                              |
 | EVAL INTERVAL '2 s'                                                                                                    |
 | EVAL OFFSET '1 s'                                                                                                      |
 | AS SELECT date_trunc('second', now()) AS ts, count(v) AS c FROM eval_offset_input GROUP BY date_trunc('second', now()) |

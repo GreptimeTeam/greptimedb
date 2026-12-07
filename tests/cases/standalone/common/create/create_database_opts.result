@@ -27,14 +27,14 @@ SHOW FULL DATABASES;
 
 SHOW CREATE DATABASE mydb;
 
-+----------+------------------------------------+
-| Database | Create Database                    |
-+----------+------------------------------------+
-| mydb     | CREATE DATABASE IF NOT EXISTS mydb |
-|          | WITH(                              |
-|          |   ttl = '1h'                       |
-|          | )                                  |
-+----------+------------------------------------+
++----------+--------------------------------------+
+| Database | Create Database                      |
++----------+--------------------------------------+
+| mydb     | CREATE DATABASE IF NOT EXISTS "mydb" |
+|          | WITH(                                |
+|          |   ttl = '1h'                         |
+|          | )                                    |
++----------+--------------------------------------+
 
 USE mydb;
 
@@ -190,11 +190,11 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE test_compaction_opt;
 
-+---------------------+---------------------------------------------------+
-| Database            | Create Database                                   |
-+---------------------+---------------------------------------------------+
-| test_compaction_opt | CREATE DATABASE IF NOT EXISTS test_compaction_opt |
-+---------------------+---------------------------------------------------+
++---------------------+-----------------------------------------------------+
+| Database            | Create Database                                     |
++---------------------+-----------------------------------------------------+
+| test_compaction_opt | CREATE DATABASE IF NOT EXISTS "test_compaction_opt" |
++---------------------+-----------------------------------------------------+
 
 CREATE TABLE test_table(ts TIMESTAMP TIME INDEX, val INT);
 
@@ -225,15 +225,15 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE test_compaction_opt;
 
-+---------------------+---------------------------------------------------+
-| Database            | Create Database                                   |
-+---------------------+---------------------------------------------------+
-| test_compaction_opt | CREATE DATABASE IF NOT EXISTS test_compaction_opt |
-|                     | WITH(                                             |
-|                     |   'compaction.twcs.time_window' = '2h',           |
-|                     |   'compaction.type' = 'twcs'                      |
-|                     | )                                                 |
-+---------------------+---------------------------------------------------+
++---------------------+-----------------------------------------------------+
+| Database            | Create Database                                     |
++---------------------+-----------------------------------------------------+
+| test_compaction_opt | CREATE DATABASE IF NOT EXISTS "test_compaction_opt" |
+|                     | WITH(                                               |
+|                     |   'compaction.twcs.time_window' = '2h',             |
+|                     |   'compaction.type' = 'twcs'                        |
+|                     | )                                                   |
++---------------------+-----------------------------------------------------+
 
 SHOW CREATE TABLE test_table;
 

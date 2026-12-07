@@ -4,11 +4,11 @@ Affected Rows: 1
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'ttl'='10s';
 
@@ -16,14 +16,14 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   ttl = '10s'                                |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   ttl = '10s'                                  |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'ttl'='20s';
 
@@ -31,26 +31,26 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   ttl = '20s'                                |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   ttl = '20s'                                  |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 -- SQLNESS ARG restart=true
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   ttl = '20s'                                |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   ttl = '20s'                                  |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'ttl'='';
 
@@ -58,14 +58,14 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   ttl = 'forever'                            |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   ttl = 'forever'                              |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'ttl'='😁';
 
@@ -89,20 +89,20 @@ Error: 1004(InvalidArguments), Invalid unset database option, key: 🕶️
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
++----------------+------------------------------------------------+
 
 -- SQLNESS ARG restart=true
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'compaction.type'='twcs';
 
@@ -110,14 +110,14 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.type' = 'twcs'                 |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.type' = 'twcs'                   |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'compaction.twcs.time_window'='2h';
 
@@ -125,15 +125,15 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.twcs.time_window' = '2h',      |
-|                |   'compaction.type' = 'twcs'                 |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.twcs.time_window' = '2h',        |
+|                |   'compaction.type' = 'twcs'                   |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'compaction.twcs.trigger_file_num'='8';
 
@@ -160,7 +160,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+--------------------------------------------------------------+
 | Database       | Create Database                                              |
 +----------------+--------------------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database                 |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"               |
 |                | WITH(                                                        |
 |                |   'compaction.twcs.active_window.l1_merge_trigger' = '12',   |
 |                |   'compaction.twcs.inactive_window.l1_merge_trigger' = '10', |
@@ -177,7 +177,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+--------------------------------------------------------------+
 | Database       | Create Database                                              |
 +----------------+--------------------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database                 |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"               |
 |                | WITH(                                                        |
 |                |   'compaction.twcs.active_window.l1_merge_trigger' = '12',   |
 |                |   'compaction.twcs.inactive_window.l1_merge_trigger' = '10', |
@@ -201,7 +201,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+--------------------------------------------------------------+
 | Database       | Create Database                                              |
 +----------------+--------------------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database                 |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"               |
 |                | WITH(                                                        |
 |                |   'compaction.twcs.active_window.l1_merge_trigger' = '12',   |
 |                |   'compaction.twcs.inactive_window.l1_merge_trigger' = '10', |
@@ -222,7 +222,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+--------------------------------------------------------------+
 | Database       | Create Database                                              |
 +----------------+--------------------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database                 |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"               |
 |                | WITH(                                                        |
 |                |   'compaction.twcs.active_window.l1_merge_trigger' = '12',   |
 |                |   'compaction.twcs.inactive_window.l1_merge_trigger' = '10', |
@@ -240,7 +240,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+--------------------------------------------------------------+
 | Database       | Create Database                                              |
 +----------------+--------------------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database                 |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"               |
 |                | WITH(                                                        |
 |                |   'compaction.twcs.active_window.l1_merge_trigger' = '12',   |
 |                |   'compaction.twcs.inactive_window.l1_merge_trigger' = '10', |
@@ -273,7 +273,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+-----------------------------------------------------+
 | Database       | Create Database                                     |
 +----------------+-----------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database        |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"      |
 |                | WITH(                                               |
 |                |   'compaction.twcs.max_output_file_size' = '512MB', |
 |                |   'compaction.twcs.time_window' = '1d',             |
@@ -290,7 +290,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+-----------------------------------------------------+
 | Database       | Create Database                                     |
 +----------------+-----------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database        |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"      |
 |                | WITH(                                               |
 |                |   'compaction.twcs.max_output_file_size' = '512MB', |
 |                |   'compaction.type' = 'twcs'                        |
@@ -306,7 +306,7 @@ SHOW CREATE DATABASE alter_database;
 +----------------+-----------------------------------------------------+
 | Database       | Create Database                                     |
 +----------------+-----------------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database        |
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database"      |
 |                | WITH(                                               |
 |                |   'compaction.twcs.fallback_to_local' = 'true',     |
 |                |   'compaction.twcs.max_output_file_size' = '512MB', |
@@ -328,20 +328,20 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
++----------------+------------------------------------------------+
 
 -- SQLNESS ARG restart=true
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database SET 'invalid.compaction.option'='value';
 
@@ -361,16 +361,16 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.twcs.time_window' = '30m',     |
-|                |   'compaction.type' = 'twcs',                |
-|                |   ttl = '1h'                                 |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.twcs.time_window' = '30m',       |
+|                |   'compaction.type' = 'twcs',                  |
+|                |   ttl = '1h'                                   |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database UNSET 'ttl';
 
@@ -378,15 +378,15 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.twcs.time_window' = '30m',     |
-|                |   'compaction.type' = 'twcs'                 |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.twcs.time_window' = '30m',       |
+|                |   'compaction.type' = 'twcs'                   |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 -- Test sst_format option
 ALTER DATABASE alter_database SET 'sst_format'='flat';
@@ -395,16 +395,16 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.twcs.time_window' = '30m',     |
-|                |   'compaction.type' = 'twcs',                |
-|                |   sst_format = 'flat'                        |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.twcs.time_window' = '30m',       |
+|                |   'compaction.type' = 'twcs',                  |
+|                |   sst_format = 'flat'                          |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 USE alter_database;
 
@@ -440,16 +440,16 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.twcs.time_window' = '30m',     |
-|                |   'compaction.type' = 'twcs',                |
-|                |   sst_format = 'primary_key'                 |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.twcs.time_window' = '30m',       |
+|                |   'compaction.type' = 'twcs',                  |
+|                |   sst_format = 'primary_key'                   |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 ALTER DATABASE alter_database UNSET 'sst_format';
 
@@ -457,15 +457,15 @@ Affected Rows: 0
 
 SHOW CREATE DATABASE alter_database;
 
-+----------------+----------------------------------------------+
-| Database       | Create Database                              |
-+----------------+----------------------------------------------+
-| alter_database | CREATE DATABASE IF NOT EXISTS alter_database |
-|                | WITH(                                        |
-|                |   'compaction.twcs.time_window' = '30m',     |
-|                |   'compaction.type' = 'twcs'                 |
-|                | )                                            |
-+----------------+----------------------------------------------+
++----------------+------------------------------------------------+
+| Database       | Create Database                                |
++----------------+------------------------------------------------+
+| alter_database | CREATE DATABASE IF NOT EXISTS "alter_database" |
+|                | WITH(                                          |
+|                |   'compaction.twcs.time_window' = '30m',       |
+|                |   'compaction.type' = 'twcs'                   |
+|                | )                                              |
++----------------+------------------------------------------------+
 
 DROP DATABASE alter_database;
 
