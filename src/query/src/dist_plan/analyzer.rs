@@ -157,7 +157,7 @@ impl AnalyzerRule for DistPlannerAnalyzer {
             .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context))?
             .data;
         expr_depth::validate_plan(&plan)?;
-        let fallback_plan = plan.clone();
+        let fallback_plan = allow_fallback.then(|| plan.clone());
 
         // Run a filter-focused optimizer subset before MergeScan wraps remote
         // inputs. MergeScan intentionally hides its remote_input from later
@@ -173,34 +173,29 @@ impl AnalyzerRule for DistPlannerAnalyzer {
         let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context, |_, _| {}) {
             Ok(plan) => plan,
             Err(err) => {
-                if allow_fallback {
-                    common_telemetry::warn!(err; "Failed to pre-optimize plan, using fallback plan rewriter for plan: {fallback_plan}");
-                    PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
-                    return self.use_fallback(fallback_plan);
-                } else {
+                let Some(fallback_plan) = fallback_plan else {
                     return Err(err);
-                }
+                };
+                common_telemetry::warn!(err; "Failed to pre-optimize plan, using fallback plan rewriter for plan: {fallback_plan}");
+                PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
+                return self.use_fallback(fallback_plan);
             }
         };
         let plan = plan
             .transform_down_with_subqueries(&unwrap_dictionary_literals)?
             .data;
 
-        let result = match self.try_push_down(plan.clone()) {
-            Ok(plan) => plan,
-            Err(err) => {
-                if allow_fallback {
-                    common_telemetry::warn!(err; "Failed to push down plan, using fallback plan rewriter for plan: {plan}");
-                    // if push down failed, use fallback plan rewriter
-                    PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
-                    self.use_fallback(fallback_plan)?
-                } else {
-                    return Err(err);
-                }
-            }
+        let Some(fallback_plan) = fallback_plan else {
+            return self.try_push_down(plan);
         };
-
-        Ok(result)
+        match self.try_push_down(plan.clone()) {
+            Ok(plan) => Ok(plan),
+            Err(err) => {
+                common_telemetry::warn!(err; "Failed to push down plan, using fallback plan rewriter for plan: {plan}");
+                PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
+                self.use_fallback(fallback_plan)
+            }
+        }
     }
 }
 
