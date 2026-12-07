@@ -43,8 +43,8 @@ use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result}
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
-    FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest,
+    FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
+    SamplesBatch, SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
@@ -1333,22 +1333,24 @@ async fn read_block(
     let mut times = None;
     if needs_time {
         let column = &block.columns[0];
-        let values = codec::decode_numbers(
-            load_column_chunk(&scratch.buffers, column, decoder)?,
-            column.payload.encoding,
-            block.rows as usize,
-        )?;
+        let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
+        let values = if column.payload.encoding == 1 {
+            SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
+        } else {
+            let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
+            SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
+        };
+        let timestamps = values.view();
         require(
-            values.first().map(|v| *v as i64) == Some(block.min)
-                && values.last().map(|v| *v as i64) == Some(block.max),
+            timestamps.timestamp(0) == block.min && timestamps.timestamp(rows - 1) == block.max,
             "sample timestamp bounds mismatch",
         )?;
         if boundary {
             if let Some(start) = request.start {
-                selected.start = values.partition_point(|&time| (time as i64) < start);
+                selected.start = timestamps.below(start);
             }
             if let Some(end) = request.end {
-                selected.end = values.partition_point(|&time| (time as i64) < end);
+                selected.end = timestamps.below(end);
             }
         }
         if selected.is_empty() {
@@ -1378,13 +1380,9 @@ async fn read_block(
     let decode_started = Instant::now();
     if allow_float_put
         && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond)
-        && times.as_ref().is_some_and(|time| {
-            if block.columns[0].payload.encoding == 1 {
-                rows == 1 || block.min < block.max
-            } else {
-                time.windows(2).all(|pair| pair[0] != pair[1])
-            }
-        })
+        && times
+            .as_ref()
+            .is_some_and(|time| time.view().strictly_increasing(0..rows))
         && block.columns[2].payload.encoding == 6
         && projection.contains(&2)
         && projection.contains(&3)
@@ -1426,10 +1424,15 @@ async fn read_block(
                 PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
             };
             let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
-            let values =
-                decode_nonnull_float_column(payload, value.payload.encoding, rows, selected)?;
-            let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
-            let time = ScalarBuffer::from(Buffer::from_vec(time)).slice(start, len);
+            let values = decode_nonnull_float_column(
+                payload,
+                value.payload.encoding,
+                rows,
+                selected.clone(),
+            )?;
+            let time = times
+                .ok_or_else(|| invalid("missing decoded sample time"))?
+                .slice(selected);
             *metrics.counts.entry("float_put_blocks").or_default() += 1;
             metrics.add_elapsed("columnar_decode", decode_started.elapsed());
             return Ok(Some((
@@ -1460,10 +1463,15 @@ async fn read_block(
                     let values = times
                         .as_ref()
                         .ok_or_else(|| invalid("missing decoded sample time"))?;
-                    timestamp_array(
-                        values[selected.clone()].iter().map(|&value| value as i64),
-                        manifest.timestamp.unit,
-                    )
+                    match values.view() {
+                        SampleTimeView::Explicit(time) => timestamp_array(
+                            time[selected.clone()].iter().copied(),
+                            manifest.timestamp.unit,
+                        ),
+                        SampleTimeView::Regular(time) => {
+                            timestamp_array(time.iter(selected.clone()), manifest.timestamp.unit)
+                        }
+                    }
                 }
                 3 => {
                     let column = &block.columns[1];
@@ -1473,11 +1481,15 @@ async fn read_block(
                         block.rows as usize,
                     )?;
                     if let Some(times) = &times {
-                        require(
-                            (1..values.len())
+                        let ordered = match times.view() {
+                            SampleTimeView::Explicit(times) => (1..values.len())
                                 .all(|i| times[i - 1] != times[i] || values[i - 1] >= values[i]),
-                            "unordered sample sequences",
-                        )?;
+                            SampleTimeView::Regular(time) => {
+                                time.strictly_increasing()
+                                    || values.windows(2).all(|pair| pair[0] >= pair[1])
+                            }
+                        };
+                        require(ordered, "unordered sample sequences")?;
                     }
                     Arc::new(UInt64Array::new(
                         ScalarBuffer::from(values).slice(selected.start, selected.len()),

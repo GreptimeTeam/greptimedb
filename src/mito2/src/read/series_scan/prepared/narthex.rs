@@ -611,7 +611,16 @@ mod tests {
             panic!("expected a float Put block from the dense SST");
         };
         assert!(matches!(block.sequence, PutSequence::Constant(200)));
-        assert_eq!(block.time.as_ref(), &(3..28).collect::<Vec<_>>());
+        assert!(matches!(
+            &block.time,
+            crate::series_index::format::SampleTimestamps::Regular(_)
+        ));
+        let mut timestamps = Vec::new();
+        block
+            .time
+            .view()
+            .append(0..block.time.len(), &mut timestamps);
+        assert_eq!(timestamps, (3..28).collect::<Vec<_>>());
         assert!(
             block
                 .values
