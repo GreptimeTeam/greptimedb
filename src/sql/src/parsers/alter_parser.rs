@@ -824,6 +824,38 @@ mod tests {
     }
 
     #[test]
+    fn test_add_column_after_roundtrips_quoted_column_name() {
+        for (after, expected) in [("\"Prev.Col\"", "Prev.Col"), ("\"A\"\"B\"", "A\"B")] {
+            let parse = |sql: &str| {
+                ParserContext::create_with_dialect(
+                    sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+            };
+            let Statement::AlterTable(alter) =
+                parse(&format!("ALTER TABLE t ADD COLUMN c INT AFTER {after}"))
+            else {
+                unreachable!()
+            };
+
+            let Statement::AlterTable(reparsed) = parse(&alter.to_string()) else {
+                unreachable!()
+            };
+            let AlterTableOperation::AddColumns { add_columns } = reparsed.alter_operation() else {
+                unreachable!()
+            };
+            let Some(AddColumnLocation::After { column_name }) = &add_columns[0].location else {
+                panic!("expected AFTER location, got: {reparsed}");
+            };
+            assert_eq!(expected, column_name.as_str());
+        }
+    }
+
+    #[test]
     fn test_add_column_rejects_unsupported_attributes() {
         for definition in [
             "payload STRING FULLTEXT INDEX",

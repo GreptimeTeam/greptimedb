@@ -112,8 +112,10 @@ impl StatementExecutor {
         &self,
         database_name: &str,
         opts: OptionMap,
+        query_ctx: &QueryContextRef,
     ) -> Result<Output> {
-        query::sql::show_create_database(database_name, opts).context(ExecuteStatementSnafu)
+        query::sql::show_create_database(database_name, opts, query_ctx)
+            .context(ExecuteStatementSnafu)
     }
 
     #[tracing::instrument(skip_all)]

@@ -40,6 +40,7 @@ use common_recordbatch::{
 use datafusion::physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
+use sqlparser::ast::Ident;
 use sqlparser_derive::{Visit, VisitMut};
 
 /// new Output struct with output data(previously Output) and output meta
@@ -285,7 +286,7 @@ impl Display for AddColumnLocation {
         match self {
             AddColumnLocation::First => write!(f, r#"FIRST"#),
             AddColumnLocation::After { column_name } => {
-                write!(f, r#"AFTER {column_name}"#)
+                write!(f, r#"AFTER {}"#, Ident::with_quote('"', column_name))
             }
         }
     }

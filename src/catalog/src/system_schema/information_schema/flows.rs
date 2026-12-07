@@ -162,10 +162,13 @@ impl InformationSchemaFlows {
         };
 
         let stmt = CreateFlow {
-            flow_name: sql::ast::ObjectName::from(vec![Ident::new(flow_info.flow_name())]),
+            flow_name: sql::ast::ObjectName::from(vec![Ident::with_quote(
+                '"',
+                flow_info.flow_name(),
+            )]),
             sink_table_name: sql::ast::ObjectName::from(vec![
-                Ident::new(&flow_info.sink_table_name().schema_name),
-                Ident::new(&flow_info.sink_table_name().table_name),
+                Ident::with_quote('"', flow_info.sink_table_name().schema_name.as_str()),
+                Ident::with_quote('"', flow_info.sink_table_name().table_name.as_str()),
             ]),
             or_replace: false,
             if_not_exists: true,
@@ -505,6 +508,41 @@ mod tests {
             }),
             allow_sink_create: true,
         }
+    }
+
+    #[test]
+    fn test_generate_show_create_flow_quotes_flow_and_sink_names() {
+        let mut flow_info =
+            flow_info_for_show_create("SELECT max(c1) FROM public.src", None, 0, HashMap::new());
+        flow_info.flow_name = "DailyFlow".to_string();
+        flow_info.sink_table_name = TableName::new("greptime", "public", "Roll.Up");
+
+        let sql = InformationSchemaFlows::generate_show_create_flow(&flow_info).unwrap();
+
+        let stmts = ParserContext::create_with_dialect(
+            &sql,
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap();
+        let Statement::CreateFlow(reparsed) = &stmts[0] else {
+            panic!("unexpected stmt: {:?}", stmts[0]);
+        };
+        assert_eq!(ident_values(&reparsed.flow_name), ["DailyFlow"]);
+        assert_eq!(
+            ident_values(&reparsed.sink_table_name),
+            ["public", "Roll.Up"]
+        );
+    }
+
+    fn ident_values(name: &sql::ast::ObjectName) -> Vec<String> {
+        name.0
+            .iter()
+            .map(|part| match part {
+                sql::ast::ObjectNamePart::Identifier(ident) => ident.value.clone(),
+                _ => panic!("expected identifier, got: {part}"),
+            })
+            .collect()
     }
 
     #[tokio::test]
