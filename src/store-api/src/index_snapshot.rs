@@ -50,7 +50,9 @@ pub struct IndexBlobMetadata {
     pub properties: HashMap<String, String>,
 }
 
-/// A snapshot pins its SSTs and their index generations until dropped.
+/// A snapshot pins its SSTs and index generations while the region instance
+/// that supplied it remains open. After the region closes, reads may fail.
+/// To retry after a reopen, obtain a new snapshot and restart the operation.
 ///
 /// For index access, use the [`SnapshotFile::file`] returned by [`Self::files`]
 /// with its creator region ID and index version intact. A reference from another

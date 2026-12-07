@@ -164,6 +164,9 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
             .context(puffin::error::ReadSnafu)
             .map_err(BoxedError::new)?
             .content_length;
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
         payload
             .read(0..length)
             .await
@@ -204,6 +207,45 @@ mod tests {
             ssts.into(),
             region.access_layer.build_puffin_manager(),
         )
+    }
+
+    #[tokio::test]
+    async fn test_index_snapshot_reads_empty_blob() {
+        use puffin::puffin_manager::PuffinWriter;
+
+        let mut env = TestEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let meta = FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            available_indexes: [IndexType::InvertedIndex].into_iter().collect(),
+            ..Default::default()
+        };
+        let id = meta.index_id();
+        let snapshot = snapshot_with_files(&mut env, region_id, vec![meta]).await;
+        let mut writer = snapshot.manager.writer(&id).await.unwrap();
+        writer
+            .put_blob(
+                "empty",
+                futures::io::empty(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        writer.finish().await.unwrap();
+
+        let file = snapshot
+            .files(TimestampRange::min_to_max(), None)
+            .next()
+            .unwrap()
+            .unwrap()
+            .file;
+        assert_eq!(
+            snapshot.read_blob(&file, "empty").await.unwrap(),
+            Bytes::new()
+        );
+        assert!(snapshot.read_blob(&file, "missing").await.is_err());
     }
 
     #[tokio::test]
