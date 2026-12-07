@@ -958,9 +958,12 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to connect to remote database, connection: {}", connection))]
+    #[snafu(display(
+        "Failed to connect to remote database, connection: {}",
+        redacted_connection
+    ))]
     ConnectRemote {
-        connection: String,
+        redacted_connection: String,
         #[snafu(implicit)]
         location: Location,
         source: BoxedError,
@@ -1007,6 +1010,14 @@ pub enum Error {
     ))]
     ReservedTimeIndexColumn {
         name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Relational external tables do not support designating a remote column as TIME INDEX; the synthetic `greptime_timestamp` is added automatically"
+    ))]
+    RelationalTimeIndexNotSupported {
         #[snafu(implicit)]
         location: Location,
     },
@@ -1174,6 +1185,7 @@ impl ErrorExt for Error {
             Error::MissingRelationalOption { .. }
             | Error::ConnectRemote { .. }
             | Error::ReservedTimeIndexColumn { .. }
+            | Error::RelationalTimeIndexNotSupported { .. }
             | Error::InvalidRemoteTable { .. }
             | Error::MissingRemoteSchema { .. } => StatusCode::InvalidArguments,
             Error::FetchMetadata { .. } => StatusCode::Internal,

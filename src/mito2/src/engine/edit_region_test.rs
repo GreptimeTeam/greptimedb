@@ -459,11 +459,7 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
     let owner = RegionId::new(1024, 1);
     let file = FileMeta {
         region_id: owner,
-        level: if cfg!(feature = "enterprise") {
-            crate::sst::file::LEVEL_SHARED
-        } else {
-            0
-        },
+        level: 0,
         file_id: FileId::random(),
         file_size: 10,
         format: crate::sst::file::FileFormat::NarthexSamples(Box::new(

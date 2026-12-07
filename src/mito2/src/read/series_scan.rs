@@ -919,24 +919,8 @@ impl RegionScanner for SeriesScan {
 
 impl DisplayAs for SeriesScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "SeriesScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)?;
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-            }
-        }
-        write!(f, ", \"mode\":\"{}\"", self.mode.as_str())?;
-        if matches!(t, DisplayFormatType::Verbose) {
-            self.metrics_list.format_verbose_metrics(f)?;
-        }
-        Ok(())
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, Some(self.mode.as_str()), t, f)
     }
 }
 

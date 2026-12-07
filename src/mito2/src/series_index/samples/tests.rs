@@ -35,7 +35,7 @@ use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_T
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
-    FormatWriter, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    FormatWriter, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
@@ -638,6 +638,207 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
     }
 }
 #[test]
+fn frozen_shuffled_float_byte_planes() {
+    let fixture = "ef4200cd0000ab000089000067000045000023f800017f80";
+    let bytes = (0..fixture.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&fixture[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let bits = [0x0123_4567_89ab_cdef, 0x7ff8_0000_0000_0042, 1 << 63];
+    let mut encoded = vec![42];
+    codec::append_shuffled_float(&bits.map(Some), &mut encoded);
+    assert_eq!(encoded[0], 42);
+    assert_eq!(encoded[1..], bytes);
+    let decoded = codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len()).unwrap();
+    assert_eq!(
+        decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        bits
+    );
+    assert!(codec::decode_shuffled_float(&bytes[1..], bits.len(), 0..bits.len()).is_err());
+    assert!(codec::decode_shuffled_float(&encoded, bits.len(), 0..bits.len()).is_err());
+}
+
+#[tokio::test]
+async fn shuffled_float_sst_and_bulk_round_trip() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let bits = [
+        0,
+        1 << 63,
+        0x7ff8_0000_0000_0042,
+        1,
+        f64::INFINITY.to_bits(),
+    ];
+    let rows = [(31, 0), (32, 0), (32, 1), (32, 32)]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(series, (count, nulls))| {
+            (0..count).map(move |row| {
+                (
+                    1,
+                    series as u64,
+                    row as i64,
+                    1,
+                    1,
+                    (row >= nulls).then_some(bits[row % bits.len()]),
+                )
+            })
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&m, &rows, true);
+
+    let mut writer = writer::SamplesWriter::memory(m.clone(), format.clone()).unwrap();
+    writer.push_memory(&input).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let bulk_values = part
+        .read(input.schema())
+        .flat_map(|b| {
+            let batch = b.unwrap();
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .iter()
+                .map(|v| v.map(f64::to_bits))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        bulk_values,
+        rows.iter().map(|row| row.5).collect::<Vec<_>>()
+    );
+
+    let handle = build(&format, &store, m, &[input]).await;
+    let (mut manifest, group, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(mut blocks) = page else {
+        panic!("expected leaf");
+    };
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0].columns[3].payload.encoding, FLOAT64_ENCODING);
+    assert_eq!(
+        blocks[1].columns[3].payload.encoding,
+        SHUFFLED_FLOAT64_ENCODING
+    );
+    assert_eq!(blocks[1].columns[3].payload.compression, 1);
+    assert_eq!(blocks[2].columns[3].payload.encoding, FLOAT64_ENCODING);
+    assert_eq!(blocks[3].columns.len(), 3);
+
+    for (nulls, decoded) in [(1, 256), (0, 255)] {
+        blocks[1].columns[3].nulls = nulls;
+        blocks[1].columns[3].payload.decoded = decoded;
+        let malformed = Page::Leaf(blocks.clone()).encode();
+        assert!(
+            Page::decode(
+                &malformed,
+                &group.root,
+                group.depth,
+                group.areas(),
+                &manifest
+            )
+            .is_err()
+        );
+    }
+
+    blocks[1].columns[3].payload.decoded = 256;
+    blocks[0].columns[3].payload.encoding = histogram::ENCODING;
+    blocks[2].columns[3].payload.encoding = histogram::ENCODING;
+    manifest.fields[0].data_type = NATIVE_HISTOGRAM_TYPE.to_string();
+    let malformed = Page::Leaf(blocks).encode();
+    assert!(
+        Page::decode(
+            &malformed,
+            &group.root,
+            group.depth,
+            group.areas(),
+            &manifest,
+        )
+        .is_err()
+    );
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut clipped = full_request();
+    clipped.start = Some(1);
+    clipped.end = Some(30);
+    let actual = reader
+        .read(clipped)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&actual),
+        rows.into_iter()
+            .filter(|row| (1..30).contains(&row.2))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[rstest::rstest]
+#[case(31, FLOAT64_ENCODING)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING)]
+#[tokio::test]
+async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] encoding: u16) {
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let bits = [
+        0,
+        1 << 63,
+        0x7ff8_0000_0000_0042,
+        1,
+        f64::INFINITY.to_bits(),
+    ];
+    let rows = (0..count)
+        .map(|index| {
+            (
+                1,
+                7,
+                index as i64,
+                1,
+                api::v1::OpType::Put as u8,
+                Some(bits[index % bits.len()]),
+            )
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(blocks[0].columns[3].payload.encoding, encoding);
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut request = full_request();
+    request.start = Some(1);
+    request.end = Some(30);
+    let generic = reader
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut scalar = reader.read_for_merge(request, true).unwrap();
+    let Some(MergeSamples::ScalarPut { block, .. }) = scalar.try_next().await.unwrap() else {
+        panic!("expected a scalar Put block");
+    };
+    let actual = block
+        .time
+        .iter()
+        .copied()
+        .zip(block.values.iter().map(|value| value.to_bits()))
+        .collect::<Vec<_>>();
+    let expected = collect_rows(&generic)
+        .into_iter()
+        .map(|row| (row.2, row.5.unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    assert_eq!(block.sequence, 1);
+    assert!(scalar.try_next().await.unwrap().is_none());
+}
+
+#[test]
 fn constant_operation_arrays_share_buffers() {
     for operation in [0, 1] {
         let first = codec::decode_operations(&[operation], 6, 31).unwrap();
@@ -800,7 +1001,7 @@ async fn equal_timestamps_cross_leaves_and_parts() {
     let reader = format.reader(store, handle).await.unwrap();
     for (start, end) in [(99, 100), (100, 101), (101, 102), (50, 101)] {
         let mut req = full_request();
-        req.keys = Some(BTreeSet::from([exact(&m, &["a", "b"], 7, 42)]));
+        req.keys = Some(Arc::new(BTreeSet::from([exact(&m, &["a", "b"], 7, 42)])));
         req.start = Some(start);
         req.end = Some(end);
         let out = reader
@@ -841,7 +1042,7 @@ fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -
 /// Reads the samples selected by one exact series key.
 async fn read_key(reader: &dyn SamplesFormatReader, key: ExactSeriesKey) -> Vec<Sample> {
     let mut req = full_request();
-    req.keys = Some(BTreeSet::from([key]));
+    req.keys = Some(Arc::new(BTreeSet::from([key])));
     let out = reader
         .read(req)
         .unwrap()
@@ -947,7 +1148,10 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         );
         // Selecting both owners reads both, even though they share one identifier.
         let mut req = full_request();
-        req.keys = Some(BTreeSet::from([first_key.clone(), partner_key.clone()]));
+        req.keys = Some(Arc::new(BTreeSet::from([
+            first_key.clone(),
+            partner_key.clone(),
+        ])));
         let out = reader
             .read(req)
             .unwrap()
@@ -957,7 +1161,7 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         assert_eq!(collect_rows(&out).len(), 4);
         // Selecting one owner never reads the partner's block.
         let mut req = full_request();
-        req.keys = Some(BTreeSet::from([partner_key]));
+        req.keys = Some(Arc::new(BTreeSet::from([partner_key])));
         let out = reader
             .read(req)
             .unwrap()
@@ -1143,7 +1347,7 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(BTreeSet::new());
+    req.keys = Some(Arc::new(BTreeSet::new()));
     assert!(
         reader
             .read(req)
@@ -1280,7 +1484,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         .await
         .unwrap();
     let mut req = full_request();
-    req.keys = Some(BTreeSet::from([selected.clone()]));
+    req.keys = Some(Arc::new(BTreeSet::from([selected.clone()])));
     req.start = Some(50);
     let batches = reader
         .read(req)
@@ -2180,12 +2384,12 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     };
     reads.lock().unwrap().clear();
     let mut request = full_request();
-    request.keys = Some(
+    request.keys = Some(Arc::new(
         [0, 259]
             .into_iter()
             .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
             .collect(),
-    );
+    ));
     let selected = reader
         .read(request)
         .unwrap()
@@ -2205,12 +2409,12 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
 
     reads.lock().unwrap().clear();
     let mut request = full_request();
-    request.keys = Some(
+    request.keys = Some(Arc::new(
         [0, 2]
             .into_iter()
             .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
             .collect(),
-    );
+    ));
     let selected = reader
         .read(request)
         .unwrap()
@@ -2415,7 +2619,12 @@ async fn exact_key_is_emitted_once_per_batch() {
     .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(BTreeSet::from([exact(&m, &[label.as_str(), "z"], 1, 7)]));
+    request.keys = Some(Arc::new(BTreeSet::from([exact(
+        &m,
+        &[label.as_str(), "z"],
+        1,
+        7,
+    )])));
     // A pooled read that only has to hold one key per batch succeeds; a per-row key column of
     // 8 MiB would not fit here.
     let pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
@@ -2472,7 +2681,12 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
     );
     let pool = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(BTreeSet::from([exact(&m, &[label.as_str(), "z"], 1, 7)]));
+    request.keys = Some(Arc::new(BTreeSet::from([exact(
+        &m,
+        &[label.as_str(), "z"],
+        1,
+        7,
+    )])));
     request.memory_pool = Some(pool.clone());
     let mut stream = reader.read(request).unwrap();
     let batch = stream.try_next().await.unwrap().expect("one batch");
@@ -2545,12 +2759,12 @@ async fn sparse_cached_reads_fit_the_scan_pool(#[case] capacity: usize) {
     let pool = Arc::new(GreedyMemoryPool::new(capacity));
     let mut request = full_request();
     request.memory_pool = Some(pool.clone());
-    request.keys = Some(
+    request.keys = Some(Arc::new(
         (0..256)
             .step_by(2)
             .map(|tsid| exact(&m, &["a", "b"], 1, tsid))
             .collect(),
-    );
+    ));
     let rows = reader
         .read(request.clone())
         .unwrap()
@@ -2616,7 +2830,7 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
         .await
         .unwrap();
         let mut request = full_request();
-        request.keys = Some([exact(&m, &["a", "b"], 1, id)].into());
+        request.keys = Some(Arc::new([exact(&m, &["a", "b"], 1, id)].into()));
         request.start = Some(1);
         request.end = Some(3);
         let rows = reader
@@ -3229,7 +3443,7 @@ async fn ipc_pages_round_trip_with_series_spanning_parts() {
         .unwrap();
     assert_eq!(collect_rows(&batches), rows);
     let request = SamplesReadRequest {
-        keys: Some(std::collections::BTreeSet::from([batches[0].key().clone()])),
+        keys: Some(Arc::new(BTreeSet::from([batches[0].key().clone()]))),
         start: Some(1023),
         end: Some(1025),
         ..full_request()

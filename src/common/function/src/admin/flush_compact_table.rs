@@ -39,7 +39,7 @@ const COMPACT_TYPE_STRICT_WINDOW: &str = "strict_window";
 /// Compact type: strict window (short name).
 const COMPACT_TYPE_STRICT_WINDOW_SHORT: &str = "swcs";
 
-const DEFAULT_COMPACTION_PARALLELISM: u32 = 1;
+pub(crate) const DEFAULT_COMPACTION_PARALLELISM: u32 = 1;
 
 #[admin_fn(
     name = FlushTableFunction,
@@ -191,7 +191,7 @@ fn parse_compact_request(
 
 /// Parses compaction strategy type. For `strict_window` or `swcs` strict window compaction is chosen,
 /// otherwise choose regular (TWCS) compaction.
-fn parse_compact_options(
+pub(crate) fn parse_compact_options(
     type_str: &str,
     option: Option<&str>,
     timezone: &Timezone,

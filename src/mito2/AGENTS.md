@@ -24,8 +24,6 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `memtable` | `src/mito2/src/memtable/` | In-memory write buffers (time-series / bulk / partition) |
 | `flush` | `src/mito2/src/flush.rs` | `FlushScheduler`, `WriteBufferManager`, memtable → SST |
 | `compaction` | `src/mito2/src/compaction/` | Compaction scheduler (`scheduler.rs` + `scheduler/`), TWCS picker, strict-window manual picker, compactor, memory control |
-| `compaction/multi_region` | `src/mito2/src/compaction/multi_region.rs` | Enterprise lossless routing by a captured table partition rule; selected SSTs to per-region outputs, without manifest publication |
-| `engine/table_compaction` | `src/mito2/src/engine/table_compaction.rs` | Enterprise conditional publication of table-compaction results: shared-input snapshot, verified-output checks, and the manifest-locked swap of shared inputs for L0 outputs |
 | `access_layer` | `src/mito2/src/access_layer.rs` | SST read/write over the object store |
 | `sst` | `src/mito2/src/sst/` | Parquet format, file metadata, index layout |
 | `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
@@ -60,10 +58,6 @@ immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 
-Compaction SST scans share a read path. Multi-region compaction retains raw
-versions and routes each row before merging. Sparse routing temporarily
-materializes only the columns used by the partition rule.
-
 Internal series merges use the query runtime pool forwarded through
 `QueryScanContext`; reader and output-batch accounting uses the separate scan
 memory tracker. Direct scanner callers default to an unbounded operator pool.
@@ -90,9 +84,8 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest; publication uses ordinary file edits after locked input
-  checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
-  `tests/compatibility/manifest/table_compaction/` and
+  belong in the manifest. Compatibility fixtures:
+  `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
   [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
@@ -119,8 +112,8 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
 
-The grouped Narthex samples layout, including logical key references and physical
-key frames, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
+The grouped Narthex samples layout, including key frames, dense Float64 codecs,
+and Arrow IPC pages, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
 
 ## Testing
 
@@ -238,9 +231,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
-- Explicit truncate retires shared references too (`worker/handle_truncate.rs`):
-  `All` removes all data; `ByTimeRanges` removes fully contained files. Other
-  regions/readers still protect the shared objects. Stale compaction results must
+- Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
+  `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.

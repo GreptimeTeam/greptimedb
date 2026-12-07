@@ -37,7 +37,6 @@ pub struct GlobalOptions {
     pub tokio_console_addr: Option<String>,
 }
 
-// TODO(LFC): Move logging and tracing options into global options, like the runtime options.
 /// All the options of GreptimeDB.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
