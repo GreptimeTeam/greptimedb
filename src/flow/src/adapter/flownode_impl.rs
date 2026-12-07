@@ -1186,7 +1186,7 @@ mod tests {
 
     use api::v1::flow::AdminArg as WireAdminArg;
     use api::v1::flow::{CreateRequest, FlowRequest, FlowRequestHeader, flow_request};
-    use api::v1::{FlowId as ProtoFlowId, TableId as ProtoTableId, TableName};
+    use api::v1::{FlowId as ProtoFlowId, TableId as ProtoTableId, TableName as ProtoTableName};
     use common_base::Plugins;
     use common_meta::ddl::create_flow::{FlowType, INTERNAL_EVAL_SCHEDULE_KEY};
     use common_meta::key::TableMetadataManager;
@@ -1198,7 +1198,6 @@ mod tests {
     use query::options::QueryOptions;
     use session::context::QueryContext;
     use table::table_name::TableName;
-    use table::table_name::TableName as MetaTableName;
     use tokio::sync::oneshot;
 
     use super::{
@@ -1471,7 +1470,7 @@ mod tests {
             source_table_ids: vec![1],
             all_source_table_names: vec![],
             unresolved_source_table_names: vec![],
-            sink_table_name: MetaTableName {
+            sink_table_name: TableName {
                 catalog_name: "greptime".into(),
                 schema_name: "public".into(),
                 table_name: "old_sink".into(),
@@ -1491,6 +1490,7 @@ mod tests {
             status: FlowStatus::Active,
             created_time: chrono::Utc::now(),
             updated_time: chrono::Utc::now(),
+            allow_sink_create: true,
             eval_schedule: Some(FlowScheduleConfig::default_with_start(
                 ((chrono::Utc::now().timestamp() + 7200) / 3600) * 3600,
                 3600,
@@ -1548,7 +1548,7 @@ mod tests {
             body: Some(flow_request::Body::Create(CreateRequest {
                 flow_id: Some(ProtoFlowId { id: FLOW_ID as u32 }),
                 source_table_ids: vec![ProtoTableId { id: 2 }],
-                sink_table_name: Some(TableName {
+                sink_table_name: Some(ProtoTableName {
                     catalog_name: "greptime".into(),
                     schema_name: "public".into(),
                     table_name: "new_sink".into(),
