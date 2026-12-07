@@ -577,6 +577,22 @@ impl DistExtensionPlanner {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl DistExtensionPlanner {
+    /// Benchmark-only entry point for measuring distributed region planning.
+    ///
+    /// This is hidden from the public documentation and only compiled with the
+    /// internal `testing` feature.
+    #[doc(hidden)]
+    pub async fn get_regions_for_benchmark(
+        &self,
+        table_name: &TableName,
+        logical_plan: &LogicalPlan,
+    ) -> Result<(Vec<RegionId>, bool)> {
+        self.get_regions(table_name, logical_plan).await
+    }
+}
+
 enum SimplifiedPartitionExpr {
     Constant(bool),
     Residual(PartitionExpr),
