@@ -9,6 +9,7 @@ testing = []
 enterprise = [
     "common-meta/enterprise",
     "operator/enterprise",
+    "servers/enterprise",
     "sql/enterprise",
     "catalog/enterprise",
     "common-function/enterprise",

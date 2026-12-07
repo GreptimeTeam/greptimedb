@@ -66,6 +66,10 @@ type TonicResult<T> = std::result::Result<T, Status>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GrpcOptions {
+    /// Enterprise PROXY protocol policy for the public frontend gRPC listener only.
+    #[cfg(feature = "enterprise")]
+    #[serde(skip_serializing_if = "crate::proxy_protocol::ProxyProtocolOptions::is_off")]
+    pub proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions,
     /// The address to bind the gRPC server.
     pub bind_addr: String,
     /// The address to advertise to clients.
@@ -152,6 +156,8 @@ const DEFAULT_INTERNAL_GRPC_ADDR_PORT: &str = "4010";
 impl Default for GrpcOptions {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Default::default(),
             bind_addr: format!("127.0.0.1:{}", DEFAULT_GRPC_ADDR_PORT),
             // If hostname is not set, the server will use the local ip address as the hostname.
             server_addr: String::new(),
@@ -175,6 +181,8 @@ impl GrpcOptions {
     /// It is not exposed to the outside world.
     pub fn internal_default() -> Self {
         Self {
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Default::default(),
             bind_addr: format!("127.0.0.1:{}", DEFAULT_INTERNAL_GRPC_ADDR_PORT),
             // If hostname is not set, the server will use the local ip address as the hostname.
             server_addr: format!("127.0.0.1:{}", DEFAULT_INTERNAL_GRPC_ADDR_PORT),
@@ -235,6 +243,8 @@ type OtelArrowService = MemoryLimiterExtensionService<
 >;
 
 pub struct GrpcServer {
+    #[cfg(feature = "enterprise")]
+    proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions,
     // states
     shutdown_tx: Mutex<Option<Sender<()>>>,
     /// gRPC serving state receiver. Only present if the gRPC server is started.
@@ -279,6 +289,16 @@ impl Default for GrpcServerConfig {
 }
 
 impl GrpcServer {
+    /// Sets the trust policy on a client-facing gRPC listener.
+    #[cfg(feature = "enterprise")]
+    pub fn with_proxy_protocol(
+        mut self,
+        options: crate::proxy_protocol::ProxyProtocolOptions,
+    ) -> Self {
+        self.proxy_protocol = options;
+        self
+    }
+
     fn cors_layer(&self) -> Result<Option<CorsLayer>> {
         let Some(allowed_origins) = &self.cors_allowed_origins else {
             return Ok(None);
@@ -431,11 +451,23 @@ impl Server for GrpcServer {
         let mut serve_state = self.serve_state.lock().await;
         *serve_state = Some(serve_state_rx);
 
+        #[cfg(feature = "enterprise")]
+        let proxy_protocol = self.proxy_protocol.clone();
         let _handle = common_runtime::spawn_global(async move {
-            let result = builder
-                .serve_with_incoming_shutdown(incoming, rx.map(drop))
-                .await
-                .context(StartGrpcSnafu);
+            let result = async {
+                #[cfg(feature = "enterprise")]
+                if !proxy_protocol.is_off() {
+                    let incoming = crate::proxy_protocol::grpc_incoming(incoming, &proxy_protocol);
+                    return builder
+                        .serve_with_incoming_shutdown(incoming, rx.map(drop))
+                        .await;
+                }
+                builder
+                    .serve_with_incoming_shutdown(incoming, rx.map(drop))
+                    .await
+            }
+            .await
+            .context(StartGrpcSnafu);
             serve_state_tx.send(result)
         });
 

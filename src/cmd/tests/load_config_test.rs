@@ -723,15 +723,25 @@ fn test_example_configs_document_actual_defaults() {
     const STORAGE: (&str, &str, &[&str]) =
         ("storage", "type", &["S3", "Oss", "Azblob", "Gcs", "Hdfs"]);
 
+    const ENTERPRISE_LISTENER_OPTIONS: &[&str] = &[
+        "http.proxy_protocol.mode",
+        "http.proxy_protocol.proxy_networks",
+        "http.api_proxy_protocol.mode",
+        "http.api_proxy_protocol.proxy_networks",
+        "grpc.proxy_protocol.mode",
+        "grpc.proxy_protocol.proxy_networks",
+        "mysql.proxy_protocol.mode",
+        "mysql.proxy_protocol.proxy_networks",
+    ];
     let mut errors = check_example_defaults::<StandaloneOptions>(
         "standalone.example.toml",
         &[WAL, STORAGE],
-        &[],
+        ENTERPRISE_LISTENER_OPTIONS,
     );
     errors.extend(check_example_defaults::<FrontendOptions>(
         "frontend.example.toml",
         &[],
-        &[],
+        ENTERPRISE_LISTENER_OPTIONS,
     ));
     errors.extend(check_example_defaults::<DatanodeOptions>(
         "datanode.example.toml",
@@ -757,6 +767,30 @@ fn test_example_configs_document_actual_defaults() {
         &[],
     ));
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[cfg(feature = "enterprise")]
+#[test]
+fn test_proxy_protocol_load_and_serialize() {
+    let config = "[mysql.proxy_protocol]\nmode = 'required'\nproxy_networks = ['127.0.0.1/32', '2001:db8::/64']";
+    for values in [
+        load_as_leaves::<FrontendOptions>(Some(config)).unwrap(),
+        load_as_leaves::<StandaloneOptions>(Some(config)).unwrap(),
+    ] {
+        assert_eq!(
+            Some("required"),
+            values["mysql.proxy_protocol.mode"].as_str()
+        );
+        assert_eq!(
+            2,
+            values["mysql.proxy_protocol.proxy_networks"]
+                .as_array()
+                .unwrap()
+                .len()
+        );
+        assert!(!values.contains_key("http.proxy_protocol.mode"));
+        assert!(!values.contains_key("grpc.proxy_protocol.mode"));
+    }
 }
 
 #[test]

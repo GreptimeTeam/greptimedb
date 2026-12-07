@@ -310,6 +310,12 @@ where
         }
         .build();
 
+        #[cfg(feature = "enterprise")]
+        let grpc_server = if external {
+            grpc_server.with_proxy_protocol(grpc.proxy_protocol.clone())
+        } else {
+            grpc_server
+        };
         Ok(grpc_server)
     }
 
@@ -325,9 +331,7 @@ where
             self.http_server_builder(opts, request_memory_limiter)
         };
 
-        // The API server is configured entirely under `[http]` (`enable_api_server`,
-        // `api_server_host`, `api_server_port`) and shares every other `[http]`
-        // option with the main server.
+        // Both listeners are configured under `[http]` and share request settings.
         let (internal, api) = builder
             .with_metrics_handler(MetricsHandler)
             .with_greptime_config_options(toml)
@@ -409,19 +413,20 @@ where
             // will not watch if watch is disabled in tls option
             maybe_watch_server_tls_config(tls_server_config.clone()).context(StartServerSnafu)?;
 
+            let spawn_config = MysqlSpawnConfig::new(
+                opts.tls.should_force_tls(),
+                tls_server_config,
+                opts.keep_alive.as_secs(),
+                opts.reject_no_database.unwrap_or(false),
+                opts.prepared_stmt_cache_size,
+            )
+            .with_batching_enabled(mysql_batching);
+            #[cfg(feature = "enterprise")]
+            let spawn_config = spawn_config.with_proxy_protocol(opts.proxy_protocol.clone());
             let mysql_server = MysqlServer::create_server(
                 common_runtime::global_runtime(),
                 Arc::new(MysqlSpawnRef::new(instance.clone(), user_provider.clone())),
-                Arc::new(
-                    MysqlSpawnConfig::new(
-                        opts.tls.should_force_tls(),
-                        tls_server_config,
-                        opts.keep_alive.as_secs(),
-                        opts.reject_no_database.unwrap_or(false),
-                        opts.prepared_stmt_cache_size,
-                    )
-                    .with_batching_enabled(mysql_batching),
-                ),
+                Arc::new(spawn_config),
                 Some(instance.process_manager().clone()),
             );
             handlers.insert((mysql_server, mysql_addr));

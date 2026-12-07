@@ -114,12 +114,29 @@ cors_allowed_origins = ["https://example.com"]
 
 
 ## Whether to start the dedicated public HTTP **API** server. This server serves
-## only the `v1` interfaces plus the dashboard, and shares every other `[http]`
-## option with the main server. It is disabled by default; set to `true` to enable.
+## only the `v1` interfaces plus the dashboard, and shares the main server's TLS and request settings.
+## It is disabled by default; set to `true` to enable.
 enable_api_server = false
 ## The address to bind the dedicated HTTP API server, in the same form as `addr`.
 ## Defaults to `127.0.0.1:4006`.
 api_server_addr = "127.0.0.1:4006"
+
+## Enterprise only: HAProxy PROXY v1/v2 on the main HTTP port. Configure the backend with
+## `send-proxy` or `send-proxy-v2`; application-level probes must send a header too.
+#+ [http.proxy_protocol]
+## Use `required` to reject connections without a header; default is `off`.
+## @toml2docs:none-default="off"
+#+ mode = "required"
+## Trusted proxy peer CIDRs, not client CIDRs. Must be nonempty in required mode.
+## @toml2docs:none-default
+#+ proxy_networks = ["192.0.2.10/32"]
+
+## Enterprise only: independent trust policy for the dedicated HTTP API port.
+#+ [http.api_proxy_protocol]
+## @toml2docs:none-default="off"
+#+ mode = "required"
+## @toml2docs:none-default
+#+ proxy_networks = ["192.0.2.10/32"]
 
 ## HTTP server TLS options, using the same mode semantics as gRPC.
 ## Both http.addr and the optional http.api_server_addr use these settings.
@@ -155,6 +172,13 @@ runtime_size = 8
 ## @toml2docs:none-default
 #+ max_connection_age = "10m"
 
+## Enterprise only: same policy as `http.proxy_protocol`, for public frontend gRPC only.
+#+ [grpc.proxy_protocol]
+## @toml2docs:none-default="off"
+#+ mode = "required"
+## @toml2docs:none-default
+#+ proxy_networks = ["192.0.2.10/32"]
+
 ## gRPC server TLS options, see `mysql.tls` section.
 [grpc.tls]
 ## TLS mode.
@@ -183,6 +207,13 @@ addr = "127.0.0.1:4002"
 keep_alive = "0s"
 ## Maximum entries in the MySQL prepared statement cache; default is 10,000.
 prepared_stmt_cache_size= 10000
+## Enterprise only: same policy as `http.proxy_protocol`, checked before the MySQL greeting.
+#+ [mysql.proxy_protocol]
+## @toml2docs:none-default="off"
+#+ mode = "required"
+## @toml2docs:none-default
+#+ proxy_networks = ["192.0.2.10/32"]
+
 # MySQL server TLS options.
 [mysql.tls]
 

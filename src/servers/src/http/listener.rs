@@ -27,6 +27,8 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::either::Either;
 
 use crate::error::{AddressBindSnafu, Result};
+use crate::http::HttpOptions;
+#[cfg(test)]
 use crate::tls::TlsOption;
 
 // Bound incomplete handshakes without serializing all incoming connections.
@@ -37,12 +39,17 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct HttpListener {
     listener: TcpListener,
     acceptor: Option<TlsAcceptor>,
-    handshakes: JoinSet<io::Result<(TlsStream<TcpStream>, SocketAddr)>>,
+    #[cfg(feature = "enterprise")]
+    proxy_protocol: Arc<crate::proxy_protocol::ProxyProtocolOptions>,
+    handshakes: JoinSet<io::Result<(HttpIo, SocketAddr)>>,
 }
+
+type HttpIo = Either<TcpStream, TlsStream<TcpStream>>;
 
 impl HttpListener {
     /// Loads the server identity before binding, so invalid TLS configuration fails startup.
-    pub(crate) async fn bind(addr: SocketAddr, tls: &TlsOption) -> Result<Self> {
+    pub(crate) async fn bind(addr: SocketAddr, options: &HttpOptions) -> Result<Self> {
+        let tls = &options.tls;
         // Match GrpcServerBuilder::with_tls_config: prefer does not enable TLS,
         // and certificate watching is currently unsupported.
         if tls.watch {
@@ -65,13 +72,15 @@ impl HttpListener {
         Ok(Self {
             listener,
             acceptor,
+            #[cfg(feature = "enterprise")]
+            proxy_protocol: Arc::new(options.proxy_protocol.clone()),
             handshakes: JoinSet::new(),
         })
     }
 }
 
 impl Listener for HttpListener {
-    type Io = Either<TcpStream, TlsStream<TcpStream>>;
+    type Io = HttpIo;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -79,9 +88,9 @@ impl Listener for HttpListener {
             tokio::select! {
                 Some(result) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
                     match result {
-                        Ok(Ok((stream, addr))) => return (Either::Right(stream), addr),
-                        Ok(Err(err)) => debug!("HTTP TLS handshake failed: {err}"),
-                        Err(err) => warn!("HTTP TLS handshake task failed: {err}"),
+                        Ok(Ok(connection)) => return connection,
+                        Ok(Err(err)) => debug!("HTTP connection handshake failed: {err}"),
+                        Err(err) => warn!("HTTP handshake task failed: {err}"),
                     }
                 }
                 (stream, addr) = Listener::accept(&mut self.listener),
@@ -89,14 +98,27 @@ impl Listener for HttpListener {
                     if let Err(err) = stream.set_nodelay(true) {
                         warn!(err; "Failed to set TCP_NODELAY on incoming HTTP connection");
                     }
-                    let Some(acceptor) = self.acceptor.clone() else {
+                    let direct = self.acceptor.is_none();
+                    #[cfg(feature = "enterprise")]
+                    let direct = direct && self.proxy_protocol.is_off();
+                    if direct {
                         return (Either::Left(stream), addr);
-                    };
+                    }
+                    #[cfg(feature = "enterprise")]
+                    let proxy_protocol = self.proxy_protocol.clone();
+                    let acceptor = self.acceptor.clone();
                     self.handshakes.spawn(async move {
+                        #[cfg(feature = "enterprise")]
+                        let (stream, addr) = {
+                            let mut stream = stream;
+                            let addr = proxy_protocol.client_addr(&mut stream, addr).await?;
+                            (stream, addr)
+                        };
+                        let Some(acceptor) = acceptor else { return Ok((Either::Left(stream), addr)) };
                         let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
                             .await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP TLS handshake timed out"))??;
-                        Ok((stream, addr))
+                        Ok((Either::Right(stream), addr))
                     });
                 }
             }
@@ -144,6 +166,87 @@ mod tests {
             .build()
             .unwrap();
         (dir, tls, client)
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn proxy_protocol_http_connect_info() {
+        let mut server = HttpServerBuilder::new(HttpOptions {
+            proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions::Required {
+                proxy_networks: vec!["127.0.0.1/32".parse().unwrap()],
+            },
+            ..Default::default()
+        })
+        .with_extra_router(Router::new().route(
+            "/peer",
+            routing::get(
+                |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() },
+            ),
+        ))
+        .build();
+        server.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.bind_addr().unwrap();
+        let _stalled = TcpStream::connect(addr).await.unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"PROXY TCP4 192.0.2.8 10.0.0.1 12345 80\r\nGET /peer HTTP/1.1\r\nHost: example\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.ends_with("192.0.2.8:12345"), "{response}");
+        server.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn proxy_protocol_precedes_tls_only_on_configured_http_port() {
+        let (_dir, tls, client) = tls_identity();
+        let (mut main, api) = HttpServerBuilder::new(HttpOptions {
+            tls,
+            enable_api_server: true,
+            api_proxy_protocol: crate::proxy_protocol::ProxyProtocolOptions::Required {
+                proxy_networks: vec!["127.0.0.1/32".parse().unwrap()],
+            },
+            ..Default::default()
+        })
+        .build_servers();
+        let mut api = api.unwrap();
+        for server in [&mut main, &mut api] {
+            server.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        }
+        let url = |addr| format!("https://{addr}/v1/auth/config");
+        let main_addr = main.bind_addr().unwrap();
+        let api_addr = api.bind_addr().unwrap();
+        assert!(
+            client
+                .get(url(main_addr))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(client.get(url(api_addr)).send().await.is_err());
+
+        // A one-connection TCP load balancer; TLS passes through to GreptimeDB.
+        let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb_addr = lb.local_addr().unwrap();
+        let proxy = tokio::spawn(async move {
+            let (mut downstream, _) = lb.accept().await.unwrap();
+            let mut upstream = TcpStream::connect(api_addr).await.unwrap();
+            upstream
+                .write_all(b"PROXY TCP4 192.0.2.8 10.0.0.1 12345 443\r\n")
+                .await
+                .unwrap();
+            tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
+        });
+        let response = client.get(url(lb_addr)).send().await.unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(reqwest::Version::HTTP_2, response.version());
+        proxy.abort();
+        main.shutdown().await.unwrap();
+        api.shutdown().await.unwrap();
     }
 
     #[tokio::test]

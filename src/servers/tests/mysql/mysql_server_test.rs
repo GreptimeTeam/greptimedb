@@ -59,6 +59,8 @@ use crate::{DummyInstance, create_testing_sql_query_handler};
 
 #[derive(Default)]
 struct MysqlOpts<'a> {
+    #[cfg(feature = "enterprise")]
+    proxy_protocol: servers::proxy_protocol::ProxyProtocolOptions,
     tls: TlsOption,
     auth_info: Option<DatabaseAuthInfo<'a>>,
     reject_no_database: bool,
@@ -140,16 +142,19 @@ fn create_mysql_server_with_query_handler(
             .expect("Failed to load certificates and keys"),
     );
 
+    let config = MysqlSpawnConfig::new(
+        opts.tls.should_force_tls(),
+        tls_server_config,
+        0,
+        opts.reject_no_database,
+        10000,
+    );
+    #[cfg(feature = "enterprise")]
+    let config = config.with_proxy_protocol(opts.proxy_protocol);
     Ok(MysqlServer::create_server(
         io_runtime,
         Arc::new(MysqlSpawnRef::new(query_handler, Some(user_provider))),
-        Arc::new(MysqlSpawnConfig::new(
-            opts.tls.should_force_tls(),
-            tls_server_config,
-            0,
-            opts.reject_no_database,
-            10000,
-        )),
+        Arc::new(config),
         None,
     ))
 }
@@ -223,6 +228,45 @@ async fn test_start_mysql_server() -> Result<()> {
             .contains("MySQL server has been started.")
     );
     Ok(())
+}
+
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn proxy_protocol_precedes_mysql_greeting() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::{Duration, timeout};
+
+    let mut server = create_mysql_server(
+        MemTable::default_numbers_table(),
+        MysqlOpts {
+            proxy_protocol: servers::proxy_protocol::ProxyProtocolOptions::Required {
+                proxy_networks: vec!["127.0.0.1/32".parse().unwrap()],
+            },
+            ..Default::default()
+        },
+    )?;
+    server.start("127.0.0.1:0".parse().unwrap()).await?;
+    let mut client = TcpStream::connect(server.bind_addr().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), client.read_u8())
+            .await
+            .is_err()
+    );
+    client
+        .write_all(b"PROXY TCP4 192.0.2.8 10.0.0.1 12345 3306\r\n")
+        .await
+        .unwrap();
+    let mut greeting = [0; 5];
+    timeout(Duration::from_secs(3), client.read_exact(&mut greeting))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&greeting[3..], &[0, 10]); // First packet, MySQL protocol 10.
+    drop(client);
+    server.shutdown().await
 }
 
 #[tokio::test]
