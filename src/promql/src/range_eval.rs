@@ -426,9 +426,7 @@ fn flush_batch(
         kernel(&batch, &mut pending.columns[index]);
     }
     if let [column] = pending.columns.as_slice() {
-        for (offset, &grid_index) in pending.indices.iter().enumerate() {
-            output.push(grid_index, std::slice::from_ref(&column[offset]))?;
-        }
+        output.push_float_column(&pending.indices, column)?;
     } else {
         for (offset, &grid_index) in pending.indices.iter().enumerate() {
             row.clear();
