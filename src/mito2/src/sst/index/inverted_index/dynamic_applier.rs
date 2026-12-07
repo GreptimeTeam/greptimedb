@@ -331,6 +331,29 @@ impl Drop for RetirableApplier {
     }
 }
 
+/// Drops the file-local plan before the wrapper that owns the applier.
+///
+/// `SstApplyPlan` clones strong references to the encoded predicate map and the index
+/// applier. The applier owns the same allocations, so dropping the plan first only
+/// decrements them; the wrapper's blocking-pool destructor then frees the last
+/// references off the query worker. This also holds when the apply future is cancelled,
+/// because `plan` is declared after `applier` and drops first.
+struct PlanDropFirst(Option<SstApplyPlan>);
+
+impl std::ops::Deref for PlanDropFirst {
+    type Target = SstApplyPlan;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("the plan is present until dropped")
+    }
+}
+
+impl Drop for PlanDropFirst {
+    fn drop(&mut self) {
+        self.0.take();
+    }
+}
+
 /// A translated filter set: the applier built from it and the column it guards.
 #[derive(Clone)]
 struct TranslatedFilters {
@@ -424,6 +447,9 @@ impl DynamicInvertedIndexApplier {
             return None;
         };
 
+        // Declared after `applier`: on every exit path, including cancellation, the
+        // plan drops before the applier wrapper retires the shared allocations.
+        let plan = PlanDropFirst(Some(plan));
         let result = applier
             .apply_dynamic(file_id, file_size_hint, &plan.index_applier, metrics)
             .await;
