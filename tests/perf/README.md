@@ -439,6 +439,28 @@ Two latency thresholds are supported, both on the candidate median:
 Any other key in a query's `thresholds` table fails the case as an unsupported
 threshold rather than being ignored.
 
+### Range cache state per iteration
+
+A `TQL ANALYZE VERBOSE` plan text carries the range result cache hits and misses
+of every region scan that consulted the cache. The runner reads those counters
+out of the responses it already stored, after that iteration has been timed, so
+reading them never enters a measured request. Each measurement reports them as
+`targets[].measurements[].range_cache`:
+
+- `hits_per_iteration` / `misses_per_iteration`: one entry per iteration. An
+  iteration whose plan carried no counter, such as a Prometheus HTTP query or a
+  failed request, reports `null`; a measurement whose iterations all report
+  `null` reports `range_cache: null`. Neither is a zero-hit measurement.
+- `total_hits` / `total_misses`: the sum over the iterations that reported.
+- `unmeasured_iterations`: how many iteration entries are `null`.
+
+Both targets run the same query against their own cache. A base that stays warm
+(9-10 of 10 ranges hit per iteration) and a candidate that stays cold (2 hits, 8
+misses) produce different latency for the same work, so the two are not
+comparable numbers. `query-regression-summary.py` renders the totals as a
+`hit/miss` column per target and lists every iteration's pair under "Range cache
+per iteration".
+
 ## Native PromQL route enforcement
 
 The native fused-series PromQL route is off by default

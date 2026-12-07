@@ -75,6 +75,32 @@ def threshold_status(thresholds: list[dict[str, Any]], query: str) -> str:
     return ", ".join(f"{t.get('threshold')}: {t.get('status')}" for t in hits)
 
 
+def iteration_cache_pairs(measurement: dict[str, Any]) -> list[str] | None:
+    """The hit/miss pair of every iteration, or None when none was measured."""
+    cache = measurement.get("range_cache")
+    if not isinstance(cache, dict):
+        return None
+    hits = cache.get("hits_per_iteration") or []
+    misses = cache.get("misses_per_iteration") or []
+    pairs = []
+    for index in range(max(len(hits), len(misses))):
+        hit = hits[index] if index < len(hits) else None
+        miss = misses[index] if index < len(misses) else None
+        pairs.append("?" if hit is None or miss is None else f"{hit}/{miss}")
+    return pairs
+
+
+def cache_totals_cell(measurement: dict[str, Any]) -> str:
+    cache = measurement.get("range_cache")
+    if not isinstance(cache, dict):
+        return "N/A"
+    cell = f"{esc(cache.get('total_hits'))}/{esc(cache.get('total_misses'))}"
+    unmeasured = cache.get("unmeasured_iterations")
+    if isinstance(unmeasured, int) and unmeasured > 0:
+        cell += f" ({unmeasured} without counters)"
+    return cell
+
+
 def target_table(targets: list[dict[str, Any]]) -> str:
     rows = ["| Target | Status | Validation errors | Region | Datanode data home |", "| --- | --- | ---: | --- | --- |"]
     for target in targets:
@@ -104,24 +130,46 @@ def comparison_table(targets: list[dict[str, Any]], thresholds: list[dict[str, A
     candidate = measurement_map(targets[1])
     names = sorted(set(base) | set(candidate))
     rows = [
-        "| Query | Base median ms | Base p95 ms | Candidate median ms | Candidate p95 ms | Regression | Threshold |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Query | Base median ms | Base p95 ms | Base hit/miss | Candidate median ms | Candidate p95 ms | Candidate hit/miss | Regression | Threshold |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for name in names:
         bm = base.get(name, {})
         cm = candidate.get(name, {})
         rows.append(
-            "| {q} | {bm} | {bp} | {cm} | {cp} | {reg} | {th} |".format(
+            "| {q} | {bm} | {bp} | {bc} | {cm} | {cp} | {cc} | {reg} | {th} |".format(
                 q=esc(name),
                 bm=fmt_ms(bm.get("latency_ms_median")),
                 bp=fmt_ms(bm.get("latency_ms_p95")),
+                bc=cache_totals_cell(bm),
                 cm=fmt_ms(cm.get("latency_ms_median")),
                 cp=fmt_ms(cm.get("latency_ms_p95")),
+                cc=cache_totals_cell(cm),
                 reg=regression_pct(bm.get("latency_ms_median"), cm.get("latency_ms_median")),
                 th=esc(threshold_status(thresholds, name)),
             )
         )
     return "\n".join(rows)
+
+
+def iteration_cache_table(targets: list[dict[str, Any]]) -> str:
+    """Per-iteration range cache hits/misses of both targets, one row per target."""
+    maps = [(target, measurement_map(target)) for target in targets]
+    names = sorted({name for _, measurements in maps for name in measurements})
+    rows = ["| Query | Target | hit/miss per iteration |", "| --- | --- | --- |"]
+    for name in names:
+        for target, measurements in maps:
+            pairs = iteration_cache_pairs(measurements.get(name, {}))
+            if pairs is None:
+                continue
+            rows.append(
+                "| {q} | {t} | {pairs} |".format(
+                    q=esc(name),
+                    t=esc(target.get("name")),
+                    pairs=" ".join(pairs),
+                )
+            )
+    return "\n".join(rows) if len(rows) > 2 else ""
 
 
 def otlp_comparison_table(targets: list[dict[str, Any]], thresholds: list[dict[str, Any]]) -> str:
@@ -201,6 +249,20 @@ def build_markdown(
         )
     else:
         lines.extend(["", "### Query comparison", "", comparison_table(targets, report.get("thresholds") or [])])
+        per_iteration = iteration_cache_table(targets)
+        if per_iteration:
+            lines.extend(
+                [
+                    "",
+                    "### Range cache per iteration",
+                    "",
+                    "`hit/miss` is the range result cache state the verbose plan reported for that "
+                    "iteration; a mismatch between the two targets means they were not comparing the "
+                    "same cache state.",
+                    "",
+                    per_iteration,
+                ]
+            )
 
     not_enforced = [t for t in report.get("thresholds") or [] if t.get("status") == "not_enforced"]
     if not_enforced:
