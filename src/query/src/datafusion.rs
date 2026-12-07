@@ -1551,6 +1551,7 @@ mod tests {
         async fn compact_region(
             &self,
             _region_id: store_api::storage::RegionId,
+            _request: store_api::region_request::RegionCompactRequest,
             _ctx: session::context::QueryContextRef,
         ) -> common_query::error::Result<common_base::AffectedRows> {
             unimplemented!("unexpected compact_region")

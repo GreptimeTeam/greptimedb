@@ -12,15 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::manifest::action::{RegionEdit, RegionMetaAction};
+//! MySQL-specific scan support: connection, wire-column type mapping, value
+//! decoding, and result streaming.
 
-#[test]
-fn test_edit_action_tag_matches_serialized_enum() {
-    let encoded = serde_json::to_value(RegionMetaAction::Edit(RegionEdit::default())).unwrap();
-    let object = encoded.as_object().unwrap();
-    assert_eq!(1, object.len(), "action must stay externally tagged");
-    assert!(
-        object.contains_key(super::EDIT_ACTION_TAG),
-        "the delta guard reads raw JSON by tag; keep EDIT_ACTION_TAG in sync with RegionMetaAction"
-    );
-}
+pub(crate) mod connection;
+pub(crate) mod convert;
+pub(crate) mod decode;
+pub(crate) mod stream;
