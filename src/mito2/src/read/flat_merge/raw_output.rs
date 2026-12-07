@@ -132,28 +132,35 @@ impl RawInput {
     /// Resolves the new block and any live peer that can compare a sequence with it.
     /// A pair of cursors can acquire a new tie only when one loads a new block.
     fn resolve_sequences(&self, active: &[Option<Self>]) -> Result<u64> {
-        let incoming = self.unresolved_sequence();
         let mut resolved = 0;
-        for peer in active.iter().flatten() {
-            let competing = peer.unresolved_sequence();
-            if incoming.is_none() && competing.is_none() {
-                continue;
+        if let Some(incoming) = self.unresolved_sequence() {
+            // A deferred sequence belongs to one exact series. Compute its bounds once, and
+            // only inspect the peer's sequence after its key and time could tie.
+            let bounds = self.uniform_bounds()?;
+            let mut incoming = Some(incoming);
+            for peer in active.iter().flatten() {
+                if let Some((key, first, last)) = bounds
+                    && !peer.may_tie(key, first, last)?
+                {
+                    continue;
+                }
+                if let Some(sequence) = incoming.take() {
+                    resolved += u64::from(sequence.resolve()?);
+                }
+                if let Some(sequence) = peer.unresolved_sequence() {
+                    resolved += u64::from(sequence.resolve()?);
+                }
             }
-            // An unresolved sequence always belongs to a single exact series.
-            let (deferred, other) = if incoming.is_some() {
-                (self, peer)
-            } else {
-                (peer, self)
-            };
-            if let Some((key, first, last)) = deferred.uniform_bounds()?
-                && !other.may_tie(key, first, last)?
-            {
-                continue;
-            }
-            if let Some(sequence) = incoming {
-                resolved += u64::from(sequence.resolve()?);
-            }
-            if let Some(sequence) = competing {
+        } else {
+            for peer in active.iter().flatten() {
+                let Some(sequence) = peer.unresolved_sequence() else {
+                    continue;
+                };
+                if let Some((key, first, last)) = peer.uniform_bounds()?
+                    && !self.may_tie(key, first, last)?
+                {
+                    continue;
+                }
                 resolved += u64::from(sequence.resolve()?);
             }
         }
@@ -161,17 +168,23 @@ impl RawInput {
     }
 
     fn may_tie(&self, key: &Buffer, first: i64, last: i64) -> Result<bool> {
-        if let Self::Flat(batch) = self {
-            return Ok(flat_may_contain_key_time(
-                batch,
-                key.as_slice(),
-                first,
-                last,
-            ));
+        let other = match self {
+            Self::Flat(batch) => {
+                return Ok(flat_may_contain_key_time(
+                    batch,
+                    key.as_slice(),
+                    first,
+                    last,
+                ));
+            }
+            Self::Dense { key, .. } | Self::FloatPut { key, .. } => key,
+        };
+        if other != key {
+            return Ok(false);
         }
         Ok(self
             .uniform_bounds()?
-            .is_none_or(|(other, low, high)| other == key && first <= high && low <= last))
+            .is_none_or(|(_, low, high)| first <= high && low <= last))
     }
 
     fn float_rows(&self) -> Result<FloatRows<'_>> {
