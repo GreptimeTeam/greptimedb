@@ -394,13 +394,7 @@ fn operator_table_provider() -> DfTableSourceProvider {
             })
             .unwrap();
     }
-    DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
+    DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
 }
 
 fn operator_eval_stmt(expr: &str) -> EvalStmt {
@@ -903,7 +897,6 @@ async fn build_test_table_provider_with_distinct_tags(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -1189,7 +1182,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         }));
         Arc::new(ctx)
     };
-    DfTableSourceProvider::new(catalog_list, false, query_ctx, DummyDecoder::arc(), false)
+    DfTableSourceProvider::new(catalog_list, false, query_ctx, DummyDecoder::arc())
 }
 
 thread_local! {
@@ -1374,7 +1367,6 @@ async fn native_engine_temporality_marker_provider() -> DfTableSourceProvider {
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -1434,7 +1426,6 @@ async fn build_test_table_provider_with_nullable_tag(table_name: &str) -> DfTabl
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -1516,7 +1507,6 @@ async fn build_test_table_provider_with_options(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -1704,7 +1694,6 @@ fn build_one_native_table(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -1849,7 +1838,6 @@ async fn build_test_native_histogram_tables_with_flags(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -1910,7 +1898,6 @@ async fn build_test_multi_histogram_table_provider(table_name: &str) -> DfTableS
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -2015,7 +2002,6 @@ async fn build_test_mixed_native_histogram_table_provider_with_marker(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -2128,13 +2114,7 @@ fn classic_and_native_histogram_table_provider(
         })
         .unwrap();
 
-    DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
+    DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
 }
 
 async fn build_test_table_provider_with_tsid(
@@ -2332,7 +2312,6 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_field_order(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -2396,7 +2375,6 @@ async fn build_test_table_provider_with_fields(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -5593,13 +5571,7 @@ async fn native_mixed_kind_provider() -> DfTableSourceProvider {
             })
             .unwrap();
     }
-    DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
+    DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
 }
 
 /// Two operands whose many side carries a label the one side does not: `hist_extra` has `extra`,
@@ -5633,13 +5605,7 @@ async fn native_include_tag_provider() -> DfTableSourceProvider {
             })
             .unwrap();
     }
-    DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
+    DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
 }
 
 /// Two operands whose label schemas differ: `hist` carries `job`, `floats` only `host`.
@@ -5672,13 +5638,7 @@ async fn native_disjoint_tag_provider() -> DfTableSourceProvider {
             })
             .unwrap();
     }
-    DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
+    DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
 }
 
 /// A histogram and a float selector pair as two evaluated frames, and the declared value column
@@ -7030,7 +6990,6 @@ fn native_tables_provider_with_tag_types(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -8398,13 +8357,7 @@ async fn native_classic_histogram_provider() -> DfTableSourceProvider {
             table: EmptyTable::from_table_info(&info),
         })
         .unwrap();
-    DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
+    DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
 }
 
 /// Two classic-histogram functions over raw series: a `histogram_quantile` reads each histogram off
@@ -9238,13 +9191,7 @@ async fn native_fused_clamp_aggregate_is_admitted() {
                 ),
             })
             .unwrap();
-        DfTableSourceProvider::new(
-            catalog,
-            false,
-            QueryContext::arc(),
-            DummyDecoder::arc(),
-            false,
-        )
+        DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc())
     };
     let state = build_query_engine_state();
     let provider = make_provider();
@@ -12141,7 +12088,6 @@ async fn tsid_is_not_used_when_physical_table_is_missing() {
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     );
 
     let plan = PromPlanner::stmt_to_plan(table_provider, &eval_stmt, &build_query_engine_state())
@@ -13415,13 +13361,8 @@ async fn timestamp_filters_native_histogram_stale_marker_before_projection() {
             table,
         })
         .unwrap();
-    let provider = DfTableSourceProvider::new(
-        catalog,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    );
+    let provider =
+        DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc());
     let state = build_query_engine_state();
     let plan = PromPlanner::stmt_to_plan(
         provider,
@@ -14391,7 +14332,6 @@ async fn build_subquery_offset_probe_provider() -> DfTableSourceProvider {
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -15451,7 +15391,6 @@ async fn test_non_ms_precision() {
             false,
             QueryContext::arc(),
             DummyDecoder::arc(),
-            true,
         ),
         &EvalStmt {
             expr: parser::parse("metrics{tag = \"1\"}").unwrap(),
@@ -15476,7 +15415,6 @@ async fn test_non_ms_precision() {
             false,
             QueryContext::arc(),
             DummyDecoder::arc(),
-            true,
         ),
         &EvalStmt {
             expr: parser::parse("avg_over_time(metrics{tag = \"1\"}[5s])").unwrap(),
@@ -16461,7 +16399,6 @@ async fn build_test_table_provider_with_string_field(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
@@ -17704,7 +17641,6 @@ async fn build_count_values_table_provider_with_value_array(
         false,
         QueryContext::arc(),
         DummyDecoder::arc(),
-        false,
     )
 }
 
