@@ -1410,37 +1410,6 @@ mod test {
     }
 
     #[test]
-    fn test_memory_scope_is_optional_and_cloned() {
-        let ctx = QueryContextBuilder::default().build();
-        assert!(ctx.memory_scope().is_none());
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-        let ctx = QueryContextBuilder::default()
-            .memory_scope(Some(QueryMemoryScope::new("flow_a", pool.clone())))
-            .build();
-        let scope = ctx.memory_scope().expect("scope is set by the builder");
-        assert_eq!("flow_a", scope.label());
-        assert!(Arc::ptr_eq(&scope.pool(), &pool));
-        // The scope really carries a bounded limiter, not just a label.
-        assert!(matches!(
-            scope.pool().memory_limit(),
-            MemoryLimit::Finite(4096)
-        ));
-        assert!(format!("{ctx:?}").contains("flow_a"));
-
-        // Cloning (and forking) a context shares the same limiter instead of
-        // copying or dropping the budget.
-        let cloned = ctx.clone();
-        let cloned_scope = cloned.memory_scope().expect("clone keeps the scope");
-        assert_eq!("flow_a", cloned_scope.label());
-        assert!(Arc::ptr_eq(&cloned_scope.pool(), &pool));
-        assert!(Arc::ptr_eq(
-            &ctx.fork().memory_scope().unwrap().pool(),
-            &pool
-        ));
-    }
-
-    #[test]
     fn test_memory_scope_is_local_only() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
         let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");

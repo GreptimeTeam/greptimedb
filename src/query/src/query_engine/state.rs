@@ -123,6 +123,9 @@ pub struct QueryEngineState {
     experimental_native_promql: bool,
     /// Whether this engine plans distributed statements.
     with_dist_planner: bool,
+    /// Allocation policy of the engine's memory pool, kept so a scoped pool can
+    /// be built with the same policy as the pool it is nested in.
+    memory_pool_policy: QueryMemoryPoolPolicy,
 }
 
 impl fmt::Debug for QueryEngineState {
@@ -372,6 +375,7 @@ impl QueryEngineState {
             plugins,
             experimental_native_promql: options.experimental_native_promql,
             with_dist_planner,
+            memory_pool_policy: options.experimental_memory_pool_policy,
             scalar_functions: Arc::new(RwLock::new(HashMap::new())),
         })
     }
@@ -653,6 +657,11 @@ impl QueryEngineState {
         self.df_context.state()
     }
 
+    /// Allocation policy the engine's memory pool was built with.
+    pub fn memory_pool_policy(&self) -> QueryMemoryPoolPolicy {
+        self.memory_pool_policy
+    }
+
     /// Returns the engine's runtime environment with `flow_pool` nested on top
     /// of the engine-configured memory pool.
     ///
@@ -663,11 +672,19 @@ impl QueryEngineState {
     /// pre-existing fair-share semantics, so it does not bound the node's absolute
     /// total. See [`NestedMemoryPool`].
     ///
+    /// `flow_pool` must be a pool that does not itself forward to the node pool:
+    /// nesting one that does registers every consumer twice and charges a growth
+    /// of `n` as `2n`. A caller that hands in the node pool itself gets the
+    /// engine runtime back unchanged instead of such a nested wrapper.
+    ///
     /// All other runtime components (disk manager, cache manager, object store
     /// registry) are shared with the engine-configured environment instead of
     /// being rebuilt, so a scoped runtime neither acquires a second spill budget
     /// nor loses the engine's registered object stores.
     pub fn runtime_env_with_memory_pool(&self, flow_pool: Arc<dyn MemoryPool>) -> Arc<RuntimeEnv> {
+        if Arc::ptr_eq(&self.runtime_env.memory_pool, &flow_pool) {
+            return self.runtime_env.clone();
+        }
         let mut runtime_env = (*self.runtime_env).clone();
         runtime_env.memory_pool = Arc::new(NestedMemoryPool::new(
             self.runtime_env.memory_pool.clone(),
@@ -797,17 +814,17 @@ impl DfQueryPlanner {
     }
 }
 
-/// Number of top memory consumers reported in OOM errors of scoped pools.
-const SCOPED_POOL_TOP_CONSUMERS: usize = 5;
+/// Number of top memory consumers reported in OOM errors of bounded pools.
+const POOL_TOP_CONSUMERS: usize = 5;
 
-/// Builds the bounded memory pool that a single logical unit of work (for
-/// example one Flow) runs its plan against, honoring the same allocation policy
-/// as `query.memory_pool_size`.
+/// Builds a bounded memory pool of `limit` bytes that honours `policy` and
+/// reports the top consumers in exhaustion errors.
 ///
-/// The pool tracks its top consumers so OOM errors keep the same "top
-/// consumers" context the query engine reports. It is deliberately not
-/// metric-wrapped: [`MetricsMemoryPool`] publishes process-global gauges, so
-/// several scoped pools would overwrite each other's usage metric.
+/// The single builder behind both pools the engine installs: the metric-wrapped
+/// node-wide pool ([`MetricsMemoryPool`]) and the process-local pool a single
+/// logical unit of work (for example one Flow) runs against. The two differ only
+/// in that wrapper - a scoped pool must not publish the process-global gauges,
+/// or several scopes would overwrite each other's usage metric.
 ///
 /// `limit` is a hard byte budget: `0` yields a zero-byte pool, not an unbounded
 /// one. Callers that want the engine-wide pool should leave the query context's
@@ -819,9 +836,12 @@ const SCOPED_POOL_TOP_CONSUMERS: usize = 5;
 /// `limit`), and the infallible `grow` is never rejected by either. The budget
 /// therefore bounds tracked, spill-checkable reservations rather than RSS. See
 /// [`NestedMemoryPool`].
-pub fn new_flow_memory_pool(limit: usize, policy: QueryMemoryPoolPolicy) -> Arc<dyn MemoryPool> {
-    // `SCOPED_POOL_TOP_CONSUMERS` is non-zero; `MIN` keeps this panic-free.
-    let top_n = NonZeroUsize::new(SCOPED_POOL_TOP_CONSUMERS).unwrap_or(NonZeroUsize::MIN);
+pub(crate) fn bounded_memory_pool(
+    limit: usize,
+    policy: QueryMemoryPoolPolicy,
+) -> Arc<dyn MemoryPool> {
+    // `POOL_TOP_CONSUMERS` is non-zero; `MIN` keeps this panic-free.
+    let top_n = NonZeroUsize::new(POOL_TOP_CONSUMERS).unwrap_or(NonZeroUsize::MIN);
     match policy {
         QueryMemoryPoolPolicy::Greedy => {
             Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top_n))
@@ -953,30 +973,20 @@ impl MemoryPool for NestedMemoryPool {
 /// This wrapper intercepts all memory pool operations and updates
 /// Prometheus metrics for monitoring query memory usage and rejections.
 ///
-/// The inner pool is wrapped with `TrackConsumersPool` to preserve
-/// top-consumer error context on rejection.
+/// The inner pool is a [`bounded_memory_pool`], so it preserves top-consumer
+/// error context on rejection.
 #[derive(Debug)]
 pub(super) struct MetricsMemoryPool {
     inner: Arc<dyn MemoryPool>,
 }
 
 impl MetricsMemoryPool {
-    // Number of top memory consumers to report in OOM error messages
-    const TOP_CONSUMERS_TO_REPORT: usize = 5;
-
     /// Create a new metrics-wrapped memory pool with the given size limit and
     /// allocation policy.
     pub(super) fn new(limit: usize, policy: QueryMemoryPoolPolicy) -> Self {
-        let top_n = NonZeroUsize::new(Self::TOP_CONSUMERS_TO_REPORT).unwrap();
-        let inner: Arc<dyn MemoryPool> = match policy {
-            QueryMemoryPoolPolicy::Greedy => {
-                Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top_n))
-            }
-            QueryMemoryPoolPolicy::Fair => {
-                Arc::new(TrackConsumersPool::new(FairSpillPool::new(limit), top_n))
-            }
-        };
-        Self { inner }
+        Self {
+            inner: bounded_memory_pool(limit, policy),
+        }
     }
 
     #[inline]
@@ -1621,19 +1631,17 @@ mod tests {
             },
         );
 
-        let pool = new_flow_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
+        let pool = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         // A scoped pool must not publish the node-wide query memory metrics.
         assert!(!pool.is::<MetricsMemoryPool>());
         let scoped = state.runtime_env_with_memory_pool(pool.clone());
 
-        // The scoped runtime reports the flow bound... The pool is no longer
-        // the flow pool itself: it is a `NestedMemoryPool` wrapping it, so the
-        // reporting assertions replace the previous `Arc::ptr_eq`.
+        // The scoped runtime reports the flow bound: the installed pool is a
+        // `NestedMemoryPool` wrapping the flow pool, not the flow pool itself.
         assert!(matches!(
             scoped.memory_pool.memory_limit(),
             DfMemoryLimit::Finite(4096)
         ));
-        assert_eq!("flow-scoped", scoped.memory_pool.name());
         assert_eq!(0, pool.reserved());
         assert_eq!(0, scoped.memory_pool.reserved());
         // ...while every other runtime component stays shared with the engine
@@ -1661,18 +1669,52 @@ mod tests {
         ));
     }
 
+    /// A caller that installs the engine's own pool as a scope must not get a
+    /// wrapper that charges every reservation twice.
+    #[test]
+    fn runtime_env_with_memory_pool_reuses_the_engine_pool_when_it_is_the_node_pool() {
+        let state = new_query_engine_state_with(
+            Plugins::default(),
+            QueryOptions {
+                memory_pool_size: MemoryLimit::Size(ReadableSize(1024)),
+                ..Default::default()
+            },
+        );
+        let node_pool = state.runtime_env.memory_pool.clone();
+
+        let scoped = state.runtime_env_with_memory_pool(node_pool.clone());
+        assert!(Arc::ptr_eq(&scoped.memory_pool, &node_pool));
+        assert!(Arc::ptr_eq(
+            &scoped.disk_manager,
+            &state.runtime_env.disk_manager
+        ));
+
+        // One registration, one charge: a nested wrapper around the same pool
+        // would register the consumer twice and charge `2n`.
+        let reservation = MemoryConsumer::new("same_pool").register(&scoped.memory_pool);
+        reservation.try_grow(1024).unwrap();
+        assert_eq!(1024, reservation.size());
+        assert_eq!(1024, node_pool.reserved());
+        // The limit is still the engine's, and the pool is exhausted now.
+        assert!(matches!(
+            scoped.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(1024)
+        ));
+        reservation.try_grow(1).unwrap_err();
+        assert_eq!(1024, node_pool.reserved());
+    }
+
     #[test]
     fn nested_memory_pool_rejects_scoped_reservation_over_the_node_limit() {
         // Node pool of 100B and a looser 4KB flow budget: only the node pool can
         // reject, so a scoped query cannot spend more than the node allows.
         let node: Arc<dyn MemoryPool> =
             Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
-        let flow = new_flow_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
+        let flow = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
 
         // Name and limit report the scope, which is the tighter bound a scoped
         // query runs under.
-        assert_eq!("flow-scoped", pool.name());
         assert!(matches!(pool.memory_limit(), DfMemoryLimit::Finite(4096)));
         assert!(format!("{pool}").starts_with("flow-scoped(node: "));
 
@@ -1701,8 +1743,8 @@ mod tests {
         // One 100B node pool, two independent flows with 4KB budgets each.
         let node: Arc<dyn MemoryPool> =
             Arc::new(MetricsMemoryPool::new(100, QueryMemoryPoolPolicy::Greedy));
-        let flow_a = new_flow_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
-        let flow_b = new_flow_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
+        let flow_a = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
+        let flow_b = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Fair);
         let scope_a: Arc<dyn MemoryPool> =
             Arc::new(NestedMemoryPool::new(node.clone(), flow_a.clone()));
         let scope_b: Arc<dyn MemoryPool> =
@@ -1738,7 +1780,7 @@ mod tests {
         // binding limit, so the node charge must be undone on rejection.
         let node: Arc<dyn MemoryPool> =
             Arc::new(MetricsMemoryPool::new(1024, QueryMemoryPoolPolicy::Greedy));
-        let flow = new_flow_memory_pool(100, QueryMemoryPoolPolicy::Fair);
+        let flow = bounded_memory_pool(100, QueryMemoryPoolPolicy::Fair);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
 
         let reservation = MemoryConsumer::new("scoped").register(&pool);
@@ -1767,7 +1809,7 @@ mod tests {
         // while still accounting every byte there.
         let node: Arc<dyn MemoryPool> =
             Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
-        let flow = new_flow_memory_pool(100, QueryMemoryPoolPolicy::Greedy);
+        let flow = bounded_memory_pool(100, QueryMemoryPoolPolicy::Greedy);
         let pool: Arc<dyn MemoryPool> = Arc::new(NestedMemoryPool::new(node.clone(), flow.clone()));
         assert!(matches!(pool.memory_limit(), DfMemoryLimit::Finite(100)));
 

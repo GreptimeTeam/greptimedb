@@ -75,7 +75,7 @@ impl GrpcQueryHandler for Instance {
             // out into. A scope attached only in `engine_context` never reaches a
             // context captured before `engine_context` runs, so each of those
             // executions would derive an independent full budget instead of sharing
-            // one. The context is forked, never mutated in place, and comes back
+            // one. The context is copied, never mutated in place, and comes back
             // unchanged when the request declares no budget.
             //
             // Resolution is fallible and runs before the statement is dispatched:

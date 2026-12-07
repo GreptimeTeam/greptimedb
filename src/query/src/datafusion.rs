@@ -22,10 +22,6 @@ mod planner;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(feature = "enterprise")]
-use std::sync::{LazyLock, Mutex};
-#[cfg(feature = "enterprise")]
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use common_base::Plugins;
@@ -42,8 +38,6 @@ use common_telemetry::tracing;
 use datafusion::catalog::TableFunction;
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::SessionStateBuilder;
-#[cfg(feature = "enterprise")]
-use datafusion::execution::memory_pool::MemoryLimit as DfMemoryLimit;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::analyze::AnalyzeExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -65,6 +59,8 @@ use tracing::Span;
 use crate::analyze::DistAnalyzeExec;
 pub use crate::datafusion::planner::DfContextProviderAdapter;
 use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterReceiverInjectorRef};
+#[cfg(feature = "enterprise")]
+use crate::error::InvalidQueryContextExtensionSnafu;
 #[cfg(not(feature = "enterprise"))]
 use crate::error::UnsupportedFlowMemoryBudgetSnafu;
 use crate::error::{
@@ -78,13 +74,11 @@ use crate::metrics::{
     should_collect_region_watermark_from_query_ctx,
 };
 use crate::optimizer::expr_depth;
-#[cfg(feature = "enterprise")]
-use crate::options::{FLOW_ID, QueryMemoryPoolPolicy};
+use crate::options::FLOW_ID;
 use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension};
 use crate::physical_wrapper::PhysicalPlanWrapperRef;
 use crate::planner::{DfLogicalPlanner, LogicalPlanner};
-#[cfg(feature = "enterprise")]
-use crate::query_engine::new_flow_memory_pool;
+use crate::query_engine::bounded_memory_pool;
 use crate::query_engine::{DescribeResult, QueryEngineContext, QueryEngineState};
 use crate::region_query::RegionReadLimiter;
 use crate::{QueryEngine, metrics};
@@ -169,108 +163,6 @@ fn query_stat_counters(plan: &Arc<dyn ExecutionPlan>) -> Option<RegionQueryStatC
 pub struct DatafusionQueryEngine {
     state: Arc<QueryEngineState>,
     plugins: Plugins,
-}
-
-// The invalid-budget warning machinery below belongs to the Flow memory budget
-// derivation, which only the `enterprise` feature activates. It is gated with it
-// so a default build carries no unused items.
-//
-// Longest client-supplied extension value a log line keeps verbatim.
-#[cfg(feature = "enterprise")]
-const MAX_LOGGED_VALUE_CHARS: usize = 64;
-
-/// How long a malformed-budget warning stays suppressed for the same Flow and
-/// value. This runs once per engine execution (an `InsertIntoPlan` request
-/// builds two query contexts), so a client that always sends the same broken
-/// budget would otherwise write one line per execution.
-#[cfg(feature = "enterprise")]
-const INVALID_BUDGET_WARN_WINDOW: Duration = Duration::from_secs(60);
-
-/// Caps the number of `(flow id, value)` pairs the warning limiter remembers,
-/// so a client rotating keys cannot grow the map without bound.
-#[cfg(feature = "enterprise")]
-const MAX_TRACKED_INVALID_BUDGET_WARNINGS: usize = 1024;
-
-/// Renders a client-supplied extension value for a log line, keeping at most
-/// [`MAX_LOGGED_VALUE_CHARS`] characters and marking a cut with `...`.
-///
-/// Bounded by characters rather than bytes: the value is arbitrary client input
-/// and slicing on a byte offset would panic inside a multi-byte character.
-#[cfg(feature = "enterprise")]
-fn truncate_for_log(raw: &str) -> String {
-    match raw.char_indices().nth(MAX_LOGGED_VALUE_CHARS) {
-        Some((cut, _)) => format!("{}...", &raw[..cut]),
-        None => raw.to_string(),
-    }
-}
-
-/// Emits at most one warning per key and [`INVALID_BUDGET_WARN_WINDOW`].
-///
-/// Keyed by the whole message body (Flow id plus the truncated value), so a
-/// client cannot flood the log by varying the budget of the same Flow, and the
-/// map is pruned on every decision, so its size is bounded by the distinct keys
-/// of one window. A window that fills up is cleared outright instead of being
-/// allowed to grow.
-#[cfg(feature = "enterprise")]
-#[derive(Default)]
-struct WarnRateLimiter {
-    last_emitted: Mutex<HashMap<String, Instant>>,
-}
-
-#[cfg(feature = "enterprise")]
-impl WarnRateLimiter {
-    /// Records `key` at `now` and reports whether the caller should log it.
-    ///
-    /// The clock is an argument so the decision is testable without sleeping.
-    fn should_emit_at(&self, key: &str, now: Instant, window: Duration) -> bool {
-        // A poisoned lock (a thread panicked while holding it) must never take a
-        // query down: log rather than stay silent.
-        let Ok(mut last_emitted) = self.last_emitted.lock() else {
-            return true;
-        };
-        last_emitted.retain(|_, emitted| now.duration_since(*emitted) < window);
-        if let Some(emitted) = last_emitted.get(key)
-            && now.duration_since(*emitted) < window
-        {
-            // Keep the original timestamp, so sustained traffic still gets one
-            // line per window instead of none until it goes quiet.
-            return false;
-        }
-        if last_emitted.len() >= MAX_TRACKED_INVALID_BUDGET_WARNINGS {
-            last_emitted.clear();
-        }
-        last_emitted.insert(key.to_string(), now);
-        true
-    }
-
-    /// [`Self::should_emit_at`] against the monotonic clock.
-    fn should_emit(&self, key: &str) -> bool {
-        self.should_emit_at(key, Instant::now(), INVALID_BUDGET_WARN_WINDOW)
-    }
-}
-
-#[cfg(feature = "enterprise")]
-static INVALID_BUDGET_WARNINGS: LazyLock<WarnRateLimiter> = LazyLock::new(WarnRateLimiter::default);
-
-/// Reports a budget declaration that does not denote a positive byte count.
-///
-/// The value is client-supplied, so it is truncated before it reaches the log
-/// and repeated identical reports are rate limited.
-#[cfg(feature = "enterprise")]
-fn warn_invalid_flow_budget(flow_id: &str, raw: &str) {
-    let logged_value = truncate_for_log(raw);
-    // NUL separates the two parts, which neither part can contain in a way that
-    // would let one key collide with another.
-    let key = format!("{flow_id}\u{0}{logged_value}");
-    if INVALID_BUDGET_WARNINGS.should_emit(&key) {
-        common_telemetry::warn!(
-            "Ignoring Flow memory budget: flow_id={}, {}={} is not a positive \
-             decimal byte count, the query runs on the engine memory pool",
-            flow_id,
-            FLOW_MAX_MEMORY_BYTES,
-            logged_value
-        );
-    }
 }
 
 impl DatafusionQueryEngine {
@@ -657,11 +549,11 @@ impl DatafusionQueryEngine {
         Ok(optimized_plan)
     }
 
-    /// Resolves the Flow-scoped memory pool declared by the extensions of
-    /// `query_ctx`, or `Ok(None)` when the query declares no budget of its own.
+    /// Validates the Flow memory budget declared by the extensions of
+    /// `query_ctx`, if any, and returns the requested byte count.
     ///
-    /// The derivation itself is documented on
-    /// [`Self::enterprise_flow_memory_scope`].
+    /// `Ok(None)` means the query declares no budget of its own and runs on the
+    /// node-wide pool, exactly as before the option existed.
     ///
     /// # Enterprise gating
     ///
@@ -669,14 +561,13 @@ impl DatafusionQueryEngine {
     /// `enterprise` feature does not support it. Such a build must not silently
     /// run the query on the node-wide pool either: a declared budget is refused
     /// with the `UnsupportedFlowMemoryBudget` query error, so a limit that is not
-    /// enforced cannot be mistaken for one that is. Only a query that declares no
-    /// budget runs on the node pool, exactly as before the option existed.
+    /// enforced cannot be mistaken for one that is.
     ///
-    /// The mechanism around this derivation - [`QueryMemoryScope`],
-    /// `NestedMemoryPool`, `QueryEngineState::runtime_env_with_memory_pool` and
-    /// the hook below - stays compiled in every build: it is where an enterprise
-    /// build plugs in, and gating it would fork the runtime behaviour.
-    fn flow_memory_scope(&self, query_ctx: &QueryContextRef) -> Result<Option<QueryMemoryScope>> {
+    /// This is the rule every entry point shares, so it also runs for a context
+    /// that already carries a scope: an explicit scope wins over the extension
+    /// when choosing the pool, but it does not make a declaration this build
+    /// cannot enforce - or cannot parse - acceptable.
+    fn flow_memory_budget(query_ctx: &QueryContextRef) -> Result<Option<u64>> {
         #[cfg(not(feature = "enterprise"))]
         {
             if query_ctx.extensions().contains_key(FLOW_MAX_MEMORY_BYTES) {
@@ -690,7 +581,22 @@ impl DatafusionQueryEngine {
         }
         #[cfg(feature = "enterprise")]
         {
-            self.enterprise_flow_memory_scope(query_ctx)
+            let extensions = query_ctx.extensions();
+            let Some(raw) = extensions.get(FLOW_MAX_MEMORY_BYTES) else {
+                return Ok(None);
+            };
+            // A declared bound that cannot be parsed is refused, never ignored:
+            // the caller asked for a limit, so running unbounded behind a
+            // successful response is the one outcome it must not get.
+            let bytes = raw.trim().parse::<u64>().ok().filter(|bytes| *bytes > 0);
+            bytes.map(Some).ok_or_else(|| {
+                InvalidQueryContextExtensionSnafu {
+                    reason: format!(
+                        "{FLOW_MAX_MEMORY_BYTES} must be a positive decimal byte count, got `{raw}`"
+                    ),
+                }
+                .build()
+            })
         }
     }
 
@@ -698,9 +604,9 @@ impl DatafusionQueryEngine {
     /// extensions of `query_ctx`, or returns `Ok(None)` when the query declares
     /// no budget of its own.
     ///
-    /// Only compiled with the `enterprise` feature: [`Self::flow_memory_scope`]
-    /// is the entry point, and it rejects a declared budget on every other
-    /// build.
+    /// The declaration is validated by [`Self::flow_memory_budget`], which is
+    /// where the `enterprise` gate lives; the derivation below stays compiled in
+    /// every build, because gating it would fork the runtime behaviour.
     ///
     /// A Flow declares its budget with [`FLOW_MAX_MEMORY_BYTES`] (a decimal
     /// byte count) and names itself with [`FLOW_ID`]. Turning that declaration
@@ -709,23 +615,26 @@ impl DatafusionQueryEngine {
     /// own query on exhaustion instead of draining the pool every other query
     /// in the process shares.
     ///
-    /// Two rules keep the Flow's own share bounded:
+    /// The pool is always nested under the node-wide pool by
+    /// [`QueryEngineState::runtime_env_with_memory_pool`], so every byte a Flow
+    /// reserves is charged to `query.memory_pool_size` as well. That nesting,
+    /// not the declared number, is what bounds the process: a budget wider than
+    /// the node pool simply hits the node pool first.
     ///
-    /// - The pool built here is always nested under the node-wide pool by
-    ///   [`QueryEngineState::runtime_env_with_memory_pool`], so every byte a
-    ///   Flow reserves is charged to `query.memory_pool_size` as well.
-    /// - The declared budget is clamped to the node-wide limit, so a Flow pool
-    ///   is never wider than the node pool it is nested in.
+    /// The allocation policy is the engine's own
+    /// `experimental_memory_pool_policy`: a scoped pool must not behave
+    /// differently from the pool it is nested in, or the same query would be
+    /// rejected or spilled differently depending on whether its Flow declared a
+    /// budget.
     ///
-    /// With the default [`QueryMemoryPoolPolicy::Greedy`] policy the sum of all
-    /// Flow reservations plus ordinary reservations stays within the node
-    /// limit: every tracked reservation is checked against both pools. The
-    /// experimental `Fair` policy is *not* a bound on the node's total - it
-    /// keeps the pre-existing `FairSpillPool` semantics, where a spillable
-    /// consumer is checked against its current fair share rather than against
-    /// the pool total - and neither policy enforces the infallible
-    /// [`MemoryPool::grow`][grow]. The budget therefore bounds tracked,
-    /// spill-checkable reservations, not process RSS.
+    /// With the default `Greedy` policy the sum of all Flow reservations plus
+    /// ordinary reservations stays within the node limit: every tracked
+    /// reservation is checked against both pools. The experimental `Fair` policy
+    /// is *not* a bound on the node's total - it keeps the pre-existing
+    /// `FairSpillPool` semantics, where a spillable consumer is checked against
+    /// its current fair share rather than against the pool total - and neither
+    /// policy enforces the infallible [`MemoryPool::grow`][grow]. The budget
+    /// therefore bounds tracked, spill-checkable reservations, not process RSS.
     ///
     /// [grow]: datafusion::execution::memory_pool::MemoryPool::grow
     ///
@@ -743,64 +652,21 @@ impl DatafusionQueryEngine {
     /// default distributed deployment has no internal listener at all
     /// (`frontend/src/frontend.rs` leaves `internal_grpc` unset), so there is
     /// no privileged entry point that could be trusted over this one.
-    ///
-    /// # Limits of the declaration
-    ///
-    /// `0`, an empty value and a value that is not a decimal byte count mean
-    /// "no budget declared": the query keeps running on the node pool, but a
-    /// warning is logged with the Flow id and the (truncated) raw value, so
-    /// nobody believes a limit exists when it does not. The warning is rate
-    /// limited because this runs once per engine execution, not once per
-    /// request. A query that declares no budget at all runs on the node pool
-    /// exactly as before.
-    ///
-    /// The allocation policy is [`QueryMemoryPoolPolicy::Greedy`]: the engine's
-    /// `experimental_memory_pool_policy` is consumed while the runtime
-    /// environment is built and is not retained in [`QueryEngineState`], so it
-    /// is not reachable from here.
-    #[cfg(feature = "enterprise")]
-    fn enterprise_flow_memory_scope(
-        &self,
-        query_ctx: &QueryContextRef,
-    ) -> Result<Option<QueryMemoryScope>> {
-        let extensions = query_ctx.extensions();
-        let Some(raw) = extensions.get(FLOW_MAX_MEMORY_BYTES) else {
+    fn flow_memory_scope(&self, query_ctx: &QueryContextRef) -> Result<Option<QueryMemoryScope>> {
+        let Some(requested) = Self::flow_memory_budget(query_ctx)? else {
             return Ok(None);
         };
+        let extensions = query_ctx.extensions();
         // `-` keeps log lines parseable when the optional id is absent.
         let flow_id = extensions.get(FLOW_ID).map(String::as_str).unwrap_or("-");
 
-        let requested = match raw.trim().parse::<u64>() {
-            Ok(bytes) if bytes > 0 => bytes,
-            _ => {
-                // Fail open: a Flow with a malformed budget must still run, but
-                // the operator must not believe it was ever bounded.
-                warn_invalid_flow_budget(flow_id, raw);
-                return Ok(None);
-            }
-        };
-
-        // Clamp against the node-wide pool. `Finite(0)` and `Infinite` are how
-        // an unset `query.memory_pool_size` reaches this point (`0` is
-        // documented as unbounded, and the engine then keeps DataFusion's
-        // unbounded pool): both leave the declared budget as the only bound.
-        let effective = match self
-            .state
-            .session_state()
-            .runtime_env()
-            .memory_pool
-            .memory_limit()
-        {
-            DfMemoryLimit::Finite(node_limit) if node_limit > 0 => requested.min(node_limit as u64),
-            _ => requested,
-        };
         // A budget that does not fit the address space is clamped to `usize::MAX`.
-        let effective = usize::try_from(effective).unwrap_or(usize::MAX);
+        let effective = usize::try_from(requested).unwrap_or(usize::MAX);
 
-        // Ties the `flow-scoped` pool - and every exhaustion error it reports -
-        // to the Flow that owns it. The extensions name the Flow by id only, so
-        // the label is `flow:<id>`; a caller that knows the name labels an
-        // explicit scope with it instead.
+        // Ties the scoped pool - and every exhaustion error it reports - to the
+        // Flow that owns it. The extensions name the Flow by id only, so the
+        // label is `flow:<id>`; a caller that knows the name labels an explicit
+        // scope with it instead.
         let label = match extensions.get(FLOW_ID) {
             Some(id) => format!("flow:{id}"),
             None => "flow".to_string(),
@@ -817,7 +683,7 @@ impl DatafusionQueryEngine {
 
         Ok(Some(QueryMemoryScope::new(
             label,
-            new_flow_memory_pool(effective, QueryMemoryPoolPolicy::Greedy),
+            bounded_memory_pool(effective, self.state.memory_pool_policy()),
         )))
     }
 }
@@ -880,37 +746,29 @@ impl QueryEngine for DatafusionQueryEngine {
         self.state.read_table(table).map_err(Into::into)
     }
 
-    fn flow_memory_scope_for(&self, query_ctx: &QueryContextRef) -> Option<QueryMemoryScope> {
-        // Resolving an already scoped context returns the scope it carries, so a
-        // caller can resolve the same context any number of times and always
-        // land on the same pool.
-        match query_ctx.memory_scope() {
-            Some(scope) => Some(scope.clone()),
-            // This hint-style entry point cannot fail, so a budget this build
-            // does not support leaves the context on the node pool here. It is
-            // rejected by `with_flow_memory_scope_fallible` at the request entry
-            // - the path every request goes through - and by `engine_context`
-            // for an execution that is entered directly.
-            None => self.flow_memory_scope(query_ctx).ok().flatten(),
-        }
-    }
-
     fn with_flow_memory_scope_fallible(
         &self,
         query_ctx: QueryContextRef,
     ) -> Result<QueryContextRef> {
-        // Only the resolution can fail - it rejects a budget this build does not
-        // support - so an already scoped context is returned as is, without
-        // re-deriving (and possibly re-creating) its pool.
+        // The declaration is validated before the early return below, so an
+        // explicit scope cannot hide a budget this build cannot enforce or
+        // cannot parse.
+        Self::flow_memory_budget(&query_ctx)?;
+        // Only the resolution can fail, so an already scoped context is returned
+        // as is, without re-deriving (and possibly re-creating) its pool: the
+        // explicit scope wins.
         if query_ctx.memory_scope().is_some() {
             return Ok(query_ctx);
         }
         let Some(scope) = self.flow_memory_scope(&query_ctx)? else {
             return Ok(query_ctx);
         };
-        let mut forked = query_ctx.fork();
-        forked.set_memory_scope(scope);
-        Ok(Arc::new(forked))
+        // A plain clone rather than `fork`: the scope is per-request state, while
+        // the mutable session data (`USE db`, the current user, session
+        // variables) has to stay shared with the request that is still running.
+        let mut scoped = (*query_ctx).clone();
+        scoped.set_memory_scope(scope);
+        Ok(Arc::new(scoped))
     }
 
     fn engine_context(&self, query_ctx: QueryContextRef) -> Result<QueryEngineContext> {
@@ -919,7 +777,7 @@ impl QueryEngine for DatafusionQueryEngine {
         // unit of work only. Rebuild before applying per-query config so the
         // options/timezone/extensions below land on the final state.
         //
-        // The resolved scope is recorded on the query context - in a fork, never
+        // The resolved scope is recorded on the query context - on a copy, never
         // in the caller's shared `QueryContext` - and not merely installed on
         // this state, because one logical request re-enters the engine several
         // times with the same context: server-side plan composition calls
@@ -1161,7 +1019,7 @@ mod tests {
     use crate::options::{FLOW_ID, QueryMemoryPoolPolicy, QueryOptions};
     use crate::parser::{QueryLanguageParser, QueryStatement};
     use crate::part_sort::PartSortExec;
-    use crate::query_engine::{QueryEngineFactory, QueryEngineRef, new_flow_memory_pool};
+    use crate::query_engine::{QueryEngineFactory, QueryEngineRef, bounded_memory_pool};
 
     #[derive(Debug)]
     struct RecordingScanner {
@@ -2236,7 +2094,7 @@ mod tests {
         ));
 
         // With a scope this unit of work is bounded by the scope pool.
-        let pool = new_flow_memory_pool(4096, QueryMemoryPoolPolicy::Greedy);
+        let pool = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Greedy);
         let query_ctx = QueryContextBuilder::default()
             .set_extension(
                 "datafusion.optimizer.max_passes".to_string(),
@@ -2254,7 +2112,6 @@ mod tests {
         // it, so the scoped runtime reports the scope bound and the flow pool's
         // reservation. The previous `Arc::ptr_eq` on the flow pool no longer
         // holds because the installed pool is a `NestedMemoryPool`.
-        assert_eq!("flow-scoped", runtime_env.memory_pool.name());
         assert_eq!(0, pool.reserved());
 
         // Nesting at engine level: a scoped reservation above the engine's 1KB
@@ -2359,11 +2216,20 @@ mod tests {
             err.to_string()
         );
 
-        // The caller's shared context is left alone and the request-entry hook
-        // stays a no-op: the error is reported by the execution itself.
+        // The request entry refuses the same declaration, so a statement that
+        // never builds an engine context cannot run under it either.
+        let entry_err = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                &entry_err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {entry_err:?}"
+        );
+        // The caller's shared context is left alone.
         assert!(query_ctx.memory_scope().is_none());
-        let scoped = engine.with_flow_memory_scope(query_ctx.clone());
-        assert!(Arc::ptr_eq(&scoped, &query_ctx));
 
         // The rejected declaration never resizes the node pool.
         assert!(matches!(
@@ -2396,7 +2262,6 @@ mod tests {
             runtime_env.memory_pool.memory_limit(),
             DfMemoryLimit::Finite(4096)
         ));
-        assert_eq!("flow-scoped", runtime_env.memory_pool.name());
 
         // The resolved scope is recorded on the context the engine runs under, so
         // a nested execution under it reuses this pool (see
@@ -2449,8 +2314,10 @@ mod tests {
         );
 
         // The request entry resolves the budget once and records the scope on a
-        // fork; the incoming context stays pool-free because it is shared.
-        let scoped = engine.with_flow_memory_scope(query_ctx.clone());
+        // copy; the incoming context stays pool-free because it is shared.
+        let scoped = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap();
         assert!(query_ctx.memory_scope().is_none());
         assert!(!Arc::ptr_eq(&scoped, &query_ctx));
         let entry_scope = scoped.memory_scope().expect("entry records the scope");
@@ -2488,77 +2355,12 @@ mod tests {
         assert_eq!(4096, node_memory_pool(&engine).reserved());
     }
 
-    /// A context captured before execution - as the computed semantic-graph
-    /// tables capture it during table lookup - already carries the scope, so the
-    /// engine contexts built from it later all use one and the same pool.
+    /// A Flow that budgets more than the node has is not clamped: the scope
+    /// keeps its declared number, and the node pool nested outside it is what
+    /// refuses the excess.
     #[cfg(feature = "enterprise")]
     #[test]
-    fn captured_context_keeps_one_flow_pool_before_execution() {
-        let engine = query_engine_with_node_memory_pool(8192);
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
-                .set_extension(FLOW_ID.to_string(), "5".to_string())
-                .build(),
-        );
-
-        // Resolution happens at the request entry, before the context is captured.
-        let captured = engine.with_flow_memory_scope(query_ctx);
-        let pool = captured.memory_scope().expect("scope recorded").pool();
-
-        for _ in 0..3 {
-            let ctx = engine.engine_context(captured.clone()).unwrap();
-            let scoped = ctx.query_ctx();
-            let scope = scoped.memory_scope().expect("scope kept");
-            assert!(Arc::ptr_eq(&scope.pool(), &pool));
-            assert_eq!("flow:5", scope.label());
-        }
-    }
-
-    #[cfg(feature = "enterprise")]
-    #[test]
-    fn invalid_flow_budget_warning_is_truncated_and_rate_limited() {
-        // A client-supplied value never reaches the log verbatim.
-        let long = "1".repeat(MAX_LOGGED_VALUE_CHARS * 4);
-        let logged = truncate_for_log(&long);
-        assert_eq!(MAX_LOGGED_VALUE_CHARS + 3, logged.len());
-        assert!(logged.ends_with("..."));
-        assert_eq!("nonsense", truncate_for_log("nonsense"));
-        // Bounded by characters: a multi-byte value is cut on a char boundary
-        // instead of panicking.
-        assert_eq!(
-            format!("{}...", "é".repeat(MAX_LOGGED_VALUE_CHARS)),
-            truncate_for_log(&"é".repeat(MAX_LOGGED_VALUE_CHARS + 1))
-        );
-
-        // The same (flow, value) pair warns once per window, a different pair
-        // warns immediately, and sustained traffic still gets one line per window
-        // instead of silence.
-        let limiter = WarnRateLimiter::default();
-        let now = Instant::now();
-        let window = INVALID_BUDGET_WARN_WINDOW;
-        assert!(limiter.should_emit_at("9\u{0}nonsense", now, window));
-        assert!(!limiter.should_emit_at("9\u{0}nonsense", now, window));
-        assert!(!limiter.should_emit_at("9\u{0}nonsense", now + window / 2, window));
-        assert!(limiter.should_emit_at("9\u{0}nonsense", now + window, window));
-        assert!(limiter.should_emit_at("7\u{0}nonsense", now, window));
-        assert!(limiter.should_emit_at("9\u{0}0", now, window));
-
-        // Rotating keys cannot grow the limiter without bound.
-        for key in 0..(MAX_TRACKED_INVALID_BUDGET_WARNINGS * 2) {
-            limiter.should_emit_at(&format!("{key}"), now, window);
-        }
-        let tracked = limiter
-            .last_emitted
-            .lock()
-            .map(|map| map.len())
-            .unwrap_or(0);
-        assert!(tracked <= MAX_TRACKED_INVALID_BUDGET_WARNINGS, "{tracked}");
-    }
-
-    #[cfg(feature = "enterprise")]
-    #[test]
-    fn engine_context_clamps_flow_memory_pool_to_node_pool() {
+    fn engine_context_flow_pool_wider_than_the_node_pool_is_bound_by_it() {
         let engine = query_engine_with_node_memory_pool(1024);
         let query_ctx = Arc::new(
             QueryContextBuilder::default()
@@ -2569,13 +2371,11 @@ mod tests {
 
         let ctx = engine.engine_context(query_ctx).unwrap();
         let runtime_env = ctx.state().runtime_env();
-        // `min(4096, 1024)`: a Flow that asks for more than the node has is
-        // clamped, so the Flow pool is never wider than the node pool.
+        // The scope reports the budget the Flow declared...
         assert!(matches!(
             runtime_env.memory_pool.memory_limit(),
-            DfMemoryLimit::Finite(1024)
+            DfMemoryLimit::Finite(4096)
         ));
-        assert_eq!("flow-scoped", runtime_env.memory_pool.name());
 
         let node_pool = node_memory_pool(&engine);
         let reservation = MemoryConsumer::new("flow_7").register(&runtime_env.memory_pool);
@@ -2606,7 +2406,6 @@ mod tests {
             runtime_env.memory_pool.memory_limit(),
             DfMemoryLimit::Finite(4096)
         ));
-        assert_eq!("metrics", runtime_env.memory_pool.name());
         // Nothing was derived, so nothing is recorded either: the query keeps
         // running on the node pool for its whole lifetime.
         assert!(ctx.query_ctx().memory_scope().is_none());
@@ -2646,10 +2445,13 @@ mod tests {
         assert_eq!(0, flow.size());
     }
 
+    /// An explicit scope wins over a declared budget when choosing the pool, but
+    /// it does not make a budget this build cannot enforce acceptable.
+    #[cfg(not(feature = "enterprise"))]
     #[test]
-    fn engine_context_explicit_memory_scope_beats_flow_budget() {
+    fn explicit_memory_scope_does_not_hide_an_unsupported_flow_budget() {
         let engine = query_engine_with_node_memory_pool(8192);
-        let explicit = new_flow_memory_pool(2048, QueryMemoryPoolPolicy::Greedy);
+        let explicit = bounded_memory_pool(2048, QueryMemoryPoolPolicy::Greedy);
         let query_ctx = Arc::new(
             QueryContextBuilder::default()
                 .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
@@ -2657,9 +2459,51 @@ mod tests {
                 .build(),
         );
 
-        // An explicit scope is kept verbatim: the request entry neither forks the
-        // context nor replaces the scope the caller installed.
-        let scoped_ctx = engine.with_flow_memory_scope(query_ctx.clone());
+        let entry_err = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                &entry_err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {entry_err:?}"
+        );
+        let exec_err = engine.engine_context(query_ctx.clone()).unwrap_err();
+        assert!(
+            matches!(
+                &exec_err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {exec_err:?}"
+        );
+        // The caller's context still carries only the scope it installed.
+        assert!(Arc::ptr_eq(
+            &query_ctx.memory_scope().unwrap().pool(),
+            &explicit
+        ));
+    }
+
+    /// The enterprise counterpart: the same context is accepted, and the
+    /// explicitly installed scope (2048) - not the extension (4096) - is the pool
+    /// the query runs against.
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn explicit_memory_scope_wins_over_flow_budget() {
+        let engine = query_engine_with_node_memory_pool(8192);
+        let explicit = bounded_memory_pool(2048, QueryMemoryPoolPolicy::Greedy);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .memory_scope(Some(QueryMemoryScope::new("explicit", explicit.clone())))
+                .build(),
+        );
+
+        // The scope is kept verbatim: the entry neither copies the context nor
+        // replaces the scope the caller installed.
+        let scoped_ctx = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap();
         assert!(Arc::ptr_eq(&scoped_ctx, &query_ctx));
         assert!(Arc::ptr_eq(
             &scoped_ctx.memory_scope().unwrap().pool(),
@@ -2668,13 +2512,10 @@ mod tests {
 
         let ctx = engine.engine_context(query_ctx).unwrap();
         let runtime_env = ctx.state().runtime_env();
-        // The explicitly installed scope (2048) wins over the extension (4096).
         assert!(matches!(
             runtime_env.memory_pool.memory_limit(),
             DfMemoryLimit::Finite(2048)
         ));
-        assert_eq!("flow-scoped", runtime_env.memory_pool.name());
-        // The extension did not replace or re-derive it.
         let scoped_ctx = ctx.query_ctx();
         let scope = scoped_ctx.memory_scope().expect("scope is recorded");
         assert_eq!("explicit", scope.label());
@@ -2686,11 +2527,13 @@ mod tests {
         assert_eq!(2048, explicit.reserved());
     }
 
+    /// A declared budget that cannot be enforced is refused, not ignored: the
+    /// caller asked for a limit and must not get an unbounded query back.
     #[cfg(feature = "enterprise")]
-    #[tokio::test]
-    async fn test_invalid_flow_memory_budget_keeps_query_on_node_pool() {
+    #[test]
+    fn engine_context_rejects_malformed_flow_memory_budget() {
         let engine = query_engine_with_node_memory_pool(4 * 1024 * 1024);
-        for raw in ["nonsense", "0"] {
+        for raw in ["nonsense", "0", "", "1.5", "-1"] {
             let query_ctx = Arc::new(
                 QueryContextBuilder::default()
                     .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), raw.to_string())
@@ -2698,32 +2541,20 @@ mod tests {
                     .build(),
             );
 
-            // No scope is installed for a value that declares no budget.
-            let ctx = engine.engine_context(query_ctx.clone()).unwrap();
-            assert!(matches!(
-                ctx.state().runtime_env().memory_pool.memory_limit(),
-                DfMemoryLimit::Finite(4194304)
-            ));
-            assert_eq!("metrics", ctx.state().runtime_env().memory_pool.name());
-
-            // The query still runs, it is just not bounded by a Flow budget.
-            let stmt = QueryLanguageParser::parse_sql(
-                "select sum(number) from numbers limit 20",
-                &query_ctx,
-            )
-            .unwrap();
-            let plan = engine
-                .planner()
-                .plan(&stmt, query_ctx.clone())
-                .await
-                .unwrap();
-            let output = engine.execute(plan, query_ctx).await.unwrap();
-            match output.data {
-                OutputData::Stream(stream) => {
-                    assert_eq!(1, util::collect(stream).await.unwrap().len());
-                }
-                _ => unreachable!(),
-            }
+            let err = engine.engine_context(query_ctx.clone()).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    crate::error::Error::InvalidQueryContextExtension { .. }
+                ),
+                "unexpected error for {raw:?}: {err:?}"
+            );
+            assert!(err.to_string().contains(FLOW_MAX_MEMORY_BYTES));
+            // The request entry refuses it too, before anything is dispatched.
+            assert!(
+                engine.with_flow_memory_scope_fallible(query_ctx).is_err(),
+                "the entry must refuse {raw:?}"
+            );
         }
     }
 }

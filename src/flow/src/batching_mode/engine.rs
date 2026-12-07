@@ -15,15 +15,11 @@
 //! Batching mode engine
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(feature = "enterprise")]
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use api::v1::flow::DirtyWindowRequests;
 use catalog::CatalogManagerRef;
-#[cfg(feature = "enterprise")]
-use common_base::readable_size::ReadableSize;
 use common_error::ext::BoxedError;
 use common_meta::ddl::create_flow::{
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
@@ -520,19 +516,20 @@ impl BatchingEngine {
     /// Parse the per-flow `max_memory` option into the resolved byte budget
     /// carried with every query this flow issues.
     ///
-    /// Meta already validates the option, so this is defense in depth: an
-    /// unparsable or non-positive value fails flow creation instead of being
-    /// silently dropped.
+    /// Meta already validates the option with the same rule
+    /// ([`common_meta::ddl::create_flow::validate_max_memory_budget`]); this is
+    /// defense in depth: an unparsable or non-positive value fails flow creation
+    /// instead of being silently dropped.
     ///
     /// # Enterprise gating
     ///
     /// `max_memory` is an enterprise flow option. A build without the
     /// `enterprise` feature must not start the flow unbudgeted either: a flownode
     /// can be handed persisted flow options directly when it recreates flows
-    /// after a restart (`FlowDualEngine::recover`), which bypasses the meta
-    /// validator, so the option is refused with [`Error::Unsupported`] here. The
-    /// refusal surfaces as that flow's recovery error instead of as a running
-    /// flow whose declared limit is silently ignored.
+    /// after a restart, which bypasses the meta validator, so the option is
+    /// refused with [`Error::Unsupported`] here. The refusal surfaces as that
+    /// flow's recovery error instead of as a running flow whose declared limit is
+    /// silently ignored.
     pub(crate) fn max_memory_bytes_for_flow_options(
         flow_options: &HashMap<String, String>,
     ) -> Result<Option<u64>, Error> {
@@ -552,23 +549,9 @@ impl BatchingEngine {
             let Some(value) = flow_options.get(FLOW_MAX_MEMORY_OPTION_KEY) else {
                 return Ok(None);
             };
-            let bytes = ReadableSize::from_str(value).map_err(|_| {
-                InvalidQuerySnafu {
-                    reason: format!(
-                        "Invalid flow option {FLOW_MAX_MEMORY_OPTION_KEY}: {value}, expect a size like '512MB'"
-                    ),
-                }
-                .build()
-            })?;
-            ensure!(
-                bytes.as_bytes() > 0,
-                InvalidQuerySnafu {
-                    reason: format!(
-                        "Invalid flow option {FLOW_MAX_MEMORY_OPTION_KEY}: {value}, the memory budget must be positive"
-                    ),
-                }
-            );
-            Ok(Some(bytes.as_bytes()))
+            common_meta::ddl::create_flow::validate_max_memory_budget(value)
+                .map(Some)
+                .map_err(|reason| InvalidQuerySnafu { reason }.build())
         }
     }
 

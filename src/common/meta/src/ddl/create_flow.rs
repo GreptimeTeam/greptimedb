@@ -16,7 +16,6 @@ mod metadata;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-#[cfg(feature = "enterprise")]
 use std::str::FromStr;
 
 use api::v1::ExpireAfter;
@@ -24,7 +23,6 @@ use api::v1::flow::flow_request::Body as PbFlowRequest;
 use api::v1::flow::{CreateRequest, FlowRequest, FlowRequestHeader};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-#[cfg(feature = "enterprise")]
 use common_base::readable_size::ReadableSize;
 use common_catalog::format_full_flow_name;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
@@ -488,6 +486,67 @@ pub const FLOW_MAX_MEMORY_OPTION_KEY: &str = "max_memory";
 pub const FLOW_MAX_MEMORY_UNSUPPORTED_MSG: &str =
     "flow option `max_memory` requires the enterprise edition";
 
+/// Parses and validates a [`FLOW_MAX_MEMORY_OPTION_KEY`] value into its positive
+/// byte budget.
+///
+/// This is the rule, not the acceptance gate: it is edition-independent so every
+/// layer that has to resolve the budget - meta at flow creation, the flownode
+/// when it recreates a flow from persisted options, the query engine on the
+/// request it executes - applies exactly the same values and wording. Whether
+/// `max_memory` is accepted at all stays where it was (the operator and meta
+/// allowlists, the flownode and query-engine refusals).
+///
+/// Accepts what [`ReadableSize`] accepts, including a plain decimal byte count
+/// such as `"1073741824"`. The error is a `String` rather than a `common-meta`
+/// error: the callers each report it through their own error type, and this must
+/// stay callable from crates that do not depend on those.
+pub fn validate_max_memory_budget(value: &str) -> std::result::Result<u64, String> {
+    let bytes = ReadableSize::from_str(value).map_err(|_| {
+        format!(
+            "Invalid flow option '{FLOW_MAX_MEMORY_OPTION_KEY}': {value}, expect a size like '512MB'"
+        )
+    })?;
+    match bytes.as_bytes() {
+        0 => Err(format!(
+            "Invalid flow option '{FLOW_MAX_MEMORY_OPTION_KEY}': {value}, the memory budget must be positive"
+        )),
+        bytes => Ok(bytes),
+    }
+}
+
+#[cfg(test)]
+mod max_memory_budget_tests {
+    use super::validate_max_memory_budget;
+
+    #[test]
+    fn accepts_a_positive_size_or_byte_count() {
+        for (value, expected) in [
+            ("512MB", 536_870_912_u64),
+            ("512MiB", 536_870_912),
+            ("1073741824", 1_073_741_824),
+            ("1GB", 1_073_741_824),
+            ("1", 1),
+        ] {
+            assert_eq!(
+                validate_max_memory_budget(value).unwrap(),
+                expected,
+                "unexpected byte budget for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_malformed_or_empty_budget() {
+        for value in ["not-a-size", "0", "0B", "-1MB", "", "512 MBs"] {
+            let err = validate_max_memory_budget(value).unwrap_err();
+            assert!(
+                err.contains("max_memory"),
+                "the refusal must name the option: {err}"
+            );
+        }
+    }
+}
+
 /// Flow options that only the `enterprise` feature supports, listed after the
 /// always supported ones in the unknown-option error.
 #[cfg(feature = "enterprise")]
@@ -649,22 +708,8 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
     // only where it is supported.
     #[cfg(feature = "enterprise")]
     if let Some(value) = flow_task.flow_options.get(FLOW_MAX_MEMORY_OPTION_KEY) {
-        let bytes = ReadableSize::from_str(value).map_err(|_| {
-            InvalidFlowOptionSnafu {
-                err_msg: format!(
-                    "Invalid flow option '{FLOW_MAX_MEMORY_OPTION_KEY}': {value}, expect a size like '512MB'"
-                ),
-            }
-            .build()
-        })?;
-        if bytes.as_bytes() == 0 {
-            return InvalidFlowOptionSnafu {
-                err_msg: format!(
-                    "Invalid flow option '{FLOW_MAX_MEMORY_OPTION_KEY}': {value}, the memory budget must be positive"
-                ),
-            }
-            .fail();
-        }
+        validate_max_memory_budget(value)
+            .map_err(|err_msg| InvalidFlowOptionSnafu { err_msg }.build())?;
     }
 
     defer_on_missing_source(flow_task)?;

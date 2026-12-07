@@ -40,8 +40,11 @@ pub const FLOW_SINK_TABLE_ID: &str = "flow.sink_table_id";
 /// process could have reserved anyway, and a single over-budget Flow fails its
 /// own query instead of taking the process down.
 ///
-/// `0`, an empty value and a value that is not a decimal byte count all mean
-/// "no budget declared": the query then runs against the engine memory pool.
+/// An absent key means "no budget declared" and the query runs against the
+/// engine memory pool. A present key must be a positive decimal byte count
+/// (optionally quoted-free, whitespace allowed): a caller that declares a bound
+/// has its query refused when the value cannot be enforced, instead of running
+/// unbounded and looking limited.
 pub const FLOW_MAX_MEMORY_BYTES: &str = "flow.max_memory_bytes";
 /// Id of the Flow that issued the query, used to tie memory-pool logs (and
 /// therefore exhaustion errors) to the Flow that caused them.

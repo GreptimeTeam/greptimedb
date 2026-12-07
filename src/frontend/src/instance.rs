@@ -346,6 +346,22 @@ impl Instance {
         )
     }
 
+    /// Resolves the request's Flow memory scope before a statement or a plan is
+    /// dispatched, so every nested execution of the request shares one budget
+    /// (see `QueryEngine::with_flow_memory_scope_fallible`).
+    ///
+    /// The resolution is fallible and rejects a budget this build cannot enforce
+    /// or cannot parse: not every statement reaches `engine_context` (a literal
+    /// `INSERT ... VALUES` is written through the statement executor's fast
+    /// path), so relying on the engine to refuse it later would let such a
+    /// statement run unbudgeted. A request that declares no budget, or whose
+    /// context already carries a scope, comes back unchanged.
+    fn attach_flow_memory_scope(&self, query_ctx: QueryContextRef) -> Result<QueryContextRef> {
+        self.query_engine()
+            .with_flow_memory_scope_fallible(query_ctx)
+            .context(ExecLogicalPlanSnafu)
+    }
+
     async fn query_statement(&self, stmt: Statement, query_ctx: QueryContextRef) -> Result<Output> {
         check_permission(self.plugins.clone(), &stmt, &query_ctx)?;
         let query_ctx = if matches!(&stmt, Statement::SetVariables(_)) {
@@ -396,6 +412,7 @@ impl Instance {
         query_ctx: QueryContextRef,
         query_interceptor: Option<&SqlQueryInterceptorRef<Error>>,
     ) -> Result<Output> {
+        let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         match stmt {
             Statement::Query(_) | Statement::Explain(_) | Statement::Delete(_) => {
                 // TODO: remove this when format is supported in datafusion
@@ -854,6 +871,7 @@ impl Instance {
             MAX_LOGICAL_TABLE_DDL_BYTES, MAX_LOGICAL_TABLE_DDL_STATEMENTS,
         };
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
+        let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         ensure!(
             query.len() <= MAX_LOGICAL_TABLE_DDL_BYTES,
             InvalidSqlSnafu {
@@ -943,22 +961,11 @@ impl Instance {
             return vec![error::SuspendedSnafu {}.fail()];
         }
 
-        // Record the Flow memory scope before parsing, planning and table lookup
-        // capture the context, so every nested execution of this request shares
-        // one budget (see `QueryEngine::with_flow_memory_scope_fallible`). This is
-        // the same attachment as the gRPC entry and is a no-op for a request that
-        // declares no budget or whose context already carries a scope.
-        //
-        // The resolution is fallible and rejects a budget this build does not
-        // support *before* the statement is dispatched: not every statement
-        // reaches `engine_context` (a literal `INSERT ... VALUES` is written
-        // through the statement executor's fast path), so relying on the engine
-        // to refuse it later would let such a statement run unbudgeted.
-        let query_ctx = match self
-            .query_engine()
-            .with_flow_memory_scope_fallible(query_ctx)
-            .context(ExecLogicalPlanSnafu)
-        {
+        // Resolve the Flow memory scope before parsing so the interceptor chain,
+        // plan composition and table lookup of this request all share one budget.
+        // `exec_statement` attaches it again for the entries that dispatch without
+        // parsing SQL (`do_analyze_stream_query`); the second call is a no-op.
+        let query_ctx = match self.attach_flow_memory_scope(query_ctx) {
             Ok(query_ctx) => query_ctx,
             Err(e) => return vec![Err(e)],
         };
@@ -1034,6 +1041,7 @@ impl Instance {
         query_ctx: QueryContextRef,
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
+        let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         if let Some(stmt) = &stmt {
             self.check_unselected_mysql_database(stmt, &query_ctx)
                 .await?;
@@ -4908,7 +4916,7 @@ mod tests {
         .unwrap();
 
         // The captured context - the one planning and table lookup see - carries
-        // the scope the entry resolved, on a fork of the incoming context.
+        // the scope the entry resolved, on a copy of the incoming context.
         let captured = interceptor.take_captured();
         assert!(!Arc::ptr_eq(&captured, &query_ctx));
         let scope = captured
@@ -4993,8 +5001,8 @@ mod tests {
     }
 
     /// A literal `INSERT ... VALUES` is served by the statement executor's fast
-    /// path, which never builds an engine context: the request entry is the only
-    /// place a budget this build cannot enforce can refuse it.
+    /// path, which never builds an engine context: the statement dispatch point
+    /// is the only place a budget this build cannot enforce can refuse it.
     #[cfg(not(feature = "enterprise"))]
     #[tokio::test]
     async fn test_literal_insert_with_flow_memory_budget_is_rejected_at_entry() -> TestResult<()> {
@@ -5016,7 +5024,7 @@ mod tests {
         };
 
         // The refusal is the engine's `UnsupportedFlowMemoryBudget`, surfaced by
-        // the entry before the statement was even parsed.
+        // the dispatch point before the statement reached the write path.
         assert_eq!(StatusCode::Unsupported, err.status_code());
         assert!(
             matches!(
@@ -5074,6 +5082,61 @@ mod tests {
         Ok(())
     }
 
+    /// The pg extended protocol hands a pre-built plan to `do_exec_plan`, which
+    /// parses nothing: that dispatch point must refuse a budget this build cannot
+    /// enforce just like the SQL entry does.
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn test_do_exec_plan_rejects_flow_memory_budget_on_default_build() -> TestResult<()> {
+        let instance = test_instance_with_insert_select_interceptor(Arc::new(
+            CapturingQueryContextInterceptor::new(),
+        ))
+        .await?;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                    "1024".to_string(),
+                )
+                .build(),
+        );
+
+        // Prepared statements are described first and executed later, with the
+        // plan built here; only the execution is refused.
+        let stmt = parse_one_sql(INSERT_TARGET_SQL);
+        let described = instance
+            .do_describe_inner(stmt.clone(), query_ctx.clone())
+            .await
+            .context(ExecuteSqlSnafu {
+                sql: INSERT_TARGET_SQL,
+            })?
+            .expect("the insert describes to a plan");
+        let err = match instance
+            .do_exec_plan_inner(described.logical_plan, Some(stmt), query_ctx.clone())
+            .await
+        {
+            Ok(_) => panic!("a budget this build cannot enforce must refuse the plan"),
+            Err(err) => err,
+        };
+
+        assert_eq!(StatusCode::Unsupported, err.status_code());
+        assert!(
+            matches!(
+                &err,
+                Error::ExecLogicalPlan {
+                    source: query::error::Error::UnsupportedFlowMemoryBudget { .. },
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        // Nothing was written and the caller's context is untouched.
+        assert_eq!(0, count_target_rows(&instance).await?);
+        assert!(query_ctx.memory_scope().is_none());
+
+        Ok(())
+    }
+
     /// On an enterprise build the declared budget is accepted, so the same
     /// literal insert is dispatched instead of being refused.
     #[cfg(feature = "enterprise")]
@@ -5113,16 +5176,13 @@ mod tests {
     /// The literal `INSERT ... VALUES` the entry-level budget check must cover: it
     /// takes the statement executor's fast path and never builds an engine
     /// context.
+    const INSERT_TARGET_SQL: &str = "INSERT INTO target(id, ts) VALUES (1, '2026-01-01 00:00:00')";
+
     async fn insert_literal_into_target(
         instance: &Instance,
         query_ctx: QueryContextRef,
     ) -> TestResult<Output> {
-        execute_one_sql(
-            instance,
-            "INSERT INTO target(id, ts) VALUES (1, '2026-01-01 00:00:00')",
-            query_ctx,
-        )
-        .await
+        execute_one_sql(instance, INSERT_TARGET_SQL, query_ctx).await
     }
 
     /// Counts the rows of the `target` table through the ordinary SQL path, so a

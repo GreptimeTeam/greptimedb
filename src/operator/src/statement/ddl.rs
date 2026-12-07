@@ -40,8 +40,6 @@ use common_error::ext::BoxedError;
 #[cfg(feature = "enterprise")]
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::cache_invalidator::Context;
-#[cfg(feature = "enterprise")]
-use common_meta::ddl::create_flow::FLOW_MAX_MEMORY_OPTION_KEY;
 use common_meta::ddl::create_flow::{
     DEFER_ON_MISSING_SOURCE_KEY, FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY, FlowType,
     INTERNAL_ALLOW_SINK_CREATE_KEY, INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY,
@@ -255,8 +253,6 @@ fn validate_and_normalize_flow_options(
                 }
                 // A `ReadableSize` string such as `512MB`; validated by meta.
                 // Enterprise-only: the default build rejects it as unknown below.
-                #[cfg(feature = "enterprise")]
-                FLOW_MAX_MEMORY_OPTION_KEY => value,
                 #[cfg(feature = "enterprise")]
                 _ => value,
                 #[cfg(not(feature = "enterprise"))]
@@ -3590,8 +3586,8 @@ mod test {
     #[cfg(feature = "enterprise")]
     #[test]
     fn test_validate_and_normalize_flow_options_accepts_max_memory() {
-        let options =
-            HashMap::from([(FLOW_MAX_MEMORY_OPTION_KEY.to_string(), "512MB".to_string())]);
+        // Spelled out: the operator layer only has to let the key through.
+        let options = HashMap::from([("max_memory".to_string(), "512MB".to_string())]);
 
         // The size string is passed through unchanged; meta validates it.
         assert_eq!(
