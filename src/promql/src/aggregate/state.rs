@@ -431,7 +431,8 @@ impl FloatMerger {
             .expect("checked at construction")
             .spec()
             .len as usize;
-        if width == 1
+        if row.time.len() >= 8
+            && width == 1
             && matches!(op, AggregateOp::Min | AggregateOp::Max)
             && row.fields.components() == [StateComponent::Value]
             && let Some(field) = row.fields.field(0)
