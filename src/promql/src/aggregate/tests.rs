@@ -2096,6 +2096,46 @@ fn single_sum_partial_keeps_gaps_and_compensation_across_blocks() {
 }
 
 #[test]
+fn single_field_partial_matches_the_multi_field_export() {
+    let one = schema(&["value"]);
+    let two = schema(&["value", "other"]);
+    let start = BLOCK_POINTS - 1;
+    let metric = metric("m", &[]);
+    let values = vec![Some(-0.0), Some(f64::NAN), None, Some(1e100), Some(2.0)];
+    let one_input = input(&one, metric.clone(), start, std::slice::from_ref(&values));
+    let two_input = input(&two, metric, start, &[values.clone(), values]);
+    for op in OPS
+        .into_iter()
+        .chain([AggregateOp::Stdvar, AggregateOp::Stddev])
+    {
+        let export = |schema, series| {
+            let mut aggregate = FloatAggregator::try_new(schema, op, Grouping::By(&[])).unwrap();
+            aggregate.update(series).unwrap();
+            aggregate.finish_partial().unwrap().groups.remove(0)
+        };
+        let one = export(&one, &one_input);
+        let two = export(&two, &two_input);
+        assert!(one.time.positions().eq(two.time.positions()));
+        let bits = |state: &Option<StatePayload>| {
+            let state = state.as_ref()?.float()?;
+            Some((
+                state.value.to_bits(),
+                state.mean.to_bits(),
+                state.compensation.to_bits(),
+                state.count.to_bits(),
+                state.incremental_mean,
+            ))
+        };
+        assert!(
+            one.states[0]
+                .iter()
+                .map(bits)
+                .eq(two.states[0].iter().map(bits))
+        );
+    }
+}
+
+#[test]
 fn merge_charges_one_block_per_new_block_not_per_point() {
     let names: Vec<String> = (0..64).map(|field| format!("f{field}")).collect();
     let labels: Vec<&str> = names.iter().map(String::as_str).collect();
