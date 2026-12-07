@@ -4890,7 +4890,7 @@ mod tests {
         impl PermissionChecker for NamedResourcePermissionChecker {
             fn check_permission(
                 &self,
-                _user_info: UserInfoRef,
+                user_info: UserInfoRef,
                 req: PermissionReq,
             ) -> auth::error::Result<PermissionResp> {
                 match req {
@@ -4905,6 +4905,26 @@ mod tests {
                         name: Some("ops_overview"),
                     } => auth::error::InternalStateSnafu {
                         msg: "acl backend unavailable".to_string(),
+                    }
+                    .fail(),
+                    PermissionReq::Dashboard {
+                        catalog: "denied_access",
+                        action: DASHBOARD_QUERY,
+                        name: None,
+                    } => auth::error::AccessDeniedSnafu {
+                        catalog: "denied_access".to_string(),
+                        schema: common_catalog::consts::DEFAULT_SCHEMA_NAME.to_string(),
+                        username: user_info.username().to_string(),
+                    }
+                    .fail(),
+                    PermissionReq::Dashboard {
+                        catalog,
+                        action: DASHBOARD_QUERY,
+                        name: Some("exec_secret"),
+                    } => auth::error::AccessDeniedSnafu {
+                        catalog: catalog.to_string(),
+                        schema: "secret".to_string(),
+                        username: user_info.username().to_string(),
                     }
                     .fail(),
                     PermissionReq::Dashboard {
@@ -5107,6 +5127,17 @@ mod tests {
         assert_eq!(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::response::IntoResponse::into_response(list_err).status()
+        );
+
+        let denied_access_ctx: QueryContextRef =
+            QueryContext::with("denied_access", common_catalog::consts::DEFAULT_SCHEMA_NAME).into();
+        let denied_access_err = DashboardHandler::list(&instance, denied_access_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::AccessDenied, denied_access_err.status_code());
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            axum::response::IntoResponse::into_response(denied_access_err).status()
         );
 
         let app = axum::Router::new()

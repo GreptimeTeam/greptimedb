@@ -433,7 +433,11 @@ impl servers::query_handler::DashboardHandler for Instance {
                 },
             ) {
                 Ok(()) => allowed.push(dashboard),
-                Err(error) if error.status_code() == StatusCode::PermissionDenied => {}
+                Err(error)
+                    if matches!(
+                        error.status_code(),
+                        StatusCode::PermissionDenied | StatusCode::AccessDenied
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }
