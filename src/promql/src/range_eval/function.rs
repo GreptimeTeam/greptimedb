@@ -521,16 +521,31 @@ pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: boo
     batch: &FloatWindows<'_>,
     out: &mut Vec<Option<f64>>,
 ) {
+    if IS_COUNTER && !batch.resets.is_empty() {
+        extrapolated_rate_batch_dispatch::<IS_COUNTER, IS_RATE, true>(batch, out);
+    } else {
+        extrapolated_rate_batch_dispatch::<IS_COUNTER, IS_RATE, false>(batch, out);
+    }
+}
+
+fn extrapolated_rate_batch_dispatch<
+    const IS_COUNTER: bool,
+    const IS_RATE: bool,
+    const INDEX_RESETS: bool,
+>(
+    batch: &FloatWindows<'_>,
+    out: &mut Vec<Option<f64>>,
+) {
     // A batch with frequent counter resets is more likely to need value-dependent correction.
-    let rare_resets = !IS_COUNTER || batch.resets.len() <= batch.windows.len() / 8;
+    let rare_resets = !INDEX_RESETS || batch.resets.len() <= batch.windows.len() / 8;
     match if rare_resets {
         window_shape_period(batch)
     } else {
         0
     } {
-        1 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 1>(batch, out),
-        2 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 2>(batch, out),
-        _ => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 0>(batch, out),
+        1 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 1, INDEX_RESETS>(batch, out),
+        2 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 2, INDEX_RESETS>(batch, out),
+        _ => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 0, INDEX_RESETS>(batch, out),
     }
 }
 
@@ -592,6 +607,7 @@ fn extrapolated_rate_batch_with<
     const IS_COUNTER: bool,
     const IS_RATE: bool,
     const SHAPE_PERIOD: usize,
+    const INDEX_RESETS: bool,
 >(
     batch: &FloatWindows<'_>,
     out: &mut Vec<Option<f64>>,
@@ -601,7 +617,6 @@ fn extrapolated_rate_batch_with<
     let mut factors = [None; SHAPE_PERIOD];
     let mut reset_start = 0;
     let mut reset_end = 0;
-    let index_resets = IS_COUNTER && !batch.resets.is_empty();
     for (index, span) in batch.windows.iter().enumerate() {
         let Some(samples_minus_one) = span.len().checked_sub(1).filter(|n| *n > 0) else {
             out.push(None);
@@ -609,7 +624,7 @@ fn extrapolated_rate_batch_with<
         };
         let (start, last) = (span.start, span.end - 1);
         // A reset contributes only when its predecessor is still in the window.
-        let resets = if index_resets {
+        let resets = if INDEX_RESETS {
             let first = batch.base + start as u64;
             let last = batch.base + last as u64;
             reset_start += reset_count_through(&batch.resets[reset_start..], first);
@@ -921,7 +936,7 @@ mod tests {
             range_ms,
         };
         let mut actual = Vec::new();
-        extrapolated_rate_batch_with::<true, true, 1>(&batch, &mut actual);
+        extrapolated_rate_batch_with::<true, true, 1, true>(&batch, &mut actual);
         for ((window, end), value) in windows.into_iter().zip(eval_ts).zip(actual) {
             let (first, last) = (window.start, window.end - 1);
             let expected = extrapolated_rate_of(
@@ -965,7 +980,7 @@ mod tests {
         assert_eq!(window_shape_period(&batch), 2);
         let mut direct = Vec::new();
         let mut reused = Vec::new();
-        extrapolated_rate_batch_with::<true, true, 0>(&batch, &mut direct);
+        extrapolated_rate_batch_with::<true, true, 0, false>(&batch, &mut direct);
         extrapolated_rate_batch::<true, true>(&batch, &mut reused);
         assert_eq!(direct.len(), reused.len());
         for (direct, reused) in direct.into_iter().zip(reused) {
