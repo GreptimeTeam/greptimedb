@@ -56,7 +56,7 @@ impl Default for ColumnarSeriesFormat {
     fn default() -> Self {
         Self {
             block_rows: 8192,
-            zstd_level: 3,
+            zstd_level: 1,
             compression: codec::Compression::Zstd,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 8 * 1024 * 1024,
