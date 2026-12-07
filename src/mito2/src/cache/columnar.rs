@@ -47,6 +47,11 @@ pub(crate) enum MetadataIdentity {
     SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
+    SamplesKeyFrame {
+        part: MetadataPart,
+        range: std::ops::Range<u64>,
+        decoded: usize,
+    },
     SeriesPage {
         part: MetadataPart,
         reference: series::PageReference,
@@ -60,6 +65,7 @@ pub(crate) enum MetadataIdentity {
 }
 
 pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
+const SAMPLE_KEY_FRAME: &str = "columnar_sample_key_frame";
 
 #[derive(Clone)]
 pub(crate) enum NarthexMetadata {
@@ -67,6 +73,7 @@ pub(crate) enum NarthexMetadata {
     SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
+    SamplesKeyFrame(bytes::Bytes),
     SeriesPage(Arc<series::Page>),
     SamplesPage(Arc<samples::Page>),
 }
@@ -321,6 +328,51 @@ impl PartArea {
         ))
     }
 
+    /// Reuses decoded exact-key metadata within the existing SST metadata budget.
+    /// The loader belongs to this scan, so its memory reservation and fetch metrics stay local.
+    pub(crate) async fn load_sample_key_frame(
+        &self,
+        range: std::ops::Range<u64>,
+        decoded: usize,
+        loader: impl Future<Output = Result<bytes::Bytes>>,
+    ) -> Result<bytes::Bytes> {
+        let Some(cache) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.memory.as_ref())
+            .and_then(|manager| manager.sst_decoded_meta_cache.as_ref())
+        else {
+            return loader.await;
+        };
+        let Some(weight) = decoded_metadata_weight(cache, decoded) else {
+            return loader.await;
+        };
+        let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesKeyFrame {
+            part: self.part.clone(),
+            range,
+            decoded,
+        });
+        if let Some(MetaValue::Narthex(entry)) = cache.get(&key).await
+            && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
+        {
+            CACHE_HIT.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
+            return Ok(bytes);
+        }
+
+        CACHE_MISS.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
+        let bytes = loader.await?;
+        cache
+            .insert(
+                key,
+                MetaValue::Narthex(DecodedValue {
+                    value: NarthexMetadata::SamplesKeyFrame(bytes.clone()),
+                    weight,
+                }),
+            )
+            .await;
+        Ok(bytes)
+    }
+
     /// Peak temporary bytes for aligned pages and the requested slices.
     pub(crate) fn page_fetch_bytes(&self, ranges: &[std::ops::Range<u64>]) -> Option<usize> {
         let pages = self.cache.as_ref()?.memory.as_ref()?.page_cache.as_ref()?;
@@ -484,6 +536,13 @@ async fn lookup<T: MetadataValue>(
     }
 }
 
+fn decoded_metadata_weight(cache: &SstDecodedMetaCache, bytes: usize) -> Option<u32> {
+    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    u32::try_from(bytes.saturating_add(overhead))
+        .ok()
+        .filter(|&weight| u64::from(weight) <= cache.capacity())
+}
+
 async fn load_cached<T>(
     cache: &SstDecodedMetaCache,
     metrics: &common_cache::metrics::CacheMetrics,
@@ -494,7 +553,6 @@ async fn load_cached<T>(
 where
     T: MetadataValue + Send + Sync + 'static,
 {
-    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
     let result = cache
         .try_get_with_unobserved(key, async {
             let value = Arc::new(
@@ -504,10 +562,7 @@ where
                     .await
                     .map_err(|e| Uncached::Error(Arc::new(e)))?,
             );
-            let retained = weight(&value).saturating_add(overhead);
-            if let Ok(weight) = u32::try_from(retained)
-                && u64::from(weight) <= cache.capacity()
-            {
+            if let Some(weight) = decoded_metadata_weight(cache, weight(&value)) {
                 Ok(MetaValue::Narthex(DecodedValue {
                     value: T::wrap(value),
                     weight,
@@ -608,6 +663,65 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(block["tag"].as_ref(), Decoded::Null(7)));
+    }
+
+    #[tokio::test]
+    async fn compressed_key_frames_are_reused_only_for_their_generation_and_range() {
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder().sst_meta_cache_size(8192).build(),
+        ));
+        let cache = strategy.columnar_metadata().unwrap();
+        let store =
+            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let reader = ObjectReader::open(
+            None,
+            None,
+            FileType::Samples(Some(0)),
+            &store,
+            "samples",
+            128,
+        )
+        .await
+        .unwrap();
+        let mut part = PartArea::new(
+            reader,
+            Some(cache),
+            MetadataPart {
+                samples_location: None,
+                generation: FileId::random(),
+                part_id: 0,
+            },
+            0..128,
+        );
+        let first = bytes::Bytes::from_static(b"labels-a");
+        assert_eq!(
+            part.load_sample_key_frame(0..4, first.len(), async { Ok(first.clone()) })
+                .await
+                .unwrap(),
+            first,
+        );
+        assert_eq!(
+            part.load_sample_key_frame(0..4, first.len(), async {
+                panic!("a warmed frame should bypass the loader")
+            })
+            .await
+            .unwrap(),
+            first,
+        );
+        let second = bytes::Bytes::from_static(b"labels-b");
+        assert_eq!(
+            part.load_sample_key_frame(4..8, second.len(), async { Ok(second.clone()) })
+                .await
+                .unwrap(),
+            second,
+        );
+        part.part.generation = FileId::random();
+        assert_eq!(
+            part.load_sample_key_frame(0..4, second.len(), async { Ok(second.clone()) })
+                .await
+                .unwrap(),
+            second,
+        );
     }
 
     #[tokio::test]

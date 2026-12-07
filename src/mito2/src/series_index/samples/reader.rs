@@ -940,28 +940,31 @@ impl GroupKeyReader<'_> {
                     (group.logical_key_end - group.payload_end - index as u64 * PAGE_BYTES as u64)
                         .min(PAGE_BYTES as u64) as usize;
                 let stored = (range.end - range.start) as usize;
-                reserve_scan(
-                    pool,
-                    if stored == decoded {
-                        stored
-                    } else {
-                        stored + decoded
-                    },
-                )?;
-                let bytes = fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
-                    .await?
-                    .pop()
-                    .ok_or_else(|| invalid("missing sample key frame"))?;
+                reserve_scan(pool, decoded)?;
                 let page = if stored == decoded {
-                    bytes
+                    fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
+                        .await?
+                        .pop()
+                        .ok_or_else(|| invalid("missing sample key frame"))?
                 } else {
-                    let raw = zstd::bulk::decompress(&bytes, decoded)
-                        .map_err(|e| invalid(format!("sample key decompression: {e}")))?;
-                    require(raw.len() == decoded, "invalid decoded key frame length")?;
-                    if let Some(pool) = pool {
-                        pool.shrink(stored);
-                    }
-                    raw.into()
+                    let load = async {
+                        reserve_scan(pool, stored)?;
+                        let bytes =
+                            fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
+                                .await?
+                                .pop()
+                                .ok_or_else(|| invalid("missing sample key frame"))?;
+                        let raw = zstd::bulk::decompress(&bytes, decoded)
+                            .map_err(|e| invalid(format!("sample key decompression: {e}")))?;
+                        require(raw.len() == decoded, "invalid decoded key frame length")?;
+                        if let Some(pool) = pool {
+                            pool.shrink(stored);
+                        }
+                        Ok(raw.into())
+                    };
+                    reader
+                        .load_sample_key_frame(range.clone(), decoded, load)
+                        .await?
                 };
                 self.cached = Some((index, page));
             }
