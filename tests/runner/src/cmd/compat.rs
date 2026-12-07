@@ -111,9 +111,26 @@ pub struct CompatCommand {
     #[clap(long, default_value = "true")]
     pull_version_on_need: bool,
 
-    /// Whether to set up etcd via Docker. Required for PR1 distributed compat.
-    /// External metadata stores are not supported by the compat MVP yet.
-    #[clap(long, default_value = "true")]
+    /// Metadata store endpoints for the distributed cluster. Standalone runs
+    /// need no metadata store and ignore them.
+    #[clap(
+        long,
+        value_delimiter = ',',
+        num_args = 1..,
+        default_value = "127.0.0.1:2379"
+    )]
+    etcd_endpoints: Vec<String>,
+
+    /// Start the metadata store in Docker containers before the run and stop
+    /// them afterwards. Pass `--setup-etcd=false` to use an etcd you already run
+    /// at `--etcd-endpoints`; the runner never stops an etcd it did not start.
+    #[clap(
+        long,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        default_value = "true"
+    )]
     setup_etcd: bool,
 
     /// Perform discovery and filtering only; print what would run without
@@ -131,10 +148,16 @@ impl CompatCommand {
             panic!("--to-version cannot be used with --to-bins-dir");
         }
 
-        // ---- 1. Validate MVP runtime constraints ----
-        if !dry_run && topology == CompatTopology::Distributed && !self.setup_etcd {
+        // ---- 1. Validate runtime constraints ----
+        let etcd_endpoints: Vec<String> = self
+            .etcd_endpoints
+            .iter()
+            .map(|endpoint| endpoint.trim().to_string())
+            .filter(|endpoint| !endpoint.is_empty())
+            .collect();
+        if topology == CompatTopology::Distributed && etcd_endpoints.is_empty() {
             panic!(
-                "compat MVP requires Docker etcd (--setup-etcd=true); external metadata stores are not supported yet"
+                "distributed compat requires a metadata store endpoint (--etcd-endpoints <ADDR>)"
             );
         }
 
@@ -365,6 +388,10 @@ impl CompatCommand {
             );
             println!("  topology:     {}", topology.as_str());
             println!(
+                "  etcd:         {}",
+                describe_etcd(topology, &etcd_endpoints, self.setup_etcd)
+            );
+            println!(
                 "  from version: {}",
                 from_version.as_deref().unwrap_or(
                     "unknown (use --from-version, --from-bins-dir, or build debug binary)"
@@ -396,6 +423,11 @@ impl CompatCommand {
             for profile in profiles.iter() {
                 println!("  profile:      {}", profile.profile_id());
                 println!("    cases:       {}", profile.case_names().join(", "));
+                println!("    enable_gc:   {}", profile.enable_gc());
+                println!(
+                    "    shared_datanode_storage: {}",
+                    profile.shared_datanode_storage()
+                );
                 for source in profile.sources() {
                     println!("    sidecar:     {}", source.display());
                 }
@@ -425,6 +457,7 @@ impl CompatCommand {
             from_bins_dir,
             to_bins_dir,
             pull_version_on_need: self.pull_version_on_need,
+            etcd_endpoints,
             setup_etcd: self.setup_etcd,
             fail_fast: self.fail_fast,
             topology,
@@ -457,29 +490,68 @@ impl CompatCommand {
 }
 
 /// Cases sharing one old-stage datanode configuration lifecycle.
+///
+/// `enable_gc` and `shared_datanode_storage` are part of the profile identity:
+/// cases only share a cluster when they agree on them, so an opt-in GC or
+/// shared-storage case never changes the profile of a case that relies on the
+/// GC-disabled, per-datanode-storage baseline.
 #[derive(Debug)]
 enum CompatProfile {
     Baseline {
         cases: Vec<CompatCase>,
+        enable_gc: bool,
+        shared_datanode_storage: bool,
     },
     Overlay {
         overlay: Arc<PreparedDatanodeOverlay>,
         cases: Vec<CompatCase>,
         sources: Vec<PathBuf>,
+        enable_gc: bool,
+        shared_datanode_storage: bool,
     },
 }
 
 impl CompatProfile {
-    fn profile_id(&self) -> &str {
+    fn profile_id(&self) -> String {
         match self {
-            Self::Baseline { .. } => "baseline",
-            Self::Overlay { overlay, .. } => overlay.profile_id(),
+            Self::Baseline {
+                enable_gc,
+                shared_datanode_storage,
+                ..
+            } => compat_profile_id("baseline", *enable_gc, *shared_datanode_storage),
+            Self::Overlay {
+                overlay,
+                enable_gc,
+                shared_datanode_storage,
+                ..
+            } => compat_profile_id(overlay.profile_id(), *enable_gc, *shared_datanode_storage),
+        }
+    }
+
+    /// Whether metasrv GC is rendered for this profile's cluster.
+    fn enable_gc(&self) -> bool {
+        match self {
+            Self::Baseline { enable_gc, .. } | Self::Overlay { enable_gc, .. } => *enable_gc,
+        }
+    }
+
+    /// Whether the profile's datanodes share the rendered storage root.
+    fn shared_datanode_storage(&self) -> bool {
+        match self {
+            Self::Baseline {
+                shared_datanode_storage,
+                ..
+            }
+            | Self::Overlay {
+                shared_datanode_storage,
+                ..
+            } => *shared_datanode_storage,
         }
     }
 
     fn cases(&self) -> &[CompatCase] {
         match self {
-            Self::Baseline { cases } | Self::Overlay { cases, .. } => cases,
+            Self::Baseline { cases, .. } | Self::Overlay { cases, .. } => cases,
         }
     }
 
@@ -512,6 +584,18 @@ impl CompatProfile {
     }
 }
 
+/// Profile id, suffixed with each opt-in that changes the rendered cluster.
+fn compat_profile_id(base: &str, enable_gc: bool, shared_datanode_storage: bool) -> String {
+    let mut id = base.to_string();
+    if enable_gc {
+        id.push_str("-gc");
+    }
+    if shared_datanode_storage {
+        id.push_str("-shared-storage");
+    }
+    id
+}
+
 /// Deterministically ordered compatibility profiles.
 #[derive(Debug)]
 struct CompatProfiles(Vec<CompatProfile>);
@@ -533,6 +617,8 @@ impl CompatProfiles {
 #[derive(Debug)]
 struct OverlayProfileGroup {
     overlay: Arc<PreparedDatanodeOverlay>,
+    enable_gc: bool,
+    shared_datanode_storage: bool,
     cases: Vec<CompatCase>,
     sources: Vec<PathBuf>,
 }
@@ -542,12 +628,19 @@ fn prepare_compat_profiles(
     wal_config: &WalConfig,
 ) -> Result<CompatProfiles, String> {
     let protection = DatanodeProtectionPolicy::for_wal(wal_config);
-    let mut baseline_cases = Vec::new();
-    let mut overlays: BTreeMap<[u8; 32], OverlayProfileGroup> = BTreeMap::new();
+    // Cases share a profile only when they agree on the old datanode
+    // configuration and every cluster-level opt-in, so an opt-in case never
+    // flips GC or storage sharing for a case that relies on the baseline.
+    type ProfileKey = (bool, bool);
+    let mut baseline_cases: BTreeMap<ProfileKey, Vec<CompatCase>> = BTreeMap::new();
+    let mut overlays: BTreeMap<([u8; 32], ProfileKey), OverlayProfileGroup> = BTreeMap::new();
 
     for case in cases {
+        let enable_gc = case.metadata.enable_gc;
+        let shared_datanode_storage = case.metadata.shared_datanode_storage;
+        let profile_key = (enable_gc, shared_datanode_storage);
         let Some(reference) = case.metadata.old_datanode_overlay() else {
-            baseline_cases.push(case);
+            baseline_cases.entry(profile_key).or_default().push(case);
             continue;
         };
         let overlay = DatanodeOverlay::load(&case.dir, reference).map_err(|error| {
@@ -562,10 +655,12 @@ fn prepare_compat_profiles(
                 case.metadata.name
             )
         })?);
-        let key = *prepared.profile_key();
+        let key = (*prepared.profile_key(), profile_key);
         let source = prepared.source().to_path_buf();
         let entry = overlays.entry(key).or_insert_with(|| OverlayProfileGroup {
             overlay: Arc::clone(&prepared),
+            enable_gc,
+            shared_datanode_storage,
             cases: Vec::new(),
             sources: Vec::new(),
         });
@@ -573,17 +668,21 @@ fn prepare_compat_profiles(
         entry.sources.push(source);
     }
 
-    baseline_cases.sort_by(|left, right| left.metadata.name.cmp(&right.metadata.name));
     let mut profiles = Vec::new();
-    if !baseline_cases.is_empty() {
+    for ((enable_gc, shared_datanode_storage), mut cases) in baseline_cases {
+        cases.sort_by(|left, right| left.metadata.name.cmp(&right.metadata.name));
         profiles.push(CompatProfile::Baseline {
-            cases: baseline_cases,
+            cases,
+            enable_gc,
+            shared_datanode_storage,
         });
     }
     for (
         _,
         OverlayProfileGroup {
             overlay,
+            enable_gc,
+            shared_datanode_storage,
             mut cases,
             mut sources,
         },
@@ -596,6 +695,8 @@ fn prepare_compat_profiles(
             overlay,
             cases,
             sources,
+            enable_gc,
+            shared_datanode_storage,
         });
     }
 
@@ -614,7 +715,7 @@ fn emit_protected_path_warnings(profiles: &CompatProfiles) {
         }
         println!(
             "{}",
-            format_protected_path_warning(profile.profile_id(), profile.case_names(), paths)
+            format_protected_path_warning(&profile.profile_id(), profile.case_names(), paths)
         );
     }
 }
@@ -681,11 +782,35 @@ impl ProfileProgress {
     }
 }
 
+/// Endpoints handed to `StoreConfig`. Only a distributed cluster talks to a
+/// metadata store; a standalone one keeps the binary's in-memory store.
+fn metadata_store_addrs(topology: CompatTopology, etcd_endpoints: &[String]) -> Vec<String> {
+    if topology == CompatTopology::Distributed {
+        etcd_endpoints.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Dry-run rendering of who owns the metadata store of this run.
+fn describe_etcd(topology: CompatTopology, etcd_endpoints: &[String], setup_etcd: bool) -> String {
+    if topology == CompatTopology::Standalone {
+        return "unused (standalone)".to_string();
+    }
+    let endpoints = etcd_endpoints.join(", ");
+    if setup_etcd {
+        format!("{endpoints} (Docker, started and stopped by the runner)")
+    } else {
+        format!("{endpoints} (external, never stopped by the runner)")
+    }
+}
+
 struct ProfileRunConfig<'a> {
     interceptor_registry: &'a Registry,
     from_bins_dir: Option<PathBuf>,
     to_bins_dir: PathBuf,
     pull_version_on_need: bool,
+    etcd_endpoints: Vec<String>,
     setup_etcd: bool,
     fail_fast: bool,
     topology: CompatTopology,
@@ -711,15 +836,13 @@ async fn run_profile(profile: &CompatProfile, config: &ProfileRunConfig<'_>) -> 
     }
 
     let store_config = StoreConfig {
-        store_addrs: setup_etcd
-            .then(|| "127.0.0.1:2379".to_string())
-            .into_iter()
-            .collect(),
+        store_addrs: metadata_store_addrs(config.topology, &config.etcd_endpoints),
         setup_etcd,
         setup_pg: None,
         setup_mysql: None,
         enable_flat_format: false,
-        enable_gc: false,
+        enable_gc: profile.enable_gc(),
+        shared_datanode_storage: profile.shared_datanode_storage(),
     };
     let env = Env::new(
         sqlness_home.clone(),
@@ -1354,6 +1477,8 @@ mod tests {
                 old_config: overlay.map(|_| OldConfigMetadata {
                     datanode: PathBuf::from("overlay.toml"),
                 }),
+                enable_gc: false,
+                shared_datanode_storage: false,
             },
             dir: case_dir,
             namespace: name.to_string(),
@@ -1366,6 +1491,67 @@ mod tests {
         trim_trailing_blank_lines(&mut output);
 
         assert_eq!(output, "SELECT 1;\n\n+---+\n");
+    }
+
+    fn compat_command(args: &[&str]) -> CompatCommand {
+        CompatCommand::parse_from(std::iter::once("compat").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn etcd_defaults_target_a_local_endpoint_and_start_docker() {
+        let command = compat_command(&[]);
+
+        assert_eq!(command.etcd_endpoints, ["127.0.0.1:2379"]);
+        assert!(command.setup_etcd);
+    }
+
+    #[test]
+    fn etcd_endpoints_accept_external_list_without_docker() {
+        let command = compat_command(&[
+            "--setup-etcd=false",
+            "--etcd-endpoints",
+            "10.0.0.1:2379,10.0.0.2:2379",
+        ]);
+
+        assert_eq!(command.etcd_endpoints, ["10.0.0.1:2379", "10.0.0.2:2379"]);
+        assert!(!command.setup_etcd);
+    }
+
+    #[test]
+    fn etcd_endpoints_accept_space_separated_addresses() {
+        let command = compat_command(&["--etcd-endpoints", "a:2379", "b:2379", "--dry-run"]);
+
+        assert_eq!(command.etcd_endpoints, ["a:2379", "b:2379"]);
+        assert!(command.dry_run);
+    }
+
+    #[test]
+    fn metadata_store_addrs_are_endpoints_only_for_distributed() {
+        let endpoints = vec!["10.0.0.1:2379".to_string(), "10.0.0.2:2379".to_string()];
+
+        assert_eq!(
+            metadata_store_addrs(CompatTopology::Distributed, &endpoints),
+            endpoints
+        );
+        assert!(metadata_store_addrs(CompatTopology::Standalone, &endpoints).is_empty());
+    }
+
+    #[test]
+    fn describe_etcd_names_both_owners_and_ignores_standalone() {
+        let endpoints = vec!["10.0.0.1:2379".to_string()];
+
+        assert_eq!(
+            describe_etcd(CompatTopology::Distributed, &endpoints, true),
+            "10.0.0.1:2379 (Docker, started and stopped by the runner)"
+        );
+        assert_eq!(
+            describe_etcd(CompatTopology::Distributed, &endpoints, false),
+            "10.0.0.1:2379 (external, never stopped by the runner)"
+        );
+        assert_eq!(
+            describe_etcd(CompatTopology::Standalone, &endpoints, true),
+            "unused (standalone)"
+        );
     }
 
     #[test]
@@ -1395,6 +1581,60 @@ mod tests {
             })
             .collect();
         assert!(overlay_keys.windows(2).all(|keys| keys[0] < keys[1]));
+    }
+
+    #[test]
+    fn gc_opt_in_cases_get_their_own_profile() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut gc_case = test_case(temp_dir.path(), "gc_case", None);
+        gc_case.metadata.enable_gc = true;
+        let profiles = prepare_compat_profiles(
+            vec![test_case(temp_dir.path(), "baseline", None), gc_case],
+            &WalConfig::RaftEngine,
+        )
+        .unwrap();
+        let profiles: Vec<_> = profiles.iter().collect();
+
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].case_names(), ["baseline"]);
+        assert!(!profiles[0].enable_gc());
+        assert_eq!(profiles[0].profile_id(), "baseline");
+        assert_eq!(profiles[1].case_names(), ["gc_case"]);
+        assert!(profiles[1].enable_gc());
+        assert_eq!(profiles[1].profile_id(), "baseline-gc");
+    }
+
+    #[test]
+    fn shared_storage_cases_get_their_own_profile() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut shared_case = test_case(temp_dir.path(), "shared_case", None);
+        shared_case.metadata.shared_datanode_storage = true;
+        let mut shared_gc_case = test_case(temp_dir.path(), "shared_gc_case", None);
+        shared_gc_case.metadata.shared_datanode_storage = true;
+        shared_gc_case.metadata.enable_gc = true;
+        let profiles = prepare_compat_profiles(
+            vec![
+                test_case(temp_dir.path(), "baseline", None),
+                shared_case,
+                shared_gc_case,
+            ],
+            &WalConfig::RaftEngine,
+        )
+        .unwrap();
+        let profiles: Vec<_> = profiles.iter().collect();
+
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].case_names(), ["baseline"]);
+        assert!(!profiles[0].shared_datanode_storage());
+        assert_eq!(profiles[0].profile_id(), "baseline");
+        assert_eq!(profiles[1].case_names(), ["shared_case"]);
+        assert!(profiles[1].shared_datanode_storage());
+        assert!(!profiles[1].enable_gc());
+        assert_eq!(profiles[1].profile_id(), "baseline-shared-storage");
+        assert_eq!(profiles[2].case_names(), ["shared_gc_case"]);
+        assert!(profiles[2].shared_datanode_storage());
+        assert!(profiles[2].enable_gc());
+        assert_eq!(profiles[2].profile_id(), "baseline-gc-shared-storage");
     }
 
     #[test]

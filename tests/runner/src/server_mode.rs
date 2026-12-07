@@ -559,12 +559,25 @@ impl ServerMode {
                     id,
                     db_ctx.time()
                 ));
+                // `--data-home` overrides the rendered `[storage] data_home`, so by
+                // default every datanode gets its own file object store root. When the
+                // storage root must be shared (e.g. repartition staging manifests are
+                // written by one datanode and read by another), keep only the WAL and
+                // logs per datanode and let the rendered storage root stand.
+                let mut home_args = Vec::with_capacity(2);
+                if db_ctx.store_config().shared_datanode_storage {
+                    home_args.push(format!("--wal-dir={}/wal", data_home.display()));
+                } else {
+                    home_args.push(format!("--data-home={}", data_home.display()));
+                }
+                home_args.push(format!("--log-dir={}/logs", data_home.display()));
                 args.extend([
                     format!("{}={rpc_bind_addr}", arg_style.bind_addr_arg()),
                     format!("{}={rpc_server_addr}", arg_style.server_addr_arg()),
                     format!("--http-addr={http_addr}"),
-                    format!("--data-home={}", data_home.display()),
-                    format!("--log-dir={}/logs", data_home.display()),
+                ]);
+                args.extend(home_args);
+                args.extend([
                     format!("--node-id={node_id}"),
                     "-c".to_string(),
                     self.generate_config_file(sqlness_home, db_ctx, id, compat_stage),
@@ -614,6 +627,7 @@ mod tests {
             setup_mysql: None,
             enable_flat_format: false,
             enable_gc: false,
+            shared_datanode_storage: false,
         };
         let env = Env::new(
             sqlness_home.to_path_buf(),
@@ -821,6 +835,7 @@ mod tests {
             setup_mysql: None,
             enable_flat_format: false,
             enable_gc: true,
+            shared_datanode_storage: false,
         };
         let db_ctx = GreptimeDBContext::new(WalConfig::RaftEngine, store_config);
         let metasrv = ServerMode::Metasrv {
