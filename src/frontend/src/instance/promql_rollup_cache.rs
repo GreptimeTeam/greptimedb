@@ -22,9 +22,10 @@
 //! under the span it read once the whole request has joined the merge. There is no
 //! single-flight: concurrent requests for one span each execute it.
 //!
-//! Annotations are recorded per window read, not per span: a gap is one read, so its entry
-//! carries that read's warnings and infos ([`CachedAnnotations`]). A hit replays the
-//! messages of the read behind it, which may mention points outside the span it serves.
+//! Annotations are recorded per window read, not per span: a gap is one read, so what its
+//! [`CachedAnnotations`] hold describe the whole window it covered, not only the points it
+//! stored. A read that recorded any warning or info is therefore reported by the request
+//! that ran it and is never published, and a hit serves a read that recorded nothing.
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
@@ -455,6 +456,7 @@ where
         }
         hits.push(Hit {
             span,
+            stored: key.span(),
             payload,
             annotations,
         });
@@ -493,9 +495,15 @@ where
                 return Ok(RangeOutcome::Bypassed);
             }
         }
-        // A hit is a read that already happened: its rows are sliced to the uncovered suffix
-        // and its messages replayed whole, because they describe the read, not the points.
-        let rows = slice_span(&hit.payload, slice)?;
+        // A hit is a read that already happened: a request that asks for exactly the span that
+        // was stored is served the payload as it is, and one that asks for less is sliced to
+        // the uncovered suffix. Only a read that recorded no annotation was published, so a
+        // hit replays nothing a request of its own sub-span would not have emitted.
+        let rows = if slice == hit.stored {
+            clone_rows(&hit.payload)?
+        } else {
+            slice_span(&hit.payload, slice)?
+        };
         cache.note_hit();
         if !merged.push(rows) {
             return Ok(RangeOutcome::Bypassed);
@@ -546,6 +554,8 @@ where
 struct Hit {
     /// The part of the span the request may serve, cut to the cacheable region.
     span: TimeChunk,
+    /// The span the entry is stored under, which `span` is cut from.
+    stored: TimeChunk,
     payload: Arc<RecordBatches>,
     annotations: Arc<CachedAnnotations>,
 }
@@ -592,27 +602,36 @@ where
         // stored and the whole request bypasses.
         return Ok(false);
     }
-    // The payload is snapshotted before the rows join the merge, which consumes them. The
-    // batches are reference counted, so this shares their buffers instead of copying them.
-    let payload = Arc::new(clone_rows(&window.rows)?);
     let annotations = Arc::new(window.annotations);
     warnings.extend(annotations.warnings().iter().cloned());
     infos.extend(annotations.infos().iter().cloned());
+    // What a read recorded describes the whole window it covered, not only the points it
+    // stored, so a hit of another sub-span would report a message `nocache=1` never emits.
+    // The request that ran the read reports it; the read itself is never published.
+    let payload = if annotations.is_empty() {
+        // The payload is snapshotted before the rows join the merge, which consumes them. The
+        // batches are reference counted, so this shares their buffers instead of copying them.
+        Some(Arc::new(clone_rows(&window.rows)?))
+    } else {
+        None
+    };
     if !merged.push(window.rows) {
         return Ok(false);
     }
-    // The entry keeps the span of source data the read folded: its output span extended back
-    // by the history its first point reaches.
-    let dependency = TimeChunk::new(
-        gap.start_ms().saturating_sub(dependency_history_ms),
-        gap.end_ms(),
-    );
-    pending.push((
-        SpanKey::from_shared(Arc::clone(identity), gap),
-        dependency,
-        payload,
-        annotations,
-    ));
+    if let Some(payload) = payload {
+        // The entry keeps the span of source data the read folded: its output span extended
+        // back by the history its first point reaches.
+        let dependency = TimeChunk::new(
+            gap.start_ms().saturating_sub(dependency_history_ms),
+            gap.end_ms(),
+        );
+        pending.push((
+            SpanKey::from_shared(Arc::clone(identity), gap),
+            dependency,
+            payload,
+            annotations,
+        ));
+    }
     Ok(true)
 }
 
@@ -1242,6 +1261,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hit_of_the_whole_span_serves_the_stored_payload_unsliced() {
+        let cache = test_cache();
+        let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
+        merged(
+            run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
+                .await
+                .unwrap(),
+        );
+        let stored_span = TimeChunk::new(HEAD_MS, HEAD_MS + 40 * STEP_MS);
+        let key = SpanKey::new(identity("cpu"), stored_span);
+        let Lookup::Hit { payload, .. } = cache.lookup(&key) else {
+            panic!("the whole span is resident");
+        };
+        let stored_column = payload
+            .iter()
+            .next()
+            .expect("the payload holds its batch")
+            .column(0);
+
+        // A request for exactly the span that was stored is served the payload as it is,
+        // rather than masked into a batch of its own.
+        let warm = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
+        let served_column = warm
+            .iter()
+            .next()
+            .expect("the merged result holds its batch")
+            .column(0);
+        assert!(
+            Arc::ptr_eq(stored_column, served_column),
+            "a whole-span hit serves the stored Arrow array itself"
+        );
+        assert_eq!(
+            (0..40)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&warm)
+        );
+
+        // A request for a part of the resident span is cut out of it, and answers the points
+        // of that part only.
+        let part = range_stmt("cpu", HEAD_MS + 5 * STEP_MS, 10, STEP_MS);
+        let sliced = merged(run(&ForbiddenExecutor, &cache, &part, "cpu").await.unwrap());
+        let sliced_column = sliced
+            .iter()
+            .next()
+            .expect("the sliced result holds its batch")
+            .column(0);
+        assert!(
+            !Arc::ptr_eq(stored_column, sliced_column),
+            "a sub-span hit is a slice of the stored batch, not the batch"
+        );
+        assert_eq!(
+            (5..15)
+                .map(|index| HEAD_MS + index * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&sliced)
+        );
+    }
+
+    #[tokio::test]
     async fn a_stored_span_is_charged_the_rows_it_holds() {
         let cache = test_cache();
         // One read answers the whole coverage, and the entry is that read's own batch: it
@@ -1568,77 +1647,110 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hit_reports_the_annotations_of_the_read_it_serves() {
+    async fn an_annotated_fill_is_reported_by_its_request_but_never_published() {
         let cache = test_cache();
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
-        let cold =
-            RecordingExecutor::warning("encountered a mix of float and native histogram samples");
+        let key = SpanKey::new(
+            identity("cpu"),
+            TimeChunk::new(HEAD_MS, HEAD_MS + 40 * STEP_MS),
+        );
+        let warning = "encountered a mix of float and native histogram samples";
 
-        // The fill records the warning; the request that filled reports it once.
+        // The read records the warning and the request that ran it reports it once, but the
+        // span it read is not stored: the warning describes the whole window, not the points.
+        let cold = RecordingExecutor::warning(warning);
         let filled = run(&cold, &cache, &stmt, "cpu").await.unwrap();
-        assert_eq!(
-            vec!["encountered a mix of float and native histogram samples".to_string()],
-            recorded(&filled).warnings()
+        assert_eq!(vec![warning.to_string()], recorded(&filled).warnings());
+        assert_eq!(0, cache.entry_count(), "an annotated read is not published");
+        assert!(
+            matches!(cache.lookup(&key), Lookup::Miss(_)),
+            "the span is absent, not stored with its messages"
         );
 
-        // The warm request executes nothing and still reports the warning of the
-        // read it is served, exactly once.
-        let warm = run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap();
+        // The next request is cold as well: it executes its read and reports its own warning
+        // instead of replaying one from a span it was never served.
+        let again = RecordingExecutor::warning(warning);
+        let reread = run(&again, &cache, &stmt, "cpu").await.unwrap();
         assert_eq!(
-            vec!["encountered a mix of float and native histogram samples".to_string()],
-            recorded(&warm).warnings()
+            vec![(HEAD_MS, HEAD_MS + 39 * STEP_MS)],
+            again.windows(),
+            "the annotated span was read again"
         );
-        assert!(recorded(&warm).infos().is_empty());
-        assert_eq!(points(&merged(filled)), points(&merged(warm)));
+        assert_eq!(vec![warning.to_string()], recorded(&reread).warnings());
+        assert_eq!(0, cache.entry_count());
+
+        // A read that records nothing is published and served from then on.
+        merged(
+            run(&RecordingExecutor::default(), &cache, &stmt, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(1, cache.entry_count(), "a warning-free read is published");
+        let warm = run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap();
+        assert!(recorded(&warm).is_empty(), "a stored read records nothing");
+        assert_eq!(1, cache.hit_count());
     }
 
     #[tokio::test]
-    async fn a_span_hit_replays_the_annotations_of_the_read_that_filled_it() {
+    async fn an_annotated_span_never_answers_a_sub_span_request() {
         let cache = test_cache();
-        // Forty points are one gap, so one read filled them and recorded its warning once.
+        let warning = "encountered a mix of float and native histogram samples";
+        // Forty points are one read, and what it recorded covers points of the first half.
         let stmt = range_stmt("cpu", HEAD_MS, 40, STEP_MS);
-        let cold =
-            RecordingExecutor::warning("encountered a mix of float and native histogram samples");
-        merged(run(&cold, &cache, &stmt, "cpu").await.unwrap());
-        assert_eq!(1, cache.entry_count());
-
-        // A request for the second half alone is served a slice of that span, and with it
-        // the messages of the read that filled it: annotations belong to the read, which
-        // covered points outside the slice.
-        let second = range_stmt("cpu", HEAD_MS + SPAN_MS, SPAN_STEPS as u64, STEP_MS);
-        let warm = run(&ForbiddenExecutor, &cache, &second, "cpu")
-            .await
-            .unwrap();
-        assert_eq!(
-            vec!["encountered a mix of float and native histogram samples".to_string()],
-            recorded(&warm).warnings(),
-            "the slice replays the read that filled it, not its own attribution"
+        merged(
+            run(&RecordingExecutor::warning(warning), &cache, &stmt, "cpu")
+                .await
+                .unwrap(),
         );
-        assert_eq!(1, cache.hit_count());
+        assert_eq!(
+            0,
+            cache.entry_count(),
+            "the annotated span was not published"
+        );
+
+        // A request for the second half alone would replay a message about the first half, so
+        // it reads its own window and reports what that read recorded.
+        let second = range_stmt("cpu", HEAD_MS + SPAN_MS, SPAN_STEPS as u64, STEP_MS);
+        let warm = RecordingExecutor::warning(warning);
+        let served = run(&warm, &cache, &second, "cpu").await.unwrap();
+
+        assert_eq!(
+            vec![(HEAD_MS + SPAN_MS, HEAD_MS + 39 * STEP_MS)],
+            warm.windows(),
+            "the sub-span request ran its own read"
+        );
+        assert_eq!(vec![warning.to_string()], recorded(&served).warnings());
+        assert_eq!(
+            (SPAN_STEPS..2 * SPAN_STEPS)
+                .map(|index| HEAD_MS + index as i64 * STEP_MS)
+                .collect::<Vec<_>>(),
+            points(&merged(served))
+        );
+        assert_eq!(0, cache.hit_count(), "nothing of it was served");
     }
 
     #[tokio::test]
     async fn an_edge_records_annotations_once() {
         let cache = test_cache();
-        // Forty-two points are one unaligned span, stored as the span it read.
+        // Forty-two points are one unaligned read, and what it recorded spans the whole of it.
         let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
-        let executor = RecordingExecutor::warning("the edge span warned");
+        let warning = "the edge span warned";
+        let executor = RecordingExecutor::warning(warning);
 
         let cold = run(&executor, &cache, &stmt, "cpu").await.unwrap();
-        assert_eq!(1, cache.entry_count());
         assert_eq!(
-            vec!["the edge span warned".to_string()],
+            vec![warning.to_string()],
             recorded(&cold).warnings(),
-            "the read recorded one message"
+            "one message for the span, not one per point"
         );
+        assert_eq!(0, cache.entry_count(), "an annotated read is not published");
 
-        // The warm request executes nothing and still reports the message once, from the
-        // read it is served.
-        let warm = run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap();
-        assert_eq!(
-            vec!["the edge span warned".to_string()],
-            recorded(&warm).warnings()
-        );
+        // The next request reads the edge again and reports its own message, once.
+        let warm = run(&RecordingExecutor::warning(warning), &cache, &stmt, "cpu")
+            .await
+            .unwrap();
+        assert_eq!(vec![warning.to_string()], recorded(&warm).warnings());
+        assert_eq!(0, cache.entry_count());
     }
 
     #[tokio::test]

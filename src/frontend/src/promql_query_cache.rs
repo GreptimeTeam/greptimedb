@@ -26,10 +26,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-#[cfg(any(test, feature = "testing"))]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use common_recordbatch::RecordBatches;
@@ -390,9 +388,9 @@ struct SpanIndex {
 #[derive(Debug, Clone)]
 struct SpanDescriptor {
     key: SpanKey,
-    /// The generation of the entry this descriptor describes. A descriptor is upserted only
-    /// by a larger generation, and the listener deletes it only when the generation of the
-    /// removed entry is this one, so it always names the newest resident entry.
+    /// The generation of the entry this descriptor describes. A writer points it at whatever
+    /// entry it finds resident, and the listener deletes it only when the generation of the
+    /// removed entry is this one, so it always names the resident entry.
     generation: u64,
 }
 
@@ -403,11 +401,13 @@ impl SpanDescriptor {
     }
 }
 
-/// Adds `key` at `generation` to `index`, replacing an older descriptor of the same span.
+/// Points the descriptor of `key`'s span at `generation`, inserting it when the index holds
+/// none for that span.
 ///
-/// A descriptor is only ever replaced by a newer write, so a late rollback of an older one
-/// finds a generation that is not its own and leaves the newer descriptor alone.
-fn add_descriptor(index: &mut HashMap<IdentityPhase, SpanIndex>, key: &SpanKey, generation: u64) {
+/// The generation is written as it is, higher or lower: publication of one key is serialized,
+/// so the write that reaches the index is the one whose entry is resident, and the generation
+/// it carries is the descriptor's however it compares with the one it replaces.
+fn set_descriptor(index: &mut HashMap<IdentityPhase, SpanIndex>, key: &SpanKey, generation: u64) {
     let partition = index
         .entry(IdentityPhase {
             identity: Arc::clone(&key.identity),
@@ -419,11 +419,10 @@ fn add_descriptor(index: &mut HashMap<IdentityPhase, SpanIndex>, key: &SpanKey, 
         .iter_mut()
         .find(|descriptor| descriptor.end_ms() == key.end_ms())
     {
-        Some(descriptor) if descriptor.generation < generation => {
+        Some(descriptor) => {
             descriptor.key = key.clone();
             descriptor.generation = generation;
         }
-        Some(_) => {}
         None => bucket.push(SpanDescriptor {
             key: key.clone(),
             generation,
@@ -434,9 +433,9 @@ fn add_descriptor(index: &mut HashMap<IdentityPhase, SpanIndex>, key: &SpanKey, 
 /// Removes `key` from `index`, but only while `generation` is `None` or still the
 /// descriptor's.
 ///
-/// The guard is what keeps a late rollback from deleting the descriptor a newer write
-/// installed for the same span. A bucket or a partition that empties out is dropped, so the
-/// index holds no state for a span that is gone.
+/// The eviction listener passes the generation of the entry it removed, so the descriptor of
+/// a write that has already replaced it stays. A bucket or a partition that empties out is
+/// dropped, so the index holds no state for a span that is gone.
 fn remove_descriptor(
     index: &mut HashMap<IdentityPhase, SpanIndex>,
     key: &SpanKey,
@@ -794,9 +793,9 @@ struct Entry {
     dependency: TimeChunk,
     /// Which write installed this entry, assigned as it is written and never reused.
     ///
-    /// The index and the eviction listener are separate writers of the same descriptor, so
-    /// both have to tell the entry a descriptor describes from an older one a replacement
-    /// already took over: the generation is that identity.
+    /// The eviction listener tells the descriptor of the entry it removes from the one a later
+    /// write has already pointed at another entry by this value; the writer itself describes
+    /// the entry it finds resident.
     generation: u64,
 }
 
@@ -856,13 +855,18 @@ pub struct PromqlRollupCache {
     /// only, and a descriptor is removed by the eviction listener that drops it. The lock is
     /// shared with that listener, so it is never held across a call that could run one.
     index: Arc<RwLock<HashMap<IdentityPhase, SpanIndex>>>,
+    /// Serializes the publication of one write against another write of the same key and
+    /// against [`PromqlRollupCache::clear`].
+    ///
+    /// A store and the descriptor that names it are one step, so the descriptor a write leaves
+    /// behind names the entry that is resident, never one another write has already replaced.
+    publish: Mutex<()>,
     /// The generation of the last entry written, which no write ever reuses.
     generations: AtomicU64,
     /// How many selected slices were served from an existing entry.
     #[cfg(any(test, feature = "testing"))]
     hits: AtomicU64,
-    /// A step a test can run between adding a descriptor and rechecking its generation, which
-    /// is the only way to hold two writers inside that window at will.
+    /// A step a test can run between updating a descriptor and rechecking what it described.
     #[cfg(any(test, feature = "testing"))]
     describe_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -889,6 +893,7 @@ impl PromqlRollupCache {
             config,
             entries,
             index,
+            publish: Mutex::new(()),
             generations: AtomicU64::new(0),
             #[cfg(any(test, feature = "testing"))]
             hits: AtomicU64::new(0),
@@ -939,6 +944,9 @@ impl PromqlRollupCache {
     /// This is the local reset behind `POST /debug/reset_promql_rollup_cache`; it does not
     /// touch source data or other frontends.
     pub fn clear(&self) {
+        // Held for the whole reset: a write that is halfway through publishing would otherwise
+        // describe an entry that the reset has already dropped.
+        let _clearing = self.publish.lock().unwrap();
         self.entries.invalidate_all();
         self.entries.run_pending_tasks();
         // The listener has already dropped the descriptors of the removed entries; clearing
@@ -1032,7 +1040,7 @@ impl PromqlRollupCache {
         self.index.read().unwrap().len()
     }
 
-    /// Sets the step that runs between adding a descriptor and rechecking its generation.
+    /// Sets the step that runs between updating a descriptor and rechecking what it described.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_describe_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.describe_hook.lock().unwrap() = hook;
@@ -1070,9 +1078,9 @@ impl PromqlRollupCache {
         let Some(weight) = Entry::weigh(key, &payload, &annotations) else {
             return Insert::TooLarge;
         };
-        // The generation is taken as the entry is written, so the order of the generations is
-        // the order of the writes: a descriptor added by the older of two writers is replaced
-        // by the newer one's, and the older one's recheck sees a generation that is not its own.
+        // The generation identifies the write the entry came from, not the write that ends up
+        // resident: two writers of one key can take their generations in one order and reach
+        // moka in another, so `describe` reads the resident entry instead of trusting this one.
         let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         let entry = Entry {
             payload,
@@ -1081,39 +1089,55 @@ impl PromqlRollupCache {
             dependency,
             generation,
         };
+        // The store and the descriptor that names it are one step: no second write of this key
+        // can replace the entry the descriptor is about to adopt, so the descriptor names what
+        // is resident even when this write's generation is the lower one.
+        let _published = self.publish.lock().unwrap();
         self.entries.insert(key.clone(), entry);
-        // `Stored` does not mean resident: moka may drop the entry at once, so every write
-        // describes and then checks what it described.
-        self.describe(key, generation);
+        self.describe(key);
         Insert::Stored
     }
 
-    /// Adds `key` to the index at `generation`, and drops the descriptor again if the entry is
-    /// not the one it described.
+    /// Points `key`'s descriptor at the entry that is resident for it, removes the descriptor
+    /// when nothing is, and repeats until the generation it wrote is still the resident one.
+    ///
+    /// The caller's own generation is not consulted: publication of one key is serialized, so
+    /// the entry that is resident while this runs is the one the descriptor has to name, even
+    /// when the writer that took the lower generation stored later. Writing that lowered
+    /// generation into the descriptor is safe for the same reason — the write holding the
+    /// publish lock is the only write that can change the entry, and this describes the entry
+    /// that is there.
     ///
     /// The index lock is released before moka is read: a `get` may run housekeeping, which
     /// calls the eviction listener on this very thread, and the listener takes the same
     /// non-reentrant write lock.
-    fn describe(&self, key: &SpanKey, generation: u64) {
-        {
-            let mut index = self.index.write().unwrap();
-            add_descriptor(&mut index, key, generation);
-        }
-        #[cfg(any(test, feature = "testing"))]
-        {
-            let hook = self.describe_hook.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
+    fn describe(&self, key: &SpanKey) {
+        loop {
+            // What this round writes: the resident entry's generation, or the absence of one.
+            // Nothing but an eviction can change it before the index write below, because an
+            // `insert` of this key holds the publish lock across the whole of `describe`.
+            let resident = self.entries.get(key).map(|entry| entry.generation);
+            {
+                let mut index = self.index.write().unwrap();
+                match resident {
+                    Some(generation) => set_descriptor(&mut index, key, generation),
+                    None => remove_descriptor(&mut index, key, None),
+                }
+            }
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let hook = self.describe_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            // An eviction between the read and the write leaves the descriptor naming an entry
+            // that is gone, so the loop writes again until the generation it wrote is the one
+            // that is still resident.
+            if self.entries.get(key).map(|entry| entry.generation) == resident {
+                return;
             }
         }
-        if self.entries.get(key).map(|entry| entry.generation) == Some(generation) {
-            return;
-        }
-        // Another write replaced or evicted the entry between the store and the descriptor.
-        // Deleting by key alone would drop that write's descriptor and leave its entry
-        // unfindable, so the rollback only removes one that still carries this generation.
-        let mut index = self.index.write().unwrap();
-        remove_descriptor(&mut index, key, Some(generation));
     }
 }
 
@@ -1226,6 +1250,28 @@ mod tests {
     /// One fill of `key`: the read covered the key's own span.
     fn fill(cache: &PromqlRollupCache, key: &SpanKey) -> Insert {
         cache.insert(key, key.span(), payload(), Arc::default())
+    }
+
+    /// Stores `payload` under `key` as the write of `generation` would, without taking a
+    /// generation of the cache's own.
+    fn store_at(
+        cache: &PromqlRollupCache,
+        key: &SpanKey,
+        generation: u64,
+        payload: Arc<RecordBatches>,
+    ) {
+        let annotations = Arc::default();
+        let weight = Entry::weigh(key, &payload, &annotations).expect("the test entry fits");
+        cache.entries.insert(
+            key.clone(),
+            Entry {
+                payload,
+                annotations,
+                weight,
+                dependency: key.span(),
+                generation,
+            },
+        );
     }
 
     fn cache() -> PromqlRollupCache {
@@ -1492,6 +1538,28 @@ mod tests {
         );
         assert_eq!(Some(dependency), cache.entry_dependency(&key));
         assert_eq!(None, cache.entry_dependency(&chunk_key_at(1)));
+    }
+
+    #[test]
+    fn a_write_that_stored_later_leaves_the_resident_entry_described() {
+        // Two writes of one key take their generations in one order and reach moka in
+        // another: the second write here took the lower generation and stored later, so it is
+        // the resident entry and the descriptor has to name it.
+        let cache = cache();
+        let key = chunk_key_at(0);
+        store_at(&cache, &key, 2, payload());
+        cache.describe(&key);
+        assert_eq!(Some(2), cache.descriptor_generation(&key));
+
+        store_at(&cache, &key, 1, payload());
+        cache.describe(&key);
+        assert_eq!(Some(1), cache.descriptor_generation(&key));
+
+        // A writer that describes again after another one stored must leave the descriptor of
+        // the entry that is resident alone.
+        cache.describe(&key);
+        assert_eq!(Some(1), cache.descriptor_generation(&key));
+        assert_eq!(Some(1), cache.entry_generation(&key));
     }
 
     #[tokio::test]
