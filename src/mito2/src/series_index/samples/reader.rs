@@ -809,7 +809,8 @@ impl SamplesReader {
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
-                                read_block(&payload, block, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &field_ids, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
+                                let prepared = prefetched.plan(block_index);
+                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &field_ids, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
@@ -1234,10 +1235,29 @@ enum DecodedBlock {
     FloatPut(FloatPutBlock),
 }
 
+fn block_payload_columns<'a>(
+    block: &'a Block,
+    needs_time: bool,
+    projection: &'a [usize],
+    field_ids: &'a HashSet<u32>,
+) -> impl Iterator<Item = &'a Column> {
+    block
+        .columns
+        .iter()
+        .filter(move |column| match column.role {
+            1 => needs_time,
+            2 => projection.contains(&3),
+            3 => projection.contains(&4),
+            4 => field_ids.contains(&column.id),
+            _ => false,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_block(
     reader: &PartArea,
     block: &Block,
+    mut prepared: Option<PrefetchedBlock>,
     manifest: &Manifest,
     request: &SamplesReadRequest,
     allow_float_put: bool,
@@ -1253,82 +1273,95 @@ async fn read_block(
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || projection.contains(&2);
-    let columns: Vec<_> = block
-        .columns
-        .iter()
-        .filter(|column| match column.role {
-            1 => needs_time,
-            2 => projection.contains(&3),
-            3 => projection.contains(&4),
-            4 => field_ids.contains(&column.id),
-            _ => false,
-        })
-        .collect();
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
         .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
     // Stored buffers, decompression, typed values, selection, and Arrow output coexist.
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
-    scratch.ranges.clear();
-    for column in &columns {
-        scratch
-            .ranges
-            .push(column.payload.offset..column.payload.end()?);
-    }
-    merge_read_ranges_into(&scratch.ranges, &mut scratch.merged);
-    let gap_bytes = scratch.merged.iter().map(|r| r.end - r.start).sum::<u64>()
-        - scratch.ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    let mut columns = Vec::new();
+    let payload_bytes = if let Some(plan) = &prepared {
+        plan.payload_bytes
+    } else {
+        columns.extend(block_payload_columns(
+            block, needs_time, projection, field_ids,
+        ));
+        scratch.ranges.clear();
+        let mut stored = 0;
+        let mut decoded = 0;
+        for column in &columns {
+            scratch
+                .ranges
+                .push(column.payload.offset..column.payload.end()?);
+            stored += column.payload.stored as usize;
+            decoded += column.payload.decoded as usize;
+        }
+        merge_read_ranges_into(&scratch.ranges, &mut scratch.merged);
+        let merged = scratch
+            .merged
+            .iter()
+            .map(|range| (range.end - range.start) as usize)
+            .sum();
+        payload_reservation_bytes(merged, stored, decoded, columns.len())
+    };
     // The block's exact key is returned with the batch, once per block rather than once per
     // row, so it costs one key regardless of how many rows the block holds. Time pruning
     // cannot add output rows, so no per-row term is needed for identity at all.
     let key_bytes =
         std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT;
-    let bytes = 2 * gap_bytes as usize
-        + columns
-            .iter()
-            .map(|column| column.payload.stored as usize + column.payload.decoded as usize)
-            .sum::<usize>()
+    let bytes = payload_bytes
         + block.rows as usize * (32 * (projection.len() + 1) + std::mem::size_of::<usize>())
         + key_bytes
         // Each projected column also retains one array header and one allocation rounded up to
         // the allocator's granularity, which the per-row bytes above do not cover. A block with
         // one row and an empty projection selects no payload column at all, so this is the only
         // term that keeps its array accounted for.
-        + projection.len() * (ARRAY_HEADER_BYTES + BUFFER_ALIGNMENT)
-        + columns.len() * 128;
+        + projection.len() * (ARRAY_HEADER_BYTES + BUFFER_ALIGNMENT);
     if let Some(reservation) = &reservation {
         let mut result = reservation.try_grow(bytes);
         if result.is_err() && !prefetched.buffers.is_empty() {
             release_read_ahead(prefetched, &mut scratch.buffers);
+            if prepared.take().is_some() {
+                columns.extend(block_payload_columns(
+                    block, needs_time, projection, field_ids,
+                ));
+            }
             result = reservation.try_grow(bytes);
         }
         result.context(crate::error::ScanMemoryExhaustedSnafu)?;
     }
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
-    for column in &columns {
-        if let Some(bytes) = prefetched.get(column.payload.offset) {
-            scratch.buffers.insert(column.payload.offset, bytes.clone());
+    if let Some(plan) = prepared {
+        for (offset, bytes) in &mut prefetched.buffers[plan.ranges] {
+            if let Some(bytes) = bytes.take() {
+                scratch.buffers.insert(*offset, bytes);
+            }
         }
-    }
-    if boundary {
-        fetch_columns(
-            reader,
-            &[&block.columns[0]],
-            &mut scratch.buffers,
-            reservation.as_ref(),
-            metrics,
-        )
-        .await?;
     } else {
-        fetch_columns(
-            reader,
-            &columns,
-            &mut scratch.buffers,
-            reservation.as_ref(),
-            metrics,
-        )
-        .await?;
+        for column in &columns {
+            if let Some(bytes) = prefetched.take(column.payload.offset) {
+                scratch.buffers.insert(column.payload.offset, bytes);
+            }
+        }
+        if boundary {
+            fetch_columns(
+                reader,
+                &[&block.columns[0]],
+                &mut scratch.buffers,
+                reservation.as_ref(),
+                metrics,
+            )
+            .await?;
+        } else {
+            fetch_columns(
+                reader,
+                &columns,
+                &mut scratch.buffers,
+                reservation.as_ref(),
+                metrics,
+            )
+            .await?;
+        }
     }
     let decode_started = Instant::now();
     let rows = block.rows as usize;
@@ -1755,6 +1788,35 @@ fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std:
     }
 }
 
+#[derive(Clone, Default)]
+struct CoalescedReadSize {
+    last: Option<Range<u64>>,
+    bytes: usize,
+}
+
+impl CoalescedReadSize {
+    fn push(&mut self, range: Range<u64>) {
+        if let Some(previous) = self.last.as_mut()
+            && can_merge_ranges(previous, &range)
+        {
+            self.bytes += (range.end - previous.end) as usize;
+            previous.end = range.end;
+        } else {
+            self.bytes += (range.end - range.start) as usize;
+            self.last = Some(range);
+        }
+    }
+}
+
+fn payload_reservation_bytes(
+    merged: usize,
+    stored: usize,
+    decoded: usize,
+    columns: usize,
+) -> usize {
+    2 * (merged - stored) + stored + decoded + columns * 128
+}
+
 /// Drops the read-ahead window so a block that fits on its own can retry its reservation, and
 /// keeps the next blocks from attempting the same window again.
 ///
@@ -1762,7 +1824,11 @@ fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std:
 /// block's slices are copied out first. The block's own reservation already covers them.
 fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
     for (offset, bytes) in buffers.iter_mut() {
-        if prefetched.get(*offset).is_some() {
+        if prefetched
+            .buffers
+            .binary_search_by_key(offset, |entry| entry.0)
+            .is_ok()
+        {
             *bytes = bytes::Bytes::copy_from_slice(bytes);
         }
     }
@@ -1772,19 +1838,45 @@ fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u
     };
 }
 
-/// A bounded read-ahead window. Byte slices retain the shared fetched allocation;
-/// the reservation therefore lives until the whole window is replaced or cancelled.
+#[derive(Clone)]
+struct PrefetchedBlock {
+    index: usize,
+    ranges: Range<usize>,
+    payload_bytes: usize,
+}
+
+/// A bounded read-ahead window. Byte slices retain the shared fetched allocation,
+/// so its reservation lives until the whole window is replaced or cancelled.
 #[derive(Default)]
 struct PrefetchedBlocks {
     end: usize,
-    buffers: Vec<(u64, bytes::Bytes)>,
-    next: usize,
+    buffers: Vec<(u64, Option<bytes::Bytes>)>,
+    plans: Vec<PrefetchedBlock>,
+    next_plan: usize,
+    next_buffer: usize,
     _reservation: Option<MemoryReservation>,
 }
 
 impl PrefetchedBlocks {
-    fn get(&mut self, offset: u64) -> Option<&bytes::Bytes> {
-        let next = self.next;
+    fn plan(&mut self, index: usize) -> Option<PrefetchedBlock> {
+        while self
+            .plans
+            .get(self.next_plan)
+            .is_some_and(|plan| plan.index < index)
+        {
+            self.next_plan += 1;
+        }
+        let plan = self.plans.get(self.next_plan)?;
+        if plan.index == index {
+            self.next_plan += 1;
+            Some(plan.clone())
+        } else {
+            None
+        }
+    }
+
+    fn take(&mut self, offset: u64) -> Option<bytes::Bytes> {
+        let next = self.next_buffer;
         let index = if self
             .buffers
             .get(next)
@@ -1796,8 +1888,8 @@ impl PrefetchedBlocks {
                 .binary_search_by_key(&offset, |entry| entry.0)
                 .ok()?
         };
-        self.next = index + 1;
-        Some(&self.buffers[index].1)
+        self.next_buffer = index + 1;
+        self.buffers[index].1.take()
     }
 }
 
@@ -1814,9 +1906,9 @@ async fn prefetch_blocks(
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
-    let mut columns = Vec::new();
-    let mut bytes = 0usize;
-    let mut last_range: Option<std::ops::Range<u64>> = None;
+    let mut ranges = Vec::new();
+    let mut plans = Vec::new();
+    let mut size = CoalescedReadSize::default();
 
     let mut end = start;
     for block in blocks.iter().skip(start).take(MAX_BLOCKS) {
@@ -1826,47 +1918,47 @@ async fn prefetch_blocks(
         }
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
-        // Boundary blocks request timestamps first. Coalescing may include value
-        // bytes in gaps, but values are only decoded after timestamp pruning.
-        let selected: Vec<_> = block
-            .columns
-            .iter()
-            .filter(|column| {
-                if boundary {
-                    return column.role == 1;
-                }
-                match column.role {
-                    1 => projection.contains(&2),
-                    2 => projection.contains(&3),
-                    3 => projection.contains(&4),
-                    4 => field_ids.contains(&column.id),
-                    _ => false,
-                }
-            })
-            .collect();
-        let mut next_bytes = bytes;
-        let mut next_range = last_range.clone();
-        for column in &selected {
+        // A boundary block keeps the per-block plan for timestamp pruning.
+        let selected = block_payload_columns(
+            block,
+            boundary || projection.contains(&2),
+            projection,
+            field_ids,
+        )
+        .filter(|column| !boundary || column.role == 1);
+        let mut next_size = size.clone();
+        let mut block_size = CoalescedReadSize::default();
+        let first = ranges.len();
+        let mut stored = 0;
+        let mut decoded = 0;
+        for column in selected {
             column
                 .payload
                 .validate(areas.payload_start, areas.payload_end, false)?;
             let range = column.payload.offset..column.payload.end()?;
-            if let Some(previous) = next_range.as_mut()
-                && can_merge_ranges(previous, &range)
-            {
-                next_bytes += (range.end - previous.end) as usize;
-                previous.end = range.end;
-            } else {
-                next_bytes += column.payload.stored as usize;
-                next_range = Some(range);
-            }
+            next_size.push(range.clone());
+            block_size.push(range.clone());
+            ranges.push(range);
+            stored += column.payload.stored as usize;
+            decoded += column.payload.decoded as usize;
         }
-        if next_bytes > MAX_READ_BYTES as usize {
+        if next_size.bytes > MAX_READ_BYTES {
+            ranges.truncate(first);
             break;
         }
-        bytes = next_bytes;
-        last_range = next_range;
-        columns.extend(selected);
+        size = next_size;
+        if !boundary {
+            plans.push(PrefetchedBlock {
+                index: end,
+                ranges: first..ranges.len(),
+                payload_bytes: payload_reservation_bytes(
+                    block_size.bytes,
+                    stored,
+                    decoded,
+                    ranges.len() - first,
+                ),
+            });
+        }
         end += 1;
     }
     // A single oversized block uses the existing per-block reservation and read path.
@@ -1878,7 +1970,11 @@ async fn prefetch_blocks(
     // Include aligned payload buffers in the optional read-ahead reservation.
     if let Some(reservation) = &reservation
         && reservation
-            .try_grow(2 * bytes + columns.len() * 256)
+            .try_grow(
+                2 * size.bytes
+                    + ranges.len() * 256
+                    + plans.capacity() * std::mem::size_of::<PrefetchedBlock>(),
+            )
             .is_err()
     {
         return Ok(PrefetchedBlocks {
@@ -1888,10 +1984,6 @@ async fn prefetch_blocks(
     }
     // The leaf validates nonempty payloads in offset order across its blocks.
     // Selecting projected columns retains that order.
-    let ranges = columns
-        .into_iter()
-        .map(|column| Ok(column.payload.offset..column.payload.end()?))
-        .collect::<Result<Vec<_>>>()?;
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
@@ -1900,19 +1992,49 @@ async fn prefetch_blocks(
     let buffers = ranges
         .into_iter()
         .map(|range| range.start)
-        .zip(fetched)
+        .zip(fetched.into_iter().map(Some))
         .collect();
     Ok(PrefetchedBlocks {
         end,
         buffers,
-        next: 0,
+        plans,
         _reservation: reservation,
+        ..Default::default()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetched_plans_cover_full_blocks_and_preserve_partial_reads() {
+        let mut prefetched = PrefetchedBlocks {
+            end: 11,
+            buffers: vec![
+                (1, Some(bytes::Bytes::from_static(b"partial"))),
+                (3, Some(bytes::Bytes::from_static(b"full"))),
+            ],
+            plans: vec![PrefetchedBlock {
+                index: 10,
+                ranges: 1..2,
+                payload_bytes: 23,
+            }],
+            ..Default::default()
+        };
+        assert!(prefetched.plan(8).is_none());
+        assert!(prefetched.plan(9).is_none());
+        assert_eq!(prefetched.take(1).unwrap(), b"partial".as_slice());
+        let plan = prefetched.plan(10).unwrap();
+        assert_eq!(plan.payload_bytes, 23);
+        let (_, bytes) = &mut prefetched.buffers[plan.ranges][0];
+        let mut current = HashMap::from([(3, bytes.take().unwrap())]);
+        assert!(prefetched.take(3).is_none());
+        release_read_ahead(&mut prefetched, &mut current);
+        assert_eq!(prefetched.end, 11);
+        assert!(prefetched.buffers.is_empty());
+        assert_eq!(current[&3], b"full".as_slice());
+    }
 
     #[test]
     fn coalesces_bounded_gaps_and_caps_reads() {
