@@ -122,6 +122,7 @@ server = [
   "src/common/plugins/**",
   "src/common/pprof/**",
   "src/common/query/**",
+  "src/common/relational/**",
   "src/common/recordbatch/**",
   "src/common/runtime/**",
   "src/common/session/**",

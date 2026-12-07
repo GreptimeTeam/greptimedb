@@ -145,7 +145,6 @@ pub struct AccessLayer {
     puffin_manager_factory: PuffinManagerFactory,
     /// Intermediate manager for inverted index.
     intermediate_manager: IntermediateManager,
-    file_protection: Option<crate::engine::region_hook::RegionHookRef>,
 }
 
 impl std::fmt::Debug for AccessLayer {
@@ -171,26 +170,6 @@ impl AccessLayer {
             object_store,
             puffin_manager_factory,
             intermediate_manager,
-            file_protection: None,
-        }
-    }
-
-    /// Attaches the engine's deletion-time protection provider for local purging.
-    pub(crate) fn with_file_protection(
-        mut self,
-        hook: Option<crate::engine::region_hook::RegionHookRef>,
-    ) -> Self {
-        self.file_protection = hook;
-        self
-    }
-
-    pub(crate) async fn is_file_protected(&self, file: RegionFileId) -> crate::error::Result<bool> {
-        match &self.file_protection {
-            Some(hook) => Ok(hook
-                .protected_sst_files(self, &[file])
-                .await?
-                .contains(&file)),
-            None => Ok(false),
         }
     }
 
@@ -405,12 +384,6 @@ impl AccessLayer {
         let context = context.unwrap_or_default();
         let override_sequence = request.sequence_override();
         if request.sst_write_format == FormatType::Narthex {
-            if context.limits.is_some() {
-                return crate::error::UnsupportedOperationSnafu {
-                    err_msg: "Narthex table compaction is unsupported",
-                }
-                .fail();
-            }
             return crate::sst::narthex::write_samples(
                 self,
                 request,
@@ -420,16 +393,13 @@ impl AccessLayer {
             )
             .await;
         }
-        let limits = context.limits;
         let guard = context.guard.clone();
         let cancellation = context.cancellation.clone();
         let op_type = request.op_type;
         let region_id = request.metadata.region_id;
         let region_metadata = request.metadata.clone();
         let cache_manager = request.cache_manager.clone();
-        let sst_info = if let Some(write_cache) = cache_manager.write_cache()
-            && limits.is_none()
-        {
+        let sst_info = if let Some(write_cache) = cache_manager.write_cache() {
             // Write to the write cache.
             write_cache
                 .write_and_upload_sst_with_context(
@@ -447,17 +417,9 @@ impl AccessLayer {
                 )
                 .await?
         } else {
-            // The write cache does not enforce SstWriteLimits, so bounded writes
-            // bypass it.
             let store = self.object_store.clone();
             let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
             let puffin_factory = self.puffin_manager_factory.clone();
-            #[cfg(feature = "enterprise")]
-            let puffin_factory = if let Some(limits) = limits {
-                puffin_factory.with_upload_limits(limits.upload_limits)
-            } else {
-                puffin_factory
-            };
             let indexer_builder = IndexerBuilderImpl {
                 index_build_inputs: request.index_build_inputs,
                 build_type: request.op_type.into(),
@@ -486,20 +448,9 @@ impl AccessLayer {
             )
             .await
             .with_file_cleaner(cleaner)
-            .with_write_concurrency(if limits.is_some() {
-                1
-            } else {
-                crate::sst::DEFAULT_WRITE_CONCURRENCY
-            })
+            .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
-            .with_cancellation(cancellation)
-            .with_memory_limits(limits);
-            #[cfg(feature = "enterprise")]
-            let writer = if let Some(limits) = limits {
-                writer.with_upload_limits(limits.upload_limits)
-            } else {
-                writer
-            };
+            .with_cancellation(cancellation);
             let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
@@ -1263,7 +1214,6 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
                 },
             )
             .await;

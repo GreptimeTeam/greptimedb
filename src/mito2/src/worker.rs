@@ -30,8 +30,6 @@ mod handle_open;
 mod handle_rebuild_index;
 mod handle_reload;
 mod handle_remap;
-#[cfg(feature = "enterprise")]
-mod handle_table_compaction;
 mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
@@ -73,8 +71,9 @@ use crate::error::{self, CreateDirSnafu, JoinSnafu, Result, WorkerStoppedSnafu};
 use crate::flush::{FlushScheduler, WriteBufferManagerImpl, WriteBufferManagerRef};
 use crate::gc::{GcLimiter, GcLimiterRef};
 use crate::lease::{GrantedLeases, NodeLease};
-use crate::memtable::MemtableBuilderProvider;
+use crate::manifest::action::RegionEdit;
 use crate::memtable::bulk::CompactDispatcher;
+use crate::memtable::{MemtableBuilderProvider, MemtableId};
 use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
@@ -88,7 +87,8 @@ use crate::request::{
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{LocalScheduler, SchedulerRef};
 use crate::series_index::{SeriesIndexTaskState, spawn_series_index_tasks};
-use crate::sst::file::RegionFileId;
+use crate::sst::FormatType;
+use crate::sst::file::{FileFormat, RegionFileId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildScheduler;
 use crate::sst::index::handler::IndexKindProviderRef;
@@ -784,6 +784,7 @@ impl<S: LogStore> WorkerStarter<S> {
                     receiver,
                     self.config.experimental_series_index_bucket_width,
                     self.config.experimental_series_index_min_files,
+                    self.config.experimental_series_index_grace_period,
                     self.config.experimental_series_index_maintenance_interval,
                     self.time_provider.clone(),
                 )
@@ -1018,6 +1019,13 @@ impl RegionWorker {
     #[cfg(test)]
     pub(crate) fn regions(&self) -> &RegionMapRef {
         &self.regions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
+        self.series_index_task_state
+            .as_ref()
+            .is_some_and(|state| state.has_pending_wake(region_id))
     }
 }
 
@@ -1788,7 +1796,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // without waiting for the background opener to resume after the ACK.
                 let senders = self.opening_regions.remove_sender(region_id);
                 if let Some(state) = &self.series_index_task_state {
-                    state.wake();
+                    state.wake(region_id);
                 }
                 let _ = registered.send(());
                 for sender in senders {
@@ -1837,6 +1845,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             BackgroundNotify::StagingEnded(drained) => {
                 self.stalled_requests.remove_staging_drain(&region_id);
                 self.handle_region_stalled_requests(&region_id, true).await;
+                if let Some(state) = &self.series_index_task_state
+                    && self.regions.get_region(region_id).is_some_and(|region| {
+                        region.is_writable()
+                            && region.version().options.sst_format == Some(FormatType::Narthex)
+                    })
+                {
+                    state.wake(region_id);
+                }
                 let _ = drained.send(());
             }
             BackgroundNotify::RegionEdit(req) => self.handle_region_edit_result(req).await,
@@ -2001,6 +2017,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 }
 
 impl<S> RegionWorkerLoop<S> {
+    /// Installs a published edit and schedules maintenance for newly visible samples.
+    async fn apply_published_edit(
+        &mut self,
+        region: &MitoRegionRef,
+        edit: RegionEdit,
+        memtables_to_remove: &[MemtableId],
+    ) {
+        let wake = self.series_index_task_state.as_ref().filter(|_| {
+            edit.files_to_add
+                .iter()
+                .any(|file| matches!(file.format, FileFormat::NarthexSamples(_)))
+        });
+        region.apply_published_edit(edit, memtables_to_remove).await;
+        if let Some(state) = wake {
+            state.wake(region.region_id);
+        }
+    }
+
     /// Cleans up the worker.
     async fn clean(&mut self) {
         for (_, state) in self.tail_replays.values() {

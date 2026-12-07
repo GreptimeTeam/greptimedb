@@ -38,8 +38,11 @@ pub use layer::{
 };
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
-use sql::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Value as SqlValue};
+use sql::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Value as SqlValue,
+};
 use sql::statements::admin::Admin;
+use sqlparser::ast::UnaryOperator;
 
 use crate::error::{self, CastSnafu, ExecuteAdminFunctionSnafu, Result};
 use crate::statement::StatementExecutor;
@@ -79,12 +82,39 @@ struct CoreAdminFunctionService {
 }
 
 /// Parts of an `ADMIN` call needed both for execution and schema derivation.
+#[derive(Debug)]
 struct ResolvedAdminFunction {
     admin_udf: datafusion_expr::ScalarUDF,
     fn_name: String,
     args: Vec<VectorRef>,
     arg_types: Vec<ArrowDataType>,
     ret_type: ArrowDataType,
+}
+
+/// Modifiers the SQL parser attaches to a function call; `ADMIN` executes a
+/// bare call and must not silently drop them.
+fn admin_function_modifiers(func: &Function) -> Vec<String> {
+    let mut modifiers = Vec::new();
+    if !matches!(&func.parameters, FunctionArguments::None) {
+        modifiers.push(format!("parametric arguments `{}`", func.parameters));
+    }
+    if let FunctionArguments::List(args) = &func.args {
+        modifiers.extend(args.duplicate_treatment.as_ref().map(|t| t.to_string()));
+        modifiers.extend(args.clauses.iter().map(|clause| clause.to_string()));
+    }
+    if !func.within_group.is_empty() {
+        modifiers.push("WITHIN GROUP".to_string());
+    }
+    if func.filter.is_some() {
+        modifiers.push("FILTER".to_string());
+    }
+    if let Some(null_treatment) = &func.null_treatment {
+        modifiers.push(null_treatment.to_string());
+    }
+    if func.over.is_some() {
+        modifiers.push("OVER".to_string());
+    }
+    modifiers
 }
 
 /// Resolves the function, parses its literal arguments and derives its
@@ -95,6 +125,17 @@ fn resolve_admin_function(
     state: Arc<FunctionState>,
 ) -> Result<ResolvedAdminFunction> {
     let Admin::Func(func) = stmt;
+    let modifiers = admin_function_modifiers(func);
+    ensure!(
+        modifiers.is_empty(),
+        error::BuildAdminFunctionArgsSnafu {
+            msg: format!(
+                "ADMIN {} does not accept {}",
+                func.name,
+                modifiers.join("/")
+            ),
+        }
+    );
     // the function name should be in lower case.
     let func_name = func.name.to_string().to_lowercase();
     let factory = get_admin_function(&func_name)
@@ -123,19 +164,46 @@ fn resolve_admin_function(
         }
         .fail();
     };
-    let arg_values = args
-        .args
-        .iter()
-        .map(|arg| {
-            let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value))) = arg else {
+    // A signed numeric literal is a unary expression in sqlparser: accept one
+    // leading sign per argument.
+    let mut owned_args = Vec::with_capacity(args.args.len());
+    for arg in &args.args {
+        let value = match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value))) => value.value.clone(),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::UnaryOp { op, expr })) => {
+                let Expr::Value(value) = expr.as_ref() else {
+                    return error::BuildAdminFunctionArgsSnafu {
+                        msg: format!("unsupported function arg {arg} for {}", fn_name),
+                    }
+                    .fail();
+                };
+                let SqlValue::Number(raw, _) = &value.value else {
+                    return error::BuildAdminFunctionArgsSnafu {
+                        msg: format!("unsupported function arg {arg} for {}", fn_name),
+                    }
+                    .fail();
+                };
+                match op {
+                    UnaryOperator::Plus => SqlValue::Number(raw.clone(), false),
+                    UnaryOperator::Minus => SqlValue::Number(format!("-{raw}"), false),
+                    _ => {
+                        return error::BuildAdminFunctionArgsSnafu {
+                            msg: format!("unsupported function arg {arg} for {}", fn_name),
+                        }
+                        .fail();
+                    }
+                }
+            }
+            _ => {
                 return error::BuildAdminFunctionArgsSnafu {
                     msg: format!("unsupported function arg {arg} for {}", fn_name),
                 }
                 .fail();
-            };
-            Ok(&value.value)
-        })
-        .collect::<Result<Vec<_>>>()?;
+            }
+        };
+        owned_args.push(value);
+    }
+    let arg_values = owned_args.iter().collect::<Vec<_>>();
 
     let args = args_to_vector(&signature.type_signature, &arg_values, query_ctx)?;
     let arg_types = args
@@ -468,18 +536,134 @@ fn try_get_data_type_for_sql_value(value: &SqlValue) -> Result<ArrowDataType> {
 mod tests {
     use std::sync::Arc;
 
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
+    use common_function::state::FunctionState;
     use datafusion_expr::TypeSignature;
     use datatypes::arrow::datatypes::DataType as ArrowDataType;
     use datatypes::value::Value;
     use datatypes::vectors::{Int32Vector, VectorRef};
-    use session::context::QueryContext;
+    use session::context::{Channel, QueryContext, QueryContextRef};
     use sql::ast::Value as SqlValue;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
+    use sql::statements::admin::Admin;
     use sql::statements::statement::Statement;
 
     use crate::error::Error;
-    use crate::statement::admin::{admin_output_schema, args_to_vector, immediate_result};
+    use crate::statement::admin::{
+        AdminFunctionRequest, AdminFunctionResponse, admin_output_schema, args_to_vector,
+        immediate_result, new_admin_function_service, resolve_admin_function,
+    };
+
+    fn parse_admin(sql: &str) -> Admin {
+        let Statement::Admin(statement) =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap_or_else(|e| panic!("{sql} must parse: {e}"))
+                .remove(0)
+        else {
+            panic!("{sql} must be an ADMIN statement");
+        };
+        statement
+    }
+
+    fn resolved_args(sql: &str) -> Result<Vec<Value>, Error> {
+        resolve_admin_function(
+            &parse_admin(sql),
+            &QueryContext::arc(),
+            Arc::new(FunctionState::default()),
+        )
+        .map(|resolved| resolved.args.iter().map(|arg| arg.get(0)).collect())
+    }
+
+    #[test]
+    fn test_admin_rejects_statement_modifiers() {
+        for (sql, modifier) in [
+            ("ADMIN gc_regions(1) FILTER (WHERE false)", "FILTER"),
+            ("ADMIN gc_regions(DISTINCT 1)", "DISTINCT"),
+            ("ADMIN gc_regions(ALL 1)", "ALL"),
+            ("ADMIN gc_regions(1 ORDER BY 1)", "ORDER BY 1"),
+            ("ADMIN gc_regions(1 LIMIT 1)", "LIMIT 1"),
+            (
+                "ADMIN gc_regions(1) WITHIN GROUP (ORDER BY 1)",
+                "WITHIN GROUP",
+            ),
+            ("ADMIN gc_regions(1) IGNORE NULLS", "IGNORE NULLS"),
+            ("ADMIN gc_regions(1) OVER ()", "OVER"),
+        ] {
+            let error = resolved_args(sql).unwrap_err();
+            let Error::BuildAdminFunctionArgs { msg } = &error else {
+                panic!("{sql} must be rejected as unsupported arguments: {error}");
+            };
+            assert_eq!(
+                format!("ADMIN gc_regions does not accept {modifier}"),
+                *msg,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_admin_signed_numeric_args_resolve() {
+        // `gc_regions` takes any argument, so only the literal itself decides.
+        for (sql, expected) in [
+            ("ADMIN gc_regions(-1000)", -1000.0),
+            ("ADMIN gc_regions(+1000)", 1000.0),
+        ] {
+            let args = resolved_args(sql).unwrap_or_else(|e| panic!("{sql} must resolve: {e}"));
+            assert_eq!(vec![Value::from(expected)], args, "{sql}");
+        }
+
+        for sql in [
+            "ADMIN gc_regions(-'1000')",
+            "ADMIN gc_regions(- -1000)",
+            "ADMIN gc_regions(1 + 1)",
+        ] {
+            let err = resolved_args(sql).unwrap_err();
+            assert!(
+                matches!(err, Error::BuildAdminFunctionArgs { .. }),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    async fn call_admin(
+        sql: &str,
+        query_ctx: QueryContextRef,
+    ) -> Result<AdminFunctionResponse, Error> {
+        let query_engine = query::QueryEngineFactory::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            query::options::QueryOptions::default(),
+        )
+        .query_engine();
+
+        new_admin_function_service(query_engine)
+            .call(AdminFunctionRequest {
+                statement: parse_admin(sql),
+                query_ctx,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_admin_function_outside_the_default_catalog_is_permission_denied() {
+        let other_catalog = Arc::new(QueryContext::with_channel(
+            "other_catalog",
+            "public",
+            Channel::Postgres,
+        ));
+
+        let error = call_admin("ADMIN flush_flow('flow')", other_catalog)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(StatusCode::PermissionDenied, error.status_code());
+    }
 
     #[test]
     fn test_args_to_vector_arity() {

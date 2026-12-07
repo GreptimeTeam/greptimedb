@@ -73,9 +73,8 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 
 ## Manifest fixtures
 
-[Table-compaction fixtures](manifest/table_compaction/README.md) are exercised by
-mito2's Rust tests. They cover ordinary file-edit compatibility, supported SST
-levels, and explicit rejection of unpublished prototype task-state records.
+[Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
+They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
 
 The inline sketch-index fixtures in `src/mito2/src/manifest/action.rs` cover both
 file-level and column-level descriptors and mixed builtin/sketch indexes. They run without the enterprise feature:
