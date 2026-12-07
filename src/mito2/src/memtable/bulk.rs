@@ -242,6 +242,21 @@ impl BulkParts {
             || self.unordered_part.estimated_bytes() > encode_bytes_threshold
     }
 
+    /// Merges recently buffered small writes so queries concatenate fewer parts.
+    fn coalesce_unordered(
+        &mut self,
+        metadata: &RegionMetadataRef,
+        alloc_tracker: &Arc<AllocTracker>,
+    ) -> Result<()> {
+        let (replaced, size) = self.unordered_part.coalesce_pending(metadata)?;
+        // Charges are kept one per part.
+        let kept = self.unordered_charges.len() - replaced;
+        self.unordered_charges.truncate(kept);
+        self.unordered_charges
+            .push(Arc::new(alloc_tracker.charge(size)));
+        Ok(())
+    }
+
     /// Converts buffered small writes into a sorted part once a threshold is reached.
     fn seal_unordered(
         &mut self,
@@ -530,6 +545,8 @@ impl Memtable for BulkMemtable {
                 // Compacts unordered_part if the row or byte threshold is exceeded.
                 if bulk_parts.should_compact_unordered_part(self.config.encode_bytes_threshold) {
                     bulk_parts.seal_unordered(&self.metadata, &self.alloc_tracker)?;
+                } else if bulk_parts.unordered_part.should_coalesce() {
+                    bulk_parts.coalesce_unordered(&self.metadata, &self.alloc_tracker)?;
                 }
             } else {
                 bulk_parts.parts.push(BulkPartWrapper {
@@ -2351,6 +2368,58 @@ mod tests {
         assert_eq!(json!({"a": 2}), restored.try_get_value(1)?);
         assert_eq!(json!({"b": 3}), restored.try_get_value(2)?);
         assert_eq!(json!({"b": 4}), restored.try_get_value(3)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_coalesced_unordered_parts_keep_order_and_json2_values() -> WhateverResult<()> {
+        let metadata = mock_metadata_with_json2(JsonSettings::try_new(vec![], Some(2))?);
+        let memtable = BulkMemtable::new(
+            43,
+            BulkMemtableConfig::default(),
+            metadata.clone(),
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        // Descending timestamps so the read must sort across the coalesced part. `a` is
+        // common to the first 64 fragments, so their merge may promote it; the last
+        // fragment makes the read-time plan keep it opaque again.
+        for i in 0..64 {
+            memtable.write_bulk(mock_bulk_part_with_json2_values(
+                &metadata,
+                vec![(100 - i) * 1000],
+                vec![json!({"a": i})],
+                100 + i as u64,
+            )?)?;
+        }
+        memtable.write_bulk(mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"b": 64})],
+            200,
+        )?)?;
+        {
+            let parts = memtable.parts.read().unwrap();
+            assert_eq!(2, parts.unordered_part.num_parts());
+            assert_eq!(2, parts.unordered_charges.len());
+        }
+
+        let predicate = PredicateGroup::new(&metadata, &[])?;
+        let ranges = memtable.ranges(None, RangesOptions::default().with_predicate(predicate))?;
+        assert_eq!(1, ranges.ranges.len());
+        let range = ranges.ranges.values().next().unwrap();
+        let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+        assert_eq!(65, batch.num_rows());
+        let schema = batch.schema();
+        let json = datatypes::vectors::json::array::JsonArray::from(batch.column(0));
+        let restored = json.project_to_v2(schema.field(0), &ArrowDataType::Binary)?;
+        let restored = datatypes::vectors::json::array::JsonArray::from(&restored);
+        assert_eq!(json!({"b": 64}), restored.try_get_value(0)?);
+        for row in 1..65 {
+            assert_eq!(json!({"a": 64 - row}), restored.try_get_value(row)?);
+        }
         Ok(())
     }
 
