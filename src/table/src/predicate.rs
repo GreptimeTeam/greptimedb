@@ -937,14 +937,14 @@ fn date_trunc_unit_of(expr: &Expr, ts_col_name: &str) -> Option<DateTruncUnit> {
 ///
 /// - `f >= b` and `f > b` imply `ts >= b`, so `b` is used as an inclusive
 ///   lower bound (rounding up can only widen the range).
-/// - `f <= b` and `f < b` imply `ts < next_boundary_after(b)`, the first bucket
-///   boundary strictly after `b`. That bound is exact for `f <= b` with calendar
-///   units; for fixed-width units it is computed as `b + one bucket`, so it is
-///   exact only when `b` is aligned to a bucket boundary and up to one bucket
-///   too wide otherwise. For `f < b` the exact bound would be `ts < b`, so it is
-///   over-approximated by at most one bucket. Every over-approximation only
-///   widens the extracted range, it never cuts off a matching row.
+/// - `f <= b` implies `ts < first_boundary_strictly_after(b)`.
+/// - `f < b` implies `ts < first_boundary_at_or_after(b)`; this is `ts < b` only
+///   when `b` is itself a bucket boundary.
 /// - `f = b` implies the bucket `[b, next_boundary_after(b))`.
+///
+/// Fixed-width units add one bucket to `b`; calendar units use the next
+/// month/quarter/year boundary. Both are exact or over-approximate by at most one
+/// bucket, so the range only widens and never cuts off a matching row.
 ///
 /// Everything else (`!=`, non-literal bound, non-time-index column, unsupported
 /// unit, ...) returns `None` so the caller falls back to its previous behavior.
@@ -1011,7 +1011,7 @@ fn date_trunc_next_boundary_after(
 
     // Calendar units: the width depends on the month, so compute the first
     // instant of the next bucket in the UTC calendar.
-    let date = bound.to_chrono_datetime()?.date();
+    let date = bound.to_chrono_date()?;
     let (first_month, months_per_bucket) = match unit {
         DateTruncUnit::Month => (date.month(), 1),
         DateTruncUnit::Quarter => (((date.month() - 1) / 3) * 3 + 1, 3),
