@@ -106,14 +106,22 @@ where
             .inspect_err(|e| {
                 error!(e; "Failed to write the drop marker file for region {}", region_id);
 
-                // Sets the state back to writable. It's possible that the marker file has been written.
-                // We set the state back to writable so we can retry the drop operation.
-                region.switch_state_to_writable(RegionLeaderState::Dropping);
+                // Returns to the state the drop started from, so a retry can drop it again and a
+                // failed drop inside a staging session keeps the session. The marker file may
+                // have been written.
+                if is_staging {
+                    region.switch_state_to_staging(RegionLeaderState::Dropping);
+                } else {
+                    region.switch_state_to_writable(RegionLeaderState::Dropping);
+                }
             })?;
 
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        if let Some(state) = &self.series_index_task_state {
+            state.forget_wake(region_id);
+        }
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
         region.deactivate_region_manifest_size_metric();

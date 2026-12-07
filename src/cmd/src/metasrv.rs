@@ -19,6 +19,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use clap::Parser;
 use common_base::Plugins;
+use common_base::secrets::SecretString;
 use common_config::Configurable;
 use common_meta::distributed_time_constants::init_distributed_time_constants;
 use common_telemetry::logging::{DEFAULT_LOGGING_DIR, TracingOptions};
@@ -164,6 +165,9 @@ pub struct StartCommand {
     http_addr: Option<String>,
     #[clap(long)]
     http_timeout: Option<u64>,
+    /// User provider for admin authentication; authenticated users must have permission for admin operations.
+    #[clap(long)]
+    user_provider: Option<SecretString>,
     #[clap(long, default_value = "GREPTIMEDB_METASRV")]
     env_prefix: String,
     /// The working home directory of this metasrv instance.
@@ -191,6 +195,7 @@ impl Debug for StartCommand {
             .field("enable_region_failover", &self.enable_region_failover)
             .field("http_addr", &self.http_addr)
             .field("http_timeout", &self.http_timeout)
+            .field("user_provider", &self.user_provider)
             .field("env_prefix", &self.env_prefix)
             .field("data_home", &self.data_home)
             .field("store_key_prefix", &self.store_key_prefix)
@@ -277,6 +282,10 @@ impl StartCommand {
 
         if let Some(enable_region_failover) = self.enable_region_failover {
             opts.enable_region_failover = enable_region_failover;
+        }
+
+        if let Some(user_provider) = &self.user_provider {
+            opts.user_provider = Some(user_provider.clone());
         }
 
         if let Some(http_addr) = &self.http_addr {
@@ -449,6 +458,35 @@ mod tests {
             options.procedure.max_metadata_value_size,
             Some(ReadableSize::kb(1500))
         );
+    }
+
+    #[test]
+    fn test_admin_user_provider_cli_redaction_and_precedence() {
+        use common_base::secrets::ExposeSecret;
+        let cmd = StartCommand::try_parse_from([
+            "metasrv",
+            "--user-provider",
+            "static_user_provider:cmd:operator:rw=cli-secret",
+        ])
+        .unwrap();
+        assert!(!format!("{cmd:?}").contains("cli-secret"));
+        let mut opts = MetasrvOptions::default();
+        opts.component.user_provider = Some(
+            "static_user_provider:cmd:operator:rw=file-secret"
+                .to_string()
+                .into(),
+        );
+        cmd.merge_with_cli_options(&GlobalOptions::default(), &mut opts)
+            .unwrap();
+        assert_eq!(
+            opts.component
+                .user_provider
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "static_user_provider:cmd:operator:rw=cli-secret"
+        );
+        assert!(!toml::to_string(&opts).unwrap().contains("cli-secret"));
     }
 
     #[test]

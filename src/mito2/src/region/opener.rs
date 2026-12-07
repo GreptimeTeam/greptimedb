@@ -75,7 +75,7 @@ use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::file_purger::{FilePurgerRef, create_file_purger};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildType;
@@ -164,6 +164,7 @@ pub(crate) struct RegionOpener {
     options: Option<RegionOptions>,
     cache_manager: Option<CacheManagerRef>,
     skip_wal_replay: bool,
+    defer_cache_preload: bool,
     node_lease: Arc<NodeLease>,
     puffin_manager_factory: PuffinManagerFactory,
     intermediate_manager: IntermediateManager,
@@ -206,6 +207,7 @@ impl RegionOpener {
             options: None,
             cache_manager: None,
             skip_wal_replay: false,
+            defer_cache_preload: false,
             node_lease,
             puffin_manager_factory,
             intermediate_manager,
@@ -321,6 +323,13 @@ impl RegionOpener {
     /// Sets the `skip_wal_replay`.
     pub(crate) fn skip_wal_replay(mut self, skip: bool) -> Self {
         self.skip_wal_replay = skip;
+        self
+    }
+
+    /// Sets whether an opened region leaves its cache preloads to the caller, which starts them
+    /// with [maybe_preload_caches] once it decides to keep the region.
+    pub(crate) fn defer_cache_preload(mut self, defer: bool) -> Self {
+        self.defer_cache_preload = defer;
         self
     }
 
@@ -450,16 +459,13 @@ impl RegionOpener {
             .flushed_entry_id(flushed_entry_id)
             .build();
         let version_control = Arc::new(VersionControl::new(version));
-        let access_layer = Arc::new(
-            AccessLayer::new(
-                self.table_dir.clone(),
-                self.path_type,
-                object_store,
-                self.puffin_manager_factory,
-                self.intermediate_manager,
-            )
-            .with_file_protection(self.hook.clone()),
-        );
+        let access_layer = Arc::new(AccessLayer::new(
+            self.table_dir.clone(),
+            self.path_type,
+            object_store,
+            self.puffin_manager_factory,
+            self.intermediate_manager,
+        ));
         let now = self.time_provider.current_time_millis();
 
         Ok(Arc::new(MitoRegion {
@@ -593,16 +599,13 @@ impl RegionOpener {
             region_id, self.table_dir, self.options
         );
 
-        let access_layer = Arc::new(
-            AccessLayer::new(
-                self.table_dir.clone(),
-                self.path_type,
-                object_store,
-                self.puffin_manager_factory.clone(),
-                self.intermediate_manager.clone(),
-            )
-            .with_file_protection(self.hook.clone()),
-        );
+        let access_layer = Arc::new(AccessLayer::new(
+            self.table_dir.clone(),
+            self.path_type,
+            object_store,
+            self.puffin_manager_factory.clone(),
+            self.intermediate_manager.clone(),
+        ));
         let file_purger = create_file_purger(
             config.gc.enable,
             self.path_type,
@@ -733,8 +736,9 @@ impl RegionOpener {
 
         let region = Arc::new(region);
 
-        maybe_load_cache(&region, config, &self.cache_manager);
-        maybe_preload_sst_meta_cache(&region, config, &self.cache_manager);
+        if !self.defer_cache_preload {
+            maybe_preload_caches(&region, config, &self.cache_manager);
+        }
 
         Ok(Some(region))
     }
@@ -1320,6 +1324,17 @@ impl RegionLoadCacheTask {
     }
 }
 
+/// Preloads the index and SST metadata caches of an opened region in the background, as
+/// configured.
+pub(crate) fn maybe_preload_caches(
+    region: &MitoRegionRef,
+    config: &MitoConfig,
+    cache_manager: &Option<CacheManagerRef>,
+) {
+    maybe_load_cache(region, config, cache_manager);
+    maybe_preload_sst_meta_cache(region, config, cache_manager);
+}
+
 /// Loads all index (Puffin) files from the version into the write cache.
 fn maybe_load_cache(
     region: &MitoRegionRef,
@@ -1342,14 +1357,13 @@ fn maybe_load_cache(
     write_cache.load_region_cache(task);
 }
 
-/// Uses only a resident manifest or a local region backend during startup.
+/// Loads descriptors from resident objects or a local region backend during startup.
 async fn preload_narthex_descriptor(
     manager: &CacheManagerRef,
     file: FileHandle,
     region_dir: &str,
     local_store: Option<&object_store::ObjectStore>,
 ) -> Result<bool> {
-    let id = file.file_id();
     let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
         return Ok(false);
     };
@@ -1358,12 +1372,17 @@ async fn preload_narthex_descriptor(
         store.clone()
     } else if let Some(write) = manager.write_cache() {
         let disk = write.file_cache();
-        let kind = if series {
-            FileType::Series(None)
-        } else {
-            FileType::Samples(None)
+        let id = file.file_id();
+        let is_resident =
+            |kind| disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind));
+        let resident = match &file.meta_ref().format {
+            FileFormat::NarthexSamples(meta) => {
+                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(Some(part as u32))))
+            }
+            FileFormat::NarthexSeriesIndex(_) => is_resident(FileType::Series(None)),
+            FileFormat::Parquet => false,
         };
-        if !disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind)) {
+        if !resident {
             return Ok(false);
         }
         disk.local_store()

@@ -777,6 +777,7 @@ mod tests {
         assert_eq!(ReadableSize::mb(64), opts.http.body_limit);
         assert_eq!(opts.mysql.addr, "127.0.0.1:5678");
         assert_eq!(opts.postgres.addr, "127.0.0.1:5432");
+        assert_eq!(ReadableSize::mb(64), opts.postgres.max_copy_in_payload);
 
         let internal_grpc = opts.internal_grpc.as_ref().unwrap();
         assert_eq!(internal_grpc.bind_addr, "127.0.0.1:4010");
@@ -786,12 +787,7 @@ mod tests {
 
         assert_eq!(opts.grpc.bind_addr, default_opts.grpc.bind_addr);
         assert!(opts.mysql.enable);
-        assert_eq!(opts.mysql.runtime_size, default_opts.mysql.runtime_size);
         assert!(opts.postgres.enable);
-        assert_eq!(
-            opts.postgres.runtime_size,
-            default_opts.postgres.runtime_size
-        );
         assert!(opts.opentsdb.enable);
 
         assert!(!opts.influxdb.enable);
@@ -805,6 +801,9 @@ mod tests {
             addr = "127.0.0.1:4000"
             timeout = "0s"
             body_limit = "2GB"
+
+            [postgres]
+            max_copy_in_payload = "128MB"
 
             [opentsdb]
             enable = false
@@ -827,6 +826,7 @@ mod tests {
         assert_eq!(Duration::from_secs(0), fe_opts.http.timeout);
 
         assert_eq!(ReadableSize::gb(2), fe_opts.http.body_limit);
+        assert_eq!(ReadableSize::mb(128), fe_opts.postgres.max_copy_in_payload);
 
         assert_eq!("debug", fe_opts.logging.level.as_ref().unwrap());
         assert_eq!(
@@ -921,11 +921,11 @@ mod tests {
                     Some("127.0.0.1:14002"),
                 ),
                 (
-                    // mysql.runtime_size = 11
+                    // mysql.prepared_stmt_cache_size = 11
                     [
                         env_prefix.to_string(),
                         "mysql".to_uppercase(),
-                        "runtime_size".to_uppercase(),
+                        "prepared_stmt_cache_size".to_uppercase(),
                     ]
                     .join(ENV_VAR_SEP),
                     Some("11"),
@@ -962,7 +962,7 @@ mod tests {
                 let fe_opts = command.load_options(&Default::default()).unwrap().component;
 
                 // Should be read from env, env > default values.
-                assert_eq!(fe_opts.mysql.runtime_size, 11);
+                assert_eq!(fe_opts.mysql.prepared_stmt_cache_size, 11);
                 assert_eq!(
                     fe_opts.meta_client.unwrap().metasrv_addrs,
                     vec![

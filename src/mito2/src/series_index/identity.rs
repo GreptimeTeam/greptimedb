@@ -22,6 +22,8 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use bytes::Bytes;
+use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -112,7 +114,7 @@ pub(crate) struct ExactSeriesKey {
     /// Order-preserving `(table_id, tsid)` prefix decoded from `key`.
     id: MetricSeriesId,
     /// Canonical sparse primary-key encoding of the whole series.
-    key: Box<[u8]>,
+    key: Bytes,
 }
 
 impl ExactSeriesKey {
@@ -140,8 +142,13 @@ impl ExactSeriesKey {
             mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
         Some(Self {
             id: MetricSeriesId { table_id, tsid },
-            key: key.into(),
+            key: Bytes::copy_from_slice(key),
         })
+    }
+
+    /// Wraps an exact key with the ID stored alongside it by the IPC writer.
+    pub(crate) fn from_ipc_directory(id: MetricSeriesId, key: Bytes) -> Self {
+        Self { id, key }
     }
 
     /// The reserved `(table_id, tsid)` prefix. It is a coarse bucket, not identity.
@@ -151,7 +158,12 @@ impl ExactSeriesKey {
 
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.key
+        self.key.as_ref()
+    }
+
+    /// Shares the canonical key bytes with Arrow output.
+    pub(crate) fn buffer(&self) -> Buffer {
+        Buffer::from(self.key.clone())
     }
 
     /// Builds the key from a view already validated against `key`.
@@ -161,7 +173,7 @@ impl ExactSeriesKey {
                 table_id: view.table_id(),
                 tsid: view.tsid(),
             },
-            key: key.into(),
+            key: Bytes::copy_from_slice(key),
         }
     }
 }
@@ -171,7 +183,7 @@ impl ExactSeriesKey {
 
 impl PartialEq for ExactSeriesKey {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.bytes() == other.bytes()
     }
 }
 
@@ -185,7 +197,7 @@ impl PartialOrd for ExactSeriesKey {
 
 impl Ord for ExactSeriesKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
+        self.bytes().cmp(other.bytes())
     }
 }
 
@@ -193,7 +205,7 @@ impl fmt::Debug for ExactSeriesKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExactSeriesKey")
             .field("id", &self.id)
-            .field("key", &Hex(&self.key))
+            .field("key", &Hex(self.bytes()))
             .finish()
     }
 }
@@ -203,13 +215,13 @@ impl fmt::Debug for ExactSeriesKey {
 /// comparisons, which is exactly `[u8]`'s order, so the borrow is consistent.
 impl std::borrow::Borrow<[u8]> for ExactSeriesKey {
     fn borrow(&self) -> &[u8] {
-        &self.key
+        self.bytes()
     }
 }
 
 impl Hash for ExactSeriesKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
+        self.bytes().hash(state);
     }
 }
 

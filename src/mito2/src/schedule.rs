@@ -30,8 +30,17 @@ pub(crate) struct CancellableTaskState {
 
 impl CancellableTaskState {
     pub(crate) fn new() -> Self {
+        Self::with_token(CancellationToken::new())
+    }
+
+    /// Creates the state of a task that is also cancelled once `parent` is.
+    pub(crate) fn child_of(parent: &CancellationToken) -> Self {
+        Self::with_token(parent.child_token())
+    }
+
+    fn with_token(cancel_token: CancellationToken) -> Self {
         Self {
-            cancel_token: CancellationToken::new(),
+            cancel_token,
             commit_started: Arc::new(Mutex::new(false)),
             started: Arc::new(AtomicBool::new(false)),
         }

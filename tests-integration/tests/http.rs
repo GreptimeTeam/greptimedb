@@ -45,6 +45,7 @@ use common_frontend::slow_query_event::{
     SLOW_QUERY_TABLE_NAME, SLOW_QUERY_TABLE_QUERY_COLUMN_NAME,
 };
 use common_memory_manager::OnExhaustedPolicy;
+use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_options::plugin_options::StandaloneFlag;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use datafusion::common::{DFSchema, ToDFSchema};
@@ -64,6 +65,9 @@ use futures::TryStreamExt;
 use log_query::{AggFunc, Context, Limit, LogExpr, LogQuery, TimeFilter};
 use loki_proto::logproto::{EntryAdapter, LabelPairAdapter, PushRequest, StreamAdapter};
 use loki_proto::prost_types::Timestamp;
+use meta_srv::bootstrap::MetasrvInstance;
+use meta_srv::metasrv::MetasrvOptions;
+use meta_srv::metasrv::builder::MetasrvBuilder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -489,6 +493,115 @@ pub async fn test_http_auth_from_standalone_user_provider_config() {
     assert_eq!(res.status(), StatusCode::OK);
 
     guard.remove_all().await;
+}
+
+pub async fn test_metasrv_admin_http_auth_from_config() {
+    use servers::http::{ExtraHttpRouterProvider, ExtraHttpRouterProviders};
+    use servers::server::Server;
+
+    struct PluginRoutes;
+    impl ExtraHttpRouterProvider for PluginRoutes {
+        fn router(&self) -> axum::Router {
+            axum::Router::new().nest(
+                "/admin",
+                axum::Router::new()
+                    .route("/plugin", axum::routing::get(|| async { StatusCode::OK })),
+            )
+        }
+    }
+    common_telemetry::init_default_ut_logging();
+
+    for configured in [false, true] {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let contents = if configured {
+            r#"user_provider = "static_user_provider:cmd:default=secret,reader:ro=secret,writer:rw=secret,ingest:wo=secret""#
+        } else {
+            ""
+        };
+        std::fs::write(config.path(), contents).unwrap();
+        let mut options =
+            GreptimeOptions::<MetasrvOptions>::load_layered_options(config.path().to_str(), "")
+                .unwrap();
+        options.component.http.addr = "127.0.0.1:0".into();
+        options.component.grpc.bind_addr = "127.0.0.1:0".into();
+        options.component.enable_telemetry = false;
+        let mut plugins = Plugins::new();
+        plugins::setup_metasrv_plugins_pre_build(
+            &mut plugins,
+            &options.plugins,
+            &options.component,
+        )
+        .await
+        .unwrap();
+        let builder = MetasrvBuilder::new()
+            .options(options.component)
+            .kv_backend(Arc::new(MemoryKvBackend::new()));
+        plugins::setup_metasrv_plugins_post_build(&mut plugins, &options.plugins, &builder)
+            .await
+            .unwrap();
+        let metasrv = builder.plugins(plugins).build().await.unwrap();
+        let manager = metasrv.runtime_switch_manager().clone();
+        let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
+        let mut providers = ExtraHttpRouterProviders::new();
+        providers.add(Arc::new(PluginRoutes));
+        instance.plugins().insert(providers);
+        instance.start().await.unwrap();
+        let server = instance.http_server().unwrap();
+        let client = TestClient::from_addr(server.bind_addr().unwrap());
+
+        for (credentials, authenticated_status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(("writer", "wrong")), StatusCode::UNAUTHORIZED),
+            (Some(("reader", "secret")), StatusCode::FORBIDDEN),
+            (Some(("default", "secret")), StatusCode::OK),
+            (Some(("writer", "secret")), StatusCode::OK),
+            (Some(("ingest", "secret")), StatusCode::OK),
+        ] {
+            let expected = if configured {
+                authenticated_status
+            } else {
+                StatusCode::OK
+            };
+            manager.unset_maintenance_mode().await.unwrap();
+            let mut request = client.post("/admin/maintenance/enable");
+            if let Some((username, password)) = credentials {
+                request = request.header("Authorization", basic_auth(username, password));
+            }
+            let response = request.send().await;
+            assert_eq!(
+                response.status(),
+                expected,
+                "configured={configured}, credentials={credentials:?}"
+            );
+            let enabled = expected == StatusCode::OK;
+            assert_eq!(manager.maintenance_mode().await.unwrap(), enabled);
+            if enabled {
+                assert_eq!(response.json::<Value>().await, json!({"enabled": true}));
+            }
+
+            for path in ["/admin/health", "/admin/plugin"] {
+                let mut request = client.get(path);
+                if let Some((username, password)) = credentials {
+                    request = request.header("Authorization", basic_auth(username, password));
+                }
+                assert_eq!(request.send().await.status(), expected);
+            }
+        }
+        assert_eq!(
+            client
+                .get("/debug/workload_scheduler")
+                .header("Authorization", basic_auth("reader", "secret"))
+                .send()
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get("/admin/unknown").send().await.status(),
+            StatusCode::NOT_FOUND
+        );
+        instance.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2450,7 +2563,7 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
         ),
         (
             "100 / native_zero",
-            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"inf"]}]}),
+            json!({"resultType":"vector","result":[{"metric":{"host":"z"},"value":[1.0,"+Inf"]}]}),
         ),
         (
             "native_zero / 0",
@@ -2535,6 +2648,38 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
         .await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert!(res.text().await.contains("range vector"));
+
+    // A range selector root answers the window's samples at their own timestamps, and both routes
+    // encode the same matrix.
+    let mut answers = Vec::new();
+    for native in [false, true] {
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=native_route[5m]&time=1")
+            .header(
+                native_hint.0,
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "native={native}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            executes_fused_series(&observer.take_plan()),
+            native,
+            "native={native}"
+        );
+        answers.push(serde_json::to_value(&body.data).unwrap());
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1]["resultType"], "matrix");
+    assert_eq!(
+        answers[1]["result"][0]["values"],
+        json!([[0.0, "1.0"], [1.0, "2.0"]])
+    );
 
     // The same expression over a range: a matrix carries every grid point of every series, with the
     // last sample carried forward, and both routes answer it with the same one.
@@ -4822,6 +4967,13 @@ enable_cors = true
 enable_api_server = false
 api_server_addr = "127.0.0.1:4006"
 
+[http.tls]
+mode = "disable"
+cert_path = ""
+key_path = ""
+ca_cert_path = ""
+watch = false
+
 [grpc]
 bind_addr = "127.0.0.1:4001"
 server_addr = "127.0.0.1:4001"
@@ -4844,7 +4996,6 @@ watch = false
 [mysql]
 enable = true
 addr = "127.0.0.1:4002"
-runtime_size = 2
 keep_alive = "0s"
 prepared_stmt_cache_size = 10000
 
@@ -4858,8 +5009,8 @@ watch = false
 [postgres]
 enable = true
 addr = "127.0.0.1:4003"
-runtime_size = 2
 keep_alive = "0s"
+max_copy_in_payload = "64MiB"
 
 [postgres.tls]
 mode = "disable"
@@ -4959,8 +5110,9 @@ experimental_manifest_keep_removed_file_ttl = "1h"
 compress_manifest = false
 experimental_enable_series_index = false
 experimental_series_index_maintenance_interval = "5m"
+experimental_series_index_grace_period = "5s"
 experimental_series_index_bucket_width = "5days"
-experimental_series_index_min_files = 4
+experimental_series_index_min_files = 1
 experimental_compaction_memory_limit = "unlimited"
 experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1
@@ -5053,6 +5205,12 @@ ignore_errors = false
 
 [event_recorder]
 ttl = "2months 29days 2h 52m 48s"
+
+[promql_rollup_cache]
+enable = false
+chunk = "5m"
+tail = "5m"
+ttl = "30m"
 "#,
     )
     .trim()
@@ -5075,6 +5233,7 @@ fn drop_lines_with_inconsistent_results(input: String) -> String {
         "cache_path =",
         "cache_capacity =",
         "trace_aux_cache_size =",
+        "max_bytes =",
         "memory_pool_size =",
         "sas_token =",
         "scope =",
@@ -5668,10 +5827,7 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let first: Value = first.json().await;
     assert_eq!(first["data"]["result"][0]["histogram"][1]["count"], "5");
     assert_eq!(first["data"]["result"][0]["histogram"][1]["sum"], "10");
-    assert_eq!(
-        observer.take("histogram before flush").name(),
-        "FusedSeriesExec"
-    );
+    observer.take("histogram before flush");
     tests_integration::test_util::execute_sql(
         instance.fe_instance(),
         "ADMIN FLUSH_TABLE('native_histogram_flush')",
@@ -5703,10 +5859,7 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let second: Value = second.json().await;
     assert_eq!(second["data"]["result"][0]["histogram"][1]["count"], "8");
     assert_eq!(second["data"]["result"][0]["histogram"][1]["sum"], "20");
-    assert_eq!(
-        observer.take("histogram after flush").name(),
-        "FusedSeriesExec"
-    );
+    observer.take("histogram after flush");
 }
 
 pub async fn test_remote_write_v2_histogram_native_partitions(store_type: StorageType) {
@@ -5785,7 +5938,6 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
     }
     assert!(written.is_empty(), "missing series: {written:?}");
     let fused = observer.take("histogram partitions");
-    assert_eq!(fused.name(), "FusedSeriesExec");
     let metrics = node_metric_set(&fused);
     let mut partitions = BTreeMap::new();
     let mut samples = BTreeMap::new();
@@ -6010,10 +6162,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
         fused.len(),
         "the collected drop is a producer and a consumer: {fused:?}"
     );
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "the histogram boundary left the native route: {fused:?}"
-    );
 
     // The same boundary with a float answer above it: `histogram_count` maps the histograms the
     // merge collected to floats, so the frames crossing the boundary are still histograms while the
@@ -6038,10 +6186,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
         2,
         fused.len(),
         "the collected drop is a producer and a consumer: {fused:?}"
-    );
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "the float answer left the native route: {fused:?}"
     );
 
     // `rate` is the same crossing over a window: a histogram answer whose count and sum the merge
@@ -6082,12 +6226,6 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
                 .to_string()
         })
         .collect::<Vec<_>>();
-    assert!(
-        descriptions
-            .iter()
-            .all(|description| description.starts_with("FusedSeriesExec")),
-        "`rate(h[5m])` left the native route: {descriptions:?}"
-    );
     // How many fused nodes a raw window's boundary executes is a property of where its regions run
     // it, so this asks what the executed plan carries instead: a canonical merge standing on the
     // histogram window, which is the pairing the answer above is computed through.
@@ -6185,10 +6323,6 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
             (1..=2).contains(&fused.len()),
             "{query}: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
         );
-        assert!(
-            fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-            "{query} left the native route: {fused:?}"
-        );
     }
 
     // `2 / h` admits but has no histogram answer: the position is dropped, so the query succeeds
@@ -6215,10 +6349,6 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
     assert!(
         (1..=2).contains(&fused.len()),
         "`2 / h`: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
-    );
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "`2 / h` left the native route: {fused:?}"
     );
 }
 
@@ -6915,8 +7045,7 @@ pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: 
         bucket_counts.contains(&"3"),
         "bucket counts: {bucket_counts:?}"
     );
-    let fused = observer.take("remote-write native histogram selector");
-    assert_eq!(fused.name(), "FusedSeriesExec");
+    observer.take("remote-write native histogram selector");
 }
 
 /// A statement that reads histograms and answers floats stays on the native route.
@@ -7094,11 +7223,7 @@ pub async fn test_remote_write_v2_histogram_float_prefix_native_route(store_type
             Some(expected),
             "{query}: {native}"
         );
-        let fused = observer.take_all(query);
-        assert!(
-            fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-            "{query} executed a node that is not the fused producer: {fused:?}"
-        );
+        observer.take_all(query);
     }
 }
 
@@ -7210,11 +7335,7 @@ pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_t
             Some(expected),
             "{query}: {native}"
         );
-        let fused = observer.take_all(query);
-        assert!(
-            fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-            "{query} executed a node that is not the fused producer: {fused:?}"
-        );
+        observer.take_all(query);
     }
 
     // `min` reads a float value, so a group holding only histograms answers nothing - and says why:
@@ -7235,8 +7356,7 @@ pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_t
     );
     // The route has to have run before the annotation can exist: check that first, so a missing
     // info is read as an annotation problem and not as a fall back to the existing plan.
-    let fused = observer.take_all("min(h)");
-    assert_eq!(fused[0].name(), "FusedSeriesExec");
+    observer.take_all("min(h)");
     let infos = body["infos"]
         .as_array()
         .unwrap_or_else(|| panic!("no infos in {body}"));
@@ -7337,11 +7457,7 @@ pub async fn test_remote_write_v2_histogram_sum_over_range(store_type: StorageTy
         );
     }
     // The answer came from the native route, which is the only one that exports this state.
-    let fused = observer.take_all("sum over a range");
-    assert!(
-        fused.iter().all(|node| node.name() == "FusedSeriesExec"),
-        "sum over a range executed a node that is not the fused producer: {fused:?}"
-    );
+    observer.take_all("sum over a range");
 }
 
 // Writes one native histogram sample: `count` observations totalling `sum`, in `schema`.

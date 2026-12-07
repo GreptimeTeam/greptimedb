@@ -28,7 +28,7 @@ arrow-pg = "0.16"
 arrow-schema.workspace = true
 async-trait.workspace = true
 auth.workspace = true
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["http2", "multipart"] }
 axum-extra = { workspace = true, features = ["typed-header"] }
 axum-macros.workspace = true
 base64.workspace = true
@@ -88,7 +88,6 @@ meter-macros.workspace = true
 metric-engine.workspace = true
 mime_guess = "2.0"
 mysql_common = "0.38"
-notify.workspace = true
 object-pool = "0.5"
 once_cell.workspace = true
 # Wait for https://github.com/databendlabs/opensrv/pull/81
@@ -167,6 +166,8 @@ mysql_async = { version = "0.37", default-features = false, features = [
 operator = { workspace = true, features = ["testing"] }
 permutation = "0.4"
 rand.workspace = true
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
 serde_json.workspace = true
 servers = { workspace = true, features = ["testing"] }
 simdutf8 = "0.1"
@@ -175,6 +176,7 @@ tempfile = "3.0.0"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls = "0.14"
+toml.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 pprof = { version = "0.15", features = ["criterion", "flamegraph"] }

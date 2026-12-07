@@ -20,9 +20,10 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use datatypes::arrow::buffer::ScalarBuffer;
 use datatypes::arrow::datatypes::{Field, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::consts::ReservedColumnId;
 
@@ -66,37 +67,92 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
+    /// Allow the reader to return multiple series with an Arrow key dictionary.
+    pub(crate) page_batches: bool,
     /// Exact selection. A block whose key is absent here is never read, even when its
     /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
     /// from these keys, so the selection cannot disagree with itself.
-    pub(crate) keys: Option<BTreeSet<ExactSeriesKey>>,
+    pub(crate) keys: Option<Arc<BTreeSet<ExactSeriesKey>>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
 
-/// One samples output batch and the exact series that owns every row in it.
-///
-/// A sample block belongs to exactly one series, so the exact key travels with the batch
-/// instead of being repeated once per row: consumers attribute the whole batch at once.
+/// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SamplesBatch {
-    pub(crate) batch: RecordBatch,
-    pub(crate) key: ExactSeriesKey,
+pub(crate) enum SamplesBatch {
+    Series {
+        batch: RecordBatch,
+        key: ExactSeriesKey,
+    },
+    Page(RecordBatch),
 }
 
-/// Batches read as batches: the key is the only column the wrapped batch does not carry.
+impl SamplesBatch {
+    pub(crate) fn batch_mut(&mut self) -> &mut RecordBatch {
+        match self {
+            Self::Series { batch, .. } | Self::Page(batch) => batch,
+        }
+    }
+
+    pub(crate) fn into_key(self) -> Option<ExactSeriesKey> {
+        match self {
+            Self::Series { key, .. } => Some(key),
+            Self::Page(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &ExactSeriesKey {
+        match self {
+            Self::Series { key, .. } => key,
+            Self::Page(_) => panic!("expected a series sample batch"),
+        }
+    }
+}
+
 impl std::ops::Deref for SamplesBatch {
     type Target = RecordBatch;
 
     fn deref(&self) -> &RecordBatch {
-        &self.batch
+        match self {
+            Self::Series { batch, .. } | Self::Page(batch) => batch,
+        }
     }
 }
 
+/// Millisecond timestamps and non-null Float64 values with one sequence shared by all Put rows.
+pub(crate) struct ScalarPutBlock {
+    pub(crate) time: ScalarBuffer<i64>,
+    pub(crate) values: ScalarBuffer<f64>,
+    pub(crate) sequence: u64,
+}
+
+/// Arrow batches or a scalar Put block for one exact series key.
+pub(crate) enum MergeSamples {
+    Batch(SamplesBatch),
+    ScalarPut {
+        key: ExactSeriesKey,
+        block: ScalarPutBlock,
+    },
+}
+
 pub(crate) trait SamplesFormatReader: Send + Sync {
+    fn supports_page_batches(&self) -> bool {
+        false
+    }
+
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
+
+    /// Allows scalar output when `allow_scalar_put` is set. By default, wraps `read()` as `Batch`.
+    fn read_for_merge(
+        &self,
+        request: SamplesReadRequest,
+        _allow_scalar_put: bool,
+    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        Ok(Box::pin(self.read(request)?.map_ok(MergeSamples::Batch)))
+    }
 }
 
 /// Reads a column ID from an artifact schema field.

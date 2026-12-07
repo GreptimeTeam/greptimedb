@@ -21,10 +21,11 @@ use snafu::IntoError;
 use store_api::storage::FileId;
 
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
+use crate::cache::index::result_cache::{IndexResultCache, SeriesIndexKey};
 use crate::cache::write_cache::WriteCacheRef;
 use crate::cache::{
     CacheManagerRef, CacheStrategy, MetaValue, NarthexPrefilterBlock, PrefilterKey,
-    SstDecodedMetaKey,
+    SstDecodedMetaCache, SstDecodedMetaKey,
 };
 use crate::error::Result;
 use crate::metrics::{CACHE_HIT, CACHE_MISS};
@@ -43,7 +44,7 @@ pub(crate) struct MetadataPart {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesManifest(FileId),
-    SamplesManifest(crate::sst::file::RegionFileId, Arc<str>, u64),
+    SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
     SeriesPage {
@@ -63,7 +64,7 @@ pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
 #[derive(Clone)]
 pub(crate) enum NarthexMetadata {
     SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
-    SamplesManifest(Arc<samples::reader::SamplesDescriptor>),
+    SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
     SeriesPage(Arc<series::Page>),
@@ -91,7 +92,7 @@ macro_rules! metadata_value {
     };
 }
 metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
-metadata_value!(samples::reader::SamplesDescriptor, SamplesManifest);
+metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
 metadata_value!(series::Page, SeriesPage);
@@ -210,6 +211,12 @@ impl ObjectReader {
         })
     }
 
+    /// Enables refill on a miss for payload reads.
+    pub(crate) fn with_refill(mut self) -> Self {
+        self.refill_on_read = true;
+        self
+    }
+
     fn queue_refill(&self) {
         if let (Some(refill), Some((disk, key))) = (&self.refill, &self.local)
             && !refill
@@ -271,14 +278,13 @@ pub(crate) struct PartArea {
 
 impl PartArea {
     pub(crate) fn new(
-        mut reader: ObjectReader,
+        reader: ObjectReader,
         cache: Option<MetadataCache>,
         part: MetadataPart,
         bounds: std::ops::Range<u64>,
     ) -> Self {
-        reader.refill_on_read = true;
         Self {
-            reader,
+            reader: reader.with_refill(),
             cache,
             part,
             bounds,
@@ -300,6 +306,19 @@ impl PartArea {
             predicates: exprs.clone(),
         });
         Some((manager, key))
+    }
+
+    /// Returns the index result cache and the location of a series payload.
+    pub(crate) fn series_index(&self, offset: u64) -> Option<(&IndexResultCache, SeriesIndexKey)> {
+        let cache = self.cache.as_ref()?.memory.as_ref()?.index_result_cache()?;
+        Some((
+            cache,
+            SeriesIndexKey {
+                generation: self.part.generation,
+                part_id: self.part.part_id,
+                offset,
+            },
+        ))
     }
 
     /// Peak temporary bytes for aligned pages and the requested slices.
@@ -432,47 +451,18 @@ where
         return loader().await.map(Arc::new);
     };
     let key = SstDecodedMetaKey::Narthex(identity);
-    if let Some(MetaValue::Narthex(hit)) = decoded.get(&key).await {
-        CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
-        return Ok(T::extract(hit.value));
+    if let Some(hit) = lookup(decoded, &key).await {
+        return Ok(hit);
     }
-    CACHE_MISS.with_label_values(&[COLUMNAR_META]).inc();
-    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
-    let cache = decoded.clone();
-    let worker_metrics = metrics.clone();
-    let worker_load = loader.clone();
-    let job = async move {
-        let result = cache
-            .try_get_with_unobserved(key, async {
-                let value = Arc::new(
-                    worker_metrics
-                        .loads
-                        .observe(worker_load())
-                        .await
-                        .map_err(|e| Uncached::Error(Arc::new(e)))?,
-                );
-                let retained = weight(&value).saturating_add(overhead);
-                if let Ok(weight) = u32::try_from(retained)
-                    && u64::from(weight) <= cache.capacity()
-                {
-                    Ok(MetaValue::Narthex(DecodedValue {
-                        value: T::wrap(value),
-                        weight,
-                    }))
-                } else {
-                    Err(Uncached::Value(value))
-                }
+    let job = {
+        let decoded = decoded.clone();
+        let metrics = metrics.clone();
+        let worker_load = loader.clone();
+        async move {
+            load_cached(&decoded, &metrics, key, weight, async move {
+                worker_load().await
             })
-            .await;
-        match result {
-            Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
-            Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
-            Err(result) => match result.as_ref() {
-                Uncached::Value(value) => Ok(value.clone()),
-                Uncached::Error(error) => {
-                    Err(crate::error::LoadSstMetaSnafu.into_error(error.clone()))
-                }
-            },
+            .await
         }
     };
     match manager.narthex_load_pool().run(job).await {
@@ -481,10 +471,144 @@ where
     }
 }
 
+async fn lookup<T: MetadataValue>(
+    cache: &SstDecodedMetaCache,
+    key: &SstDecodedMetaKey,
+) -> Option<Arc<T>> {
+    if let Some(MetaValue::Narthex(hit)) = cache.get(key).await {
+        CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
+        Some(T::extract(hit.value))
+    } else {
+        CACHE_MISS.with_label_values(&[COLUMNAR_META]).inc();
+        None
+    }
+}
+
+async fn load_cached<T>(
+    cache: &SstDecodedMetaCache,
+    metrics: &common_cache::metrics::CacheMetrics,
+    key: SstDecodedMetaKey,
+    weight: impl FnOnce(&T) -> usize + Send,
+    loader: impl Future<Output = Result<T>> + Send,
+) -> Result<Arc<T>>
+where
+    T: MetadataValue + Send + Sync + 'static,
+{
+    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    let result = cache
+        .try_get_with_unobserved(key, async {
+            let value = Arc::new(
+                metrics
+                    .loads
+                    .observe(loader)
+                    .await
+                    .map_err(|e| Uncached::Error(Arc::new(e)))?,
+            );
+            let retained = weight(&value).saturating_add(overhead);
+            if let Ok(weight) = u32::try_from(retained)
+                && u64::from(weight) <= cache.capacity()
+            {
+                Ok(MetaValue::Narthex(DecodedValue {
+                    value: T::wrap(value),
+                    weight,
+                }))
+            } else {
+                Err(Uncached::Value(value))
+            }
+        })
+        .await;
+    match result {
+        Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
+        Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
+        Err(result) => match result.as_ref() {
+            Uncached::Value(value) => Ok(value.clone()),
+            Uncached::Error(error) => Err(crate::error::LoadSstMetaSnafu.into_error(error.clone())),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cache::CacheManager;
+
+    #[tokio::test]
+    async fn decoded_series_can_use_the_only_page_load_worker() {
+        let manager = CacheManager::builder()
+            .index_result_cache_size(8192)
+            .build();
+        manager
+            .narthex_load_pool
+            .get_or_init(|| common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
+        let cache = manager.index_result_cache().unwrap();
+        let key = SeriesIndexKey {
+            generation: FileId::random(),
+            part_id: 0,
+            offset: 0,
+        };
+        let value = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cache.load_series_column(key, async {
+                Ok(series::reader::Decoded::Null(
+                    manager
+                        .narthex_load_pool()
+                        .run(async { 42_usize })
+                        .await
+                        .unwrap(),
+                ))
+            }),
+        )
+        .await
+        .expect("decoded series load must leave a worker free for the page")
+        .unwrap();
+        assert!(matches!(*value, series::reader::Decoded::Null(42)));
+    }
+
+    #[tokio::test]
+    async fn decoded_series_keys_distinguish_generation_and_representation() {
+        use series::reader::{Decoded, DecodedProjection};
+
+        let cache = IndexResultCache::new(8192);
+        let key = SeriesIndexKey {
+            generation: FileId::random(),
+            part_id: 0,
+            offset: 32,
+        };
+        let mut metrics = crate::metrics::ColumnarReadMetrics::default();
+        for (key, rows) in [
+            (key, 3),
+            (
+                SeriesIndexKey {
+                    generation: FileId::random(),
+                    ..key
+                },
+                4,
+            ),
+            (SeriesIndexKey { part_id: 1, ..key }, 5),
+            (SeriesIndexKey { offset: 64, ..key }, 6),
+            (key, 3),
+        ] {
+            let value = cache
+                .load_series_column(key, async {
+                    *metrics.counts.entry("series_column_reads").or_default() += 1;
+                    Ok(Decoded::Null(rows))
+                })
+                .await
+                .unwrap();
+            assert!(matches!(*value, Decoded::Null(n) if n == rows));
+        }
+        assert_eq!(metrics.counts["series_column_reads"], 4);
+        let block = cache
+            .load_series_block(key, async {
+                Ok(DecodedProjection::from([(
+                    "tag".to_owned(),
+                    Arc::new(Decoded::Null(7)),
+                )]))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(block["tag"].as_ref(), Decoded::Null(7)));
+    }
 
     #[tokio::test]
     async fn oversized_metadata_is_returned_without_retention() {

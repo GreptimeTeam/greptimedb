@@ -190,11 +190,16 @@ impl<'a> ParserContext<'a> {
         let if_not_exists = self.parse_if_not_exist()?;
         let table_name = self.intern_parse_table_name()?;
         let (columns, constraints) = self.parse_columns()?;
-        if !columns.is_empty() {
+        let engine = self.parse_table_engine(common_catalog::consts::FILE_ENGINE)?;
+        // A relational external table always gets a synthetic `greptime_timestamp`
+        // time index, so an explicit column list without `TIME INDEX` is accepted;
+        // designating a remote column as the time index is rejected later in the
+        // operator. Other engines still require a time index for an explicit
+        // column list.
+        if !columns.is_empty() && engine.as_str() != common_catalog::consts::RELATIONAL_ENGINE {
             validate_time_index(&columns, &constraints)?;
         }
 
-        let engine = self.parse_table_engine(common_catalog::consts::FILE_ENGINE)?;
         let options = self.parse_create_table_options()?;
         Ok(Statement::CreateExternalTable(CreateExternalTable {
             name: table_name,

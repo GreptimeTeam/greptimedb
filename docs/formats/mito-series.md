@@ -11,21 +11,16 @@ Region manifests serialize these roles as `narthex_samples` and
 
 ## Region manifest
 
-With `sst_format = 'narthex'`, samples are authoritative SSTs. Each artifact owns
-`<region_dir>/<file_id>/manifest.json` and its `part-<n>.samples` or
-`part-<n>.series` objects. The region manifest records the manifest size and a
-`parts` array in part-ID order.
-Each part record contains its encoded `file_size` in bytes.
+A series index owns `<region_dir>/<file_id>/manifest.json` and its
+`part-<n>.series` objects. The region manifest records the manifest size and
+each part's `file_size` in part-ID order. The
+[samples layout](mito-samples.md) uses inline part tails.
 
 A native index file belongs to one fixed, epoch-aligned time window. Its region
 manifest entry requires `window` with inclusive `start` and exclusive `end` in
 Unix seconds and the inclusive sequence watermark `max_sequence`. The region
 records `series_window_seconds` on first publication and retains it in
 checkpoints even after every index expires.
-
-Manual and periodic builds wait until a window has at least
-`experimental_series_index_min_files` uncovered live sample SSTs. This Mito
-setting defaults to four. Samples remain queryable while the window is below it.
 
 All index files in a window contribute series keys. Maintenance indexes sample
 SSTs above the previous watermark through a durable sequence boundary. A

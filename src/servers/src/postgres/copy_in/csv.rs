@@ -150,6 +150,8 @@ impl TableBoundCodec for CsvCodec {
         Ok(Box::new(CsvRecordParser {
             decoder: builder.build_decoder(),
             boolean_columns,
+            format: self.clone(),
+            position: CsvPosition::StartOfFile,
         }))
     }
 }
@@ -157,37 +159,85 @@ impl TableBoundCodec for CsvCodec {
 /// Incremental parser backed by arrow-csv's decoder.
 struct CsvRecordParser {
     decoder: CsvDecoder,
+    format: CsvCodec,
+    position: CsvPosition,
     /// Indices of Boolean columns, decoded as Utf8 and converted by
     /// [`flush_batch`] to accept PostgreSQL's boolean spellings.
     boolean_columns: Vec<usize>,
 }
 
-impl RecordParser for CsvRecordParser {
-    fn feed(&mut self, data: &[u8]) -> PgWireResult<Vec<ParsedRow>> {
-        let mut buf = data;
-        let mut rows = Vec::new();
-        while !buf.is_empty() {
-            let consumed = self.decoder.decode(buf).map_err(decode_error)?;
-            if consumed == 0 {
-                while let Some(batch) = self.decoder.flush().map_err(decode_error)? {
-                    rows.extend(self.flush_batch(&batch)?);
-                }
-            } else {
-                buf = &buf[consumed..];
+/// Tracks just enough csv-core syntax to recognize CR/LF *between* records.
+/// The first terminator after a field is charged conservatively, as are empty
+/// fields and all bytes inside quotes. Arrow remains responsible for parsing.
+#[derive(Clone, Copy)]
+enum CsvPosition {
+    StartOfFile,
+    RecordStart,
+    FieldStart,
+    Unquoted,
+    Quoted,
+    AfterQuote,
+    Escaped,
+}
+
+impl CsvPosition {
+    fn prefix(&mut self, data: &[u8], budget: usize, format: &CsvCodec) -> (usize, usize) {
+        let mut start = 0;
+        if matches!(self, Self::StartOfFile) {
+            *self = Self::RecordStart;
+            // csv-core strips a BOM only if present in full on its first read.
+            if budget >= 3 && data.starts_with(b"\xef\xbb\xbf") {
+                start = 3;
             }
         }
-        Ok(rows)
+        let mut charged = start;
+        for (i, &byte) in data.iter().enumerate().skip(start) {
+            let newline = matches!(byte, b'\r' | b'\n');
+            if matches!(self, Self::RecordStart) && newline {
+                continue;
+            }
+            if charged == budget {
+                return (i, charged);
+            }
+            charged += 1;
+            *self = match *self {
+                Self::Quoted if byte == format.quote => Self::AfterQuote,
+                Self::Quoted if byte == format.escape => Self::Escaped,
+                Self::Quoted | Self::Escaped => Self::Quoted,
+                Self::RecordStart | Self::FieldStart | Self::AfterQuote if byte == format.quote => {
+                    Self::Quoted
+                }
+                _ if byte == format.delimiter => Self::FieldStart,
+                _ if newline => Self::RecordStart,
+                _ => Self::Unquoted,
+            };
+        }
+        (data.len(), charged)
+    }
+}
+
+impl RecordParser for CsvRecordParser {
+    fn plan_input(&self, data: &[u8], budget: usize) -> (usize, usize) {
+        let mut preview = self.position;
+        preview.prefix(data, budget, &self.format)
     }
 
-    fn finish(&mut self) -> PgWireResult<Vec<ParsedRow>> {
-        // An empty decode signals EOF, finalizing a trailing record that
-        // lacks its record separator.
-        self.decoder.decode(&[]).map_err(decode_error)?;
-        let mut rows = Vec::new();
-        while let Some(batch) = self.decoder.flush().map_err(decode_error)? {
-            rows.extend(self.flush_batch(&batch)?);
+    fn decode(&mut self, data: &[u8]) -> PgWireResult<(usize, usize)> {
+        let consumed = self.decoder.decode(data).map_err(decode_error)?;
+        Ok(self
+            .position
+            .prefix(&data[..consumed], usize::MAX, &self.format))
+    }
+
+    fn is_full(&self) -> bool {
+        self.decoder.capacity() == 0
+    }
+
+    fn flush(&mut self) -> PgWireResult<Vec<ParsedRow>> {
+        match self.decoder.flush().map_err(decode_error)? {
+            Some(batch) => self.flush_batch(&batch),
+            None => Ok(Vec::new()),
         }
-        Ok(rows)
     }
 }
 
@@ -306,6 +356,41 @@ mod tests {
         }
         rows.extend(parser.finish().unwrap());
         rows
+    }
+
+    #[test]
+    fn test_csv_blank_lines_and_quoted_newlines_accounting() {
+        let codec = CsvCodec {
+            delimiter: b'|',
+            quote: b'\'',
+            escape: b'\\',
+            header: false,
+        };
+        let columns = ["a", "b"]
+            .map(|name| ColumnSchema::new(name, ConcreteDataType::string_datatype(), true));
+        // Escaped and doubled quotes do not end a field. A quote in an
+        // unquoted field does not start one. An empty field is not a blank line.
+        let record = b"|'a\\'\n\r\n''b'\r";
+        let empty = b"un'quoted|\n";
+        let blanks = b"\n\r\n\n";
+        let data = [blanks.as_slice(), record, blanks, empty, blanks].concat();
+        for chunk_size in 1..=data.len() {
+            let mut parser = codec.create_parser(&columns, "UTC").unwrap();
+            let mut total = 0;
+            for mut chunk in data.chunks(chunk_size) {
+                while !chunk.is_empty() {
+                    let (len, charge) = parser.plan_input(chunk, 3);
+                    assert!(len > 0 && charge <= 3);
+                    assert_eq!(parser.decode(&chunk[..len]).unwrap(), (len, charge));
+                    total += charge;
+                    chunk = &chunk[len..];
+                }
+            }
+            assert_eq!(total, record.len() + empty.len());
+            let rows = parser.finish().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(string_at(&rows[0], 1).as_deref(), Some("a'\n\r\n'b"));
+        }
     }
 
     #[test]

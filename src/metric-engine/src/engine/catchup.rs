@@ -106,13 +106,15 @@ fn mito_catchup_requests(
                     metadata_entry_id: None,
                 }),
                 // The engine loads the logical tables from the metadata region once the catchup
-                // ends, so the source's unflushed metadata is not left to a background replay: as
-                // the request names no source, a handover fails if the source has entries the
-                // manifest does not cover. In a takeover, this catchup does not recover the
-                // source's unflushed metadata yet: it replays only this node's WAL and commits
-                // with no candidate-lease check.
-                source_node_id: None,
-                candidate_lease_id: None,
+                // ends. The region is opened with `PathType::Metadata`, so where the manifest is
+                // published conditionally (object store WAL with write leases) a handover or
+                // takeover recovers the source's unflushed metadata before the region is writable
+                // (see mito2's `hand_over`). A downgrade flushes the metadata region in full
+                // (`flush_region`), so after a downgrade that succeeded that replay reads nothing.
+                // The candidate lease id tells a repeat of the migration's catchup from one of
+                // another migration.
+                source_node_id: req.source_node_id,
+                candidate_lease_id: req.candidate_lease_id,
             },
         ),
         (
@@ -137,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_only_the_data_region_catches_up_from_the_source() {
+    fn test_both_regions_catch_up_from_the_source() {
         let region_id = RegionId::new(1024, 1);
         let [(metadata_region_id, metadata), (data_region_id, data)] = mito_catchup_requests(
             region_id,
@@ -152,7 +154,7 @@ mod tests {
         );
         assert_eq!(utils::to_metadata_region_id(region_id), metadata_region_id);
         assert_eq!(
-            (Some(5), None, None),
+            (Some(5), Some(42), Some(9)),
             (
                 metadata.entry_id,
                 metadata.source_node_id,
@@ -164,5 +166,28 @@ mod tests {
             (Some(10), Some(42), Some(9)),
             (data.entry_id, data.source_node_id, data.candidate_lease_id)
         );
+
+        // A migration whose downgrade failed takes both regions over from the source, which
+        // reported no entry.
+        let [(_, metadata), (_, data)] = mito_catchup_requests(
+            region_id,
+            RegionCatchupRequest {
+                set_writable: true,
+                source_node_id: Some(42),
+                candidate_lease_id: Some(9),
+                ..Default::default()
+            },
+        );
+        for request in [metadata, data] {
+            assert_eq!(
+                (true, None, Some(42), Some(9)),
+                (
+                    request.set_writable,
+                    request.entry_id,
+                    request.source_node_id,
+                    request.candidate_lease_id
+                )
+            );
+        }
     }
 }

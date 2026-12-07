@@ -24,8 +24,6 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `memtable` | `src/mito2/src/memtable/` | In-memory write buffers (time-series / bulk / partition) |
 | `flush` | `src/mito2/src/flush.rs` | `FlushScheduler`, `WriteBufferManager`, memtable → SST |
 | `compaction` | `src/mito2/src/compaction/` | Compaction scheduler (`scheduler.rs` + `scheduler/`), TWCS picker, strict-window manual picker, compactor, memory control |
-| `compaction/multi_region` | `src/mito2/src/compaction/multi_region.rs` | Enterprise lossless routing by a captured table partition rule; selected SSTs to per-region outputs, without manifest publication |
-| `engine/table_compaction` | `src/mito2/src/engine/table_compaction.rs` | Enterprise conditional publication of table-compaction results: shared-input snapshot, verified-output checks, and the manifest-locked swap of shared inputs for L0 outputs |
 | `access_layer` | `src/mito2/src/access_layer.rs` | SST read/write over the object store |
 | `sst` | `src/mito2/src/sst/` | Parquet format, file metadata, index layout |
 | `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
@@ -36,7 +34,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `schedule` | `src/mito2/src/schedule/` | Local/remote background job scheduling |
 | `remap_manifest` | `src/mito2/src/remap_manifest.rs` | Manifest path remapping for region copy/migration |
 | `config` | `src/mito2/src/config.rs` | `MitoConfig` tuning knobs |
-| `tail_replay` | `src/mito2/src/tail_replay.rs`, `src/mito2/src/worker/handle_tail_replay.rs` | Background replay of pending WAL tails into SSTs, published with one manifest edit |
+| `tail_replay` | `src/mito2/src/tail_replay.rs`, `src/mito2/src/worker/handle_tail_replay.rs` | Replay of WAL tails into SSTs: pending tails in the background, published with one manifest edit, or a source's tail for a metadata-path catchup, which commits the SSTs itself (`replay_for_catchup`) |
 | `temp_file_sweeper` | `src/mito2/src/temp_file_sweeper.rs` | Reclaims temporary files a crashed writer left in a region, triggered when the region becomes a writable leader or a create opens an existing region (under the `hdfs-object-store` feature) |
 | `test_util` | `src/mito2/src/test_util.rs` | `TestEnv` and builders (under the `test` feature) |
 
@@ -59,10 +57,6 @@ and TSID first, then non-null labels in label-name order.
 immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
-
-Compaction SST scans share a read path. Multi-region compaction retains raw
-versions and routes each row before merging. Sparse routing temporarily
-materializes only the columns used by the partition rule.
 
 Internal series merges use the query runtime pool forwarded through
 `QueryScanContext`; reader and output-batch accounting uses the separate scan
@@ -90,11 +84,13 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest; publication uses ordinary file edits after locked input
-  checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
-  `tests/compatibility/manifest/table_compaction/` and
+  belong in the manifest. Compatibility fixtures:
+  `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
-- **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+- **SST layout** (`sst/`): readers must stay compatible with existing files.
+  [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
+  Arrow IPC with a shared part tail. The region manifest records each part and
+  tail size for reads, cache, copy, and cleanup.
   Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
   uniqueness and all-Put evidence. Only writers that fold versions may add
   `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
@@ -116,8 +112,8 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
 
-The grouped Narthex samples layout, including logical key references and physical
-key frames, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
+The grouped Narthex samples layout, including key frames, dense Float64 codecs,
+and Arrow IPC pages, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
 
 ## Testing
 
@@ -140,6 +136,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.
+- Encoded Narthex bulk parts already contain the final samples manifest and part
+  objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
+  so cleanup for a rejected upload must finish before the retry.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Physical COPY follows Parquet's
@@ -184,18 +183,35 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before any region state changes. Full-listing GC skips a region that has pending
   tails or whose manifest `has_update()` reports newer, or fails to check.
 - A catchup with `set_writable` and the source's last entry, of a region whose manifest is
-  published conditionally and that does not await its Leader lease, hands the region over
-  without replaying: see `hand_over` and `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
-  refuses a region with rows in its memtable or a tail replay of the same instance that has not
-  reported its end;
-  the worker applies the committed edit (`handle_handed_over`). A manifest sync and a
+  published conditionally and that does not await the Leader lease of a promotion by a catchup
+  with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
+  without replaying (a metadata-path region excepted, below): see `hand_over` and
+  `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
+  refuses an awaiting region that is still a leader after `begin_catchup`, or an instance whose
+  tail replay has not reported its end. A Follower with rows that passes the checks in
+  `handle_catchup_request` is reopened without them only when the latest manifest's
+  `wal_replay_start` for this node reaches its last entry id, so a restart of this node would skip
+  them too, and, for a takeover, is the version it began from (`reopen_region`); otherwise the
+  handover is refused. The worker applies the committed edit (`handle_handed_over`). A manifest
+  sync and a
   follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
   the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
   a follower opened after a close is not refused for its predecessor's catchup.
   A takeover (no reported entry) is prepared by `prepare_takeovers` in `engine.rs` (manifest
   version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
   and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
-  commits after that version.
+  commits after that version. A region at a `PathType::Metadata` path (a metric engine's metadata
+  region) records no tail: its handover or takeover replays the source's range into SSTs first
+  and commits them with its floor (`MitoRegion::replays_source_before_writable`,
+  `TailReplayTask::replay_for_catchup`); stopping the region cancels the replay.
+- A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
+  conditionally writes nothing unless the memtable may hold rows written without the WAL
+  (`MitoRegion::downgrade_needs_flush`); the next leader recovers the logged rows from a tail of
+  this node: a handover up to the reported last entry, which is durable; a takeover up to the bound
+  its listing of this node's WAL returns, which misses entries an `enqueued` WAL has not yet
+  uploaded. A change to Follower reports the last entry id only once the provider's durability
+  barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the object store WAL, once
+  the entries through it are uploaded.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened
@@ -219,9 +235,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
-- Explicit truncate retires shared references too (`worker/handle_truncate.rs`):
-  `All` removes all data; `ByTimeRanges` removes fully contained files. Other
-  regions/readers still protect the shared objects. Stale compaction results must
+- Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
+  `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.
@@ -269,16 +284,21 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
   region is then a writable leader, start a compaction. The missing indexes, the refused index
   build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker
-  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting
-  region catches it up again into an unregistered replacement while the region stays registered,
-  demoted unless it is in a transient leader state. The replacement replaces it only if the
-  replay succeeds, the region took no write and made no commit meanwhile and, for a catchup that
-  makes it writable, the replacement's catchup commit succeeds; otherwise the region keeps its
-  memtable for the next Leader lease (`catch_up_again`, `handle_caught_up_again`); the datanode
-  upgrade handler sends that catchup unless `RegionEngine::is_confirmed_leader` is true, so an
-  engine wrapping mito must implement that method from mito's answers (the metric engine requires
-  both regions of the pair). A Follower lease that carries a `candidate_lease_id` leaves a waiting
-  region alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting region with the
+  candidate lease id of the catchup that promoted it catches it up again into an unregistered
+  replacement while the region stays registered, demoted unless it is in a transient leader state.
+  The replacement replaces it only if the replay succeeds, the region took no write and made no
+  commit meanwhile and, for a catchup that makes it writable, the replacement's catchup commit
+  succeeds; otherwise the region keeps its memtable for the next Leader lease (`catch_up_again`,
+  `handle_caught_up_again`); the datanode upgrade handler sends that catchup unless
+  `RegionEngine::is_confirmed_leader` is true, so an engine wrapping mito must implement that
+  method from mito's answers (the metric engine requires both regions of the pair).
+  A non-promoting catchup of a waiting region takes `catch_up_again` regardless of candidate id.
+  After any takeover check, a catchup with `set_writable` and a different or missing id
+  returns `RegionBusy` if the region is still a leader (e.g. Editing or Downgrading).
+  On a Follower it asks the tail replay to end and proceeds as for a region with no pending
+  promotion. A Follower lease carrying a `candidate_lease_id` leaves a waiting region alone
+  (`ManifestContext::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
   a worker's region map must also remove its record and its deferred lease work:
@@ -289,3 +309,6 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 Update this file when you add/rename a top-level module, change the write/read
 path entry points, or alter a persisted format (manifest, SST, WAL).
+
+A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
+absent, and needs manifest fixture coverage.

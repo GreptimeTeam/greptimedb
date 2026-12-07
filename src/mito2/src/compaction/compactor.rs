@@ -27,7 +27,7 @@ use itertools::Itertools;
 use object_store::manager::ObjectStoreManagerRef;
 use partition::expr::PartitionExpr;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
@@ -55,7 +55,9 @@ use crate::region::version::VersionRef;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
-use crate::sst::file::{self, FileHandle, FileMeta, RegionFileId, UncommittedSsts};
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+};
 use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
 use crate::sst::file_purger::LocalFilePurger;
 use crate::sst::index::IndexBuildType;
@@ -701,6 +703,25 @@ fn output_sequence_metadata(
     }
 }
 
+/// Physical row-sequence proof for one output file of merging `inputs`.
+///
+/// Affirmative only when every contributing input states that its own encoded
+/// numbers belong to this region's allocator and the writer keeps them instead of
+/// stamping a uniform sequence. A target barrier, a foreign input, or an unproved
+/// input cannot make the output prove itself.
+fn output_row_sequence_provenance(
+    region_id: RegionId,
+    inputs: &[FileHandle],
+    format: &FileFormat,
+) -> Option<RowSequenceProvenance> {
+    (matches!(format, FileFormat::Parquet)
+        && inputs.iter().all(|input| {
+            let meta = input.meta_ref();
+            meta.region_id == region_id && meta.has_original_row_sequences()
+        }))
+    .then_some(RowSequenceProvenance::Original)
+}
+
 /// Computes the maximum target-domain sequence bound of the output of merging
 /// `inputs`.
 fn known_max_input_sequence(inputs: &[FileHandle]) -> Option<NonZeroU64> {
@@ -732,21 +753,6 @@ fn reusable_index_inputs(
         .iter()
         .filter(move |output| can_reuse_output_inputs(output, has_rollover))
         .flat_map(|output| output.inputs.iter())
-}
-
-fn validate_region_compaction_output(region_id: RegionId, output: &CompactionOutput) -> Result<()> {
-    ensure!(
-        output.output_level < file::LEVEL_SHARED
-            && output
-                .inputs
-                .iter()
-                .all(|file| file.level() < file::LEVEL_SHARED),
-        error::InvalidRequestSnafu {
-            region_id,
-            reason: "Region compaction cannot consume or produce shared SSTs",
-        }
-    );
-    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -789,7 +795,6 @@ impl DefaultSstMerger {
         cancellation: CancellationToken,
     ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
         let region_id = context.region_id;
-        validate_region_compaction_output(region_id, &output)?;
         let index_options = context.version_options.index_options.clone();
         let append_mode = context.version_options.append_mode;
         let merge_mode = context.version_options.merge_mode();
@@ -871,41 +876,39 @@ impl DefaultSstMerger {
 
         let mut metrics = Metrics::new(WriteType::Compaction);
         let region_metadata = context.region_metadata.clone();
+        let write_request = SstWriteRequest {
+            index_build_inputs,
+            op_type: OperationType::Compact,
+            metadata: region_metadata.clone(),
+            source,
+            cache_manager: context.cache_manager.clone(),
+            // Readers resolve file overrides before merge/dedup. Replacing
+            // their effective sequences here could promote old rows above
+            // versions in SSTs that were not part of this merge.
+            max_sequence: None,
+            sst_write_format: if context.region_options.sst_format == Some(FormatType::Narthex) {
+                FormatType::Narthex
+            } else if flat_format {
+                FormatType::Flat
+            } else {
+                FormatType::PrimaryKey
+            },
+            preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
+            index_options,
+            index_config,
+            inverted_index_config,
+            fulltext_index_config,
+            bloom_filter_index_config,
+        };
         let sst_infos = context
             .access_layer
             .write_sst_with_context(
-                SstWriteRequest {
-                    index_build_inputs,
-                    op_type: OperationType::Compact,
-                    metadata: region_metadata.clone(),
-                    source,
-                    cache_manager: context.cache_manager.clone(),
-                    // Readers resolve file overrides before merge/dedup. Replacing
-                    // their effective sequences here could promote old rows above
-                    // versions in SSTs that were not part of this merge.
-                    max_sequence: None,
-                    sst_write_format: if context.region_options.sst_format
-                        == Some(FormatType::Narthex)
-                    {
-                        FormatType::Narthex
-                    } else if flat_format {
-                        FormatType::Flat
-                    } else {
-                        FormatType::PrimaryKey
-                    },
-                    preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
-                    index_options,
-                    index_config,
-                    inverted_index_config,
-                    fulltext_index_config,
-                    bloom_filter_index_config,
-                },
+                write_request,
                 &write_opts,
                 &mut metrics,
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
                 },
             )
             .await?;
@@ -945,6 +948,11 @@ impl DefaultSstMerger {
                         .file_metadata
                         .as_deref()
                         .is_some_and(has_deduped_sst_marker),
+                    row_sequence_provenance: output_row_sequence_provenance(
+                        region_id,
+                        &output.inputs,
+                        &sst_info.format,
+                    ),
                     format: sst_info.format.clone(),
                 })
             })
@@ -1081,19 +1089,6 @@ where
         compaction_region: &CompactionRegion,
         mut picker_output: PickerOutput,
     ) -> Result<MergeOutput> {
-        for output in &picker_output.outputs {
-            validate_region_compaction_output(compaction_region.region_id, output)?;
-        }
-        ensure!(
-            picker_output
-                .expired_ssts
-                .iter()
-                .all(|file| file.level() < file::LEVEL_SHARED),
-            error::InvalidRequestSnafu {
-                region_id: compaction_region.region_id,
-                reason: "Region compaction cannot expire shared SSTs",
-            }
-        );
         let internal_parallelism = compaction_region.max_parallelism.max(1);
         let compaction_time_window = picker_output.time_window_size;
         let region_id = compaction_region.region_id;
@@ -1263,7 +1258,7 @@ mod tests {
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::compaction::picker::PickerOutput;
     use crate::error::Result;
-    use crate::sst::file::FileHandle;
+    use crate::sst::file::{FileHandle, NarthexSamplesMeta};
     use crate::sst::file_purger::NoopFilePurger;
     use crate::sst::index::handler::{
         BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, PlanEntry, PlannedIndex,
@@ -1700,6 +1695,63 @@ mod tests {
         assert_eq!(None, known_max_input_sequence(&inputs));
 
         assert_eq!(None, known_max_input_sequence(&[]));
+    }
+
+    /// An output states original row sequences only when every contributing input
+    /// does and the writer keeps them; a mixed, foreign, or unproved merge proves
+    /// nothing even though the encoder retains the input numbers.
+    #[test]
+    fn test_output_row_sequence_provenance_requires_every_input() {
+        let region_id = RegionId::new(1, 1);
+        let proved_input = |region_id: RegionId| {
+            let file_id = FileId::random();
+            new_file_handle(FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::Original),
+                ..dummy_file_meta()
+            })
+        };
+        let unproved_input = new_file_handle(FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            preserve_row_sequence: true,
+            ..dummy_file_meta()
+        });
+
+        let proved = output_row_sequence_provenance(
+            region_id,
+            &[proved_input(region_id), proved_input(region_id)],
+            &FileFormat::Parquet,
+        );
+        assert_eq!(Some(RowSequenceProvenance::Original), proved);
+        assert_eq!(
+            None,
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), unproved_input],
+                &FileFormat::Parquet
+            )
+        );
+        assert_eq!(
+            None,
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), proved_input(RegionId::new(1, 2))],
+                &FileFormat::Parquet
+            )
+        );
+        // A non-Parquet output states nothing even when every input is proved.
+        assert_eq!(
+            None,
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id)],
+                &FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    parts: Default::default(),
+                }))
+            )
+        );
     }
 
     #[tokio::test]

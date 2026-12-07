@@ -320,7 +320,7 @@ tql eval (35, 65, '10s') sum_over_time(subquery_offset_offgrid[20s:10s]);
 -- Zero step parses here but is invalid for planning.
 tql eval (60, 60, '1s') sum_over_time(subquery_offset_offgrid[5s:0]);
 
-Error: 1004(InvalidArguments), Zero range in range selector
+Error: 1004(InvalidArguments), Subquery step must be positive
 
 tql eval (44, 35, '10s') sum_over_time(subquery_offset_offgrid[5s:10s]);
 

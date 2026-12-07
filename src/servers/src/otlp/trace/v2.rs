@@ -18,13 +18,10 @@ use snafu::ensure;
 
 use crate::error::{Result, TimestampOverflowSnafu};
 use crate::otlp::trace::span::TraceSpan;
-use crate::otlp::trace::v1::span_duration_nano;
+use crate::otlp::trace::v1::{FixedTraceColumnIndexes, span_duration_nano};
 use crate::otlp::trace::{
-    DURATION_NANO_COLUMN, PARENT_SPAN_ID_COLUMN, RESOURCE_ATTRIBUTES_COLUMN,
-    SCOPE_ATTRIBUTES_COLUMN, SCOPE_NAME_COLUMN, SCOPE_VERSION_COLUMN, SERVICE_NAME_COLUMN,
-    SPAN_ATTRIBUTES_COLUMN, SPAN_EVENTS_COLUMN, SPAN_ID_COLUMN, SPAN_KIND_COLUMN,
-    SPAN_LINKS_COLUMN, SPAN_NAME_COLUMN, SPAN_STATUS_CODE, SPAN_STATUS_MESSAGE_COLUMN,
-    TIMESTAMP_COLUMN, TIMESTAMP_END_COLUMN, TRACE_ID_COLUMN, TRACE_STATE_COLUMN,
+    RESOURCE_ATTRIBUTES_COLUMN, SCOPE_ATTRIBUTES_COLUMN, SERVICE_NAME_COLUMN,
+    SPAN_ATTRIBUTES_COLUMN, SPAN_EVENTS_COLUMN, SPAN_LINKS_COLUMN,
 };
 use crate::row_writer::{self, MultiTableData, TableData};
 
@@ -33,20 +30,8 @@ use crate::row_writer::{self, MultiTableData, TableData};
 // columns, 1 service name, 3 JSON2 attribute columns, and 2 JSON event/link columns.
 const APPROXIMATE_COLUMN_COUNT: usize = 19;
 
-struct FixedTraceColumnIndexes {
-    timestamp: usize,
-    timestamp_end: usize,
-    duration_nano: usize,
-    parent_span_id: usize,
-    trace_id: usize,
-    span_id: usize,
-    span_kind: usize,
-    span_name: usize,
-    span_status_code: usize,
-    span_status_message: usize,
-    trace_state: usize,
-    scope_name: usize,
-    scope_version: usize,
+struct V2TraceColumnIndexes {
+    span: FixedTraceColumnIndexes,
     service_name: usize,
     span_attributes: usize,
     scope_attributes: usize,
@@ -55,34 +40,11 @@ struct FixedTraceColumnIndexes {
     span_links: usize,
 }
 
-impl FixedTraceColumnIndexes {
+impl V2TraceColumnIndexes {
     fn resolve(writer: &mut TableData) -> Result<Self> {
-        let timestamp = writer.ensure_column(api::v1::helper::time_index_column_schema(
-            TIMESTAMP_COLUMN,
-            ColumnDataType::TimestampNanosecond,
-        ))?;
-        let mut field = |name: &str, datatype: ColumnDataType| {
-            writer.ensure_column(ColumnSchema {
-                column_name: name.to_string(),
-                datatype: datatype as i32,
-                semantic_type: SemanticType::Field as i32,
-                ..Default::default()
-            })
-        };
+        let span = FixedTraceColumnIndexes::resolve(writer)?;
         Ok(Self {
-            timestamp,
-            timestamp_end: field(TIMESTAMP_END_COLUMN, ColumnDataType::TimestampNanosecond)?,
-            duration_nano: field(DURATION_NANO_COLUMN, ColumnDataType::Int64)?,
-            parent_span_id: field(PARENT_SPAN_ID_COLUMN, ColumnDataType::String)?,
-            trace_id: field(TRACE_ID_COLUMN, ColumnDataType::String)?,
-            span_id: field(SPAN_ID_COLUMN, ColumnDataType::String)?,
-            span_kind: field(SPAN_KIND_COLUMN, ColumnDataType::String)?,
-            span_name: field(SPAN_NAME_COLUMN, ColumnDataType::String)?,
-            span_status_code: field(SPAN_STATUS_CODE, ColumnDataType::String)?,
-            span_status_message: field(SPAN_STATUS_MESSAGE_COLUMN, ColumnDataType::String)?,
-            trace_state: field(TRACE_STATE_COLUMN, ColumnDataType::String)?,
-            scope_name: field(SCOPE_NAME_COLUMN, ColumnDataType::String)?,
-            scope_version: field(SCOPE_VERSION_COLUMN, ColumnDataType::String)?,
+            span,
             service_name: writer.ensure_column(ColumnSchema {
                 column_name: SERVICE_NAME_COLUMN.to_string(),
                 datatype: ColumnDataType::String as i32,
@@ -122,7 +84,7 @@ fn build_trace_table_data(spans: &[TraceSpan]) -> Result<TableData> {
     if spans.is_empty() {
         return Ok(writer);
     }
-    let columns = FixedTraceColumnIndexes::resolve(&mut writer)?;
+    let columns = V2TraceColumnIndexes::resolve(&mut writer)?;
     for span in spans {
         write_span_to_row(&mut writer, span, &columns)?;
     }
@@ -132,7 +94,7 @@ fn build_trace_table_data(spans: &[TraceSpan]) -> Result<TableData> {
 fn write_span_to_row(
     writer: &mut TableData,
     span: &TraceSpan,
-    columns: &FixedTraceColumnIndexes,
+    columns: &V2TraceColumnIndexes,
 ) -> Result<()> {
     ensure!(
         span.start_in_nanosecond <= i64::MAX as u64,
@@ -151,56 +113,59 @@ fn write_span_to_row(
     let duration = span_duration_nano(span);
     for (index, value) in [
         (
-            columns.timestamp,
+            columns.span.timestamp,
             Some(ValueData::TimestampNanosecondValue(
                 span.start_in_nanosecond as i64,
             )),
         ),
         (
-            columns.timestamp_end,
+            columns.span.timestamp_end,
             Some(ValueData::TimestampNanosecondValue(
                 span.end_in_nanosecond as i64,
             )),
         ),
-        (columns.duration_nano, Some(ValueData::I64Value(duration))),
         (
-            columns.parent_span_id,
+            columns.span.duration_nano,
+            Some(ValueData::I64Value(duration)),
+        ),
+        (
+            columns.span.parent_span_id,
             span.parent_span_id.clone().map(ValueData::StringValue),
         ),
         (
-            columns.trace_id,
+            columns.span.trace_id,
             Some(ValueData::StringValue(span.trace_id.clone())),
         ),
         (
-            columns.span_id,
+            columns.span.span_id,
             Some(ValueData::StringValue(span.span_id.clone())),
         ),
         (
-            columns.span_kind,
+            columns.span.span_kind,
             Some(ValueData::StringValue(span.span_kind.clone())),
         ),
         (
-            columns.span_name,
+            columns.span.span_name,
             Some(ValueData::StringValue(span.span_name.clone())),
         ),
         (
-            columns.span_status_code,
+            columns.span.span_status_code,
             Some(ValueData::StringValue(span.span_status_code.clone())),
         ),
         (
-            columns.span_status_message,
+            columns.span.span_status_message,
             Some(ValueData::StringValue(span.span_status_message.clone())),
         ),
         (
-            columns.trace_state,
+            columns.span.trace_state,
             Some(ValueData::StringValue(span.trace_state.clone())),
         ),
         (
-            columns.scope_name,
+            columns.span.scope_name,
             Some(ValueData::StringValue(span.scope_name.clone())),
         ),
         (
-            columns.scope_version,
+            columns.span.scope_version,
             Some(ValueData::StringValue(span.scope_version.clone())),
         ),
         (

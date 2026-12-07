@@ -134,7 +134,6 @@ macro_rules! grpc_tests {
                 test_otel_arrow_auth,
                 test_otel_arrow_delta_histogram,
                 test_otel_arrow_exponential_histogram,
-                test_otel_arrow_exemplars_without_metric_engine,
                 test_insert_and_select,
                 test_dbname,
                 test_grpc_message_size_ok,
@@ -971,39 +970,12 @@ fn serialize_arrow_record_batch(record_batch: &ArrowRecordBatch) -> Vec<u8> {
 }
 
 fn exponential_histogram_arrow_batch(batch_id: i64, scales: &[i32]) -> BatchArrowRecords {
-    let resource = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let scope = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let metrics = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::ID,
-            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-        ),
-        (arrow_consts::RESOURCE, Arc::new(resource) as ArrayRef),
-        (arrow_consts::SCOPE, Arc::new(scope) as ArrayRef),
-        (
-            arrow_consts::METRIC_TYPE,
-            Arc::new(UInt8Array::from(vec![
-                ArrowMetricType::ExponentialHistogram as u8,
-            ])) as ArrayRef,
-        ),
-        (
-            arrow_consts::NAME,
-            Arc::new(StringArray::from(vec!["otel.arrow.exponential.latency"])) as ArrayRef,
-        ),
-        (
-            arrow_consts::AGGREGATION_TEMPORALITY,
-            Arc::new(Int32Array::from(vec![
-                AggregationTemporality::Cumulative as i32,
-            ])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let metrics = arrow_metrics_payload(
+        batch_id,
+        ArrowMetricType::ExponentialHistogram,
+        "otel.arrow.exponential.latency",
+        Some(AggregationTemporality::Cumulative),
+    );
 
     let point_count = scales.len();
     let mut positive_counts = ListBuilder::new(UInt64Builder::new());
@@ -1109,11 +1081,7 @@ fn exponential_histogram_arrow_batch(batch_id: i64, scales: &[i32]) -> BatchArro
     BatchArrowRecords {
         batch_id,
         arrow_payloads: vec![
-            ArrowPayload {
-                schema_id: format!("metrics-{batch_id}"),
-                r#type: ArrowPayloadType::UnivariateMetrics as i32,
-                record: serialize_arrow_record_batch(&metrics),
-            },
+            metrics,
             ArrowPayload {
                 schema_id: format!("exp-histogram-{batch_id}"),
                 r#type: ArrowPayloadType::ExpHistogramDataPoints as i32,
@@ -1128,35 +1096,12 @@ fn delta_histogram_arrow_batch(
     batch_id: i64,
     points: &[(u64, &[u64], &[f64])],
 ) -> BatchArrowRecords {
-    let resource = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let scope = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let metrics = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::ID,
-            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-        ),
-        (arrow_consts::RESOURCE, Arc::new(resource) as ArrayRef),
-        (arrow_consts::SCOPE, Arc::new(scope) as ArrayRef),
-        (
-            arrow_consts::METRIC_TYPE,
-            Arc::new(UInt8Array::from(vec![ArrowMetricType::Histogram as u8])) as ArrayRef,
-        ),
-        (
-            arrow_consts::NAME,
-            Arc::new(StringArray::from(vec!["otel.arrow.delta.histogram"])) as ArrayRef,
-        ),
-        (
-            arrow_consts::AGGREGATION_TEMPORALITY,
-            Arc::new(Int32Array::from(vec![AggregationTemporality::Delta as i32])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let metrics = arrow_metrics_payload(
+        batch_id,
+        ArrowMetricType::Histogram,
+        "otel.arrow.delta.histogram",
+        Some(AggregationTemporality::Delta),
+    );
 
     let mut bucket_counts = ListBuilder::new(UInt64Builder::new());
     let mut explicit_bounds = ListBuilder::new(Float64Builder::new());
@@ -1222,11 +1167,7 @@ fn delta_histogram_arrow_batch(
     BatchArrowRecords {
         batch_id,
         arrow_payloads: vec![
-            ArrowPayload {
-                schema_id: format!("metrics-{batch_id}"),
-                r#type: ArrowPayloadType::UnivariateMetrics as i32,
-                record: serialize_arrow_record_batch(&metrics),
-            },
+            metrics,
             ArrowPayload {
                 schema_id: format!("histogram-{batch_id}"),
                 r#type: ArrowPayloadType::HistogramDataPoints as i32,
@@ -1238,31 +1179,7 @@ fn delta_histogram_arrow_batch(
 }
 
 fn gauge_arrow_batch(batch_id: i64, reserved_attr: bool) -> BatchArrowRecords {
-    let resource = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let scope = StructArray::from(vec![(
-        Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
-        Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-    )]);
-    let metrics = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::ID,
-            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
-        ),
-        (arrow_consts::RESOURCE, Arc::new(resource) as ArrayRef),
-        (arrow_consts::SCOPE, Arc::new(scope) as ArrayRef),
-        (
-            arrow_consts::METRIC_TYPE,
-            Arc::new(UInt8Array::from(vec![ArrowMetricType::Gauge as u8])) as ArrayRef,
-        ),
-        (
-            arrow_consts::NAME,
-            Arc::new(StringArray::from(vec!["otel.arrow.gauge"])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
+    let metrics = arrow_metrics_payload(batch_id, ArrowMetricType::Gauge, "otel.arrow.gauge", None);
     let data_points = ArrowRecordBatch::try_from_iter(vec![
         (
             arrow_consts::ID,
@@ -1291,11 +1208,7 @@ fn gauge_arrow_batch(batch_id: i64, reserved_attr: bool) -> BatchArrowRecords {
     ])
     .unwrap();
     let mut arrow_payloads = vec![
-        ArrowPayload {
-            schema_id: format!("metrics-{batch_id}"),
-            r#type: ArrowPayloadType::UnivariateMetrics as i32,
-            record: serialize_arrow_record_batch(&metrics),
-        },
+        metrics,
         ArrowPayload {
             schema_id: format!("number-{batch_id}"),
             r#type: ArrowPayloadType::NumberDataPoints as i32,
@@ -1332,6 +1245,47 @@ fn gauge_arrow_batch(batch_id: i64, reserved_attr: bool) -> BatchArrowRecords {
         batch_id,
         arrow_payloads,
         headers: vec![],
+    }
+}
+
+fn arrow_metrics_payload(
+    batch_id: i64,
+    metric_type: ArrowMetricType,
+    name: &str,
+    temporality: Option<AggregationTemporality>,
+) -> ArrowPayload {
+    let id_struct = || {
+        Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(arrow_consts::ID, DataType::UInt16, true)),
+            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
+        )])) as ArrayRef
+    };
+    let mut columns = vec![
+        (
+            arrow_consts::ID,
+            Arc::new(UInt16Array::from(vec![0_u16])) as ArrayRef,
+        ),
+        (arrow_consts::RESOURCE, id_struct()),
+        (arrow_consts::SCOPE, id_struct()),
+        (
+            arrow_consts::METRIC_TYPE,
+            Arc::new(UInt8Array::from(vec![metric_type as u8])) as ArrayRef,
+        ),
+        (
+            arrow_consts::NAME,
+            Arc::new(StringArray::from(vec![name])) as ArrayRef,
+        ),
+    ];
+    if let Some(temporality) = temporality {
+        columns.push((
+            arrow_consts::AGGREGATION_TEMPORALITY,
+            Arc::new(Int32Array::from(vec![temporality as i32])) as ArrayRef,
+        ));
+    }
+    ArrowPayload {
+        schema_id: format!("metrics-{batch_id}"),
+        r#type: ArrowPayloadType::UnivariateMetrics as i32,
+        record: serialize_arrow_record_batch(&ArrowRecordBatch::try_from_iter(columns).unwrap()),
     }
 }
 
@@ -1422,103 +1376,6 @@ pub async fn test_otel_arrow_delta_histogram(store_type: StorageType) {
     assert_eq!(ArrowStatusCode::Ok as i32, after_collision.status_code);
     assert!(after_collision.status_message.is_empty());
     let _ = server.shutdown().await;
-}
-
-pub async fn test_otel_arrow_exemplars_without_metric_engine(store_type: StorageType) {
-    use datatypes::arrow::array::BinaryArray;
-    use otel_arrow_rust::Consumer;
-    use otel_arrow_rust::proto::opentelemetry::metrics::v1::metric;
-
-    let (_instance, server) = setup_grpc_server(
-        store_type,
-        "test_otel_arrow_exemplars_without_metric_engine",
-    )
-    .await;
-    let addr = server.bind_addr().unwrap().to_string();
-    let db = Database::new_with_dbname(
-        format!("{DEFAULT_CATALOG_NAME}-{DEFAULT_SCHEMA_NAME}"),
-        Client::with_urls(vec![addr.clone()]),
-    );
-    let mut client = ArrowMetricsServiceClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap();
-    let mut batch = gauge_arrow_batch(20, false);
-    let exemplars = ArrowRecordBatch::try_from_iter(vec![
-        (
-            arrow_consts::PARENT_ID,
-            Arc::new(UInt32Array::from(vec![0_u32])) as ArrayRef,
-        ),
-        (
-            arrow_consts::TIME_UNIX_NANO,
-            Arc::new(TimestampNanosecondArray::from(vec![2_000_000_000])) as ArrayRef,
-        ),
-        (
-            arrow_consts::DOUBLE_VALUE,
-            Arc::new(Float64Array::from(vec![0.5])) as ArrayRef,
-        ),
-        (
-            arrow_consts::SPAN_ID,
-            Arc::new(BinaryArray::from_vec(vec![&[1_u8; 8]])) as ArrayRef,
-        ),
-        (
-            arrow_consts::TRACE_ID,
-            Arc::new(BinaryArray::from_vec(vec![&[2_u8; 16]])) as ArrayRef,
-        ),
-    ])
-    .unwrap();
-    batch.arrow_payloads.push(ArrowPayload {
-        schema_id: "exemplars-20".into(),
-        r#type: ArrowPayloadType::NumberDpExemplars as i32,
-        record: serialize_arrow_record_batch(&exemplars),
-    });
-    let decoded = Consumer::default()
-        .consume_metrics_batches(&mut batch.clone())
-        .unwrap();
-    let Some(metric::Data::Gauge(gauge)) =
-        &decoded.resource_metrics[0].scope_metrics[0].metrics[0].data
-    else {
-        panic!("expected a gauge")
-    };
-    assert_eq!(gauge.data_points[0].exemplars.len(), 1);
-
-    let request = Request::new(futures::stream::iter([
-        batch,
-        delta_histogram_arrow_batch(21, &[(3, &[1, 2], &[1.0])]),
-    ]));
-    let mut response = client.arrow_metrics(request).await.unwrap().into_inner();
-    for batch_id in [20, 21] {
-        let status = response.message().await.unwrap().unwrap();
-        assert_eq!(status.batch_id, batch_id);
-        assert_eq!(status.status_code, ArrowStatusCode::Ok as i32);
-        assert!(status.status_message.is_empty());
-    }
-    assert!(response.message().await.unwrap().is_none());
-    for (sql, count) in [
-        ("SELECT COUNT(*) AS c FROM otel_arrow_gauge", 1),
-        (
-            "SELECT COUNT(*) AS c FROM otel_arrow_delta_histogram_bucket",
-            2,
-        ),
-        (
-            &format!(
-                "SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"
-            ),
-            0,
-        ),
-    ] {
-        let OutputData::Stream(stream) = db.sql(sql).await.unwrap().data else {
-            panic!("expected a stream")
-        };
-        assert_eq!(
-            RecordBatches::try_collect(stream)
-                .await
-                .unwrap()
-                .pretty_print()
-                .unwrap(),
-            format!("+---+\n| c |\n+---+\n| {count} |\n+---+"),
-        );
-    }
-    server.shutdown().await.unwrap();
 }
 
 pub async fn test_otel_arrow_exponential_histogram(store_type: StorageType) {
@@ -2913,6 +2770,8 @@ pub async fn test_grpc_memory_limit(store_type: StorageType) {
 #[apply(both_deployment_cases)]
 async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     use datatypes::arrow::array::BinaryArray;
+    use otel_arrow_rust::Consumer;
+    use otel_arrow_rust::proto::opentelemetry::metrics::v1::metric;
     use servers::query_handler::sql::SqlQueryHandler;
     use session::context::QueryContext;
 
@@ -2952,26 +2811,47 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
         r#type: ArrowPayloadType::NumberDpExemplars as i32,
         record: serialize_arrow_record_batch(&exemplars),
     });
-    let mut response = client
-        .arrow_metrics(Request::new(futures::stream::iter([batch])))
-        .await
-        .unwrap()
-        .into_inner();
-    let status = response.message().await.unwrap().unwrap();
-    assert_eq!(status.status_code, ArrowStatusCode::Ok as i32);
-    assert!(status.status_message.is_empty());
+    // Guards against the exemplars being dropped by the decoder rather than by ingestion.
+    let decoded = Consumer::default()
+        .consume_metrics_batches(&mut batch.clone())
+        .unwrap();
+    let Some(metric::Data::Gauge(gauge)) =
+        &decoded.resource_metrics[0].scope_metrics[0].metrics[0].data
+    else {
+        panic!("expected a gauge")
+    };
+    assert_eq!(gauge.data_points[0].exemplars.len(), 1);
+
+    let request = Request::new(futures::stream::iter([
+        batch,
+        delta_histogram_arrow_batch(2, &[(3, &[1, 2], &[1.0])]),
+    ]));
+    let mut response = client.arrow_metrics(request).await.unwrap().into_inner();
+    for batch_id in [1, 2] {
+        let status = response.message().await.unwrap().unwrap();
+        assert_eq!(status.batch_id, batch_id);
+        assert_eq!(status.status_code, ArrowStatusCode::Ok as i32);
+        assert!(status.status_message.is_empty());
+    }
     assert!(response.message().await.unwrap().is_none());
     // Arrow currently selects ordinary-engine ingestion; only exemplars are skipped.
-    let output = frontend
-        .do_query("SELECT COUNT(*) FROM otel_arrow_gauge", QueryContext::arc())
-        .await
-        .remove(0)
-        .unwrap();
-    common_test_util::recordbatch::check_output_stream(
-        output.data,
-        "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
-    )
-    .await;
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM otel_arrow_gauge",
+            "+----------+\n| count(*) |\n+----------+\n| 1        |\n+----------+",
+        ),
+        (
+            "SELECT COUNT(*) FROM otel_arrow_delta_histogram_bucket",
+            "+----------+\n| count(*) |\n+----------+\n| 2        |\n+----------+",
+        ),
+    ] {
+        let output = frontend
+            .do_query(sql, QueryContext::arc())
+            .await
+            .remove(0)
+            .unwrap();
+        common_test_util::recordbatch::check_output_stream(output.data, expected).await;
+    }
     assert!(
         frontend
             .catalog_manager()
