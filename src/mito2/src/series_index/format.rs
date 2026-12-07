@@ -15,6 +15,7 @@
 //! Reader and writer interfaces for native series and samples files.
 
 use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
@@ -126,9 +127,141 @@ pub(crate) enum PutSequence {
     PerRow(ScalarBuffer<u64>),
 }
 
+/// One ordered range of timestamps decoded from a regular sample block.
+#[derive(Clone, Copy)]
+pub(crate) struct RegularTimestamps {
+    first: i64,
+    step: u64,
+    rows: usize,
+}
+
+impl RegularTimestamps {
+    pub(crate) fn new(first: i64, step: u64, rows: usize) -> Option<Self> {
+        let offset = i128::from(step).checked_mul(rows.checked_sub(1)? as i128)?;
+        let last = i128::from(first).checked_add(offset)?;
+        i64::try_from(last).ok()?;
+        Some(Self { first, step, rows })
+    }
+
+    pub(crate) fn timestamp(self, index: usize) -> i64 {
+        debug_assert!(index < self.rows);
+        self.first
+            .wrapping_add(self.step.wrapping_mul(index as u64) as i64)
+    }
+
+    fn below(self, bound: i64) -> usize {
+        if bound <= self.first {
+            0
+        } else if bound > self.timestamp(self.rows - 1) {
+            self.rows
+        } else {
+            // The first/last checks establish a positive step and an unsigned distance.
+            (bound.wrapping_sub(self.first) as u64).div_ceil(self.step) as usize
+        }
+    }
+
+    pub(crate) fn strictly_increasing(self) -> bool {
+        self.rows <= 1 || self.step != 0
+    }
+
+    pub(crate) fn iter(self, range: Range<usize>) -> impl ExactSizeIterator<Item = i64> {
+        debug_assert!(range.end <= self.rows && range.start <= range.end);
+        let step = self.step as i64;
+        let mut previous = self
+            .first
+            .wrapping_add(step.wrapping_mul(range.start as i64))
+            .wrapping_sub(step);
+        range.map(move |_| {
+            previous = previous.wrapping_add(step);
+            previous
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum SampleTimestamps {
+    Explicit(ScalarBuffer<i64>),
+    Regular(RegularTimestamps),
+}
+
+impl SampleTimestamps {
+    pub(crate) fn view(&self) -> SampleTimeView<'_> {
+        match self {
+            Self::Explicit(time) => SampleTimeView::Explicit(time),
+            Self::Regular(time) => SampleTimeView::Regular(*time),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.view().len()
+    }
+
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        match self {
+            Self::Explicit(time) => time.inner().capacity(),
+            Self::Regular(_) => 0,
+        }
+    }
+
+    /// The raw reader clips out empty blocks before it slices a timestamp run.
+    pub(crate) fn slice(self, selected: Range<usize>) -> Self {
+        match self {
+            Self::Explicit(time) => Self::Explicit(time.slice(selected.start, selected.len())),
+            Self::Regular(time) => Self::Regular(RegularTimestamps {
+                first: time.timestamp(selected.start),
+                step: time.step,
+                rows: selected.len(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SampleTimeView<'a> {
+    Explicit(&'a [i64]),
+    Regular(RegularTimestamps),
+}
+
+impl SampleTimeView<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Explicit(time) => time.len(),
+            Self::Regular(time) => time.rows,
+        }
+    }
+
+    pub(crate) fn timestamp(self, index: usize) -> i64 {
+        match self {
+            Self::Explicit(time) => time[index],
+            Self::Regular(time) => time.timestamp(index),
+        }
+    }
+
+    pub(crate) fn below(self, bound: i64) -> usize {
+        match self {
+            Self::Explicit(time) => time.partition_point(|&timestamp| timestamp < bound),
+            Self::Regular(time) => time.below(bound),
+        }
+    }
+
+    pub(crate) fn strictly_increasing(self, range: Range<usize>) -> bool {
+        match self {
+            Self::Explicit(time) => time[range].windows(2).all(|pair| pair[0] < pair[1]),
+            Self::Regular(time) => range.len() <= 1 || time.strictly_increasing(),
+        }
+    }
+
+    pub(crate) fn append(self, range: Range<usize>, output: &mut Vec<i64>) {
+        match self {
+            Self::Explicit(time) => output.extend_from_slice(&time[range]),
+            Self::Regular(time) => output.extend(time.iter(range)),
+        }
+    }
+}
+
 /// Strictly increasing millisecond timestamps and non-null Float64 Put values.
 pub(crate) struct FloatPutBlock {
-    pub(crate) time: ScalarBuffer<i64>,
+    pub(crate) time: SampleTimestamps,
     pub(crate) values: ScalarBuffer<f64>,
     pub(crate) sequence: PutSequence,
 }

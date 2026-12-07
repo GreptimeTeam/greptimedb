@@ -837,10 +837,13 @@ async fn float_put_matches_generic_float_reads(
     let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
         panic!("expected a float Put block");
     };
-    let actual = block
+    let mut timestamps = Vec::new();
+    block
         .time
-        .iter()
-        .copied()
+        .view()
+        .append(0..block.time.len(), &mut timestamps);
+    let actual = timestamps
+        .into_iter()
         .zip(block.values.iter().map(|value| value.to_bits()))
         .collect::<Vec<_>>();
     let expected = collect_rows(&generic);
