@@ -113,7 +113,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Insert the MitoRegion into the RegionMap.
         self.register_region(region);
         if let Some(state) = &self.series_index_task_state {
-            state.wake();
+            state.wake(region_id);
         }
 
         Ok(0)

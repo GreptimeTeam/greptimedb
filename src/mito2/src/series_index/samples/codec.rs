@@ -258,6 +258,29 @@ pub(super) fn decode_xor(bytes: &[u8], rows: usize, nulls: usize) -> Result<Vec<
     c.end()?;
     Ok(out)
 }
+/// Decodes the existing XOR body for a value block with no nulls.
+pub(super) fn decode_nonnull_float(bytes: &[u8], rows: usize) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid samples value count",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    require(cursor.u8()? == 0, "invalid null-free sample validity")?;
+    let mut value = cursor.u64()?;
+    require(
+        rows - 1 <= cursor.remaining(),
+        "sample float count exceeds bytes",
+    )?;
+    let mut values = Vec::with_capacity(rows);
+    values.push(f64::from_bits(value));
+    for _ in 1..rows {
+        value ^= cursor.varint()?;
+        values.push(f64::from_bits(value));
+    }
+    cursor.end()?;
+    Ok(values)
+}
+
 #[cfg(test)]
 pub(super) fn encode_operations(values: &[u8]) -> (u16, Vec<u8>) {
     let mut out = Vec::new();

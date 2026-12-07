@@ -137,11 +137,11 @@
 //! owns the write lock, drops it, and *then* fires the receipt — the hook must
 //! never run under the lock. [`ManifestContext::update_manifest`] is the common
 //! case: it acquires the lock, delegates to `update_locked`, and fires the
-//! receipt in one go. The role-state backfill and the table-compaction publication
-//! call `update_locked` directly under their own held guard; a replay of pending
-//! tails makes the same write without the Leader lease check, the end of
-//! staging builds its receipt in `commit_staged_locked`, and the edit of a catchup
-//! builds its receipt in [`ManifestContext::commit_catchup_locked`].
+//! receipt in one go. The role-state backfill calls `update_locked` directly
+//! under its own held guard; a replay of pending tails makes the same write
+//! without the Leader lease check, the end of staging builds its receipt in
+//! `commit_staged_locked`, and the edit of a catchup builds its receipt in
+//! [`ManifestContext::commit_catchup_locked`].
 //!
 //! Non-logical writes (GC, staging bookkeeping) call the manager's own methods
 //! directly and intentionally do not fire the hook.
@@ -168,20 +168,18 @@
 //! [`ManifestContext::update_manifest`]: crate::region::ManifestContext::update_manifest
 //! [`ManifestContext::commit_catchup_locked`]: crate::region::ManifestContext::commit_catchup_locked
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parquet::file::metadata::ParquetMetaData;
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::RegionId;
 
-use crate::access_layer::{AccessLayer, AccessLayerRef};
+use crate::access_layer::AccessLayerRef;
 use crate::error::Result;
 use crate::manifest::action::{RegionMetaActionList, RemovedFile};
-use crate::sst::file::{FileMeta, RegionFileId};
+use crate::sst::file::FileMeta;
 use crate::sst::parquet::SstInfo;
 
 /// A deferred [`RegionHook::on_manifest_updated`] notification produced by a
@@ -287,13 +285,6 @@ pub struct SstFileInfo<'a> {
     pub file_meta: &'a FileMeta,
 }
 
-/// Externally produced SST with its verified footer. Index-builder statistics
-/// are deliberately absent: they cannot be reconstructed from FileMeta.
-pub struct VerifiedSstFileInfo<'a> {
-    pub file_meta: &'a FileMeta,
-    pub footer: &'a Arc<ParquetMetaData>,
-}
-
 /// Hook for observing region mutations in mito2.
 ///
 /// Implementations can be registered via the `Plugins` system:
@@ -322,36 +313,6 @@ pub trait RegionHook: Send + Sync + Debug {
         region_id: RegionId,
         region_metadata: &RegionMetadataRef,
         files: &[SstFileInfo<'_>],
-    ) {
-        let _ = (region_id, region_metadata, files);
-    }
-
-    /// Queries durable file protections immediately before deletion. Implementations
-    /// must include pending uploads, inputs and undecided outputs, and fail on
-    /// unavailable/uncertain state. File identities are scoped by the access layer's
-    /// storage, table directory and PathType; protection covers all index generations.
-    /// GC rechecks the manifest after this await. This is not `on_region_gc`, which
-    /// is too late to protect anything. Calls must not retain a manifest lock.
-    async fn protected_sst_files(
-        &self,
-        access: &AccessLayer,
-        files: &[RegionFileId],
-    ) -> Result<HashSet<RegionFileId>> {
-        let _ = (access, files);
-        Ok(HashSet::new())
-    }
-
-    /// Called for verified table-compaction outputs before manifest publication.
-    /// Unlike `on_sst_files_written`, this carries actual remote footers without
-    /// fabricating unavailable index-builder statistics. Retries may repeat it;
-    /// no manifest lock is held and implementations must be idempotent. Publication
-    /// may still fail after this callback; it is not a publication acknowledgement.
-    /// Use `on_manifest_updated` to observe a successful manifest commit.
-    async fn on_sst_files_verified(
-        &self,
-        region_id: RegionId,
-        region_metadata: &RegionMetadataRef,
-        files: &[VerifiedSstFileInfo<'_>],
     ) {
         let _ = (region_id, region_metadata, files);
     }

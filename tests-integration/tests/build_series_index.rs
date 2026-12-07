@@ -55,7 +55,6 @@ async fn exercise_admin(frontend: &Arc<Instance>) {
     "#,
     )
     .await;
-    // The default build threshold is four SSTs per window.
     for timestamp in [1000, 2000, 3000, 4000] {
         execute_sql(
             frontend,
