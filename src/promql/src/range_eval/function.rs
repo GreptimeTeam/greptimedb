@@ -17,7 +17,9 @@
 
 use crate::functions::{EdgeKind, count_edges, extremum, instant_delta, kahan_inc};
 use crate::go_sort;
-use crate::range_eval::{BatchKernel, FloatWindow, FloatWindows, RangeModifier, WindowKernel};
+use crate::range_eval::{
+    BatchKernel, CounterReset, FloatWindow, FloatWindows, RangeModifier, WindowKernel,
+};
 
 /// A PromQL range-vector function over float and native histogram samples.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -151,7 +153,7 @@ impl RangeFunction {
 
     /// Whether the evaluator has to index counter resets for this function. Must hold for
     /// exactly the kernels that read [`FloatWindow::counter_resets`] or
-    /// [`FloatWindows::resets_of`]; otherwise they see no resets and silently skip corrections.
+    /// [`FloatWindows::resets`]; otherwise they see no resets and silently skip corrections.
     pub(crate) fn indexes_counter_resets(self) -> bool {
         matches!(self, Self::Rate | Self::Increase)
     }
@@ -507,24 +509,47 @@ pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: boo
 ) {
     out.clear();
     out.reserve(batch.windows.len());
+    let mut reset_start = 0;
+    let mut reset_end = 0;
+    let index_resets = IS_COUNTER && !batch.resets.is_empty();
     for (index, span) in batch.windows.iter().enumerate() {
         let Some(samples_minus_one) = span.len().checked_sub(1).filter(|n| *n > 0) else {
             out.push(None);
             continue;
         };
         let (start, last) = (span.start, span.end - 1);
+        // A reset contributes only when its predecessor is still in the window.
+        let resets = if index_resets {
+            let first = batch.base + start as u64;
+            let last = batch.base + last as u64;
+            reset_start += reset_count_through(&batch.resets[reset_start..], first);
+            reset_end = reset_end.max(reset_start);
+            reset_end += reset_count_through(&batch.resets[reset_end..], last);
+            &batch.resets[reset_start..reset_end]
+        } else {
+            &[]
+        };
         out.push(extrapolated_rate_of(
             (batch.timestamps[start], batch.timestamps[last]),
             (batch.values[start], batch.values[last]),
             samples_minus_one,
-            batch
-                .resets_of(index)
-                .iter()
-                .map(|reset| reset.previous_value),
+            resets.iter().map(|reset| reset.previous_value),
             batch.eval_ts[index],
             batch.range_ms,
             (IS_COUNTER, IS_RATE),
         ));
+    }
+}
+
+/// Advances a reset cursor by one when the next window only crosses that reset.
+fn reset_count_through(resets: &[CounterReset], position: u64) -> usize {
+    match resets {
+        [] => 0,
+        [first, ..] if first.position > position => 0,
+        [_, second, rest @ ..] if second.position <= position => {
+            2 + rest.partition_point(|reset| reset.position <= position)
+        }
+        _ => 1,
     }
 }
 
