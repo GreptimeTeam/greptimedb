@@ -239,6 +239,32 @@ impl SeriesLabels {
         self.name.as_deref()
     }
 
+    /// Returns the bytes of the metric name and ordinary label strings.
+    pub fn logical_byte_size(&self) -> usize {
+        let name_bytes = self.name().map_or(0, str::len);
+        match &self.tags {
+            LabelStorage::Owned(tags) => tags.iter().fold(name_bytes, |bytes, tag| {
+                bytes
+                    .saturating_add(tag.name.len())
+                    .saturating_add(tag.value.len())
+            }),
+            LabelStorage::Batch(labels) => {
+                labels
+                    .batch
+                    .columns
+                    .iter()
+                    .fold(name_bytes, |bytes, (name, column)| {
+                        labels
+                            .batch
+                            .value(*column, labels.row)
+                            .map_or(bytes, |value| {
+                                bytes.saturating_add(name.len()).saturating_add(value.len())
+                            })
+                    })
+            }
+        }
+    }
+
     /// Returns ordinary labels sorted by name.
     pub fn tags(&self) -> &[Label] {
         match &self.tags {

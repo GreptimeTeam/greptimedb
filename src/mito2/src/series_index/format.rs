@@ -20,9 +20,10 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use datatypes::arrow::buffer::ScalarBuffer;
 use datatypes::arrow::datatypes::{Field, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::consts::ReservedColumnId;
 
@@ -119,6 +120,22 @@ impl std::ops::Deref for SamplesBatch {
     }
 }
 
+/// Millisecond timestamps and non-null Float64 values with one sequence shared by all Put rows.
+pub(crate) struct ScalarPutBlock {
+    pub(crate) time: ScalarBuffer<i64>,
+    pub(crate) values: ScalarBuffer<f64>,
+    pub(crate) sequence: u64,
+}
+
+/// Arrow batches or a scalar Put block for one exact series key.
+pub(crate) enum MergeSamples {
+    Batch(SamplesBatch),
+    ScalarPut {
+        key: ExactSeriesKey,
+        block: ScalarPutBlock,
+    },
+}
+
 pub(crate) trait SamplesFormatReader: Send + Sync {
     fn supports_page_batches(&self) -> bool {
         false
@@ -127,6 +144,15 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
+
+    /// Allows scalar output when `allow_scalar_put` is set. By default, wraps `read()` as `Batch`.
+    fn read_for_merge(
+        &self,
+        request: SamplesReadRequest,
+        _allow_scalar_put: bool,
+    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        Ok(Box::pin(self.read(request)?.map_ok(MergeSamples::Batch)))
+    }
 }
 
 /// Reads a column ID from an artifact schema field.

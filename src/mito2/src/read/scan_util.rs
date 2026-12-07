@@ -545,7 +545,7 @@ impl fmt::Debug for ScanMetricsSet {
         }
 
         // Write dedup metrics if not empty
-        if !dedup_metrics.dedup_cost.is_zero() {
+        if !dedup_metrics.is_empty() {
             write!(f, ", \"dedup_metrics\":{:?}", dedup_metrics)?;
         }
 
