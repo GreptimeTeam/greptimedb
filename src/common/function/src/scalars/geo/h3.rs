@@ -1477,7 +1477,79 @@ fn cells_from_value(v: ScalarValue) -> datafusion_common::Result<Vec<CellIndex>>
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::{ArrayRef, Int64Array, UInt64Array};
+
     use super::*;
+
+    fn invoke(function: &dyn Function, args: Vec<ArrayRef>) -> datafusion_common::Result<ArrayRef> {
+        let number_rows = args[0].len();
+        function
+            .invoke_with_args(ScalarFunctionArgs {
+                args: args.into_iter().map(ColumnarValue::Array).collect(),
+                arg_fields: vec![],
+                number_rows,
+                return_field: Arc::new(Field::new("x", function.return_type(&[])?, true)),
+                config_options: Arc::new(Default::default()),
+            })?
+            .into_array(number_rows)
+    }
+
+    fn test_cells(rows: usize) -> (CellIndex, ArrayRef) {
+        let cell = LatLng::new(37.76938, -122.3889)
+            .unwrap()
+            .to_cell(Resolution::Eight);
+        (
+            cell,
+            Arc::new(UInt64Array::from(vec![u64::from(cell); rows])),
+        )
+    }
+
+    #[test]
+    fn test_h3_null_k_or_pos_gives_null_row() {
+        let (cell, cells) = test_cells(2);
+
+        // A NULL `k` gives a NULL row, like a NULL cell does, and keeps the other rows.
+        let ks: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
+        let grid_disk = H3GridDisk::default();
+        let grid_disk_distances = H3GridDiskDistances::default();
+        for function in [&grid_disk as &dyn Function, &grid_disk_distances] {
+            let result = invoke(function, vec![cells.clone(), ks.clone()]).unwrap();
+            let result = result.as_list::<i32>();
+            assert_eq!(2, result.len(), "{function}");
+            assert_eq!(cell.grid_disk::<Vec<_>>(1).len(), result.value(0).len());
+            assert!(result.is_null(1), "{function}");
+        }
+
+        let positions: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), None]));
+        let resolutions: ArrayRef = Arc::new(Int64Array::from(vec![10, 10]));
+        let result = invoke(
+            &H3ChildPosToCell::default(),
+            vec![positions, cells, resolutions],
+        )
+        .unwrap();
+        let result = result.as_primitive::<UInt64Type>();
+        assert_eq!(2, result.len());
+        assert!(result.is_valid(0));
+        assert!(result.is_null(1));
+    }
+
+    #[test]
+    fn test_h3_k_above_u32_is_out_of_range() {
+        let (_, cells) = test_cells(1);
+        let above_u32 = u64::from(u32::MAX) + 2;
+        let signed_k: ArrayRef = Arc::new(Int64Array::from(vec![above_u32 as i64]));
+        let unsigned_k: ArrayRef = Arc::new(UInt64Array::from(vec![above_u32]));
+        for k in [signed_k, unsigned_k] {
+            // Casting to u32 would turn this `k` into 1.
+            let error = invoke(&H3GridDisk::default(), vec![cells.clone(), k]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Argument was outside of acceptable range"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn test_h3_euclidean_distance() {
