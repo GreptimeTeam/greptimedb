@@ -39,7 +39,6 @@ use datafusion_optimizer::rewrite_set_comparison::RewriteSetComparison;
 use datafusion_optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
 use promql::extension_plan::{FusedSeries, SeriesDivide};
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
@@ -529,9 +528,7 @@ impl PlanRewriter {
     /// `plan` must be the root of the tree that is about to be rewritten, otherwise
     /// [`PlanRewriter::should_expand`] may skip a check it has to perform.
     fn new(plan: &LogicalPlan) -> Self {
-        let whole_plan_encodable = DFLogicalSubstraitConvertor
-            .encode(plan, DefaultSerializer)
-            .is_ok();
+        let whole_plan_encodable = DefaultSerializer::encoder().check_encodable(plan).is_ok();
         Self {
             whole_plan_encodable,
             ..Default::default()
@@ -561,13 +558,11 @@ impl PlanRewriter {
         // Substrait encoding recurses from the root to the leaves, so a root that encodes
         // proves that every node below it encodes as well. `plan` here always comes from
         // `self.stack`, which holds untouched sub-trees of that root, so one check on the
-        // root covers the whole descent. Each check builds a fresh `SessionState`, which
-        // is the dominant cost on deep PromQL plans.
+        // root covers the whole descent.
         // When the root does not encode, the plan holds at least one node that has to stay
         // on the frontend and only the per-node check locates it.
-        //
         if !self.whole_plan_encodable
-            && let Err(e) = DFLogicalSubstraitConvertor.encode(plan, DefaultSerializer)
+            && let Err(e) = DefaultSerializer::encoder().check_encodable(plan)
         {
             debug!(
                 "PlanRewriter: plan cannot be converted to substrait with error={e:?}, expanding now: {plan}"
