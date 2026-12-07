@@ -5534,11 +5534,20 @@ fn valid_values(chunk: &EvaluatedChunk) -> usize {
         .series
         .fields
         .iter()
-        .map(|field| {
-            field
+        .flat_map(Samples::segments)
+        .map(|segment| match segment.dense() {
+            Some(DenseSamplesRef::Float(values)) => values.len() - values.null_count(),
+            Some(DenseSamplesRef::Histogram(histograms)) => {
+                histograms.len() - histograms.indices().null_count()
+            }
+            Some(DenseSamplesRef::Mixed(mixed)) => {
+                mixed.len() - mixed.floats().null_count() + mixed.len()
+                    - mixed.histograms().indices().null_count()
+            }
+            None => segment
                 .iter()
                 .filter(|sample| !matches!(sample, SampleRef::Missing))
-                .count()
+                .count(),
         })
         .sum()
 }
