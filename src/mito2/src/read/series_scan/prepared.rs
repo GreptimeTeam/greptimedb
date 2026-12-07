@@ -701,6 +701,7 @@ impl ColumnarPreparedSource {
                         last.convert_to(unit)?.value(),
                     ))
                 }))
+                .filter(|ties| reservation.try_grow(ties.retained_bytes()).is_ok())
                 .map(Arc::new)
             } else {
                 None
