@@ -588,6 +588,20 @@ pub fn extract_time_range_from_expr(
     extract_time_range(ts_col_name, ts_col_unit, expr, DateBinFilters::Derive)
 }
 
+/// Extracts a time range without deriving a range from `date_bin`/`date_trunc`.
+///
+/// The derived bucket range over-approximates the filter, so callers that route
+/// time-only expressions by whether their range is usable must keep these
+/// expressions out of that routing. Other shapes, including `OR`, retain the
+/// lenient extractor's range.
+pub fn extract_time_range_without_bucketing(
+    ts_col_name: &str,
+    ts_col_unit: TimeUnit,
+    expr: &Expr,
+) -> Option<TimestampRange> {
+    extract_time_range(ts_col_name, ts_col_unit, expr, DateBinFilters::Skip)
+}
+
 /// Whether a filter on a time-bucketing function of `ts` — `date_bin(stride, ts)`
 /// or `date_trunc(unit, ts)` — yields a range on `ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

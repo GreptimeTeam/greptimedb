@@ -50,7 +50,9 @@ use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
     TimeSeriesRowSelector,
 };
-use table::predicate::{Predicate, build_time_range_predicate};
+use table::predicate::{
+    Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -1221,13 +1223,15 @@ impl ScanInputBuilder {
                 _ => false,
             };
 
-            // Route only exprs the implication walker can actually use. `date_bin`
-            // and `date_trunc` are recognized by the legacy extractor but not by
-            // `implied_time_range_from_exprs`; putting them in `time_only_exprs`
-            // would make the walker return `None` and prevent it from stripping
-            // sibling plain time bounds. They stay in `filters` (the fingerprint).
+            // `date_bin`/`date_trunc` are recognized by the derive extractor but
+            // skipped by this one. They stay in `filters` (the fingerprint) because
+            // `implied_time_range_from_exprs` cannot use them, and putting them in
+            // `time_only_exprs` would make the walker return `None` and prevent it
+            // from stripping sibling plain time bounds. Other shapes, including
+            // `OR`, keep the previous `time_only_exprs` routing.
             if is_time_only
-                && implied_time_range_from_exprs(&time_index_name, ts_col_unit, &[expr]).is_some()
+                && extract_time_range_without_bucketing(&time_index_name, ts_col_unit, expr)
+                    .is_some()
             {
                 time_only_exprs.push(expr);
             } else {
