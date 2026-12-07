@@ -47,7 +47,7 @@ use crate::go_format::format_float_f;
 use crate::grid_series::{GridSeriesBuilder, external};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::histogram_string;
-use crate::map::{drop_empty_labels, validate_grid_series, validate_scalar};
+use crate::map::{rebuild_labels, validate_grid_series, validate_scalar};
 use crate::range_eval::quantile;
 
 /// Float aggregations without a parameter.
@@ -989,15 +989,17 @@ impl Grouping<'_> {
 
     /// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels.
     fn apply(self, input: &SeriesLabels) -> Result<SeriesLabels> {
-        let mut metric = input.clone();
         match self {
-            Self::By(labels) => metric.keep_only(labels),
-            Self::Without(labels) => {
-                metric.remove_all(labels);
-                metric.remove("__name__");
+            Self::By(labels) => {
+                let name = if labels.contains(&"__name__") {
+                    input.name().filter(|name| !name.is_empty()).map(Arc::from)
+                } else {
+                    None
+                };
+                rebuild_labels(input, name, |label| labels.contains(&label))
             }
+            Self::Without(labels) => rebuild_labels(input, None, |label| !labels.contains(&label)),
         }
-        drop_empty_labels(&metric)
     }
 }
 
