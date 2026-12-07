@@ -533,6 +533,83 @@ pub(crate) struct CounterReset {
     pub previous_value: f64,
 }
 
+/// Appends the resets in one run, including a reset across its leading chunk boundary.
+fn append_counter_resets_scalar(
+    position: u64,
+    mut previous: Option<f64>,
+    values: &[f64],
+    resets: &mut Vec<CounterReset>,
+) {
+    for (offset, &value) in values.iter().enumerate() {
+        if let Some(previous_value) = previous
+            && value < previous_value
+        {
+            resets.push(CounterReset {
+                position: position + offset as u64,
+                previous_value,
+            });
+        }
+        previous = Some(value);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn append_counter_resets_avx2(
+    position: u64,
+    previous: Option<f64>,
+    values: &[f64],
+    resets: &mut Vec<CounterReset>,
+) {
+    use std::arch::x86_64::{_CMP_LT_OQ, _mm256_cmp_pd, _mm256_loadu_pd, _mm256_movemask_pd};
+
+    if let Some(previous_value) = previous
+        && values[0] < previous_value
+    {
+        resets.push(CounterReset {
+            position,
+            previous_value,
+        });
+    }
+
+    let initial_resets = resets.len();
+    let mut chunks = values[1..].chunks_exact(4);
+    for (batch, current) in chunks.by_ref().enumerate() {
+        let start = batch * 4;
+        let previous = &values[start..start + 4];
+        // SAFETY: Each slice holds four floats. These loads accept unaligned addresses.
+        let mut mask = unsafe {
+            let previous = _mm256_loadu_pd(previous.as_ptr());
+            let current = _mm256_loadu_pd(current.as_ptr());
+            _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(current, previous)) as u32
+        };
+        while mask != 0 {
+            let offset = mask.trailing_zeros() as usize;
+            resets.push(CounterReset {
+                position: position + (start + offset + 1) as u64,
+                previous_value: previous[offset],
+            });
+            mask &= mask - 1;
+        }
+        // When most batches need to emit resets, the scalar loop avoids decoding masks.
+        if batch == 3 && resets.len() - initial_resets >= 3 {
+            let next = start + 5;
+            append_counter_resets_scalar(
+                position + next as u64,
+                Some(values[next - 1]),
+                &values[next..],
+                resets,
+            );
+            return;
+        }
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        let next = values.len() - tail.len();
+        append_counter_resets_scalar(position + next as u64, Some(values[next - 1]), tail, resets);
+    }
+}
+
 /// The resets inside the window over the absolute positions `[start, end)`.
 ///
 /// Left-open: a reset at `start` would add back a sample behind the window.
@@ -593,19 +670,17 @@ impl FieldSamples {
     fn push_bulk(&mut self, timestamps: &[i64], windows: Option<&[i64]>, values: &[f64]) {
         debug_assert_eq!(timestamps.len(), values.len());
         if self.index_resets {
-            let start = self.values.len();
-            let mut previous = self.values.last().copied();
-            for (offset, &value) in values.iter().enumerate() {
-                if let Some(previous_value) = previous
-                    && value < previous_value
-                {
-                    self.resets.push(CounterReset {
-                        position: self.base + (start + offset) as u64,
-                        previous_value,
-                    });
-                }
-                previous = Some(value);
+            let position = self.base + self.values.len() as u64;
+            let previous = self.values.last().copied();
+            #[cfg(target_arch = "x86_64")]
+            if values.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: Runtime feature detection verifies AVX2 support.
+                unsafe { append_counter_resets_avx2(position, previous, values, &mut self.resets) };
+            } else {
+                append_counter_resets_scalar(position, previous, values, &mut self.resets);
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            append_counter_resets_scalar(position, previous, values, &mut self.resets);
         }
         self.timestamps.extend_from_slice(timestamps);
         if let (Some(retained), Some(windows)) = (self.windows.as_mut(), windows) {

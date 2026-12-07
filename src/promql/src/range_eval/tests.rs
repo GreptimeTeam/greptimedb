@@ -2575,6 +2575,52 @@ fn retains_only_samples_later_windows_need() {
     }
 }
 
+#[test]
+fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
+    for len in [63, 64, 65, 66, 154, 611] {
+        let timestamps: Vec<_> = (0..len as i64).collect();
+        for (period, edges) in [(4, false), (113, false), (113, true)] {
+            let values: Vec<_> = (0..len)
+                .map(|i| match (edges, i % 23) {
+                    (true, 0) => f64::NAN,
+                    (true, 1) => f64::INFINITY,
+                    (true, 2) => -0.0,
+                    (true, 3) => f64::NEG_INFINITY,
+                    _ => (i % period) as f64,
+                })
+                .collect();
+            let mut scalar = FieldSamples::new(true);
+            let mut bulk = FieldSamples::new(true);
+            for field in [&mut scalar, &mut bulk] {
+                field.base = 700;
+                field.push(-1, None, 90.0);
+            }
+            for (&timestamp, &value) in timestamps.iter().zip(&values) {
+                scalar.push(timestamp, None, value);
+            }
+            for split in [0, 1, len / 2, len] {
+                let (earlier, later) = timestamps.split_at(split);
+                let (first, second) = values.split_at(split);
+                bulk.timestamps.truncate(1);
+                bulk.values.truncate(1);
+                bulk.resets.clear();
+                bulk.push_bulk(earlier, None, first);
+                bulk.push_bulk(later, None, second);
+                assert!(
+                    bulk.resets
+                        .iter()
+                        .map(|r| (r.position, r.previous_value.to_bits()))
+                        .eq(scalar
+                            .resets
+                            .iter()
+                            .map(|r| (r.position, r.previous_value.to_bits()))),
+                    "len={len}, period={period}, edges={edges}, split={split}"
+                );
+            }
+        }
+    }
+}
+
 /// Resets are released with the samples they reach back to.
 #[test]
 fn reset_index_is_released_with_the_samples_it_reaches_back_to() {
