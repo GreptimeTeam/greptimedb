@@ -981,26 +981,9 @@ impl BatchingEngine {
         let task = self.runtime.read().await.tasks.get(&flow_id).cloned();
         let task = task.with_context(|| FlowNotFoundSnafu { id: flow_id })?;
 
-        let time_window_size = task
-            .config
-            .time_window_expr
-            .as_ref()
-            .and_then(|expr| *expr.time_window_size());
-
-        let cur_dirty_window_cnt = time_window_size.map(|time_window_size| {
-            task.state
-                .read()
-                .unwrap()
-                .dirty_time_windows
-                .effective_count(&time_window_size)
-        });
-
+        let window_cnt = task.flush_window_cnt()?;
         let res = task
-            .execute_once_serialized(
-                &self.query_engine,
-                &self.frontend_client,
-                cur_dirty_window_cnt,
-            )
+            .execute_once_serialized(&self.query_engine, &self.frontend_client, window_cnt)
             .await?;
 
         let affected_rows = res.map(|(r, _)| r).unwrap_or_default();

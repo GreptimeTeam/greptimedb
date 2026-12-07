@@ -1201,7 +1201,7 @@ mod test {
 
     #[test]
     fn test_short_calendar_window_gets_flush_budget() {
-        // A dirty February window against a 30-day probed window size.
+        // A dirty February window spent in 30-day windows.
         let window_size = chrono::Duration::days(30);
         let february = (
             Timestamp::new_second(1706745600),
