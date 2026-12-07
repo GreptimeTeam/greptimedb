@@ -349,9 +349,8 @@ fn prepare_narthex_copy(
     region: &MitoRegionRef,
     source: &FileMeta,
 ) -> Result<(FileMeta, Vec<FileDescriptor>)> {
-    use crate::series_index::columnar::{invalid, require};
+    use crate::series_index::columnar::invalid;
 
-    require(source.valid_inventory(), "invalid Narthex copy inventory")?;
     let layer = region.access_layer();
     let source_objects = source
         .narthex_objects(&layer.build_region_dir(source.region_id))

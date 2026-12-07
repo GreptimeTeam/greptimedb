@@ -55,7 +55,7 @@ pub(crate) struct ColumnarWriter {
     time_range: crate::sst::file::FileTimeRange,
     parts: Vec<Part>,
     outputs: Outputs,
-    tags: Vec<(u32, String)>,
+    tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
     last_key: Vec<u8>,
@@ -79,9 +79,10 @@ impl ColumnarWriter {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         file: &FileMeta,
-        prefix: String,
+        region_dir: &str,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
+        let prefix = crate::sst::location::narthex_file_dir(region_dir, file.file_id);
         require(
             prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
             "invalid narthex series prefix",
@@ -452,7 +453,7 @@ impl FormatWriter for ColumnarWriter {
 
 fn encode_block(
     rows: Vec<Row>,
-    tags: &[(u32, String)],
+    tags: &[(u32, std::sync::Arc<str>)],
     options: &ColumnarSeriesFormat,
 ) -> Result<(Block, Vec<Vec<u8>>)> {
     let first = rows

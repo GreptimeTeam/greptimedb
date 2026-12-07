@@ -1367,9 +1367,6 @@ async fn preload_narthex_descriptor(
     let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
         return Ok(false);
     };
-    if !file.meta_ref().valid_inventory() {
-        return Ok(false);
-    }
     let series = matches!(&file.meta_ref().format, FileFormat::NarthexSeriesIndex(_));
     let source = if let Some(store) = local_store {
         store.clone()
@@ -1380,13 +1377,13 @@ async fn preload_narthex_descriptor(
             |kind| disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind));
         let resident = match &file.meta_ref().format {
             FileFormat::NarthexSamples(meta) => {
-                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(Some(part as u32))))
+                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(part as u32)))
             }
             FileFormat::NarthexSeriesIndex(meta) => meta
                 .parts
                 .len()
                 .checked_sub(1)
-                .is_some_and(|part| is_resident(FileType::Series(Some(part as u32)))),
+                .is_some_and(|part| is_resident(FileType::Series(part as u32))),
             FileFormat::Parquet => false,
         };
         if !resident {

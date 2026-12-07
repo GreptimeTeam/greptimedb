@@ -187,11 +187,11 @@ impl IndexResultCache {
             &self.series_block_metrics,
             |columns: &DecodedProjection| {
                 // The block can outlive separately cached entries for these columns.
-                columns.capacity() * size_of::<(String, Arc<Decoded>)>()
+                columns.capacity() * size_of::<(Arc<str>, Arc<Decoded>)>()
                     + columns
                         .iter()
                         .map(|(name, column)| {
-                            name.capacity() + column.retained_size() + 2 * size_of::<usize>()
+                            name.len() + column.retained_size() + 2 * size_of::<usize>()
                         })
                         .sum::<usize>()
             },

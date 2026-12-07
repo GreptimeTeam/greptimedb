@@ -16,6 +16,7 @@
 
 use std::io::{self, BufReader, Read};
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use snafu::ResultExt;
@@ -28,7 +29,7 @@ use crate::error::{JoinSnafu, OpenDalSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
 use crate::sst::file::FileTimeRange;
 
-pub(super) const IO_CHUNK: u64 = 256 * 1024;
+pub(crate) const IO_CHUNK: u64 = 256 * 1024;
 const TARGET: usize = 1024 * 1024;
 const HEADER: u64 = 32;
 
@@ -65,10 +66,10 @@ fn header(count: usize, compression: Compression, stored: u64, decoded: u64) -> 
     out
 }
 
-pub(super) async fn write_mapping(
+pub(crate) async fn write_mapping(
     outputs: &mut Outputs,
     position: &mut u64,
-    mut tags: &[(u32, String)],
+    mut tags: &[(u32, Arc<str>)],
     level: i32,
 ) -> Result<()> {
     while !tags.is_empty() {
@@ -137,7 +138,7 @@ pub(super) async fn write_mapping(
     Ok(())
 }
 
-pub(super) async fn write_descriptor(
+pub(crate) async fn write_descriptor(
     outputs: &mut Outputs,
     position: &mut u64,
     time_range: FileTimeRange,
@@ -160,13 +161,13 @@ pub(super) async fn write_descriptor(
 }
 
 /// An already fetched small tail or one bounded read from the final part.
-pub(super) struct CatalogReader<'a> {
-    pub reader: &'a ObjectReader,
-    pub tail: Option<(u64, Bytes)>,
+pub(crate) struct CatalogReader<'a> {
+    pub(crate) reader: &'a ObjectReader,
+    pub(crate) tail: Option<(u64, Bytes)>,
 }
 
 impl CatalogReader<'_> {
-    pub(super) async fn read(&self, range: Range<u64>) -> Result<Bytes> {
+    pub(crate) async fn read(&self, range: Range<u64>) -> Result<Bytes> {
         let len = range.end - range.start;
         let bytes = if let Some((start, data)) = &self.tail {
             let offset = range
@@ -185,7 +186,7 @@ impl CatalogReader<'_> {
         Ok(bytes)
     }
 
-    pub(super) async fn mapping(&self, range: Range<u64>) -> Result<Vec<Tag>> {
+    pub(crate) async fn mapping(&self, range: Range<u64>) -> Result<Vec<Tag>> {
         let mut tags = Vec::new();
         let mut start = range.start;
         while start < range.end {
@@ -243,7 +244,8 @@ impl CatalogReader<'_> {
                 tags.push(Tag {
                     column_id,
                     name: String::from_utf8(name)
-                        .map_err(|_| invalid("invalid series mapping UTF-8"))?,
+                        .map_err(|_| invalid("invalid series mapping UTF-8"))?
+                        .into(),
                 });
             } else {
                 let stored = self.read(start..end).await?;
@@ -275,7 +277,7 @@ impl CatalogReader<'_> {
         Ok(tags)
     }
 
-    pub(super) async fn descriptor(&self, range: Range<u64>) -> Result<Descriptor> {
+    pub(crate) async fn descriptor(&self, range: Range<u64>) -> Result<Descriptor> {
         let parse_error = |error| invalid(format!("invalid series JSON descriptor: {error}"));
         if range.end - range.start <= IO_CHUNK {
             return serde_json::from_slice(&self.read(range).await?).map_err(parse_error);
@@ -322,7 +324,7 @@ fn decode_page(bytes: &[u8], count: usize) -> Result<Vec<Tag>> {
             .map_err(|_| invalid("invalid series mapping UTF-8"))?;
         tags.push(Tag {
             column_id,
-            name: name.to_owned(),
+            name: name.into(),
         });
     }
     cursor.end()?;

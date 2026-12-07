@@ -774,7 +774,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     let manifest_key = crate::cache::file_cache::IndexKey::new(
         id,
         file.meta_ref().file_id,
-        crate::cache::file_cache::FileType::Series(Some(final_part)),
+        crate::cache::file_cache::FileType::Series(final_part),
     );
     let manifest_path = disk.cache_file_path(manifest_key);
     let mut manifest = local.read(&manifest_path).await.unwrap().to_vec();

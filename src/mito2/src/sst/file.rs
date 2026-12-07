@@ -341,8 +341,7 @@ pub(crate) fn series_windows_cover(
 /// Immutable narthex series index. Coverage identifies samples; it does not own them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSeriesIndexMeta {
-    /// Bytes from the start of the final part catalog to EOF. Zero denotes an old sidecar index.
-    #[serde(default)]
+    /// Bytes from the start of the final part catalog to EOF.
     pub catalog_tail_size: u64,
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexPartMeta; 1]>,
@@ -695,8 +694,8 @@ impl FileMeta {
                         .iter()
                         .enumerate()
                         .map(|(id, part)| {
-                            let tail = (id + 1 == meta.parts.len() && meta.catalog_tail_size != 0)
-                                .then_some(meta.catalog_tail_size);
+                            let tail =
+                                (id + 1 == meta.parts.len()).then_some(meta.catalog_tail_size);
                             part_object(&dir, "series", id, part.file_size, tail)
                         })
                         .collect(),
@@ -1474,10 +1473,7 @@ impl UncommittedSsts {
                         && let Some(cache) =
                             self.cache_manager.as_ref().and_then(|c| c.write_cache())
                     {
-                        for part in (0..parts)
-                            .map(|i| Some(i as u32))
-                            .chain(std::iter::once(None))
-                        {
+                        for part in 0..parts as u32 {
                             cache
                                 .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
                                 .await;

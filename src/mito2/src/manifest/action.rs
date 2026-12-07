@@ -162,10 +162,7 @@ impl RegionEdit {
     pub(crate) fn series_window_seconds(&self) -> Option<i64> {
         self.series_indexes_to_add
             .iter()
-            .find_map(|file| match &file.format {
-                file::FileFormat::NarthexSeriesIndex(index) => Some(index.window),
-                _ => None,
-            })
+            .find_map(FileMeta::series_window)
             .map(|window| window.end - window.start)
     }
 
@@ -1659,8 +1656,17 @@ mod tests {
         assert_eq!(edit.files_to_add.len(), 2);
         assert_eq!(edit.series_indexes_to_add.len(), 1);
         let index = edit.series_indexes_to_add[0].clone();
-        assert!(index.series_window().is_none());
-        assert!(!index.valid_inventory());
+        assert!(index.valid_inventory());
+        assert_eq!(index.series_window().unwrap().max_sequence, 7);
+
+        let mut old: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let old_meta =
+            old["actions"][0]["Edit"]["series_indexes_to_add"][0]["format"]["narthex_series_index"]
+                .as_object_mut()
+                .unwrap();
+        old_meta.remove("catalog_tail_size");
+        old_meta.insert("manifest_size".to_owned(), serde_json::json!(10));
+        assert!(RegionMetaActionList::decode(&serde_json::to_vec(&old).unwrap()).is_err());
         let first = edit.files_to_add[0].clone();
         // Sequence trust follows file ownership without format-specific metadata.
         assert!(!first.is_effective_target_sequence_trusted(first.region_id));

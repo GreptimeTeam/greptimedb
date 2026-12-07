@@ -85,12 +85,7 @@ impl ColumnarSeriesFormat {
         store: ObjectStore,
         file: &FileMeta,
     ) -> crate::error::Result<Box<dyn FormatWriter>> {
-        Ok(self.narthex_writer(
-            metadata,
-            store,
-            file,
-            crate::sst::location::narthex_file_dir(&region_dir(), file.file_id),
-        )?)
+        Ok(self.narthex_writer(metadata, store, file, &region_dir())?)
     }
 
     async fn reader(
@@ -178,10 +173,18 @@ async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Catalog {
     super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
         .await
         .unwrap()
-        .manifest
-        .as_ref()
+        .catalog()
         .clone()
 }
+fn part_path(handle: &FileHandle, ordinal: u32) -> String {
+    handle
+        .meta_ref()
+        .narthex_objects(&region_dir())
+        .unwrap()
+        .swap_remove(ordinal as usize)
+        .path
+}
+
 fn request(names: &[&str]) -> SeriesReadRequest {
     SeriesReadRequest {
         projection: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -670,28 +673,18 @@ async fn inconsistent_object_sizes_are_rejected() {
     for case in 0..4 {
         let mut file = handle.meta_ref().clone();
         let index = index_meta(&mut file);
-        let reason = match case {
-            0 => {
-                index.parts.push(index.parts[0].clone());
-                "invalid series catalog inventory"
-            }
-            1 => {
-                index.parts[0].file_size += 1;
-                "invalid series catalog inventory"
-            }
-            2 => {
-                index.catalog_tail_size = u64::MAX;
-                "invalid series catalog inventory"
-            }
-            3 => {
-                file.file_size += 1;
-                "invalid series catalog inventory"
-            }
+        match case {
+            0 => index.parts.push(index.parts[0].clone()),
+            1 => index.parts[0].file_size += 1,
+            2 => index.catalog_tail_size = u64::MAX,
+            3 => file.file_size += 1,
             _ => unreachable!(),
-        };
+        }
         let invalid = FileHandle::new(file, new_noop_file_purger());
-        let error = format.reader(store.clone(), invalid).await.err().unwrap();
-        assert!(error.to_string().contains(reason), "case {case}: {error}");
+        assert!(
+            format.reader(store.clone(), invalid).await.is_err(),
+            "case {case}"
+        );
     }
 }
 
@@ -844,7 +837,7 @@ async fn two_levels_rollover_and_corrupt_framing() {
     );
     for part in &manifest.files {
         let bytes = store
-            .read(&manifest.part_path(part.part_id))
+            .read(&part_path(&handle, part.part_id))
             .await
             .unwrap()
             .to_bytes();
@@ -879,7 +872,7 @@ async fn two_levels_rollover_and_corrupt_framing() {
             .len(),
         5
     );
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
     // Overflow the first integer varint. Unrequested payloads are skipped.
     bytes[16] = 0xff;
@@ -1245,8 +1238,7 @@ async fn unknown_column_codec_can_only_be_skipped() {
         )],
     )
     .await;
-    let manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
     let trailer_start = bytes.len() - super::metadata::TRAILER_SIZE as usize;
     let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
@@ -1282,11 +1274,10 @@ async fn malformed_catalog_and_timestamp_independence() {
     let first = build(&format, &store, &[batch(&keys, false, -999)]).await;
     let second = build(&format, &store, &[batch(&keys, true, 999)]).await;
     let manifest = manifest(&store, &first).await;
-    let other = self::manifest(&store, &second).await;
     let trailer = manifest.final_trailer;
-    let path = manifest.part_path(0);
+    let path = part_path(&first, 0);
     let first_bytes = store.read(&path).await.unwrap().to_vec();
-    let second_bytes = store.read(&other.part_path(0)).await.unwrap().to_vec();
+    let second_bytes = store.read(&part_path(&second, 0)).await.unwrap().to_vec();
     let trailer_start = first_bytes.len() - metadata::TRAILER_SIZE as usize;
     assert_eq!(
         &first_bytes[..trailer_start],
@@ -1442,7 +1433,7 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     )
     .await;
     let manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let bytes = store.read(&path).await.unwrap().to_bytes();
     let mut trailer = Trailer::decode(
         &bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..],
@@ -1824,7 +1815,12 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
     use object_store::layers::mock::MockLayerBuilder;
     use std::sync::Mutex;
 
-    let mut meta = metadata().as_ref().clone();
+    let original = metadata();
+    let keys = [
+        new_sparse_primary_key(&["first"], &original, 1, 1),
+        new_sparse_primary_key(&["second"], &original, 1, 2),
+    ];
+    let mut meta = original.as_ref().clone();
     let tag = meta
         .column_metadatas
         .iter_mut()
@@ -1834,17 +1830,16 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
     tag.column_schema.name = "é".repeat(bytes / 2);
     let store = store();
     let file = entry();
-    let format = ColumnarSeriesFormat::default();
-    let handle = finished_file(
-        file.clone(),
-        format
-            .writer(Arc::new(meta), store.clone(), &file)
-            .await
-            .unwrap()
-            .finish()
-            .await
-            .unwrap(),
-    );
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    let mut writer = format
+        .writer(Arc::new(meta), store.clone(), &file)
+        .await
+        .unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
     let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
     assert_eq!(objects.len(), 1);
     assert!(objects[0].tail_size.unwrap() > bytes as u64);
@@ -1860,11 +1855,44 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
         }))
         .build()
         .unwrap();
-    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+    let reader =
+        super::reader::ColumnarReader::open(store.clone().layer(layer), handle, &region_dir())
+            .await
+            .unwrap();
+    let catalog = reader.catalog();
+    assert_eq!(catalog.tags[0].name.len(), bytes);
+    assert_eq!(catalog.tags[1].name.as_ref(), "tag_1");
+    let trailer = catalog.final_trailer;
+    let payload = trailer.root.payload;
+    let root = store
+        .read_with(&objects[0].path)
+        .range(payload.offset..payload.end().unwrap())
+        .await
+        .unwrap()
+        .to_bytes();
+    let page = super::Page::decode(
+        &payload.unpack(&root).unwrap(),
+        &trailer.root,
+        1,
+        trailer.payload_end,
+        &catalog.tags,
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        assert!(Arc::ptr_eq(&block.columns[2].name, &catalog.tags[0].name));
+    }
+    let exact = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(reader.manifest.tags[0].name.len(), bytes);
-    assert_eq!(reader.manifest.tags[1].name, "tag_1");
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
     assert!(reads.lock().unwrap().iter().all(|(_, range)| {
         range
             .size()

@@ -82,7 +82,7 @@ pub(crate) const RELEASED_OUTPUT_BYTES: usize = 64 * 1024;
 /// frame declares before any window cap applies (a 13-byte legacy frame can ask for megabytes). The
 /// writer emits modern frames only, so anything else is malformed input rather than a compatibility
 /// requirement, and it is refused before it reaches the decoder.
-pub(super) const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
+pub(crate) const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
 
 #[cfg(test)]
 std::thread_local! {

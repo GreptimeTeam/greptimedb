@@ -31,11 +31,11 @@ use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
-use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
+use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::{FormatWriter, SamplesFormatReader};
@@ -185,7 +185,8 @@ pub(crate) async fn write_samples(
             cache,
             layer.object_store(),
             prefix,
-            IndexKey::new(region_id, id, FileType::Samples(None)),
+            RegionFileId::new(region_id, id),
+            ArtifactFormat::ColumnarSamples,
             request.op_type,
             cancellation.clone(),
         ));
@@ -309,7 +310,7 @@ pub(crate) async fn write_series(
         "build"
     };
     let id = FileId::random();
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(metadata.region_id), id);
+    let region_dir = layer.build_region_dir(metadata.region_id);
     let mut file = FileMeta {
         region_id: metadata.region_id,
         file_id: id,
@@ -334,14 +335,15 @@ pub(crate) async fn write_series(
             |cache| cache.file_cache().local_store(),
         ),
         &file,
-        prefix.clone(),
+        &region_dir,
     )?;
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
             cache,
             layer.object_store(),
-            prefix,
-            IndexKey::new(metadata.region_id, id, FileType::Series(None)),
+            location::narthex_file_dir(&region_dir, id),
+            RegionFileId::new(metadata.region_id, id),
+            ArtifactFormat::ColumnarSeries,
             OperationType::Compact,
             None,
         ));

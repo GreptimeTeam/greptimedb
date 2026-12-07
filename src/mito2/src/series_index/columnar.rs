@@ -15,7 +15,7 @@
 //! Columnar series format. See `docs/formats/mito-series.md` for the wire contract.
 
 mod catalog;
-pub(super) mod codec;
+pub(crate) mod codec;
 mod metadata;
 pub(crate) use metadata::{
     HEADER_SIZE as SERIES_HEADER_SIZE, Page, PageReference, TRAILER_SIZE as SERIES_TRAILER_SIZE,
@@ -72,14 +72,14 @@ impl ColumnarSeriesFormat {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         file: &FileMeta,
-        prefix: String,
+        region_dir: &str,
     ) -> Result<Box<writer::ColumnarWriter>> {
         Ok(Box::new(writer::ColumnarWriter::new(
             self.clone(),
             metadata,
             store,
             file,
-            prefix,
+            region_dir,
         )?))
     }
 }
@@ -87,7 +87,7 @@ impl ColumnarSeriesFormat {
 #[derive(Debug, Clone)]
 pub(crate) struct Tag {
     pub(crate) column_id: u32,
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,8 +109,6 @@ pub(crate) struct Descriptor {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Catalog {
-    #[cfg(test)]
-    pub(crate) prefix: String,
     pub(crate) generation: FileId,
     pub(crate) tags: Vec<Tag>,
     pub(crate) time_range: FileTimeRange,
@@ -126,13 +124,8 @@ impl Catalog {
             + self
                 .tags
                 .iter()
-                .map(|tag| tag.name.capacity())
+                .map(|tag| tag.name.len() + 2 * std::mem::size_of::<usize>())
                 .sum::<usize>()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn part_path(&self, id: u32) -> String {
-        crate::sst::location::narthex_part_path(&self.prefix, id as usize, "series")
     }
 
     pub(crate) fn schema(&self) -> SchemaRef {
@@ -142,7 +135,10 @@ impl Catalog {
             Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         ];
         fields.extend(self.tags.iter().map(|tag| {
-            crate::sst::with_field_id(Field::new(&tag.name, DataType::Utf8, true), tag.column_id)
+            crate::sst::with_field_id(
+                Field::new(tag.name.as_ref(), DataType::Utf8, true),
+                tag.column_id,
+            )
         }));
         Arc::new(Schema::new(fields))
     }

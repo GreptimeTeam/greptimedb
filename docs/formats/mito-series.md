@@ -38,8 +38,9 @@ build-time dictionary.
 ## Wire specification
 
 The version remains 1. The manifest inventory and `NXSERIES` trailer identify
-the inline layout. Old preview indexes with no `catalog_tail_size` are excluded
-from discovery and rebuilt from samples.
+the inline layout. Region manifests containing series indexes must record
+`catalog_tail_size`. Preview region manifests that still carry sidecar index
+entries are incompatible with this layout.
 
 Each row represents one canonical sparse primary key. Two series that share
 `(table_id, tsid)` retain separate rows and labels. The Arrow schema consists of

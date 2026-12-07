@@ -127,9 +127,21 @@ impl FileCacheInner {
             if !meta.is_file() {
                 continue;
             }
-            let Some(key) = parse_index_key(entry.name()) else {
+            let Some((region_id, file_id, suffix)) = cache_file_name_fields(entry.name()) else {
                 continue;
             };
+            if matches!(suffix, "samples" | "series") {
+                // Older preview caches stored their JSON sidecars without a part number.
+                self.local_store
+                    .delete(entry.path())
+                    .await
+                    .context(OpenDalSnafu)?;
+                continue;
+            }
+            let Some(file_type) = FileType::parse(suffix) else {
+                continue;
+            };
+            let key = IndexKey::new(region_id, file_id, file_type);
 
             let meta = self
                 .local_store
@@ -837,7 +849,7 @@ impl IndexKey {
             .into_iter()
             .enumerate()
             .map(|(i, object)| {
-                let part = Some(i as u32);
+                let part = i as u32;
                 let kind = match &file.format {
                     crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part),
                     crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part),
@@ -877,9 +889,9 @@ pub enum FileType {
     Parquet,
     /// Puffin file.
     Puffin(u64),
-    /// Immutable part, or the manifest when the part ID is absent.
-    Series(Option<u32>),
-    Samples(Option<u32>),
+    /// Immutable numbered Narthex part.
+    Series(u32),
+    Samples(u32),
 }
 
 impl From<crate::sst::location::SstObjectType> for FileType {
@@ -894,10 +906,8 @@ impl From<crate::sst::location::SstObjectType> for FileType {
 impl fmt::Display for FileType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FileType::Samples(None) => f.write_str("samples"),
-            FileType::Series(None) => f.write_str("series"),
-            FileType::Samples(Some(part)) => write!(f, "{part}.samples"),
-            FileType::Series(Some(part)) => write!(f, "{part}.series"),
+            FileType::Samples(part) => write!(f, "{part}.samples"),
+            FileType::Series(part) => write!(f, "{part}.series"),
             FileType::Parquet => write!(f, "parquet"),
             FileType::Puffin(version) => write!(f, "{}.puffin", version),
         }
@@ -908,14 +918,12 @@ impl FileType {
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
         match s {
-            "series" => Some(Self::Series(None)),
-            "samples" => Some(Self::Samples(None)),
             _ if s.ends_with(".series") => {
-                Some(Self::Series(Some(s.strip_suffix(".series")?.parse().ok()?)))
+                Some(Self::Series(s.strip_suffix(".series")?.parse().ok()?))
             }
-            _ if s.ends_with(".samples") => Some(Self::Samples(Some(
-                s.strip_suffix(".samples")?.parse().ok()?,
-            ))),
+            _ if s.ends_with(".samples") => {
+                Some(Self::Samples(s.strip_suffix(".samples")?.parse().ok()?))
+            }
             other => crate::sst::location::SstObjectType::parse(other).map(Self::from),
         }
     }
@@ -945,17 +953,20 @@ fn cache_file_path(cache_file_dir: &str, key: IndexKey) -> String {
     join_path(cache_file_dir, &key.to_string())
 }
 
-/// Parse index key from the file name.
-fn parse_index_key(name: &str) -> Option<IndexKey> {
+fn cache_file_name_fields(name: &str) -> Option<(RegionId, FileId, &str)> {
     let mut split = name.splitn(3, '.');
     let region_id = split.next().and_then(|s| {
         let id = s.parse::<u64>().ok()?;
         Some(RegionId::from_u64(id))
     })?;
     let file_id = split.next().and_then(|s| FileId::parse_str(s).ok())?;
-    let file_type = split.next().and_then(FileType::parse)?;
+    Some((region_id, file_id, split.next()?))
+}
 
-    Some(IndexKey::new(region_id, file_id, file_type))
+#[cfg(test)]
+fn parse_index_key(name: &str) -> Option<IndexKey> {
+    let (region_id, file_id, suffix) = cache_file_name_fields(name)?;
+    Some(IndexKey::new(region_id, file_id, FileType::parse(suffix)?))
 }
 
 #[cfg(test)]
@@ -1140,14 +1151,23 @@ mod tests {
             total_size += bytes.len();
         }
 
-        // Only one part of this generation is resident. Its manifest and earlier parts
-        // may have been evicted before restart.
-        let native = IndexKey::new(region_id, FileId::random(), FileType::Samples(Some(7)));
+        // Earlier numbered parts may have been evicted before restart.
+        let native = IndexKey::new(region_id, FileId::random(), FileType::Samples(7));
         local_store
             .write(&cache.cache_file_path(native), "part")
             .await
             .unwrap();
         total_size += 4;
+
+        let obsolete = ["samples", "series"].map(|suffix| {
+            join_path(
+                FILE_DIR,
+                &format!("{}.{}.{}", region_id.as_u64(), native.file_id, suffix),
+            )
+        });
+        for path in &obsolete {
+            local_store.write(path, "sidecar").await.unwrap();
+        }
 
         // Recover the cache.
         let cache = FileCache::new(
@@ -1166,6 +1186,9 @@ mod tests {
         );
         cache.recover(true, None).await;
         assert!(cache.contains_key(&native));
+        for path in obsolete {
+            assert!(!local_store.exists(&path).await.unwrap());
+        }
 
         // Check size.
         cache.inner.parquet_index.run_pending_tasks().await;

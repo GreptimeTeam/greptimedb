@@ -232,7 +232,7 @@ impl fmt::Debug for Hex<'_> {
 /// the labels they persist always come from the same key.
 pub(crate) fn decode_series_identity(
     primary_key: &[u8],
-    tag_columns: &[(ColumnId, String)],
+    tag_columns: &[(ColumnId, std::sync::Arc<str>)],
     offsets: &mut SparseOffsetsCache,
     buf: &mut Vec<u8>,
 ) -> Result<(ExactSeriesKey, Vec<Option<String>>)> {
@@ -350,7 +350,7 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = [(0, "tag_0".to_string()), (1, "tag_1".to_string())];
+        let tag_columns = [(0, "tag_0".into()), (1, "tag_1".into())];
         let (decoded, tags) =
             decode_series_identity(&encoded, &tag_columns, &mut offsets, &mut Vec::new()).unwrap();
         assert_eq!(exact, decoded);

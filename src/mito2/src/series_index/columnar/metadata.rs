@@ -14,6 +14,9 @@
 
 //! Explicit little-endian framing and the two-level metadata index.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use store_api::storage::FileId;
 
 use crate::error::Result;
@@ -160,7 +163,7 @@ impl PageReference {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Column {
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     pub(crate) ordinal: Option<u32>,
     pub(crate) payload: PayloadReference,
     pub(crate) null_count: u32,
@@ -175,6 +178,13 @@ pub(crate) struct Block {
     pub(crate) columns: Vec<Column>,
 }
 impl Block {
+    pub(crate) fn column_name(&self, name: &str) -> Arc<str> {
+        self.columns
+            .iter()
+            .find(|column| column.name.as_ref() == name)
+            .map_or_else(|| Arc::from(name), |column| Arc::clone(&column.name))
+    }
+
     pub(crate) fn first_id(&self) -> MetricSeriesId {
         MetricSeriesId {
             table_id: self.table_id,
@@ -235,8 +245,8 @@ impl Block {
         let mut next_ordinal = 0;
         for index in 0..count {
             let (name, ordinal) = match index {
-                0 => (TSID_COLUMN.to_owned(), None),
-                1 => (ROW_COUNT_COLUMN.to_owned(), None),
+                0 => (TSID_COLUMN.into(), None),
+                1 => (ROW_COUNT_COLUMN.into(), None),
                 _ => {
                     if c.u8()? != 0 {
                         return Err(unsupported("series column reference tag"));
@@ -267,7 +277,7 @@ impl Block {
                 }
                 _ => return Err(unsupported("series statistics kind")),
             };
-            if name == TSID_COLUMN || name == ROW_COUNT_COLUMN {
+            if ordinal.is_none() {
                 require(
                     null_count == 0 && bounds.is_none(),
                     "invalid integer column statistics",
@@ -322,23 +332,22 @@ impl Page {
                     children.capacity() * std::mem::size_of::<PageReference>()
                 }
                 Self::Leaf(blocks) => {
-                    blocks.capacity() * std::mem::size_of::<Block>()
-                        + blocks
-                            .iter()
-                            .map(|block| {
-                                block.columns.capacity() * std::mem::size_of::<Column>()
-                                    + block
-                                        .columns
-                                        .iter()
-                                        .map(|column| {
-                                            column.name.capacity()
-                                                + column.bounds.as_ref().map_or(0, |(min, max)| {
-                                                    min.capacity() + max.capacity()
-                                                })
-                                        })
-                                        .sum::<usize>()
-                            })
-                            .sum::<usize>()
+                    let mut retained = blocks.capacity() * std::mem::size_of::<Block>();
+                    // A leaf can outlive its catalog in the cache. Count each shared
+                    // label allocation only once for this leaf.
+                    let mut labels = HashSet::new();
+                    for block in blocks {
+                        retained += block.columns.capacity() * std::mem::size_of::<Column>();
+                        for column in &block.columns {
+                            if column.ordinal.is_none_or(|ordinal| labels.insert(ordinal)) {
+                                retained += column.name.len() + 2 * std::mem::size_of::<usize>();
+                            }
+                            if let Some((min, max)) = &column.bounds {
+                                retained += min.capacity() + max.capacity();
+                            }
+                        }
+                    }
+                    retained
                 }
             }
     }

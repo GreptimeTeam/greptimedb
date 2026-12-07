@@ -205,7 +205,7 @@ impl ObjectReader {
             .context(crate::error::OpenDalSnafu)?;
         Ok(Self {
             remote,
-            refill_on_read: matches!(kind, FileType::Samples(None) | FileType::Series(None)),
+            refill_on_read: false,
             local,
             refill,
         })
@@ -601,7 +601,7 @@ mod tests {
         let block = cache
             .load_series_block(key, async {
                 Ok(DecodedProjection::from([(
-                    "tag".to_owned(),
+                    "tag".into(),
                     Arc::new(Decoded::Null(7)),
                 )]))
             })

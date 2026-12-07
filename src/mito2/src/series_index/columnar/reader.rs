@@ -46,7 +46,7 @@ use crate::sst::location;
 pub(crate) struct ColumnarReader {
     store: ObjectStore,
     prefix: String,
-    pub(super) manifest: Arc<Catalog>,
+    manifest: Arc<Catalog>,
     schema: SchemaRef,
     cache: Option<MetadataCache>,
     handle: FileHandle,
@@ -86,10 +86,6 @@ impl ColumnarReader {
         region_dir: &str,
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
-        require(
-            handle.meta_ref().valid_inventory(),
-            "invalid series catalog inventory",
-        )?;
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
         let prefix = location::narthex_file_dir(region_dir, handle.meta_ref().file_id);
         let loader_store = store.clone();
@@ -126,6 +122,15 @@ impl ColumnarReader {
             return Err(invalid("expected Narthex series file"));
         };
         let trailer = descriptor.0.final_trailer;
+        let total_size = descriptor
+            .0
+            .files
+            .iter()
+            .try_fold(0u64, |total, part| total.checked_add(part.file_size));
+        require(
+            total_size == Some(file.file_size),
+            "series part sizes do not match file size",
+        )?;
         require(
             index.parts.iter().map(|part| part.file_size).eq(descriptor
                 .0
@@ -152,7 +157,12 @@ impl ColumnarReader {
         handle: FileHandle,
         region_dir: &str,
     ) -> Result<Self> {
-        Self::open_descriptor(store, handle, region_dir, None).await
+        Self::open_cached(store, handle, region_dir, None).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.manifest
     }
 
     async fn open_descriptor(
@@ -165,7 +175,6 @@ impl ColumnarReader {
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
             return Err(invalid("expected Narthex series file"));
         };
-        require(file.valid_inventory(), "invalid series catalog inventory")?;
         let prefix = location::narthex_file_dir(region_dir, file.file_id);
         let (ordinal, part) = index
             .parts
@@ -175,12 +184,18 @@ impl ColumnarReader {
             .ok_or_else(|| invalid("missing final series part"))?;
         let part_id = u32::try_from(ordinal).map_err(|_| invalid("too many series parts"))?;
         let size = part.file_size;
-        let start = size - index.catalog_tail_size;
+        let trailer_start = size
+            .checked_sub(metadata::TRAILER_SIZE)
+            .ok_or_else(|| invalid("series part is too small for its trailer"))?;
+        let start = size
+            .checked_sub(index.catalog_tail_size)
+            .filter(|&start| (metadata::HEADER_SIZE..trailer_start).contains(&start))
+            .ok_or_else(|| invalid("series catalog outside part"))?;
         let path = location::narthex_part_path(&prefix, ordinal, "series");
         let object = ObjectReader::open(
             cache,
             Some(&handle),
-            crate::cache::file_cache::FileType::Series(Some(part_id)),
+            crate::cache::file_cache::FileType::Series(part_id),
             &store,
             &path,
             size,
@@ -201,10 +216,7 @@ impl ColumnarReader {
             reader: &object,
             tail,
         };
-        let trailer = Trailer::decode(
-            &reader.read(size - metadata::TRAILER_SIZE..size).await?,
-            size,
-        )?;
+        let trailer = Trailer::decode(&reader.read(trailer_start..size).await?, size)?;
         require(
             trailer.catalog_start()? == start
                 && trailer.generation == file.file_id
@@ -223,8 +235,6 @@ impl ColumnarReader {
         )?;
         let tags = reader.mapping(start..mapping_end).await?;
         let mut manifest = Catalog {
-            #[cfg(test)]
-            prefix: prefix.clone(),
             generation: file.file_id,
             tags,
             time_range: descriptor.time_range,
@@ -236,7 +246,7 @@ impl ColumnarReader {
         for tag in &manifest.tags {
             use store_api::storage::consts::ReservedColumnId;
             require(
-                names.insert(tag.name.as_str())
+                names.insert(tag.name.as_ref())
                     && ids.insert(tag.column_id)
                     && tag.column_id != ReservedColumnId::table_id()
                     && tag.column_id != ReservedColumnId::tsid(),
@@ -356,7 +366,7 @@ impl ColumnarReader {
                             let Decoded::Strings(dictionary) = decoded else {
                                 Err(invalid("expected a series tag dictionary"))?
                             };
-                            tags.push((column.name.as_str(), id, dictionary));
+                            tags.push((column.name.as_ref(), id, dictionary));
                         }
                     }
                     tags.sort_unstable_by_key(|(name, _, _)| *name);
@@ -397,14 +407,17 @@ impl ColumnarReader {
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "series");
                 let size = part.file_size;
                 let object = MetadataPart { samples_location: None, generation: manifest.generation, part_id: part.part_id };
-                let reader = ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Series(Some(part.part_id)), &store, &path, size).await?;
+                let reader = ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Series(part.part_id), &store, &path, size).await?;
                 let framing_reader = reader.clone();
                 let object_generation = manifest.generation;
                 let part_id = part.part_id;
                 let trailer = if manifest.final_trailer.part_id == part.part_id {
                     Arc::new(manifest.final_trailer)
                 } else { metadata_cache::load(cache.as_ref(), MetadataIdentity::SeriesTrailer(object.clone()), |_| std::mem::size_of::<Trailer>(), move || async move {
-                    let framing = framing_reader.fetch(vec![0..metadata::HEADER_SIZE, size-metadata::TRAILER_SIZE..size]).await.context(OpenDalSnafu)?;
+                    let trailer_start = size.checked_sub(metadata::TRAILER_SIZE)
+                        .filter(|&start| start >= metadata::HEADER_SIZE)
+                        .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
+                    let framing = framing_reader.fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size]).await.context(OpenDalSnafu)?;
                     require(
                         framing.len() == 2
                             && framing[0].len() as u64 == metadata::HEADER_SIZE
@@ -497,7 +510,7 @@ fn matches_statistics(block: &Block, filters: &[SimpleFilterEvaluator]) -> bool 
             && let Some((min, max)) = block
                 .columns
                 .iter()
-                .find(|c| c.name == filter.column_name())
+                .find(|c| c.name.as_ref() == filter.column_name())
                 .and_then(|c| c.bounds.as_ref())
             && (value.as_utf8() < min.as_str() || value.as_utf8() > max.as_str())
         {
@@ -678,7 +691,7 @@ fn decode_column_bytes(
     last: u64,
     bytes: &[u8],
 ) -> Result<Decoded> {
-    let integer = column.name == TSID_COLUMN || column.name == ROW_COUNT_COLUMN;
+    let integer = column.name.as_ref() == TSID_COLUMN || column.name.as_ref() == ROW_COUNT_COLUMN;
     let expected = if integer {
         codec::INTEGER
     } else {
@@ -693,7 +706,7 @@ fn decode_column_bytes(
     let bytes = column.payload.unpack(bytes)?;
     if integer {
         let values = codec::decode_integers(&bytes, rows)?;
-        if column.name == TSID_COLUMN {
+        if column.name.as_ref() == TSID_COLUMN {
             // Rows are ordered by exact key, so their coarse TSIDs are non-decreasing:
             // a distinct series may repeat its partner's TSID.
             require(
@@ -752,13 +765,13 @@ async fn get_column(
     if name == TABLE_ID_COLUMN {
         return Ok(Decoded::Table(block.table_id, block.rows as usize));
     }
-    match block.columns.iter().find(|c| c.name == name) {
+    match block.columns.iter().find(|c| c.name.as_ref() == name) {
         Some(column) => load_column_chunk(area, column, block, metrics).await,
         None => Ok(Decoded::Null(block.rows as usize)),
     }
 }
 
-pub(crate) type DecodedProjection = HashMap<String, Arc<Decoded>>;
+pub(crate) type DecodedProjection = HashMap<Arc<str>, Arc<Decoded>>;
 
 async fn get_query_column(
     area: &PartArea,
@@ -766,7 +779,10 @@ async fn get_query_column(
     name: &str,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Arc<Decoded>> {
-    if let Some(column) = block.columns.iter().find(|column| column.name == name)
+    if let Some(column) = block
+        .columns
+        .iter()
+        .find(|column| column.name.as_ref() == name)
         && let Some((cache, key)) = area.series_index(column.payload.offset)
     {
         let (rows, first, last) = (block.rows as usize, block.first, block.last);
@@ -788,8 +804,8 @@ const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
 async fn prefetch_projection(
     area: &PartArea,
     block: &Block,
-    projection: &[String],
-    decoded: &mut HashMap<String, Arc<Decoded>>,
+    projection: &[&str],
+    decoded: &mut DecodedProjection,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<()> {
     let mut columns = Vec::new();
@@ -797,8 +813,8 @@ async fn prefetch_projection(
     let mut bytes = 0_u64;
     for column in &block.columns {
         if decoded.contains_key(&column.name)
-            || !projection.contains(&column.name)
-            || column.name == TABLE_ID_COLUMN
+            || !projection.contains(&column.name.as_ref())
+            || column.name.as_ref() == TABLE_ID_COLUMN
         {
             continue;
         }
@@ -858,16 +874,15 @@ async fn cached_block_projection(
     area: &PartArea,
     block: &Block,
     projection: &[String],
-    decoded: &mut HashMap<String, Arc<Decoded>>,
+    decoded: &mut DecodedProjection,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<bool> {
     // Discovery projects the TSID and all tags, leaving row counts to their
     // own cache entry. This fixed set is independent of the caller's filters.
     let columns = || {
-        block
-            .columns
-            .iter()
-            .filter(|column| column.name != ROW_COUNT_COLUMN && column.name != TABLE_ID_COLUMN)
+        block.columns.iter().filter(|column| {
+            column.name.as_ref() != ROW_COUNT_COLUMN && column.name.as_ref() != TABLE_ID_COLUMN
+        })
     };
     let Some(first) = columns().next() else {
         return Ok(false);
@@ -876,7 +891,7 @@ async fn cached_block_projection(
     if !(2..=SERIES_PROJECTION_CHUNKS).contains(&count)
         || columns().map(|c| u64::from(c.payload.stored)).sum::<u64>() > SERIES_PROJECTION_BYTES
         || columns().map(|c| u64::from(c.payload.decoded)).sum::<u64>() > 4 * 1024 * 1024
-        || !columns().all(|column| projection.contains(&column.name))
+        || !columns().all(|column| projection.iter().any(|name| name == column.name.as_ref()))
     {
         return Ok(false);
     }
@@ -893,7 +908,7 @@ async fn cached_block_projection(
                 })
                 .collect();
             let projection = columns()
-                .map(|column| column.name.clone())
+                .map(|column| column.name.as_ref())
                 .collect::<Vec<_>>();
             prefetch_projection(area, block, &projection, &mut seeded, metrics).await?;
             for column in columns() {
@@ -932,7 +947,7 @@ async fn read_block(
                 })
             });
         }
-        decoded.insert(TSID_COLUMN.to_owned(), column);
+        decoded.insert(TSID_COLUMN.into(), column);
     }
     // A complete block mask can be reused without hashing an arbitrary ID selection.
     let prefilter = if request.ids.is_none()
@@ -960,7 +975,7 @@ async fn read_block(
             if !decoded.contains_key(name) {
                 *metrics.counts.entry("series_filter_columns").or_default() += 1;
                 decoded.insert(
-                    name.to_owned(),
+                    block.column_name(name),
                     get_query_column(area, block, name, metrics).await?,
                 );
             }
@@ -988,13 +1003,14 @@ async fn read_block(
     *metrics.counts.entry("series_block_projection").or_default() += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
     for name in &request.projection {
+        let name = name.as_str();
         if !decoded.contains_key(name) {
             *metrics
                 .counts
                 .entry("series_projection_columns")
                 .or_default() += 1;
             decoded.insert(
-                name.clone(),
+                block.column_name(name),
                 get_query_column(area, block, name, metrics).await?,
             );
         }
