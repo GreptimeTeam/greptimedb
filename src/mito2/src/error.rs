@@ -564,9 +564,9 @@ pub enum Error {
     ReplayNodeWal {
         region_id: RegionId,
         node_id: u64,
-        source: Arc<Error>,
         #[snafu(implicit)]
         location: Location,
+        source: Arc<Error>,
     },
 
     #[snafu(display("Failed to list the WAL of node {} for region {}", node_id, region_id))]

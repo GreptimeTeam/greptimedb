@@ -387,7 +387,8 @@ impl MitoRegion {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(labels);
     }
 
-    /// Stops background managers for this region and fences off further promotions.
+    /// Stops background managers for this region, fences off further promotions and cancels an
+    /// in-flight metadata-path catchup replay (see [Self::replays_source_before_writable]).
     pub(crate) async fn stop(&self) {
         self.manifest_ctx.promotion_fence.lock().unwrap().stopped = true;
         self.manifest_ctx.stopped.cancel();

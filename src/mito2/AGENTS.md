@@ -36,7 +36,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `schedule` | `src/mito2/src/schedule/` | Local/remote background job scheduling |
 | `remap_manifest` | `src/mito2/src/remap_manifest.rs` | Manifest path remapping for region copy/migration |
 | `config` | `src/mito2/src/config.rs` | `MitoConfig` tuning knobs |
-| `tail_replay` | `src/mito2/src/tail_replay.rs`, `src/mito2/src/worker/handle_tail_replay.rs` | Background replay of pending WAL tails into SSTs, published with one manifest edit |
+| `tail_replay` | `src/mito2/src/tail_replay.rs`, `src/mito2/src/worker/handle_tail_replay.rs` | Replay of WAL tails into SSTs: pending tails in the background, published with one manifest edit, or a source's tail for a metadata-path catchup, which commits the SSTs itself (`replay_for_catchup`) |
 | `temp_file_sweeper` | `src/mito2/src/temp_file_sweeper.rs` | Reclaims temporary files a crashed writer left in a region, triggered when the region becomes a writable leader or a create opens an existing region (under the `hdfs-object-store` feature) |
 | `test_util` | `src/mito2/src/test_util.rs` | `TestEnv` and builders (under the `test` feature) |
 
@@ -210,9 +210,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   commits after that version. A region at a `PathType::Metadata` path (a metric engine's metadata
   region) records no tail: its handover or takeover replays the source's range into SSTs first
   and commits them with its floor (`MitoRegion::replays_source_before_writable`,
-  `TailReplayTask::replay_for_catchup`); stopping the region cancels the replay. A takeover with a
-  range to replay lists the source's WAL prefix once more in that replay, before the upgrade
-  replies; at most `MAX_CONCURRENT_CATCHUP_REPLAYS` (`tail_replay.rs`) run at a time.
+  `TailReplayTask::replay_for_catchup`); stopping the region cancels the replay.
 - A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
   conditionally writes nothing unless the memtable may hold rows written without the WAL
   (`MitoRegion::downgrade_needs_flush`); the next leader recovers the logged rows from a tail of
