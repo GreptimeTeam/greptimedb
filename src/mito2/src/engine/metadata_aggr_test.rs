@@ -2748,6 +2748,90 @@ async fn test_memtable_concurrent_write_and_partition_visibility() {
     engine.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_frozen_time_series_memtable_sequence_fence() {
+    use store_api::storage::SequenceRange;
+
+    use crate::memtable::RangesOptions;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("sst_format", "primary_key")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    let row_at = |ts| api::v1::Rows {
+        schema: schema.clone(),
+        rows: test_util::build_rows_for_key("a", ts, ts + 1, 0),
+    };
+    test_util::put_rows(&engine, region_id, row_at(0)).await;
+    let region = engine.get_region(region_id).unwrap();
+    let fence = region.find_committed_sequence();
+    test_util::put_rows(&engine, region_id, row_at(1)).await;
+    region.version_control.freeze_mutable().unwrap();
+
+    let version = region.version();
+    let immutables = version.memtables.immutables();
+    assert_eq!(immutables.len(), 1);
+    let (memtable, _) = &immutables[0];
+    let ctx = count_context();
+    for (max_sequence, expected_stats, expected_rows) in [
+        (Some(fence), Precision::Absent, 1),
+        (None, Precision::Exact(2), 2),
+    ] {
+        let ranges = memtable
+            .ranges(
+                None,
+                RangesOptions::default().with_sequence(SequenceRange::new(None, max_sequence)),
+            )
+            .unwrap();
+        let range = &ranges.ranges[&0];
+        assert_eq!(range.stats().num_rows(), 2);
+        assert_eq!(range.has_fixed_rows(), max_sequence.is_none());
+
+        let request = ScanRequest {
+            memtable_max_sequence: max_sequence,
+            ..Default::default()
+        };
+        let scanner = engine
+            .handle_query(region_id, request.clone())
+            .await
+            .unwrap();
+        let exec = Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
+        let stats = StatisticsContext::new()
+            .compute(exec.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, expected_stats);
+        let batches = collect(exec, ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            expected_rows
+        );
+
+        let (plan, count) = sql_count(&engine, region_id, request).await;
+        assert_eq!(
+            plan.contains("PlaceholderRowExec"),
+            max_sequence.is_none(),
+            "{plan}"
+        );
+        assert_eq!(count, expected_rows as i64);
+    }
+
+    engine.stop().await.unwrap();
+}
+
 #[rstest::rstest]
 #[case::unordered("UnorderedScan", true, None)]
 #[case::seq("SeqScan", false, None)]

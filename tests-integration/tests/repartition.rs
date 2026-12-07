@@ -359,7 +359,8 @@ async fn test_split_append_count_file() {
         "PARTITION ON COLUMNS (device_id) (device_id < 50, device_id >= 50)",
     )
     .await;
-    assert_append_count(instance, table, 100, 2).await;
+    // The memtable bounds cannot prove that the partition predicate on device_id retains all rows.
+    assert_append_count(instance, table, 100, 0).await;
     flush_append_count_table(instance, table).await;
     assert_append_count(instance, table, 100, 2).await;
 
@@ -447,7 +448,7 @@ async fn flush_append_count_table(instance: &Arc<Instance>, table: &str) {
 async fn check_append_count_after_write(
     instance: &Arc<Instance>,
     table: &str,
-    statistics_regions: usize,
+    flushed_statistics_regions: usize,
 ) {
     run_sql(
         instance,
@@ -456,9 +457,9 @@ async fn check_append_count_after_write(
     )
     .await
     .unwrap();
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, 0).await;
     flush_append_count_table(instance, table).await;
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, flushed_statistics_regions).await;
 }
 
 async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, expected: usize) {
