@@ -15,7 +15,7 @@
 //! Structs and utilities for writing regions.
 
 mod handle_alter;
-mod handle_apply_staging;
+pub(crate) mod handle_apply_staging;
 mod handle_bulk_insert;
 mod handle_catchup;
 mod handle_close;

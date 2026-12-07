@@ -57,9 +57,10 @@ use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
-    EndStagingSnafu, Error, FlushableRegionStateSnafu, InvalidPartitionExprSnafu, RegionBusySnafu,
-    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    EndStagingSnafu, Error, FlushableRegionStateSnafu, InvalidPartitionExprSnafu,
+    InvalidRequestSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu,
+    RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu, RegionTruncatedSnafu, Result,
+    UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -74,6 +75,7 @@ use crate::sst::file::FileMeta;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::time_provider::TimeProviderRef;
+use crate::worker::handle_apply_staging::implies;
 
 /// This is the approximate factor to estimate the size of wal.
 const ESTIMATED_WAL_FACTOR: f32 = 0.42825;
@@ -2078,12 +2080,16 @@ impl ManifestContext {
             ));
         }
 
-        if manifest
+        // "Still current" compares the row authorization by its serialized form: a
+        // reference re-authorized after the build captured it (a repartition that
+        // respells the range, e.g. `TIME 1 second` -> `TIME 1000 milliseconds`)
+        // still admits different rows, so the captured source no longer describes
+        // the entry this publication would install over.
+        let source_is_current = manifest
             .files
             .get(&source.file_meta.file_id)
-            .map(AsRef::as_ref)
-            != Some(&source.file_meta)
-        {
+            .is_some_and(|current| current.same_reference(&source.file_meta));
+        if !source_is_current {
             return Ok(IndexPublication::Stale(
                 IndexPublicationStale::SourceChanged,
             ));
@@ -2474,6 +2480,48 @@ impl ManifestContext {
             let RegionMetaAction::Edit(edit) = &action else {
                 continue;
             };
+
+            // Every level: an ordinary edit may keep or narrow a reference's row
+            // authorization but never move it outward. A replay of an import captured
+            // before a remap carries the wider range
+            // (`Some(range) -> None`) and would restore rows the region already gave
+            // up, so `None` never replaces a present range; a respelled predicate is
+            // equal as a value while admitting different rows, so containment is
+            // proved on exact keys rather than predicate equality. An index-only
+            // update keeps the range and passes.
+            //
+            // The staging apply is the path that installs the ranges a remap computed
+            // from both domains, and its admission restamps what it adds (`sequence`,
+            // `preserve_row_sequence`), so its exemption cannot be the exact identity of
+            // the whole description: it compares the physical object the entry names,
+            // and the range it installs was validated before the commit.
+            ensure!(
+                edit.files_to_add.iter().all(|file| {
+                    manifest.files.get(&file.file_id).is_none_or(|current| {
+                        let keeps_or_narrows =
+                            match (current.owned_range.as_deref(), file.owned_range.as_deref()) {
+                                // `None` admits every physical row, so anything is narrower.
+                                (None, _) => true,
+                                (Some(_), None) => false,
+                                // Equal keys are the same authorization. Two ranges that
+                                // only compare equal as Rust `Value`s (`t > TIME 1
+                                // second`, `t > TIME 1000 milliseconds`) imply each other
+                                // while admitting different rows, so a respelling is not a
+                                // narrowing, and only a one-way containment is.
+                                (Some(current_range), Some(new_range)) => {
+                                    new_range.exact_key() == current_range.exact_key()
+                                        || (implies(new_range, current_range)
+                                            && !implies(current_range, new_range))
+                                }
+                            };
+                        keeps_or_narrows || (is_staging && current.is_same_physical_object(file))
+                    })
+                }),
+                InvalidRequestSnafu {
+                    region_id: manifest.metadata.region_id,
+                    reason: "An edit cannot re-authorize a visible reference outside a staging apply",
+                }
+            );
 
             // Checks whether the region is truncated.
             let Some(truncated_entry_id) = manifest.truncated_entry_id else {
@@ -3893,6 +3941,95 @@ mod tests {
         );
     }
 
+    /// A replay of an edit captured before a remap carries the wider range. The
+    /// reference may sit at any level, so the identity check lives on the ordinary
+    /// commit rather than only in the shared slot.
+    #[tokio::test]
+    async fn test_replay_cannot_widen_an_ordinary_level_reference() {
+        use common_time::Timestamp;
+
+        use crate::sst::file::{FileMeta, PartitionExprRef};
+
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let region_id = region.region_id;
+        let file_id = FileId::random();
+        let seconds = || {
+            Some(PartitionExprRef::from(partition::expr::col("ts").gt(
+                datatypes::value::Value::Timestamp(Timestamp::new_second(1)),
+            )))
+        };
+        let millis = || {
+            Some(PartitionExprRef::from(partition::expr::col("ts").gt(
+                datatypes::value::Value::Timestamp(Timestamp::new_millisecond(1000)),
+            )))
+        };
+        // The two spellings are one predicate to `Value` equality, so only the exact
+        // identity can tell them apart.
+        assert_eq!(seconds(), millis());
+        let import = |range: Option<PartitionExprRef>, index_version: u64| {
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                files_to_add: vec![FileMeta {
+                    region_id,
+                    file_id,
+                    level: 0,
+                    index_version,
+                    owned_range: range,
+                    ..Default::default()
+                }],
+                ..empty_edit()
+            }))
+        };
+
+        // The remap narrowed this reference while it sat at L0.
+        region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(seconds(), 0), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            seconds().as_ref(),
+            region.manifest_ctx.manifest().await.files[&file_id]
+                .owned_range
+                .as_ref()
+        );
+
+        // A replay of the import captured before the remap carries no range.
+        let error = region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(None, 0), false)
+            .await
+            .expect_err("a replay must not widen an ordinary-level reference");
+        assert!(
+            error.to_string().contains("cannot re-authorize"),
+            "unexpected error: {error}"
+        );
+
+        // A same-expression replay: equal as a value, different physical predicate.
+        let error = region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(millis(), 0), false)
+            .await
+            .expect_err("a respelled range is a re-authorization, not a repeat");
+        assert!(
+            error.to_string().contains("cannot re-authorize"),
+            "unexpected error: {error}"
+        );
+
+        // The same range again, and an index-only update, stay publishable.
+        region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, import(seconds(), 4), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            seconds().as_ref(),
+            region.manifest_ctx.manifest().await.files[&file_id]
+                .owned_range
+                .as_ref()
+        );
+    }
+
     #[rstest::rstest]
     #[case::writable(false)]
     #[case::downgrading(true)]
@@ -4039,6 +4176,105 @@ mod tests {
                 .get(&source.file_id)
                 .map(AsRef::as_ref),
             Some(&newer_committed)
+        );
+    }
+
+    /// A build captures the reference it plans against. A reference re-authorized
+    /// to a narrower range while the build ran is not that source any more:
+    /// publishing the captured one would install the wider range and the stale
+    /// index view over the current reference. Whether it is still the same source
+    /// is decided on exact keys, never on `PartitionExpr` equality: `t > TIME 1
+    /// second` and `t > TIME 1000 milliseconds` compare equal as Rust `Value`s
+    /// while admitting different rows, so an ordinary edit may not move a
+    /// reference between them.
+    #[tokio::test]
+    async fn test_index_publication_rejects_reauthorized_source_range() {
+        use crate::sst::file::PartitionExprRef;
+
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let held = partition::expr::col("tag_0").gt(datatypes::value::Value::Timestamp(
+            common_time::Timestamp::new_second(1),
+        ));
+        let respelled = partition::expr::col("tag_0").gt(datatypes::value::Value::Timestamp(
+            common_time::Timestamp::new_millisecond(1000),
+        ));
+        assert_eq!(
+            held, respelled,
+            "the two spellings are equal as expressions, which is the trap"
+        );
+        assert_ne!(
+            held.exact_key(),
+            respelled.exact_key(),
+            "ownership is compared on exact keys, so the spellings stay distinct"
+        );
+        // A range the commit check can prove narrower than `held`: it keeps the
+        // conjunct and adds one.
+        let narrowed = held.clone().and(partition::expr::col("tag_0").lt(
+            datatypes::value::Value::Timestamp(common_time::Timestamp::new_second(5)),
+        ));
+        let held_key = Some(held.exact_key());
+        let narrowed_key = Some(narrowed.exact_key());
+        assert_ne!(held_key, narrowed_key);
+
+        let source = crate::sst::file::FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            level: 1,
+            file_size: 1024,
+            owned_range: Some(PartitionExprRef::from(held)),
+            ..Default::default()
+        };
+        let edit = |meta: crate::sst::file::FileMeta| {
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                files_to_add: vec![meta],
+                ..empty_edit()
+            }))
+        };
+        region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, edit(source.clone()), false)
+            .await
+            .unwrap();
+
+        // The build captures `source` and starts.
+        let source_generation = region.version().metadata.schema_version;
+        let captured = IndexBuildSource::new(source.clone(), source_generation);
+
+        // Meanwhile the reference is re-authorized to a strictly narrower range.
+        let mut reauthorized = source.clone();
+        reauthorized.owned_range = Some(PartitionExprRef::from(narrowed));
+        region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, edit(reauthorized), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            narrowed_key,
+            region.manifest_ctx.manifest().await.files[&source.file_id].owned_range_key()
+        );
+
+        let mut updated = source.clone();
+        updated.index_version = 1;
+        updated.index_file_size = 128;
+        assert!(matches!(
+            region
+                .manifest_ctx
+                .update_manifest_for_index(&captured, updated)
+                .await
+                .unwrap(),
+            IndexPublication::Stale(IndexPublicationStale::SourceChanged)
+        ));
+
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(
+            narrowed_key,
+            manifest.files[&source.file_id].owned_range_key(),
+            "the stale build must not supersede the narrower range"
+        );
+        assert_eq!(
+            0, manifest.files[&source.file_id].index_version,
+            "the stale build must not install its index view"
         );
     }
 

@@ -738,11 +738,24 @@ fn output_matches_partition(
     output: &CompactionOutput,
     partition_expr: Option<&PartitionExpr>,
 ) -> bool {
-    partition_expr.is_none()
-        || output
-            .inputs
-            .iter()
-            .all(|input| input.meta_ref().partition_expr.as_deref() == partition_expr)
+    // A ranged reference reads only part of its file, so whole-file summaries
+    // (row count, series count, pk range) do not describe the rows this region
+    // sees and must not be reused as the output's — not even when the region
+    // carries no partition expression.
+    output
+        .inputs
+        .iter()
+        .all(|input| input.meta_ref().owned_range.is_none())
+        && (partition_expr.is_none()
+            || output.inputs.iter().all(|input| {
+                // The reader compares the file's stamp with `same_exact`, so the reuse
+                // decision must too: two literals of different physical types are one
+                // predicate to `==` but describe different row sets.
+                PartitionExpr::same_exact(
+                    input.meta_ref().partition_expr.as_deref(),
+                    partition_expr,
+                )
+            }))
 }
 
 fn reusable_index_inputs(
@@ -1565,10 +1578,29 @@ mod tests {
 
         let scope = PartitionExpr::new(col("tag_0"), RestrictedOp::GtEq, Value::UInt32(10).into());
         let other = PartitionExpr::new(col("tag_0"), RestrictedOp::GtEq, Value::UInt32(20).into());
-        for (scopes, expected) in [
-            (vec![Some(scope.clone()), Some(scope.clone())], true),
-            (vec![Some(scope.clone()), None], false),
-            (vec![Some(scope.clone()), Some(other)], false),
+        // `TIME 1 second` and `TIME 1000 milliseconds` are one predicate to `==` but
+        // two physical filters, so a stamp spelled with the other unit is not the scope.
+        let second = PartitionExpr::new(
+            col("ts"),
+            RestrictedOp::Gt,
+            Value::Timestamp(common_time::Timestamp::new_second(1)).into(),
+        );
+        let millis = PartitionExpr::new(
+            col("ts"),
+            RestrictedOp::Gt,
+            Value::Timestamp(common_time::Timestamp::new_millisecond(1000)).into(),
+        );
+        assert_eq!(second, millis, "`==` cannot tell the two apart");
+        for (target, scopes, expected) in [
+            (
+                scope.clone(),
+                vec![Some(scope.clone()), Some(scope.clone())],
+                true,
+            ),
+            (scope.clone(), vec![Some(scope.clone()), None], false),
+            (scope.clone(), vec![Some(scope.clone()), Some(other)], false),
+            (millis.clone(), vec![Some(second.clone())], false),
+            (millis.clone(), vec![Some(millis.clone())], true),
         ] {
             let output = CompactionOutput {
                 output_level: 1,
@@ -1583,7 +1615,7 @@ mod tests {
                 filter_deleted: true,
                 output_time_range: None,
             };
-            assert_eq!(output_matches_partition(&output, Some(&scope)), expected);
+            assert_eq!(output_matches_partition(&output, Some(&target)), expected);
             assert!(output_matches_partition(&output, None));
         }
     }
