@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use datatypes::arrow::array::{Float64Array, UInt32Array};
-use datatypes::arrow::buffer::ScalarBuffer;
+use datatypes::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
@@ -213,6 +213,29 @@ fn chunked_selection_checks_only_the_latest_eligible_row() {
     let (rows, times) = select(&[0, 1, 2, 10, 20], &fields, 5..=25, 5, 11, 0).unwrap();
     assert_eq!(rows, [2, 4, 4]);
     assert_eq!(times, [5, 20, 25]);
+}
+
+#[test]
+fn dense_instant_keeps_null_stale_bits_and_wide_lookback() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let fields = SeriesFields::one(Samples::from_float(Float64Array::new(
+        vec![stale, stale, 2.0, 3.0].into(),
+        Some(NullBuffer::from(vec![false, true, true, true])),
+    )));
+    assert_eq!(
+        select(&[-20, -10, 0, 10], &fields, -17..=13, 10, 20, 3).unwrap(),
+        (vec![0, 2, 3], vec![-17, 3, 13]),
+    );
+
+    let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0])));
+    assert_eq!(
+        select(&[i64::MIN + 1], &fields, i64::MIN..=i64::MIN, 1, 3, -2).unwrap(),
+        (vec![0], vec![i64::MIN]),
+    );
+    assert_eq!(
+        select(&[i64::MAX - 1], &fields, i64::MAX..=i64::MAX, 1, 10, -3).unwrap(),
+        (vec![0], vec![i64::MAX]),
+    );
 }
 
 #[test]
