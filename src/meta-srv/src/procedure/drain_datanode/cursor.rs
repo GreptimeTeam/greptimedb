@@ -14,7 +14,7 @@
 
 use std::any::Any;
 
-use common_meta::peer::Peer;
+use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
@@ -23,10 +23,7 @@ use store_api::storage::RegionId;
 use crate::error::{self, Result};
 use crate::procedure::drain_datanode::dispatch::Dispatch;
 use crate::procedure::drain_datanode::drain_datanode_end::DrainDatanodeEnd;
-use crate::procedure::drain_datanode::utils::batch_aggregator::BatchAggregator;
 use crate::procedure::drain_datanode::{Context, MAX_RESCAN_ROUNDS, State, utils};
-use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
-use crate::procedure::region_migration::manager::RegionMigrationTriggerReason;
 use crate::procedure::region_migration::utils::RegionMigrationTaskBatch;
 
 /// Buffers a multiple of the round budget to gather same-topic regions while bounding memory.
@@ -105,13 +102,11 @@ impl DrainDatanodeCursor {
 
     /// Fills this round's region budget, retaining partial work on retryable errors.
     async fn prepare_batches(&mut self, ctx: &mut Context) -> Result<()> {
-        let mut automatic_selection_inputs = None;
+        let mut selection_inputs = None;
         loop {
             utils::ensure_drain_deadline(ctx)?;
             if !self.region_group.is_empty() {
-                let batches = self
-                    .prepare_migrations(ctx, &mut automatic_selection_inputs)
-                    .await?;
+                let batches = self.prepare_migrations(ctx, &mut selection_inputs).await?;
                 self.batches.extend(batches);
                 self.region_group.clear();
             }
@@ -141,10 +136,44 @@ impl DrainDatanodeCursor {
     async fn prepare_migrations(
         &mut self,
         ctx: &mut Context,
-        automatic_selection_inputs: &mut Option<utils::AutomaticSelectionInputs>,
+        selection_inputs: &mut Option<utils::SelectionInputs>,
     ) -> Result<Vec<RegionMigrationTaskBatch>> {
-        let mut automatic_routes = Vec::new();
-        let mut targets = Vec::new();
+        let routes = self.routes_to_drain(ctx).await?;
+        if routes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets = match ctx.persistent_ctx.target_node_id {
+            Some(target) => utils::select_pinned_targets(ctx, target, routes).await?,
+            None => {
+                let inputs = match selection_inputs {
+                    Some(inputs) => inputs,
+                    None => match utils::SelectionInputs::load(
+                        ctx.affinity_resolver.as_deref(),
+                        &ctx.node_scheduling_manager,
+                        ctx.persistent_ctx.node_id,
+                    )
+                    .await
+                    {
+                        Ok(inputs) => selection_inputs.insert(inputs),
+                        Err(error) => {
+                            let regions = routes
+                                .iter()
+                                .map(|route| route.region.id)
+                                .collect::<Vec<_>>();
+                            ctx.handle_migration_error(error, &regions)?;
+                            return Ok(Vec::new());
+                        }
+                    },
+                };
+                utils::select_automatic_targets(ctx, inputs, routes).await?
+            }
+        };
+        Ok(utils::into_batches(ctx.persistent_ctx.node_id, targets))
+    }
+
+    /// Reads the current routes of regions eligible for drain in this scan group.
+    async fn routes_to_drain(&self, ctx: &mut Context) -> Result<Vec<RegionRoute>> {
+        let mut routes = Vec::new();
         for region_id in self.region_group.iter().copied() {
             // The scan emitted this group, so busy regions will be revisited on its confirmation scan.
             if ctx.volatile_ctx.failed_regions.contains(&region_id)
@@ -152,57 +181,20 @@ impl DrainDatanodeCursor {
             {
                 continue;
             }
-            let route = match utils::region_to_drain(ctx, region_id).await {
-                Ok(Some(route)) => route,
-                Ok(None) => continue,
-                Err(error) => {
-                    ctx.handle_migration_error(error, &[region_id])?;
-                    continue;
-                }
-            };
-            if let Some(target) = ctx.persistent_ctx.target_node_id {
-                match utils::select_pinned_target(ctx, target, &route).await {
-                    Ok(peer) => targets.push((region_id, peer)),
-                    Err(error) => ctx.handle_migration_error(error, &[region_id])?,
-                }
-            } else {
-                automatic_routes.push(route);
+            match utils::region_to_drain(
+                &ctx.table_metadata_manager,
+                &ctx.region_migration_manager,
+                ctx.persistent_ctx.node_id,
+                region_id,
+            )
+            .await
+            {
+                Ok(Some(route)) => routes.push(route),
+                Ok(None) => {}
+                Err(error) => ctx.handle_migration_error(error, &[region_id])?,
             }
         }
-        if !automatic_routes.is_empty() {
-            let inputs = match automatic_selection_inputs {
-                Some(inputs) => inputs,
-                None => match utils::AutomaticSelectionInputs::load(ctx).await {
-                    Ok(inputs) => automatic_selection_inputs.insert(inputs),
-                    Err(error) => {
-                        let regions = automatic_routes
-                            .iter()
-                            .map(|route| route.region.id)
-                            .collect::<Vec<_>>();
-                        ctx.handle_migration_error(error, &regions)?;
-                        return Ok(Vec::new());
-                    }
-                },
-            };
-            targets.extend(utils::select_automatic_targets(ctx, inputs, automatic_routes).await?);
-        }
-        let groups =
-            BatchAggregator::group(targets.into_iter().map(|(id, peer)| (peer.id, (id, peer))));
-        let batches = groups
-            .into_iter()
-            .map(|(_, tasks)| {
-                RegionMigrationTaskBatch {
-                    region_ids: tasks.iter().map(|(id, _)| *id).collect(),
-                    from_peer: Peer::empty(ctx.persistent_ctx.node_id),
-                    to_peer: tasks[0].1.clone(),
-                    // Downgrade and catchup share this batch budget; downgrade requests run
-                    // concurrently rather than receiving a separate budget per region.
-                    timeout: DEFAULT_REGION_MIGRATION_TIMEOUT,
-                    trigger_reason: RegionMigrationTriggerReason::Manual,
-                }
-            })
-            .collect();
-        Ok(batches)
+        Ok(routes)
     }
 }
 
@@ -910,6 +902,97 @@ mod tests {
             assert!(ctx.volatile_ctx.failed_regions.is_empty());
             assert_migrated_regions(&ctx, 0, 0);
             assert!(env.region_migration_manager.tracker().contains(region_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pinned_selection_checks_the_target_once_per_scan_group() {
+        use common_meta::peer::PeerDiscoveryRef;
+
+        struct CountingDiscovery {
+            inner: PeerDiscoveryRef,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl PeerDiscovery for CountingDiscovery {
+            async fn active_frontends(&self) -> MetaResult<Vec<NodeInfo>> {
+                self.inner.active_frontends().await
+            }
+
+            async fn active_datanodes(
+                &self,
+                filter: Option<for<'a> fn(&'a NodeWorkloads) -> bool>,
+            ) -> MetaResult<Vec<NodeInfo>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.active_datanodes(filter).await
+            }
+
+            async fn active_flownodes(
+                &self,
+                filter: Option<for<'a> fn(&'a NodeWorkloads) -> bool>,
+            ) -> MetaResult<Vec<NodeInfo>> {
+                self.inner.active_flownodes(filter).await
+            }
+        }
+
+        for strategy in [
+            DrainDatanodeStrategy::FailFast,
+            DrainDatanodeStrategy::TryAll,
+        ] {
+            let env = TestEnv::new().await;
+            let regions = (0..4)
+                .map(|index| RegionId::new(1024, index))
+                .collect::<Vec<_>>();
+            let mut routes = regions
+                .iter()
+                .map(|region| leader_region(*region, 1))
+                .collect::<Vec<_>>();
+            for route in &mut routes[..2] {
+                route.follower_peers.push(Peer::empty(2));
+            }
+            env.table_metadata_manager
+                .create_table_metadata(
+                    new_test_table_info(1024),
+                    TableRouteValue::physical(routes),
+                    regions
+                        .iter()
+                        .map(|region| {
+                            (
+                                region.region_number(),
+                                WalOptions::Kafka(KafkaWalOptions::new("topic".into())),
+                            )
+                        })
+                        .collect(),
+                )
+                .await
+                .unwrap();
+            let mut ctx = env.context(new_persistent_context(Some(2), strategy));
+            let discovery = Arc::new(CountingDiscovery {
+                inner: ctx.selector_ctx.peer_discovery.clone(),
+                calls: AtomicUsize::new(0),
+            });
+            ctx.selector_ctx.peer_discovery = discovery.clone();
+
+            let result = DrainDatanodeCursor::default()
+                .next(&mut ctx, &TestingEnv::procedure_context())
+                .await;
+            match strategy {
+                DrainDatanodeStrategy::FailFast => {
+                    let error = result.unwrap_err();
+                    assert!(matches!(
+                        error,
+                        error::Error::DrainDatanodeAbort { failed_regions, .. }
+                            if failed_regions == regions[..1]
+                    ));
+                }
+                DrainDatanodeStrategy::TryAll => {
+                    let (state, _) = result.unwrap();
+                    assert_eq!(regions[2..], dispatch_regions(state.as_ref()));
+                    assert_eq!(regions[..2], ctx.volatile_ctx.failed_regions);
+                }
+            }
+            assert_eq!(1, discovery.calls.load(Ordering::Relaxed));
         }
     }
 

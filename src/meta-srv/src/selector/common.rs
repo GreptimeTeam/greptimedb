@@ -24,9 +24,9 @@ use snafu::{ResultExt, ensure};
 
 use crate::error;
 use crate::error::Result;
-use crate::metasrv::{SelectTarget, SelectorContext};
-use crate::selector::SelectorOptions;
+use crate::metasrv::{SelectTarget, SelectorContext, SelectorRef};
 use crate::selector::weighted_choose::{WeightedChoose, WeightedItem};
+use crate::selector::{SelectionAffinity, SelectorOptions, SelectorOptionsBuilder};
 
 /// Returns active datanodes that may receive new regions.
 pub(crate) async fn active_schedulable_datanodes(
@@ -44,16 +44,19 @@ pub(crate) async fn active_schedulable_datanodes(
         .collect())
 }
 
-/// Resolves a source node's affinity for best-effort migration placement.
-pub(crate) async fn resolve_migration_affinity(
+/// Resolves the affinity requirements of a datanode for best-effort placement.
+///
+/// Returns `None` when no resolver is configured, the datanode has no
+/// requirements, or resolution fails.
+pub(crate) async fn resolve_datanode_affinity(
     resolver: Option<&dyn AffinityResolver>,
-    source: DatanodeId,
+    datanode_id: DatanodeId,
 ) -> Result<Option<AffinityRequirements>> {
     let Some(resolver) = resolver else {
         return Ok(None);
     };
     match resolver
-        .resolve(&[AffinityReference::Datanode(source)])
+        .resolve(&[AffinityReference::Datanode(datanode_id)])
         .await
     {
         Ok(mut resolved) => {
@@ -66,15 +69,38 @@ pub(crate) async fn resolve_migration_affinity(
             let affinity = resolved.pop().flatten();
             if affinity.is_none() {
                 warn!(
-                    "Source affinity unavailable for datanode {source}; selecting migration targets without affinity"
+                    "No affinity requirements for datanode {datanode_id}; placement continues without affinity"
                 );
             }
             Ok(affinity)
         }
         Err(error) => {
-            warn!(error; "Failed to resolve source affinity for datanode {source}; selecting migration targets without affinity");
+            warn!(error; "Failed to resolve affinity for datanode {datanode_id}; placement continues without affinity");
             Ok(None)
         }
+    }
+}
+
+/// Selects peers for a group with shared exclusions. An eligible peer may be reused.
+/// Returns no peers when the selector reports insufficient candidates.
+pub(crate) async fn select_peers_for_group(
+    selector: &SelectorRef,
+    ctx: &SelectorContext,
+    affinity: SelectionAffinity<'_>,
+    count: usize,
+    exclude_peer_ids: HashSet<DatanodeId>,
+    workload_filter: Option<fn(&NodeWorkloads) -> bool>,
+) -> Result<Vec<Peer>> {
+    let mut builder = SelectorOptionsBuilder::new(affinity)
+        .min_required_items(count)
+        .allow_duplication(true)
+        .exclude_peer_ids(exclude_peer_ids);
+    if let Some(filter) = workload_filter {
+        builder = builder.workload_filter(filter);
+    }
+    match selector.select(ctx, builder.build()).await {
+        Err(error::Error::NoEnoughAvailableNode { .. }) => Ok(Vec::new()),
+        result => result,
     }
 }
 

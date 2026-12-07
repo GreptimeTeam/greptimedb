@@ -18,7 +18,7 @@ pub(crate) mod scan;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use common_meta::DatanodeId;
-use common_meta::affinity::AffinityRequirements;
+use common_meta::affinity::{AffinityFallback, AffinityRequirements, AffinityResolver};
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::peer::Peer;
@@ -30,9 +30,18 @@ use store_api::storage::RegionId;
 
 use crate::error::{self, Result};
 use crate::key::NodeSchedulingRole;
+use crate::metasrv::SelectorContext;
+use crate::node_scheduling::NodeSchedulingManager;
 use crate::procedure::drain_datanode::Context;
-use crate::procedure::region_migration::utils as migration_utils;
-use crate::selector::{SelectionAffinity, SelectorOptionsBuilder, common};
+use crate::procedure::drain_datanode::utils::batch_aggregator::BatchAggregator;
+use crate::procedure::region_migration::DEFAULT_REGION_MIGRATION_TIMEOUT;
+use crate::procedure::region_migration::manager::{
+    RegionMigrationManager, RegionMigrationTriggerReason,
+};
+use crate::procedure::region_migration::utils::{
+    self as migration_utils, RegionMigrationTaskBatch,
+};
+use crate::selector::{SelectionAffinity, common};
 
 /// Returns the datanode's current role in the region.
 pub(super) fn region_role(route: &RegionRoute, node_id: DatanodeId) -> Option<RegionRole> {
@@ -68,14 +77,15 @@ pub(super) async fn get_region_route(
 }
 
 /// Returns the route if the source still hosts a role covered by this drain.
-pub(super) async fn region_to_drain(
-    ctx: &mut Context,
+pub(crate) async fn region_to_drain(
+    metadata: &TableMetadataManagerRef,
+    migration_manager: &RegionMigrationManager,
+    node_id: DatanodeId,
     region_id: RegionId,
 ) -> Result<Option<RegionRoute>> {
-    let route = get_region_route(&ctx.table_metadata_manager, region_id).await?;
+    let route = get_region_route(metadata, region_id).await?;
     Ok(route.filter(|route| {
-        region_role(route, ctx.persistent_ctx.node_id)
-            .is_some_and(|role| ctx.region_migration_manager.supports_region_role(role))
+        region_role(route, node_id).is_some_and(|role| migration_manager.supports_region_role(role))
     }))
 }
 
@@ -96,37 +106,64 @@ pub(crate) fn ensure_drain_deadline(ctx: &Context) -> Result<()> {
     .fail()
 }
 
-/// Resolves the explicit destination if it can receive this region.
-pub(crate) async fn select_pinned_target(
+/// Resolves a pinned destination once for the group and checks each region for conflicts.
+pub(crate) async fn select_pinned_targets(
     ctx: &mut Context,
     target: DatanodeId,
-    route: &RegionRoute,
-) -> Result<Peer> {
-    let peer = common::active_schedulable_datanodes(&ctx.selector_ctx, None)
-        .await?
-        .into_iter()
-        .map(|datanode| datanode.peer)
-        .find(|peer| peer.id == target && !migration_utils::datanode_hosts_region(route, peer.id));
-    peer.ok_or_else(|| no_migration_target(ctx.persistent_ctx.node_id, &[route.region.id]))
+    routes: Vec<RegionRoute>,
+) -> Result<Vec<(RegionId, Peer)>> {
+    let peer = match common::active_schedulable_datanodes(&ctx.selector_ctx, None).await {
+        Ok(nodes) => nodes
+            .into_iter()
+            .map(|node| node.peer)
+            .find(|peer| peer.id == target),
+        Err(error) => {
+            let regions = routes
+                .iter()
+                .map(|route| route.region.id)
+                .collect::<Vec<_>>();
+            ctx.handle_migration_error(error, &regions)?;
+            return Ok(Vec::new());
+        }
+    };
+
+    let mut targets = Vec::with_capacity(routes.len());
+    for route in routes {
+        let region_id = route.region.id;
+        if let Some(peer) = peer
+            .as_ref()
+            .filter(|peer| !migration_utils::datanode_hosts_region(&route, peer.id))
+        {
+            targets.push((region_id, peer.clone()));
+        } else {
+            let regions = [region_id];
+            ctx.handle_migration_error(
+                no_migration_target(ctx.persistent_ctx.node_id, &regions),
+                &regions,
+            )?;
+        }
+    }
+    Ok(targets)
 }
 
-/// Inputs shared by automatic selections in a dispatch round.
-pub(crate) struct AutomaticSelectionInputs {
+/// Inputs shared by selection groups in a dispatch round.
+pub(crate) struct SelectionInputs {
     affinity: Option<AffinityRequirements>,
     unavailable_node_ids: HashSet<DatanodeId>,
 }
 
-impl AutomaticSelectionInputs {
+impl SelectionInputs {
     /// Loads affinity and the node exclusions shared by the dispatch round.
-    pub(crate) async fn load(ctx: &mut Context) -> Result<Self> {
-        let source = ctx.persistent_ctx.node_id;
-        let affinity =
-            common::resolve_migration_affinity(ctx.affinity_resolver.as_deref(), source).await?;
-        let mut unavailable_node_ids = ctx
-            .node_scheduling_manager
+    pub(crate) async fn load(
+        resolver: Option<&dyn AffinityResolver>,
+        scheduling_manager: &NodeSchedulingManager,
+        node_id: DatanodeId,
+    ) -> Result<Self> {
+        let affinity = common::resolve_datanode_affinity(resolver, node_id).await?;
+        let mut unavailable_node_ids = scheduling_manager
             .list_unschedulable_node_ids(NodeSchedulingRole::Datanode)
             .await?;
-        unavailable_node_ids.insert(source);
+        unavailable_node_ids.insert(node_id);
         Ok(Self {
             affinity,
             unavailable_node_ids,
@@ -134,13 +171,52 @@ impl AutomaticSelectionInputs {
     }
 }
 
-/// Selects together regions in a scan group that have the same existing peers.
+/// Selects targets for regions with identical exclusions in the current scan group.
 pub(crate) async fn select_automatic_targets(
     ctx: &mut Context,
-    inputs: &AutomaticSelectionInputs,
+    inputs: &SelectionInputs,
     routes: Vec<RegionRoute>,
 ) -> Result<Vec<(RegionId, Peer)>> {
-    let mut groups = BTreeMap::<BTreeSet<_>, Vec<_>>::new();
+    // An unpinned drain prioritizes evacuating the node when affinity cannot be satisfied.
+    let selector_ctx = SelectorContext {
+        affinity_fallback: AffinityFallback::Unconstrained,
+        ..ctx.selector_ctx.clone()
+    };
+    let mut targets = Vec::new();
+    for (host_ids, regions) in group_by_hosts(inputs, routes) {
+        targets
+            .extend(select_automatic_group(ctx, &selector_ctx, inputs, host_ids, regions).await?);
+    }
+    Ok(targets)
+}
+
+/// Groups selected regions by their destination for dispatch.
+pub(crate) fn into_batches(
+    node_id: DatanodeId,
+    targets: Vec<(RegionId, Peer)>,
+) -> Vec<RegionMigrationTaskBatch> {
+    BatchAggregator::group(
+        targets
+            .into_iter()
+            .map(|(region, peer)| (peer.id, (region, peer))),
+    )
+    .into_iter()
+    .map(|(_, targets)| RegionMigrationTaskBatch {
+        region_ids: targets.iter().map(|(region, _)| *region).collect(),
+        from_peer: Peer::empty(node_id),
+        to_peer: targets[0].1.clone(),
+        // Downgrade and catchup share this batch budget.
+        timeout: DEFAULT_REGION_MIGRATION_TIMEOUT,
+        trigger_reason: RegionMigrationTriggerReason::Manual,
+    })
+    .collect()
+}
+
+fn group_by_hosts(
+    inputs: &SelectionInputs,
+    routes: Vec<RegionRoute>,
+) -> BTreeMap<BTreeSet<DatanodeId>, Vec<RegionId>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
     for route in routes {
         // Hosts already excluded for the whole round do not distinguish selection groups.
         let host_ids = route
@@ -152,34 +228,43 @@ pub(crate) async fn select_automatic_targets(
             .collect();
         groups.entry(host_ids).or_default().push(route.region.id);
     }
+    groups
+}
 
-    let mut targets = Vec::new();
-    for (host_ids, regions) in groups {
-        let mut exclude_peer_ids = inputs.unavailable_node_ids.clone();
-        exclude_peer_ids.extend(host_ids);
-        let options = SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
-            inputs.affinity.as_ref(),
-        ))
-        .min_required_items(regions.len())
-        .allow_duplication(true)
-        .exclude_peer_ids(exclude_peer_ids)
-        .build();
-        let peers = match ctx.selector.select(&ctx.selector_ctx, options).await {
-            Ok(peers) => peers,
-            Err(error::Error::NoEnoughAvailableNode { .. }) => Vec::new(),
-            Err(error) => {
-                ctx.handle_migration_error(error, &regions)?;
-                continue;
-            }
-        };
-        if peers.len() < regions.len() {
-            let unplaced = &regions[peers.len()..];
-            let error = no_migration_target(ctx.persistent_ctx.node_id, unplaced);
-            ctx.handle_migration_error(error, unplaced)?;
+async fn select_automatic_group(
+    ctx: &mut Context,
+    selector_ctx: &SelectorContext,
+    inputs: &SelectionInputs,
+    host_ids: BTreeSet<DatanodeId>,
+    regions: Vec<RegionId>,
+) -> Result<Vec<(RegionId, Peer)>> {
+    let mut exclude_peer_ids = inputs.unavailable_node_ids.clone();
+    exclude_peer_ids.extend(host_ids);
+    let peers = match common::select_peers_for_group(
+        &ctx.selector,
+        selector_ctx,
+        SelectionAffinity::from_requirements(inputs.affinity.as_ref()),
+        regions.len(),
+        exclude_peer_ids,
+        None,
+    )
+    .await
+    {
+        Ok(peers) => peers,
+        Err(error) => {
+            ctx.handle_migration_error(error, &regions)?;
+            return Ok(Vec::new());
         }
-        targets.extend(regions.into_iter().zip(peers));
+    };
+
+    if peers.len() < regions.len() {
+        let unplaced = &regions[peers.len()..];
+        ctx.handle_migration_error(
+            no_migration_target(ctx.persistent_ctx.node_id, unplaced),
+            unplaced,
+        )?;
     }
-    Ok(targets)
+    Ok(regions.into_iter().zip(peers).collect())
 }
 
 fn no_migration_target(node_id: DatanodeId, regions: &[RegionId]) -> error::Error {
@@ -209,11 +294,17 @@ mod tests {
     use crate::selector::{Selector, SelectorOptions};
 
     async fn select_target(ctx: &mut Context, route: RegionRoute) -> error::Result<Peer> {
-        if let Some(target) = ctx.persistent_ctx.target_node_id {
-            return utils::select_pinned_target(ctx, target, &route).await;
-        }
-        let inputs = utils::AutomaticSelectionInputs::load(ctx).await?;
-        let mut targets = utils::select_automatic_targets(ctx, &inputs, vec![route]).await?;
+        let mut targets = if let Some(target) = ctx.persistent_ctx.target_node_id {
+            utils::select_pinned_targets(ctx, target, vec![route]).await?
+        } else {
+            let inputs = utils::SelectionInputs::load(
+                ctx.affinity_resolver.as_deref(),
+                &ctx.node_scheduling_manager,
+                ctx.persistent_ctx.node_id,
+            )
+            .await?;
+            utils::select_automatic_targets(ctx, &inputs, vec![route]).await?
+        };
         assert_eq!(targets.len(), 1);
         Ok(targets.remove(0).1)
     }

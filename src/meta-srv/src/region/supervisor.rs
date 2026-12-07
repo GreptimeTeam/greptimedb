@@ -55,7 +55,7 @@ use crate::procedure::region_migration::{
     DEFAULT_REGION_MIGRATION_TIMEOUT, RegionMigrationProcedureTask,
 };
 use crate::region::failure_detector::RegionFailureDetector;
-use crate::selector::{SelectionAffinity, SelectorOptionsBuilder, common};
+use crate::selector::{SelectionAffinity, common};
 use crate::state::StateRef;
 
 /// `DatanodeHeartbeat` represents the heartbeat signal sent from a datanode.
@@ -681,7 +681,7 @@ impl RegionSupervisor {
         exclude_peer_ids_by_region: &HashMap<RegionId, BTreeSet<DatanodeId>>,
     ) -> Result<Vec<(RegionId, Peer)>> {
         let affinity =
-            common::resolve_migration_affinity(self.affinity_resolver.as_deref(), from_peer_id)
+            common::resolve_datanode_affinity(self.affinity_resolver.as_deref(), from_peer_id)
                 .await?;
         let mut exclude_peer_ids: HashSet<u64> =
             HashSet::from_iter(failure_datanodes.iter().copied());
@@ -711,20 +711,16 @@ impl RegionSupervisor {
                 for (excluded, regions) in groups {
                     let mut exclude_peer_ids = exclude_peer_ids.clone();
                     exclude_peer_ids.extend(excluded);
-                    let opts = SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
-                        affinity.as_ref(),
-                    ))
-                    .min_required_items(regions.len())
-                    .allow_duplication(true)
-                    .exclude_peer_ids(exclude_peer_ids)
-                    .workload_filter(accept_ingest_workload)
-                    .build();
-                    match selector.select(&self.selector_context, opts).await {
-                        Ok(peers) => region_peers.extend(regions.into_iter().zip(peers)),
-                        // Other groups may still have candidates.
-                        Err(error::Error::NoEnoughAvailableNode { .. }) => {}
-                        Err(err) => return Err(err),
-                    }
+                    let peers = common::select_peers_for_group(
+                        selector,
+                        &self.selector_context,
+                        SelectionAffinity::from_requirements(affinity.as_ref()),
+                        regions.len(),
+                        exclude_peer_ids,
+                        Some(accept_ingest_workload),
+                    )
+                    .await?;
+                    region_peers.extend(regions.into_iter().zip(peers));
                 }
                 region_peers
             }

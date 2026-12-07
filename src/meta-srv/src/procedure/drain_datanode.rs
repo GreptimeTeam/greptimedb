@@ -27,7 +27,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use common_meta::DatanodeId;
-use common_meta::affinity::{AffinityFallback, AffinityResolverRef};
+use common_meta::affinity::AffinityResolverRef;
 use common_meta::key::TableMetadataManagerRef;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
@@ -176,12 +176,7 @@ impl Context {
             table_metadata_manager,
             node_scheduling_manager,
             region_migration_manager,
-            // Prefer matching peers, but allow an operator to evacuate a node even
-            // when there is no eligible destination in its affinity group.
-            selector_ctx: SelectorContext {
-                affinity_fallback: AffinityFallback::Unconstrained,
-                ..selector_ctx
-            },
+            selector_ctx,
             selector,
             affinity_resolver,
         }
