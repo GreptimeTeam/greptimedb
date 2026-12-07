@@ -43,6 +43,8 @@ pub const EXPLAIN_VERBOSE_NODE_NAME: &str = "EXPLAIN VERBOSE";
 pub const ANALYZE_NODE_NAME: &str = "ANALYZE";
 pub const ANALYZE_VERBOSE_NODE_NAME: &str = "ANALYZE VERBOSE";
 pub const ALIAS_NODE_NAME: &str = "ALIAS";
+/// The smallest step the PromQL planner can evaluate, as it works in milliseconds.
+const MIN_PROMQL_STEP: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone)]
 pub enum QueryStatement {
@@ -161,11 +163,7 @@ impl QueryLanguageParser {
                 query: &query.query,
             })?;
 
-        let step = query
-            .step
-            .parse::<u64>()
-            .map(Duration::from_secs)
-            .or_else(|_| promql_parser::util::parse_duration(&query.step))
+        let step = Self::parse_promql_step(&query.step)
             .map_err(|msg| BoxedError::new(PlainError::new(msg, StatusCode::InvalidArguments)))
             .context(QueryParseSnafu {
                 query: &query.query,
@@ -204,6 +202,37 @@ impl QueryLanguageParser {
             }),
         });
         eval_stmt
+    }
+
+    /// Parses the evaluation step like Prometheus: a number of seconds or a duration string.
+    /// The planner evaluates in whole milliseconds, so a step below 1ms is rejected rather
+    /// than truncated to zero.
+    fn parse_promql_step(step: &str) -> std::result::Result<Duration, String> {
+        // Numbers are parsed here because `parse_duration` panics on a negative, NaN or
+        // overflowing number of seconds.
+        let duration = match step.parse::<f64>() {
+            Ok(secs) if secs <= 0.0 => {
+                return Err(
+                    "zero or negative query resolution step widths are not accepted. Try a positive integer"
+                        .to_string(),
+                );
+            }
+            Ok(secs) => Duration::try_from_secs_f64(secs)
+                .map_err(|e| format!("cannot parse {step:?} to a valid duration: {e}"))?,
+            Err(_) => promql_parser::util::parse_duration(step)?,
+        };
+        if duration < MIN_PROMQL_STEP {
+            return Err(format!(
+                "query resolution step width {step} is not supported, it must be at least 1ms"
+            ));
+        }
+        // Prometheus keeps the step in int64 nanoseconds; a larger one would wrap in the planner.
+        if i64::try_from(duration.as_nanos()).is_err() {
+            return Err(format!(
+                "cannot parse {step:?} to a valid duration. It overflows int64"
+            ));
+        }
+        Ok(duration)
     }
 
     pub fn parse_promql_timestamp(timestamp: &str) -> Result<SystemTime> {

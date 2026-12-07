@@ -660,6 +660,14 @@ pub async fn range_query(
         @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
         StatusCode::InvalidArguments
     );
+    if let QueryStatement::Promql(eval_stmt, _) = prom_query.statement()
+        && eval_stmt.end < eval_stmt.start
+    {
+        return PrometheusJsonResponse::error(
+            StatusCode::InvalidArguments,
+            "end timestamp must not be before start time",
+        );
+    }
     let promql_expr = prom_query.expr();
     // Prometheus rejects a range-vector expression in a range query even when start == end,
     // which the planner cannot tell apart from an instant query.
