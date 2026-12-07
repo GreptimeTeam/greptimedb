@@ -923,6 +923,66 @@ fn constant_operation_arrays_share_buffers() {
 }
 
 #[tokio::test]
+async fn deferred_float_put_sequences_match_a_clipped_read() {
+    use crate::series_index::format::PutSequence;
+
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = (0..200)
+        .map(|index| {
+            (
+                1,
+                7,
+                i64::from(index),
+                index as u64 + 1,
+                api::v1::OpType::Put as u8,
+                Some(f64::from(index).to_bits()),
+            )
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].columns[1].payload.compression, 1);
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut request = full_request();
+    request.start = Some(41);
+    request.end = Some(87);
+    let eager = reader
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    request.defer_sequences = true;
+    let mut stream = reader.read_for_merge(request, true).unwrap();
+    let Some(MergeSamples::FloatPut { block, .. }) = stream.try_next().await.unwrap() else {
+        panic!("expected a float Put block");
+    };
+    let PutSequence::Deferred(sequence) = block.sequence else {
+        panic!("expected compressed sequences to be deferred");
+    };
+    assert!(sequence.values().is_none());
+    assert!(sequence.resolve().unwrap());
+    assert!(!sequence.resolve().unwrap());
+    assert!(
+        sequence
+            .values()
+            .unwrap()
+            .iter()
+            .copied()
+            .eq(collect_rows(&eager).iter().map(|row| row.3))
+    );
+    assert!(stream.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn operation_array_clipping_keeps_row_order() {
     let store = store();
     let m = metadata();
