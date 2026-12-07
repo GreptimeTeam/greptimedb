@@ -67,8 +67,8 @@ use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
-    self, FormatReader, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
-    SeriesReadRequest,
+    self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    SamplesReadRequest, SeriesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -820,12 +820,13 @@ impl ColumnarPreparedSource {
             // tree once for all sample readers in this range.
             let selection = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
             let sample_candidates = if samples.is_empty() { &[] } else { &candidates[range.clone()] };
-            let selection_bytes = sample_candidates.len() * (std::mem::size_of::<ExactSeriesKey>() + 32);
+            let selection_bytes = sample_candidates.len()
+                * (std::mem::size_of::<ExactSeriesKey>() + std::mem::size_of::<MetricSeriesId>() + 64);
             selection.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
             let keys = Arc::new(sample_candidates
                 .iter()
                 .map(|candidate| candidate.key.clone())
-                .collect::<BTreeSet<_>>());
+                .collect::<SampleKeySelection>());
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -840,9 +841,6 @@ impl ColumnarPreparedSource {
                 let keys = keys.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
-                    // Each sample reader derives its own coarse pruning set.
-                    let ids_bytes = range.len() * (std::mem::size_of::<MetricSeriesId>() + 32);
-                    reservation.try_grow(ids_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
                     let mut stage_metrics = crate::metrics::ColumnarReadMetrics::default();
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();

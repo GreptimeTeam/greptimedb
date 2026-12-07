@@ -718,7 +718,7 @@ impl Decoder {
                 if request
                     .keys
                     .as_ref()
-                    .is_some_and(|keys| !keys.contains(key))
+                    .is_some_and(|keys| !keys.keys().contains(key))
                 {
                     continue;
                 }

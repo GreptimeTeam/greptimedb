@@ -42,7 +42,8 @@ use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result}
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
-    MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest, ScalarPutBlock,
+    MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    ScalarPutBlock,
 };
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
@@ -432,13 +433,12 @@ impl SamplesFormatReader for SamplesReader {
                 .is_none_or(|(start, end)| start <= end),
             "reversed sample time range",
         )?;
-        let ids: Option<BTreeSet<_>> = request
+        let empty = request
             .keys
             .as_ref()
-            .map(|keys| keys.iter().map(ExactSeriesKey::id).collect());
-        let empty = ids.as_ref().is_some_and(BTreeSet::is_empty)
+            .is_some_and(|keys| keys.ids().is_empty())
             || request.start.zip(request.end).is_some_and(|(a, b)| a == b);
-        let complete = ids.is_none()
+        let complete = request.keys.is_none()
             && request.table_id.is_none()
             && request.start.is_none()
             && request.end.is_none();
@@ -469,6 +469,7 @@ impl SamplesFormatReader for SamplesReader {
                 .then(|| ipc_pages::flat_page_schema(&projected));
             return Ok(Box::pin(async_stream::try_stream! {
                 if empty { return; }
+                let ids = request.keys.as_deref().map(SampleKeySelection::ids);
                 let samples = samples_meta(&handle)?;
                 let mut decoder = ipc_pages::Decoder::default();
                 let consumer = |name| {
@@ -477,7 +478,7 @@ impl SamplesFormatReader for SamplesReader {
                 let mut metrics = ColumnarReadMetrics::default();
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
-                    if !matches(bounds, &request, ids.as_ref()) { continue; }
+                    if !matches(bounds, &request, ids) { continue; }
                     let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                     let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                         let part_open_started = Instant::now();
@@ -489,7 +490,7 @@ impl SamplesFormatReader for SamplesReader {
                     let reader = reader.clone().with_refill();
                     let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                     let descriptor = part.clone();
-                    let point = ids.as_ref().filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
+                    let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
                     let groups = if let Some(id) = point {
                         Arc::new(tail_groups[part.part_id as usize].point(id)?)
                     } else {
@@ -511,7 +512,7 @@ impl SamplesFormatReader for SamplesReader {
                     // Adjacent groups can share an exact-key boundary. Keep both
                     // ends inclusive so we retain every fragment of a selected series.
                     for (index, group) in groups.iter().enumerate() {
-                        if !matches(group.root.bounds, &request, ids.as_ref()) { continue; }
+                        if !matches(group.root.bounds, &request, ids) { continue; }
                         if index >= window_limit {
                             window = None;
                             if let Some(reservation) = &window_reservation {
@@ -551,7 +552,7 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
                             yield MergeSamples::Batch(batch);
                         }
                     }
@@ -561,6 +562,7 @@ impl SamplesFormatReader for SamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
+            let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let samples = samples_meta(&handle)?;
             // One decoder and one scratch per stream, reused by every block. The decoder holds
             // the only zstd context this stream builds, and the scratch keeps its containers
@@ -597,7 +599,7 @@ impl SamplesFormatReader for SamplesReader {
             let mut group_id = 0u64;
             for part in &manifest.files {
                 let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
-                if !matches(bounds, &request, ids.as_ref()) { adjacent = false; continue; }
+                if !matches(bounds, &request, ids) { adjacent = false; continue; }
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                 // One lazy reader per accessed part, shared across this query's streams.
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
@@ -615,7 +617,7 @@ impl SamplesFormatReader for SamplesReader {
                 metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
                 for (index, group) in groups.iter().enumerate() {
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
-                    if !matches(group.root.bounds, &request, ids.as_ref()) { adjacent = false; continue; }
+                    if !matches(group.root.bounds, &request, ids) { adjacent = false; continue; }
                     let metadata_started = Instant::now();
 
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
@@ -633,13 +635,13 @@ impl SamplesFormatReader for SamplesReader {
                     // ordering or hashing of the reference type itself.
                     let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
                     let mut frames = GroupKeyReader {
-                        selection: request.keys.as_deref(),
+                        selection: request.keys.as_deref().map(SampleKeySelection::keys),
                         ..Default::default()
                     };
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
                             let Some(child) = children.next() else { break; };
-                            if !matches(child.bounds, &request, ids.as_ref()) { adjacent = false; continue; }
+                            if !matches(child.bounds, &request, ids) { adjacent = false; continue; }
                             let started = Instant::now();
                             let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &child, 1, group.areas(), &manifest).await?;
                             metrics.add_elapsed("columnar_metadata_wall", started.elapsed());
@@ -672,7 +674,7 @@ impl SamplesFormatReader for SamplesReader {
                             // page selects was already fetched in one merged read.
                             let key_id = (block.key.offset, block.key.length);
                             let mut owner = false;
-                            if matches(block.bounds(), &request, ids.as_ref()) {
+                            if matches(block.bounds(), &request, ids) {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
@@ -730,7 +732,7 @@ impl SamplesFormatReader for SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids.as_ref(), &projection, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids, &projection, group.areas(), &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
@@ -784,7 +786,10 @@ impl SamplesFormatReader for SamplesReader {
 /// Every block records the exact series key that owns its rows. A coarse identifier
 /// match is not ownership: a colliding partner shares the identifier.
 fn owns(key: &[u8], request: &SamplesReadRequest) -> bool {
-    request.keys.as_ref().is_none_or(|keys| keys.contains(key))
+    request
+        .keys
+        .as_ref()
+        .is_none_or(|keys| keys.keys().contains(key))
 }
 
 /// Retained bytes per cached key beyond the key bytes themselves: the boxed key and the
