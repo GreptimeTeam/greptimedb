@@ -131,6 +131,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
@@ -1798,7 +1799,7 @@ impl RegionEngine for MitoEngine {
     fn index_snapshot(
         &self,
         region_id: RegionId,
-    ) -> Result<Box<dyn store_api::index_snapshot::RegionIndexSnapshot>, BoxedError> {
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
         let version = region.version();
         let manager = region
@@ -1811,11 +1812,11 @@ impl RegionEngine for MitoEngine {
                     .puffin_metadata_cache()
                     .cloned(),
             );
-        Ok(Box::new(index_snapshot::MitoIndexSnapshot {
-            metadata: version.metadata.clone(),
-            ssts: version.ssts.clone(),
+        Ok(Box::new(index_snapshot::MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.ssts.clone(),
             manager,
-        }))
+        )))
     }
 
     fn name(&self) -> &str {

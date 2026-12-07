@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Keeps the public Puffin names for the storage identities shared with index readers.
+
 pub use common_base::file_key::{
     StorageFileKey as PuffinFileKey, StorageScope as PuffinStorageScope,
 };

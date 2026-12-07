@@ -35,6 +35,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType};
 use puffin::puffin_manager::{PuffinManager, PuffinReader, PuffinWriter};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
 use store_api::region_request::{
@@ -3103,12 +3104,13 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     assert_tag_inverted_index(&region.access_layer, before.index_id()).await;
     assert_sketch_rows(&region.access_layer, before.index_id(), 4).await;
     let compact_snapshot = engine.index_snapshot(region_id).unwrap();
-    let compact_file = compact_snapshot
-        .files(all, None)
-        .next()
-        .unwrap()
-        .unwrap()
-        .file;
+    let only_file = |snapshot: &dyn RegionIndexSnapshot| {
+        let mut files = snapshot.files(all, None);
+        let file = files.next().unwrap().unwrap().file;
+        assert!(files.next().is_none());
+        file
+    };
+    let compact_file = only_file(compact_snapshot.as_ref());
     for input in &inputs {
         let key = crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
         assert!(
@@ -3160,7 +3162,7 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
         &4usize.to_le_bytes()
     );
     let rebuilt = engine.index_snapshot(region_id).unwrap();
-    let rebuilt_file = rebuilt.files(all, None).next().unwrap().unwrap().file;
+    let rebuilt_file = only_file(rebuilt.as_ref());
     assert_ne!(original_key, rebuilt.index_file_key(&rebuilt_file).unwrap());
     assert!(rebuilt.index_file_key(&compact_file).is_err());
     assert!(

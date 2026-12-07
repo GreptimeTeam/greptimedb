@@ -29,13 +29,26 @@ use crate::sst::file::FileHandle;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
 use crate::sst::version::SstVersionRef;
 
+/// Pins the region metadata and SST version used to resolve index files.
 pub(crate) struct MitoIndexSnapshot {
-    pub(crate) metadata: RegionMetadataRef,
-    pub(crate) ssts: SstVersionRef,
-    pub(crate) manager: SstPuffinManager,
+    metadata: RegionMetadataRef,
+    ssts: SstVersionRef,
+    manager: SstPuffinManager,
 }
 
 impl MitoIndexSnapshot {
+    pub(crate) fn new(
+        metadata: RegionMetadataRef,
+        ssts: SstVersionRef,
+        manager: SstPuffinManager,
+    ) -> Self {
+        Self {
+            metadata,
+            ssts,
+            manager,
+        }
+    }
+
     fn indexed_file(&self, file: &FileRef) -> Result<&FileHandle, BoxedError> {
         self.ssts
             .levels()
@@ -148,5 +161,69 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
             .await
             .context(puffin::error::ReadSnafu)
             .map_err(BoxedError::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_time::Timestamp;
+    use store_api::region_engine::RegionEngine;
+    use store_api::region_request::RegionRequest;
+    use store_api::storage::{FileId, RegionId};
+
+    use super::*;
+    use crate::sst::file::FileMeta;
+    use crate::sst::version::SstVersion;
+    use crate::test_util::{CreateRequestBuilder, TestEnv, new_noop_file_purger};
+
+    #[tokio::test]
+    async fn test_index_snapshot_file_filters() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let metadata = region.metadata();
+        let mut ssts = SstVersion::new(metadata.clone());
+        ssts.add_files(
+            new_noop_file_purger(),
+            [0, 1].into_iter().map(|level| FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (Timestamp::new_second(1), Timestamp::new_second(2)),
+                level,
+                ..Default::default()
+            }),
+        );
+        let snapshot = MitoIndexSnapshot::new(
+            metadata,
+            ssts.into(),
+            region.access_layer.build_puffin_manager(),
+        );
+
+        for (start_ms, end_ms, max_level, expected) in [
+            (1500, 1500, None, vec![]),
+            (0, 1000, None, vec![]),
+            (2000, 2001, None, vec![0, 1]),
+            (2001, 2002, None, vec![]),
+            (1000, 2000, Some(0), vec![0]),
+            (1000, 2000, Some(1), vec![0, 1]),
+        ] {
+            let range = TimestampRange::new(
+                Timestamp::new_millisecond(start_ms),
+                Timestamp::new_millisecond(end_ms),
+            )
+            .unwrap();
+            let mut levels: Vec<_> = snapshot
+                .files(range, max_level)
+                .map(|file| file.unwrap().level)
+                .collect();
+            levels.sort_unstable();
+            assert_eq!(levels, expected, "range={range:?}, max_level={max_level:?}");
+        }
     }
 }
