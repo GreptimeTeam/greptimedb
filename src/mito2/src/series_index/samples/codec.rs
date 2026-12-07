@@ -181,28 +181,46 @@ pub(crate) fn decode_shuffled_float(
     if selected.len() < 32 {
         return Ok(floats_from_planes(planes).collect());
     }
-    let parts = planes.map(|plane| plane.as_chunks::<8>());
-    let [a, b, c, d, e, f, g, h] = parts.map(|(words, _)| words);
-    let transpose = |words: [[u8; 8]; 8]| {
-        transpose_byte_planes(words.map(u64::from_le_bytes)).map(f64::from_bits)
-    };
-    let mut values = if selected.len() >= 128 {
-        // Flattening the fixed-size groups retains their allocation, including the
-        // capacity reserved for the short tail.
-        let mut groups = Vec::with_capacity(selected.len().div_ceil(8));
-        groups.extend(
-            (0..a.len()).map(|i| transpose([a[i], b[i], c[i], d[i], e[i], f[i], g[i], h[i]])),
-        );
-        groups.into_flattened()
-    } else {
-        let mut values = Vec::with_capacity(selected.len());
-        for (a, b, c, d, e, f, g, h) in itertools::izip!(a, b, c, d, e, f, g, h) {
-            values.extend(transpose([*a, *b, *c, *d, *e, *f, *g, *h]));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let parts = planes.map(|plane| plane.as_chunks::<16>());
+        let [a, b, c, d, e, f, g, h] = parts.map(|(words, _)| words);
+        let mut values: Vec<f64> = Vec::with_capacity(selected.len());
+        let groups = values.spare_capacity_mut().as_chunks_mut::<16>().0;
+        for (a, b, c, d, e, f, g, h, output) in itertools::izip!(a, b, c, d, e, f, g, h, groups) {
+            transpose_sixteen_rows([a, b, c, d, e, f, g, h], output);
         }
-        values
-    };
-    values.extend(floats_from_planes(parts.map(|(_, tail)| tail)));
-    Ok(values)
+        // SAFETY: The planes all have the same length, and the reserved
+        // capacity is at least that length. The loop initialized all full groups.
+        unsafe { values.set_len(a.len() * 16) };
+        values.extend(floats_from_planes(parts.map(|(_, tail)| tail)));
+        Ok(values)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let parts = planes.map(|plane| plane.as_chunks::<8>());
+        let [a, b, c, d, e, f, g, h] = parts.map(|(words, _)| words);
+        let transpose = |words: [[u8; 8]; 8]| {
+            transpose_byte_planes(words.map(u64::from_le_bytes)).map(f64::from_bits)
+        };
+        let mut values = if selected.len() >= 128 {
+            // Flattening the fixed-size groups retains their allocation, including the
+            // capacity reserved for the short tail.
+            let mut groups = Vec::with_capacity(selected.len().div_ceil(8));
+            groups.extend(
+                (0..a.len()).map(|i| transpose([a[i], b[i], c[i], d[i], e[i], f[i], g[i], h[i]])),
+            );
+            groups.into_flattened()
+        } else {
+            let mut values = Vec::with_capacity(selected.len());
+            for (a, b, c, d, e, f, g, h) in itertools::izip!(a, b, c, d, e, f, g, h) {
+                values.extend(transpose([*a, *b, *c, *d, *e, *f, *g, *h]));
+            }
+            values
+        };
+        values.extend(floats_from_planes(parts.map(|(_, tail)| tail)));
+        Ok(values)
+    }
 }
 
 fn floats_from_planes([a, b, c, d, e, f, g, h]: [&[u8]; 8]) -> impl Iterator<Item = f64> + '_ {
@@ -210,7 +228,47 @@ fn floats_from_planes([a, b, c, d, e, f, g, h]: [&[u8]; 8]) -> impl Iterator<Ite
         .map(|(&a, &b, &c, &d, &e, &f, &g, &h)| f64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }
 
+#[cfg(target_arch = "x86_64")]
+fn transpose_sixteen_rows(planes: [&[u8; 16]; 8], output: &mut [std::mem::MaybeUninit<f64>; 16]) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: SSE2 is part of the x86-64 baseline. Each unaligned load
+    // reads one 16-byte array. Eight stores of two values each cover the
+    // output array without overlap. Every bit pattern is a valid f64.
+    unsafe {
+        let [a, b, c, d, e, f, g, h] = planes.map(|bytes| _mm_loadu_si128(bytes.as_ptr().cast()));
+        let interleave = |ab, cd, ef, gh| {
+            let lo = _mm_unpacklo_epi16(ab, cd);
+            let hi = _mm_unpackhi_epi16(ab, cd);
+            let lo_other = _mm_unpacklo_epi16(ef, gh);
+            let hi_other = _mm_unpackhi_epi16(ef, gh);
+            [
+                _mm_unpacklo_epi32(lo, lo_other),
+                _mm_unpackhi_epi32(lo, lo_other),
+                _mm_unpacklo_epi32(hi, hi_other),
+                _mm_unpackhi_epi32(hi, hi_other),
+            ]
+        };
+        let [r0, r1, r2, r3] = interleave(
+            _mm_unpacklo_epi8(a, b),
+            _mm_unpacklo_epi8(c, d),
+            _mm_unpacklo_epi8(e, f),
+            _mm_unpacklo_epi8(g, h),
+        );
+        let [r4, r5, r6, r7] = interleave(
+            _mm_unpackhi_epi8(a, b),
+            _mm_unpackhi_epi8(c, d),
+            _mm_unpackhi_epi8(e, f),
+            _mm_unpackhi_epi8(g, h),
+        );
+        for (i, values) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().enumerate() {
+            _mm_storeu_si128(output.as_mut_ptr().add(i * 2).cast(), values);
+        }
+    }
+}
+
 /// Transposes eight little-endian byte planes into eight float bit patterns.
+#[cfg(not(target_arch = "x86_64"))]
 fn transpose_byte_planes([a, b, c, d, e, f, g, h]: [u64; 8]) -> [u64; 8] {
     // Interleave groups of one, then two, then four bytes from adjacent planes.
     let (a, b) = interleave_bytes::<8, 0x00ff_00ff_00ff_00ff>(a, b);
@@ -228,6 +286,7 @@ fn transpose_byte_planes([a, b, c, d, e, f, g, h]: [u64; 8]) -> [u64; 8] {
     [a, b, c, d, e, f, g, h]
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 fn interleave_bytes<const SHIFT: u32, const MASK: u64>(left: u64, right: u64) -> (u64, u64) {
     let exchanged = ((left >> SHIFT) ^ right) & MASK;
     (left ^ (exchanged << SHIFT), right ^ exchanged)
