@@ -202,32 +202,19 @@ pub fn select_instants(
         },
         _ => None,
     };
-    let mut sample_iters = if dense_float.is_some() {
+    let mut sample_cursors = if dense_float.is_some() {
         Vec::new()
     } else {
-        fields.iter().map(|field| field.iter()).collect()
+        fields.iter().map(|field| field.cursor()).collect()
     };
     let mut indices = Vec::with_capacity(span.count as usize);
     let mut evaluation_timestamps = Vec::with_capacity(span.count as usize);
+    let mut last_checked = None;
     let mut current_stale = false;
     let mut cursor = 0usize;
     for expected in (span.start..=span.end).step_by(step_ms as usize) {
         let source_expected = expected - offset_ms as i128;
         while cursor < timestamps.len() && timestamps[cursor] as i128 <= source_expected {
-            current_stale = false;
-            for samples in &mut sample_iters {
-                let sample = samples.next().ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "series sample iterator ended before the time axis".into(),
-                    )
-                })?;
-                let stale = match sample {
-                    SampleRef::Float(value) => is_prometheus_stale_nan(value),
-                    SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
-                    SampleRef::Missing => false,
-                };
-                current_stale |= stale;
-            }
             row_read();
             cursor += 1;
         }
@@ -236,12 +223,33 @@ pub fn select_instants(
         };
         let candidate_ts = timestamps[candidate] as i128 + offset_ms as i128;
         let lower = expected - lookback_ms as i128;
-        if (candidate_ts == expected || candidate_ts > lower)
-            && candidate_ts <= expected
-            && !dense_float.map_or(current_stale, |values| {
-                values.is_valid(candidate) && is_prometheus_stale_nan(values.value(candidate))
-            })
-        {
+        if candidate_ts != expected && candidate_ts <= lower {
+            continue;
+        }
+        let stale = if let Some(values) = dense_float {
+            values.is_valid(candidate) && is_prometheus_stale_nan(values.value(candidate))
+        } else {
+            // Only the selected row can suppress this point. Candidate rows never go backward;
+            // a repeated candidate can reuse the marker it read for the previous point.
+            if last_checked != Some(candidate) {
+                current_stale = false;
+                for samples in &mut sample_cursors {
+                    let sample = samples.try_at(candidate).ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "series sample iterator ended before the time axis".into(),
+                        )
+                    })?;
+                    current_stale |= match sample {
+                        SampleRef::Float(value) => is_prometheus_stale_nan(value),
+                        SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
+                        SampleRef::Missing => false,
+                    };
+                }
+                last_checked = Some(candidate);
+            }
+            current_stale
+        };
+        if !stale {
             indices.push(candidate as u64);
             evaluation_timestamps.push(expected as i64);
         }
