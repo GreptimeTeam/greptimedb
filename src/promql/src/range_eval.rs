@@ -129,25 +129,12 @@ pub(crate) struct FloatWindows<'a> {
     pub resets: &'a [CounterReset],
     /// Absolute position of `timestamps[0]`: a reset position is `base` plus a sample index.
     pub base: u64,
-    /// One range per window, ascending. Each is a half-open index range `[start, end)`; the time
-    /// window it was derived from is left-open, `(T - range_ms, T]`.
+    /// One half-open sample range `[start, end)` per window. Starts and ends are each
+    /// nondecreasing. The time window is left-open, `(T - range_ms, T]`.
     pub windows: &'a [Range<usize>],
     /// The evaluation timestamp of each window.
     pub eval_ts: &'a [i64],
     pub range_ms: i64,
-}
-
-impl FloatWindows<'_> {
-    /// The resets inside window `index`. Spans are relative to this batch's retained arrays, so
-    /// `base + span.start` is the absolute position of the span's first sample.
-    pub(crate) fn resets_of(&self, index: usize) -> &[CounterReset] {
-        let span = &self.windows[index];
-        resets_between(
-            self.resets,
-            self.base + span.start as u64,
-            self.base + span.end as u64,
-        )
-    }
 }
 
 /// Computes a batch of one field's windows at once, appending one result per window to `out`.
