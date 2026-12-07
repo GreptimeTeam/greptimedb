@@ -800,6 +800,14 @@ fn eval_phy_time_window_expr_batch(
         .with_context(|_| DatafusionSnafu {
             context: format!("Failed to evaluate physical expression {phy:?} on {rb:?}"),
         })?;
+    // `columnar_to_ts_vector` reads raw values, so a NULL slot would become a fabricated window.
+    // `date_bin` yields NULL when the input cannot be scaled to nanoseconds.
+    ensure!(
+        eval_res.null_count() == 0,
+        UnexpectedSnafu {
+            reason: format!("Time window expression {phy:?} returned NULL for {input_values:?}"),
+        }
+    );
 
     Ok(columnar_to_ts_vector(&ColumnarValue::Array(eval_res))?
         .into_iter()

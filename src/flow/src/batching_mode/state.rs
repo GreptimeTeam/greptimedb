@@ -1391,6 +1391,36 @@ mod test {
         }
     }
 
+    #[tokio::test]
+    async fn test_time_window_rejects_null_lower_bound() {
+        let query_engine = create_test_query_engine();
+        let ctx = QueryContext::arc();
+        let sql = "SELECT date_bin(INTERVAL '5 second', ts) AS time_window FROM numbers_with_ts GROUP BY time_window;";
+        let plan = sql_to_df_plan(ctx.clone(), query_engine.clone(), sql, true)
+            .await
+            .unwrap();
+        let (column_name, time_window_expr, _, df_schema) = find_time_window_expr(
+            &plan,
+            query_engine.engine_state().catalog_manager().clone(),
+            ctx,
+        )
+        .await
+        .unwrap();
+        let time_window_expr = TimeWindowExpr::from_expr(
+            &time_window_expr.unwrap(),
+            &column_name,
+            &df_schema,
+            &query_engine.engine_state().session_state(),
+        )
+        .unwrap();
+
+        // A millisecond timestamp beyond the nanosecond range makes `date_bin` return NULL.
+        let err = time_window_expr
+            .eval_lower_bounds(&[Timestamp::new_millisecond(i64::MAX / 2)])
+            .unwrap_err();
+        assert!(err.to_string().contains("returned NULL"), "{err}");
+    }
+
     #[test]
     fn test_task_state_checkpoint_mode_and_advancement() {
         let query_ctx = QueryContext::arc();
