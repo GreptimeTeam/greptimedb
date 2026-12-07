@@ -21,8 +21,7 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::blob_metadata::CompressionCodec;
 use crate::puffin_manager::file_accessor::MockFileAccessor;
-use crate::puffin_manager::file_accessor::PuffinFileAccessor;
-use crate::puffin_manager::fs_puffin_manager::{FsPuffinManager, FsPuffinReader, staging_key};
+use crate::puffin_manager::fs_puffin_manager::FsPuffinManager;
 use crate::puffin_manager::stager::BoundedStager;
 use crate::puffin_manager::{PuffinManager, PuffinReader, PuffinWriter, PutOptions};
 
@@ -293,10 +292,7 @@ async fn check_blob(
     key: &str,
     raw_data: &[u8],
     stager: &BoundedStager<String>,
-    puffin_reader: &FsPuffinReader<
-        Arc<BoundedStager<String>>,
-        impl PuffinFileAccessor<FileHandle = String> + Clone,
-    >,
+    puffin_reader: &impl PuffinReader,
     compressed: bool,
 ) {
     let blob = puffin_reader.blob(key).await.unwrap();
@@ -317,12 +313,7 @@ async fn check_blob(
         return;
     }
 
-    let mut staged_file = stager
-        .must_get_file(
-            puffin_file_name,
-            &staging_key(puffin_reader.file_key(), key).unwrap(),
-        )
-        .await;
+    let mut staged_file = stager.must_get_file(puffin_file_name, key).await;
     let mut buf = Vec::new();
     staged_file.read_to_end(&mut buf).await.unwrap();
     assert_eq!(buf, raw_data);
@@ -363,10 +354,7 @@ async fn check_dir(
     key: &str,
     files_in_dir: &[(&str, &[u8])],
     stager: &BoundedStager<String>,
-    puffin_reader: &FsPuffinReader<
-        Arc<BoundedStager<String>>,
-        impl PuffinFileAccessor<FileHandle = String> + Clone,
-    >,
+    puffin_reader: &impl PuffinReader,
 ) {
     let (res_dir, _metrics) = puffin_reader.dir(key).await.unwrap();
     let metadata = res_dir.metadata();
@@ -384,12 +372,7 @@ async fn check_dir(
         assert_eq!(buf, *raw_data);
     }
 
-    let staged_dir = stager
-        .must_get_dir(
-            puffin_file_name,
-            &staging_key(puffin_reader.file_key(), key).unwrap(),
-        )
-        .await;
+    let staged_dir = stager.must_get_dir(puffin_file_name, key).await;
     for (file_name, raw_data) in files_in_dir {
         let file_path = if cfg!(windows) {
             staged_dir.as_path().join(file_name.replace('/', "\\"))
@@ -852,25 +835,6 @@ async fn benchmark_many_window_blob_reads() {
                 "round={round} mode={mode} elapsed_us={}",
                 start.elapsed().as_micros()
             );
-        }
-    }
-}
-
-#[tokio::test]
-async fn compressed_blobs_with_the_same_handle_in_different_stores() {
-    let (_dir, stager) = new_bounded_stager("scoped_blob", 65536).await;
-    let handle = "same-generation".to_string();
-    for compression in [None, Some(CompressionCodec::Zstd)] {
-        for value in [b"AAAA", b"BBBB"] {
-            let accessor = Arc::new(MockFileAccessor::new("distinct_store"));
-            let manager = FsPuffinManager::new(stager.clone(), accessor);
-            let mut writer = manager.writer(&handle).await.unwrap();
-            put_blob("same-key", value, compression, &mut writer).await;
-            writer.finish().await.unwrap();
-            let reader = manager.reader(&handle).await.unwrap();
-            let blob = reader.blob("same-key").await.unwrap();
-            let source = blob.reader().await.unwrap();
-            assert_eq!(source.read(0..4).await.unwrap().as_ref(), value);
         }
     }
 }

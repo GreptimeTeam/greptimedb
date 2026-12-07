@@ -14,14 +14,13 @@
 
 use std::sync::Arc;
 
-use serde::Serialize;
 use uuid::Uuid;
 
 /// Stable storage identity shared by file keys from one accessor.
 /// Fields stay separate so separators in paths or store names cannot cause collisions.
 /// Canonical names can use [`Self::new`]; backends whose metadata does not uniquely
 /// identify their endpoint or configuration use [`Self::unique`] and share that scope.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StorageScope {
     scheme: String,
     name: String,
@@ -56,7 +55,7 @@ impl StorageScope {
 
 /// Immutable file identity for caches; the handle must include its physical version.
 /// Equal storage scopes compare by value even when independently allocated.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StorageFileKey<H> {
     scope: Arc<StorageScope>,
     path: Arc<str>,

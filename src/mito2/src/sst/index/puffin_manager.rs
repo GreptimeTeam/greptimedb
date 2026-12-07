@@ -125,7 +125,7 @@ impl PuffinManagerFactory {
         })
     }
 
-    /// Builds a manager that shares staging space and scopes cached entries to this storage.
+    /// Overrides only this task's upload buffers, sharing the existing stager.
     pub fn build(
         &self,
         store: ObjectStore,
