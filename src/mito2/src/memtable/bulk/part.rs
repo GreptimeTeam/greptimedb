@@ -2240,6 +2240,67 @@ mod tests {
     }
 
     #[test]
+    fn test_to_mutation_keeps_list_type_extension() {
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::ColumnMetadata;
+        use store_api::storage::RegionId;
+
+        let list_type =
+            ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::int32_datatype()));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("l", list_type.clone(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .primary_key(vec![]);
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let list_value = Value::List(datatypes::value::ListValue::new(
+            vec![Value::Int32(1), Value::Int32(2)],
+            Arc::new(ConcreteDataType::int32_datatype()),
+        ));
+        let mut list_builder = list_type.create_mutable_vector(1);
+        list_builder.push_value_ref(&list_value.as_value_ref());
+        let batch = RecordBatch::try_new(
+            metadata.schema.arrow_schema().clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1])),
+                list_builder.to_vector().to_arrow_array(),
+            ],
+        )
+        .unwrap();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 1,
+            min_timestamp: 1,
+            sequence: 1,
+            min_sequence: 1,
+            timestamp_index: 0,
+            raw_data: None,
+        };
+
+        // `TimeSeriesMemtable::write_bulk` decodes the rows of this mutation.
+        let mutation = part.to_mutation(&metadata).unwrap();
+        let key_values = KeyValues::new(&metadata, mutation).unwrap();
+        let fields: Vec<_> = key_values
+            .iter()
+            .map(|kv| kv.fields().map(Value::from).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(vec![vec![list_value]], fields);
+    }
+
+    #[test]
     fn test_sort_primary_key_record_batch_with_duplicate_dictionary_values() {
         // Dictionary keys 1 and 2 both represent "series_a". This can happen after Arrow
         // concatenates dictionaries because dictionary deduplication is best-effort.

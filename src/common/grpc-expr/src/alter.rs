@@ -435,6 +435,8 @@ mod tests {
         AddColumn, AddColumns, ColumnDataType, ColumnDef, DropColumn, ModifyColumnType,
         Option as PbOption, SemanticType, SetTableOptions, UnsetTableOptions,
     };
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use datatypes::prelude::ConcreteDataType;
     use table::requests::REPARTITION_COLUMN_HINT_KEY;
 
@@ -709,7 +711,8 @@ mod tests {
             })),
         };
 
-        assert!(alter_expr_to_request(1, expr, None).is_err());
+        let err = alter_expr_to_request(1, expr, None).unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
     }
 
     #[test]
