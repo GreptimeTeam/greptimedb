@@ -16,8 +16,6 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
@@ -251,6 +249,9 @@ struct PendingBatch {
     ends: Vec<usize>,
     /// Whether each cursor has been positioned by binary search since the last drain.
     positioned: Vec<bool>,
+    /// Position comparisons [`accumulate`] made, which tests pin the selection cost with.
+    #[cfg(test)]
+    comparisons: u64,
 }
 
 impl PendingBatch {
@@ -262,6 +263,8 @@ impl PendingBatch {
             columns: vec![Vec::new(); fields],
             ends: vec![0; fields],
             positioned: vec![false; fields],
+            #[cfg(test)]
+            comparisons: 0,
         }
     }
 
@@ -300,13 +303,8 @@ impl PendingBatch {
     }
 }
 
-#[cfg(test)]
-static POSITION_COMPARISONS: AtomicU64 = AtomicU64::new(0);
-
 #[inline]
 fn timestamp_le(timestamp: i64, eval_ts: i64) -> bool {
-    #[cfg(test)]
-    POSITION_COMPARISONS.fetch_add(1, Ordering::Relaxed);
     timestamp <= eval_ts
 }
 
@@ -320,18 +318,34 @@ fn accumulate(pending: &mut PendingBatch, index: usize, eval_ts: i64, fields: &[
         // Cursors refer to retained arrays, which are unchanged by flushes. `head` only moves
         // forward; never revisit samples already behind every remaining window.
         pending.ends[field_index] = pending.ends[field_index].max(field.head);
+        #[cfg(test)]
+        let mut comparisons = 0;
         if !pending.positioned[field_index] {
-            pending.ends[field_index] = field.window_times()[field.head..]
-                .partition_point(|&timestamp| timestamp_le(timestamp, eval_ts))
-                + field.head;
+            pending.ends[field_index] =
+                field.window_times()[field.head..].partition_point(|&timestamp| {
+                    #[cfg(test)]
+                    {
+                        comparisons += 1;
+                    }
+                    timestamp_le(timestamp, eval_ts)
+                }) + field.head;
             pending.positioned[field_index] = true;
         } else {
             let windows = field.window_times();
-            while pending.ends[field_index] < windows.len()
-                && timestamp_le(windows[pending.ends[field_index]], eval_ts)
-            {
+            while pending.ends[field_index] < windows.len() {
+                #[cfg(test)]
+                {
+                    comparisons += 1;
+                }
+                if !timestamp_le(windows[pending.ends[field_index]], eval_ts) {
+                    break;
+                }
                 pending.ends[field_index] += 1;
             }
+        }
+        #[cfg(test)]
+        {
+            pending.comparisons += comparisons;
         }
         spans.push(field.head..pending.ends[field_index]);
     }
