@@ -56,6 +56,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
     PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
+    same_partition_ranges,
 };
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
@@ -2279,6 +2280,7 @@ impl StreamContext {
     /// time range unfingerprintable, and no other range gets rows from memtables.
     pub(crate) fn time_range_fingerprint(
         &self,
+        partitions: &[Vec<PartitionRange>],
         start: Timestamp,
         end: Timestamp,
     ) -> Option<TimeRangeFingerprint> {
@@ -2294,6 +2296,11 @@ impl StreamContext {
             || !input.filter_deleted
             || input.series_row_selector.is_some()
         {
+            return None;
+        }
+        // `prepare` may hand the scanner a subset of its ranges, while the files below are
+        // all the files it was built with.
+        if !same_partition_ranges(partitions, &[self.partition_ranges()]) {
             return None;
         }
         let overlaps = |(min, max): (Timestamp, Timestamp)| min < end && max >= start;
