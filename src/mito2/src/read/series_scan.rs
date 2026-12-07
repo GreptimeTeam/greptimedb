@@ -151,11 +151,15 @@ pub struct SeriesScan {
 impl SeriesScan {
     /// Creates a new [SeriesScan].
     pub(crate) fn new(input: ScanInput) -> Self {
-        // A scan input owns a fresh predicate group, also shared with its memtables.
-        // The distributor and its range loaders outlive a dropped stream and a reset, so
-        // this phase declines dynamic filters until all execution state has independent
-        // ownership. Residual filters above the scan remain authoritative.
-        input.predicate.disable_dynamic_install_for_series();
+        // A scan input owns a fresh predicate group, also shared with its memtables. A range
+        // loader detached by a dropped stream and a reset can still publish under the key it
+        // admitted before the reset, so a scan that can admit a range-cache key declines
+        // dynamic filters until all execution state has independent ownership. Without a key
+        // there is nothing to contaminate, and the group stays open for dynamic statistics
+        // and Parquet pruning. Residual filters above the scan remain authoritative.
+        if input.cache_strategy.has_range_result_cache() && input.scan_fingerprint().is_some() {
+            input.predicate.disable_dynamic_install_for_series();
+        }
         let mode = if input.requires_narthex_preparation() {
             SeriesScanMode::Prepared
         } else {
@@ -925,8 +929,12 @@ impl RegionScanner for SeriesScan {
     fn reset_state(&mut self) {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        // Series never installs dynamic filters; keep the same static predicate for
-        // detached loaders from the previous execution, including its permanent gate.
+        // The next execution starts from the static predicate. A filter accepted by a
+        // non-cacheable scan belongs to the previous execution: leaving it installed would
+        // prune the next one with stale keys and let a new filter append to it. Clearing
+        // also keeps a cacheable scan permanently closed, because a permanently closed group
+        // is never reopened, while a cache-closed group reopens.
+        self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.legacy_receivers.lock().unwrap().clear();

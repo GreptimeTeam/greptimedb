@@ -159,6 +159,91 @@ pub(crate) struct DynamicIndexCounters {
     builds: AtomicUsize,
     #[cfg(test)]
     fail_next_build: std::sync::atomic::AtomicBool,
+    /// Pauses the destructor of the next built applier.
+    #[cfg(test)]
+    drop_pause: Mutex<Option<TranslationDropPause>>,
+}
+
+/// Test-only rendezvous that holds the destructor of one retirable applier at a chosen point.
+///
+/// The destructor signals that it reached the pause and then waits, bounded, for the test to
+/// release it, so an unreleased pause fails a test instead of hanging it.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TranslationDropPause {
+    inner: Arc<TranslationDropPauseInner>,
+}
+
+#[cfg(test)]
+struct TranslationDropPauseInner {
+    /// Destructor to test: the destructor reached the pause.
+    dropping: Mutex<std::sync::mpsc::Sender<()>>,
+    reaching: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// Test to destructor: the test releases the destructor.
+    releasing: Mutex<std::sync::mpsc::Sender<()>>,
+    released: Mutex<std::sync::mpsc::Receiver<()>>,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+/// How long a paused destructor waits for the test before it continues on its own.
+#[cfg(test)]
+const DROP_PAUSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+impl TranslationDropPause {
+    pub(crate) fn new() -> Self {
+        let (dropping, reaching) = std::sync::mpsc::channel();
+        let (releasing, released) = std::sync::mpsc::channel();
+        Self {
+            inner: Arc::new(TranslationDropPauseInner {
+                dropping: Mutex::new(dropping),
+                reaching: Mutex::new(reaching),
+                releasing: Mutex::new(releasing),
+                released: Mutex::new(released),
+                finished: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Waits, bounded, until a paused destructor has reached the pause.
+    pub(crate) fn wait_dropping(&self) -> bool {
+        self.inner
+            .reaching
+            .lock()
+            .unwrap()
+            .recv_timeout(DROP_PAUSE_TIMEOUT)
+            .is_ok()
+    }
+
+    /// Releases a paused destructor. Releasing twice is harmless.
+    pub(crate) fn release(&self) {
+        let _ = self.inner.releasing.lock().unwrap().send(());
+    }
+
+    /// Returns true once a paused destructor has continued past the pause.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.inner.finished.load(Ordering::SeqCst)
+    }
+
+    fn pause(&self) {
+        let _ = self.inner.dropping.lock().unwrap().send(());
+        let _ = self
+            .inner
+            .released
+            .lock()
+            .unwrap()
+            .recv_timeout(DROP_PAUSE_TIMEOUT);
+        self.inner.finished.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TranslationDropPause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslationDropPause")
+            .field("finished", &self.is_finished())
+            .finish()
+    }
 }
 
 /// Point-in-time copy of [`DynamicIndexCounters`].
@@ -193,10 +278,63 @@ impl DynamicIndexCounters {
     }
 }
 
+/// An index applier whose destructor runs on the query blocking pool.
+///
+/// Dropping the underlying [`InvertedIndexApplier`] walks the whole membership to update the
+/// memory gauge. The last owner can be the translation cache, a file-local handle that outlives
+/// its publication, or a waiter that already resolved the old translation. None of them may do
+/// that work on an async worker.
+struct RetirableApplier {
+    inner: Option<InvertedIndexApplier>,
+    #[cfg(test)]
+    drop_pause: Option<TranslationDropPause>,
+}
+
+impl RetirableApplier {
+    fn new(applier: InvertedIndexApplier) -> Self {
+        Self {
+            inner: Some(applier),
+            #[cfg(test)]
+            drop_pause: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_drop_pause(mut self, pause: Option<TranslationDropPause>) -> Self {
+        self.drop_pause = pause;
+        self
+    }
+}
+
+impl std::ops::Deref for RetirableApplier {
+    type Target = InvertedIndexApplier;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .expect("the applier is taken only while dropping")
+    }
+}
+
+impl Drop for RetirableApplier {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        {
+            if let Some(pause) = &self.drop_pause {
+                pause.pause();
+            }
+        }
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        common_runtime::spawn_blocking_query(move || drop(inner));
+    }
+}
+
 /// A translated filter set: the applier built from it and the column it guards.
 #[derive(Clone)]
 struct TranslatedFilters {
-    applier: Arc<InvertedIndexApplier>,
+    applier: Arc<RetirableApplier>,
     column: GuardedColumn,
 }
 
@@ -347,7 +485,7 @@ impl DynamicInvertedIndexApplier {
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
-    ) -> Option<(SstApplyPlan, Arc<InvertedIndexApplier>)> {
+    ) -> Option<(SstApplyPlan, Arc<RetirableApplier>)> {
         if self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch {
             self.disable_after_reset();
             return None;
@@ -363,10 +501,10 @@ impl DynamicInvertedIndexApplier {
 
         // Pruner workers are async query-runtime tasks. Membership translation and
         // N-value encoding can be expensive, so the first file schedules them on the
-        // blocking query pool. A oneshot-backed shared future gives the other files the
-        // same result without holding a std mutex during the build or an await.
-        // The epoch is fixed for this applier and is part of every cache key.
-        let shared = {
+        // blocking query pool. A shared future over the build's join handle gives the
+        // other files the same result without holding a std mutex during the build or an
+        // await. The epoch is fixed for this applier and is part of every cache key.
+        let (shared, retired) = {
             let mut state = self.lock_state();
             if state.disabled || self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch
             {
@@ -388,37 +526,44 @@ impl DynamicInvertedIndexApplier {
                 .as_ref()
                 .is_none_or(|old| !Arc::ptr_eq(old, &filters))
                 || state.generations != generations;
-            if changed {
+            let retired = if changed {
                 let config = Arc::clone(&self.config);
                 let counters = Arc::clone(&self.counters);
                 let build_filters = Arc::clone(&filters);
                 let build_generations = generations.clone();
-                let (sender, receiver) = tokio::sync::oneshot::channel();
                 #[cfg(test)]
                 counters.builds.fetch_add(1, Ordering::Relaxed);
                 let task = common_runtime::spawn_blocking_query(move || {
                     build_translation(&config, &counters, &build_filters, &build_generations)
                 });
-                common_runtime::spawn_query(async move {
-                    let result = match task.await {
+                let next = async move {
+                    match task.await {
                         Ok(result) => result,
                         Err(err) => {
                             warn!(err; "Dynamic inverted index translation task failed");
                             TranslationOutcome::Failed
                         }
-                    };
-                    let _ = sender.send(result);
-                });
+                    }
+                }
+                .boxed()
+                .shared();
                 state.filters = Some(Arc::clone(&filters));
                 state.generations = generations.clone();
-                state.current = Some(
-                    async move { receiver.await.unwrap_or(TranslationOutcome::Failed) }
-                        .boxed()
-                        .shared(),
-                );
-            }
-            state.current.as_ref()?.clone()
+                state.current.replace(next)
+            } else {
+                None
+            };
+            let shared = state.current.as_ref()?.clone();
+            (shared, retired)
         };
+
+        // The displaced translation may hold the last reference to a completed
+        // `TranslatedFilters`, so dropping it runs `InvertedIndexApplier::drop` over the
+        // whole membership. Retire it on the blocking pool, never while holding the state
+        // lock and never on a query worker; the waiters only need `shared`.
+        if let Some(retired) = retired {
+            common_runtime::spawn_blocking_query(move || drop(retired));
+        }
 
         let result = shared.await;
         if self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch {
@@ -531,6 +676,9 @@ fn build_translation(
         }
     };
     counters.translations.fetch_add(1, Ordering::Relaxed);
+    let applier = RetirableApplier::new(applier);
+    #[cfg(test)]
+    let applier = applier.with_drop_pause(counters.drop_pause.lock().unwrap().clone());
     TranslationOutcome::Ready(Arc::new(TranslatedFilters {
         applier: Arc::new(applier),
         column: admitted.column,

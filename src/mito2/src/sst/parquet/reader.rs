@@ -198,8 +198,6 @@ pub struct ParquetReaderBuilder {
     object_store: ObjectStore,
     /// Predicate to push down.
     predicate: Option<Predicate>,
-    /// Live handle offered to indexes even if it was empty at reader construction.
-    index_predicate: Option<Predicate>,
     /// The columns to read.
     ///
     /// `None` reads all columns. Due to schema change, the projection
@@ -261,7 +259,6 @@ impl ParquetReaderBuilder {
             file_handle,
             object_store,
             predicate: None,
-            index_predicate: None,
             #[cfg(test)]
             minmax_cache_miss_hook: None,
             read_cols: None,
@@ -327,12 +324,6 @@ impl ParquetReaderBuilder {
         index_appliers: [Option<InvertedIndexApplierRef>; 2],
     ) -> Self {
         self.inverted_index_appliers = index_appliers;
-        self
-    }
-
-    /// Supplies the live predicate to index apply calls without changing static filtering.
-    pub(crate) fn index_predicate(mut self, predicate: Predicate) -> Self {
-        self.index_predicate = Some(predicate);
         self
     }
 
@@ -1068,8 +1059,7 @@ impl ParquetReaderBuilder {
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
-                index_applier
-                    .decline_dynamic(self.index_predicate.as_ref().or(self.predicate.as_ref()));
+                index_applier.decline_dynamic(self.predicate.as_ref());
                 apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_FULLTEXT);
                 metrics.fulltext_index_cache_hit += 1;
                 pruned = true;
@@ -1084,7 +1074,7 @@ impl ParquetReaderBuilder {
                     self.file_handle.index_id(),
                     Some(file_size_hint),
                     &requests,
-                    self.index_predicate.as_ref().or(self.predicate.as_ref()),
+                    self.predicate.as_ref(),
                     metrics.fulltext_index_apply_metrics.as_mut(),
                 )
                 .await;
@@ -1308,8 +1298,7 @@ impl ParquetReaderBuilder {
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
-                index_applier
-                    .decline_dynamic(self.index_predicate.as_ref().or(self.predicate.as_ref()));
+                index_applier.decline_dynamic(self.predicate.as_ref());
                 apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_BLOOM);
                 metrics.bloom_filter_cache_hit += 1;
                 pruned = true;
@@ -1336,7 +1325,7 @@ impl ParquetReaderBuilder {
                     Some(file_size_hint),
                     &compatible_predicates,
                     rgs,
-                    self.index_predicate.as_ref().or(self.predicate.as_ref()),
+                    self.predicate.as_ref(),
                     metrics.bloom_filter_apply_metrics.as_mut(),
                 )
                 .await;
@@ -1400,8 +1389,7 @@ impl ParquetReaderBuilder {
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
-                index_applier
-                    .decline_dynamic(self.index_predicate.as_ref().or(self.predicate.as_ref()));
+                index_applier.decline_dynamic(self.predicate.as_ref());
                 apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_FULLTEXT);
                 metrics.fulltext_index_cache_hit += 1;
                 pruned = true;
@@ -1428,7 +1416,7 @@ impl ParquetReaderBuilder {
                     Some(file_size_hint),
                     rgs,
                     &requests,
-                    self.index_predicate.as_ref().or(self.predicate.as_ref()),
+                    self.predicate.as_ref(),
                     metrics.fulltext_index_apply_metrics.as_mut(),
                 )
                 .await;
@@ -3246,7 +3234,7 @@ mod tests {
             file_handle,
             object_store,
         )
-        .index_predicate(live.clone())
+        .predicate(Some(live.clone()))
         .cache(cache)
         .bloom_filter_index_appliers([Some(bloom), None])
         .fulltext_index_appliers([Some(fulltext), None]);

@@ -1211,6 +1211,19 @@ async fn cache_test_read(
     (stream.try_collect().await.unwrap(), metrics)
 }
 
+async fn collect_series_rows(scanner: &mut SeriesScan) -> Vec<RecordBatch> {
+    scanner
+        .build_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|batch| batch.into_df_record_batch())
+        .collect()
+}
+
 fn cache_test_tags(batches: &[RecordBatch]) -> Vec<i64> {
     batches
         .iter()
@@ -1529,6 +1542,86 @@ async fn test_dynamic_index_series_reset_cannot_contaminate_range_cache() {
     let stats = applier.stats();
     assert_eq!(1, stats.translations, "{stats:?}");
     assert_eq!(1, stats.applied_files, "{stats:?}");
+}
+
+/// A legacy series scan that cannot admit a range-cache key keeps accepting dynamic filters
+/// for the statistics and Parquet paths; a cacheable one stays permanently static.
+#[tokio::test]
+async fn test_dynamic_index_series_install_requires_cache_key() {
+    let (env, object_store, file) = single_file_env().await;
+    let metadata = test_metadata();
+
+    // No range result cache: a detached loader cannot publish anything, so nothing can be
+    // contaminated and the group stays open.
+    let mut uncached = SeriesScan::new(cache_test_input(
+        &env,
+        object_store.clone(),
+        &metadata,
+        &file,
+        Arc::new(CacheManager::default()),
+    ));
+    assert_eq!("legacy", uncached.mode());
+    let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
+    assert_eq!(
+        vec![true],
+        uncached.add_dyn_filter_to_predicate(vec![b.clone()])
+    );
+    let rows = collect_series_rows(&mut uncached).await;
+    assert_eq!(vec![2; 10], cache_test_tags(&rows));
+
+    // The reset ends that execution: its accepted filter must not survive into the next one.
+    uncached.reset_state();
+    assert!(
+        uncached
+            .input()
+            .predicate_group()
+            .predicate()
+            .unwrap()
+            .dyn_filters()
+            .is_empty(),
+        "a reset must not leave the previous execution's filter installed"
+    );
+    let rows = collect_series_rows(&mut uncached).await;
+    assert_eq!(
+        100,
+        rows.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    assert!(cache_test_tags(&rows).contains(&1));
+
+    // A new execution accepts a new filter instead of appending to the cleared one.
+    uncached.reset_state();
+    assert_eq!(
+        vec![true],
+        uncached.add_dyn_filter_to_predicate(vec![b.clone()])
+    );
+    let rows = collect_series_rows(&mut uncached).await;
+    assert_eq!(vec![2; 10], cache_test_tags(&rows));
+
+    // A cacheable scan can admit a key, so its group stays permanently static.
+    let cache = Arc::new(
+        CacheManager::builder()
+            .range_result_cache_size(1024 * 1024)
+            .index_content_page_size(1024 * 1024)
+            .build(),
+    );
+    let mut cacheable = SeriesScan::new(cache_test_input(
+        &env,
+        object_store,
+        &metadata,
+        &file,
+        cache,
+    ));
+    assert_eq!("legacy", cacheable.mode());
+    assert_eq!(vec![false], cacheable.add_dyn_filter_to_predicate(vec![b]));
+    assert!(
+        cacheable
+            .input()
+            .predicate_group()
+            .predicate()
+            .unwrap()
+            .dyn_filters()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -2024,6 +2117,154 @@ async fn test_dynamic_index_single_flight_and_build_failure() {
             .all(|result| matched_rows(&file, result.unwrap()) == 10)
     );
     assert_eq!(fresh.stats().builds, 1);
+}
+
+/// Releasing the last owner of a retired applier must offload its membership-sized destructor,
+/// wherever that owner is: the translation cache, or a file-local handle that outlived the
+/// publication it came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dynamic_index_replaced_translation_drops_off_lock() {
+    let (env, object_store, file) = single_file_env().await;
+    let metadata = test_metadata();
+    let cache = test_cache();
+    let format = test_read_format(&metadata);
+
+    // A wide membership makes the destructor's memory accounting large.
+    let values: Vec<i64> = (0..1024).map(|value| value % 10).collect();
+    let predicate = Predicate::new(vec![]);
+    let handle = dyn_handle(phys_in_list("tag", int64_list(&values), false));
+    predicate.add_dyn_filters(vec![handle.clone()]);
+    let applier = dynamic_applier(&env, object_store, metadata.clone(), predicate, &cache);
+    let apply = || {
+        applier.apply(
+            &format,
+            &file.parquet_meta,
+            file.handle.index_id(),
+            Some(file.index_file_size),
+            None,
+        )
+    };
+
+    // A cache-only owner: the translation state holds the last reference to A.
+    let cache_pause = TranslationDropPause::new();
+    *applier.counters.drop_pause.lock().unwrap() = Some(cache_pause.clone());
+    let _release_cache_pause = ReleaseOnDrop(cache_pause.clone());
+    let output = apply().await.expect("the wide membership prunes");
+    assert_eq!(100, matched_rows(&file, output));
+    assert_eq!(1, applier.stats().translations);
+    // B must not inherit the pause.
+    *applier.counters.drop_pause.lock().unwrap() = None;
+
+    // Publishing B displaces A. A's destructor pauses while B is already installed.
+    handle
+        .update(phys_in_list("tag", int64_list(&[2]), false))
+        .unwrap();
+    let output = apply().await.expect("the replacement prunes");
+    assert_eq!(10, matched_rows(&file, output));
+    assert_drop_stays_off_lock(&applier, &handle, &cache_pause, "the retired cache owner").await;
+
+    let stats = applier.stats();
+    assert_eq!(2, stats.translations, "{stats:?}");
+    assert_eq!(2, stats.applied_files, "{stats:?}");
+
+    // A file-local owner: keep C alive outside the translation state, then release it after the
+    // state has moved to D. The last reference is then the held handle, not the cache.
+    let handle_pause = TranslationDropPause::new();
+    *applier.counters.drop_pause.lock().unwrap() = Some(handle_pause.clone());
+    let _release_handle_pause = ReleaseOnDrop(handle_pause.clone());
+    handle
+        .update(phys_in_list("tag", int64_list(&[3]), false))
+        .unwrap();
+    let output = apply().await.expect("the held publication prunes");
+    assert_eq!(10, matched_rows(&file, output));
+    let (plan, held) = applier
+        .plan_for_file(&format, &file.parquet_meta)
+        .await
+        .expect("the same publication still plans");
+    drop(plan);
+    *applier.counters.drop_pause.lock().unwrap() = None;
+
+    handle
+        .update(phys_in_list("tag", int64_list(&[4]), false))
+        .unwrap();
+    let output = apply().await.expect("the next publication prunes");
+    assert_eq!(10, matched_rows(&file, output));
+    assert!(
+        !handle_pause.is_finished(),
+        "the held owner must keep its paused destructor from running"
+    );
+
+    // The held handle is dropped by an unrelated async task; the destructor must pause there
+    // and offload the heavy work instead of running it on that worker.
+    let drop_task = tokio::spawn(async move { drop(held) });
+    assert_drop_stays_off_lock(&applier, &handle, &handle_pause, "the retired file owner").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), drop_task)
+        .await
+        .expect("the holder task did not finish")
+        .unwrap();
+
+    let stats = applier.stats();
+    assert_eq!(4, stats.translations, "{stats:?}");
+    assert_eq!(4, stats.applied_files, "{stats:?}");
+}
+
+/// A released pause on both the normal and the panic path.
+struct ReleaseOnDrop(TranslationDropPause);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Waits for a paused destructor, proves the translation state and the runtime keep running
+/// while it is paused, then releases it.
+async fn assert_drop_stays_off_lock(
+    applier: &Arc<DynamicInvertedIndexApplier>,
+    handle: &Arc<DynamicFilterPhysicalExpr>,
+    pause: &TranslationDropPause,
+    what: &str,
+) {
+    let wait = pause.clone();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || wait.wait_dropping()),
+        )
+        .await
+        .expect("the destructor never reached the pause")
+        .unwrap(),
+        "{what} never paused"
+    );
+
+    // While it is paused, the state lock must be free and other tasks must make progress.
+    let probe = applier.clone();
+    let generations = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || probe.generation_for_test()),
+    )
+    .await
+    .expect("the paused destructor holds the translation state")
+    .unwrap();
+    assert_eq!(vec![handle.snapshot_generation()], generations);
+    assert_eq!(
+        7,
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::task::yield_now().await;
+            7
+        })
+        .await
+        .expect("the runtime stopped polling unrelated tasks")
+    );
+
+    pause.release();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !pause.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the released destructor stayed paused");
 }
 
 #[tokio::test]

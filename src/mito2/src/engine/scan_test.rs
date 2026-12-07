@@ -7900,12 +7900,15 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
         rows
     );
 
-    // Series scans decline dynamic hints in this phase because detached tasks can outlive
-    // reset. A rejected offer must neither disable native execution nor remove any rows.
+    // A series scan that can admit a range-result-cache key declines dynamic hints because
+    // detached tasks can outlive reset. A rejected offer must neither disable native execution
+    // nor remove any rows. Files plus a tag filter make this scan able to admit a key.
     use common_query::series_frame::unpack_raw_series;
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
+    test_util::flush_region(&engine, region_id, None).await;
     let dynamic_request = ScanRequest {
+        filters: vec![col("tag_0").in_list(vec![lit("0"), lit("1")], false)],
         distribution: Some(TimeSeriesDistribution::PerSeries),
         preserve_pk_dictionary_encoding: true,
         ..Default::default()

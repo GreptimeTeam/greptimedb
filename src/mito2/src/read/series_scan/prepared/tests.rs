@@ -37,6 +37,7 @@ use store_api::region_request::{
 use store_api::storage::{ScanRequest, TimeSeriesDistribution};
 
 use super::*;
+use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::read::flat_projection::FlatProjectionMapper;
@@ -217,7 +218,31 @@ fn scanner(region: &MitoRegionRef) -> SeriesScan {
     ))
 }
 
+/// Builds a scanner whose executions can admit a range-result-cache key.
+fn cacheable_scanner(region: &MitoRegionRef) -> SeriesScan {
+    let cache = Arc::new(
+        crate::cache::CacheManager::builder()
+            .range_result_cache_size(1024 * 1024)
+            .build(),
+    );
+    SeriesScan::new(scan_input_with_cache(
+        region,
+        true,
+        (0..region.metadata().column_metadatas.len()).collect(),
+        CacheStrategy::EnableAll(cache),
+    ))
+}
+
 fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>) -> ScanInput {
+    scan_input_with_cache(region, use_indexes, projection, CacheStrategy::Disabled)
+}
+
+fn scan_input_with_cache(
+    region: &MitoRegionRef,
+    use_indexes: bool,
+    projection: Vec<usize>,
+    cache: CacheStrategy,
+) -> ScanInput {
     let version = region.version();
     let mapper = FlatProjectionMapper::new(&version.metadata, projection).unwrap();
     ScanInput::builder(region.access_layer.clone(), mapper)
@@ -244,6 +269,7 @@ fn scan_input(region: &MitoRegionRef, use_indexes: bool, projection: Vec<usize>)
             )
             .unwrap(),
         )
+        .with_cache(cache)
         .build()
 }
 
@@ -1567,14 +1593,15 @@ async fn reset_state_and_other_bindings_drop_the_preflight_cache() {
     engine.stop().await.unwrap();
 }
 
-/// Series declines dynamic filters in this phase because detached tasks can outlive reset.
-/// Until predicate ownership is per execution, rejecting an offer leaves preflight unchanged.
+/// A series scan that can admit a range-result-cache key declines dynamic filters because
+/// detached tasks can outlive reset. Until predicate ownership is per execution, rejecting an
+/// offer leaves preflight unchanged.
 #[tokio::test]
 async fn rejected_dynamic_filters_preserve_the_preflight_cache() {
     use datafusion::physical_plan::expressions::{DynamicFilterPhysicalExpr, lit as physical_lit};
 
     let (_env, engine, region) = parquet_fixture().await;
-    let mut scanner = scanner(&region);
+    let mut scanner = cacheable_scanner(&region);
     let binding = labels(scanner.metadata());
     // The fixture's static filters pass the preflight, and the second ask is served from the cache
     // the first one filled.

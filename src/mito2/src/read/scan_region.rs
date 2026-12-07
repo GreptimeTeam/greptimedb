@@ -572,9 +572,17 @@ impl ScanRegion {
         );
 
         let (non_field_filters, field_filters) = self.partition_by_field_filters();
+        let inverted_indexed_column_ids = self.version.metadata.inverted_indexed_column_ids(
+            self.version
+                .options
+                .index_options
+                .inverted_index
+                .ignore_column_ids
+                .iter(),
+        );
         let inverted_index_appliers = [
-            self.build_invereted_index_applier(&non_field_filters),
-            self.build_invereted_index_applier(&field_filters),
+            self.build_invereted_index_applier(&non_field_filters, &inverted_indexed_column_ids),
+            self.build_invereted_index_applier(&field_filters, &inverted_indexed_column_ids),
         ];
         let bloom_filter_appliers = [
             self.build_bloom_filter_applier(&non_field_filters),
@@ -585,16 +593,8 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
-        let dynamic_indexed_column_ids = (!self.ignore_inverted_index).then(|| {
-            self.version.metadata.inverted_indexed_column_ids(
-                self.version
-                    .options
-                    .index_options
-                    .inverted_index
-                    .ignore_column_ids
-                    .iter(),
-            )
-        });
+        let dynamic_indexed_column_ids =
+            (!self.ignore_inverted_index).then(|| inverted_indexed_column_ids.clone());
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
             .with_predicate(predicate)
@@ -855,7 +855,11 @@ impl ScanRegion {
     }
 
     /// Use the latest schema to build the inverted index applier.
-    fn build_invereted_index_applier(&self, filters: &[Expr]) -> Option<InvertedIndexApplierRef> {
+    fn build_invereted_index_applier(
+        &self,
+        filters: &[Expr],
+        indexed_column_ids: &HashSet<ColumnId>,
+    ) -> Option<InvertedIndexApplierRef> {
         if self.ignore_inverted_index {
             return None;
         }
@@ -870,14 +874,7 @@ impl ScanRegion {
             self.access_layer.path_type(),
             self.access_layer.object_store().clone(),
             self.version.metadata.as_ref(),
-            self.version.metadata.inverted_indexed_column_ids(
-                self.version
-                    .options
-                    .index_options
-                    .inverted_index
-                    .ignore_column_ids
-                    .iter(),
-            ),
+            indexed_column_ids.clone(),
             self.access_layer.puffin_manager_factory().clone(),
         )
         .with_file_cache(file_cache)
@@ -1785,7 +1782,6 @@ impl ScanInput {
             .read_sst(file.clone())
             .memory_tracker(self.scan_memory_tracker.clone())
             .predicate(predicate)
-            .index_predicate(self.predicate.predicate_all.clone())
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
             .cache(self.cache_strategy.clone())
@@ -2656,7 +2652,8 @@ enum DynamicInstallState {
     Open,
     /// A static range-cache key was admitted during this execution.
     CacheClosed,
-    /// Series tasks can outlive reset, so this scanner never accepts dynamic filters.
+    /// A cacheable series scan may have a detached loader that outlives reset, so it
+    /// permanently declines installation to protect the key it admitted.
     PermanentClosed,
 }
 
