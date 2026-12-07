@@ -18,6 +18,7 @@ use std::sync::Arc;
 use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::arrow::array::{Array, Float64Array};
+use datatypes::arrow::buffer::NullBuffer;
 use datatypes::series::SeriesLabels;
 use datatypes::series::samples::{DenseSamplesRef, SampleRef, Series, SeriesFields, SeriesSchema};
 
@@ -27,14 +28,15 @@ use crate::map::drop_metric_name;
 #[cfg(test)]
 mod tests;
 
-/// Source rows [`select_instants`] examined, so tests can assert it makes one pass over the axis.
 #[cfg(test)]
-pub(crate) static AXIS_ROWS_READ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Source rows consumed by the selection cursor on this thread.
+    pub(crate) static AXIS_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn row_read() {
     #[cfg(test)]
-    AXIS_ROWS_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    AXIS_ROWS_READ.with(|count| count.set(count.get() + 1));
 }
 
 /// Selects the one source row an anchored instant reads, with the lookback, offset and staleness
@@ -277,34 +279,142 @@ fn select_dense_instants(
     let end = i64::try_from(span.end - i128::from(offset_ms)).ok()?;
     start.checked_sub(lookback_ms)?;
 
-    let nulls = values.nulls();
-    let values = values.values().as_ref();
-    let mut indices = Vec::with_capacity(span.count as usize);
-    let mut evaluation_timestamps = Vec::with_capacity(span.count as usize);
-    let mut cursor = 0;
-    for expected in (start..=end).step_by(step_ms as usize) {
-        while cursor < timestamps.len() && timestamps[cursor] <= expected {
-            row_read();
-            cursor += 1;
-        }
-        let Some(candidate) = cursor.checked_sub(1) else {
-            continue;
-        };
-        let timestamp = timestamps[candidate];
-        if timestamp != expected && timestamp <= expected - lookback_ms {
-            continue;
-        }
-        if is_prometheus_stale_nan(values[candidate])
-            && nulls.is_none_or(|valid| valid.is_valid(candidate))
-        {
-            continue;
-        }
-        indices.push(candidate as u64);
-        // Shifting back recovers a point within the original evaluation span.
-        evaluation_timestamps.push(expected + offset_ms);
+    let input = DenseInstantInput {
+        timestamps,
+        values: values.values().as_ref(),
+        nulls: values.nulls(),
+        lookback_ms,
+    };
+    let count = usize::try_from(span.count).ok()?;
+    if let Some(selection) = input.select_regular(start..=end, step_ms, offset_ms, count) {
+        return Some(selection);
     }
 
+    let mut indices = Vec::with_capacity(count);
+    let mut evaluation_timestamps = Vec::with_capacity(count);
+    let mut cursor = 0;
+    for expected in (start..=end).step_by(step_ms as usize) {
+        if let Some(selected) = input.select_row(expected, &mut cursor) {
+            indices.push(selected as u64);
+            // Shifting back recovers a point within the original evaluation span.
+            evaluation_timestamps.push(expected + offset_ms);
+        }
+    }
     Some((indices, evaluation_timestamps))
+}
+
+const INSTANT_BATCH: usize = 32;
+
+struct DenseInstantInput<'a> {
+    timestamps: &'a [i64],
+    values: &'a [f64],
+    nulls: Option<&'a NullBuffer>,
+    lookback_ms: i64,
+}
+
+impl DenseInstantInput<'_> {
+    #[inline]
+    fn select_row(&self, expected: i64, cursor: &mut usize) -> Option<usize> {
+        while *cursor < self.timestamps.len() && self.timestamps[*cursor] <= expected {
+            row_read();
+            *cursor += 1;
+        }
+        let candidate = cursor.checked_sub(1)?;
+        let timestamp = self.timestamps[candidate];
+        if timestamp != expected && timestamp <= expected - self.lookback_ms {
+            return None;
+        }
+        let stale = is_prometheus_stale_nan(self.values[candidate])
+            && self.nulls.is_none_or(|valid| valid.is_valid(candidate));
+        (!stale).then_some(candidate)
+    }
+
+    /// A block can advance the cursor without the scalar selector when its rows are
+    /// spaced exactly like the grid and each is the last sample before its matching point.
+    #[inline]
+    fn regular_batch(&self, cursor: usize, expected: i64, step_ms: i64, batch_span: i64) -> bool {
+        let past = cursor + INSTANT_BATCH;
+        let Some(times): Option<&[i64; INSTANT_BATCH]> = self
+            .timestamps
+            .get(cursor..past)
+            .and_then(|times| times.try_into().ok())
+        else {
+            return false;
+        };
+        let first = times[0];
+        if first > expected
+            || (first != expected && first <= expected - self.lookback_ms)
+            || times[INSTANT_BATCH - 1] != first + batch_span
+            || self
+                .timestamps
+                .get(past)
+                .is_some_and(|&next| next <= expected + batch_span)
+        {
+            return false;
+        }
+        times
+            .iter()
+            .zip(&self.values[cursor..past])
+            .enumerate()
+            .fold(true, |regular, (i, (&time, &value))| {
+                regular & (time == first + i as i64 * step_ms) & !is_prometheus_stale_nan(value)
+            })
+    }
+
+    fn select_regular(
+        &self,
+        grid: RangeInclusive<i64>,
+        step_ms: i64,
+        offset_ms: i64,
+        count: usize,
+    ) -> Option<(Vec<u64>, Vec<i64>)> {
+        if count < 2 * INSTANT_BATCH
+            || self.timestamps.len() < INSTANT_BATCH
+            || self.timestamps[0].checked_add(step_ms) != Some(self.timestamps[1])
+        {
+            return None;
+        }
+        let batch_span = step_ms.checked_mul(INSTANT_BATCH as i64 - 1)?;
+        let start = *grid.start();
+        let mut cursor = self
+            .timestamps
+            .partition_point(|&time| time <= start)
+            .checked_sub(1)?;
+        if !self.regular_batch(cursor, start, step_ms, batch_span) {
+            return None;
+        }
+        #[cfg(test)]
+        AXIS_ROWS_READ.with(|count| count.set(count.get() + cursor as u64));
+        let mut indices = Vec::with_capacity(count);
+        let mut evaluation_timestamps = Vec::with_capacity(count);
+        let mut points = grid.step_by(usize::try_from(step_ms).ok()?);
+        let mut remaining = count;
+        while let Some(expected) = points.next() {
+            let batch_len = remaining.min(INSTANT_BATCH);
+            if batch_len == INSTANT_BATCH
+                && (remaining == count || self.regular_batch(cursor, expected, step_ms, batch_span))
+            {
+                indices.extend(cursor as u64..(cursor + INSTANT_BATCH) as u64);
+                let point = expected + offset_ms;
+                evaluation_timestamps
+                    .extend((0..INSTANT_BATCH).map(|i| point + i as i64 * step_ms));
+                cursor += INSTANT_BATCH;
+                #[cfg(test)]
+                AXIS_ROWS_READ.with(|count| count.set(count.get() + INSTANT_BATCH as u64));
+                points.nth(INSTANT_BATCH - 2);
+            } else {
+                // A gap, duplicate timestamp or stale marker can invalidate this block alone.
+                for point in std::iter::once(expected).chain(points.by_ref().take(batch_len - 1)) {
+                    if let Some(selected) = self.select_row(point, &mut cursor) {
+                        indices.push(selected as u64);
+                        evaluation_timestamps.push(point + offset_ms);
+                    }
+                }
+            }
+            remaining -= batch_len;
+        }
+        Some((indices, evaluation_timestamps))
+    }
 }
 
 /// `timestamp(v)` over an instant selector: at each point the selection holds, the original time of
