@@ -20,12 +20,20 @@ use async_trait::async_trait;
 pub use reader::FsPuffinReader;
 pub use writer::FsPuffinWriter;
 
-use crate::error::Result;
+use snafu::ResultExt;
+
+use crate::error::{Result, SerializeJsonSnafu};
 use crate::puffin_manager::PuffinManager;
 use crate::puffin_manager::cache::PuffinMetadataCacheRef;
 use crate::puffin_manager::file_accessor::PuffinFileAccessor;
 use crate::puffin_manager::file_key::PuffinFileKey;
 use crate::puffin_manager::stager::Stager;
+
+// The stager retains the original handle for file-wide invalidation.
+pub(crate) fn staging_key<H: ToString>(file: PuffinFileKey<H>, blob: &str) -> Result<String> {
+    serde_json::to_string(&(file.map_handle(|handle| handle.to_string()), blob))
+        .context(SerializeJsonSnafu)
+}
 
 /// `FsPuffinManager` is a `PuffinManager` that provides readers and writers for puffin data in filesystem.
 #[derive(Clone)]
@@ -89,7 +97,7 @@ where
     async fn writer(&self, handle: &Self::FileHandle) -> Result<Self::Writer> {
         let writer = self.puffin_file_accessor.writer(handle).await?;
         Ok(FsPuffinWriter::new(
-            handle.clone(),
+            self.file_key(handle),
             self.stager.clone(),
             writer,
         ))

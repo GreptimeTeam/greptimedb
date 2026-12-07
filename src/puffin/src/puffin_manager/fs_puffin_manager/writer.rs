@@ -29,14 +29,16 @@ use crate::error::{
     UnsupportedCompressionSnafu, WalkDirSnafu,
 };
 use crate::file_format::writer::{AsyncWriter, Blob, PuffinFileWriter};
+use crate::puffin_manager::file_key::PuffinFileKey;
 use crate::puffin_manager::fs_puffin_manager::dir_meta::{DirFileMetadata, DirMetadata};
+use crate::puffin_manager::fs_puffin_manager::staging_key;
 use crate::puffin_manager::stager::Stager;
 use crate::puffin_manager::{PuffinWriter, PutOptions};
 
 /// `FsPuffinWriter` is a `PuffinWriter` that writes blobs and directories to a puffin file.
 pub struct FsPuffinWriter<S: Stager, W> {
-    /// The name of the puffin file.
-    handle: S::FileHandle,
+    /// Storage identity of this Puffin file.
+    file: PuffinFileKey<S::FileHandle>,
 
     /// The stager.
     stager: S,
@@ -49,9 +51,9 @@ pub struct FsPuffinWriter<S: Stager, W> {
 }
 
 impl<S: Stager, W> FsPuffinWriter<S, W> {
-    pub(crate) fn new(handle: S::FileHandle, stager: S, writer: W) -> Self {
+    pub(crate) fn new(file: PuffinFileKey<S::FileHandle>, stager: S, writer: W) -> Self {
         Self {
-            handle,
+            file,
             stager,
             puffin_file_writer: PuffinFileWriter::new(writer),
             blob_keys: HashSet::new(),
@@ -164,7 +166,12 @@ where
 
         // Move the directory into the stager.
         self.stager
-            .put_dir(&self.handle, key, dir_path, dir_size)
+            .put_dir(
+                self.file.handle(),
+                &staging_key(self.file.clone(), key)?,
+                dir_path,
+                dir_size,
+            )
             .await?;
         Ok(written_bytes)
     }

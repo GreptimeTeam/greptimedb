@@ -38,8 +38,8 @@ use crate::file_metadata::FileMetadata;
 use crate::partial_reader::PartialReader;
 use crate::puffin_manager::file_accessor::PuffinFileAccessor;
 use crate::puffin_manager::file_key::PuffinFileKey;
-use crate::puffin_manager::fs_puffin_manager::PuffinMetadataCacheRef;
 use crate::puffin_manager::fs_puffin_manager::dir_meta::DirMetadata;
+use crate::puffin_manager::fs_puffin_manager::{PuffinMetadataCacheRef, staging_key};
 use crate::puffin_manager::stager::{BoxWriter, DirWriterProviderRef, Stager};
 use crate::puffin_manager::{BlobGuard, DirMetrics, GuardWithMetadata, PuffinReader};
 
@@ -138,7 +138,7 @@ where
                 .stager
                 .get_blob(
                     &self.handle,
-                    key,
+                    &staging_key(self.file_key(), key)?,
                     Box::new(|writer| {
                         Box::pin(Self::init_blob_to_stager(file, blob_metadata, writer))
                     }),
@@ -159,7 +159,7 @@ where
             .stager
             .get_dir(
                 &self.handle,
-                key,
+                &staging_key(self.file_key(), key)?,
                 Box::new(|writer_provider| {
                     let accessor = self.puffin_file_accessor.clone();
                     let handle = self.handle.clone();
