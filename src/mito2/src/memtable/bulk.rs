@@ -249,11 +249,12 @@ impl BulkParts {
         alloc_tracker: &Arc<AllocTracker>,
     ) -> Result<()> {
         let (replaced, size) = self.unordered_part.coalesce_pending(metadata)?;
-        // Charges are kept one per part.
+        // Charge the merged part before releasing the replaced charges, so the global
+        // write buffer never undercounts. Charges are kept one per part.
+        let charge = Arc::new(alloc_tracker.charge(size));
         let kept = self.unordered_charges.len() - replaced;
         self.unordered_charges.truncate(kept);
-        self.unordered_charges
-            .push(Arc::new(alloc_tracker.charge(size)));
+        self.unordered_charges.push(charge);
         Ok(())
     }
 

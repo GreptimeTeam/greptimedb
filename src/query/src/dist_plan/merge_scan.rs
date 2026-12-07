@@ -954,11 +954,11 @@ impl MergeScanExec {
 
                 if explain_verbose {
                     common_telemetry::info!(
-                        "Merge scan finish one region, partition: {}, region_id: {}, poll_duration: {:?}, first_consume: {}, do_get_cost: {:?}",
+                        "Merge scan finish one region, partition: {}, region_id: {}, poll_duration: {:?}, first_consume: {:?}, do_get_cost: {:?}",
                         partition,
                         region_id,
                         poll_duration,
-                        metric.first_consume_time(),
+                        partition_first_consume_time,
                         do_get_cost
                     );
                 }
@@ -1396,10 +1396,6 @@ impl MergeScanMetric {
             greptime_exec_cost: MetricBuilder::new(metric).gauge(GREPTIME_EXEC_READ_COST, 1),
             max_lock: Arc::default(),
         }
-    }
-
-    pub fn first_consume_time(&self) -> &Time {
-        &self.first_consume_time
     }
 
     fn record_ready(&self, elapsed: Duration) {
