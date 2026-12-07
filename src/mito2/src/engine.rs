@@ -1991,11 +1991,16 @@ impl RegionEngine for MitoEngine {
     }
 
     async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
-        // A region closed since its Leader lease has nothing to save.
-        if let Ok(region) = self.inner.find_region(region_id) {
-            region.persist_backfilled_metadata().await;
-        }
-        Ok(())
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .workers
+            .submit_to_worker(
+                region_id,
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender },
+            )
+            .await
+            .map_err(BoxedError::new)?;
+        receiver.await.context(RecvSnafu).map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(
