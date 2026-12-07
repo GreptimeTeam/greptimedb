@@ -1061,6 +1061,26 @@ impl PromqlRollupCache {
         }
     }
 
+    /// Whether `payload` would be storable as the entry of `key` under `annotations` within
+    /// the configured byte budget.
+    ///
+    /// It is [`PromqlRollupCache::insert`]'s own weigh, asked before the payload is built: a
+    /// caller that has to pack a read into the shape an entry holds pays that copy, so a span
+    /// the cache cannot hold is refused first. Two cannot be held: one no weight can express
+    /// ([`Insert::TooLarge`]), and one whose weight exceeds
+    /// [`PromqlRollupCacheConfig::max_bytes`], which the budget could never keep resident.
+    pub fn payload_fits(
+        &self,
+        key: &SpanKey,
+        payload: &RecordBatches,
+        annotations: &CachedAnnotations,
+    ) -> bool {
+        let Some(weight) = Entry::weigh(key, payload, annotations) else {
+            return false;
+        };
+        u64::from(weight) <= self.config.max_bytes()
+    }
+
     /// Stores `payload` as the whole result of `key`, recording `dependency` as the span of
     /// source data it was materialized from.
     ///
