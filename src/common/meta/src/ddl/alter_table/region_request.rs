@@ -266,7 +266,7 @@ mod tests {
                                 comment: String::new(),
                                 ..Default::default()
                             }),
-                            column_id: 3,
+                            column_id: 4,
                         }),
                         location: Some(AddColumnLocation {
                             location_type: LocationType::After as i32,

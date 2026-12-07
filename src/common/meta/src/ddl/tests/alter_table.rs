@@ -536,10 +536,14 @@ async fn test_on_update_metadata_add_columns() {
         .into_inner()
         .table_info;
 
-    assert_eq!(
-        table_info.meta.schema.column_schemas().len() as u32,
-        table_info.meta.next_column_id
+    assert!(
+        table_info
+            .meta
+            .column_ids
+            .iter()
+            .all(|id| *id < table_info.meta.next_column_id)
     );
+    assert_eq!(table_info.meta.next_column_id, 5);
     assert_column_name(&table_info, &["ts", "host", "cpu", "my_tag3"]);
     assert_eq!(table_info.meta.column_ids, vec![0, 1, 2, 3]);
 }

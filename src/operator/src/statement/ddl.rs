@@ -102,6 +102,7 @@ use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::mito_engine_options::TTL_KEY;
+use store_api::storage::ColumnId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -2802,7 +2803,8 @@ pub fn create_table_info(
         let _ = column_name_to_index_map.insert(column.name.clone(), idx);
     }
 
-    let next_column_id = column_schemas.len() as u32;
+    // Column ids start from 1, so the next id is one past the last column.
+    let next_column_id = column_schemas.len() as ColumnId + 1;
     let schema = Arc::new(Schema::try_new(column_schemas).context(ConvertSchemaSnafu)?);
 
     let primary_key_indices = create_table

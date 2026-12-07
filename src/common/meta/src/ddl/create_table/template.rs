@@ -27,12 +27,15 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_request::RegionRequirements;
 use store_api::storage::consts::ReservedColumnId;
-use store_api::storage::{RegionId, RegionNumber};
+use store_api::storage::{ColumnId, RegionId, RegionNumber};
 use table::metadata::{TableId, TableInfo};
 
 use crate::error::{self, Result, SerializeWalOptionsSnafu};
 use crate::reconciliation::utils::build_column_metadata_from_table_info;
 use crate::wal_provider::{RegionWalOptions, serialize_wal_options};
+
+/// First column id of a new table. Must be positive so it can be an Iceberg field id.
+pub(crate) const FIRST_COLUMN_ID: ColumnId = 1;
 
 /// Constructs a [CreateRequest] based on the provided [TableInfo].
 ///
@@ -57,7 +60,7 @@ pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<Crea
                 column_def: Some(column_def),
                 // The column id will be overridden by the metric engine.
                 // So we just use the index as the column id.
-                column_id: i as u32,
+                column_id: FIRST_COLUMN_ID + i as ColumnId,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -67,11 +70,9 @@ pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<Crea
         region_id: 0,
         engine: table_info.meta.engine.clone(),
         column_defs,
-        primary_key: table_info
-            .meta
-            .primary_key_indices
+        primary_key: primary_key_indices
             .iter()
-            .map(|i| *i as u32)
+            .map(|i| FIRST_COLUMN_ID + *i as ColumnId)
             .collect(),
         path: String::new(),
         options,
@@ -191,7 +192,7 @@ pub(crate) fn build_template(create_table_expr: &CreateTableExpr) -> Result<Crea
                 } else if reserved_prefix && c.name == DATA_SCHEMA_TSID_COLUMN_NAME {
                     ReservedColumnId::tsid()
                 } else {
-                    i as u32
+                    FIRST_COLUMN_ID + i as ColumnId
                 },
             }
         })
@@ -343,7 +344,7 @@ mod tests {
         let template = build_template(&expr).unwrap();
         assert_eq!(
             template.primary_key,
-            vec![ReservedColumnId::table_id(), ReservedColumnId::tsid(), 3]
+            vec![ReservedColumnId::table_id(), ReservedColumnId::tsid(), 4]
         );
         assert_eq!(
             template.column_defs[1].column_id,
@@ -352,7 +353,35 @@ mod tests {
         assert_eq!(template.column_defs[2].column_id, ReservedColumnId::tsid());
         // The names alone must not change ordinary dense-table column allocation.
         expr.table_options.clear();
-        assert_eq!(build_template(&expr).unwrap().primary_key, vec![1, 2, 3]);
+        assert_eq!(build_template(&expr).unwrap().primary_key, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn test_build_template_column_ids_start_from_one() {
+        let expr = CreateTableExpr {
+            engine: MITO_ENGINE.into(),
+            time_index: "ts".into(),
+            primary_keys: vec!["host".into()],
+            column_defs: [
+                ("host", ColumnDataType::String),
+                ("ts", ColumnDataType::TimestampMillisecond),
+                ("cpu", ColumnDataType::Float64),
+            ]
+            .into_iter()
+            .map(|(name, data_type)| ColumnDef {
+                name: name.into(),
+                data_type: data_type as i32,
+                is_nullable: false,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+
+        let template = build_template(&expr).unwrap();
+        let column_ids: Vec<ColumnId> = template.column_defs.iter().map(|c| c.column_id).collect();
+        assert_eq!(column_ids, vec![1, 2, 3]);
+        assert_eq!(template.primary_key, vec![1]);
     }
 
     #[test]
