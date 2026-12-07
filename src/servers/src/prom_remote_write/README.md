@@ -43,10 +43,16 @@ are written. A source write failure skips the request's exemplars while unrelate
 metric writes proceed independently. Exemplar-only inputs remain supported for
 existing logical metric tables.
 
-Exemplar persistence requires metric-engine ingestion and logical metric-engine
-source tables. Exemplars are stored in the target database's
-`greptime_metrics_exemplars` table using ordinary Mito storage with sparse primary
-keys and append mode. Remote Write v1 uses the same exemplar write path.
+Exemplar persistence is disabled by default and requires both
+`prom_store.store_exemplars = true` and metric-engine ingestion
+(`prom_store.with_metric_engine = true`) with logical metric-engine source
+tables. When `prom_store.store_exemplars` is disabled, incoming exemplars are
+skipped during decoding/conversion (while still rejecting malformed exemplar
+protobuf) and counted in `greptime_servers_exemplars_dropped_total`, while
+previously stored exemplars remain queryable via `query_exemplars`. Exemplars
+are stored in the target database's `greptime_metrics_exemplars` table using
+ordinary Mito storage with sparse primary keys and append mode. Remote Write v1
+uses the same exemplar write path.
 
 Exemplar-owned labels are stored in a JSON2 field named
 `<default_column_prefix>_exemplar_labels`. The default name is
@@ -70,3 +76,12 @@ The v2 response reports sample, histogram, and exemplar counts in Prometheus
 remote-write headers. Exemplar counts reflect confirmed storage writes, including
 partial writes on error. Invalid exemplar observations are dropped during
 conversion and excluded from the exemplar count.
+
+When `prom_store.store_exemplars` is disabled, v2 still returns HTTP success
+(`204 No Content`, or `202 Accepted` when async batching accepts rows) with
+`X-Prometheus-Remote-Write-Exemplars-Written: 0`. Although the Remote Write 2.0
+specification defines "written" in terms of acceptance, GreptimeDB keeps this
+behavior as a compatibility decision matching v1.3.2. Senders observe the
+following consequences: for a mixed batch, Prometheus counts the unacknowledged
+exemplars as failures and logs an error; for an exemplar-only batch, Prometheus
+treats the all-zero response as a non-retryable failure.

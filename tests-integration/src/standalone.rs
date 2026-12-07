@@ -105,6 +105,8 @@ pub struct GreptimeDbStandaloneBuilder {
     query_options: query::options::QueryOptions,
     pipeline_options: pipeline::PipelineOptions,
     promql_rollup_cache: Option<PromqlRollupCacheOptions>,
+    otlp_store_exemplars: bool,
+    prom_store_exemplars: bool,
 }
 
 impl GreptimeDbStandaloneBuilder {
@@ -131,7 +133,23 @@ impl GreptimeDbStandaloneBuilder {
             query_options: query::options::QueryOptions::default(),
             pipeline_options: pipeline::PipelineOptions::default(),
             promql_rollup_cache: None,
+            otlp_store_exemplars: false,
+            prom_store_exemplars: false,
         }
+    }
+
+    /// Enables or disables OTLP exemplar persistence for this standalone test instance.
+    #[must_use]
+    pub fn with_otlp_store_exemplars(mut self, store_exemplars: bool) -> Self {
+        self.otlp_store_exemplars = store_exemplars;
+        self
+    }
+
+    /// Enables or disables Prometheus Remote Write exemplar persistence for this standalone test instance.
+    #[must_use]
+    pub fn with_prom_store_exemplars(mut self, store_exemplars: bool) -> Self {
+        self.prom_store_exemplars = store_exemplars;
+        self
     }
 
     /// Installs the frontend rollup cache with these options; it is disabled
@@ -472,6 +490,11 @@ impl GreptimeDbStandaloneBuilder {
             // Tests cover the descriptor, so they run with it enabled.
             otlp: frontend::service_config::OtlpOptions {
                 experimental_enable_resource_info: true,
+                store_exemplars: self.otlp_store_exemplars,
+                ..Default::default()
+            },
+            prom_store: frontend::service_config::PromStoreOptions {
+                store_exemplars: self.prom_store_exemplars,
                 ..Default::default()
             },
             ..StandaloneOptions::default()

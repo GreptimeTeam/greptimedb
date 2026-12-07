@@ -231,6 +231,8 @@ pub struct GreptimeDbClusterBuilder {
     real_datanode_grpc_addr: bool,
     frontend_real_datanode_grpc: bool,
     query_options: query::options::QueryOptions,
+    otlp_store_exemplars: bool,
+    prom_store_exemplars: bool,
 }
 
 impl GreptimeDbClusterBuilder {
@@ -276,7 +278,23 @@ impl GreptimeDbClusterBuilder {
             real_datanode_grpc_addr: false,
             frontend_real_datanode_grpc: false,
             query_options: query::options::QueryOptions::default(),
+            otlp_store_exemplars: false,
+            prom_store_exemplars: false,
         }
+    }
+
+    /// Enables or disables OTLP exemplar persistence for frontends in this cluster.
+    #[must_use]
+    pub fn with_otlp_store_exemplars(mut self, store_exemplars: bool) -> Self {
+        self.otlp_store_exemplars = store_exemplars;
+        self
+    }
+
+    /// Enables or disables Prometheus Remote Write exemplar persistence for frontends in this cluster.
+    #[must_use]
+    pub fn with_prom_store_exemplars(mut self, store_exemplars: bool) -> Self {
+        self.prom_store_exemplars = store_exemplars;
+        self
     }
 
     #[must_use]
@@ -776,6 +794,8 @@ impl GreptimeDbClusterBuilder {
             ..Default::default()
         };
         fe_opts.pending_rows_batcher.table = self.table_batcher.clone();
+        fe_opts.otlp.store_exemplars = self.otlp_store_exemplars;
+        fe_opts.prom_store.store_exemplars = self.prom_store_exemplars;
 
         // Choose a random unused port between [14000, 24000] for local test to avoid conflicts.
         let port_range = 14000..=24000;

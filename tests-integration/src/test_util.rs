@@ -175,6 +175,16 @@ impl MockInstanceImpl {
     /// Creates a standalone instance or a three-datanode cluster using local
     /// storage, with the event recorder disabled.
     pub async fn new(name: &str, distributed: bool) -> Self {
+        Self::new_with_otlp_exemplars(name, distributed, false).await
+    }
+
+    /// Creates a standalone instance or a three-datanode cluster with explicit
+    /// OTLP exemplar storage configuration.
+    pub async fn new_with_otlp_exemplars(
+        name: &str,
+        distributed: bool,
+        otlp_store_exemplars: bool,
+    ) -> Self {
         let name = format!(
             "{name}_{}",
             if distributed {
@@ -190,6 +200,7 @@ impl MockInstanceImpl {
                 GreptimeDbClusterBuilder::new(&name)
                     .await
                     .with_event_recorder_options(disabled_event_recorder_options())
+                    .with_otlp_store_exemplars(otlp_store_exemplars)
                     .with_datanodes(3)
                     .build(false)
                     .await,
@@ -198,6 +209,7 @@ impl MockInstanceImpl {
             Self::Standalone(
                 GreptimeDbStandaloneBuilder::new(&name)
                     .with_event_recorder_options(disabled_event_recorder_options())
+                    .with_otlp_store_exemplars(otlp_store_exemplars)
                     .build()
                     .await,
             )
@@ -884,6 +896,16 @@ pub fn build_test_prom_server(
     enable_batcher: bool,
     memory_limiter: Option<ServerMemoryLimiter>,
 ) -> HttpServerBuilder {
+    build_test_prom_server_with_exemplars(frontend_ref, enable_batcher, false, memory_limiter)
+}
+
+/// Builds Prometheus HTTP routes with explicit exemplar persistence control.
+pub fn build_test_prom_server_with_exemplars(
+    frontend_ref: Arc<Instance>,
+    enable_batcher: bool,
+    store_exemplars: bool,
+    memory_limiter: Option<ServerMemoryLimiter>,
+) -> HttpServerBuilder {
     let http_opts = HttpOptions {
         addr: format!("127.0.0.1:{}", ports::get_port()),
         ..Default::default()
@@ -921,6 +943,7 @@ pub fn build_test_prom_server(
             frontend_ref.clone(),
             Some(frontend_ref.clone()),
             true,
+            store_exemplars,
             PromValidationMode::Strict,
             pending_rows_batcher,
         )
@@ -1242,6 +1265,7 @@ async fn start_pg_server(
             fe_instance_ref.clone(),
             Some(fe_instance_ref.clone()),
             true,
+            false,
             Default::default(),
             None,
         ),
@@ -1336,4 +1360,41 @@ pub async fn execute_sql_and_expect(instance: &Arc<Instance>, sql: &str, expecte
     let output = execute_sql(instance, sql).await;
     let output = output.data.pretty_print().await;
     assert_eq!(output, expected.trim());
+}
+
+/// Re-executes the calling test in an isolated child process when running under a
+/// multi-test runner (such as `cargo test` or direct test-binary execution) so
+/// assertions on process-global Prometheus counters cannot race with sibling tests.
+/// Returns `true` in the parent wrapper after verifying the isolated child passed.
+pub fn isolate_process_global_counter_test(module_path: &str, test_name: &str) -> bool {
+    const ISOLATED_ENV: &str = "GREPTIME_TEST_ISOLATED_COUNTER";
+    if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref()
+        == Some(std::ffi::OsStr::new("process-per-test"))
+    {
+        return false;
+    }
+    let relative_module = module_path
+        .split_once("::")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let exact = if relative_module.is_empty() {
+        test_name.to_string()
+    } else {
+        format!("{relative_module}::{test_name}")
+    };
+    if std::env::var(ISOLATED_ENV).as_deref() == Ok(exact.as_str()) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &exact, "--test-threads=1"])
+        .env(ISOLATED_ENV, &exact)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated counter test `{exact}` failed\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
 }

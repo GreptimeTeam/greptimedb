@@ -114,6 +114,7 @@ mod tests {
                         instance.clone(),
                         None,
                         false,
+                        false,
                         PromValidationMode::Strict,
                         None,
                     )
@@ -182,6 +183,148 @@ mod tests {
                 .await
                 .unwrap();
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_exemplar_v1_wide_label_quota_with_storage_toggle() {
+        use std::time::Duration;
+
+        use api::prom_store::remote::Exemplar;
+        use servers::prom_remote_write::REMOTE_WRITE_V1_VERSION;
+        use servers::prom_remote_write::validation::PromValidationMode;
+
+        if crate::test_util::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_v1_wide_label_quota_with_storage_toggle",
+        ) {
+            return;
+        }
+
+        let exemplar_count = 128usize;
+        let label = "x".repeat(64 * 1024);
+        let v1 = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "quota_v1_exemplar_probe".into(),
+                    },
+                    Label {
+                        name: "job".into(),
+                        value: label,
+                    },
+                ],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1000,
+                }],
+                exemplars: vec![
+                    Exemplar {
+                        labels: vec![Label {
+                            name: "trace_id".into(),
+                            value: "abc".into(),
+                        }],
+                        value: 0.5,
+                        timestamp: 1000,
+                    };
+                    exemplar_count
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let body = prom_store::snappy_compress(&v1.encode_to_vec()).unwrap();
+        let limit = 1024 * 1024;
+        let dropped =
+            servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v1"]);
+        let written_exemplars = servers::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+            .with_label_values(&["public", REMOTE_WRITE_V1_VERSION]);
+
+        for store_exemplars in [true, false] {
+            let standalone =
+                GreptimeDbStandaloneBuilder::new(&format!("v1_wide_label_quota_{store_exemplars}"))
+                    .with_write_memory_limit(limit)
+                    .build()
+                    .await;
+            let instance = standalone.fe_instance();
+            let memory = instance.server_memory_limiter();
+            let server = HttpServerBuilder::new(HttpOptions::default())
+                .with_memory_limiter(memory.clone())
+                .with_prom_handler(
+                    instance.clone(),
+                    None,
+                    true,
+                    store_exemplars,
+                    PromValidationMode::Strict,
+                    None,
+                )
+                .build();
+            let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+            let before_dropped = dropped.get();
+            let before_written = written_exemplars.get();
+            let response = client
+                .post("/v1/prometheus/write?db=public")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .body(body.clone())
+                .send()
+                .await;
+
+            if store_exemplars {
+                assert_eq!(
+                    response.status(),
+                    429,
+                    "enabled storage must reject exemplar expansion over quota: {}",
+                    response.text().await
+                );
+            } else {
+                assert_eq!(response.status(), 204, "{}", response.text().await);
+                assert_eq!(dropped.get() - before_dropped, exemplar_count as u64);
+                assert_eq!(written_exemplars.get() - before_written, 0);
+
+                let output = instance
+                    .do_query(
+                        "SELECT COUNT(*) FROM quota_v1_exemplar_probe",
+                        QueryContext::arc(),
+                    )
+                    .await
+                    .remove(0)
+                    .unwrap();
+                let OutputData::Stream(stream) = output.data else {
+                    unreachable!()
+                };
+                let batches = common_recordbatch::RecordBatches::try_collect(stream)
+                    .await
+                    .unwrap()
+                    .take();
+                assert_eq!(
+                    batches[0]
+                        .column(0)
+                        .as_primitive::<datatypes::arrow::datatypes::Int64Type>()
+                        .value(0),
+                    1
+                );
+                assert!(
+                    instance
+                        .do_query(
+                            "SELECT COUNT(*) FROM greptime_metrics_exemplars",
+                            QueryContext::arc(),
+                        )
+                        .await
+                        .remove(0)
+                        .is_err(),
+                    "exemplar table must not be created when store_exemplars is false"
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while memory.used_bytes() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         }
     }
 
@@ -257,6 +400,7 @@ mod tests {
         };
         let limit = 4 * 1024 * 1024;
         let standalone = GreptimeDbStandaloneBuilder::new("exemplar_wide_memory_limit")
+            .with_otlp_store_exemplars(true)
             .with_write_memory_limit(limit)
             .with_table_batcher(BatcherOptions {
                 protocols: vec![BatchingProtocol::Prom, BatchingProtocol::Otlp],
@@ -275,6 +419,7 @@ mod tests {
             .with_prom_handler(
                 instance.clone(),
                 None,
+                true,
                 true,
                 PromValidationMode::Strict,
                 None,
@@ -1312,7 +1457,14 @@ mod tests {
             .as_ref()
             .unwrap();
         let server = HttpServerBuilder::new(HttpOptions::default())
-            .with_prom_handler(instance.clone(), None, true, Default::default(), None)
+            .with_prom_handler(
+                instance.clone(),
+                None,
+                true,
+                false,
+                Default::default(),
+                None,
+            )
             .build();
         let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
 
@@ -1449,7 +1601,14 @@ mod tests {
             .remove(0)
             .unwrap();
         let server = HttpServerBuilder::new(HttpOptions::default())
-            .with_prom_handler(instance.clone(), None, true, Default::default(), None)
+            .with_prom_handler(
+                instance.clone(),
+                None,
+                true,
+                false,
+                Default::default(),
+                None,
+            )
             .build();
         let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
         let large = (1u64 << 53) + 1;

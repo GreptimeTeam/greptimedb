@@ -53,6 +53,7 @@ pub(crate) struct PromTimeSeries {
     pub(crate) labels: RepeatedField<PromLabel>,
     pub(crate) samples: RepeatedField<Sample>,
     exemplars: Vec<Exemplar>,
+    dropped_exemplars: u64,
     label_names: HashSet<RawBytes>,
     duplicate_labels: bool,
 }
@@ -69,6 +70,7 @@ impl Clear for PromTimeSeries {
         self.labels.clear();
         self.samples.clear();
         self.exemplars.clear();
+        self.dropped_exemplars = 0;
         self.label_names.clear();
         self.duplicate_labels = false;
     }
@@ -81,6 +83,7 @@ impl PromTimeSeries {
         wire_type: WireType,
         buf: &mut &[u8],
         prom_validation_mode: PromValidationMode,
+        store_exemplars: bool,
     ) -> Result<(), DecodeError> {
         const STRUCT_NAME: &str = "PromTimeSeries";
         match tag {
@@ -147,9 +150,17 @@ impl PromTimeSeries {
                 Ok(())
             }
             3u32 => {
-                let mut exemplar = Exemplar::default();
-                merge(wire_type, &mut exemplar, buf, Default::default())?;
-                self.exemplars.push(exemplar);
+                if store_exemplars {
+                    let mut exemplar = Exemplar::default();
+                    merge(wire_type, &mut exemplar, buf, Default::default())?;
+                    self.exemplars.push(exemplar);
+                } else {
+                    prost::encoding::skip_field(wire_type, tag, buf, Default::default())?;
+                    self.dropped_exemplars =
+                        self.dropped_exemplars.checked_add(1).ok_or_else(|| {
+                            DecodeError::new("remote write v1 dropped exemplar count overflow")
+                        })?;
+                }
                 Ok(())
             }
             4u32 => Err(DecodeError::new(
@@ -209,9 +220,12 @@ impl PromTimeSeries {
                 let observation = match observation {
                     Ok(observation) => observation,
                     Err(_) => {
-                        crate::metrics::EXEMPLARS_DROPPED_TOTAL
-                            .with_label_values(&["prometheus_v1"])
-                            .inc();
+                        table_builders.dropped_exemplars = table_builders
+                            .dropped_exemplars
+                            .checked_add(1)
+                            .ok_or_else(|| {
+                                DecodeError::new("remote write v1 dropped exemplar count overflow")
+                            })?;
                         continue;
                     }
                 };
@@ -268,6 +282,7 @@ impl<'a> PromWriteRequest<'a> {
         &mut self,
         buf: Vec<u8>,
         prom_validation_mode: PromValidationMode,
+        store_exemplars: bool,
         processor: &mut PromSeriesProcessor,
     ) -> Result<(), DecodeError> {
         const STRUCT_NAME: &str = "PromWriteRequest";
@@ -301,8 +316,13 @@ impl<'a> PromWriteRequest<'a> {
                         let limit = remaining - len as usize;
                         while buf.remaining() > limit {
                             let (tag, wire_type) = decode_key(buf)?;
-                            self.series
-                                .merge_field(tag, wire_type, buf, prom_validation_mode)?;
+                            self.series.merge_field(
+                                tag,
+                                wire_type,
+                                buf,
+                                prom_validation_mode,
+                                store_exemplars,
+                            )?;
                         }
                         if buf.remaining() != limit {
                             return Err(DecodeError::new("delimited length exceeded"));
@@ -352,8 +372,21 @@ impl<'a> PromWriteRequest<'a> {
             }
 
             if decoded_timeseries {
+                self.table_data.dropped_exemplars = self
+                    .table_data
+                    .dropped_exemplars
+                    .checked_add(self.series.dropped_exemplars)
+                    .ok_or_else(|| {
+                        DecodeError::new("remote write v1 dropped exemplar count overflow")
+                    })?;
                 self.series.clear();
             }
+        }
+
+        if self.table_data.dropped_exemplars > 0 {
+            crate::metrics::EXEMPLARS_DROPPED_TOTAL
+                .with_label_values(&["prometheus_v1"])
+                .inc_by(self.table_data.dropped_exemplars);
         }
 
         Ok(())
@@ -508,7 +541,7 @@ mod tests {
         let mut p = PromSeriesProcessor::default_processor();
         prom_write_request.clear();
         prom_write_request
-            .decode(data.to_owned(), PromValidationMode::Strict, &mut p)
+            .decode(data.to_owned(), PromValidationMode::Strict, false, &mut p)
             .unwrap();
 
         let req = prom_write_request.as_row_insert_requests();
@@ -588,6 +621,7 @@ mod tests {
             .decode(
                 wire,
                 PromValidationMode::Strict,
+                true,
                 &mut PromSeriesProcessor::default_processor(),
             )
             .unwrap();
@@ -679,6 +713,7 @@ mod tests {
                             ..series.clone()
                         }),
                         PromValidationMode::Strict,
+                        true,
                         &mut processor,
                     )
                     .unwrap();
@@ -717,7 +752,12 @@ mod tests {
                 ]);
                 assert!(
                     decoder
-                        .decode(encode(invalid), PromValidationMode::Strict, &mut processor)
+                        .decode(
+                            encode(invalid),
+                            PromValidationMode::Strict,
+                            true,
+                            &mut processor
+                        )
                         .is_err()
                 );
             }
@@ -730,6 +770,7 @@ mod tests {
                         ..series.clone()
                     }),
                     PromValidationMode::Strict,
+                    true,
                     &mut processor,
                 )
                 .unwrap();
@@ -739,11 +780,117 @@ mod tests {
         processor.use_pipeline = true;
         assert!(
             decoder
-                .decode(encode(series), PromValidationMode::Strict, &mut processor)
+                .decode(
+                    encode(series),
+                    PromValidationMode::Strict,
+                    true,
+                    &mut processor
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("pipelines with exemplars")
         );
+    }
+
+    #[test]
+    fn test_exemplar_decoder_skips_exemplars_when_storage_disabled() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_decoder_skips_exemplars_when_storage_disabled",
+        ) {
+            return;
+        }
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v1"]);
+        let exemplar = Exemplar {
+            timestamp: 100,
+            value: 0.5,
+            labels: vec![Label {
+                name: "traceID".into(),
+                value: "abc".into(),
+            }],
+        };
+        let sample = Sample {
+            timestamp: 200,
+            value: 1.0,
+        };
+        let series = TimeSeries {
+            labels: vec![Label {
+                name: "__name__".into(),
+                value: "metric".into(),
+            }],
+            samples: vec![sample],
+            exemplars: vec![exemplar.clone(), exemplar],
+            ..Default::default()
+        };
+        let wire = WriteRequest {
+            timeseries: vec![series.clone()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let mut decoder = PromWriteRequest::default();
+        let mut processor = PromSeriesProcessor::default_processor();
+        let before = dropped.get();
+        decoder
+            .decode(
+                wire.clone(),
+                PromValidationMode::Strict,
+                false,
+                &mut processor,
+            )
+            .unwrap();
+        assert!(decoder.table_data.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, 2);
+        assert_eq!(
+            decoder
+                .as_row_insert_requests()
+                .all_req()
+                .map(|r| r.rows.unwrap().rows.len())
+                .sum::<usize>(),
+            1
+        );
+
+        // Pipeline mode also skips exemplars without rejecting and retains the sample.
+        processor.use_pipeline = true;
+        let before = dropped.get();
+        decoder
+            .decode(wire, PromValidationMode::Strict, false, &mut processor)
+            .unwrap();
+        assert!(decoder.table_data.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, 2);
+        assert_eq!(processor.table_values.len(), 1);
+        processor.table_values.clear();
+        processor.use_pipeline = false;
+
+        // A failing decode must not emit dropped exemplar counts from an earlier series.
+        let failing = WriteRequest {
+            timeseries: vec![
+                series,
+                TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: "__name__".into(),
+                            value: "bad".into(),
+                        },
+                        Label {
+                            name: "__name__".into(),
+                            value: "dup".into(),
+                        },
+                    ],
+                    samples: vec![sample],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let before = dropped.get();
+        assert!(
+            decoder
+                .decode(failing, PromValidationMode::Strict, false, &mut processor)
+                .is_err()
+        );
+        assert_eq!(dropped.get() - before, 0);
     }
 
     #[test]
@@ -769,6 +916,7 @@ mod tests {
                 .decode(
                     request.encode_to_vec(),
                     PromValidationMode::Strict,
+                    false,
                     &mut processor,
                 )
                 .unwrap_err();
@@ -813,6 +961,7 @@ mod tests {
                 .decode(
                     request.encode_to_vec(),
                     PromValidationMode::Strict,
+                    false,
                     &mut processor,
                 )
                 .unwrap_err();
@@ -857,6 +1006,7 @@ mod tests {
                 .decode(
                     request.encode_to_vec(),
                     PromValidationMode::Strict,
+                    false,
                     &mut processor,
                 )
                 .unwrap_err();
@@ -917,6 +1067,7 @@ mod tests {
             .decode(
                 failed_request.encode_to_vec(),
                 PromValidationMode::Strict,
+                false,
                 &mut processor,
             )
             .unwrap_err();
@@ -924,6 +1075,7 @@ mod tests {
             .decode(
                 successful_request.encode_to_vec(),
                 PromValidationMode::Strict,
+                false,
                 &mut processor,
             )
             .unwrap();

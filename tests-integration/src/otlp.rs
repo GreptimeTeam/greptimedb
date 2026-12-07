@@ -1609,8 +1609,16 @@ WITH(
         use common_memory_manager::OnExhaustedPolicy;
         use servers::request_memory_limiter::ServerMemoryLimiter;
 
+        if crate::test_util::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_otlp_existing_ordinary_tables",
+        ) {
+            return;
+        }
+
         for (batching, count) in [(false, 1), (true, 1), (false, 64), (true, 64)] {
             let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_ordinary")
+                .with_otlp_store_exemplars(true)
                 .with_logical_batcher(BatcherOptions {
                     protocols: vec![BatchingProtocol::Otlp],
                     pending_rows_flush_interval: Duration::from_millis(5),
@@ -1700,6 +1708,7 @@ WITH(
         use tower::ServiceExt;
 
         let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_disabled")
+            .with_otlp_store_exemplars(true)
             .build()
             .await;
         let instance = standalone.fe_instance();
@@ -1806,6 +1815,7 @@ WITH(
         use tower::ServiceExt;
 
         let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_memory")
+            .with_otlp_store_exemplars(true)
             .build()
             .await;
         let instance = standalone.fe_instance();
@@ -1816,6 +1826,7 @@ WITH(
                     request.clone(),
                     &mut OtlpMetricCtx {
                         with_metric_engine: true,
+                        store_exemplars: true,
                         ..Default::default()
                     },
                 )
@@ -1930,6 +1941,7 @@ WITH(
         use servers::request_memory_limiter::ServerMemoryLimiter;
 
         let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_memory_lifetime")
+            .with_otlp_store_exemplars(true)
             .build()
             .await;
         let source = standalone.fe_instance();
@@ -2150,7 +2162,15 @@ WITH(
     async fn test_exemplar_otlp_inherited_label_collisions() {
         use otel_arrow_rust::proto::opentelemetry::metrics::v1::{Exemplar, exemplar};
 
+        if crate::test_util::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_otlp_inherited_label_collisions",
+        ) {
+            return;
+        }
+
         let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_label_collisions")
+            .with_otlp_store_exemplars(true)
             .build()
             .await;
         let instance = standalone.fe_instance();
@@ -2239,6 +2259,7 @@ WITH(
 
         for batching in [false, true] {
             let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_defaulted_identity")
+                .with_otlp_store_exemplars(true)
                 .with_logical_batcher(BatcherOptions {
                     protocols: vec![BatchingProtocol::Otlp],
                     pending_rows_flush_interval: Duration::from_millis(5),
@@ -2339,6 +2360,7 @@ WITH(
 
         for (with_metric_engine, batching) in [(false, false), (true, false), (true, true)] {
             let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_identity")
+                .with_otlp_store_exemplars(true)
                 .with_logical_batcher(BatcherOptions {
                     protocols: vec![BatchingProtocol::Otlp],
                     pending_rows_flush_interval: Duration::from_millis(5),
@@ -2410,6 +2432,7 @@ WITH(
 
         for metric_fails in [false, true] {
             let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_partial")
+                .with_otlp_store_exemplars(true)
                 .build()
                 .await;
             let instance = standalone.fe_instance();
@@ -3417,6 +3440,13 @@ WITH(
         use common_error::ext::ErrorExt;
         use common_error::status_code::StatusCode;
 
+        if crate::test_util::isolate_process_global_counter_test(
+            module_path!(),
+            "test_otlp_metric_permission_precedes_preflight",
+        ) {
+            return;
+        }
+
         #[derive(Default)]
         struct DenyRestricted {
             calls: Mutex<Vec<Vec<String>>>,
@@ -3464,6 +3494,7 @@ WITH(
         let plugins = common_base::Plugins::new();
         plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
         let standalone = GreptimeDbStandaloneBuilder::new("otlp_permission_preflight")
+            .with_otlp_store_exemplars(true)
             .with_plugin(plugins)
             .build()
             .await;
@@ -3572,6 +3603,327 @@ WITH(
         assert_trace_v2_query(instance, "SELECT COUNT(*)=1 FROM allowed_metric", ctx)
             .await
             .unwrap();
+
+        // With default-off exemplar storage, metric-engine ingestion to a fresh metric table
+        // succeeds without checking permission on `greptime_metrics_exemplars`.
+        let default_off_checker = Arc::new(DenyRestricted::default());
+        let default_off_plugins = common_base::Plugins::new();
+        default_off_plugins.insert::<auth::PermissionCheckerRef>(default_off_checker.clone());
+        let default_off = GreptimeDbStandaloneBuilder::new("otlp_permission_preflight_default_off")
+            .with_plugin(default_off_plugins)
+            .build()
+            .await;
+        let default_off_instance = default_off.fe_instance();
+        let mut fresh_metric =
+            gauge_metric("fresh_metric_default_off", &[(60_000_000_000, 7.0, None)]);
+        let Some(metric::Data::Gauge(gauge)) = fresh_metric.data.as_mut() else {
+            unreachable!()
+        };
+        gauge.data_points[0].exemplars.push(
+            otel_arrow_rust::proto::opentelemetry::metrics::v1::Exemplar {
+                time_unix_nano: 1,
+                value: Some(
+                    otel_arrow_rust::proto::opentelemetry::metrics::v1::exemplar::Value::AsDouble(
+                        0.5,
+                    ),
+                ),
+                ..Default::default()
+            },
+        );
+        let mut fresh_ctx = QueryContext::arc().fork();
+        fresh_ctx.set_protocol_ctx(ProtocolCtx::OtlpMetric(OtlpMetricCtx {
+            with_metric_engine: true,
+            ..Default::default()
+        }));
+        let fresh_ctx = Arc::new(fresh_ctx);
+        let dropped = servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["otlp"]);
+        let before = dropped.get();
+        let outcome = default_off_instance
+            .metrics(metric_request(vec![fresh_metric]), fresh_ctx.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.accepted_data_points, 1);
+        assert_eq!(dropped.get() - before, 1);
+        assert_eq!(
+            std::mem::take(&mut *default_off_checker.calls.lock().unwrap()),
+            vec![vec!["fresh_metric_default_off"]]
+        );
+        assert_trace_v2_query(
+            default_off_instance,
+            "SELECT COUNT(*)=1 FROM fresh_metric_default_off",
+            fresh_ctx.clone(),
+        )
+        .await
+        .unwrap();
+        assert_trace_v2_query(
+            default_off_instance,
+            &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"),
+            fresh_ctx,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_exemplar_otlp_default_off_skips_all_families_and_query_exemplars_empty() {
+        use axum::body::Body;
+        use common_memory_manager::OnExhaustedPolicy;
+        use futures::SinkExt;
+        use http::{Request, StatusCode};
+        use otel_arrow_rust::proto::opentelemetry::metrics::v1::{
+            Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, exemplar,
+            exponential_histogram_data_point,
+        };
+        use prost::Message;
+        use servers::http::HttpServerBuilder;
+        use servers::postgres::PostgresServer;
+        use servers::request_memory_limiter::ServerMemoryLimiter;
+        use servers::server::Server;
+        use servers::tls::ReloadableTlsServerConfig;
+        use tower::ServiceExt;
+
+        if crate::test_util::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_otlp_default_off_skips_all_families_and_query_exemplars_empty",
+        ) {
+            return;
+        }
+
+        let standalone = GreptimeDbStandaloneBuilder::new("exemplar_otlp_default_off_families")
+            .build()
+            .await;
+        let instance = standalone.fe_instance();
+        let wide_host = "x".repeat(4096);
+        let exemplars_per_family = 16usize;
+        let expected_drops_per_request = (exemplars_per_family * 4) as u64;
+
+        let build_request = |seconds: u64| {
+            let ts_nanos = seconds * 1_000_000_000;
+            let make_exemplars = |value: f64| {
+                (0..exemplars_per_family)
+                    .map(|i| Exemplar {
+                        time_unix_nano: ts_nanos + i as u64,
+                        value: Some(exemplar::Value::AsDouble(value)),
+                        trace_id: vec![0xab; 16],
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let mut gauge = gauge_metric("default_off_gauge", &[(ts_nanos, 1.0, Some(&wide_host))]);
+            let Some(metric::Data::Gauge(g)) = gauge.data.as_mut() else {
+                unreachable!()
+            };
+            g.data_points[0].exemplars = make_exemplars(1.0);
+
+            let mut sum_req = build_sum_request(
+                "default_off_sum",
+                AggregationTemporality::Cumulative,
+                &[(seconds, 2)],
+            );
+            let mut sum = sum_req.resource_metrics[0].scope_metrics[0]
+                .metrics
+                .remove(0);
+            let Some(metric::Data::Sum(s)) = sum.data.as_mut() else {
+                unreachable!()
+            };
+            s.data_points[0]
+                .attributes
+                .push(keyvalue("host", &wide_host));
+            s.data_points[0].exemplars = make_exemplars(2.0);
+
+            let mut hist_exemplars = (0..exemplars_per_family)
+                .map(|i| Exemplar {
+                    time_unix_nano: ts_nanos + i as u64,
+                    value: Some(exemplar::Value::AsDouble(if i % 2 == 0 {
+                        0.5
+                    } else {
+                        2.5
+                    })),
+                    trace_id: vec![0xab; 16],
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            let mut hist_req = build_histogram_request(
+                "default_off_hist",
+                vec![HistogramDataPoint {
+                    attributes: vec![keyvalue("host", &wide_host)],
+                    time_unix_nano: ts_nanos,
+                    count: 2,
+                    sum: Some(3.0),
+                    explicit_bounds: vec![1.0, 2.0],
+                    bucket_counts: vec![1, 0, 1],
+                    exemplars: std::mem::take(&mut hist_exemplars),
+                    ..Default::default()
+                }],
+            );
+            let hist = hist_req.resource_metrics[0].scope_metrics[0]
+                .metrics
+                .remove(0);
+
+            let exp_hist = Metric {
+                name: "default_off_exp_hist".into(),
+                data: Some(metric::Data::ExponentialHistogram(ExponentialHistogram {
+                    aggregation_temporality: AggregationTemporality::Cumulative as i32,
+                    data_points: vec![ExponentialHistogramDataPoint {
+                        attributes: vec![keyvalue("host", &wide_host)],
+                        start_time_unix_nano: 1_000_000_000,
+                        time_unix_nano: ts_nanos,
+                        count: 2,
+                        sum: Some(4.0),
+                        zero_count: 1,
+                        positive: Some(exponential_histogram_data_point::Buckets {
+                            offset: 0,
+                            bucket_counts: vec![1],
+                        }),
+                        exemplars: make_exemplars(4.0),
+                        ..Default::default()
+                    }],
+                })),
+                ..Default::default()
+            };
+
+            metric_request(vec![gauge, sum, hist, exp_hist])
+        };
+
+        let http_request = build_request(60);
+        let http_body = http_request.encode_to_vec();
+        let reference = servers::otlp::metrics::to_grpc_insert_requests(
+            http_request,
+            &mut OtlpMetricCtx {
+                with_metric_engine: true,
+                store_exemplars: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reference.exemplars.len(),
+            expected_drops_per_request as usize
+        );
+        let retained_expansion =
+            servers::exemplar::estimated_row_bytes([reference.exemplars.as_slice()]).unwrap()
+                as u64;
+        // Quota fits the request body and metric rows, but would reject retained exemplar expansion.
+        let limit = 128 * 1024;
+        assert!((http_body.len() as u64) < limit);
+        assert!(
+            retained_expansion > limit,
+            "retained expansion ({retained_expansion}) must exceed quota ({limit})"
+        );
+        let limiter = ServerMemoryLimiter::new(limit, OnExhaustedPolicy::Fail);
+        let dropped = servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["otlp"]);
+
+        // 1. OTLP/HTTP under quota with metric-engine enabled and default-off exemplar storage.
+        let http_server = HttpServerBuilder::new(Default::default())
+            .with_memory_limiter(limiter.clone())
+            .with_otlp_handler(instance.clone(), true)
+            .build();
+        let app = http_server.build(http_server.make_app()).unwrap();
+        let before = dropped.get();
+        let response = app
+            .oneshot(
+                Request::post("/v1/otlp/v1/metrics")
+                    .header("content-type", "application/x-protobuf")
+                    .body(Body::from(http_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(limiter.used_bytes(), 0);
+        assert_eq!(dropped.get() - before, expected_drops_per_request);
+
+        // 2. PostgreSQL COPY (FORMAT otlp) under the same quota and default-off exemplar storage.
+        let mut pg_server = PostgresServer::new(
+            instance.clone(),
+            instance.clone(),
+            false,
+            Arc::new(ReloadableTlsServerConfig::try_new(Default::default()).unwrap()),
+            0,
+            common_runtime::global_runtime(),
+            None,
+            None,
+        )
+        .with_otlp_handler(instance.clone(), true)
+        .with_memory_limiter(limiter.clone());
+        pg_server
+            .start("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (pg_client, connection) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} dbname=public",
+                pg_server.bind_addr().unwrap().port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .unwrap();
+        let connection = tokio::spawn(connection);
+        let mut sink = Box::pin(
+            pg_client
+                .copy_in("COPY FROM STDIN WITH (FORMAT otlp)")
+                .await
+                .unwrap(),
+        );
+        let copy_body = build_request(120).encode_to_vec();
+        assert!((copy_body.len() as u64) < limit);
+        let before = dropped.get();
+        sink.as_mut()
+            .send(bytes::Bytes::from(copy_body))
+            .await
+            .unwrap();
+        assert_eq!(reference.outcome.accepted_data_points, 4);
+        assert_eq!(
+            sink.as_mut().finish().await.unwrap(),
+            reference.outcome.accepted_data_points as u64
+        );
+        assert_eq!(limiter.used_bytes(), 0);
+        assert_eq!(dropped.get() - before, expected_drops_per_request);
+        drop(sink);
+        drop(pg_client);
+        connection.await.unwrap().unwrap();
+        pg_server.shutdown().await.unwrap();
+
+        let ctx = Arc::new(QueryContext::with(DEFAULT_CATALOG_NAME, "public"));
+        for sql in [
+            "SELECT COUNT(*)=2 FROM default_off_gauge",
+            "SELECT COUNT(*)=2 FROM default_off_sum_total",
+            "SELECT COUNT(*)=6 FROM default_off_hist_bucket",
+            "SELECT COUNT(*)=2 FROM default_off_hist_sum",
+            "SELECT COUNT(*)=2 FROM default_off_hist_count",
+            "SELECT COUNT(*)=2 FROM default_off_exp_hist",
+            &format!(
+                "SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"
+            ),
+        ] {
+            assert_trace_v2_query(instance, sql, ctx.clone())
+                .await
+                .unwrap();
+        }
+
+        // `query_exemplars` remains available and returns empty data when no exemplar table exists.
+        let prom_server =
+            crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+        let app = prom_server.build(prom_server.make_app()).unwrap();
+        let response = app
+            .oneshot(
+                Request::get(
+                    "/v1/prometheus/api/v1/query_exemplars?query=default_off_gauge&start=0&end=1000",
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "success");
+        assert_eq!(json["data"], serde_json::json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

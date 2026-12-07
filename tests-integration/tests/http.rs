@@ -5042,11 +5042,13 @@ enable = true
 enable = true
 trace_ingest_chunk_size = 512
 experimental_enable_resource_info = true
+store_exemplars = false
 
 [prom_store]
 enable = true
 with_metric_engine = true
 prom_validation_mode = "strict"
+store_exemplars = false
 pending_rows_flush_interval = "0s"
 max_batch_rows = 100000
 max_concurrent_flushes = 256
@@ -14023,12 +14025,170 @@ pub async fn test_otlp_metrics_new(store_type: StorageType) {
 
 #[tokio::test]
 async fn test_otlp_cumulative_histogram_with_exemplars() {
-    let (app, mut guard) =
-        setup_test_http_app_with_frontend(StorageType::File, "cumulative_histogram_exemplars")
-            .await;
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "cumulative_histogram_exemplars",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_otlp_store_exemplars(true)
+    .build()
+    .await;
+    let http_server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(instance.fe_instance().clone())
+        .with_otlp_handler(instance.fe_instance().clone(), true)
+        .with_prometheus_handler(instance.fe_instance().clone())
+        .build();
+    let app = http_server.build(http_server.make_app()).unwrap();
     let client = TestClient::new(app).await;
     test_otlp_cumulative_histogram_validation(&client, true).await;
+    let mut guard = instance.guard;
     guard.remove_all().await;
+}
+
+#[tokio::test]
+async fn test_exemplar_http_prom_write_v1_pipeline_toggle() {
+    use api::prom_store::remote::{Exemplar, Label, Sample, TimeSeries, WriteRequest};
+    use prost::Message;
+
+    if tests_integration::test_util::isolate_process_global_counter_test(
+        module_path!(),
+        "test_exemplar_http_prom_write_v1_pipeline_toggle",
+    ) {
+        return;
+    }
+
+    let pipeline_yaml = r#"
+processors:
+  - letter:
+      field: job
+      method: upper
+transform:
+  - field: job
+    type: string
+    index: tag
+  - field: greptime_value
+    type: float64
+  - field: greptime_timestamp
+    type: epoch, ms
+    index: timestamp
+"#;
+    let request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "http_v1_pipe_metric".into(),
+                },
+                Label {
+                    name: "job".into(),
+                    value: "api".into(),
+                },
+            ],
+            samples: vec![Sample {
+                value: 1.0,
+                timestamp: 1_700_000_000_000,
+            }],
+            exemplars: vec![
+                Exemplar {
+                    labels: vec![Label {
+                        name: "trace_id".into(),
+                        value: "t1".into(),
+                    }],
+                    value: 0.5,
+                    timestamp: 1_700_000_000_000,
+                },
+                Exemplar {
+                    labels: vec![Label {
+                        name: "trace_id".into(),
+                        value: "t2".into(),
+                    }],
+                    value: 0.75,
+                    timestamp: 1_700_000_000_001,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let body = servers::prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+    let dropped = servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v1"]);
+
+    for store_exemplars in [false, true] {
+        let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(&format!(
+            "http_v1_pipeline_exemplars_{store_exemplars}"
+        ))
+        .with_default_store_type(StorageType::File)
+        .build()
+        .await;
+        let fe = instance.fe_instance().clone();
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_sql_handler(fe.clone())
+            .with_log_ingest_handler(fe.clone(), None, None)
+            .with_prom_handler(
+                fe.clone(),
+                Some(fe.clone()),
+                true,
+                store_exemplars,
+                PromValidationMode::Strict,
+                None,
+            )
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+        let create_pipe = client
+            .post("/v1/events/pipelines/upper_job")
+            .header("Content-Type", "application/x-yaml")
+            .body(pipeline_yaml)
+            .send()
+            .await;
+        assert_eq!(create_pipe.status(), StatusCode::OK);
+
+        let before = dropped.get();
+        let response = client
+            .post("/v1/prometheus/write")
+            .header("Content-Type", "application/x-protobuf")
+            .header("Content-Encoding", "snappy")
+            .header("x-greptime-pipeline-name", "upper_job")
+            .body(body.clone())
+            .send()
+            .await;
+
+        if store_exemplars {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let text = response.text().await;
+            assert!(
+                text.contains("pipelines with exemplars"),
+                "unexpected error body: {text}"
+            );
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::NO_CONTENT,
+                "{}",
+                response.text().await
+            );
+            assert_eq!(dropped.get() - before, 2);
+
+            let res = execute_sql(&client, "SELECT job FROM http_v1_pipe_metric").await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let text = res.text().await;
+            assert!(
+                text.contains("\"API\""),
+                "expected pipeline to uppercase job tag, got: {text}"
+            );
+            let exemplar_check = execute_sql(
+                &client,
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_metrics_exemplars'",
+            )
+            .await;
+            assert!(
+                exemplar_check.text().await.contains("[[0]]"),
+                "exemplar table must not be created when store_exemplars is false"
+            );
+        }
+
+        let mut guard = instance.guard;
+        guard.remove_all().await;
+    }
 }
 
 async fn test_otlp_cumulative_histogram_validation(
@@ -19854,7 +20014,14 @@ async fn check_http_skip_wal(name: &str, cases: &[HttpWalCase], distributed: boo
         .with_log_ingest_handler(fe.clone(), None, None)
         .with_otlp_handler(fe.clone(), true)
         // The pending batcher uses BulkInsert, deliberately outside this PR.
-        .with_prom_handler(fe.clone(), Some(fe), true, PromValidationMode::Strict, None)
+        .with_prom_handler(
+            fe.clone(),
+            Some(fe),
+            true,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
         .build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
     for case in cases {
