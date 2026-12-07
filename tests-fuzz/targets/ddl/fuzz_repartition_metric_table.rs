@@ -536,6 +536,11 @@ async fn cleanup_tables(
     Ok(())
 }
 
+/// A merge rewrites every involved region under the guard while a split only adds regions, so the
+/// budget is three splits per merge; the merge-after-split sequence this still produces is the
+/// coverage the target is for.
+const MERGE_PROBABILITY: f64 = 0.25;
+
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
     rng: &mut R,
@@ -545,7 +550,7 @@ fn repartition_operation<R: Rng + 'static>(
         return Ok(alter_table_partitions_expr(table_ctx, partition, true));
     }
 
-    let split = rng.random_bool(0.5);
+    let split = !rng.random_bool(MERGE_PROBABILITY);
     if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || split {
         let expr = SplitPartitionExprGeneratorBuilder::default()
             .table_ctx(table_ctx.clone())

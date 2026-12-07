@@ -541,11 +541,16 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     Ok(())
 }
 
+/// A merge rewrites every involved region under the guard while a split only adds regions, so the
+/// budget is three splits per merge; the merge-after-split sequence this still produces is the
+/// coverage the target is for.
+const MERGE_PROBABILITY: f64 = 0.25;
+
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
     rng: &mut R,
 ) -> Result<RepartitionExpr> {
-    let split = rng.random_bool(0.5);
+    let split = !rng.random_bool(MERGE_PROBABILITY);
     // If partition expression count is less than 2, we split it intorst.
     if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || split {
         let expr = SplitPartitionExprGeneratorBuilder::default()
