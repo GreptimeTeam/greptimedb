@@ -523,18 +523,22 @@ pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: boo
 ) {
     // A batch with frequent counter resets is more likely to need value-dependent correction.
     let rare_resets = !IS_COUNTER || batch.resets.len() <= batch.windows.len() / 8;
-    if rare_resets && repeated_window_shape(batch) {
-        extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, true>(batch, out);
+    match if rare_resets {
+        window_shape_period(batch)
     } else {
-        extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, false>(batch, out);
+        0
+    } {
+        1 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 1>(batch, out),
+        2 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 2>(batch, out),
+        _ => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 0>(batch, out),
     }
 }
 
-/// Probe the middle of long batches to keep memoization overhead out of irregular windows.
-/// The kernel still checks every reused factor against the actual window.
-fn repeated_window_shape(batch: &FloatWindows<'_>) -> bool {
+/// Picks one factor slot for a repeated shape, two for alternating shapes, and zero for
+/// irregular windows. Each lookup still checks the full shape before reusing a factor.
+fn window_shape_period(batch: &FloatWindows<'_>) -> usize {
     if batch.windows.len() < 64 {
-        return false;
+        return 0;
     }
     let shape_at = |index: usize| {
         let span = &batch.windows[index];
@@ -551,7 +555,22 @@ fn repeated_window_shape(batch: &FloatWindows<'_>) -> bool {
     };
     let middle = batch.windows.len() / 2;
     let shape = shape_at(middle);
-    shape.is_some() && shape_at(middle - 1) == shape && shape_at(middle + 1) == shape
+    let previous = shape_at(middle - 1);
+    if shape.is_none() || previous.is_none() {
+        return 0;
+    }
+    let next = shape_at(middle + 1);
+    if previous == shape && next == shape {
+        return 1;
+    }
+    if previous != shape
+        && next == previous
+        && shape_at(middle - 2) == shape
+        && shape_at(middle + 2) == shape
+    {
+        return 2;
+    }
+    0
 }
 
 fn window_shape(
@@ -572,14 +591,14 @@ fn window_shape(
 fn extrapolated_rate_batch_with<
     const IS_COUNTER: bool,
     const IS_RATE: bool,
-    const REUSE_FACTOR: bool,
+    const SHAPE_PERIOD: usize,
 >(
     batch: &FloatWindows<'_>,
     out: &mut Vec<Option<f64>>,
 ) {
     out.clear();
     out.reserve(batch.windows.len());
-    let mut previous_factor = None;
+    let mut factors = [None; SHAPE_PERIOD];
     let mut reset_start = 0;
     let mut reset_end = 0;
     let index_resets = IS_COUNTER && !batch.resets.is_empty();
@@ -610,7 +629,7 @@ fn extrapolated_rate_batch_with<
             |span, zero| {
                 // With a fixed range, the factor uses only the relative sample positions and
                 // their count. Zero extrapolation also depends on the counter values.
-                if !REUSE_FACTOR || zero.is_some() {
+                if SHAPE_PERIOD == 0 || zero.is_some() {
                     return extrapolation_factor(
                         span,
                         eval_ts,
@@ -627,7 +646,8 @@ fn extrapolated_rate_batch_with<
                     batch.range_ms,
                     span.samples_minus_one,
                 );
-                match previous_factor {
+                let entry = &mut factors[index % SHAPE_PERIOD.max(1)];
+                match *entry {
                     Some((previous, factor)) if previous == signature => factor,
                     _ => {
                         let factor = extrapolation_factor(
@@ -638,7 +658,7 @@ fn extrapolated_rate_batch_with<
                             IS_RATE,
                             zero,
                         );
-                        previous_factor = Some((signature, factor));
+                        *entry = Some((signature, factor));
                         factor
                     }
                 }
@@ -872,8 +892,9 @@ impl std::hash::Hash for RangeFunction {
 #[cfg(test)]
 mod tests {
     use super::{
-        CounterReset, ExtrapolationSpan, FloatWindows, extrapolated_rate_batch_with,
-        extrapolated_rate_of, extrapolation_factor, reset_count_through,
+        CounterReset, ExtrapolationSpan, FloatWindows, extrapolated_rate_batch,
+        extrapolated_rate_batch_with, extrapolated_rate_of, extrapolation_factor,
+        reset_count_through, window_shape_period,
     };
 
     #[test]
@@ -900,7 +921,7 @@ mod tests {
             range_ms,
         };
         let mut actual = Vec::new();
-        extrapolated_rate_batch_with::<true, true, true>(&batch, &mut actual);
+        extrapolated_rate_batch_with::<true, true, 1>(&batch, &mut actual);
         for ((window, end), value) in windows.into_iter().zip(eval_ts).zip(actual) {
             let (first, last) = (window.start, window.end - 1);
             let expected = extrapolated_rate_of(
@@ -913,6 +934,42 @@ mod tests {
                 (true, true),
             );
             assert_eq!(value.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn rate_batch_checks_alternating_factors_against_each_window() {
+        let timestamps: Vec<_> = (0..100)
+            .map(|index| index * 30_000 + if index == 70 { 311 } else { index % 2 * 90 })
+            .collect();
+        let values: Vec<_> = (0..100).map(|index| 1_000.0 + f64::from(index)).collect();
+        let eval_ts: Vec<_> = (10..90).map(|index| index * 30_000 + 2_000).collect();
+        let range_ms = 300_000;
+        let windows: Vec<_> = eval_ts
+            .iter()
+            .map(|eval| {
+                timestamps.partition_point(|time| *time <= *eval - range_ms)
+                    ..timestamps.partition_point(|time| time <= eval)
+            })
+            .collect();
+        let batch = FloatWindows {
+            timestamps: &timestamps,
+            values: &values,
+            windows: &windows,
+            eval_ts: &eval_ts,
+            range_ms,
+            resets: &[],
+            base: 0,
+        };
+
+        assert_eq!(window_shape_period(&batch), 2);
+        let mut direct = Vec::new();
+        let mut reused = Vec::new();
+        extrapolated_rate_batch_with::<true, true, 0>(&batch, &mut direct);
+        extrapolated_rate_batch::<true, true>(&batch, &mut reused);
+        assert_eq!(direct.len(), reused.len());
+        for (direct, reused) in direct.into_iter().zip(reused) {
+            assert_eq!(direct.map(f64::to_bits), reused.map(f64::to_bits));
         }
     }
 
