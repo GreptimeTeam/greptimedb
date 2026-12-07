@@ -34,7 +34,7 @@ use crate::read::scan_region::StreamContext;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::format::{
-    FormatReader, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
     SeriesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
@@ -251,7 +251,7 @@ impl SamplesFormatReader for NarthexSamplesReader {
         Ok(Box::pin(stream.and_then(|samples| async move {
             match samples {
                 MergeSamples::Batch(batch) => Ok(batch),
-                MergeSamples::ScalarPut { .. } => Err(invalid("unexpected scalar samples")),
+                MergeSamples::FloatPut { .. } => Err(invalid("unexpected typed Put samples")),
             }
         })))
     }
@@ -259,9 +259,9 @@ impl SamplesFormatReader for NarthexSamplesReader {
     fn read_for_merge(
         &self,
         request: SamplesReadRequest,
-        allow_scalar_put: bool,
+        allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
-        let stream = self.reader.read_for_merge(request, allow_scalar_put)?;
+        let stream = self.reader.read_for_merge(request, allow_float_put)?;
         let Some(sequence) = self.sequence else {
             return Ok(stream);
         };
@@ -276,7 +276,9 @@ impl SamplesFormatReader for NarthexSamplesReader {
                             .context(NewRecordBatchSnafu)?;
                     }
                 }
-                MergeSamples::ScalarPut { block, .. } => block.sequence = sequence,
+                MergeSamples::FloatPut { block, .. } => {
+                    block.sequence = PutSequence::Constant(sequence)
+                }
             }
             Ok(samples)
         })))
@@ -564,10 +566,10 @@ mod tests {
         };
 
         let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
-        let Some(MergeSamples::ScalarPut { block, .. }) = scalar.try_next().await.unwrap() else {
-            panic!("expected a scalar Put block from the dense SST");
+        let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
+            panic!("expected a float Put block from the dense SST");
         };
-        assert_eq!(block.sequence, 200);
+        assert!(matches!(block.sequence, PutSequence::Constant(200)));
         assert_eq!(block.time.as_ref(), &(3..28).collect::<Vec<_>>());
         assert!(
             block

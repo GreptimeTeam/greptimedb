@@ -120,19 +120,25 @@ impl std::ops::Deref for SamplesBatch {
     }
 }
 
-/// Millisecond timestamps and non-null Float64 values with one sequence shared by all Put rows.
-pub(crate) struct ScalarPutBlock {
-    pub(crate) time: ScalarBuffer<i64>,
-    pub(crate) values: ScalarBuffer<f64>,
-    pub(crate) sequence: u64,
+/// Sequences needed to order Put rows that overlap another input.
+pub(crate) enum PutSequence {
+    Constant(u64),
+    PerRow(ScalarBuffer<u64>),
 }
 
-/// Arrow batches or a scalar Put block for one exact series key.
+/// Strictly increasing millisecond timestamps and non-null Float64 Put values.
+pub(crate) struct FloatPutBlock {
+    pub(crate) time: ScalarBuffer<i64>,
+    pub(crate) values: ScalarBuffer<f64>,
+    pub(crate) sequence: PutSequence,
+}
+
+/// Arrow batches or a float Put block for one exact series key.
 pub(crate) enum MergeSamples {
     Batch(SamplesBatch),
-    ScalarPut {
+    FloatPut {
         key: ExactSeriesKey,
-        block: ScalarPutBlock,
+        block: FloatPutBlock,
     },
 }
 
@@ -145,11 +151,11 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
 
-    /// Allows scalar output when `allow_scalar_put` is set. By default, wraps `read()` as `Batch`.
+    /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
     fn read_for_merge(
         &self,
         request: SamplesReadRequest,
-        _allow_scalar_put: bool,
+        _allow_float_put: bool,
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
         Ok(Box::pin(self.read(request)?.map_ok(MergeSamples::Batch)))
     }
