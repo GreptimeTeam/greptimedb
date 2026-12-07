@@ -4822,16 +4822,52 @@ mod tests {
             })
             .layer(axum::Extension((*ctx).clone()));
         let response = app
+            .clone()
             .oneshot(
                 axum::http::Request::post("/pipelines/_dryrun")
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline":"version: 2","data":"[]"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(axum::http::StatusCode::FORBIDDEN, response.status());
         assert_resource_action_checked(&checker, PIPELINE_QUERY, None);
+
+        let named_body_response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"pipeline","data":"[]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            named_body_response.status()
+        );
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, Some("pipeline"));
+
+        let named_query_response = app
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun?pipeline_name=pipeline")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("[]"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            named_query_response.status()
+        );
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, Some("pipeline"));
 
         assert_permission_denied(
             DashboardHandler::save(&instance, "dashboard", "{}", ctx.clone()).await,
@@ -4884,7 +4920,7 @@ mod tests {
                     | PermissionReq::Pipeline {
                         catalog: "greptime",
                         action: PIPELINE_QUERY,
-                        name: None | Some("pipeline" | "allowed_pipe"),
+                        name: Some("pipeline" | "allowed_pipe"),
                     } => Ok(PermissionResp::Allow),
                     _ => Ok(PermissionResp::Reject),
                 }
@@ -5084,6 +5120,46 @@ mod tests {
                 ingest_interceptor: None,
             })
             .layer(axum::Extension((*ctx).clone()));
+        let allowed_named = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"pipeline","data":"[{\"ts\":1}]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::OK, allowed_named.status());
+
+        let allowed_query_param = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun?pipeline_name=pipeline")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"[{"ts":1}]"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::OK, allowed_query_param.status());
+
+        let denied_inline = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline":"transform:\n- field: ts\n  type: timestamp, ns\n  index: time\n","data":"[{\"ts\":1}]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, denied_inline.status());
+
         let denied_named = app
             .clone()
             .oneshot(
@@ -5183,16 +5259,32 @@ mod tests {
                 ingest_interceptor: None,
             })
             .layer(axum::Extension((*ctx).clone()));
-        let response = app
+        let inline_response = app
+            .clone()
             .oneshot(
                 axum::http::Request::post("/pipelines/_dryrun")
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline":"version: 2","data":"[]"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(axum::http::StatusCode::FORBIDDEN, response.status());
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, inline_response.status());
+
+        let named_response = app
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"pipeline","data":"[]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, named_response.status());
 
         Ok(())
     }

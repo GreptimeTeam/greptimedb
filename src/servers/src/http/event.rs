@@ -627,60 +627,61 @@ pub async fn pipeline_dryrun(
 
     query_ctx.set_channel(Channel::Log);
     let query_ctx = Arc::new(query_ctx);
-    handler.check_pipeline_query_permission(&query_ctx, None)?;
 
     let ignore_errors = query_params
         .ignore_errors
         .unwrap_or(handler.pipeline_options().ignore_errors);
 
     match check_pipeline_dryrun_params_valid(&payload) {
-        Some(params) => {
-            let data = parse_dryrun_data(
-                params.data_type.unwrap_or("application/json".to_string()),
-                params.data,
-                ignore_errors,
-            )?;
+        Some(params) => match params.pipeline {
+            None => {
+                let pipeline_name = check_pipeline_name_exists(params.pipeline_name)?;
+                handler.check_pipeline_query_permission(&query_ctx, Some(&pipeline_name))?;
 
-            check_data_valid(data.len())?;
+                let data = parse_dryrun_data(
+                    params.data_type.unwrap_or("application/json".to_string()),
+                    params.data,
+                    ignore_errors,
+                )?;
+                check_data_valid(data.len())?;
 
-            match params.pipeline {
-                None => {
-                    let version = to_pipeline_version(params.pipeline_version.as_deref())
-                        .context(PipelineSnafu)?;
-                    let pipeline_name = check_pipeline_name_exists(params.pipeline_name)?;
-                    handler.check_pipeline_query_permission(&query_ctx, Some(&pipeline_name))?;
-                    let pipeline = handler
-                        .get_pipeline(&pipeline_name, version, query_ctx.clone())
-                        .await?;
-                    dryrun_pipeline_inner(data, pipeline, handler, &query_ctx).await
-                }
-                Some(pipeline) => {
-                    let pipeline = handler.build_pipeline(&pipeline);
-                    match pipeline {
-                        Ok(pipeline) => {
-                            match dryrun_pipeline_inner(
-                                data,
-                                Arc::new(pipeline),
-                                handler,
-                                &query_ctx,
-                            )
+                let version = to_pipeline_version(params.pipeline_version.as_deref())
+                    .context(PipelineSnafu)?;
+                let pipeline = handler
+                    .get_pipeline(&pipeline_name, version, query_ctx.clone())
+                    .await?;
+                dryrun_pipeline_inner(data, pipeline, handler, &query_ctx).await
+            }
+            Some(pipeline) => {
+                handler.check_pipeline_query_permission(&query_ctx, None)?;
+
+                let data = parse_dryrun_data(
+                    params.data_type.unwrap_or("application/json".to_string()),
+                    params.data,
+                    ignore_errors,
+                )?;
+                check_data_valid(data.len())?;
+
+                let pipeline = handler.build_pipeline(&pipeline);
+                match pipeline {
+                    Ok(pipeline) => {
+                        match dryrun_pipeline_inner(data, Arc::new(pipeline), handler, &query_ctx)
                             .await
-                            {
-                                Ok(response) => Ok(response),
-                                Err(e) => Ok(add_step_info_for_pipeline_dryrun_error(
-                                    "Failed to exec pipeline",
-                                    e,
-                                )),
-                            }
+                        {
+                            Ok(response) => Ok(response),
+                            Err(e) => Ok(add_step_info_for_pipeline_dryrun_error(
+                                "Failed to exec pipeline",
+                                e,
+                            )),
                         }
-                        Err(e) => Ok(add_step_info_for_pipeline_dryrun_error(
-                            "Failed to build pipeline",
-                            e,
-                        )),
                     }
+                    Err(e) => Ok(add_step_info_for_pipeline_dryrun_error(
+                        "Failed to build pipeline",
+                        e,
+                    )),
                 }
             }
-        }
+        },
         None => {
             // This path is for back compatibility with the previous dry run code
             // where the payload is just data (JSON or plain text) and the pipeline name

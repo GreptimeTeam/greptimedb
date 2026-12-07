@@ -200,14 +200,18 @@ pub enum PermissionReq<'a> {
     SqlStatement(&'a Statement),
     Action(PermissionAction),
     /// Accesses a catalog-scoped pipeline management endpoint.
-    /// `name` is `None` for untargeted preflight checks such as inline `_dryrun`.
+    ///
+    /// For read actions, `name` is `None` for untargeted checks such as inline `_dryrun`,
+    /// which succeed when the caller may read any pipeline in `catalog`.
     Pipeline {
         catalog: &'a str,
         action: PermissionAction,
         name: Option<&'a str>,
     },
     /// Accesses a catalog-scoped dashboard management endpoint.
-    /// `name` is `None` for the initial list-endpoint gate before per-item filtering.
+    ///
+    /// For read actions, `name` is `None` for the initial list-endpoint gate before per-item
+    /// filtering, which succeeds when the caller may read any dashboard in `catalog`.
     Dashboard {
         catalog: &'a str,
         action: PermissionAction,
