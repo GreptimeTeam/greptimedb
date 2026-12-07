@@ -2227,9 +2227,13 @@ impl<'a> RowSlot<'a> {
         let required = rows.points.len().saturating_add(count);
         let capacity = rows.points.capacity();
         if required > capacity {
+            // An exact-sized first run can leave a non-power-of-two capacity. Limit later
+            // doubling to the capacity scalar pushes would have reached at this row count.
+            let scalar_capacity = required.checked_next_power_of_two().unwrap_or(usize::MAX);
             let grown = capacity
                 .saturating_mul(2)
                 .max(required)
+                .min(scalar_capacity)
                 .max(VEC_MIN_CAPACITY);
             budget.hold((grown - capacity).saturating_mul(RESULT_ROW_BYTES))?;
             let additional = grown - rows.points.len();
