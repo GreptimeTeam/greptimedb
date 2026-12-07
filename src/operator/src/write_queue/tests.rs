@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -29,14 +29,48 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::RegionId;
 use table::metadata::TableIdent;
 
-use super::completion::CompletionEntry;
+use super::completion::{AlreadySettled, CompletionEntry};
+use super::ledger::{PER_COMPLETION_OVERHEAD, PER_RECORD_OVERHEAD, PER_REQUEST_OVERHEAD};
 use super::*;
 
-/// Ledger overhead contract asserted by these tests. These values are kept
-/// independent from the production ledger constants so a change to either
-/// side fails the tests instead of moving the expectation with it.
+/// Ledger overhead contract asserted by these tests. The values are
+/// object-layout estimates, not exact allocator footprints. The request and
+/// completion expectations are re-derived independently of the production
+/// constants from the modeled control-block layout: two machine-word counters
+/// followed by the value, padded to the value's alignment. The production
+/// constants are asserted equal to them by
+/// `test_ledger_overhead_contract_matches_production`, and `ledger.rs` checks
+/// the production values against `Layout::extend` independently. The record
+/// value is the layout-based literal the production ledger charges, pinned by
+/// a compile-time assertion in `admission.rs`.
 const TEST_RECORD_OVERHEAD: u64 = 328;
-const TEST_COMPLETION_OVERHEAD: u64 = 144;
+const TEST_REQUEST_OVERHEAD: u64 = test_arc_overhead::<RetainedRequest>();
+const TEST_COMPLETION_OVERHEAD: u64 = test_arc_overhead::<CompletionEntry>();
+
+/// Size of the modeled control-block-plus-value allocation for `T`.
+///
+/// This is the project's billing model: two machine-word counters followed by
+/// the value, padded to the value's alignment. It is not a guarantee about
+/// `std::sync::Arc`'s private layout or the allocator's actual footprint.
+/// Written with explicit rounding rather than the production layout probe, so
+/// a mistake in either computation shows up as a mismatch instead of agreeing
+/// with itself.
+const fn test_arc_overhead<T>() -> u64 {
+    const fn round_up(value: usize, align: usize) -> usize {
+        // Alignments are powers of two.
+        (value + align - 1) & !(align - 1)
+    }
+
+    let header = 2 * size_of::<usize>();
+    let data_align = align_of::<T>();
+    let data_offset = round_up(header, data_align);
+    let block_align = if data_align > align_of::<usize>() {
+        data_align
+    } else {
+        align_of::<usize>()
+    };
+    round_up(data_offset + size_of::<T>(), block_align) as u64
+}
 const TEST_TABLE_ID: u32 = 1024;
 
 /// Real deadline for the completion wake tests. Settlement is published
@@ -44,7 +78,7 @@ const TEST_TABLE_ID: u32 = 1024;
 const TEST_WAKE_DEADLINE: Duration = Duration::from_secs(1);
 
 fn expected_record_bytes(exclusive_bytes: u64) -> u64 {
-    exclusive_bytes + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
+    exclusive_bytes + TEST_RECORD_OVERHEAD + TEST_REQUEST_OVERHEAD + TEST_COMPLETION_OVERHEAD
 }
 
 struct CountingWaker(AtomicBool);
@@ -87,7 +121,7 @@ impl Wake for LedgerObservingWaker {
     }
 }
 
-fn record(exclusive_bytes: u64) -> Record {
+pub(crate) fn record(exclusive_bytes: u64) -> Record {
     record_with_charge(RecordCharge::Estimated {
         exclusive_bytes,
         shared: Vec::new(),
@@ -119,8 +153,8 @@ fn record_with(exclusive_bytes: u64, customize: impl FnOnce(&mut RecordInit)) ->
     Record::new(init).unwrap()
 }
 
-fn insert_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
-    Arc::new(RegionRequest {
+fn insert_request(region_ids: &[RegionId]) -> RegionRequest {
+    RegionRequest {
         header: None,
         body: Some(Body::Inserts(InsertRequests {
             requests: region_ids
@@ -133,11 +167,11 @@ fn insert_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
                 })
                 .collect(),
         })),
-    })
+    }
 }
 
-fn delete_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
-    Arc::new(RegionRequest {
+fn delete_request(region_ids: &[RegionId]) -> RegionRequest {
+    RegionRequest {
         header: None,
         body: Some(Body::Deletes(DeleteRequests {
             requests: region_ids
@@ -149,11 +183,11 @@ fn delete_request(region_ids: &[RegionId]) -> Arc<RegionRequest> {
                 })
                 .collect(),
         })),
-    })
+    }
 }
 
-fn bulk_insert_request(region_id: RegionId) -> Arc<RegionRequest> {
-    Arc::new(RegionRequest {
+fn bulk_insert_request(region_id: RegionId) -> RegionRequest {
+    RegionRequest {
         header: None,
         body: Some(Body::BulkInsert(BulkInsertRequest {
             region_id: region_id.as_u64(),
@@ -162,7 +196,7 @@ fn bulk_insert_request(region_id: RegionId) -> Arc<RegionRequest> {
             skip_wal: false,
             body: None,
         })),
-    })
+    }
 }
 
 fn shared_guard_vec(shared: &SharedCharge) -> Vec<SharedCharge> {
@@ -211,23 +245,23 @@ fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
 
 fn completion_entry_handle(ledger: &MemoryLedger) -> (Arc<CompletionEntry>, CompletionHandle) {
     // `Charge::Record` is private to the ledger, so a byte reservation stands
-    // in for the record slot; these tests only exercise the handle lifetime.
-    let record_slot = Arc::new(ledger.reserve(1).unwrap());
+    // in for the record slot; these tests only exercise the entry lifetime.
+    let record_slot = ledger.reserve(1).unwrap();
     let completion_charge = ledger.reserve_completion().unwrap();
-    let entry = Arc::new(CompletionEntry::new(completion_charge));
-    let handle = CompletionHandle::new(Arc::clone(&entry), record_slot);
+    let entry = Arc::new(CompletionEntry::new(completion_charge, record_slot));
+    let handle = CompletionHandle::new(Arc::clone(&entry));
     (entry, handle)
 }
 
 fn completion_entry_handles(
     ledger: &MemoryLedger,
 ) -> (Arc<CompletionEntry>, CompletionHandle, CompletionHandle) {
-    // Both handles observe one completion entry and share one record slot.
-    let record_slot = Arc::new(ledger.reserve(1).unwrap());
+    // Both handles observe one completion entry, which owns the record slot.
+    let record_slot = ledger.reserve(1).unwrap();
     let completion_charge = ledger.reserve_completion().unwrap();
-    let entry = Arc::new(CompletionEntry::new(completion_charge));
-    let first = CompletionHandle::new(Arc::clone(&entry), Arc::clone(&record_slot));
-    let second = CompletionHandle::new(Arc::clone(&entry), record_slot);
+    let entry = Arc::new(CompletionEntry::new(completion_charge, record_slot));
+    let first = CompletionHandle::new(Arc::clone(&entry));
+    let second = CompletionHandle::new(Arc::clone(&entry));
     (entry, first, second)
 }
 
@@ -242,6 +276,17 @@ async fn wait_past_deadline(deadline: Instant) {
     .await
     .expect("deadline wait timed out");
     assert!(Instant::now() >= deadline);
+}
+
+#[test]
+fn test_ledger_overhead_contract_matches_production() {
+    // The ledger charges the production constants, while these tests assert
+    // ledger bytes against independently derived expectations. Pin them equal
+    // on the target under test so a target-specific under-estimate fails here
+    // instead of surfacing as an unrelated accounting mismatch.
+    assert_eq!(PER_RECORD_OVERHEAD, TEST_RECORD_OVERHEAD);
+    assert_eq!(PER_REQUEST_OVERHEAD, TEST_REQUEST_OVERHEAD);
+    assert_eq!(PER_COMPLETION_OVERHEAD, TEST_COMPLETION_OVERHEAD);
 }
 
 #[test]
@@ -281,35 +326,35 @@ fn test_queue_state_transitions() {
 }
 
 #[test]
-fn test_publication_starts_retry_window() {
+fn test_admission_starts_retry_window() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger);
     // Simulate a record whose planning-time window has already expired;
-    // publication must restart it.
+    // admission acceptance must restart it.
     let mut stale_record = record(10);
     let stale = Instant::now() - Duration::from_secs(3_600);
     stale_record.set_deadline(stale);
 
-    let mut first = admission.publish(stale_record).unwrap();
+    let mut first = admission.admit(stale_record).unwrap();
     let first_id = {
-        let published = first.record();
-        let after_publish = Instant::now();
-        let deadline = published.deadline();
-        // The publication restarts a full retry window.
+        let accepted = first.record();
+        let after_admit = Instant::now();
+        let deadline = accepted.deadline();
+        // Acceptance restarts a full retry window.
         assert!(deadline > stale);
-        assert!(deadline > after_publish + Duration::from_secs(59));
-        assert!(deadline <= after_publish + Duration::from_secs(60));
-        published
+        assert!(deadline > after_admit + Duration::from_secs(59));
+        assert!(deadline <= after_admit + Duration::from_secs(60));
+        accepted
             .entry_id()
-            .expect("published record has an entry id")
+            .expect("accepted record has an entry id")
     };
 
-    let second = admission.publish(record(10)).unwrap();
+    let second = admission.admit(record(10)).unwrap();
     assert!(
         second
             .record()
             .entry_id()
-            .expect("published record has an entry id")
+            .expect("accepted record has an entry id")
             > first_id
     );
 
@@ -318,7 +363,7 @@ fn test_publication_starts_retry_window() {
 }
 
 #[test]
-fn test_zero_retry_budget_closes_window_at_publication() {
+fn test_zero_retry_budget_closes_window_at_admission() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger);
     let init = record_init(
@@ -328,11 +373,11 @@ fn test_zero_retry_budget_closes_window_at_publication() {
         },
         Duration::ZERO,
     );
-    let admitted = admission.publish(Record::new(init).unwrap()).unwrap();
+    let admitted = admission.admit(Record::new(init).unwrap()).unwrap();
 
     let record = admitted.record();
-    // A zero budget closes the window at publication: the deadline is not
-    // after the moment publication returns.
+    // A zero budget closes the window at acceptance: the deadline is not
+    // after the moment admission returns.
     assert!(!record.is_before_deadline_at(Instant::now()));
     assert!(record.deadline() <= Instant::now());
 }
@@ -353,9 +398,9 @@ fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::with_next_entry_id(ledger.clone(), EntryId::MAX - 1);
 
-    let first = admission.publish(record(10)).unwrap();
+    let first = admission.admit(record(10)).unwrap();
     assert_eq!(first.record().entry_id(), Some(EntryId::MAX - 1));
-    let second = admission.publish(record(10)).unwrap();
+    let second = admission.admit(record(10)).unwrap();
     assert_eq!(second.record().entry_id(), Some(EntryId::MAX));
 
     let retained = 2 * expected_record_bytes(10);
@@ -363,7 +408,7 @@ fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
     assert_eq!(ledger.retained_records(), 2);
 
     // The counter stops instead of wrapping to zero.
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::IdExhausted),
         Ok(_) => panic!("expected entry id exhaustion to reject admission"),
     }
@@ -375,7 +420,7 @@ fn test_entry_id_exhaustion_rejects_without_leaking_charge() {
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::IdExhausted),
         Ok(_) => panic!("expected exhausted admission to stay exhausted"),
     }
@@ -390,9 +435,9 @@ fn test_entry_id_scope_is_one_admission_and_its_clones() {
     let clone = admission.clone();
     let other = Admission::new(ledger);
 
-    let first = admission.publish(record(10)).unwrap();
-    let cloned = clone.publish(record(10)).unwrap();
-    let independent = other.publish(record(10)).unwrap();
+    let first = admission.admit(record(10)).unwrap();
+    let cloned = clone.admit(record(10)).unwrap();
+    let independent = other.admit(record(10)).unwrap();
 
     let first_id = first.record().entry_id().unwrap();
     assert!(cloned.record().entry_id().unwrap() > first_id);
@@ -407,7 +452,7 @@ fn test_admission_rejects_closed_and_draining_without_charging() {
     let admission = Admission::new(ledger.clone());
 
     admission.transition(QueueState::Draining).unwrap();
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
         Ok(_) => panic!("expected Draining to reject admission"),
     }
@@ -415,7 +460,7 @@ fn test_admission_rejects_closed_and_draining_without_charging() {
     assert_eq!(ledger.retained_records(), 0);
 
     admission.transition(QueueState::Closed).unwrap();
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::Closed),
         Ok(_) => panic!("expected Closed to reject admission"),
     }
@@ -424,17 +469,17 @@ fn test_admission_rejects_closed_and_draining_without_charging() {
 }
 
 #[test]
-fn test_publish_then_draining_rejects_later_publish() {
+fn test_admit_then_draining_rejects_later_admit() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
 
-    let admitted = admission.publish(record(10)).unwrap();
+    let admitted = admission.admit(record(10)).unwrap();
     assert_eq!(ledger.retained_records(), 1);
 
     admission.transition(QueueState::Draining).unwrap();
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
-        Ok(_) => panic!("expected Draining to reject publication after publish"),
+        Ok(_) => panic!("expected Draining to reject admission after a successful admit"),
     }
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
@@ -445,17 +490,17 @@ fn test_publish_then_draining_rejects_later_publish() {
 }
 
 #[test]
-fn test_publish_and_queue_transition_are_serialized() {
+fn test_admit_and_queue_transition_are_serialized() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
     let barrier = Arc::new(Barrier::new(2));
 
-    let publisher = {
+    let admitter = {
         let admission = admission.clone();
         let barrier = Arc::clone(&barrier);
         thread::spawn(move || {
             barrier.wait();
-            admission.publish(record(10))
+            admission.admit(record(10))
         })
     };
     let transitioner = {
@@ -467,9 +512,9 @@ fn test_publish_and_queue_transition_are_serialized() {
         })
     };
 
-    let publish_result = publisher.join().unwrap();
+    let admit_result = admitter.join().unwrap();
     assert!(transitioner.join().unwrap().is_ok());
-    match publish_result {
+    match admit_result {
         Ok(admitted) => {
             assert_eq!(ledger.retained_records(), 1);
             drop(admitted);
@@ -481,9 +526,9 @@ fn test_publish_and_queue_transition_are_serialized() {
         }
     }
 
-    // Draining was entered after a successful publish, or won the race; either
-    // way it rejects every later publication.
-    match admission.publish(record(10)) {
+    // Draining was entered after a successful admit, or won the race; either
+    // way it rejects every later admission.
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::Unavailable),
         Ok(_) => panic!("expected Draining to reject admission"),
     }
@@ -491,7 +536,7 @@ fn test_publish_and_queue_transition_are_serialized() {
     assert_eq!(ledger.retained_records(), 0);
 
     admission.transition(QueueState::Closed).unwrap();
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::Closed),
         Ok(_) => panic!("expected Closed to reject admission"),
     }
@@ -500,13 +545,13 @@ fn test_publish_and_queue_transition_are_serialized() {
 }
 
 #[test]
-fn test_unpublished_record_drop_releases_shared_charge() {
+fn test_unadmitted_record_drop_releases_shared_charge() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let shared = Arc::new(ledger.reserve(50).unwrap());
     let record = record_with_shared(10, shared_guard_vec(&shared));
     assert_eq!(Arc::strong_count(&shared), 2);
 
-    // The unpublished record holds the shared charge through its charge
+    // The unadmitted record holds the shared charge through its charge
     // estimate; dropping the caller's reference is not enough to release it.
     drop(shared);
     assert_eq!(ledger.retained_bytes(), 50);
@@ -521,7 +566,7 @@ fn test_admission_rejects_unmeasurable_and_oversized_records() {
     let ledger = MemoryLedger::new(10_000, 10);
     let admission = Admission::new(ledger.clone());
 
-    match admission.publish(record_with_charge(RecordCharge::Unmeasurable)) {
+    match admission.admit(record_with_charge(RecordCharge::Unmeasurable)) {
         Err(reason) => assert_eq!(reason, RejectReason::Unmeasurable),
         Ok(_) => panic!("expected an unmeasurable record to be rejected"),
     }
@@ -529,7 +574,7 @@ fn test_admission_rejects_unmeasurable_and_oversized_records() {
 
     let ledger = MemoryLedger::new(1, 10);
     let admission = Admission::new(ledger.clone());
-    match admission.publish(record(0)) {
+    match admission.admit(record(0)) {
         Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
         Ok(_) => panic!("expected a record larger than the ledger to be rejected"),
     }
@@ -539,13 +584,13 @@ fn test_admission_rejects_unmeasurable_and_oversized_records() {
 
 #[test]
 fn test_record_too_large_when_completion_overhead_exceeds_budget() {
-    // The payload fits, but the completion charge pushes the whole record past
-    // the budget of an empty ledger.
-    let budget = 10 + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD - 1;
+    // The exclusive payload fits, but the fixed request and completion charges
+    // push the whole record past the budget of an empty ledger.
+    let budget = 10 + TEST_RECORD_OVERHEAD + TEST_REQUEST_OVERHEAD + TEST_COMPLETION_OVERHEAD - 1;
     let ledger = MemoryLedger::new(budget, 10);
     let admission = Admission::new(ledger.clone());
 
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
         Ok(_) => panic!("expected a record that cannot fit an empty ledger to be too large"),
     }
@@ -558,15 +603,15 @@ fn test_arithmetic_overflow_is_record_too_large() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    // `exclusive_bytes + PER_RECORD_OVERHEAD` overflows.
-    match admission.publish(record(u64::MAX)) {
+    // `exclusive_bytes + PER_REQUEST_OVERHEAD` overflows.
+    match admission.admit(record(u64::MAX)) {
         Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
-        Ok(_) => panic!("expected payload arithmetic overflow to be too large"),
+        Ok(_) => panic!("expected request-overhead arithmetic overflow to be too large"),
     }
 
-    // The payload fits exactly at `u64::MAX`, but adding the completion charge
-    // overflows.
-    match admission.publish(record(u64::MAX - TEST_RECORD_OVERHEAD)) {
+    // The exclusive payload plus the request overhead fits below `u64::MAX`,
+    // but adding the record overhead overflows.
+    match admission.admit(record(u64::MAX - TEST_RECORD_OVERHEAD)) {
         Err(reason) => assert_eq!(reason, RejectReason::RecordTooLarge),
         Ok(_) => panic!("expected total arithmetic overflow to be too large"),
     }
@@ -588,7 +633,7 @@ fn test_admission_rejects_mismatched_table_identity_without_accounting_changes()
         };
     });
 
-    match admission.publish(mismatched) {
+    match admission.admit(mismatched) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a mismatched table identity to be rejected"),
     }
@@ -597,11 +642,58 @@ fn test_admission_rejects_mismatched_table_identity_without_accounting_changes()
 }
 
 #[test]
+fn test_admission_rejection_releases_last_shared_charge_without_new_reservation() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    let shared_bytes = 50;
+    let shared: SharedCharge = Arc::new(ledger.reserve(shared_bytes).unwrap());
+    assert_eq!(ledger.retained_bytes(), shared_bytes);
+
+    // The record's retained request targets a different region than its own
+    // id, so admission rejects it before reserving anything.
+    let mut init = record_init(
+        RecordCharge::Estimated {
+            exclusive_bytes: 0,
+            shared: vec![Arc::clone(&shared)],
+        },
+        Duration::from_secs(60),
+    );
+    init.request = insert_request(&[RegionId::new(TEST_TABLE_ID, 2)]);
+    let candidate = Record::new(init).unwrap();
+
+    // Only the record now references the shared charge.
+    drop(shared);
+    assert_eq!(ledger.retained_bytes(), shared_bytes);
+
+    match admission.admit(candidate) {
+        Err(RejectReason::InvalidRecord) => {}
+        Err(reason) => panic!("unexpected rejection: {reason}"),
+        Ok(_) => panic!("an invalid record was admitted"),
+    }
+
+    // Rejection committed no new charge, and dropping the consumed record
+    // released the pre-existing shared charge because it held the last
+    // reference. These are two separate effects: the ledger falls by the
+    // shared charge while gaining no request, record or completion charge
+    // and no record slot.
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
+
+    // The ledger and admission remain usable after the release.
+    drop(admission.admit(record(0)).unwrap());
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
+}
+
+#[test]
 fn test_admission_accepts_consistent_table_identity() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let admitted = admission.publish(record(10)).unwrap();
+    let admitted = admission.admit(record(10)).unwrap();
     assert_eq!(
         admitted.record().region_id().table_id(),
         admitted.record().sidecar().table.table_id
@@ -618,9 +710,9 @@ fn test_admission_structurally_accepts_single_region_insert_request() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
-    let admitted = admission.publish(record(10)).unwrap();
-    let published = admitted.record();
-    assert_eq!(published.request_region_id(), Some(published.region_id()));
+    let admitted = admission.admit(record(10)).unwrap();
+    let accepted = admitted.record();
+    assert_eq!(accepted.request_region_id(), Some(accepted.region_id()));
     assert_eq!(ledger.retained_records(), 1);
 
     drop(admitted);
@@ -638,7 +730,7 @@ fn test_admission_structurally_accepts_single_target_delete_request() {
     let target = RegionId::new(TEST_TABLE_ID, 1);
     let candidate = record_with(10, |init| init.request = delete_request(&[target]));
 
-    let admitted = admission.publish(candidate).unwrap();
+    let admitted = admission.admit(candidate).unwrap();
     assert_eq!(
         admitted.record().request_region_id(),
         Some(admitted.record().region_id())
@@ -660,7 +752,7 @@ fn test_admission_structurally_accepts_single_target_bulk_insert_request() {
     let target = RegionId::new(TEST_TABLE_ID, 1);
     let candidate = record_with(10, |init| init.request = bulk_insert_request(target));
 
-    let admitted = admission.publish(candidate).unwrap();
+    let admitted = admission.admit(candidate).unwrap();
     assert_eq!(
         admitted.record().request_region_id(),
         Some(admitted.record().region_id())
@@ -682,7 +774,7 @@ fn test_admission_rejects_multi_region_delete_request_without_accounting_changes
         init.request = delete_request(&[target, RegionId::new(target.table_id(), 2)]);
     });
 
-    match admission.publish(multi) {
+    match admission.admit(multi) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a multi-region delete request to be rejected"),
     }
@@ -702,7 +794,7 @@ fn test_admission_rejects_request_region_mismatch_without_accounting_changes() {
         init.request = insert_request(&[RegionId::new(target.table_id(), 2)]);
     });
 
-    match admission.publish(mismatched) {
+    match admission.admit(mismatched) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a mismatched request target to be rejected"),
     }
@@ -720,7 +812,7 @@ fn test_admission_rejects_multi_region_request_without_accounting_changes() {
         init.request = insert_request(&[target, RegionId::new(target.table_id(), 2)]);
     });
 
-    match admission.publish(multi) {
+    match admission.admit(multi) {
         Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
         Ok(_) => panic!("expected a multi-region request to be rejected"),
     }
@@ -734,10 +826,10 @@ fn test_admission_rejects_request_without_region_payload_without_accounting_chan
     let admission = Admission::new(ledger.clone());
 
     let empty = record_with(10, |init| init.request = insert_request(&[]));
-    let bodyless = record_with(10, |init| init.request = Arc::new(RegionRequest::default()));
+    let bodyless = record_with(10, |init| init.request = RegionRequest::default());
 
     for candidate in [empty, bodyless] {
-        match admission.publish(candidate) {
+        match admission.admit(candidate) {
             Err(reason) => assert_eq!(reason, RejectReason::InvalidRecord),
             Ok(_) => panic!("expected a request without a region payload to be rejected"),
         }
@@ -762,7 +854,7 @@ fn test_admission_accepts_same_table_with_different_version() {
         versioned.sidecar().table.table_id
     );
 
-    let admitted = admission.publish(versioned).unwrap();
+    let admitted = admission.admit(versioned).unwrap();
     assert_eq!(
         admitted.record().sidecar().table.version,
         original_version + 1
@@ -781,11 +873,11 @@ fn test_byte_budget_is_exact_and_rejection_restores_reservation() {
     let ledger = MemoryLedger::new(total, 10);
     let admission = Admission::new(ledger.clone());
 
-    let first = admission.publish(record(100)).unwrap();
+    let first = admission.admit(record(100)).unwrap();
     assert_eq!(ledger.retained_bytes(), total);
     assert_eq!(ledger.retained_records(), 1);
 
-    match admission.publish(record(100)) {
+    match admission.admit(record(100)) {
         Err(reason) => assert_eq!(reason, RejectReason::FullBytes),
         Ok(_) => panic!("expected the byte budget to reject the second record"),
     }
@@ -796,7 +888,7 @@ fn test_byte_budget_is_exact_and_rejection_restores_reservation() {
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 
-    let second = admission.publish(record(100)).unwrap();
+    let second = admission.admit(record(100)).unwrap();
     drop(second);
 }
 
@@ -806,10 +898,10 @@ fn test_record_budget_is_exact_and_rejection_restores_reservation() {
     let ledger = MemoryLedger::new(total * 10, 1);
     let admission = Admission::new(ledger.clone());
 
-    let first = admission.publish(record(100)).unwrap();
+    let first = admission.admit(record(100)).unwrap();
     assert_eq!(ledger.retained_records(), 1);
 
-    match admission.publish(record(100)) {
+    match admission.admit(record(100)) {
         Err(reason) => assert_eq!(reason, RejectReason::FullRecords),
         Ok(_) => panic!("expected the record budget to reject the second record"),
     }
@@ -820,7 +912,7 @@ fn test_record_budget_is_exact_and_rejection_restores_reservation() {
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 
-    let second = admission.publish(record(100)).unwrap();
+    let second = admission.admit(record(100)).unwrap();
     drop(second);
 }
 
@@ -858,7 +950,7 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
     let first_buffer = shared_buffer_bytes(&first_shared);
     let first_total = expected_record_bytes(10 + first_buffer);
     let first = admission
-        .publish(record_with_shared(10 + first_buffer, first_shared))
+        .admit(record_with_shared(10 + first_buffer, first_shared))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 50 + first_total);
     assert_eq!(ledger.retained_records(), 1);
@@ -867,7 +959,7 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
     let second_buffer = shared_buffer_bytes(&second_shared);
     let second_total = expected_record_bytes(20 + second_buffer);
     let second = admission
-        .publish(record_with_shared(20 + second_buffer, second_shared))
+        .admit(record_with_shared(20 + second_buffer, second_shared))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 50 + first_total + second_total);
     assert_eq!(ledger.retained_records(), 2);
@@ -875,11 +967,11 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
     drop(shared);
     assert_eq!(ledger.retained_bytes(), 50 + first_total + second_total);
 
-    first.settle(FinalSettlement::Applied).unwrap();
+    first.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 50 + second_total);
     assert_eq!(ledger.retained_records(), 1);
 
-    second.settle(FinalSettlement::Applied).unwrap();
+    second.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -895,7 +987,7 @@ fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
 
     let foreign_shared = shared_guard_vec(&foreign_charge);
     let foreign_buffer = shared_buffer_bytes(&foreign_shared);
-    match admission.publish(record_with_shared(10 + foreign_buffer, foreign_shared)) {
+    match admission.admit(record_with_shared(10 + foreign_buffer, foreign_shared)) {
         Err(reason) => assert_eq!(reason, RejectReason::ForeignCharge),
         Ok(_) => panic!("expected a foreign-ledger shared charge to be rejected"),
     }
@@ -908,14 +1000,14 @@ fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
     let local_buffer = shared_buffer_bytes(&local_shared);
     let total = expected_record_bytes(10 + local_buffer);
     let admitted = admission
-        .publish(record_with_shared(10 + local_buffer, local_shared))
+        .admit(record_with_shared(10 + local_buffer, local_shared))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 25 + total);
     assert_eq!(ledger.retained_records(), 1);
 
     drop(local_charge);
     assert_eq!(ledger.retained_bytes(), 25 + total);
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 
@@ -936,7 +1028,7 @@ fn test_admission_rejects_mixed_ledger_shared_charges_atomically() {
 
     let mixed_shared = vec![Arc::clone(&shared_a), Arc::clone(&shared_b)];
     let mixed_buffer = shared_buffer_bytes(&mixed_shared);
-    match admission.publish(record_with_shared(10 + mixed_buffer, mixed_shared)) {
+    match admission.admit(record_with_shared(10 + mixed_buffer, mixed_shared)) {
         Err(reason) => assert_eq!(reason, RejectReason::ForeignCharge),
         Ok(_) => panic!("expected a mixed-ledger shared charge to be rejected"),
     }
@@ -971,14 +1063,14 @@ fn test_shared_charge_and_vec_buffer_are_accounted_once() {
     let second_buffer = second_guards.capacity() as u64 * size_of::<SharedCharge>() as u64;
 
     let first = admission
-        .publish(record_with_shared(10 + first_buffer, first_guards))
+        .admit(record_with_shared(10 + first_buffer, first_guards))
         .unwrap();
     let first_total = expected_record_bytes(10 + first_buffer);
     assert_eq!(ledger.retained_bytes(), shared_bytes + first_total);
     assert_eq!(ledger.retained_records(), 1);
 
     let second = admission
-        .publish(record_with_shared(20 + second_buffer, second_guards))
+        .admit(record_with_shared(20 + second_buffer, second_guards))
         .unwrap();
     let second_total = expected_record_bytes(20 + second_buffer);
     assert_eq!(
@@ -994,11 +1086,11 @@ fn test_shared_charge_and_vec_buffer_are_accounted_once() {
         "both records still hold the shared charge"
     );
 
-    first.settle(FinalSettlement::Applied).unwrap();
+    first.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), shared_bytes + second_total);
     assert_eq!(ledger.retained_records(), 1);
 
-    second.settle(FinalSettlement::Applied).unwrap();
+    second.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1013,7 +1105,7 @@ fn test_duplicate_shared_charge_arc_is_counted_once() {
     let buffer = shared_buffer_bytes(&shared_guards);
     let total = expected_record_bytes(10 + buffer);
     let admitted = admission
-        .publish(record_with_shared(10 + buffer, shared_guards))
+        .admit(record_with_shared(10 + buffer, shared_guards))
         .unwrap();
     assert_eq!(ledger.retained_bytes(), 50 + total);
     assert_eq!(ledger.retained_records(), 1);
@@ -1021,7 +1113,7 @@ fn test_duplicate_shared_charge_arc_is_counted_once() {
     drop(shared);
     assert_eq!(ledger.retained_bytes(), 50 + total);
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1032,13 +1124,13 @@ fn test_completion_only_record_remains_counted_until_handle_drop() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
-    let mut first = admission.publish(record(10)).unwrap();
+    let mut first = admission.admit(record(10)).unwrap();
     let completion = first.take_completion().unwrap();
-    first.settle(FinalSettlement::Applied).unwrap();
+    first.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_records(), 1);
     assert_eq!(ledger.retained_bytes(), completion_bytes);
 
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::FullRecords),
         Ok(_) => panic!("completion-only record must still consume the record budget"),
     }
@@ -1047,34 +1139,216 @@ fn test_completion_only_record_remains_counted_until_handle_drop() {
     assert_eq!(ledger.retained_records(), 0);
     assert_eq!(ledger.retained_bytes(), 0);
 
-    let second = admission.publish(record(10)).unwrap();
+    let second = admission.admit(record(10)).unwrap();
     drop(second);
 }
 
 #[tokio::test]
-async fn test_unsettled_drop_keeps_completion_charges_until_handle_drop() {
+async fn test_drop_settles_replay_not_sent_and_keeps_completion_charges_until_handle_drop() {
     let completion_bytes = TEST_COMPLETION_OVERHEAD;
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
-    let mut admitted = admission.publish(record(10)).unwrap();
+    let mut admitted = admission.admit(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
     drop(admitted);
 
+    // Dropping without an explicit settlement publishes the replay-stage
+    // default. PR1 submits no replay, so waiters resolve as ReplayNotSent
+    // instead of timing out, even though the fixture's first round failed
+    // retryably.
+    assert_eq!(
+        completion.wait(Instant::now() + TEST_WAKE_DEADLINE).await,
+        CompletionWait::Settled(FinalSettlement::ReplayNotSent)
+    );
+
+    // The completion entry and record slot outlive the settled record.
     assert_eq!(ledger.retained_records(), 1);
     assert_eq!(ledger.retained_bytes(), completion_bytes);
 
-    match admission.publish(record(10)) {
+    match admission.admit(record(10)) {
         Err(reason) => assert_eq!(reason, RejectReason::FullRecords),
         Ok(_) => panic!("completion-only record must still consume the record budget"),
     }
 
+    drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
+}
+
+#[tokio::test]
+async fn test_drop_without_clones_releases_payload_charge_before_publishing_completion() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+    let mut admitted = admission.admit(record(0)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut wait = Box::pin(completion.wait(deadline));
+    let observer = Arc::new(LedgerObservingWaker {
+        ledger: ledger.clone(),
+        observed: Mutex::new(None),
+    });
+    let waker = Waker::from(Arc::clone(&observer));
+    let mut context = Context::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(observer.observation(), None);
+
+    // The drop path publishes the replay-stage default. With no
+    // retained-request clone, it must release the record and payload charge
+    // first, like the explicit settle path.
+    drop(admitted);
+
+    assert_eq!(observer.observation(), Some((TEST_COMPLETION_OVERHEAD, 1)));
     assert_eq!(
-        completion.wait(Instant::now()).await,
-        CompletionWait::Timeout
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::ReplayNotSent))
     );
+    drop(wait);
 
     drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
+}
+
+#[tokio::test]
+async fn test_drop_fallback_settles_replay_not_sent_for_every_first_round_disposition() {
+    for disposition in [
+        FirstRoundDisposition::FirstRoundNotSubmitted,
+        FirstRoundDisposition::ObservedRetryableFailure,
+        FirstRoundDisposition::FirstRoundUnknown,
+    ] {
+        let ledger = MemoryLedger::new(u64::MAX, 1);
+        let admission = Admission::new(ledger.clone());
+        let mut admitted = admission
+            .admit(record_with(10, |init| init.disposition = disposition))
+            .unwrap();
+        let completion = admitted.take_completion().unwrap();
+
+        drop(admitted);
+
+        // First-round evidence, including an unresolved submission, describes a
+        // different stage than the replay settlement. PR1 submits no replay, so
+        // every disposition yields ReplayNotSent; IssueUnknown is reserved for
+        // a replay attempt that may have been submitted.
+        let deadline = Instant::now() + TEST_WAKE_DEADLINE;
+        assert_eq!(
+            completion.wait(deadline).await,
+            CompletionWait::Settled(FinalSettlement::ReplayNotSent),
+            "drop fallback for {disposition:?}"
+        );
+        // A second observation sees the same single published settlement.
+        assert_eq!(
+            completion.wait(deadline).await,
+            CompletionWait::Settled(FinalSettlement::ReplayNotSent)
+        );
+
+        drop(completion);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+        assert_eq!(ledger.invariant_violations(), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_explicit_settle_outcome_survives_record_destruction() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+    let mut admitted = admission.admit(record(10)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+
+    // The owner knows the outcome, so the drop fallback must not replace it.
+    admitted.settle(FinalSettlement::Applied);
+
+    assert_eq!(
+        completion.wait(Instant::now() + TEST_WAKE_DEADLINE).await,
+        CompletionWait::Settled(FinalSettlement::Applied)
+    );
+    drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
+}
+
+#[test]
+fn test_retained_request_lifecycle_keeps_only_request_owned_charges() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+    let mut admitted = admission.admit(record(0)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+
+    // Replay obtains the request through the charged handle. Clones model a
+    // later RPC holding the request while the owner settles.
+    let retained = admitted.retained_request();
+    let rpc_copy = Arc::clone(&retained);
+    let request = retained.request_weak();
+    let region_id = retained.request().body.as_ref().map(|body| match body {
+        Body::Inserts(inserts) => inserts.requests[0].region_id,
+        _ => panic!("fixture retains an insert request"),
+    });
+    assert_eq!(region_id, Some(admitted.record().region_id().as_u64()));
+
+    // Before settlement every charge domain is present, and the request
+    // allocation is reachable from both the record and the retained handle.
+    assert_eq!(ledger.retained_bytes(), expected_record_bytes(0));
+    assert_eq!(ledger.retained_records(), 1);
+    assert_eq!(request.strong_count(), 2);
+
+    admitted.settle(FinalSettlement::IssueUnknown);
+
+    // The record-owned overhead, the completion entry and the record slot are
+    // released; the request allocation and its request-owned charge survive.
+    assert_eq!(
+        ledger.retained_bytes(),
+        TEST_REQUEST_OVERHEAD + TEST_COMPLETION_OVERHEAD
+    );
+    assert_eq!(ledger.retained_records(), 1);
+    assert_eq!(request.strong_count(), 1);
+
+    // Dropping one clone releases nothing: the last clone still reaches the
+    // request allocation the charge covers.
+    drop(retained);
+    assert_eq!(
+        ledger.retained_bytes(),
+        TEST_REQUEST_OVERHEAD + TEST_COMPLETION_OVERHEAD
+    );
+    assert_eq!(request.strong_count(), 1);
+
+    // The last clone destroys the RegionRequest and releases its charge. The
+    // completion entry follows its own ownership, independent of the request.
+    drop(rpc_copy);
+    assert_eq!(request.strong_count(), 0);
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    assert_eq!(ledger.retained_records(), 1);
+
+    // The last completion handle releases the completion entry and record slot.
+    drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_retained_request_holds_exclusive_estimate_until_last_handle_drop() {
+    let exclusive_bytes = 257;
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+    let admitted = admission.admit(record(exclusive_bytes)).unwrap();
+    let retained = admitted.retained_request();
+
+    // The caller's exclusive estimate includes the retained request
+    // allocation, so it is charged with the request handle rather than
+    // released with the record. The record-only portion of the estimate stays
+    // conservatively charged until the last handle drops.
+    admitted.settle(FinalSettlement::Applied);
+    assert_eq!(
+        ledger.retained_bytes(),
+        exclusive_bytes + TEST_REQUEST_OVERHEAD
+    );
+    assert_eq!(ledger.retained_records(), 0);
+
+    drop(retained);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1084,7 +1358,7 @@ fn test_handle_drop_keeps_entry_charge_until_record_drop() {
     let ledger = MemoryLedger::new(u64::MAX, 2);
     let admission = Admission::new(ledger.clone());
 
-    let mut admitted = admission.publish(record(10)).unwrap();
+    let mut admitted = admission.admit(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
     drop(completion);
 
@@ -1093,7 +1367,7 @@ fn test_handle_drop_keeps_entry_charge_until_record_drop() {
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1102,16 +1376,16 @@ fn test_handle_drop_keeps_entry_charge_until_record_drop() {
 fn test_shared_completion_handles_charge_and_release_once() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let (entry, first, second) = completion_entry_handles(&ledger);
-    // One completion charge for the shared entry and one shared record slot,
-    // which the helper represents with a one-byte reservation.
+    // The entry holds the completion charge and the record slot, which the
+    // helper represents with a one-byte reservation.
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD + 1);
 
     drop(first);
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD + 1);
     drop(second);
-    // The last handle releases the shared record slot; the entry still holds
-    // the completion charge.
-    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    // The handles only keep the shared entry alive; the entry still holds both
+    // charges.
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD + 1);
     drop(entry);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
@@ -1123,15 +1397,15 @@ fn test_exclusive_bytes_and_record_overhead_release_on_settlement() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
-    let mut admitted = admission.publish(record(exclusive_bytes)).unwrap();
+    let mut admitted = admission.admit(record(exclusive_bytes)).unwrap();
     assert_eq!(
         ledger.retained_bytes(),
-        exclusive_bytes + TEST_RECORD_OVERHEAD + TEST_COMPLETION_OVERHEAD
+        expected_record_bytes(exclusive_bytes)
     );
     assert_eq!(ledger.retained_records(), 1);
 
     let completion = admitted.take_completion().unwrap();
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     assert_eq!(ledger.retained_records(), 1);
 
@@ -1145,20 +1419,20 @@ fn test_settle_releases_charges_with_attached_handle() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
-    let admitted = admission.publish(record(10)).unwrap();
+    let admitted = admission.admit(record(10)).unwrap();
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
 
 #[tokio::test]
-async fn test_settle_releases_payload_charge_before_publishing_completion() {
+async fn test_settle_without_clones_releases_payload_charge_before_publishing_completion() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
-    let mut admitted = admission.publish(record(0)).unwrap();
+    let mut admitted = admission.admit(record(0)).unwrap();
     let completion = admitted.take_completion().unwrap();
 
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(0));
@@ -1175,22 +1449,67 @@ async fn test_settle_releases_payload_charge_before_publishing_completion() {
     assert!(wait.as_mut().poll(&mut context).is_pending());
     assert_eq!(observer.observation(), None);
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
 
     // The waker runs synchronously inside settlement, before `settle` returns,
-    // so this is the state a notified waiter can observe: the payload charge is
-    // already released while completion-entry and record-slot accounting remains.
+    // so this is the state a notified waiter can observe: no retained-request
+    // clone exists, so the admitted handle was the last one and its payload
+    // charge is already released, while completion-entry and record-slot
+    // accounting remains.
     assert_eq!(observer.observation(), Some((TEST_COMPLETION_OVERHEAD, 1)));
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     assert_eq!(ledger.retained_records(), 1);
 
     assert_eq!(
         wait.as_mut().poll(&mut context),
-        Poll::Ready(CompletionWait::Applied)
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
     );
     drop(wait);
 
     // The final observer releases the remaining completion-entry and record-slot charges.
+    drop(completion);
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+}
+
+#[tokio::test]
+async fn test_settle_with_retained_clone_publishes_with_request_charge_retained() {
+    let ledger = MemoryLedger::new(u64::MAX, 1);
+    let admission = Admission::new(ledger.clone());
+    let mut admitted = admission.admit(record(0)).unwrap();
+    let completion = admitted.take_completion().unwrap();
+    let retained = admitted.retained_request();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut wait = Box::pin(completion.wait(deadline));
+    let observer = Arc::new(LedgerObservingWaker {
+        ledger: ledger.clone(),
+        observed: Mutex::new(None),
+    });
+    let waker = Waker::from(Arc::clone(&observer));
+    let mut context = Context::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+
+    admitted.settle(FinalSettlement::Applied);
+
+    // Record-owned charges are gone, but the external clone still reaches the
+    // request allocation, so its charge stays retained when the settlement is
+    // published. Publication and the final request-charge release are separate
+    // events.
+    assert_eq!(
+        observer.observation(),
+        Some((TEST_REQUEST_OVERHEAD + TEST_COMPLETION_OVERHEAD, 1))
+    );
+    assert_eq!(
+        wait.as_mut().poll(&mut context),
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
+    );
+    drop(wait);
+
+    drop(retained);
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+    assert_eq!(ledger.retained_records(), 1);
+
     drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
@@ -1201,7 +1520,7 @@ fn test_drop_admitted_releases_attached_charges() {
     let ledger = MemoryLedger::new(u64::MAX, 1);
     let admission = Admission::new(ledger.clone());
 
-    let admitted = admission.publish(record(10)).unwrap();
+    let admitted = admission.admit(record(10)).unwrap();
     drop(admitted);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
@@ -1211,13 +1530,13 @@ fn test_drop_admitted_releases_attached_charges() {
 async fn test_concurrent_waiters_all_observe_settlement() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger);
-    let mut admitted = admission.publish(record(10)).unwrap();
+    let mut admitted = admission.admit(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
 
     let settle = tokio::spawn(async move { admitted.settle(FinalSettlement::IssueUnknown) });
     let (first, second) = tokio::join!(completion.wait(deadline), completion.wait(deadline),);
-    settle.await.unwrap().unwrap();
+    settle.await.unwrap();
 
     let expected = CompletionWait::Settled(FinalSettlement::IssueUnknown);
     assert_eq!(first, expected);
@@ -1228,7 +1547,7 @@ async fn test_concurrent_waiters_all_observe_settlement() {
 async fn test_wait_timeout_does_not_cancel_record() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
-    let mut admitted = admission.publish(record(10)).unwrap();
+    let mut admitted = admission.admit(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
 
     assert_eq!(
@@ -1237,14 +1556,14 @@ async fn test_wait_timeout_does_not_cancel_record() {
     );
     assert_eq!(ledger.retained_records(), 1);
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert_eq!(ledger.retained_records(), 1);
     // The earlier timeout did not cancel the record or its completion entry; a
     // later wait with a future completion deadline observes the settlement.
     let later_deadline = Instant::now() + Duration::from_secs(60);
     assert_eq!(
         completion.wait(later_deadline).await,
-        CompletionWait::Applied
+        CompletionWait::Settled(FinalSettlement::Applied)
     );
     drop(completion);
     assert_eq!(ledger.retained_bytes(), 0);
@@ -1262,34 +1581,54 @@ async fn test_completion_deadline_is_independent_of_expired_retry_deadline() {
         },
         Duration::ZERO,
     );
-    let mut admitted = admission.publish(Record::new(init).unwrap()).unwrap();
-    // A zero retry budget closes the replay window at publication.
+    let mut admitted = admission.admit(Record::new(init).unwrap()).unwrap();
+    // A zero retry budget closes the replay window at admission.
     assert!(!admitted.record().is_before_deadline_at(Instant::now()));
 
     let completion = admitted.take_completion().unwrap();
     let completion_deadline = Instant::now() + Duration::from_secs(60);
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
 
     // The expired retry deadline does not invalidate the terminal settlement
     // or bound how long completion observation may wait.
     assert_eq!(
         completion.wait(completion_deadline).await,
-        CompletionWait::Applied
+        CompletionWait::Settled(FinalSettlement::Applied)
     );
 }
 
 #[tokio::test]
-async fn test_dropping_wait_future_does_not_cancel_record() {
+async fn test_dropping_registered_wait_future_does_not_cancel_record() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
-    let mut admitted = admission.publish(record(10)).unwrap();
+    let mut admitted = admission.admit(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
 
-    drop(completion.wait(deadline));
+    // Register the waiter before cancelling it: one poll enables the
+    // notification and parks the future without observing a settlement.
+    let mut wait = Box::pin(completion.wait(deadline));
+    let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&wake_flag));
+    let mut context = Context::from_waker(&waker);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(!wake_flag.0.load(Ordering::SeqCst));
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
-    assert_eq!(completion.wait(deadline).await, CompletionWait::Applied);
+    // Cancelling a registered waiter drops only that wait; it does not settle
+    // or cancel the record, and its registration is removed.
+    drop(wait);
+
+    admitted.settle(FinalSettlement::Applied);
+    // No notification reaches the cancelled waiter, because it deregistered on
+    // drop instead of remaining a permanently unresolved waiter.
+    assert!(!wake_flag.0.load(Ordering::SeqCst));
+    // The record still settles terminally, and a fresh waiter observes it.
+    assert_eq!(
+        completion.wait(deadline).await,
+        CompletionWait::Settled(FinalSettlement::Applied)
+    );
+    // Only the completion entry, which owns the record slot, remains charged.
+    assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     assert_eq!(ledger.retained_records(), 1);
 
     drop(completion);
@@ -1301,7 +1640,7 @@ async fn test_dropping_wait_future_does_not_cancel_record() {
 async fn test_wait_wakes_from_pending_after_settlement() {
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger);
-    let mut admitted = admission.publish(record(10)).unwrap();
+    let mut admitted = admission.admit(record(10)).unwrap();
     let completion = admitted.take_completion().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
 
@@ -1313,11 +1652,11 @@ async fn test_wait_wakes_from_pending_after_settlement() {
     assert!(wait.as_mut().poll(&mut context).is_pending());
     assert!(!wake_flag.0.load(Ordering::SeqCst));
 
-    admitted.settle(FinalSettlement::Applied).unwrap();
+    admitted.settle(FinalSettlement::Applied);
     assert!(wake_flag.0.load(Ordering::SeqCst));
     assert_eq!(
         wait.as_mut().poll(&mut context),
-        Poll::Ready(CompletionWait::Applied)
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
     );
 }
 
@@ -1345,11 +1684,11 @@ async fn test_wait_wakes_for_settlement_recorded_before_deadline() {
     wait_past_deadline(deadline).await;
     assert_eq!(
         entry.settle(FinalSettlement::IssueUnknown),
-        Err(CompletionError::AlreadySettled)
+        Err(AlreadySettled)
     );
     assert_eq!(
         wait.as_mut().poll(&mut context),
-        Poll::Ready(CompletionWait::Applied)
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
     );
 }
 
@@ -1426,15 +1765,15 @@ async fn test_concurrent_waiters_agree_on_settlement_recorded_before_deadline() 
     wait_past_deadline(deadline).await;
     assert_eq!(
         entry.settle(FinalSettlement::IssueUnknown),
-        Err(CompletionError::AlreadySettled)
+        Err(AlreadySettled)
     );
     assert_eq!(
         first.as_mut().poll(&mut first_context),
-        Poll::Ready(CompletionWait::Applied)
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
     );
     assert_eq!(
         second.as_mut().poll(&mut second_context),
-        Poll::Ready(CompletionWait::Applied)
+        Poll::Ready(CompletionWait::Settled(FinalSettlement::Applied))
     );
 }
 
@@ -1450,7 +1789,10 @@ async fn test_wait_returns_applied_settled_before_deadline() {
         )
         .unwrap();
 
-    assert_eq!(completion.wait(deadline).await, CompletionWait::Applied);
+    assert_eq!(
+        completion.wait(deadline).await,
+        CompletionWait::Settled(FinalSettlement::Applied)
+    );
 }
 
 #[tokio::test]
@@ -1498,7 +1840,7 @@ fn test_concurrent_admission_never_overcommits() {
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
                 barrier.wait();
-                admission.publish(record(100))
+                admission.admit(record(100))
             })
         })
         .collect::<Vec<_>>();
@@ -1518,7 +1860,7 @@ fn test_concurrent_admission_never_overcommits() {
             admitted
                 .record()
                 .entry_id()
-                .expect("published record has an entry id")
+                .expect("accepted record has an entry id")
         })
         .collect::<Vec<_>>();
     ids.sort_unstable();
@@ -1565,4 +1907,14 @@ fn test_settlement_priority_table() {
         };
         assert_eq!(final_settlement(evidence), expected, "{evidence:?}");
     }
+}
+
+#[test]
+fn test_default_evidence_derives_replay_not_sent() {
+    // The default means "no replay submitted and no unresolved submission
+    // evidence exists", not an unresolved submission outcome.
+    assert_eq!(
+        final_settlement(SettlementEvidence::default()),
+        FinalSettlement::ReplayNotSent
+    );
 }

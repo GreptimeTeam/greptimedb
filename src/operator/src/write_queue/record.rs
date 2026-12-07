@@ -27,18 +27,24 @@ use table::metadata::TableIdent;
 
 use crate::write_dispatcher::{WriteAttribution, write_region_id};
 use crate::write_queue::ledger::ChargeGuard;
+use crate::write_queue::settlement::FinalSettlement;
 
 /// Identifies one queued record for the lifetime of the admission that
 /// assigned it and that admission's clones.
 ///
 /// Ids are unique within that admission and are never reused there; once its
-/// counter is exhausted, publication is rejected instead of wrapping. Ids are
+/// counter is exhausted, admission is rejected instead of wrapping. Ids are
 /// not global or process-wide identifiers: independently constructed
 /// admissions allocate from separate counters, so ids assigned by different
 /// admissions may collide, even when those admissions share one ledger.
 pub type EntryId = u64;
 
 /// The first-round outcome retained for a queue candidate.
+///
+/// This is evidence about the original RPC attempt only. It informs replay
+/// routing and is not a replay-stage settlement: nothing here maps to
+/// [`FinalSettlement`](crate::write_queue::FinalSettlement), and PR1, which
+/// submits no replay, never promotes these states into one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstRoundDisposition {
     /// The request was definitely submitted and failed with a retryable error.
@@ -119,12 +125,51 @@ pub enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
         /// Conservative estimate of the dynamic memory owned exclusively by
-        /// this record: the retained request, sidecar and other nested
-        /// allocations, their retained capacities, and the backing buffer of
-        /// the `shared` guard vector. It excludes every allocation represented
-        /// by a [`SharedCharge`], which is charged once through that shared
-        /// guard instead. The inline `Record` fields and `Vec` headers are
-        /// covered by fixed overhead.
+        /// this record. [`Record::new`] wraps the caller's `RegionRequest` in
+        /// an `Arc`, so the estimate covers the complete `Arc<RegionRequest>`
+        /// allocation: the `Arc` control block (strong and weak counts), the
+        /// inline `RegionRequest` value, and every nested heap allocation
+        /// (insert and delete chains, bulk requests, and their row data). It
+        /// also covers the record-only dynamic allocations: the sidecar's
+        /// column vector and the heap allocations inside each column schema,
+        /// the planned policy's `engine` string, the row-attribution span
+        /// vector, and the backing buffer of the `shared` guard vector. It
+        /// excludes every allocation represented by a [`SharedCharge`], which
+        /// is charged once through that shared guard instead.
+        ///
+        /// The fixed overheads cover object layouts and no dynamic
+        /// allocation; those layouts must not be counted here again. The
+        /// per-record overhead covers the inline
+        /// [`AdmittedRecord`](crate::write_queue::AdmittedRecord) value. The
+        /// per-request overhead covers the `Arc<RetainedRequest>` allocation
+        /// (control block plus inline [`RetainedRequest`] handle) but not the
+        /// `Arc<RegionRequest>` allocation that handle references. The
+        /// per-completion overhead covers the `Arc<CompletionEntry>`
+        /// allocation (control block plus inline entry). Inline fields and
+        /// `Vec` headers likewise must not be counted. A `WriteProgress` that
+        /// the attribution shares with code outside the queue is not
+        /// exclusively owned: the caller should not count it here, and may
+        /// represent its backing allocation with a [`SharedCharge`] instead.
+        ///
+        /// This aggregate covers both request-owned allocations (the retained
+        /// request and its nested body) and record-only allocations (the
+        /// sidecar, policy string, attribution spans and guard buffer). The
+        /// caller supplies one number, so the ledger does not split it: it is
+        /// charged with the retained-request handle, the longer-lived owner,
+        /// because that owner can keep the request allocation alive after the
+        /// record is settled. This is conservative: record-only portions stay
+        /// charged until the last request handle drops even though that memory
+        /// is already freed, so the ledger may reject with
+        /// [`RejectReason::FullBytes`](crate::write_queue::RejectReason::FullBytes)
+        /// earlier than the actual retained bytes require. Splitting the
+        /// aggregate by ownership is a later optimization; releasing part of
+        /// it early could release a request-owned charge while the request is
+        /// still reachable.
+        ///
+        /// The estimate is caller-provided and unverified: under-reporting can
+        /// let retained memory exceed the byte budget. PR1 itself constructs
+        /// no `RecordInit` outside tests, so the integration that does must
+        /// supply a complete estimate; PR1 cannot prove completeness.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Each guard
         /// must belong to the admitting ledger. The reservation that created
@@ -147,6 +192,61 @@ impl RecordCharge {
             } => Some(*exclusive_bytes),
             Self::Unmeasurable => None,
         }
+    }
+}
+
+/// A retained request handle that keeps the request-owned charge alive with
+/// the request allocation it charges.
+///
+/// The handle is the only way replay may obtain the request after admission;
+/// the raw `Arc<RegionRequest>` is never exposed, so every owner of the
+/// request allocation also owns its charge. Cloning an `Arc<RetainedRequest>`
+/// shares one accounted allocation; dropping the last clone releases the
+/// request reference before the charge, so the ledger cannot release the
+/// request-owned charge while the request allocation is still retained.
+///
+/// The charge covers the caller's exclusive estimate and the per-request
+/// overhead. The estimate includes the complete `Arc<RegionRequest>`
+/// allocation this handle references: its control block, the inline
+/// `RegionRequest`, and all nested heap data. The per-request overhead covers
+/// only the `Arc<RetainedRequest>` allocation itself, not that referenced
+/// request allocation. Record-owned overhead is released separately when the
+/// record is settled.
+///
+/// The charge does not follow copies of the request data. [`Self::request`]
+/// only borrows the retained allocation; a caller that deep-copies a
+/// `RegionRequest` (for example to give a transport a distinct buffer) creates
+/// memory owned by that caller, outside this charge. Transport-layer and
+/// replay-time copies are outside PR1's accounting and must be bounded by the
+/// component that creates them.
+pub struct RetainedRequest {
+    /// Declared before the charge so the last clone drops the request
+    /// reference before releasing the charge.
+    request: Arc<RegionRequest>,
+    _request_charge: ChargeGuard,
+}
+
+impl RetainedRequest {
+    fn new(request: Arc<RegionRequest>, request_charge: ChargeGuard) -> Self {
+        Self {
+            request,
+            _request_charge: request_charge,
+        }
+    }
+
+    /// Returns a weak reference to the retained request allocation.
+    ///
+    /// Test-only: it lets lifecycle tests prove the allocation is destroyed
+    /// when the last handle is dropped. It grants no ownership, so it cannot
+    /// bypass the charge contract.
+    #[cfg(test)]
+    pub(crate) fn request_weak(&self) -> std::sync::Weak<RegionRequest> {
+        Arc::downgrade(&self.request)
+    }
+
+    /// Returns the retained region request payload.
+    pub fn request(&self) -> &RegionRequest {
+        &self.request
     }
 }
 
@@ -173,13 +273,13 @@ pub struct Record {
     /// Planning decisions that replay must not recompute.
     planned_policy: ReplayPolicy,
     /// The absolute deadline after which no replay may be authorized. Derived
-    /// from the publication instant and the retry budget, so publication
-    /// restarts it together with the window.
+    /// from the admission instant and the retry budget, so admission restarts
+    /// it together with the window.
     deadline: Instant,
     /// The retained-charge estimate; taken by [`Record::take_charge`] at
     /// settlement.
     charge: Option<RecordCharge>,
-    /// Assigned at publication; `None` before.
+    /// Assigned at admission; `None` before.
     entry_id: Option<EntryId>,
     /// The retry lifetime used to derive the deadline.
     retry_budget: Duration,
@@ -221,14 +321,16 @@ pub struct RecordInit {
     pub retry_hint: RetryHint,
     /// Row ownership retained for replay acknowledgement.
     pub attribution: WriteAttribution,
-    /// The original materialized region request.
-    pub request: Arc<RegionRequest>,
+    /// The original materialized region request. Ownership is transferred to
+    /// the record: the caller must not retain a clone, so the payload charge
+    /// can follow the one retained request allocation.
+    pub request: RegionRequest,
     /// Planning-time identity used to validate same-region replay.
     pub sidecar: CompatibilitySidecar,
     /// Planning decisions that replay must not recompute.
     pub planned_policy: ReplayPolicy,
-    /// The retry lifetime measured from publication, not record construction.
-    /// A zero budget closes the window at publication: the record is admitted
+    /// The retry lifetime measured from admission, not record construction.
+    /// A zero budget closes the window at admission: the record is accepted
     /// but can never authorize a replay, so the queue owner settles it from the
     /// first-round history without sending an RPC.
     pub retry_budget: Duration,
@@ -260,8 +362,8 @@ fn try_deadline_after(now: Instant, budget: Duration) -> Result<Instant, RecordI
 }
 
 impl Record {
-    /// Creates a record before it is published. The retry window written here
-    /// is provisional until publication restarts it.
+    /// Creates a record before it is admitted. The retry window written here
+    /// is provisional until admission restarts it.
     ///
     /// Returns [`RecordInitError::DeadlineOverflow`] without creating a record
     /// when `now + retry_budget` is not representable.
@@ -290,7 +392,7 @@ impl Record {
             disposition,
             retry_hint,
             attribution,
-            request,
+            request: Arc::new(request),
             sidecar,
             planned_policy,
             deadline,
@@ -300,7 +402,9 @@ impl Record {
         })
     }
 
-    /// Starts the retry window at publication, the queue's admission point.
+    /// Starts the retry window at admission acceptance, the admission
+    /// linearization point. It does not make the record part of a queue store
+    /// or replay-eligible.
     ///
     /// Returns [`RecordInitError::DeadlineOverflow`] without changing the
     /// deadline when `now + retry_budget` is not representable.
@@ -322,7 +426,7 @@ impl Record {
         self.deadline = deadline;
     }
 
-    /// Returns the queue entry id assigned at publication.
+    /// Returns the queue entry id assigned at admission.
     pub fn entry_id(&self) -> Option<EntryId> {
         self.entry_id
     }
@@ -354,6 +458,31 @@ impl Record {
         write_region_id(&self.request).ok()
     }
 
+    /// Returns a retained-request handle that carries `request_charge`.
+    ///
+    /// This is the only way to obtain the request shared with replay. The raw
+    /// `Arc<RegionRequest>` is never exposed, so no caller can retain the
+    /// request allocation while the ledger releases its request-owned charge:
+    /// cloning the returned handle keeps the request and the charge alive
+    /// together.
+    pub(crate) fn retain_request(&self, request_charge: ChargeGuard) -> RetainedRequest {
+        RetainedRequest::new(Arc::clone(&self.request), request_charge)
+    }
+
+    /// Returns the drop-fallback settlement for a record.
+    ///
+    /// PR1 submits no replay, so the fallback is always
+    /// [`FinalSettlement::ReplayNotSent`]; the record's first-round
+    /// disposition is never promoted into it. The value takes no record on
+    /// purpose: it stays valid when settlement is interrupted after the record
+    /// has been released. [`FinalSettlement`] documents the replay-stage
+    /// semantics, and
+    /// [`AdmittedRecord`](crate::write_queue::AdmittedRecord) documents the
+    /// replay-submission evidence PR4b must derive this fallback from.
+    pub(crate) fn implicit_settlement() -> FinalSettlement {
+        FinalSettlement::ReplayNotSent
+    }
+
     /// Returns the exclusive retained bytes, or `None` if unmeasurable.
     pub(crate) fn exclusive_bytes(&self) -> Option<u64> {
         self.charge.as_ref().and_then(RecordCharge::exclusive_bytes)
@@ -367,8 +496,8 @@ impl Record {
         }
     }
 
-    /// Assigns the queue entry id during admission publication. Admission
-    /// publication is its only intended caller.
+    /// Assigns the queue entry id during admission. `Admission::admit` is its
+    /// only intended caller.
     pub(crate) fn assign_entry_id(&mut self, entry_id: EntryId) {
         self.entry_id = Some(entry_id);
     }
@@ -402,7 +531,7 @@ mod tests {
             disposition: FirstRoundDisposition::FirstRoundNotSubmitted,
             retry_hint: RetryHint::Retryable,
             attribution: Default::default(),
-            request: Arc::new(RegionRequest::default()),
+            request: RegionRequest::default(),
             sidecar: CompatibilitySidecar {
                 table: TableIdent {
                     table_id: 1024,
@@ -425,7 +554,7 @@ mod tests {
         .unwrap()
     }
 
-    fn publishable_record() -> Record {
+    fn admissible_record() -> Record {
         let mut record = record();
         let region_id = record.region_id;
         record.request = Arc::new(RegionRequest {
@@ -460,20 +589,20 @@ mod tests {
     }
 
     #[test]
-    fn test_publish_deadline_overflow_restores_reservation_and_entry_id() {
+    fn test_admit_deadline_overflow_restores_reservation_and_entry_id() {
         let ledger = MemoryLedger::new(u64::MAX, 1);
         let admission = Admission::new(ledger.clone());
-        let mut record = publishable_record();
+        let mut record = admissible_record();
         record.retry_budget = Duration::MAX;
 
         assert!(matches!(
-            admission.publish(record),
+            admission.admit(record),
             Err(RejectReason::DeadlineOverflow)
         ));
         assert_eq!(ledger.retained_bytes(), 0);
         assert_eq!(ledger.retained_records(), 0);
 
-        let admitted = admission.publish(publishable_record()).unwrap();
+        let admitted = admission.admit(admissible_record()).unwrap();
         assert_eq!(admitted.record().entry_id(), Some(0));
         assert_eq!(ledger.retained_records(), 1);
         drop(admitted);

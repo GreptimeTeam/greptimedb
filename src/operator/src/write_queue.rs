@@ -15,17 +15,20 @@
 //! Core of the process-local retry queue for failed region write requests.
 //!
 //! An admitted record retains its original region request and the planning-time
-//! state needed to replay it. [`Admission::publish`] charges the retained
-//! footprint against a [`MemoryLedger`] before the record becomes eligible for
-//! replay, and each charge is released when its last holder drops it.
-//! Settlement releases the settled record's payload ownership and payload
-//! charge before the terminal completion state becomes observable, so a
-//! notified observer never sees that record's payload as retained.
+//! state needed to replay it. [`Admission::admit`] charges the retained
+//! footprint against a [`MemoryLedger`] and reserves the resources needed to
+//! observe the outcome. The charges follow three ownership domains: record
+//! state, the request handle, and the completion entry. Each is released with
+//! its last owner; the owning types document the exact lifetimes.
 //!
-//! A poisoned mutex means a previous holder panicked while mutating the guarded
-//! state. Ordinary queue paths fail closed instead of reading or mutating that
-//! possibly inconsistent state. Only the [`ChargeGuard`] drop path performs a
-//! best-effort recovery so release cleanup cannot panic during unwinding.
+//! Admission acceptance is distinct from queue-store insertion: PR1 provides
+//! the admission primitives, while PR3a inserts accepted records under the
+//! contract documented on [`Admission`].
+//!
+//! PR1 executes and submits no replay. Dropping an admitted record publishes
+//! [`FinalSettlement::ReplayNotSent`], which describes the replay stage only;
+//! the record's first-round disposition is separate evidence. Byte accounting
+//! is a conservative estimate; see [`RecordCharge`].
 
 mod admission;
 mod completion;
@@ -34,14 +37,14 @@ mod record;
 mod settlement;
 mod state;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use admission::{Admission, AdmittedRecord};
-pub use completion::{CompletionError, CompletionHandle, CompletionWait};
+pub use completion::{CompletionHandle, CompletionWait};
 pub use ledger::{ChargeGuard, MemoryLedger, RejectReason};
 pub use record::{
     ColumnCompatibility, CompatibilitySidecar, EntryId, FirstRoundDisposition, FlowDecision,
-    Record, RecordCharge, RecordInit, RecordInitError, ReplayPolicy, SharedCharge,
+    Record, RecordCharge, RecordInit, RecordInitError, ReplayPolicy, RetainedRequest, SharedCharge,
 };
 pub use settlement::{FinalSettlement, SettlementEvidence, final_settlement};
 pub use state::{QueueState, QueueStateError};

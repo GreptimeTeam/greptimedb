@@ -19,7 +19,7 @@ use std::fmt;
 pub enum QueueState {
     /// New records may be admitted.
     Open,
-    /// Admission is stopped while already-published records are drained.
+    /// Admission is stopped while already-admitted records are drained.
     Draining,
     /// No record may be admitted and the queue is terminal.
     Closed,
@@ -28,8 +28,6 @@ pub enum QueueState {
 /// An invalid queue lifecycle transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStateError {
-    /// The queue state lock was poisoned by a panicking holder.
-    Poisoned,
     /// The requested transition is not part of the queue lifecycle.
     InvalidTransition { from: QueueState, to: QueueState },
 }
@@ -56,7 +54,6 @@ impl QueueState {
 impl fmt::Display for QueueStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Poisoned => f.write_str("queue state lock is poisoned"),
             Self::InvalidTransition { from, to } => {
                 write!(f, "invalid queue state transition: {from:?} -> {to:?}")
             }
