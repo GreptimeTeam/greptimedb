@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -304,14 +304,7 @@ fn collect_piece_watermarks(plan: Arc<dyn ExecutionPlan>) -> Vec<PieceWatermark>
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>()
             && !merge_scan.is_flow_sink_scan()
         {
-            merge_merge_scan_piece_watermarks(
-                &mut merged,
-                merge_scan
-                    .regions()
-                    .iter()
-                    .map(|region_id| region_id.as_u64()),
-                merge_scan.sub_stage_metrics(),
-            );
+            merge_merge_scan_piece_watermarks(&mut merged, merge_scan.sub_stage_metrics());
         }
         stack.extend(plan.children().into_iter().cloned());
     }
@@ -342,37 +335,21 @@ fn merge_piece_watermarks(
     }
 }
 
+/// Merges what the branches of one merge scan reported.
+///
+/// A region the merge scan read whose branches reported no piece of it states nothing: it either
+/// delivered nothing *and* proved so, or it never reported through this protocol at all (an older
+/// datanode in a rolling upgrade sends region-keyed watermarks, which decode to no piece). A
+/// number invented for it — 0 or otherwise — would be accepted as delivery proven up to that
+/// number, so the region is left unstated and the consumer sees a region it cannot place instead
+/// of a bound it never proved.
 fn merge_merge_scan_piece_watermarks(
     merged: &mut BTreeMap<PieceKey, u64>,
-    regions: impl IntoIterator<Item = u64>,
     sub_stage_metrics: impl IntoIterator<Item = RecordBatchMetrics>,
 ) {
-    let regions = regions.into_iter().collect::<Vec<_>>();
-    let mut named_regions = BTreeSet::new();
     for metrics in sub_stage_metrics {
-        named_regions.extend(
-            metrics
-                .piece_watermarks
-                .iter()
-                .map(|piece| piece.scanned_region),
-        );
         merge_piece_watermarks(merged, metrics.piece_watermarks);
     }
-
-    // A region the merge scan read participated even when no sub-stage reported a piece of it, so
-    // its whole domain is named as having delivered nothing.
-    merge_piece_watermarks(
-        merged,
-        regions
-            .into_iter()
-            .filter(|region_id| !named_regions.contains(region_id))
-            .map(|region_id| PieceWatermark {
-                scanned_region: region_id,
-                creator: region_id,
-                partition_expr: None,
-                seq_h: 0,
-            }),
-    );
 }
 
 fn finalize_piece_watermarks(merged: BTreeMap<PieceKey, u64>) -> Vec<PieceWatermark> {
@@ -512,39 +489,48 @@ mod tests {
         assert!(terminal_recordbatch_metrics_from_plan(plan).is_none());
     }
 
+    /// Whether the plan under test is the scan of the flow's sink table.
+    fn is_flow_sink_scan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        plan.downcast_ref::<MergeScanExec>()
+            .expect("the plan under test is a merge scan")
+            .is_flow_sink_scan()
+    }
+
+    /// The scan of the sink table itself is skipped, which is the only scan the flow-sink
+    /// extension takes out of the report.
     #[test]
     fn terminal_metrics_skip_flow_sink_merge_scan_regions() {
         let query_ctx = flow_query_ctx_with_sink_table_id(42);
         let plan = test_merge_scan_exec(42, query_ctx);
 
+        assert!(is_flow_sink_scan(&plan));
         assert!(terminal_recordbatch_metrics_from_plan(plan).is_none());
     }
 
+    /// A scan of another table is a source of the flow and is not skipped. No branch of it
+    /// reported a piece, so it states no bound at all: a region whose delivery nothing proved is
+    /// left unnamed instead of being named with a number no scan delivered.
     #[test]
     fn terminal_metrics_keep_source_merge_scan_regions_with_sink_extension() {
         let query_ctx = flow_query_ctx_with_sink_table_id(42);
         let plan = test_merge_scan_exec(43, query_ctx);
 
-        assert_eq!(
-            terminal_recordbatch_metrics_from_plan(plan)
-                .unwrap()
-                .piece_watermarks,
-            vec![own_piece(RegionId::new(43, 0).as_u64(), 0)]
-        );
+        assert!(!is_flow_sink_scan(&plan));
+        assert!(terminal_recordbatch_metrics_from_plan(plan).is_none());
     }
 
-    /// A region the merge scan read but no branch reported is named with a bound of 0: it
-    /// participated and stated no delivery of its own.
+    /// A region the merge scan read that no branch reported says nothing about its delivery — it
+    /// may have delivered nothing, or it may not have reported at all, as an older datanode in a
+    /// rolling upgrade does. Either way it is left unnamed: naming it with `0` would state a
+    /// delivery that was never proved, and a consumer advancing its cursor to `0` reads its rows
+    /// again.
     #[test]
-    fn merge_merge_scan_piece_watermarks_names_unreported_regions_with_nothing_delivered() {
+    fn merge_merge_scan_piece_watermarks_leaves_unreported_regions_unstated() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(&mut merged, [1, 2], std::iter::empty());
+        merge_merge_scan_piece_watermarks(&mut merged, std::iter::empty());
 
-        assert_eq!(
-            finalize_piece_watermarks(merged),
-            vec![own_piece(1, 0), own_piece(2, 0)]
-        );
+        assert!(finalize_piece_watermarks(merged).is_empty());
     }
 
     #[test]
@@ -553,7 +539,6 @@ mod tests {
 
         merge_merge_scan_piece_watermarks(
             &mut merged,
-            [42],
             [
                 metrics_claiming_own_watermarks(&[(42, 7)]),
                 metrics_claiming_own_watermarks(&[(42, 7)]),
@@ -581,7 +566,7 @@ mod tests {
         for reports in [[7, 9], [9, 7]] {
             let mut merged = BTreeMap::new();
 
-            merge_merge_scan_piece_watermarks(&mut merged, [9], reports.map(branch));
+            merge_merge_scan_piece_watermarks(&mut merged, reports.map(branch));
 
             assert_eq!(
                 finalize_piece_watermarks(merged),
@@ -600,7 +585,6 @@ mod tests {
 
             merge_merge_scan_piece_watermarks(
                 &mut merged,
-                [3],
                 reports.map(|seq_h| RecordBatchMetrics {
                     piece_watermarks: vec![PieceWatermark {
                         scanned_region: 3,
@@ -633,7 +617,6 @@ mod tests {
 
         merge_merge_scan_piece_watermarks(
             &mut merged,
-            [3],
             [RecordBatchMetrics {
                 piece_watermarks: vec![
                     PieceWatermark {
@@ -677,7 +660,7 @@ mod tests {
             ..Default::default()
         };
 
-        merge_merge_scan_piece_watermarks(&mut merged, [3], [pieces(1, 9), pieces(3, 2)]);
+        merge_merge_scan_piece_watermarks(&mut merged, [pieces(1, 9), pieces(3, 2)]);
 
         assert_eq!(
             finalize_piece_watermarks(merged),
@@ -693,19 +676,17 @@ mod tests {
         );
     }
 
-    /// A region one merge scan read but did not report states nothing delivered; that statement
-    /// does not lower what another scan of the same region delivered. What an unreported region
-    /// should state is not defined by the goal: it stays `0` and the delivery keeps the greater.
+    /// A region one merge scan read but a branch of it did not report states nothing, and stating
+    /// nothing never lowers what another branch of the same region delivered.
     #[test]
     fn merge_merge_scan_piece_watermarks_missing_branch_does_not_lower_a_delivery() {
         let mut merged = BTreeMap::new();
 
         merge_merge_scan_piece_watermarks(
             &mut merged,
-            [9],
             [metrics_claiming_own_watermarks(&[(9, 21)])],
         );
-        merge_merge_scan_piece_watermarks(&mut merged, [9], std::iter::empty());
+        merge_merge_scan_piece_watermarks(&mut merged, std::iter::empty());
 
         assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(9, 21)]);
     }
@@ -714,10 +695,9 @@ mod tests {
     fn merge_merge_scan_piece_watermarks_missing_branch_does_not_lower_a_delivery_in_any_order() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(&mut merged, [9], std::iter::empty());
+        merge_merge_scan_piece_watermarks(&mut merged, std::iter::empty());
         merge_merge_scan_piece_watermarks(
             &mut merged,
-            [9],
             [metrics_claiming_own_watermarks(&[(9, 21)])],
         );
 

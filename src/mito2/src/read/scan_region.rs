@@ -2235,7 +2235,26 @@ impl ScanInput {
         if !self.read_row_sequence {
             return Ok(());
         }
-        let creator = file.meta_ref().region_id.as_u64();
+        self.record_delivered_creator_piece(file.meta_ref().region_id.as_u64(), batch)
+    }
+
+    /// Records that `batch`, read from this region's own memtable, was delivered.
+    ///
+    /// A memtable holds rows this region allocated, so the batch is delivery of the holder's own
+    /// pieces and is recorded the way the holder's own files are: the row numbers are the
+    /// holder's, and each row is credited to the piece the request named that selects it. A
+    /// memtable read is bounded by one floor ([`ScanRequest::memtable_min_sequence`]) instead of
+    /// each piece's own cursor, so it may deliver a row a piece already consumed; that row is not
+    /// credited to the piece a second time.
+    pub(crate) fn record_delivered_memtable_piece(&self, batch: &RecordBatch) -> Result<()> {
+        if !self.read_row_sequence {
+            return Ok(());
+        }
+        self.record_delivered_creator_piece(self.region_metadata().region_id.as_u64(), batch)
+    }
+
+    /// Records that `batch`, whose rows were allocated by `creator`, was delivered.
+    fn record_delivered_creator_piece(&self, creator: u64, batch: &RecordBatch) -> Result<()> {
         let shards = self
             .creator_slice_cursors
             .as_ref()
@@ -2252,7 +2271,7 @@ impl ScanInput {
         };
 
         if shards.len() == 1 {
-            // One piece reads every row the file delivers, whichever region wrote it.
+            // One piece reads every row the batch delivers, whichever region wrote it.
             let Some(seq) = delivered_sequence(batch) else {
                 return Ok(());
             };
@@ -2264,8 +2283,8 @@ impl ScanInput {
         self.record_delivered_shards(creator, shards, batch)
     }
 
-    /// Reports the pieces of `creator` the request named, `batch` being the rows delivered from a
-    /// file of that region.
+    /// Reports the pieces of `creator` the request named, `batch` being the rows delivered of that
+    /// region's numbering.
     fn record_delivered_shards(
         &self,
         creator: u64,

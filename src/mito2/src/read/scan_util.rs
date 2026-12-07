@@ -1196,6 +1196,9 @@ pub(crate) fn scan_flat_mem_ranges(
             part_metrics.inc_build_reader_cost(build_reader_start.elapsed());
 
             while let Some(record_batch) = iter.next().transpose()? {
+                stream_ctx
+                    .input
+                    .record_delivered_memtable_piece(&record_batch)?;
                 yield record_batch;
             }
 

@@ -485,6 +485,136 @@ async fn test_piece_scan_reports_the_greatest_sequence_it_delivered() {
     );
 }
 
+/// A memtable holds rows the region itself allocated, so delivering them is delivering the
+/// region's own piece just as its files are. A round that read 1..=5 from a flushed file and
+/// 6..=10 from the memtable reports 10: the memtable rows are counted already, and a consumer that
+/// advanced only to the file's 5 would read them again.
+#[tokio::test]
+async fn test_piece_scan_reports_the_memtable_delivery_of_its_own_piece() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_reports_memtable").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema: schema.clone(),
+            // Rows numbered 1..=5, timestamped 0..=4000.
+            rows: test_util::build_rows_for_key("1", 0, 5, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            // Rows numbered 6..=10, timestamped 5000..=9000.
+            rows: test_util::build_rows_for_key("1", 5, 10, 0),
+        },
+    )
+    .await;
+
+    // Consumed up to 0, read up to 20: the file delivers 1..=5 and the memtable 6..=10.
+    let first = piece_scan(region, vec![CursorShard::whole_domain(0)], 0, 20);
+    let rows = scan_row_sequences(&engine, region, first.clone()).await;
+    assert_eq!(
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        rows.iter()
+            .map(|(_, sequence)| *sequence)
+            .collect::<Vec<_>>(),
+        "the file delivers 1..=5 and the memtable 6..=10"
+    );
+
+    let report = scan_piece_watermarks(&engine, region, first.clone()).await;
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 10,
+        }],
+        report,
+        "the rows the memtable delivered are the holder's own, so the report states 10 rather \
+         than the 5 only the file delivered"
+    );
+
+    // The next round reads above what the first one reported, so the rows it already delivered
+    // are not delivered a second time.
+    let second = piece_scan(region, vec![CursorShard::whole_domain(10)], 10, 20);
+    let rows = scan_row_sequences(&engine, region, second.clone()).await;
+    assert!(
+        rows.is_empty(),
+        "a round above the reported bound delivers nothing again, got {rows:?}"
+    );
+
+    assert_eq!(
+        vec![PieceWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: 20,
+        }],
+        scan_piece_watermarks(&engine, region, second).await,
+        "a round that delivered nothing of its own states the bound it closed at"
+    );
+}
+
+/// A memtable delivery is split by the piece each row belongs to, the way a file's is: the rows
+/// of `[0, 5)` above its own cursor 3 report 5, and the row of `[5, 9)` above its cursor 0 reports
+/// 6 — one entry per requested piece, never one entry for the memtable as a whole.
+#[tokio::test]
+async fn test_piece_scan_reports_memtable_rows_under_their_own_pieces() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_memtable_pieces").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let left = piece_identity("0", "5");
+    let right = piece_identity("5", "9");
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    // Five rows of the piece `[0, 5)` numbered 1..=5 and the row of `[5, 9)` numbered 6, none of
+    // them flushed.
+    put_two_pieces(&engine, region, &schema).await;
+
+    let report = scan_piece_watermarks(
+        &engine,
+        region,
+        piece_scan(
+            region,
+            vec![
+                CursorShard::new(Some(left.clone()), 3),
+                CursorShard::new(Some(right.clone()), 0),
+            ],
+            0,
+            20,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        vec![
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(left),
+                seq_h: 5,
+            },
+            PieceWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: Some(right),
+                seq_h: 6,
+            },
+        ],
+        report,
+        "the memtable rows are credited to the piece each belongs to: 4 and 5 to `[0, 5)`, and 6 \
+         to `[5, 9)`"
+    );
+}
+
 /// A file a repartition moved keeps the numbers its creator allocated, so the region holding it
 /// reports them in the creator's clock while its own file stays in its own: a consumer tells the
 /// two apart by `creator`, which is how it notices the split.
