@@ -23,26 +23,27 @@ SELECT VARIABLE_NAME, VARIABLE_VALUE
 FROM SESSION_VARIABLES
 ORDER BY VARIABLE_NAME;
 
-+---------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
-| variable_name                               | variable_value                                                                                                        |
-+---------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
-| interactive_timeout                         | 31536000                                                                                                              |
-| max_allowed_packet                          | 134217728                                                                                                             |
-| max_execution_time                          | 0                                                                                                                     |
-| net_write_timeout                           | 31536000                                                                                                              |
-| query.allow_query_fallback                  | false                                                                                                                 |
-| query.enable_remote_dynamic_filter_pushdown | true                                                                                                                  |
-| query.experimental_native_promql            | false                                                                                                                 |
-| query.parallelism                           | 4                                                                                                                     |
-| read_preference                             | LEADER                                                                                                                |
-| skip_wal                                    | false                                                                                                                 |
-| sql_mode                                    | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
-| time_zone                                   | UTC                                                                                                                   |
-| transaction_isolation                       | REPEATABLE-READ                                                                                                       |
-| transaction_read_only                       | 0                                                                                                                     |
-| version_comment                             | GreptimeDB                                                                                                            |
-| wait_timeout                                | 31536000                                                                                                              |
-+---------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
++-----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
+| variable_name                                 | variable_value                                                                                                        |
++-----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
+| interactive_timeout                           | 31536000                                                                                                              |
+| max_allowed_packet                            | 134217728                                                                                                             |
+| max_execution_time                            | 0                                                                                                                     |
+| net_write_timeout                             | 31536000                                                                                                              |
+| query.allow_query_fallback                    | false                                                                                                                 |
+| query.enable_remote_dynamic_filter_pushdown   | true                                                                                                                  |
+| query.experimental_enable_factorized_join_agg | false                                                                                                                 |
+| query.experimental_native_promql              | false                                                                                                                 |
+| query.parallelism                             | 4                                                                                                                     |
+| read_preference                               | LEADER                                                                                                                |
+| skip_wal                                      | false                                                                                                                 |
+| sql_mode                                      | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
+| time_zone                                     | UTC                                                                                                                   |
+| transaction_isolation                         | REPEATABLE-READ                                                                                                       |
+| transaction_read_only                         | 0                                                                                                                     |
+| version_comment                               | GreptimeDB                                                                                                            |
+| wait_timeout                                  | 31536000                                                                                                              |
++-----------------------------------------------+-----------------------------------------------------------------------------------------------------------------------+
 
 -- `SET` on the same connection is reflected in the table, and agrees with the
 -- `@@` lookup that already worked. MySQL is the channel that supports
@@ -147,6 +148,16 @@ SHOW VARIABLES LIKE 'sql_mode';
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
 | sql_mode      | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
+
+-- The lookup is case-insensitive, as MySQL's is.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'WAIT_TIMEOUT';
+
++---------------+----------+
+| Variable_name | Value    |
++---------------+----------+
+| WAIT_TIMEOUT  | 31536000 |
++---------------+----------+
 
 -- A name the shared definitions do not cover keeps the blank compatibility row.
 -- SQLNESS PROTOCOL MYSQL

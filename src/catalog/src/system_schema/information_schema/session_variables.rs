@@ -138,7 +138,6 @@ impl InformationSchemaSessionVariables {
         ];
         rows.extend(
             session::mysql_variables::compatibility_variables()
-                .into_iter()
                 .map(|(name, value)| (name.to_string(), value.to_string())),
         );
 
@@ -150,7 +149,7 @@ impl InformationSchemaSessionVariables {
         // options are frozen. This table describes the session, not the plan.
         if let Some(query_options) = self.query_options.as_ref() {
             let live_query_ctx = Arc::new(query_ctx.with_session_query_options());
-            for name in session::query_options::REPORTED_QUERY_OPTIONS {
+            for name in session::query_options::reported_query_options() {
                 if let Some(value) = query_options.effective_value(name, live_query_ctx.clone())? {
                     rows.push((name.to_string(), value));
                 }

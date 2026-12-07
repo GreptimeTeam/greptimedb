@@ -39,8 +39,10 @@ struct Definition {
     canonical: &'static str,
     /// The value both the table and the protocol report.
     value: &'static str,
-    /// Extra spellings the protocol accepts for the same variable. The table
-    /// reports one row per variable, so it ignores these.
+    /// Extra spellings that resolve to the same variable, beyond the
+    /// case-insensitive match on `canonical` and the optional `session.` scope
+    /// prefix that [`value_of`] strips. The table reports one row per
+    /// variable, so it ignores these.
     aliases: &'static [&'static str],
 }
 
@@ -51,16 +53,12 @@ const DEFINITIONS: &[Definition] = &[
         canonical: "transaction_isolation",
         value: "REPEATABLE-READ",
         // `tx_isolation` is the pre-5.7.20 spelling of the same variable.
-        aliases: &[
-            "tx_isolation",
-            "session.tx_isolation",
-            "session.transaction_isolation",
-        ],
+        aliases: &["tx_isolation"],
     },
     Definition {
         canonical: "transaction_read_only",
         value: "0",
-        aliases: &["session.transaction_read_only"],
+        aliases: &[],
     },
     Definition {
         canonical: "max_allowed_packet",
@@ -85,7 +83,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition {
         canonical: "sql_mode",
         value: SQL_MODE,
-        aliases: &["session.sql_mode"],
+        aliases: &[],
     },
     Definition {
         canonical: "version_comment",
@@ -96,26 +94,38 @@ const DEFINITIONS: &[Definition] = &[
 
 /// Every variable this module defines, as `(name, value)` pairs in the order
 /// `information_schema.session_variables` reports them.
-pub fn compatibility_variables() -> Vec<(&'static str, &'static str)> {
+pub fn compatibility_variables() -> impl Iterator<Item = (&'static str, &'static str)> {
     DEFINITIONS
         .iter()
         .map(|definition| (definition.canonical, definition.value))
-        .collect()
 }
 
 /// Resolves a MySQL variable name to the value GreptimeDB reports for it.
 ///
-/// Accepts the canonical names plus the aliases MySQL clients send: the
-/// `session.` scope prefix, and the pre-5.7.20 `tx_isolation` spelling of
-/// `transaction_isolation`.
+/// Matches case-insensitively and ignores a `session.` scope prefix, so
+/// `SESSION.WAIT_TIMEOUT`, `session.wait_timeout` and `wait_timeout` are the
+/// same variable, and also accepts the aliases MySQL clients send (the
+/// pre-5.7.20 `tx_isolation` spelling of `transaction_isolation`).
 ///
 /// Returns `None` for names this module does not define, leaving the caller to
 /// decide what an unknown variable means.
 pub fn value_of(name: &str) -> Option<&'static str> {
+    let normalized = normalize_name(name);
     DEFINITIONS
         .iter()
-        .find(|definition| definition.canonical == name || definition.aliases.contains(&name))
+        .find(|definition| {
+            definition.canonical == normalized || definition.aliases.contains(&normalized.as_str())
+        })
         .map(|definition| definition.value)
+}
+
+/// Lowercases a variable name and drops a leading `session.` scope prefix.
+fn normalize_name(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.strip_prefix("session.") {
+        Some(unscoped) => unscoped.to_string(),
+        None => lower,
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +155,14 @@ mod tests {
         // needs its own entry.
         assert_eq!(Some("REPEATABLE-READ"), value_of("tx_isolation"));
         assert_eq!(Some("REPEATABLE-READ"), value_of("session.tx_isolation"));
+    }
+
+    #[test]
+    fn test_uppercase_names_resolve() {
+        // `SHOW VARIABLES LIKE` keeps the spelling the client sent.
+        assert_eq!(Some("31536000"), value_of("WAIT_TIMEOUT"));
+        assert_eq!(Some("31536000"), value_of("SESSION.WAIT_TIMEOUT"));
+        assert_eq!(Some(SQL_MODE), value_of("SQL_MODE"));
     }
 
     #[test]

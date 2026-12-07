@@ -65,6 +65,10 @@ SHOW VARIABLES LIKE 'wait_timeout';
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'sql_mode';
 
+-- The lookup is case-insensitive, as MySQL's is.
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES LIKE 'WAIT_TIMEOUT';
+
 -- A name the shared definitions do not cover keeps the blank compatibility row.
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'not_a_variable';
