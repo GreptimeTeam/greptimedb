@@ -1942,7 +1942,7 @@ async fn prefetch_blocks(
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
         }
-        if next_size.bytes > MAX_READ_BYTES {
+        if next_size.bytes > MAX_READ_BYTES as usize {
             ranges.truncate(first);
             break;
         }
