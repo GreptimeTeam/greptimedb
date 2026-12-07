@@ -50,6 +50,13 @@ impl MitoIndexSnapshot {
     }
 
     fn indexed_file(&self, file: &FileRef) -> Result<&FileHandle, BoxedError> {
+        let version = file
+            .index_version
+            .with_context(|| InvalidRequestSnafu {
+                region_id: self.metadata.region_id,
+                reason: format!("File reference {file:?} has no index version"),
+            })
+            .map_err(BoxedError::new)?;
         self.ssts
             .levels()
             .iter()
@@ -57,11 +64,11 @@ impl MitoIndexSnapshot {
             .find(|handle| {
                 handle.region_id() == file.region_id
                     && handle.meta_ref().exists_index()
-                    && Some(handle.index_id().version) == file.index_version
+                    && handle.index_id().version == version
             })
             .with_context(|| InvalidRequestSnafu {
                 region_id: self.metadata.region_id,
-                reason: format!("Index {file:?} is absent from this snapshot"),
+                reason: format!("Index generation for {file:?} is absent from this snapshot"),
             })
             .map_err(BoxedError::new)
     }
@@ -84,6 +91,7 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
         &self.metadata
     }
 
+    /// Shared SSTs retain their persisted [`crate::sst::file::LEVEL_SHARED`] value.
     fn files(
         &self,
         range: TimestampRange,
@@ -172,15 +180,16 @@ mod tests {
     use store_api::storage::{FileId, RegionId};
 
     use super::*;
-    use crate::sst::file::FileMeta;
+    use crate::sst::file::{FileMeta, IndexType, LEVEL_SHARED};
     use crate::sst::version::SstVersion;
     use crate::test_util::{CreateRequestBuilder, TestEnv, new_noop_file_purger};
 
-    #[tokio::test]
-    async fn test_index_snapshot_file_filters() {
-        let mut env = TestEnv::new().await;
+    async fn snapshot_with_files(
+        env: &mut TestEnv,
+        region_id: RegionId,
+        files: Vec<FileMeta>,
+    ) -> MitoIndexSnapshot {
         let engine = env.create_engine(Default::default()).await;
-        let region_id = RegionId::new(1, 1);
         let request = CreateRequestBuilder::new().build();
         engine
             .handle_request(region_id, RegionRequest::Create(request))
@@ -189,21 +198,79 @@ mod tests {
         let region = engine.get_region(region_id).unwrap();
         let metadata = region.metadata();
         let mut ssts = SstVersion::new(metadata.clone());
-        ssts.add_files(
-            new_noop_file_purger(),
-            [0, 1].into_iter().map(|level| FileMeta {
+        ssts.add_files(new_noop_file_purger(), files.into_iter());
+        MitoIndexSnapshot::new(
+            metadata,
+            ssts.into(),
+            region.access_layer.build_puffin_manager(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_index_snapshot_file_identity() {
+        let mut env = TestEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let creator = RegionId::new(1, 2);
+        let shared = FileMeta {
+            region_id: creator,
+            file_id: FileId::random(),
+            level: LEVEL_SHARED,
+            available_indexes: [IndexType::InvertedIndex].into_iter().collect(),
+            index_version: 7,
+            ..Default::default()
+        };
+        let unindexed = FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let snapshot = snapshot_with_files(&mut env, region_id, vec![shared, unindexed]).await;
+        let all = TimestampRange::min_to_max();
+        assert_eq!(
+            snapshot
+                .files(all, Some(1))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .len(),
+            1
+        );
+        let files = snapshot
+            .files(all, None)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let shared = &files.iter().find(|f| f.level == LEVEL_SHARED).unwrap().file;
+        assert_eq!(shared.region_id, creator);
+        assert_eq!(snapshot.index_file_key(shared).unwrap().handle(), shared);
+        let wrong_creator = FileRef {
+            region_id,
+            ..shared.clone()
+        };
+        assert!(snapshot.index_file_key(&wrong_creator).is_err());
+
+        let unindexed = &files.iter().find(|f| f.level == 0).unwrap().file;
+        assert_eq!(unindexed.index_version, None);
+        let error = snapshot.index_file_key(unindexed).unwrap_err();
+        assert!(
+            error.to_string().contains("has no index version"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_index_snapshot_file_filters() {
+        let mut env = TestEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let files = [0, 1]
+            .into_iter()
+            .map(|level| FileMeta {
                 region_id,
                 file_id: FileId::random(),
                 time_range: (Timestamp::new_second(1), Timestamp::new_second(2)),
                 level,
                 ..Default::default()
-            }),
-        );
-        let snapshot = MitoIndexSnapshot::new(
-            metadata,
-            ssts.into(),
-            region.access_layer.build_puffin_manager(),
-        );
+            })
+            .collect();
+        let snapshot = snapshot_with_files(&mut env, region_id, files).await;
 
         for (start_ms, end_ms, max_level, expected) in [
             (1500, 1500, None, vec![]),

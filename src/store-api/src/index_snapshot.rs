@@ -28,7 +28,9 @@ use crate::storage::FileRef;
 
 /// An SST visible in the snapshot, including SSTs with no index.
 pub struct SnapshotFile {
+    /// Canonical file reference. Its region ID identifies the creator, even for a shared SST.
     pub file: FileRef,
+    /// Persisted level value, including engine-specific levels.
     pub level: u8,
     /// Inclusive minimum and maximum event times.
     pub time_range: (Timestamp, Timestamp),
@@ -49,12 +51,18 @@ pub struct IndexBlobMetadata {
 }
 
 /// A snapshot pins its SSTs and their index generations until dropped.
+///
+/// For index access, use the [`SnapshotFile::file`] returned by [`Self::files`]
+/// with its creator region ID and index version intact. A reference from another
+/// snapshot is valid if this snapshot contains the same file and index generation.
+/// SSTs with no index version can be enumerated but have no index to read.
 #[async_trait]
 pub trait RegionIndexSnapshot: Send + Sync {
     fn metadata(&self) -> &RegionMetadataRef;
 
     /// Lazily enumerates SSTs intersecting the half-open event-time range.
-    /// Both bounds on SST levels and maximum file timestamps are inclusive.
+    /// The maximum file timestamp is inclusive. `None` includes all levels;
+    /// `Some(n)` includes files whose persisted level is at most `n`.
     fn files(
         &self,
         range: TimestampRange,
@@ -65,13 +73,15 @@ pub trait RegionIndexSnapshot: Send + Sync {
     /// Equal keys from different snapshots refer to the same immutable index.
     fn index_file_key(&self, file: &FileRef) -> Result<StorageFileKey<FileRef>, BoxedError>;
 
-    /// Looks up a unique directory entry without reading its payload.
+    /// Looks up a unique directory entry without reading its payload. Returns
+    /// `Ok(None)` when the index exists but has no entry with this key.
     async fn blob_metadata(
         &self,
         file: &FileRef,
         key: &str,
     ) -> Result<Option<IndexBlobMetadata>, BoxedError>;
 
-    /// Reads the decoded payload of a named blob in a pinned index.
+    /// Materializes the entire decoded payload of a named blob in memory.
+    /// For compressed blobs this can exceed [`IndexBlobMetadata::stored_length`].
     async fn read_blob(&self, file: &FileRef, key: &str) -> Result<Bytes, BoxedError>;
 }

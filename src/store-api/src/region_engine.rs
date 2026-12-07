@@ -1550,7 +1550,9 @@ pub trait RegionEngine: Send + Sync {
     /// Name of this engine
     fn name(&self) -> &str;
 
-    /// Captures a local view of the region and its persisted indexes.
+    /// Captures a local view of an open region and its persisted indexes.
+    /// Engines may return [`StatusCode::Unsupported`] for region types they cannot
+    /// snapshot. MetricEngine accepts only registered physical regions.
     fn index_snapshot(
         &self,
         region_id: RegionId,
