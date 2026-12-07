@@ -201,6 +201,21 @@ fn stale_sample_in_any_field_suppresses_without_falling_back() {
 }
 
 #[test]
+fn chunked_selection_checks_only_the_latest_eligible_row() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let samples = Samples::try_from_chunks(vec![
+        Samples::from_float(Float64Array::from(vec![1.0, stale])),
+        Samples::from_float(Float64Array::from(vec![2.0, stale])),
+        Samples::from_float(Float64Array::from(vec![3.0])),
+    ])
+    .unwrap();
+    let fields = SeriesFields::one(samples);
+    let (rows, times) = select(&[0, 1, 2, 10, 20], &fields, 5..=25, 5, 11, 0).unwrap();
+    assert_eq!(rows, [2, 4, 4]);
+    assert_eq!(times, [5, 20, 25]);
+}
+
+#[test]
 fn offset_extreme_timestamps_are_checked_without_large_fixture() {
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![Some(7.0)])));
     assert_eq!(
