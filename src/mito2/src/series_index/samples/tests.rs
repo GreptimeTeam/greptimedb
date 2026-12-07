@@ -2985,21 +2985,45 @@ async fn narthex_write_error_cleans_completed_parts_before_returning() {
     );
 }
 
+#[rstest::rstest]
+#[case::series_blocks(false, false, None, false)]
+#[case::arrow_ipc(true, false, None, false)]
+#[case::arrow_ipc_cached(true, true, None, false)]
+#[case::arrow_ipc_table_cached(true, true, Some(1), false)]
+#[case::arrow_ipc_filtered_cached(true, true, Some(1), true)]
 #[tokio::test]
-async fn narthex_prepared_discovery_empty_projection_skips_payload() {
+async fn narthex_prepared_discovery_empty_projection_skips_payload(
+    #[case] ipc_pages: bool,
+    #[case] cached: bool,
+    #[case] table_id: Option<u32>,
+    #[case] mixed_tables: bool,
+) {
+    use crate::cache::{CacheManager, CacheStrategy};
+
     let store = store();
     let metadata = metadata();
-    let rows = (1..=2)
+    let mut rows = (1..=2)
         .flat_map(|id| (0..10).map(move |time| (1, id, time, 1, 1, Some(1.0f64.to_bits()))))
         .collect::<Vec<_>>();
+    if mixed_tables {
+        rows.push((2, 3, 0, 1, 1, Some(1.0f64.to_bits())));
+    }
     let handle = build(
-        &ColumnarSamplesFormat::default(),
+        &ColumnarSamplesFormat {
+            ipc_pages,
+            ..Default::default()
+        },
         &store,
         metadata.clone(),
         &[batch(&metadata, &rows, false)],
     )
     .await;
-    let (_, framing, _, _) = root_page(&store, &handle).await;
+    let bytes = store
+        .read(&sample_part_path(&handle, 0))
+        .await
+        .unwrap()
+        .to_bytes();
+    let [framing]: [Group; 1] = part_groups(&bytes).try_into().unwrap();
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let store = store.layer(
@@ -3014,39 +3038,77 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload() {
             .build()
             .unwrap(),
     );
-    let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
-        .await
-        .unwrap();
-    let discovered = reader
-        .read(SamplesReadRequest::default())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        20,
-        discovered
-            .iter()
-            .map(|batch| batch.num_rows())
-            .sum::<usize>()
-    );
-    assert!(discovered.iter().all(|batch| batch.num_columns() == 0));
-    assert_eq!(
-        2,
-        discovered
-            .iter()
-            .map(|batch| batch.key())
-            .collect::<BTreeSet<_>>()
-            .len()
-    );
-    let reads = reads.lock().unwrap();
-    assert!(reads.iter().any(|(path, _)| path.ends_with(".samples")));
-    for (path, range) in reads.iter().filter(|(path, _)| path.ends_with(".samples")) {
-        let end = range.offset() + range.size().unwrap();
-        assert!(
-            end <= HEADER_SIZE || range.offset() >= framing.payload_end,
-            "preparation read sample payload: {path} {range:?}"
+    let strategy = if cached {
+        CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        ))
+    } else {
+        CacheStrategy::Disabled
+    };
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    for (attempt, (start, end, expected_rows, clips_time)) in [
+        (None, None, 20, false),
+        (Some(0), Some(10), 20, false),
+        (Some(1), Some(9), 16, true),
+        (Some(1), Some(9), 16, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        reads.lock().unwrap().clear();
+        let discovered = reader
+            .read(SamplesReadRequest {
+                start,
+                end,
+                table_id,
+                ..Default::default()
+            })
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            expected_rows,
+            discovered
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum::<usize>()
         );
+        assert!(discovered.iter().all(|batch| batch.num_columns() == 0));
+        assert_eq!(
+            2,
+            discovered
+                .iter()
+                .map(|batch| batch.key())
+                .collect::<BTreeSet<_>>()
+                .len()
+        );
+        let reads = reads.lock().unwrap();
+        let reached_file = reads.iter().any(|(path, _)| path.ends_with(".samples"));
+        assert_eq!(reached_file, !cached || attempt == 0 || clips_time);
+        let reached_payload = reads.iter().any(|(path, range)| {
+            path.ends_with(".samples")
+                && range.offset() < framing.payload_end
+                && range.offset() + range.size().unwrap() > HEADER_SIZE
+        });
+        assert_eq!(clips_time, reached_payload, "time range {start:?}..{end:?}");
+        if ipc_pages && clips_time {
+            let directory = framing.root.payload;
+            let reached_directory = reads.iter().any(|(path, range)| {
+                path.ends_with(".samples")
+                    && range.offset() == directory.offset
+                    && range.size() == Some(u64::from(directory.stored))
+            });
+            assert_eq!(
+                reached_directory,
+                !cached || (attempt == 2 && !mixed_tables)
+            );
+        }
     }
 }
 

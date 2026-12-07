@@ -551,7 +551,8 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                        let directory_cache = cache.as_ref().map(|cache| (cache, &object));
+                        for batch in decoder.read_group(&reader, group, directory_cache, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
                             yield MergeSamples::Batch(batch);
                         }
                     }
