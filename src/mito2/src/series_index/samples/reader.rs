@@ -1636,7 +1636,7 @@ async fn fetch_ranges(
     let cached = if let Some(reservation) = reservation {
         // Charge aligned I/O to the existing key, block, or read-ahead consumer.
         // The worker keeps this part of the charge if the requesting stream is dropped.
-        if let Some(bytes) = reader.page_fetch_bytes(ranges)
+        if let Some(bytes) = reader.sorted_page_fetch_bytes(ranges)
             && reservation.try_grow(bytes).is_ok()
         {
             let charge = Arc::new(reservation.split(bytes));
