@@ -17079,9 +17079,9 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
     guard.remove_all().await;
 }
 
-/// A write that fails after the documents were parsed must not be acknowledged as
-/// accepted: Elasticsearch clients read `errors` and `items[].create.status`, and would
-/// treat the dropped document as written. See #10471.
+/// A document the write rejects is reported as its own `_bulk` item instead of failing
+/// the whole request, so Elasticsearch clients keep the documents that were stored and
+/// apply their retry policy only to the rejected one. See #10471.
 pub async fn test_elasticsearch_logs_reports_failed_insert(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
     let (app, mut guard) = setup_test_http_app_with_frontend(
@@ -17092,9 +17092,9 @@ pub async fn test_elasticsearch_logs_reports_failed_insert(store_type: StorageTy
 
     let client = TestClient::new(app).await;
 
-    // The first request creates `test` with an Int64 `age` column.
+    // The first request creates `mixed` with an Int64 `age` column.
     let body = r#"
-        {"create":{"_index":"test","_id":"1"}}
+        {"create":{"_index":"mixed","_id":"1"}}
         {"age":30}
     "#;
 
@@ -17112,9 +17112,12 @@ pub async fn test_elasticsearch_logs_reports_failed_insert(store_type: StorageTy
 
     assert_eq!(StatusCode::OK, res.status());
 
-    // A string cannot be written to the Int64 column, so the insert fails.
+    // One document can be written, the next cannot (a string into the Int64 column).
+    // The request is still a `200` with one item per document in request order.
     let body = r#"
-        {"create":{"_index":"test","_id":"2"}}
+        {"create":{"_index":"mixed","_id":"2"}}
+        {"age":31}
+        {"create":{"_index":"mixed","_id":"3"}}
         {"age":"abc"}
     "#;
 
@@ -17130,17 +17133,18 @@ pub async fn test_elasticsearch_logs_reports_failed_insert(store_type: StorageTy
     )
     .await;
 
-    assert_eq!(StatusCode::BAD_REQUEST, res.status());
+    assert_eq!(StatusCode::OK, res.status());
     let content: Value = serde_json::from_str(&res.text().await).unwrap();
     assert_eq!(content["errors"], json!(true));
-    assert_eq!(content["items"][0]["create"]["status"], json!(400));
+    assert_eq!(content["items"][0]["create"]["status"], json!(201));
+    assert_eq!(content["items"][1]["create"]["status"], json!(400));
 
-    // Only the accepted document is stored.
+    // The accepted document is stored and the rejected one is not.
     validate_data(
         "test_elasticsearch_logs_reports_failed_insert",
         &client,
-        "select age from test;",
-        "[[30]]",
+        "select age from mixed;",
+        "[[30],[31]]",
     )
     .await;
 
