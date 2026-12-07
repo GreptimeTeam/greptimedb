@@ -289,8 +289,12 @@ async fn test_narthex_bulk_rejects_oversized_histogram_sample() -> WhateverResul
     Ok(())
 }
 
-#[tokio::test]
-async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> {
+#[test]
+fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> {
+    test_util::block_on_grown_stack(test_narthex_series_index_survives_added_label_body())
+}
+
+async fn test_narthex_series_index_survives_added_label_body() -> WhateverResult<()> {
     let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = reads.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
@@ -452,8 +456,14 @@ async fn test_narthex_build_threshold_counts_uncovered_files_per_window() -> Wha
     Ok(())
 }
 
-#[tokio::test]
-async fn test_narthex_spanning_sample_keeps_window_width_on_reopen() -> WhateverResult<()> {
+#[test]
+fn test_narthex_spanning_sample_keeps_window_width_on_reopen() -> WhateverResult<()> {
+    test_util::block_on_grown_stack(
+        test_narthex_spanning_sample_keeps_window_width_on_reopen_body(),
+    )
+}
+
+async fn test_narthex_spanning_sample_keeps_window_width_on_reopen_body() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
     let config = MitoConfig {
         experimental_enable_series_index: true,
@@ -816,8 +826,12 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
+#[test]
+fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
+    test_util::block_on_grown_stack(test_narthex_merge_existing_series_indexes_body())
+}
+
+async fn test_narthex_merge_existing_series_indexes_body() -> WhateverResult<()> {
     use crate::series_index::columnar::reader::ColumnarReader;
     use crate::series_index::format::SeriesReadRequest;
     use crate::sst::file::WindowSequence;
@@ -1116,8 +1130,12 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()> {
+#[test]
+fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()> {
+    test_util::block_on_grown_stack(test_narthex_incremental_index_after_compaction_body())
+}
+
+async fn test_narthex_incremental_index_after_compaction_body() -> WhateverResult<()> {
     let series_reads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reads = series_reads.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()

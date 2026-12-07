@@ -1470,8 +1470,14 @@ mod tests {
         engine.stop().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn test_automatic_build_stops_before_tied_compacting_sequence() {
+    #[test]
+    fn test_automatic_build_stops_before_tied_compacting_sequence() {
+        crate::test_util::block_on_grown_stack(
+            test_automatic_build_stops_before_tied_compacting_sequence_body(),
+        )
+    }
+
+    async fn test_automatic_build_stops_before_tied_compacting_sequence_body() {
         let mut env = TestEnv::new().await;
         let engine = env
             .create_engine(MitoConfig {

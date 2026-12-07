@@ -8918,6 +8918,7 @@ dependencies = [
  "serde_with",
  "smallvec",
  "snafu 0.8.6",
+ "stacker",
  "store-api",
  "strum 0.27.1",
  "table",
