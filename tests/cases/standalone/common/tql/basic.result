@@ -232,6 +232,19 @@ TQL EVAL (0, 10, 0.5) test;
 | 2.0 | 1970-01-01T00:00:10     | a |
 +-----+-------------------------+---+
 
+-- zero, negative and sub-millisecond steps are rejected
+TQL EVAL (0, 10, 0) test;
+
+Error: 2000(InvalidSyntax), zero or negative query resolution step widths are not accepted. Try a positive integer
+
+TQL EVAL (0, 10, '-1') test;
+
+Error: 2000(InvalidSyntax), zero or negative query resolution step widths are not accepted. Try a positive integer
+
+TQL EVAL (0, 10, '0.0001') test;
+
+Error: 2000(InvalidSyntax), query resolution step width 0.0001 is not supported, it must be at least 1ms
+
 TQL EVAL ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp + '10 seconds'::interval, '1s') test{k="a"};
 
 +-----+---------------------+---+

@@ -47,6 +47,13 @@ TQL EVAL (0, 10, '0.5') test;
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL (0, 10, 0.5) test;
 
+-- zero, negative and sub-millisecond steps are rejected
+TQL EVAL (0, 10, 0) test;
+
+TQL EVAL (0, 10, '-1') test;
+
+TQL EVAL (0, 10, '0.0001') test;
+
 
 TQL EVAL ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp + '10 seconds'::interval, '1s') test{k="a"};
 

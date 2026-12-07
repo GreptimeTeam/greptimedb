@@ -527,4 +527,48 @@ mod test {
         let result = QueryLanguageParser::parse_promql(&promql, &QueryContext::arc()).unwrap();
         assert_eq!(format!("{result:?}"), expected);
     }
+
+    #[test]
+    fn parse_promql_validates_step() {
+        let parse = |step: &str| {
+            let promql = PromQuery {
+                query: "vector(1)".to_string(),
+                start: "0".to_string(),
+                end: "10".to_string(),
+                step: step.to_string(),
+                ..Default::default()
+            };
+            QueryLanguageParser::parse_promql(&promql, &QueryContext::arc())
+        };
+
+        for (step, expected) in [
+            ("1", Duration::from_secs(1)),
+            ("0.5", Duration::from_millis(500)),
+            ("0.001", Duration::from_millis(1)),
+            ("15s", Duration::from_secs(15)),
+        ] {
+            let Ok(QueryStatement::Promql(eval_stmt, _)) = parse(step) else {
+                panic!("step {step} should parse");
+            };
+            assert_eq!(expected, eval_stmt.interval, "{step}");
+        }
+
+        let non_positive = "zero or negative query resolution step widths are not accepted";
+        for (step, error) in [
+            ("0", non_positive),
+            ("-1", non_positive),
+            ("-0.5", non_positive),
+            ("0.0001", "it must be at least 1ms"),
+            ("NaN", "cannot parse \"NaN\" to a valid duration"),
+            ("1e30", "cannot parse \"1e30\" to a valid duration"),
+            ("inf", "cannot parse \"inf\" to a valid duration"),
+            (
+                "2305843009213693952",
+                "cannot parse \"2305843009213693952\" to a valid duration. It overflows int64",
+            ),
+        ] {
+            let error_msg = common_error::ext::ErrorExt::output_msg(&parse(step).unwrap_err());
+            assert!(error_msg.contains(error), "{step}: {error_msg}");
+        }
+    }
 }
