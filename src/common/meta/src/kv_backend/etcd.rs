@@ -116,77 +116,31 @@ impl EtcdStore {
     /// Reads `keys` in a single etcd txn.
     ///
     /// Returns the key-values in the order of `keys`; missing keys are skipped.
+    /// Callers pass at most `max_txn_ops` keys, so `do_multi_txn` issues one txn.
     async fn txn_get(
         &self,
         keys: &[Vec<u8>],
         options: &Option<GetOptions>,
     ) -> Result<Vec<KeyValue>> {
-        let _timer = METRIC_META_TXN_REQUEST
-            .with_label_values(&["etcd", "txn"])
-            .start_timer();
-
         let get_ops = keys
             .iter()
             .map(|key| TxnOp::get(key.clone(), options.clone()))
             .collect::<Vec<_>>();
-        let txn_res = self
-            .kv_client()
-            .txn(Txn::new().and_then(get_ops))
-            .await
-            .context(error::EtcdFailedSnafu)?;
+        let txn_responses = self.do_multi_txn(get_ops).await?;
 
         let mut kvs = Vec::with_capacity(keys.len());
-        for op_res in txn_res.op_responses() {
-            let mut get_res = match op_res {
-                TxnOpResponse::Get(get_res) => get_res,
-                _ => unreachable!(),
-            };
-            kvs.extend(get_res.take_kvs().into_iter().map(KeyValue::from));
+        for txn_res in txn_responses {
+            for op_res in txn_res.op_responses() {
+                let mut get_res = match op_res {
+                    TxnOpResponse::Get(get_res) => get_res,
+                    _ => unreachable!(),
+                };
+                kvs.extend(get_res.take_kvs().into_iter().map(KeyValue::from));
+            }
         }
 
         Ok(kvs)
     }
-}
-
-/// Reads `keys` with `fetch`, splitting a group in half and retrying both halves
-/// when its response exceeds the size limit.
-///
-/// The returned key-values keep the order of `keys`. Errors that are not about
-/// the response size are returned as is, and so is a size error for a single key,
-/// since that value can't be read by splitting further.
-///
-/// Every split makes the group strictly smaller, so for `n` keys there are at
-/// most `2n - 1` calls to `fetch`.
-async fn get_with_split<'a, F, Fut>(keys: &'a [Vec<u8>], fetch: F) -> Result<Vec<KeyValue>>
-where
-    F: Fn(&'a [Vec<u8>]) -> Fut,
-    Fut: Future<Output = Result<Vec<KeyValue>>>,
-{
-    let mut kvs = Vec::with_capacity(keys.len());
-    // Groups still to read, in key order. The front one is read next.
-    let mut pending = VecDeque::from([keys]);
-    while let Some(group) = pending.pop_front() {
-        if group.is_empty() {
-            continue;
-        }
-        match fetch(group).await {
-            Ok(group_kvs) => kvs.extend(group_kvs),
-            Err(err) if group.len() > 1 && err.is_exceeded_size_limit() => {
-                let (left, right) = group.split_at(group.len() / 2);
-                debug!(
-                    "Batch get of {} keys exceeded the response size limit, retrying as {} and {} keys",
-                    group.len(),
-                    left.len(),
-                    right.len()
-                );
-                pending.push_front(right);
-                pending.push_front(left);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    Ok(kvs)
 }
 
 #[async_trait::async_trait]
@@ -589,6 +543,53 @@ pub fn create_etcd_tls_options(tls_config: &TlsOption) -> Result<Option<TlsOptio
     etcd_tls_opts = etcd_tls_opts.with_native_roots();
 
     Ok(Some(etcd_tls_opts))
+}
+
+/// Reads `keys` with `fetch`, splitting a group in half and retrying both halves
+/// when its response exceeds the size limit.
+///
+/// The returned key-values keep the order of `keys`. Errors that are not about
+/// the response size are returned as is, and so is a size error for a single key,
+/// since that value can't be read by splitting further.
+///
+/// Every split makes the group strictly smaller, so for `n` keys there are at
+/// most `2n - 1` calls to `fetch`.
+///
+/// Consistency: a group that fits is read in one txn, so at one revision. Once a
+/// group is split, its halves are separate txns and can observe different
+/// revisions. A batch get was already not one snapshot across `max_txn_ops`
+/// chunks, which run as separate txns; splitting extends that to within a chunk,
+/// and only for a chunk that would otherwise fail with the size error.
+async fn get_with_split<'a, F, Fut>(keys: &'a [Vec<u8>], fetch: F) -> Result<Vec<KeyValue>>
+where
+    F: Fn(&'a [Vec<u8>]) -> Fut,
+    Fut: Future<Output = Result<Vec<KeyValue>>>,
+{
+    let mut kvs = Vec::with_capacity(keys.len());
+    // Groups still to read, in key order. The front one is read next.
+    let mut pending = VecDeque::from([keys]);
+    while let Some(group) = pending.pop_front() {
+        if group.is_empty() {
+            continue;
+        }
+        match fetch(group).await {
+            Ok(group_kvs) => kvs.extend(group_kvs),
+            Err(err) if group.len() > 1 && err.is_exceeded_size_limit() => {
+                let (left, right) = group.split_at(group.len() / 2);
+                debug!(
+                    "Batch get of {} keys exceeded the response size limit, retrying as {} and {} keys",
+                    group.len(),
+                    left.len(),
+                    right.len()
+                );
+                pending.push_front(right);
+                pending.push_front(left);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(kvs)
 }
 
 #[cfg(test)]
