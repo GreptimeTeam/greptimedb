@@ -537,18 +537,11 @@ impl Memtable for BulkMemtable {
             let fragment_size = fragment.estimated_size();
             let charge = Arc::new(self.alloc_tracker.charge(fragment_size));
             // Routes small parts to unordered_part based on row and byte thresholds.
-            if bulk_parts.unordered_part.should_accept(fragment.num_rows())
-                && fragment_size <= self.config.encode_bytes_threshold
-            {
+            let buffered = bulk_parts.unordered_part.should_accept(fragment.num_rows())
+                && fragment_size <= self.config.encode_bytes_threshold;
+            if buffered {
                 bulk_parts.unordered_part.push(fragment);
                 bulk_parts.unordered_charges.push(charge);
-
-                // Compacts unordered_part if the row or byte threshold is exceeded.
-                if bulk_parts.should_compact_unordered_part(self.config.encode_bytes_threshold) {
-                    bulk_parts.seal_unordered(&self.metadata, &self.alloc_tracker)?;
-                } else if bulk_parts.unordered_part.should_coalesce() {
-                    bulk_parts.coalesce_unordered(&self.metadata, &self.alloc_tracker)?;
-                }
             } else {
                 bulk_parts.parts.push(BulkPartWrapper {
                     part: PartToMerge::Bulk {
@@ -564,7 +557,18 @@ impl Memtable for BulkMemtable {
             // This ensure the statistics in `ranges()` are correct. What's more,
             // it guarantees no rows are out of the time range so we don't need to
             // prune rows by time range again in the iterator of the MemtableRange.
+            // Updated before sealing or coalescing, which can fail after the
+            // fragment is installed.
             self.update_stats(local_metrics);
+
+            if buffered {
+                // Compacts unordered_part if the row or byte threshold is exceeded.
+                if bulk_parts.should_compact_unordered_part(self.config.encode_bytes_threshold) {
+                    bulk_parts.seal_unordered(&self.metadata, &self.alloc_tracker)?;
+                } else if bulk_parts.unordered_part.should_coalesce() {
+                    bulk_parts.coalesce_unordered(&self.metadata, &self.alloc_tracker)?;
+                }
+            }
         }
 
         self.schedule_compact();
