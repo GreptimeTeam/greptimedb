@@ -789,11 +789,17 @@ impl MergeScanExec {
                         );
                     }
                 }
+                // The rest of this body runs on the first poll, which may happen after a
+                // later statement reset the shared query context; serialize the flag read
+                // when this stream was created instead.
+                let mut serialized_query_ctx: greptime_proto::v1::QueryContext =
+                    (&region_query_ctx).into();
+                serialized_query_ctx.explain.get_or_insert_default().verbose = explain_verbose;
                 let request = QueryRequest {
                     header: Some(RegionRequestHeader {
                         tracing_context: tracing_context.to_w3c(),
                         dbname: dbname.clone(),
-                        query_context: Some((&region_query_ctx).into()),
+                        query_context: Some(serialized_query_ctx),
                     }),
                     region_id,
                     plan: plan.clone(),
@@ -2151,6 +2157,7 @@ mod tests {
         select_target_calls: AtomicUsize,
         read_preferences: Mutex<Vec<ReadPreference>>,
         do_get_targets: Mutex<Vec<u64>>,
+        serialized_explain_verbose: Mutex<Vec<bool>>,
     }
 
     impl TestRegionQueryHandler {
@@ -2595,6 +2602,14 @@ mod tests {
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
             self.do_get_targets.lock().unwrap().push(target.peer().id);
+            self.serialized_explain_verbose.lock().unwrap().push(
+                request
+                    .header
+                    .as_ref()
+                    .and_then(|header| header.query_context.as_ref())
+                    .and_then(|query_context| query_context.explain.as_ref())
+                    .is_some_and(|explain| explain.verbose),
+            );
             let response = self
                 .responses
                 .get(&request.region_id)
@@ -2695,6 +2710,73 @@ mod tests {
         exec.execute(0, Arc::new(TaskContext::default()))?
             .try_collect()
             .await
+    }
+
+    #[tokio::test]
+    async fn merge_scan_serializes_explain_verbose_captured_at_stream_creation() {
+        let query_ctx = QueryContext::arc();
+        query_ctx.set_explain_verbose(true);
+        let region_one = RegionId::new(1024, 1);
+        let region_two = RegionId::new(1024, 2);
+        let batch = || {
+            record_batch(
+                int64_schema(&["a", "b"]),
+                vec![
+                    Arc::new(Int64Vector::from_slice([11])) as _,
+                    Arc::new(Int64Vector::from_slice([12])) as _,
+                ],
+            )
+        };
+        let handler = Arc::new(TestRegionQueryHandler::new([
+            (region_one, batch()),
+            (region_two, batch()),
+        ]));
+        let session_state = SessionStateBuilder::new().build();
+        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
+        let schema = expected_int64_schema();
+        let verbose_exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "table"),
+            vec![region_one],
+            plan.clone(),
+            &schema,
+            handler.clone(),
+            query_ctx.clone(),
+            1,
+            None,
+            false,
+        )
+        .unwrap();
+        let ordinary_exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "table"),
+            vec![region_two],
+            plan,
+            &schema,
+            handler.clone(),
+            query_ctx.clone(),
+            1,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // A multi-statement request polls every statement's stream only after the whole
+        // statement loop finished, so the next statement's reset lands before this poll.
+        let verbose_stream = verbose_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        query_ctx.set_explain_verbose(false);
+        let ordinary_stream = ordinary_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        verbose_stream.try_collect::<Vec<_>>().await.unwrap();
+        ordinary_stream.try_collect::<Vec<_>>().await.unwrap();
+
+        assert_eq!(
+            vec![true, false],
+            *handler.serialized_explain_verbose.lock().unwrap()
+        );
     }
 
     fn assert_int64_batch(batch: &DfRecordBatch, values: (i64, i64)) {
