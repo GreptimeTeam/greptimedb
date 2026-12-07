@@ -420,8 +420,8 @@ impl SamplesFormatReader for SamplesReader {
             |output| async move {
                 match output {
                     MergeSamples::Batch(batch) => Ok(batch),
-                    MergeSamples::FloatPut { .. } => {
-                        Err(invalid("unexpected typed Put merge output"))
+                    MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
+                        Err(invalid("expected Arrow samples"))
                     }
                 }
             },
@@ -429,6 +429,37 @@ impl SamplesFormatReader for SamplesReader {
     }
 
     fn read_for_merge(
+        &self,
+        request: SamplesReadRequest,
+        allow_float_put: bool,
+    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        self.read_selected::<false>(request, allow_float_put)
+    }
+
+    fn read_series_keys(
+        &self,
+        table_id: Option<u32>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
+        let stream = self.read_selected::<true>(
+            SamplesReadRequest {
+                table_id,
+                memory_pool,
+                ..Default::default()
+            },
+            false,
+        )?;
+        Ok(Box::pin(stream.and_then(|item| async move {
+            match item {
+                MergeSamples::Key(key) => Ok(key),
+                _ => Err(invalid("expected a series discovery key")),
+            }
+        })))
+    }
+}
+
+impl SamplesReader {
+    fn read_selected<const KEYS_ONLY: bool>(
         &self,
         request: SamplesReadRequest,
         allow_float_put: bool,
@@ -574,8 +605,8 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
-                            yield MergeSamples::Batch(batch);
+                        for item in decoder.read_group::<KEYS_ONLY>(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                            yield item;
                         }
                     }
                 }
@@ -694,6 +725,10 @@ impl SamplesFormatReader for SamplesReader {
                             // coarse identifier. Pruned blocks never load one, and every key this
                             // page selects was already fetched in one merged read.
                             let key_id = (block.key.offset, block.key.length);
+                            let same_reference = KEYS_ONLY
+                                && loaded_key.as_ref().is_some_and(|prior| {
+                                    prior.group() == group_id && prior.key() == block.key
+                                });
                             let mut owner = false;
                             if matches(block.bounds(), &request, ids.as_ref()) {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
@@ -748,6 +783,18 @@ impl SamplesFormatReader for SamplesReader {
                                 }
                                 loaded_key = Some(order);
                                 owner = owns(key.bytes(), &request);
+                            }
+                            if KEYS_ONLY {
+                                // Keep the same descriptor validation without reading row payloads.
+                                previous = Some(order);
+                                adjacent = true;
+                                if owner && !same_reference {
+                                    let key = group_keys
+                                        .get(&key_id)
+                                        .ok_or_else(|| invalid("missing sample key"))?;
+                                    yield MergeSamples::Key(key.as_ref().clone());
+                                }
+                                continue;
                             }
                             let batch = if owner {
                                 if block_index >= prefetched.end {

@@ -910,6 +910,7 @@ impl ColumnarPreparedSource {
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
+                            MergeSamples::Key(_) => Err(invalid("unexpected discovery key"))?,
                             MergeSamples::FloatPut { key, block } => {
                                 let ordinal = candidates[range.clone()]
                                     .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))

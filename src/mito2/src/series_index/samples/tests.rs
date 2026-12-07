@@ -1201,6 +1201,53 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
     }
 }
 
+#[rstest::rstest]
+#[case::grouped(false)]
+#[case::ipc(true)]
+#[tokio::test]
+async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        block_rows: 1,
+        ..Default::default()
+    };
+    let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
+    let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
+    let other_table = new_sparse_primary_key(&["host-other", "z"], &meta, 2, 7);
+    let batch = keyed_batch(
+        &meta,
+        &[first.clone(), first, partner.clone(), partner, other_table],
+        &[100, 200, 100, 200, 100],
+        true,
+    );
+    let handle = build(&format, &store, meta.clone(), &[batch]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    for (table_id, expected_count) in [(None, 3), (Some(1), 2), (Some(2), 1), (Some(3), 0)] {
+        let mut expected = reader
+            .read(SamplesReadRequest {
+                table_id,
+                ..Default::default()
+            })
+            .unwrap()
+            .map_ok(|batch| batch.into_key().unwrap())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut direct = reader
+            .read_series_keys(table_id, None)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        expected.dedup();
+        direct.dedup();
+        assert_eq!(direct.len(), expected_count);
+        assert_eq!(direct, expected);
+    }
+}
+
 /// The silent-loss variant: timestamps keep increasing across the collision, so the
 /// old writer accepted it and both series' samples landed under one identity.
 #[tokio::test]

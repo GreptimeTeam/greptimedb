@@ -38,7 +38,7 @@ use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use crate::cache::columnar::ObjectReader;
 use crate::error::{OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
-use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
+use crate::series_index::format::{MergeSamples, SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
 use crate::series_index::samples::reader::reserve_scan;
@@ -346,7 +346,7 @@ pub(super) struct Decoder {
 
 impl Decoder {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn read_group(
+    pub(super) async fn read_group<const KEYS_ONLY: bool>(
         &mut self,
         reader: &ObjectReader,
         group: &Group,
@@ -359,7 +359,7 @@ impl Decoder {
         page_schema: Option<&SchemaRef>,
         metrics: &mut ColumnarReadMetrics,
         reservation: Option<&MemoryReservation>,
-    ) -> Result<Vec<SamplesBatch>> {
+    ) -> Result<Vec<MergeSamples>> {
         let directory_started = Instant::now();
         let reference = &group.root.payload;
         let end = reference.end()?;
@@ -762,6 +762,10 @@ impl Decoder {
                     None => Bytes::copy_from_slice(key),
                 };
                 let key = ExactSeriesKey::from_ipc_directory(run.id, key);
+                if KEYS_ONLY {
+                    output.push(MergeSamples::Key(key));
+                    continue;
+                }
                 let arrays = projection
                     .iter()
                     .map(|&index| match index {
@@ -780,10 +784,10 @@ impl Decoder {
                     &RecordBatchOptions::new().with_row_count(Some(count)),
                 )
                 .map_err(failure)?;
-                output.push(SamplesBatch::Series {
+                output.push(MergeSamples::Batch(SamplesBatch::Series {
                     batch: output_batch,
                     key,
-                });
+                }));
             }
             metrics.add_elapsed("columnar_ipc_key_and_batch", output_started.elapsed());
         }
@@ -823,9 +827,9 @@ impl Decoder {
                 .ok_or_else(|| invalid("missing IPC page schema"))?
                 .clone();
             *metrics.counts.entry("ipc_flat_batches").or_default() += 1;
-            output.push(SamplesBatch::Page(
+            output.push(MergeSamples::Batch(SamplesBatch::Page(
                 RecordBatch::try_new(schema, columns).map_err(failure)?,
-            ));
+            )));
             metrics.add_elapsed("columnar_ipc_key_and_batch", started.elapsed());
         }
         Ok(output)
