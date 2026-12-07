@@ -495,7 +495,7 @@ impl SamplesFormatReader for SamplesReader {
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
-                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object.clone()),
                             |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
