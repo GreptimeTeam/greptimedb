@@ -384,10 +384,11 @@ impl FloatMerger {
                 .map_err(crate::grid_series::external)?
             && values.len() == row.time.len()
             && values.null_count() == 0
-            && row
-                .time
-                .runs()
-                .all(|run| run.position.saturating_add(run.len) <= grid_len)
+            && row.time.runs().all(|run| {
+                run.position
+                    .checked_add(run.len)
+                    .is_some_and(|end| end <= grid_len)
+            })
         {
             return self.merge_dense_extrema(row, values.values(), &mut budget);
         }
