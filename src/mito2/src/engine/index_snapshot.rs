@@ -91,7 +91,6 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
         &self.metadata
     }
 
-    /// Shared SSTs retain their persisted [`crate::sst::file::LEVEL_SHARED`] value.
     fn files(
         &self,
         range: TimestampRange,
@@ -183,7 +182,7 @@ mod tests {
     use store_api::storage::{FileId, RegionId};
 
     use super::*;
-    use crate::sst::file::{FileMeta, IndexType, LEVEL_SHARED};
+    use crate::sst::file::{FileMeta, IndexType};
     use crate::sst::version::SstVersion;
     use crate::test_util::{CreateRequestBuilder, TestEnv, new_noop_file_purger};
 
@@ -256,7 +255,7 @@ mod tests {
         let shared = FileMeta {
             region_id: creator,
             file_id: FileId::random(),
-            level: LEVEL_SHARED,
+            level: 1,
             available_indexes: [IndexType::InvertedIndex].into_iter().collect(),
             index_version: 7,
             ..Default::default()
@@ -270,7 +269,7 @@ mod tests {
         let all = TimestampRange::min_to_max();
         assert_eq!(
             snapshot
-                .files(all, Some(1))
+                .files(all, Some(0))
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
                 .len(),
@@ -280,7 +279,7 @@ mod tests {
             .files(all, None)
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let shared = &files.iter().find(|f| f.level == LEVEL_SHARED).unwrap().file;
+        let shared = &files.iter().find(|f| f.level == 1).unwrap().file;
         assert_eq!(shared.region_id, creator);
         assert_eq!(snapshot.index_file_key(shared).unwrap().handle(), shared);
         let wrong_creator = FileRef {
