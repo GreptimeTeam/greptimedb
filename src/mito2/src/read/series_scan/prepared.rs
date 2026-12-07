@@ -39,8 +39,8 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::{Value, ValueRef};
-use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
 use store_api::metric_engine_consts::{
@@ -1036,14 +1036,12 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         let direct = self.direct_raw_output();
         let mut output = self.read_output(range, direct).map_err(BoxedError::new)?;
         let stream = if direct {
-            let chunks = output
-                .and_then(|item| async move {
-                    match item {
-                        PreparedOutput::Raw(chunk) => Ok(chunk),
-                        PreparedOutput::Flat(_) => Err(invalid("expected prepared raw output")),
-                    }
-                })
-                .map_err(BoxedError::new);
+            let chunks = output.map(|item| match item.map_err(BoxedError::new)? {
+                PreparedOutput::Raw(chunk) => Ok(chunk),
+                PreparedOutput::Flat(_) => {
+                    Err(BoxedError::new(invalid("expected prepared raw output")))
+                }
+            });
             raw::from_stream(
                 self.raw.schema.clone(),
                 self.labels.clone(),
@@ -1080,7 +1078,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             // The resolver can outlive the exhausted sample stream.
             let _reservation = &reservation;
             let ordinal = candidates
-                .binary_search_by(|candidate| candidate.key.bytes().cmp(key.as_slice()))
+                .binary_search_by(|candidate| candidate.key.bytes().cmp(key))
                 .map_err(|_| BoxedError::new(invalid("unknown merged series identity")))?;
             Ok((
                 candidates[ordinal].key.buffer(),
