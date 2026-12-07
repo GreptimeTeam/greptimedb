@@ -368,7 +368,6 @@ impl DataType for JsonType {
     fn create_mutable_vector(&self, capacity: usize) -> Box<dyn MutableVector> {
         match &self.format {
             JsonFormat::Jsonb => Box::new(BinaryVectorBuilder::with_capacity(capacity)),
-            // TODO(LFC): Carry JsonSettings in JsonFormat::Json2 and use with_settings here.
             JsonFormat::Json2(x) => Box::new(JsonVectorBuilder::new(x.as_ref().clone(), capacity)),
         }
     }
@@ -439,6 +438,21 @@ mod tests {
     fn test_parse_json_rejects_extended_syntax() {
         for input in ["+1", "01", ".5", "[1,,2]", "{'a':1}"] {
             assert!(parse_string_to_jsonb(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_parse_json_rejects_integers_out_of_range() {
+        for input in [
+            "18446744073709551616",
+            "-9223372036854775809",
+            r#"{"n": 123456789012345678901234567890}"#,
+        ] {
+            assert!(parse_string_to_jsonb(input).is_err(), "{input}");
+        }
+        for input in ["18446744073709551615", "-9223372036854775808"] {
+            let jsonb = parse_string_to_jsonb(input).unwrap();
+            assert_eq!(jsonb_to_string(&jsonb).unwrap(), input);
         }
     }
 

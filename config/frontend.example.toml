@@ -90,6 +90,23 @@ enable_api_server = false
 ## Defaults to `127.0.0.1:4006`.
 api_server_addr = "127.0.0.1:4006"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+## Both http.addr and the optional http.api_server_addr use these settings.
+## Use HTTPS for /health and /metrics on the main listener when TLS is required.
+## The --tls-* CLI flags do not configure HTTP TLS.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
+
 ## The gRPC server options.
 [grpc]
 ## The address to bind the gRPC server.
@@ -180,8 +197,6 @@ watch = false
 enable = true
 ## The addr to bind the MySQL server.
 addr = "127.0.0.1:4002"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
@@ -216,11 +231,14 @@ watch = false
 enable = true
 ## The addr to bind the PostgresSQL server.
 addr = "127.0.0.1:4003"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
+## Maximum size of a table-less `COPY ... FROM STDIN` payload: the influxdb line protocol, OTLP and Prometheus Remote Write formats, which buffer the whole payload until the copy completes, like an HTTP request body.
+## Table-bound formats (csv, jsonl, arrow) stream and are not bound by it.
+## The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.
+## Set to 0 to disable the limit; nonzero sizes must be at least one byte.
+max_copy_in_payload = "64MB"
 
 ## PostgresSQL server TLS options, see `mysql.tls` section.
 [postgres.tls]
@@ -338,7 +356,7 @@ with_metric_engine = true
 ## Available options:
 ## - strict: deny invalid UTF-8 strings (default).
 ## - lossy: allow invalid UTF-8 strings, replace invalid characters with REPLACEMENT_CHARACTER(U+FFFD).
-## - unchecked: do not valid strings.
+## - unchecked: same as `lossy`. Kept for compatibility.
 prom_validation_mode = "strict"
 
 
@@ -377,6 +395,9 @@ metadata_cache_tti = "5m"
 ## query.experimental_native_promql option overrides it, in that order.
 ## Default: false
 #+ experimental_native_promql = false
+## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
+experimental_enable_factorized_join_agg = false
+
 ## Parallelism of the query engine.
 ## Default to 0, which means the number of CPU cores.
 parallelism = 0
@@ -416,6 +437,23 @@ memory_pool_size = "50%"
 ## Ignored unless mode is "custom".
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
+
+## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
+## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
+## external table scans. Unset or empty means no restriction.
+## Entries: `host`, `host:port`, `*.domain` (subdomains only), `*.domain:port`, or `[::1]:9000`.
+## An entry without a port matches any port.
+## Every request is checked, including credential requests, and redirects aren't followed.
+## GCS service account keys also need `oauth2.googleapis.com`; OSS needs `*.oss-<region>.aliyuncs.com`.
+## Credentials from instance metadata are unavailable while the list is set.
+## Don't list metadata services, such as `169.254.169.254`, or internal services: request paths
+## aren't restricted.
+## @toml2docs:none-default
+#+ remote_allowed_hosts = ["minio.internal:9000"]
+## Whether object storage in SQL statements may use the server's own credentials (environment
+## variables, credential files, or instance metadata) when no credentials are given. When false,
+## statements must provide credentials or use OSS `allow_anonymous`.
+allow_server_credentials = true
 
 ## Retry retryable distributed write failures.
 ## Backoff grows exponentially, with jitter to spread concurrent retries.
@@ -555,3 +593,26 @@ ttl = "90d"
 ## Set to an empty array to disable event recording.
 ## @toml2docs:none-default="All"
 #+ event_types = ["admin_function"]
+
+## The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
+[promql_rollup_cache]
+## Whether range queries may be served from the cache.
+enable = false
+## The total memory budget for cached chunks and their annotations.
+## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
+## Uses 32MiB if memory detection is unavailable.
+## @toml2docs:none-default="Auto"
+#+ max_bytes = "256MiB"
+## The target chunk duration. It is global while the step belongs to the query, so planning
+## aligns it down to a whole number of the query's steps, floored at 20 steps: any step is
+## cacheable, the chunk of one step is one fixed length, and a coarse step is never cut into
+## one-point chunks.
+chunk = "5m"
+## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
+## Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends.
+tail = "5m"
+## How long a cached chunk is served, counted from the read that produced it. Nothing probes
+## the source, so this age is the cache's whole freshness rule: a write reaches a served chunk
+## within it, and a late write can stay invisible for that long.
+## Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be.
+ttl = "30m"

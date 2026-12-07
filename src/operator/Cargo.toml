@@ -43,6 +43,7 @@ common-macro.workspace = true
 common-meta.workspace = true
 common-query.workspace = true
 common-recordbatch.workspace = true
+common-relational.workspace = true
 common-runtime.workspace = true
 common-sql.workspace = true
 common-stat.workspace = true
@@ -65,6 +66,7 @@ meter-core.workspace = true
 meter-macros.workspace = true
 mito-codec.workspace = true
 moka = { workspace = true, features = ["future"] }
+mysql_async.workspace = true
 object-store.workspace = true
 partition.workspace = true
 percent-encoding.workspace = true

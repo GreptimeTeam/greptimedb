@@ -141,6 +141,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
 | logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
 | logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan after rewrite_set_comparison_| SAME TEXT AS ABOVE_|
 | logical_plan after optimize_unions_| SAME TEXT AS ABOVE_|
 | logical_plan after unions_to_filter_| SAME TEXT AS ABOVE_|
@@ -170,6 +171,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
 | logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
 | logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan_| MergeScan [is_placeholder=false, remote_input=[_|
 |_| PromInstantManipulate: range=[0..10000], lookback=[300000], interval=[5000], time index=[j]_|
 |_|_PromSeriesDivide: tags=["k"]_|
@@ -187,6 +189,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
@@ -214,6 +217,8 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after WindowedSortRule_| SAME TEXT AS ABOVE_|
 | physical_plan after MatchesConstantTerm_| SAME TEXT AS ABOVE_|
 | physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
+| physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
+| physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
@@ -303,6 +308,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 | logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
 | logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
 | logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan after rewrite_set_comparison_| SAME TEXT AS ABOVE_|
 | logical_plan after optimize_unions_| SAME TEXT AS ABOVE_|
 | logical_plan after unions_to_filter_| SAME TEXT AS ABOVE_|
@@ -332,6 +338,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 | logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
 | logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
 | logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan_| MergeScan [is_placeholder=false, remote_input=[_|
 |_| Projection: test.i AS series, test.k, test.j_|
 |_|_PromInstantManipulate: range=[0..10000], lookback=[300000], interval=[5000], time index=[j]_|
@@ -350,6 +357,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
@@ -377,6 +385,8 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 | physical_plan after WindowedSortRule_| SAME TEXT AS ABOVE_|
 | physical_plan after MatchesConstantTerm_| SAME TEXT AS ABOVE_|
 | physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
+| physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
+| physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
@@ -496,6 +506,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
 | logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
 | logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan after rewrite_set_comparison_| SAME TEXT AS ABOVE_|
 | logical_plan after optimize_unions_| SAME TEXT AS ABOVE_|
 | logical_plan after unions_to_filter_| SAME TEXT AS ABOVE_|
@@ -525,6 +536,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | logical_plan after merge_scan_projection_| SAME TEXT AS ABOVE_|
 | logical_plan after ScanHintRule_| SAME TEXT AS ABOVE_|
 | logical_plan after JsonTypeConcretizeRule_| SAME TEXT AS ABOVE_|
+| logical_plan after factorized_join_agg_rewrite_| SAME TEXT AS ABOVE_|
 | logical_plan_| MergeScan [is_placeholder=false, remote_input=[_|
 |_| PromInstantManipulate: range=[0..10000], lookback=[300000], interval=[5000], time index=[j]_|
 |_|_PromSeriesDivide: tags=["k"]_|
@@ -543,6 +555,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
@@ -570,6 +583,8 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after WindowedSortRule_| SAME TEXT AS ABOVE_|
 | physical_plan after MatchesConstantTerm_| SAME TEXT AS ABOVE_|
 | physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
+| physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
+| physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|

@@ -25,9 +25,9 @@ use api::v1::region::bulk_insert_request::Body;
 use api::v1::region::{
     AlterRequest, AlterRequests, BuildIndexRequest, BulkInsertRequest, CancelCompactionRequest,
     CleanUpRequest as PbCleanUpRequest, CloseRequest, CompactRequest, CreateRequest,
-    CreateRequests, DeleteRequests, DropRequest, DropRequests, FlushRequest, InsertRequests,
-    OpenRequest, TruncateRequest, alter_request, build_index_request, compact_request,
-    region_request, truncate_request,
+    CreateRequests, DeleteRequests, DiscardPendingTailsRequest, DropRequest, DropRequests,
+    FlushRequest, InsertRequests, OpenRequest, TruncateRequest, alter_request, build_index_request,
+    compact_request, region_request, truncate_request,
 };
 use api::v1::{
     self, Analyzer, ArrowIpc, FulltextBackend as PbFulltextBackend, Option as PbOption, Rows,
@@ -162,6 +162,7 @@ pub enum RegionRequest {
     Flush(RegionFlushRequest),
     Compact(RegionCompactRequest),
     CancelCompaction(RegionCancelCompactionRequest),
+    DiscardPendingTails(RegionDiscardPendingTailsRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
     Catchup(RegionCatchupRequest),
@@ -186,6 +187,9 @@ impl RegionRequest {
             region_request::Body::Flush(flush) => make_region_flush(flush),
             region_request::Body::Compact(compact) => make_region_compact(compact),
             region_request::Body::CancelCompaction(cancel) => make_region_cancel_compaction(cancel),
+            region_request::Body::DiscardPendingTails(discard) => {
+                make_region_discard_pending_tails(discard)
+            }
             region_request::Body::BuildIndex(index) => make_region_build_index(index),
             region_request::Body::Truncate(truncate) => make_region_truncate(truncate),
             region_request::Body::Creates(creates) => make_region_creates(creates),
@@ -465,6 +469,17 @@ fn make_region_cancel_compaction(
         region_id,
         RegionRequest::CancelCompaction(RegionCancelCompactionRequest {
             task_id: cancel.task_id,
+        }),
+    )])
+}
+
+fn make_region_discard_pending_tails(
+    discard: DiscardPendingTailsRequest,
+) -> Result<Vec<(RegionId, RegionRequest)>> {
+    Ok(vec![(
+        discard.region_id.into(),
+        RegionRequest::DiscardPendingTails(RegionDiscardPendingTailsRequest {
+            node_id: discard.datanode_id,
         }),
     )])
 }
@@ -765,6 +780,12 @@ impl RegionCleanUpRequest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegionCloseRequest {
     /// Whether to flush the region before closing it.
+    ///
+    /// When set and the engine cannot flush the region's unflushed data in its
+    /// current state, the request fails with a retryable error and the region
+    /// is not removed, so a retry of the close reaches it. An engine may
+    /// instead close the region without the flush when no retry could perform
+    /// it, and logs that it waived the flush.
     pub flush_on_close: bool,
 }
 
@@ -1933,7 +1954,12 @@ pub enum RegionFlushReason {
     RemoteWalPrune,
     /// Flush region before closing region.
     Closing,
-    /// Flush region before downgrading region.
+    /// Flush region before downgrading region. The engine may skip the whole flush when the
+    /// region's next leader recovers the memtable's rows from this node's WAL (a handover from the
+    /// durable last entry the downgrade reports; a takeover only the entries already stored);
+    /// otherwise it flushes the whole memtable. Sent to a region already set to
+    /// DowngradingLeader; an engine may answer RegionBusy for a region in another state, such as
+    /// a staging region with unflushed rows.
     Downgrading,
 }
 
@@ -1947,6 +1973,15 @@ pub struct RegionFlushRequest {
 #[derive(Debug)]
 pub struct RegionCancelCompactionRequest {
     pub task_id: String,
+}
+
+/// Discards the region's pending WAL tails, the WAL ranges it still has to recover, that
+/// datanode `node_id` wrote, without replaying them. Returns the number of discarded tails; a
+/// region without such tails returns 0 and changes nothing.
+#[derive(Debug)]
+pub struct RegionDiscardPendingTailsRequest {
+    /// The datanode that wrote the tails.
+    pub node_id: u64,
 }
 
 #[derive(Debug)]
@@ -1977,9 +2012,6 @@ pub struct RegionBuildIndexRequest {
 #[derive(Debug)]
 pub enum RegionTruncateRequest {
     /// Truncate all data in the region.
-    ///
-    /// Mito2 also retires this region's shared SST references. Other regions and
-    /// existing readers may still retain the physical objects.
     All,
     /// Discard all unflushed data while preserving persisted SST files.
     ///
@@ -1991,8 +2023,7 @@ pub enum RegionTruncateRequest {
     /// WAL is obsoleted last. Retrying is safe: a request against a region with nothing
     /// left to discard only re-attempts the WAL obsoletion.
     Unflushed,
-    /// Retires fully contained SST references, including shared SSTs in Mito2.
-    /// Physical reclamation still waits for other references and readers.
+    /// Retires fully contained SST references.
     ByTimeRanges {
         /// Time ranges to truncate. Both bound are inclusive.
         /// only files that are fully contained in the time range will be truncated.
@@ -2004,7 +2035,8 @@ pub enum RegionTruncateRequest {
 /// Catchup region request.
 ///
 /// Makes a readonly region to catch up to leader region changes.
-/// There is no effect if it operating on a leader region.
+/// There is no effect if it operating on a leader region, unless the engine reports that the
+/// region is not a [confirmed leader](crate::region_engine::RegionEngine::is_confirmed_leader).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RegionCatchupRequest {
     /// Sets it to writable if it's available after it has caught up with all changes.
@@ -2018,6 +2050,15 @@ pub struct RegionCatchupRequest {
     pub metadata_entry_id: Option<entry::Id>,
     /// Replay checkpoint.
     pub checkpoint: Option<ReplayCheckpoint>,
+    /// Id of the datanode that led the region before: the one that reported `entry_id`, or,
+    /// without `entry_id`, the one a takeover takes the region over from.
+    pub source_node_id: Option<u64>,
+    /// The candidate lease id of the migration's registration of this region, which a takeover
+    /// waits for before it commits: a catchup with `set_writable`, `source_node_id` and no
+    /// `entry_id`, of a region whose manifest is published conditionally. Only a catchup with the
+    /// id of the catchup that promoted a region awaiting its Leader lease repeats it; a catchup
+    /// without an id never does.
+    pub candidate_lease_id: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2116,6 +2157,7 @@ impl fmt::Display for RegionRequest {
             RegionRequest::Flush(_) => write!(f, "Flush"),
             RegionRequest::Compact(_) => write!(f, "Compact"),
             RegionRequest::CancelCompaction(_) => write!(f, "CancelCompaction"),
+            RegionRequest::DiscardPendingTails(_) => write!(f, "DiscardPendingTails"),
             RegionRequest::BuildIndex(_) => write!(f, "BuildIndex"),
             RegionRequest::Truncate(_) => write!(f, "Truncate"),
             RegionRequest::Catchup(_) => write!(f, "Catchup"),
@@ -2168,6 +2210,25 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_discard_pending_tails_request_wire() {
+        use api::v1::region::RegionRequest as PbRegionRequest;
+        use prost::Message;
+
+        let bytes = include_bytes!(
+            "../../../tests/compatibility/wire/discard_pending_tails/discard_pending_tails.pb"
+        );
+        let request = PbRegionRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(request.encode_to_vec(), bytes);
+        let mut requests = RegionRequest::try_from_request_body(request.body.unwrap()).unwrap();
+        let (region_id, request) = requests.remove(0);
+        assert_eq!(RegionId::new(1024, 1), region_id);
+        let RegionRequest::DiscardPendingTails(request) = request else {
+            panic!("expected a pending tails discard, got {request:?}")
+        };
+        assert_eq!(7, request.node_id);
     }
 
     #[test]

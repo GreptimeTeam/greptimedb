@@ -386,6 +386,40 @@ impl SortField {
     }
 }
 
+/// Encodes an optional string the same way as serializing it with memcomparable.
+///
+/// Each 8-byte group is padded with zeros and followed by a byte holding the
+/// group length, or 9 if more groups follow. Writing whole groups avoids a
+/// variable-length copy per group.
+fn encode_string(string: Option<&str>, buffer: &mut Vec<u8>) {
+    let Some(string) = string else {
+        buffer.push(0);
+        return;
+    };
+    let bytes = string.as_bytes();
+    if bytes.is_empty() {
+        buffer.extend_from_slice(&[1, 0]);
+        return;
+    }
+    let (full, rest) = bytes.as_chunks::<8>();
+    buffer.reserve(2 + bytes.len().div_ceil(8) * 9);
+    buffer.extend_from_slice(&[1, 1]);
+    for (index, chunk) in full.iter().enumerate() {
+        let mut group = [9; 9];
+        group[..8].copy_from_slice(chunk);
+        if rest.is_empty() && index + 1 == full.len() {
+            group[8] = 8;
+        }
+        buffer.extend_from_slice(&group);
+    }
+    if !rest.is_empty() {
+        let mut group = [0; 9];
+        group[..rest.len()].copy_from_slice(rest);
+        group[8] = rest.len() as u8;
+        buffer.extend_from_slice(&group);
+    }
+}
+
 /// The Option marker has already been checked by SortField.
 fn encoded_binary_len(bytes: &[u8]) -> memcomparable::Result<usize> {
     let mut current = 1;
@@ -440,9 +474,15 @@ impl DensePrimaryKeyCodec {
     where
         I: Iterator<Item = ValueRef<'a>>,
     {
-        let mut serializer = Serializer::new(buffer);
         for (idx, value) in row.enumerate() {
-            self.field_at(idx).serialize(&mut serializer, &value)?;
+            let field = self.field_at(idx);
+            if field.encode_data_type().is_string()
+                && let Ok(string) = value.try_into_string()
+            {
+                encode_string(string, buffer);
+                continue;
+            }
+            field.serialize(&mut Serializer::new(&mut *buffer), &value)?;
         }
         Ok(())
     }
@@ -1324,5 +1364,31 @@ mod tests {
                 Value::String("dict_value".into()),
             ],
         );
+    }
+
+    #[test]
+    fn test_encode_dense_matches_serializer() {
+        let field = SortField::new(ConcreteDataType::string_datatype());
+        let codec = DensePrimaryKeyCodec::with_fields(vec![(0, field.clone())]);
+        let mut values = vec![Value::Null];
+        for len in 0..=33 {
+            values.push(Value::String(
+                (0..len)
+                    .map(|i| char::from(b'a' + (i % 26) as u8))
+                    .collect::<String>()
+                    .into(),
+            ));
+        }
+        for value in values {
+            let mut expected = Vec::new();
+            field
+                .serialize(&mut Serializer::new(&mut expected), &value.as_value_ref())
+                .unwrap();
+            let mut encoded = Vec::new();
+            codec
+                .encode_dense(std::iter::once(value.as_value_ref()), &mut encoded)
+                .unwrap();
+            assert_eq!(expected, encoded, "{value:?}");
+        }
     }
 }

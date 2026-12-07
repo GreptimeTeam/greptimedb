@@ -33,7 +33,7 @@ fn region_manifest_path(region_dir: &str) -> String {
     format!("{region_dir}manifest/_relational_manifest")
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RelationalRegionManifest {
     pub region_id: RegionId,
     pub column_metadatas: Vec<ColumnMetadata>,
@@ -191,5 +191,26 @@ mod tests {
         assert_eq!(metadata.column_metadatas[0].column_id, 0);
         assert_eq!(metadata.column_metadatas[1].column_id, 1);
         assert_eq!(metadata.column_metadatas[2].column_id, 2);
+    }
+
+    #[test]
+    fn test_old_manifest_with_columns_field() {
+        // A manifest written before the synthetic-column tag existed carries a
+        // `columns` field; it must still decode (serde ignores the unknown field).
+        let old_json =
+            r#"{"connection":"mysql://user:pw@host/db","remote_table":"t","columns":["a","b"]}"#;
+        let options = std::collections::HashMap::from([(
+            table::requests::RELATIONAL_META_KEY.to_string(),
+            old_json.to_string(),
+        )]);
+        let manifest = RelationalRegionManifest {
+            region_id: RegionId::new(3, 0),
+            column_metadatas: new_test_column_metadata(),
+            primary_key: vec![1],
+            options,
+        };
+        let options = manifest.relational_options().unwrap();
+        assert_eq!(options.connection, "mysql://user:pw@host/db");
+        assert_eq!(options.remote_table, "t");
     }
 }

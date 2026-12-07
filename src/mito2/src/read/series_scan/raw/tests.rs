@@ -31,8 +31,8 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ColumnarValue, Operator};
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, Int64Array, StructArray, TimestampMillisecondArray, UInt8Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, Int64Array, StructArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -52,7 +52,7 @@ use crate::error::{Error, InvalidRecordBatchSnafu, Result};
 use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::{FlatSeriesBatch, SeriesBatch};
 use crate::read::stream::{ScanBatch, ScanBatchStream};
-use crate::sst::parquet::flat_format::wrap_pk_binary_to_dict;
+use crate::sst::parquet::flat_format::{time_index_column_index, wrap_pk_binary_to_dict};
 use crate::sst::parquet::format::PrimaryKeyArray;
 
 fn metrics() -> PartitionMetrics {
@@ -125,6 +125,56 @@ fn dictionary_batch(keys: &[&[u8]], times: &[i64], values: &[Option<i64>]) -> Re
             .collect::<Vec<_>>(),
     ));
     wrap_pk_binary_to_dict(binary, &schema).unwrap()
+}
+
+/// The same record with a nanosecond time index, as a nanosecond table's scan produces.
+fn nanosecond_dictionary_batch(
+    keys: &[&[u8]],
+    times: &[i64],
+    values: &[Option<i64>],
+) -> RecordBatch {
+    let millisecond = dictionary_batch(keys, times, values);
+    let schema = Arc::new(Schema::new(
+        millisecond
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| match field.data_type() {
+                DataType::Timestamp(TimeUnit::Millisecond, _) => Field::new(
+                    field.name(),
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    field.is_nullable(),
+                ),
+                _ => field.as_ref().clone(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let mut columns = millisecond.columns().to_vec();
+    columns[time_index_column_index(millisecond.num_columns())] =
+        Arc::new(TimestampNanosecondArray::from(times.to_vec()));
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// The `(timestamp tick, value)` pairs of a record, in row order.
+fn tick_rows(record: &RecordBatch) -> Vec<(i64, Option<i64>)> {
+    let values = record
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let timestamps = record
+        .column(time_index_column_index(record.num_columns()))
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    (0..record.num_rows())
+        .map(|row| {
+            (
+                timestamps.value(row),
+                values.is_valid(row).then(|| values.value(row)),
+            )
+        })
+        .collect()
 }
 
 fn histogram_input() -> (RecordBatch, Vec<NativeHistogram>) {
@@ -252,6 +302,21 @@ fn convert_with_source(
         metrics(),
         vec![],
         ordering,
+        false,
+    )
+}
+
+/// A stream over an append-mode region's rows, which keeps one row per write.
+fn convert_append(inner: ScanBatchStream, schema: Arc<SeriesSchema>) -> SendableRawSeriesStream {
+    make_stream(
+        inner,
+        schema,
+        primary_key_source(metadata()),
+        vec![(0, ConcreteDataType::int64_datatype())],
+        metrics(),
+        vec![],
+        SeriesOrdering::KeyThenTime,
+        true,
     )
 }
 
@@ -308,6 +373,7 @@ fn convert_with_predicate_ordering(
         metrics(),
         vec![predicate],
         ordering,
+        false,
     )
 }
 
@@ -600,6 +666,7 @@ async fn typed_predicate_filters_before_numeric_samples_are_cast() {
         metrics(),
         vec![predicate],
         SeriesOrdering::Contiguous,
+        false,
     );
     let chunk = output.next().await.unwrap().unwrap();
     assert!(chunk.is_last);
@@ -630,6 +697,7 @@ async fn predicate_error_is_terminal() {
         metrics(),
         vec![predicate],
         SeriesOrdering::Contiguous,
+        false,
     );
     assert!(output.next().await.unwrap().is_err());
     assert!(output.next().await.is_none());
@@ -681,6 +749,113 @@ async fn upstream_error_is_terminal_after_yielded_prefix_without_flushing_pendin
     };
     assert_eq!(reason, "upstream injected failure");
     assert!(output.next().await.is_none());
+}
+
+/// A repeated `(key, timestamp)` answers as the row written last, in and across a record.
+#[tokio::test]
+async fn append_mode_collapses_repeated_timestamps_to_the_newest_row() {
+    let mut output = convert_append(
+        input(vec![
+            Ok(ScanBatch::RecordBatch(dictionary_batch(
+                // Two rows for timestamp 2: the newest write comes first, so 22 is the sample.
+                &[b"a", b"a", b"a", b"b"],
+                &[1, 2, 2, 1],
+                &[Some(11), Some(22), Some(33), Some(44)],
+            ))),
+            Ok(ScanBatch::RecordBatch(dictionary_batch(
+                // A tie split over two records, and a repeated tie inside the second one.
+                &[b"b", b"c", b"c", b"c"],
+                &[1, 5, 5, 6],
+                &[Some(55), Some(66), Some(77), Some(88)],
+            ))),
+        ]),
+        schema(),
+    );
+    let first = output.next().await.unwrap().unwrap();
+    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.time.len(), 2);
+    assert_eq!(first.time.timestamp(0), Some(1));
+    assert_eq!(first.time.timestamp(1), Some(2));
+    assert_eq!(values(&first), vec![Some(11.0), Some(22.0)]);
+    // A series ends where the next one starts, so this chunk closes it.
+    assert!(first.is_last);
+
+    let second = output.next().await.unwrap().unwrap();
+    assert_eq!(second.primary_key.as_slice(), b"b");
+    assert_eq!(second.time.len(), 1);
+    assert_eq!(second.time.timestamp(0), Some(1));
+    assert_eq!(values(&second), vec![Some(44.0)]);
+    assert!(second.is_last);
+
+    let third = output.next().await.unwrap().unwrap();
+    assert_eq!(third.primary_key.as_slice(), b"c");
+    assert_eq!(third.time.len(), 2);
+    assert_eq!(third.time.timestamp(0), Some(5));
+    assert_eq!(third.time.timestamp(1), Some(6));
+    assert_eq!(values(&third), vec![Some(66.0), Some(88.0)]);
+    assert!(third.is_last);
+    assert!(output.next().await.is_none());
+}
+
+/// A nanosecond time index collapses an exact repeat of a stored tick and keeps every other tick.
+///
+/// The raw series path serves millisecond tables only today: the region preflight rejects another
+/// time index before a record reaches the collapse. The comparison is written against the stored
+/// ticks, so a nanosecond table collapsing here keeps the samples a coarser comparison would fuse.
+#[test]
+fn append_mode_collapses_repeated_nanosecond_ticks_to_the_newest_row() {
+    let mut last_kept = None;
+    let collapsed = super::collapse_repeated_samples(
+        nanosecond_dictionary_batch(
+            // Two rows for tick 1000: the newest write comes first, so 11 is the sample.
+            &[b"a", b"a", b"a"],
+            &[1_000, 1_000, 2_000],
+            &[Some(11), Some(22), Some(33)],
+        ),
+        &mut last_kept,
+    )
+    .unwrap();
+    assert_eq!(
+        tick_rows(&collapsed),
+        vec![(1_000, Some(11)), (2_000, Some(33))]
+    );
+    assert_eq!(
+        last_kept
+            .as_ref()
+            .map(|(key, tick)| (key.as_slice(), *tick)),
+        Some((b"a".as_slice(), 2_000))
+    );
+
+    // The carried tick collapses the tie a record boundary splits.
+    let collapsed = super::collapse_repeated_samples(
+        nanosecond_dictionary_batch(&[b"a", b"a"], &[2_000, 2_001], &[Some(44), Some(55)]),
+        &mut last_kept,
+    )
+    .unwrap();
+    assert_eq!(tick_rows(&collapsed), vec![(2_001, Some(55))]);
+    assert_eq!(
+        last_kept
+            .as_ref()
+            .map(|(key, tick)| (key.as_slice(), *tick)),
+        Some((b"a".as_slice(), 2_001))
+    );
+}
+
+/// Two nanosecond ticks of the same millisecond are distinct samples, not a tie.
+#[test]
+fn append_mode_collapse_keeps_distinct_nanosecond_ticks_within_one_millisecond() {
+    let mut last_kept = None;
+    let collapsed = super::collapse_repeated_samples(
+        // Both ticks lie in the first millisecond, which a millisecond comparison would fuse.
+        nanosecond_dictionary_batch(&[b"a", b"a"], &[1_000, 1_001], &[Some(11), Some(22)]),
+        &mut last_kept,
+    )
+    .unwrap();
+    assert_eq!(collapsed.num_rows(), 2);
+    assert_eq!(
+        tick_rows(&collapsed),
+        vec![(1_000, Some(11)), (1_001, Some(22))]
+    );
 }
 
 #[tokio::test]

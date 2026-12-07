@@ -129,20 +129,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Column {} expect type: {:?}, actual: {:?}",
-        column_name,
-        expect,
-        actual,
-    ))]
-    ColumnTypeMismatch {
-        column_name: String,
-        expect: ConcreteDataType,
-        actual: ConcreteDataType,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid database name: {}", name))]
     InvalidDatabaseName {
         name: String,
@@ -222,13 +208,6 @@ pub enum Error {
         error: String,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Failed to serialize column default constraint"))]
-    SerializeColumnDefaultConstraint {
-        #[snafu(implicit)]
-        location: Location,
-        source: datatypes::error::Error,
     },
 
     #[snafu(display("Failed to convert data type to gRPC data type defined in proto"))]
@@ -385,7 +364,6 @@ impl ErrorExt for Error {
             | InvalidDatabaseName { .. }
             | InvalidDatabaseOption { .. }
             | InvalidDatabaseOptionValue { .. }
-            | ColumnTypeMismatch { .. }
             | InvalidTableName { .. }
             | InvalidFlowName { .. }
             | InvalidFlowQuery { .. }
@@ -401,9 +379,7 @@ impl ErrorExt for Error {
             #[cfg(feature = "enterprise")]
             InvalidTriggerWebhookOption { .. } => StatusCode::InvalidArguments,
 
-            SerializeColumnDefaultConstraint { source, .. } | Datatypes { source, .. } => {
-                source.status_code()
-            }
+            Datatypes { source, .. } => source.status_code(),
 
             ConvertToGrpcDataType { source, .. } => source.status_code(),
             SqlCommon { source, .. } => source.status_code(),

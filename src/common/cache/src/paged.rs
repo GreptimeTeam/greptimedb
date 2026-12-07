@@ -18,23 +18,19 @@
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::hash::Hash;
 use std::io;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use common_base::range_read::RangeReader;
-use futures::channel::{mpsc, oneshot};
-use futures::{StreamExt, future};
 
 use crate::metrics::{CacheMetrics, CacheSizeMetric, CacheSizeRegistration};
 use crate::page::PageLayout;
-use crate::{Cache, RemovalCause};
+use crate::{Cache, LoadPool, RemovalCause, batch};
 
 /// Business-level events; callers retain their existing hit/miss metric units.
 pub enum PageEvent {
@@ -58,6 +54,8 @@ pub struct PageCacheObserver {
 /// Byte accounting for one successful fetch. Hits are initial lookups, not waiters.
 #[derive(Debug, Default)]
 pub struct PageFetchStats {
+    /// Bytes physically read by this request for missing pages.
+    pub loaded_bytes: u64,
     pub cache_hit: usize,
     pub cache_miss: usize,
     /// Requested intersections already cached; overlapping requests count repeatedly.
@@ -166,6 +164,71 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         ranges: &[Range<u64>],
         reader: &R,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
+        self.fetch_inner(&file, file_size, ranges, |layout, missing| {
+            self.load_missing(&file, layout, file_size, missing, reader)
+        })
+        .await
+    }
+
+    /// Looks up resident pages inline and drives all missing pages as one
+    /// worker job, preserving vector reads and sharing concurrent page loads.
+    pub async fn fetch_in_pool<R: RangeReader + 'static>(
+        self: &Arc<Self>,
+        pool: &LoadPool,
+        file: K,
+        file_size: u64,
+        ranges: &[Range<u64>],
+        reader: Arc<R>,
+    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
+        let file_key = &file;
+        self.fetch_inner(
+            file_key,
+            file_size,
+            ranges,
+            move |layout, missing| async move {
+                let cache = self.clone();
+                let key = file_key.clone();
+                let worker_reader = reader.clone();
+                let ids = missing.clone();
+                if let Some(result) = pool
+                    .run(async move {
+                        cache
+                            .load_missing(&key, layout, file_size, ids, &*worker_reader)
+                            .await
+                    })
+                    .await
+                {
+                    return result;
+                }
+                // No worker can deliver this result. Read directly, without taking
+                // a Moka initializer on the query stream.
+                let spans = missing
+                    .iter()
+                    .map(|id| layout.page_range(*id).ok_or_else(invalid_request))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let buffers = reader.read_vec(&spans).await?;
+                if buffers.len() != spans.len()
+                    || buffers
+                        .iter()
+                        .zip(&spans)
+                        .any(|(buf, r)| buf.len() as u64 != r.end - r.start)
+                {
+                    return Err(invalid_request());
+                }
+                let bytes = buffers.iter().map(|buf| buf.len() as u64).sum();
+                Ok((missing.into_iter().zip(buffers).collect(), bytes))
+            },
+        )
+        .await
+    }
+
+    async fn fetch_inner<F: Future<Output = Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>>>>(
+        &self,
+        file: &K,
+        file_size: u64,
+        ranges: &[Range<u64>],
+        load: impl FnOnce(PageLayout, Vec<u64>) -> F,
+    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
         if ranges.iter().any(|r| r.start > r.end || r.end > file_size) {
             return Err(invalid_request());
         }
@@ -212,100 +275,9 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             misses: stats.cache_miss,
         });
         if !missing.is_empty() {
-            let (requests, receiver) = mpsc::unbounded();
-            let batch_size = missing.len().max(1);
-            let mut loads = missing
-                .into_iter()
-                .map(|id| {
-                    let requests = requests.clone();
-                    let key = (file.clone(), id);
-                    Box::pin(future::maybe_done(async move {
-                        let range = layout.page_range(id).ok_or_else(invalid_request)?;
-                        let page = self
-                            .cache
-                            .try_get_with(&key, async {
-                                let (send, receive) =
-                                    oneshot::channel::<Result<Bytes, Arc<io::Error>>>();
-                                requests
-                                    .unbounded_send((range.clone(), send))
-                                    .map_err(|_| io::Error::other("Page read batch closed"))?;
-                                let bytes = receive
-                                    .await
-                                    .map_err(|_| io::Error::other("Page read batch cancelled"))?
-                                    .map_err(|error: Arc<io::Error>| {
-                                        io::Error::new(error.kind(), error)
-                                    })?;
-                                if bytes.len() as u64 != range.end - range.start {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "Invalid page response length",
-                                    ));
-                                }
-                                // Detach readers' shared backing buffers from cache accounting.
-                                Ok(self
-                                    .create_cached_page(file_size, Bytes::copy_from_slice(&bytes)))
-                            })
-                            .await?;
-                        check_file_size(&page, file_size)?;
-                        Ok::<_, Arc<io::Error>>((id, page.bytes.clone()))
-                    }))
-                })
-                .collect::<Vec<_>>();
-            // Poll every page before driving I/O, so executor fairness limits do not
-            // split one fetch's immediately available misses into separate batches.
-            let loads = future::poll_fn(move |cx| {
-                let mut complete = true;
-                for load in &mut loads {
-                    complete &= load.as_mut().poll(cx).is_ready();
-                    if let Some(Err(error)) = load.as_mut().output_mut() {
-                        return Poll::Ready(Err(error.clone()));
-                    }
-                }
-                if !complete {
-                    return Poll::Pending;
-                }
-                Poll::Ready(
-                    loads
-                        .iter_mut()
-                        .map(|load| load.as_mut().take_output().ok_or_else(invalid_request)?)
-                        .collect::<Result<Vec<_>, _>>(),
-                )
-            });
-            // The channel contains only loaders elected by Moka for this fetch. Waiters
-            // enqueue nothing; a waiter promoted after cancellation can enqueue later.
-            drop(requests);
-            let read_batches = async {
-                let mut batches = receiver.ready_chunks(batch_size);
-                while let Some(batch) = batches.next().await {
-                    let (ranges, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-                    let result = reader.read_vec(&ranges).await.and_then(|bytes| {
-                        if bytes.len() == ranges.len() {
-                            Ok(bytes)
-                        } else {
-                            Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Invalid page response count",
-                            ))
-                        }
-                    });
-                    match result {
-                        Ok(bytes) => {
-                            for (reply, bytes) in replies.into_iter().zip(bytes) {
-                                let _ = reply.send(Ok(bytes));
-                            }
-                        }
-                        Err(error) => {
-                            let error = Arc::new(error);
-                            for reply in replies {
-                                let _ = reply.send(Err(error.clone()));
-                            }
-                        }
-                    }
-                }
-                Ok::<(), Arc<io::Error>>(())
-            };
-            let (loaded, ()) = future::try_join(loads, read_batches).await?;
+            let (loaded, bytes) = load(layout, missing).await?;
             pages.extend(loaded);
+            stats.loaded_bytes = bytes;
         }
         let mut output = Vec::with_capacity(ranges.len());
         for range in ranges {
@@ -347,6 +319,87 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         Ok((output, stats))
     }
 
+    async fn load_missing<R: RangeReader + ?Sized>(
+        &self,
+        file: &K,
+        layout: PageLayout,
+        file_size: u64,
+        missing: Vec<u64>,
+        reader: &R,
+    ) -> Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>> {
+        let mut pages = Vec::with_capacity(missing.len());
+        let mut loaded_bytes = 0;
+        let loads = |requests: batch::BatchSender<_, _>| {
+            missing.into_iter().map(move |id| {
+                self.load_page((file.clone(), id), layout, file_size, requests.clone())
+            })
+        };
+        batch::load(
+            loads,
+            |ranges, replies| {
+                loaded_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+                async move {
+                    let result = reader.read_vec(&ranges).await.and_then(|bytes| {
+                        if bytes.len() == ranges.len() {
+                            Ok(bytes)
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid page response count",
+                            ))
+                        }
+                    });
+                    match result {
+                        Ok(bytes) => {
+                            for (reply, bytes) in replies.into_iter().zip(bytes) {
+                                let _ = reply.send(Ok(bytes));
+                            }
+                        }
+                        Err(error) => {
+                            let error = Arc::new(error);
+                            for reply in replies {
+                                let _ = reply.send(Err(error.clone()));
+                            }
+                        }
+                    }
+                }
+            },
+            |page| pages.push(page),
+        )
+        .await?;
+        Ok((pages, loaded_bytes))
+    }
+
+    async fn load_page(
+        &self,
+        key: (K, u64),
+        layout: PageLayout,
+        file_size: u64,
+        requests: batch::BatchSender<Range<u64>, Result<Bytes, Arc<io::Error>>>,
+    ) -> Result<(u64, Bytes), Arc<io::Error>> {
+        let range = layout.page_range(key.1).ok_or_else(invalid_request)?;
+        let page = self
+            .cache
+            .try_get_with(&key, async {
+                let bytes = requests
+                    .request(range.clone())
+                    .await
+                    .ok_or_else(|| io::Error::other("Page read batch cancelled"))?
+                    .map_err(|error: Arc<io::Error>| io::Error::new(error.kind(), error))?;
+                if bytes.len() as u64 != range.end - range.start {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Invalid page response length",
+                    ));
+                }
+                // Detach readers' shared backing buffers from cache accounting.
+                Ok(self.create_cached_page(file_size, Bytes::copy_from_slice(&bytes)))
+            })
+            .await?;
+        check_file_size(&page, file_size)?;
+        Ok((key.1, page.bytes.clone()))
+    }
+
     fn create_cached_page(&self, file_size: u64, bytes: Bytes) -> Arc<CachedPage> {
         (self.observer.events)(PageEvent::Loaded {
             bytes: bytes.len() as u64,
@@ -378,7 +431,7 @@ fn check_file_size(page: &CachedPage, expected: u64) -> Result<(), Arc<io::Error
 }
 
 /// Counts the union of request ranges already validated by fetch.
-fn unique_requested_bytes(ranges: &[Range<u64>]) -> u64 {
+pub fn unique_requested_bytes(ranges: &[Range<u64>]) -> u64 {
     let mut ranges = ranges.to_vec();
     ranges.sort_unstable_by_key(|range| range.start);
     let mut end = 0;

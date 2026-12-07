@@ -31,7 +31,9 @@ use common_catalog::consts::{
 use common_catalog::format_full_table_name;
 use common_datasource::file_format::{FileFormat, Format, infer_schemas};
 use common_datasource::lister::{Lister, Source};
-use common_datasource::object_store::{LocalFileAccess, build_backend_with_path};
+use common_datasource::object_store::{
+    LocalFileAccess, RemoteStorageAccess, build_backend_with_path,
+};
 use common_error::ext::BoxedError;
 use common_meta::SchemaOptions;
 use common_meta::ddl::create_flow::{FlowType, effective_eval_schedule_from_flow_info};
@@ -142,7 +144,7 @@ pub static DESCRIBE_TABLE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     ]))
 });
 
-static SHOW_CREATE_DATABASE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_DATABASE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("Database", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new(
@@ -153,21 +155,21 @@ static SHOW_CREATE_DATABASE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     ]))
 });
 
-static SHOW_CREATE_TABLE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_TABLE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("Table", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new("Create Table", ConcreteDataType::string_datatype(), false),
     ]))
 });
 
-static SHOW_CREATE_FLOW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_FLOW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("Flow", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new("Create Flow", ConcreteDataType::string_datatype(), false),
     ]))
 });
 
-static SHOW_CREATE_VIEW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_VIEW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("View", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new("Create View", ConcreteDataType::string_datatype(), false),
@@ -879,6 +881,14 @@ pub fn show_query_option(
             .map(|options| options.allow_query_fallback)
             .unwrap_or(false)
             .to_string(),
+        "query.experimental_enable_factorized_join_agg" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::FactorizedJoinAggOptions>()
+            .map(|options| options.enabled)
+            .unwrap_or(false)
+            .to_string(),
         "query.enable_remote_dynamic_filter_pushdown" => {
             crate::options::remote_dyn_filter_pushdown_enabled_from_extensions(
                 &context.query_ctx().extensions(),
@@ -934,6 +944,18 @@ pub fn show_query_option(
     )
     .context(error::CreateRecordBatchSnafu)?;
     Ok(Some(Output::new_with_record_batches(records)))
+}
+
+/// Returns the column name of a `SHOW VARIABLES` result: supported query
+/// options keep their spelling (see [`show_query_option`]), other variables
+/// are upper-cased (see [`show_variable`]).
+pub fn show_variable_column_name(variable: &ObjectName) -> String {
+    let name = sql::ast::object_name_to_string_unquoted(variable);
+    if session::query_options::canonical_query_option_name(&name).is_some() {
+        name
+    } else {
+        variable.to_string().to_uppercase()
+    }
 }
 
 pub fn show_variable(stmt: ShowVariables, query_ctx: QueryContextRef) -> Result<Output> {
@@ -1262,6 +1284,19 @@ pub async fn show_triggers(
     catalog_manager: &CatalogManagerRef,
     query_ctx: QueryContextRef,
 ) -> Result<Output> {
+    let dataframe =
+        show_triggers_dataframe(&stmt, query_engine, catalog_manager, query_ctx).await?;
+    dataframe_to_output(dataframe).await
+}
+
+/// Builds the [`DataFrame`] for `SHOW TRIGGERS` without executing it.
+#[cfg(feature = "enterprise")]
+pub async fn show_triggers_dataframe(
+    stmt: &sql::statements::show::trigger::ShowTriggers,
+    query_engine: &QueryEngineRef,
+    catalog_manager: &CatalogManagerRef,
+    query_ctx: QueryContextRef,
+) -> Result<DataFrame> {
     const TRIGGER_NAME: &str = "trigger_name";
     const TRIGGERS_COLUMN: &str = "Triggers";
 
@@ -1269,7 +1304,7 @@ pub async fn show_triggers(
     let like_field = Some(TRIGGER_NAME);
     let sort = vec![col(TRIGGER_NAME).sort(true, true)];
 
-    query_from_information_schema_table(
+    query_from_information_schema_dataframe(
         query_engine,
         catalog_manager,
         query_ctx,
@@ -1279,7 +1314,7 @@ pub async fn show_triggers(
         vec![],
         like_field,
         sort,
-        stmt.kind,
+        &stmt.kind,
     )
     .await
 }
@@ -1438,6 +1473,7 @@ fn describe_column_semantic_types(
 pub async fn prepare_file_table_files(
     options: &HashMap<String, String>,
     local_file_access: &LocalFileAccess,
+    remote_storage_access: &RemoteStorageAccess,
 ) -> Result<(ObjectStore, Vec<String>)> {
     let url = options
         .get(FILE_TABLE_LOCATION_KEY)
@@ -1450,7 +1486,7 @@ pub async fn prepare_file_table_files(
         .map(|x| Regex::new(x))
         .transpose()
         .context(error::BuildRegexSnafu)?;
-    let backend = build_backend_with_path(url, options, local_file_access)
+    let backend = build_backend_with_path(url, options, local_file_access, remote_storage_access)
         .await
         .context(error::BuildBackendSnafu)?;
     let source = if let Some(filename) = backend.object_path {

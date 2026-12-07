@@ -15,12 +15,12 @@
 //! Open a metric region.
 
 use api::region::RegionResponse;
-use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_telemetry::{error, info, warn};
 use datafusion::common::HashMap;
 use mito2::engine::MITO_ENGINE_NAME;
 use snafu::{OptionExt, ResultExt};
+use store_api::logstore::EntryId;
 use store_api::region_engine::{BatchResponses, RegionEngine};
 use store_api::region_request::{
     AffectedRows, PathType, RegionCleanUpRequest, RegionOpenRequest, RegionRequest,
@@ -32,8 +32,8 @@ use crate::engine::MetricEngineInner;
 use crate::engine::create::region_options_for_metadata_region;
 use crate::engine::options::{PhysicalRegionOptions, set_data_region_options};
 use crate::error::{
-    BatchOpenMitoRegionSnafu, CleanUpMitoRegionSnafu, NoOpenRegionResultSnafu, OpenMitoRegionSnafu,
-    PhysicalRegionNotFoundSnafu, Result,
+    BatchOpenMitoRegionSnafu, CleanUpMitoRegionSnafu, InvalidRequestSnafu, MitoReadOperationSnafu,
+    NoOpenRegionResultSnafu, OpenMitoRegionSnafu, PhysicalRegionNotFoundSnafu, Result,
 };
 use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
 use crate::utils;
@@ -288,6 +288,31 @@ impl MetricEngineInner {
         )
     }
 
+    /// Returns the bound of `region_id`, the data or the metadata region of the physical region
+    /// `request` opens. See [RegionEngine::wal_release_bound].
+    pub(crate) async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>> {
+        let (metadata_request, data_request) = self.transform_open_physical_region_request(request);
+        let request = if region_id == utils::to_metadata_region_id(region_id) {
+            metadata_request
+        } else if region_id == utils::to_data_region_id(region_id) {
+            data_request
+        } else {
+            return InvalidRequestSnafu {
+                region_id,
+                reason: "the region is neither a data region nor a metadata region",
+            }
+            .fail();
+        };
+        RegionEngine::wal_release_bound(&self.mito, region_id, request, entry_id)
+            .await
+            .context(MitoReadOperationSnafu)
+    }
+
     /// Transform the open request to open metadata region and data region.
     ///
     /// Returns:
@@ -382,9 +407,9 @@ impl MetricEngineInner {
             physical_region_id,
             logical_regions
         );
-        let physical_columns = self
+        let physical_metadata = self
             .data_region
-            .physical_columns(physical_region_id)
+            .physical_metadata(physical_region_id)
             .await?;
         let primary_key_encoding = self
             .mito
@@ -393,28 +418,14 @@ impl MetricEngineInner {
                 region_id: physical_region_id,
             })?;
 
+        let time_index_unit = physical_metadata.time_index_type().unit();
+        let physical_columns = physical_metadata
+            .column_metadatas
+            .iter()
+            .map(|col| (col.column_schema.name.clone(), col.clone()))
+            .collect();
         {
             let mut state = self.state.write().unwrap();
-            // recover physical column names
-            // Safety: The physical columns are loaded from the data region, which always
-            // has a time index.
-            let time_index_unit = physical_columns
-                .iter()
-                .find_map(|col| {
-                    if col.semantic_type == SemanticType::Timestamp {
-                        col.column_schema
-                            .data_type
-                            .as_timestamp()
-                            .map(|data_type| data_type.unit())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap();
-            let physical_columns = physical_columns
-                .into_iter()
-                .map(|col| (col.column_schema.name.clone(), col))
-                .collect();
             state.add_physical_region(
                 physical_region_id,
                 physical_columns,

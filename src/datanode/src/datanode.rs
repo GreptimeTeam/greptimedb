@@ -24,7 +24,7 @@ use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use client::client_manager::NodeClients;
 use common_base::Plugins;
 use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE};
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_greptimedb_telemetry::GreptimeDBTelemetryTask;
 use common_grpc::channel_manager::ChannelConfig;
@@ -205,7 +205,6 @@ impl Datanode {
 
     /// Returns the object store log store when the datanode runs on the object
     /// store WAL.
-    #[cfg(any(test, feature = "testing"))]
     pub fn object_store_log_store(&self) -> Option<Arc<ObjectStoreLogStore>> {
         self.object_store_log_store.clone()
     }
@@ -767,6 +766,11 @@ impl DatanodeBuilder {
             file_engine_config,
             object_store_manager.default_object_store().clone(), // TODO: implement custom storage for file engine
             self.local_file_access.clone(),
+            RemoteStorageAccess::new(
+                &self.opts.query.remote_allowed_hosts,
+                self.opts.query.allow_server_credentials,
+            )
+            .context(error::ObjectStoreSnafu)?,
         );
 
         let relational_engine =
@@ -1031,33 +1035,14 @@ fn validate_region_engine_config(configs: &[RegionEngineConfig]) -> Result<()> {
 
 /// Rejects an object store WAL config the log store cannot run on.
 fn validate_object_store_wal_config(config: &ObjectStoreWalConfig) -> Result<()> {
-    let prefix = config.prefix.trim();
-    ensure!(
-        !prefix.is_empty(),
+    config.validate_prefix().map_err(|reason| {
         InvalidObjectStoreWalConfigSnafu {
             field: "prefix",
             value: &config.prefix,
-            reason: "must not be empty",
+            reason,
         }
-    );
-    ensure!(
-        !prefix.starts_with('/'),
-        InvalidObjectStoreWalConfigSnafu {
-            field: "prefix",
-            value: &config.prefix,
-            reason: "must be a relative path",
-        }
-    );
-    ensure!(
-        !prefix
-            .split('/')
-            .any(|component| component.is_empty() || component == ".."),
-        InvalidObjectStoreWalConfigSnafu {
-            field: "prefix",
-            value: &config.prefix,
-            reason: "must not contain empty or `..` components",
-        }
-    );
+        .build()
+    })?;
     ensure!(
         config.flush_interval >= Duration::from_millis(10),
         InvalidObjectStoreWalConfigSnafu {
@@ -1494,6 +1479,13 @@ mod tests {
             (
                 ObjectStoreWalConfig {
                     prefix: "wal/".to_string(),
+                    ..Default::default()
+                },
+                "prefix",
+            ),
+            (
+                ObjectStoreWalConfig {
+                    prefix: "wal/./objects".to_string(),
                     ..Default::default()
                 },
                 "prefix",

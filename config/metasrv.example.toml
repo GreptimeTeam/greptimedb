@@ -1,3 +1,15 @@
+## User provider for admin authentication. Unset preserves anonymous admin access.
+## When set, all `/admin/*` requests on both HTTP and legacy RPC listeners require
+## valid credentials and permission for admin operations, including `/admin/health`.
+## Static and watched-file providers allow default, rw, and wo users; ro users are denied.
+## On the HTTP listener, /debug/* requires access to the selected database.
+## Example: "static_user_provider:cmd:operator:rw=CHANGE_ME"
+## Inline credentials are redacted in logs and serialized configuration.
+## Existing anonymous scripts/probes must send credentials after enabling a provider.
+## Protect admin credentials with TLS termination.
+## @toml2docs:none-default
+#+ user_provider = "static_user_provider:file:/path/to/users"
+
 ## The working home directory.
 data_home = "./greptimedb_data"
 
@@ -74,7 +86,8 @@ region_failure_detector_initialization_delay = '10m'
 ## **This option is not recommended to be set to true, because it may lead to data loss during failover.**
 allow_region_failover_on_local_wal = false
 
-## Max allowed idle time before removing node info from metasrv memory.
+## Maximum idle time before node registrations become eligible for cleanup.
+## For datanodes, the shorter of this duration and five datanode leases applies.
 node_max_idle_time = "24hours"
 
 ## Base heartbeat interval for calculating distributed time constants.
@@ -171,6 +184,20 @@ timeout = "0s"
 ## Set to 0 to disable limit.
 body_limit = "64MB"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
+
 ## Procedure storage options.
 [procedure]
 
@@ -231,7 +258,14 @@ max_send_message_size = "512MB"
 # Available wal providers:
 # - `raft_engine` (default): there're none raft-engine wal config since metasrv only involves in remote wal currently.
 # - `kafka`: metasrv **have to be** configured with kafka wal config when using kafka wal provider in datanode.
+# - `experimental_object_store`: enterprise-only; requires the distributed WAL enablement plugin.
 provider = "raft_engine"
+
+## Public root prefix for `experimental_object_store` WAL (enterprise builds only).
+## The distributed WAL enablement plugin is also required. Metasrv only reads
+## this prefix; it can use the same WAL configuration as the datanodes.
+## All datanodes must configure the same prefix and shared object storage.
+#+ prefix = "wal"
 
 ## The broker endpoints of the Kafka cluster.
 ##

@@ -141,32 +141,33 @@ pub trait PromStoreProtocolHandler {
     /// Writes exemplars using table identities captured while preparing the source metrics.
     async fn write_exemplars_with_sources(
         &self,
-        request: RowInsertRequests,
+        exemplars: operator::insert::ExemplarBatch,
         ctx: QueryContextRef,
         _sources: &[TableInfoRef],
     ) -> Result<Output> {
-        self.write_exemplars_prepared(request, ctx).await
-    }
-
-    /// Authorizes source series, including inputs with no metric samples.
-    async fn check_exemplar_sources(
-        &self,
-        _sources: &std::collections::BTreeSet<String>,
-        _ctx: QueryContextRef,
-    ) -> Result<()> {
-        crate::error::NotSupportedSnafu {
-            feat: "exemplar source authorization",
-        }
-        .fail()
+        self.write_exemplars_prepared(exemplars, ctx).await
     }
 
     async fn write_exemplars_prepared(
         &self,
-        _request: RowInsertRequests,
+        _exemplars: operator::insert::ExemplarBatch,
         _ctx: QueryContextRef,
     ) -> Result<Output> {
         crate::error::NotSupportedSnafu {
             feat: "exemplar ingestion",
+        }
+        .fail()
+    }
+
+    /// Runs routing hooks and authorizes both the exemplar destination and source metric tables.
+    /// Handlers that accept exemplars must override this; [`Self::pre_write`] only sees metric rows.
+    async fn pre_write_exemplars(
+        &self,
+        _exemplars: &operator::insert::ExemplarBatch,
+        _ctx: QueryContextRef,
+    ) -> Result<()> {
+        crate::error::NotSupportedSnafu {
+            feat: "exemplar destination preflight",
         }
         .fail()
     }
@@ -377,6 +378,19 @@ pub trait CopyInHandler: Send + Sync {
         table: &str,
         query_ctx: QueryContextRef,
     ) -> Result<Option<TableInfoRef>>;
+
+    /// Validates that a COPY target's resolved catalog/schema is within
+    /// the session's allowed scope, before any data is transferred.
+    /// Enforces the `disallow_cross_catalog_query` restriction for
+    /// targets that leave the session's catalog — the same restriction
+    /// SQL INSERT and `copy_in_table` enforce. A no-op when the
+    /// restriction is disabled.
+    async fn copy_in_validate_scope(
+        &self,
+        catalog: &str,
+        schema: &str,
+        query_ctx: QueryContextRef,
+    ) -> Result<()>;
 
     /// Ingests Arrow batches through the same bulk path as Flight DoPut.
     /// The COPY transport owns framing and memory admission; implementations

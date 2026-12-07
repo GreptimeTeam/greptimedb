@@ -42,6 +42,14 @@ impl FunctionState {
     pub fn mock_with_procedure_state_counter(
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
+        Self::mock_with_procedure_results(calls, Some("test_pid".to_string()))
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn mock_with_procedure_results(
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        migration_pid: Option<String>,
+    ) -> Self {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -56,6 +64,7 @@ impl FunctionState {
         use common_query::Output;
         use common_query::error::Result;
         use session::context::QueryContextRef;
+        use store_api::region_request::RegionCompactRequest;
         use store_api::storage::RegionId;
         use table::requests::{
             BuildIndexTableRequest, CompactTableRequest, DeleteRequest, FlushTableRequest,
@@ -63,9 +72,11 @@ impl FunctionState {
         };
         use table::table_name::TableName;
 
+        use crate::flow_admin_args::AdminArg;
         use crate::handlers::{FlowServiceHandler, ProcedureServiceHandler, TableMutationHandler};
         struct MockProcedureServiceHandler {
             calls: Arc<AtomicUsize>,
+            migration_pid: Option<String>,
         }
         struct MockTableMutationHandler;
         struct MockFlowServiceHandler;
@@ -86,7 +97,7 @@ impl FunctionState {
                 _ctx: QueryContextRef,
                 _request: MigrateRegionRequest,
             ) -> Result<Option<String>> {
-                Ok(Some("test_pid".to_string()))
+                Ok(self.migration_pid.clone())
             }
 
             async fn reconcile(&self, _request: ReconcileRequest) -> Result<Option<String>> {
@@ -194,6 +205,7 @@ impl FunctionState {
             async fn compact_region(
                 &self,
                 _region_id: RegionId,
+                _request: RegionCompactRequest,
                 _ctx: QueryContextRef,
             ) -> Result<AffectedRows> {
                 Ok(ROWS)
@@ -223,6 +235,25 @@ impl FunctionState {
             ) -> Result<AffectedRows> {
                 Ok(ROWS)
             }
+
+            /// Returns the node id; the table form adds ROWS, so tests can tell the forms apart.
+            async fn discard_pending_tails(
+                &self,
+                _region_id: RegionId,
+                node_id: u64,
+                _ctx: QueryContextRef,
+            ) -> Result<AffectedRows> {
+                Ok(node_id as AffectedRows)
+            }
+
+            async fn discard_pending_tails_by_table(
+                &self,
+                _table_name: TableName,
+                node_id: u64,
+                _ctx: QueryContextRef,
+            ) -> Result<AffectedRows> {
+                Ok(ROWS + node_id as AffectedRows)
+            }
         }
 
         #[async_trait]
@@ -235,12 +266,26 @@ impl FunctionState {
             ) -> Result<api::v1::flow::FlowResponse> {
                 todo!()
             }
+
+            async fn admin(
+                &self,
+                _catalog: &str,
+                _flow: &str,
+                _function: &str,
+                _args: Vec<AdminArg>,
+                _ctx: QueryContextRef,
+            ) -> Result<api::v1::flow::FlowResponse> {
+                Ok(api::v1::flow::FlowResponse::default())
+            }
         }
 
         Self {
             plugins: Plugins::default(),
             table_mutation_handler: Some(Arc::new(MockTableMutationHandler)),
-            procedure_service_handler: Some(Arc::new(MockProcedureServiceHandler { calls })),
+            procedure_service_handler: Some(Arc::new(MockProcedureServiceHandler {
+                calls,
+                migration_pid,
+            })),
             flow_service_handler: Some(Arc::new(MockFlowServiceHandler)),
         }
     }

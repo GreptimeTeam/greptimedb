@@ -44,7 +44,7 @@ use common_meta::cache_invalidator::Context;
 use common_meta::ddl::create_flow::FLOW_MAX_MEMORY_OPTION_KEY;
 use common_meta::ddl::create_flow::{
     DEFER_ON_MISSING_SOURCE_KEY, FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY, FlowType,
-    INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY,
+    INTERNAL_ALLOW_SINK_CREATE_KEY, INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY,
 };
 use common_meta::instruction::CacheIdent;
 #[cfg(feature = "enterprise")]
@@ -64,7 +64,7 @@ use common_query::Output;
 use common_recordbatch::{RecordBatch, RecordBatches};
 use common_sql::convert::sql_value_to_value;
 use common_telemetry::{debug, info, tracing, warn};
-use common_time::{Timestamp, Timezone};
+use common_time::{TimeToLive, Timestamp, Timezone};
 use datafusion_common::tree_node::TreeNodeVisitor;
 use datafusion_expr::LogicalPlan;
 use datafusion_expr::logical_plan::Distinct;
@@ -103,6 +103,7 @@ use sqlparser::ast::{
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
+use store_api::mito_engine_options::TTL_KEY;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -120,10 +121,10 @@ use crate::error::{
     DeserializePartitionExprSnafu, EmptyDdlExprSnafu, ExternalSnafu, ExtractTableNamesSnafu,
     FlowNotFoundSnafu, InvalidPartitionRuleSnafu, InvalidPartitionSnafu, InvalidSqlSnafu,
     InvalidTableNameSnafu, InvalidViewNameSnafu, InvalidViewStmtSnafu, NotSupportedSnafu,
-    PartitionExprToPbSnafu, Result, SchemaInUseSnafu, SchemaNotFoundSnafu, SchemaReadOnlySnafu,
-    SerializePartitionExprSnafu, SubstraitCodecSnafu, TableAlreadyExistsSnafu,
-    TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu, TableReadOnlySnafu,
-    UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
+    PartitionExprToPbSnafu, Result, RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu,
+    SchemaNotFoundSnafu, SchemaReadOnlySnafu, SerializePartitionExprSnafu, SubstraitCodecSnafu,
+    TableAlreadyExistsSnafu, TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu,
+    TableReadOnlySnafu, UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
@@ -237,7 +238,10 @@ fn validate_and_normalize_flow_options(
         .map(|(key, value)| {
             if matches!(
                 key.as_str(),
-                FlowType::FLOW_TYPE_KEY | INTERNAL_EVAL_OFFSET_KEY | INTERNAL_EVAL_SCHEDULE_KEY
+                FlowType::FLOW_TYPE_KEY
+                    | INTERNAL_EVAL_OFFSET_KEY
+                    | INTERNAL_EVAL_SCHEDULE_KEY
+                    | INTERNAL_ALLOW_SINK_CREATE_KEY
             ) {
                 return InvalidSqlSnafu {
                     err_msg: format!("flow option '{key}' is reserved for internal use"),
@@ -546,9 +550,28 @@ impl StatementExecutor {
         create_expr: CreateExternalTable,
         ctx: QueryContextRef,
     ) -> Result<TableRef> {
-        let create_expr =
-            &mut expr_helper::create_external_expr(create_expr, &ctx, &self.local_file_access)
-                .await?;
+        if create_expr.if_not_exists {
+            let (catalog_name, schema_name, table_name) =
+                table_idents_to_full_name(&create_expr.name, &ctx)
+                    .map_err(BoxedError::new)
+                    .context(ExternalSnafu)?;
+            if let Some(table) = self
+                .catalog_manager
+                .table(&catalog_name, &schema_name, &table_name, Some(&ctx))
+                .await
+                .context(CatalogSnafu)?
+            {
+                return Ok(table);
+            }
+        }
+
+        let create_expr = &mut expr_helper::create_external_expr(
+            create_expr,
+            &ctx,
+            &self.local_file_access,
+            &self.remote_storage_access,
+        )
+        .await?;
         self.create_table_inner(create_expr, None, ctx, TriggerReason::Manual)
             .await
     }
@@ -715,8 +738,27 @@ impl StatementExecutor {
             }
         );
 
+        // Retention is enforced on the physical table only. Drop it from logical
+        // creates (ingest hints, DDL exported by older versions), but keep
+        // `ttl=instant`: the inserter reads it from the logical table to forward
+        // rows to flows without persisting them.
+        let create_table_exprs = create_table_exprs
+            .iter()
+            .cloned()
+            .map(|mut create| {
+                if create
+                    .table_options
+                    .get(TTL_KEY)
+                    .is_some_and(|ttl| is_retention_ttl(ttl))
+                {
+                    create.table_options.remove(TTL_KEY);
+                }
+                create
+            })
+            .collect::<Vec<_>>();
+
         // Check table names
-        for create_table in create_table_exprs {
+        for create_table in &create_table_exprs {
             ensure!(
                 NAME_PATTERN_REG.is_match(&create_table.table_name),
                 InvalidTableNameSnafu {
@@ -913,13 +955,25 @@ impl StatementExecutor {
         stmt: CreateFlow,
         query_context: QueryContextRef,
     ) -> Result<Output> {
+        self.create_flow_with_sink_create_permission(stmt, true, query_context)
+            .await
+    }
+
+    /// SQL entry point for `CREATE FLOW` with pre-evaluated sink-table create permission.
+    #[tracing::instrument(skip_all)]
+    pub async fn create_flow_with_sink_create_permission(
+        &self,
+        stmt: CreateFlow,
+        allow_sink_create: bool,
+        query_context: QueryContextRef,
+    ) -> Result<Output> {
         // TODO(ruihang): do some verification
         let eval_offset_secs = stmt.eval_offset;
         let expr = expr_helper::to_create_flow_task_expr(stmt, &query_context)?;
 
         // The typed `EVAL OFFSET` comes straight from the parsed SQL AST; it is
         // the only trusted source of the offset at this boundary.
-        self.create_flow_procedure(expr, eval_offset_secs, query_context)
+        self.create_flow_procedure(expr, eval_offset_secs, allow_sink_create, query_context)
             .await?;
         Ok(Output::new_with_affected_rows(0))
     }
@@ -930,7 +984,18 @@ impl StatementExecutor {
         expr: CreateFlowExpr,
         query_context: QueryContextRef,
     ) -> Result<Output> {
-        self.create_flow_procedure(expr, None, query_context)
+        self.create_flow_inner_with_sink_create_permission(expr, true, query_context)
+            .await
+    }
+
+    /// Direct gRPC entry point for `CREATE FLOW` with pre-evaluated sink-table create permission.
+    pub async fn create_flow_inner_with_sink_create_permission(
+        &self,
+        expr: CreateFlowExpr,
+        allow_sink_create: bool,
+        query_context: QueryContextRef,
+    ) -> Result<Output> {
+        self.create_flow_procedure(expr, None, allow_sink_create, query_context)
             .await?;
         Ok(Output::new_with_affected_rows(0))
     }
@@ -939,6 +1004,7 @@ impl StatementExecutor {
         &self,
         mut expr: CreateFlowExpr,
         eval_offset_secs: Option<i64>,
+        allow_sink_create: bool,
         query_context: QueryContextRef,
     ) -> Result<SubmitDdlTaskResponse> {
         let eval_interval_secs = expr.eval_interval.as_ref().map(|e| e.seconds);
@@ -977,6 +1043,7 @@ impl StatementExecutor {
         })
         .context(error::InvalidExprSnafu)?;
         task.eval_offset_secs = eval_offset_secs;
+        task.allow_sink_create = allow_sink_create;
         let executor_context = to_executor_context(query_context, TriggerReason::Manual);
         let request = SubmitDdlTaskRequest::new(DdlTask::new_create_flow(task));
 
@@ -2199,8 +2266,20 @@ impl StatementExecutor {
 
             (req, invalidate_keys)
         } else {
-            // This is logical table. Annotation alters only rewrite its own
-            // metadata; `AlterLogicalTablesProcedure` only handles column adds.
+            // This is logical table. Retention lives on the physical table;
+            // reject it here with an error that says so, instead of the
+            // procedure's generic "only add columns" error.
+            if let Some(Kind::SetTableOptions(options)) = &expr.kind {
+                ensure!(
+                    !options
+                        .table_options
+                        .iter()
+                        .any(|option| option.key == TTL_KEY && is_retention_ttl(&option.value)),
+                    RetentionTtlOnLogicalTableSnafu
+                );
+            }
+            // Annotation alters only rewrite the logical table's own metadata;
+            // `AlterLogicalTablesProcedure` only handles column adds.
             let annotation_alter = match expr.kind.as_ref() {
                 Some(kind) => common_grpc_expr::annotation_alter_family(kind)
                     .context(AlterExprToRequestSnafu)?
@@ -2710,6 +2789,12 @@ pub fn verify_alter(
     validate_json2_primary_keys(&new_meta.schema, &new_meta.primary_key_indices)?;
 
     Ok(true)
+}
+
+/// Returns whether `ttl` is a retention period, i.e. a valid TTL other than
+/// `instant`. Invalid values return false so they fail normal option validation.
+pub(crate) fn is_retention_ttl(ttl: &str) -> bool {
+    TimeToLive::from_humantime_or_str(ttl).is_ok_and(|ttl| !ttl.is_instant())
 }
 
 pub fn create_table_info(

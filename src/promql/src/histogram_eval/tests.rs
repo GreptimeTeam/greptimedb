@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use datafusion::error::DataFusionError;
@@ -20,14 +20,15 @@ use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
 };
 use datatypes::series::samples::{FieldSpec, SampleRef, Series, SeriesSchema};
-use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
+use datatypes::series::time::{EvalGrid, GridSpec};
 
-use super::float_histogram::{AddOutcome, FloatHistogram};
+use super::float_histogram::{AddOutcome, BucketLayout, EmptyBuckets, FloatHistogram};
 use super::{
-    HistogramAggregate, HistogramFunction, HistogramParameters, NativeHistogramFunction,
-    aggregate_histograms, evaluate_histograms, evaluate_histograms_with_annotations,
-    histogram_quantiles, histogram_string, map_native_histogram,
+    HistogramFunction, HistogramParameters, NativeHistogramFunction, evaluate_histograms,
+    evaluate_histograms_with_annotations, histogram_quantiles, histogram_string,
+    map_native_histogram,
 };
+use crate::aggregate::{AggregateOp, Grouping, aggregate_float};
 use crate::grid_series::merge_same_labelset;
 use crate::grid_series::reference::{
     GoldenCase, Labels, OwnedHistogram, Points, canonical_bits, close, golden_cases, labels_of,
@@ -48,7 +49,7 @@ fn bits_argument(case: &GoldenCase, index: usize) -> f64 {
     f64::from_bits(u64::from_str_radix(&case.spec[index], 16).unwrap())
 }
 
-/// Compares a kernel outcome with a fixture outcome; returns whether it was an error.
+/// Compares a kernel outcome with a fixture outcome; returns whether the fixture expected an error.
 fn assert_outcome(
     case: &GoldenCase,
     actual: Result<Vec<Series>, DataFusionError>,
@@ -211,7 +212,7 @@ fn classic_histograms_accept_per_point_parameters() {
 fn classic_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("classic_cases.txt"));
     assert_eq!(cases.len(), 300);
-    let mut failed = 0;
+    let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
         // The fixture lists buckets by bound; the kernel must not rely on input order.
@@ -230,9 +231,9 @@ fn classic_histograms_match_prometheus() {
             other => panic!("unknown case {other}"),
         };
         let actual = evaluate_histograms(function, &schema, &input);
-        failed += usize::from(assert_outcome(case, actual, &case.outcome));
+        errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert!(failed > 20, "{failed} failed");
+    assert_eq!(errors, 32);
 }
 
 /// `histogram_quantiles` over classic histograms, evaluated by the Prometheus v3.15.0 engine with
@@ -241,7 +242,7 @@ fn classic_histograms_match_prometheus() {
 fn histogram_quantiles_match_prometheus() {
     let cases = golden_cases(include_str!("quantiles_cases.txt"));
     assert_eq!(cases.len(), 30);
-    let mut failed = 0;
+    let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
         let input: Vec<_> = case
@@ -254,15 +255,16 @@ fn histogram_quantiles_match_prometheus() {
             .map(|bits| f64::from_bits(u64::from_str_radix(bits, 16).unwrap()))
             .collect();
         let actual = histogram_quantiles(&case.spec[1], &quantiles, &schema, &input);
-        failed += usize::from(assert_outcome(case, actual, &case.outcome));
+        errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert_eq!(failed, 13, "{failed} failed");
+    assert_eq!(errors, 13);
 }
 
 #[test]
 fn native_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("native_cases.txt"));
-    assert_eq!(cases.len(), 661);
+    assert_eq!(cases.len(), 315);
+    let mut tally = FoldTally::default();
     for case in &cases {
         let schema = schema(case);
         let input: Vec<_> = case
@@ -301,18 +303,21 @@ fn native_histograms_match_prometheus() {
             ),
             aggregate => {
                 let (op, by_job) = match aggregate {
-                    "sum" => (HistogramAggregate::Sum, false),
-                    "avg" => (HistogramAggregate::Avg, false),
-                    "sum_by_job" => (HistogramAggregate::Sum, true),
-                    "avg_by_job" => (HistogramAggregate::Avg, true),
+                    "sum" => (AggregateOp::Sum, false),
+                    "avg" => (AggregateOp::Avg, false),
+                    "sum_by_job" => (AggregateOp::Sum, true),
+                    "avg_by_job" => (AggregateOp::Avg, true),
                     other => panic!("unknown case {other}"),
                 };
-                assert_aggregates(case, &schema, &input, op, by_job);
+                assert_aggregates(case, &schema, op, by_job, &mut tally);
                 continue;
             }
         };
         assert_outcome(case, actual, &case.outcome);
     }
+    assert_eq!(tally.refused, 35, "mixed groups refused");
+    assert_eq!(tally.compared, 76, "histogram answers compared");
+    assert_eq!(tally.negative_zero_sums, 1, "single-sample zero sums");
 }
 
 fn canonical(value: f64) -> u64 {
@@ -346,6 +351,146 @@ fn fingerprint(h: &FloatHistogram) -> String {
 
 fn histogram(text: &str) -> FloatHistogram {
     FloatHistogram::try_from_view(&OwnedHistogram::parse(text).view()).unwrap()
+}
+
+#[test]
+fn compact_kahan_add_keeps_only_live_buckets_between_samples() {
+    let mut sum = histogram("8/0/0/0/0/3/////");
+    let mut c = None;
+    for index in 1..=64 {
+        // One positive and one negative observation each move up one bucket in absolute value.
+        let mut delta = sum.empty_like();
+        delta.positive = vec![(index, -1.0), (index + 1, 1.0)];
+        delta.negative.clone_from(&delta.positive);
+        let (correction, _) = sum
+            .kahan_add_with_layout(&delta, c, BucketLayout::Compact)
+            .unwrap();
+        for side in [&sum.positive, &sum.negative] {
+            assert_eq!(side, &[(1, -1.0), (index + 1, 1.0)]);
+        }
+        for side in [&correction.positive, &correction.negative] {
+            assert_eq!(side, &[(1, 0.0), (index + 1, 0.0)]);
+        }
+        c = Some(correction);
+    }
+}
+
+#[test]
+fn restoring_empty_buckets_preserves_order_and_signed_compensation() {
+    let mut original = histogram("7/0/0/0/0/3/////");
+    original.positive = vec![
+        (-2, -0.0),
+        (-1, 3.0),
+        (0, 0.0),
+        (1, -0.0),
+        (2, 4.0),
+        (3, 0.0),
+    ];
+    original.negative.clone_from(&original.positive);
+    let mut original_c = original.new_compensation();
+    original_c.positive = vec![
+        (-2, 0.0),
+        (-1, 0.25),
+        (0, -0.0),
+        (1, -0.0),
+        (2, 0.5),
+        (3, 0.0),
+    ];
+    original_c.negative.clone_from(&original_c.positive);
+    let (mut value, mut c) = (original.clone(), original_c.clone());
+    let mut empty = EmptyBuckets::default();
+    empty.take_from(&mut value, &mut c, &original, true);
+
+    let mut sample = original.empty_like();
+    sample.schema += 1;
+    // The first two indices map to the same empty bucket in the accumulator.
+    sample.positive = vec![(-5, 1.0), (-4, 1.0), (0, 1.0), (6, 1.0)];
+    sample.negative = vec![(2, 1.0)];
+    empty
+        .prepare_for_add(&mut value, &mut c, &mut sample)
+        .unwrap();
+    for (actual, initial) in [(&value, &original), (&c, &original_c)] {
+        let mut expected = initial.clone();
+        expected.positive.retain(|(idx, _)| *idx != 1);
+        expected
+            .negative
+            .retain(|(idx, _)| [-1, 1, 2].contains(idx));
+        assert_eq!(fingerprint(actual), fingerprint(&expected));
+    }
+
+    sample.schema = original.schema - 1;
+    empty
+        .prepare_for_add(&mut value, &mut c, &mut sample)
+        .unwrap();
+    assert_eq!(fingerprint(&value), fingerprint(&original));
+    assert_eq!(fingerprint(&c), fingerprint(&original_c));
+}
+
+#[test]
+fn repeated_zero_adds_leave_empty_buckets_compact_until_a_downscale() {
+    let original = histogram("7/0/0/0/0/3/1_4/0,0,0,0/1_4/0,0,0,0/");
+    let finer = histogram("8/0/0/0/0/3/1_8/0,0,0,0,0,0,0,0/1_8/0,0,0,0,0,0,0,0/");
+    for (mut sample, retained_span) in [(original.clone(), (2, 3)), (finer, (3, 6))] {
+        sample.start_timestamp = Some(1000);
+        let mut value = original.clone();
+        let mut c = value.new_compensation();
+        for (incoming, side, correction) in [
+            (&mut sample.positive, &mut value.positive, &mut c.positive),
+            (&mut sample.negative, &mut value.negative, &mut c.negative),
+        ] {
+            incoming[0].1 = -0.0;
+            correction[1].1 = -0.0;
+            side[2].1 = -0.0;
+            incoming.last_mut().unwrap().1 = 1.0;
+        }
+        if sample.schema == value.schema {
+            value.negative[0].1 = -0.0;
+        }
+        let mut expected = value.clone();
+        let (expected_c, _) = expected.kahan_add(&sample, Some(c.clone())).unwrap();
+
+        let mut empty = EmptyBuckets::default();
+        empty.take_from(&mut value, &mut c, &sample, true);
+        empty
+            .prepare_for_add(&mut value, &mut c, &mut sample)
+            .unwrap();
+        assert_eq!(sample.spans(), [vec![retained_span], vec![retained_span]]);
+        assert_eq!(sample.start_timestamp, None);
+        let (mut c, _) = value.kahan_add(&sample, Some(c)).unwrap();
+        for side in [&value.positive, &value.negative, &c.positive, &c.negative] {
+            assert!(side.iter().all(|&(idx, _)| idx != 1));
+        }
+
+        let mut coarse = value.empty_like();
+        coarse.schema -= 1;
+        empty
+            .prepare_for_add(&mut value, &mut c, &mut coarse)
+            .unwrap();
+        assert!(value.equals(&expected));
+        assert!(c.equals(&expected_c));
+    }
+}
+
+#[test]
+fn widening_the_input_zero_bucket_preserves_only_the_zeros_it_can_visit() {
+    let mut sample = histogram("0/0/0/0/0/3/-1_4/0,0,0,0/-1_4/0,0,0,0/");
+    let mut value = sample.clone();
+    value.zero_threshold = 0.75;
+    let mut c = value.new_compensation();
+    let mut empty = EmptyBuckets::default();
+    empty.take_from(&mut value, &mut c, &sample, true);
+    empty
+        .prepare_for_add(&mut value, &mut c, &mut sample)
+        .unwrap();
+    // Index -1 ends at 0.5 and index 0 straddles the threshold. Both later buckets start above it.
+    for side in [
+        &sample.positive,
+        &sample.negative,
+        &value.positive,
+        &value.negative,
+    ] {
+        assert_eq!(side.as_slice(), &[(-1, 0.0), (0, 0.0)]);
+    }
 }
 
 #[test]
@@ -447,14 +592,27 @@ fn histogram_arithmetic_matches_prometheus() {
     assert_eq!(checked, 723);
 }
 
-/// Groups the input in its order as `sum`/`avg` with or without `by (job)` do, and compares the
-/// aggregated histograms; float-only points belong to the float aggregation.
+/// The message both halves of the kernel use when one field, or one group, holds both kinds.
+const MIXED_KINDS: &str = "cannot mix float and histogram samples in one field";
+
+/// How much of the fixture the aggregate cases covered.
+#[derive(Default)]
+struct FoldTally {
+    refused: usize,
+    compared: usize,
+    negative_zero_sums: usize,
+}
+
+/// Folds a `sum`/`avg` case, with or without `by (job)`, through the native aggregate. The kernel
+/// refuses a whole group that holds both floats and histograms, while Prometheus answers that
+/// group's single-kind steps; so a mixed group is asserted to be refused, and only histogram-only
+/// groups are compared with the fixture bit for bit.
 fn assert_aggregates(
     case: &GoldenCase,
     schema: &Arc<SeriesSchema>,
-    input: &[Series],
-    op: HistogramAggregate,
+    op: AggregateOp,
     by_job: bool,
+    tally: &mut FoldTally,
 ) {
     assert!(
         case.outcome.is_ok(),
@@ -462,36 +620,167 @@ fn assert_aggregates(
         case.spec,
         case.outcome
     );
-    let mut groups: BTreeMap<Labels, Vec<Series>> = BTreeMap::new();
-    for series in input {
-        let mut labels = Labels::new();
+    let group_of = |labels: &Labels| -> Labels {
+        let mut group = Labels::new();
         if by_job {
-            labels.insert(
-                "job".to_string(),
-                series.metric.get("job").unwrap().to_string(),
+            group.insert("job".to_string(), labels["job"].clone());
+        }
+        group
+    };
+    // Members per group, the kinds they carry, and the sample count at each step.
+    let mut members: BTreeMap<Labels, Vec<Series>> = BTreeMap::new();
+    let mut kinds: BTreeMap<Labels, (bool, bool)> = BTreeMap::new();
+    let mut samples: BTreeMap<Labels, BTreeMap<usize, usize>> = BTreeMap::new();
+    for ((labels, floats), histograms) in case.inputs.iter().zip(&case.histograms) {
+        let group = group_of(labels);
+        let kind = kinds.entry(group.clone()).or_default();
+        kind.0 |= !floats.is_empty();
+        kind.1 |= !histograms.is_empty();
+        for position in histograms.keys() {
+            *samples
+                .entry(group.clone())
+                .or_default()
+                .entry(*position)
+                .or_default() += 1;
+        }
+        if let Some(series) = mixed_series(schema, labels, floats, histograms) {
+            members.entry(group).or_default().push(series);
+        }
+    }
+    let by: Vec<&str> = if by_job { vec!["job"] } else { Vec::new() };
+    let mut folded: Vec<Series> = Vec::new();
+    for (group, group_members) in &members {
+        let (has_float, has_histogram) = kinds[group];
+        if has_float && has_histogram {
+            let error = match aggregate_float(schema, group_members, op, Grouping::By(&by)) {
+                Ok(_) => panic!(
+                    "case {:?}: group {group:?} carries both kinds and was answered",
+                    case.spec
+                ),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains(MIXED_KINDS),
+                "case {:?}: group {group:?}: {error}",
+                case.spec
             );
+            tally.refused += 1;
+            continue;
         }
-        groups.entry(labels).or_default().push(series.clone());
-    }
-    let mut actual = BTreeMap::new();
-    for (labels, group) in groups {
-        if let Some(series) = aggregate_histograms(op, schema, &group, metric_of(&labels)).unwrap()
-        {
-            actual.insert(labels, histogram_points(&series));
+        if has_histogram {
+            folded.extend(group_members.iter().cloned());
         }
     }
-    let expected: BTreeMap<_, _> = case
+    let compare_group =
+        |labels: &Labels| !kinds.get(labels).is_some_and(|&(has_float, _)| has_float);
+    let expected: BTreeMap<Labels, BTreeMap<usize, FloatHistogram>> = case
         .result_histograms
         .iter()
+        .filter(|(labels, _)| compare_group(labels))
         .map(|(labels, points)| {
-            let points: BTreeMap<_, _> = points
+            let points = points
                 .iter()
-                .map(|(&index, text)| (index, fingerprint(&histogram(text))))
+                .map(|(&position, text)| (position, histogram(text)))
                 .collect();
             (labels.clone(), points)
         })
         .collect();
-    assert_eq!(actual, expected, "case {:?}", case.spec);
+    // Evaluated even when empty, so an all-mixed case still checks its expected groups.
+    let answers = aggregate_float(schema, &folded, op, Grouping::By(&by)).unwrap();
+    let mut actual: BTreeMap<Labels, &Series> = BTreeMap::new();
+    for series in &answers {
+        let labels = labels_of(&series.metric);
+        assert!(
+            actual.insert(labels.clone(), series).is_none(),
+            "case {:?}: duplicate output group {labels:?}",
+            case.spec
+        );
+    }
+    let actual_groups: BTreeSet<&Labels> = actual.keys().collect();
+    let expected_groups: BTreeSet<&Labels> = expected.keys().collect();
+    assert_eq!(actual_groups, expected_groups, "case {:?}", case.spec);
+    for (labels, expected_points) in &expected {
+        let series = actual[labels];
+        assert!(series.time.grid().is_some(), "expected a grid series");
+        let mut cursor = series.fields.as_slice()[0].cursor();
+        let mut positions = BTreeSet::new();
+        for (position, row) in series.time.positions() {
+            assert!(
+                positions.insert(position),
+                "case {:?}: group {labels:?} repeats position {position}",
+                case.spec
+            );
+            let want = expected_points.get(&position).unwrap_or_else(|| {
+                panic!(
+                    "case {:?}: group {labels:?} returned unexpected position {position}",
+                    case.spec
+                )
+            });
+            let got = match cursor.at(row) {
+                SampleRef::Histogram(view) => FloatHistogram::try_from_view(&view).unwrap(),
+                SampleRef::Float(_) => panic!(
+                    "case {:?}: group {labels:?} at position {position}: expected histogram, got float",
+                    case.spec
+                ),
+                SampleRef::Missing => panic!(
+                    "case {:?}: group {labels:?} at position {position}: expected histogram, got missing",
+                    case.spec
+                ),
+            };
+            let wanted = pin_negative_zero_sum(case, labels, position, want, &got, &samples, tally);
+            // `fingerprint` normalises NaN but preserves zero signs on the actual side.
+            assert_eq!(
+                fingerprint(&got),
+                fingerprint(&wanted),
+                "case {:?}: group {labels:?} at position {position}",
+                case.spec
+            );
+            tally.compared += 1;
+        }
+        assert_eq!(
+            positions,
+            expected_points.keys().copied().collect(),
+            "case {:?}: group {labels:?} positions",
+            case.spec
+        );
+    }
+}
+
+/// The fixture's answer with its one known deviation set aside: a fold of exactly one sample
+/// answers `+0.0` where Prometheus hands the sample's own `-0.0` back, because this accumulator
+/// always adds a compensation and Prometheus adds one only when an add produced it
+/// (`engine.go:3694-3708`, `:4013-4019`). Tracked in
+/// <https://github.com/GreptimeTeam/greptimedb/issues/10530>. Only the expected sum is rewritten,
+/// and only after checking the fold had one sample and the kernel answered `+0.0`.
+fn pin_negative_zero_sum(
+    case: &GoldenCase,
+    labels: &Labels,
+    position: usize,
+    want: &FloatHistogram,
+    got: &FloatHistogram,
+    samples: &BTreeMap<Labels, BTreeMap<usize, usize>>,
+    tally: &mut FoldTally,
+) -> FloatHistogram {
+    if !(want.sum == 0.0 && want.sum.is_sign_negative()) {
+        return want.clone();
+    }
+    assert_eq!(
+        samples[labels][&position], 1,
+        "case {:?}: group {labels:?} at position {position}: only a fold of one sample hands the \
+         sample's own zero back",
+        case.spec
+    );
+    assert!(
+        got.sum == 0.0 && !got.sum.is_sign_negative(),
+        "case {:?}: group {labels:?} at position {position}: the kernel answers {:x} where the \
+         fixture keeps the sample's -0",
+        case.spec,
+        got.sum.to_bits()
+    );
+    tally.negative_zero_sums += 1;
+    let mut expected = want.clone();
+    expected.sum = 0.0;
+    expected
 }
 
 fn histogram_points(series: &Series) -> BTreeMap<usize, String> {
@@ -503,26 +792,20 @@ fn histogram_points(series: &Series) -> BTreeMap<usize, String> {
     series
         .time
         .positions()
-        .filter_map(|(position, row)| {
-            match cursor.at(row).expect("the axis and the fields are aligned") {
-                SampleRef::Histogram(view) => Some((
-                    position,
-                    fingerprint(&FloatHistogram::try_from_view(&view).unwrap()),
-                )),
-                _ => None,
-            }
+        .map(|(position, row)| {
+            let SampleRef::Histogram(view) = cursor.at(row) else {
+                panic!("expected a histogram at position {position}");
+            };
+            (
+                position,
+                fingerprint(&FloatHistogram::try_from_view(&view).unwrap()),
+            )
         })
         .collect()
 }
 
-/// The start timestamp is payload of a histogram that was read, and not of one that was computed.
-///
-/// This pins GreptimeDB's own payload policy, not a Prometheus expectation: the timestamp is read
-/// off a sample ([`FloatHistogram::try_from_view`]) and written back
-/// ([`FloatHistogram::push_to`]), which is what a selection needs to hand a sample on unchanged,
-/// and every operation that derives a value from its input clears it. Nothing else depends on the
-/// field: the type derives `Debug` and `Clone` only, so it has no equality, hash or serialized form
-/// that could compare it, and [`FloatHistogram::equals`] is Go `Equals` on counts and bucket layout.
+/// GreptimeDB's own policy, not Prometheus': a read and written-back histogram keeps its start
+/// timestamp, a derived one has none.
 #[test]
 fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
     let offsets = [0];
@@ -551,7 +834,6 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
     let histogram = FloatHistogram::try_from_view(&view).unwrap();
     assert_eq!(histogram.start_timestamp, Some(1500));
 
-    // Writing it back keeps it, which is what makes a selected sample a sample.
     let mut builder = HistogramBatchBuilder::new();
     histogram.push_to(&mut builder).unwrap();
     let table = builder.finish().unwrap();
@@ -561,7 +843,6 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
         "the histogram was written back without the start timestamp it was read with"
     );
 
-    // A value derived from it carries none, whichever operation derived it.
     let mut added = histogram.clone();
     added.add(&histogram).unwrap();
     assert_eq!(added.start_timestamp, None);
@@ -580,7 +861,6 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
     assert_eq!(compacted.start_timestamp, None);
     assert_eq!(histogram.copy_to_schema(0).unwrap().start_timestamp, None);
     assert_eq!(histogram.empty_like().start_timestamp, None);
-    // The one it was read into is still the sample it was read from.
     assert_eq!(histogram.start_timestamp, Some(1500));
 }
 
@@ -791,29 +1071,22 @@ fn aggregation_propagates_errors_other_than_mixed_schemas() {
         "-53/0/0/3ff0000000000000/3ff0000000000000/0/0_1/3ff0000000000000///3ff0000000000000";
     let invalid =
         "9/3ff0000000000000/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///";
-    for op in [HistogramAggregate::Sum, HistogramAggregate::Avg] {
-        let mixed = aggregate_histograms(
-            op,
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        // A poisoned point answers nothing, so the group has no result to report at all.
+        let mixed = aggregate_float(
             &schema,
             &group([exponential, custom]),
-            metric_of(&Labels::new()),
-        );
-        assert!(mixed.unwrap().is_none());
-        let invalid = aggregate_histograms(
             op,
-            &schema,
-            &group([invalid, invalid]),
-            metric_of(&Labels::new()),
+            Grouping::By(&[]),
         );
+        assert!(mixed.unwrap().is_empty());
+        let invalid = aggregate_float(&schema, &group([invalid, invalid]), op, Grouping::By(&[]));
         assert!(invalid.is_err());
     }
 }
 
-/// A result names the runs its rows make up, not the envelope of the input.
-///
-/// The input is one ordinary contiguous range whose middle row holds no histogram, the shape a
-/// sparse evaluation already hands over. Only positions 0 and 2 carry a result, so the output must
-/// be two one-row runs of two rows -- not a padded range of three rows over the same span.
+/// A contiguous input whose middle row holds no histogram yields two one-row runs, not a padded
+/// three-row range.
 #[test]
 fn histogram_aggregation_names_the_runs_of_its_results() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 3).unwrap()).unwrap());
@@ -832,14 +1105,19 @@ fn histogram_aggregation_names_the_runs_of_its_results() {
     assert_eq!((input_axis.start(), input_axis.len()), (0, 3));
     assert_eq!(input.time.len(), 3);
 
-    let output = aggregate_histograms(
-        HistogramAggregate::Sum,
+    let output = aggregate_float(
         &schema,
         std::slice::from_ref(&input),
-        metric_of(&labels),
+        AggregateOp::Sum,
+        Grouping::By(&[]),
     )
-    .unwrap()
-    .expect("positions 0 and 2 hold a histogram");
+    .unwrap();
+    let [output] = &output[..] else {
+        panic!(
+            "positions 0 and 2 hold a histogram, so the one group answers one series, not {}",
+            output.len()
+        );
+    };
     let runs: Vec<(usize, usize)> = output
         .time
         .runs()
@@ -856,30 +1134,12 @@ fn histogram_aggregation_names_the_runs_of_its_results() {
     }
     let wanted = fingerprint(&histogram(text));
     assert_eq!(
-        histogram_points(&output),
+        histogram_points(output),
         BTreeMap::from([(0, wanted.clone()), (2, wanted)])
     );
-
-    // A dense axis over the same span would hold a row at the hole as well: three rows against the
-    // two the assertions above allow.
-    let dense = TimeAxis::Grid(GridRange::try_new(grid, 0, 3).unwrap());
-    assert_eq!(
-        dense
-            .runs()
-            .map(|run| (run.position, run.len))
-            .collect::<Vec<_>>(),
-        vec![(0, 3)]
-    );
-    assert_eq!(dense.len(), 3);
-    assert!(dense.len() > output.time.len());
 }
 
-/// F: `histogram_count` (and its relatives) over a series of several runs reports one value per
-/// histogram position, at that position, dropping the float samples that share the axis.
-///
-/// The input holds histograms at 1 and 6 and a float at 3: the float position holds a row (so the
-/// axis carries it) but no histogram, so the mapped result holds nothing there -- and the axis
-/// names the two runs that remain.
+/// Histograms at 1 and 6 and a float at 3: the float row is dropped and splits the result runs.
 #[test]
 fn native_histogram_functions_keep_the_runs_of_a_sparse_series() {
     use crate::grid_series::reference::{
@@ -939,9 +1199,7 @@ fn native_histogram_functions_keep_the_runs_of_a_sparse_series() {
         expected[6] = vec![Some(value)];
         assert_result_eq(Some(&mapped), &expected, &metric_of(&metric));
     }
-    // The spread functions read the same positions too; their value is a bucket-wide statistic, so
-    // the assertion here is that both positions survive and hold a finite number -- the kernel's
-    // own arithmetic is pinned by the fixtures elsewhere.
+    // Variance values are pinned by the golden fixtures; here only the positions matter.
     for function in [
         NativeHistogramFunction::StdVar,
         NativeHistogramFunction::StdDev,

@@ -712,7 +712,7 @@ async fn test_index_build_uses_physical_file_region_and_logical_manifest_region(
                 flushed_entry_id: None,
                 flushed_sequence: None,
                 committed_sequence: None,
-                wal_recovery: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -2314,10 +2314,7 @@ async fn test_build_series_index_rejects_non_metric_region() {
         )
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("sparse metric metadata"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("Narthex"), "{error}");
     engine.stop().await.unwrap();
 }
 

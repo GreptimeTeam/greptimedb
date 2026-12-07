@@ -29,7 +29,7 @@ pub(crate) const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PAGE_STORED_LIMIT: usize = PAGE_LIMIT + PAGE_TARGET;
 pub(crate) const ROOT_CAPACITY: usize = (PAGE_TARGET - 12) / 56;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PayloadReference {
     pub(crate) offset: u64,
     pub(crate) stored: u32,
@@ -85,8 +85,8 @@ impl PayloadReference {
     }
     pub(crate) fn unpack(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         require(
-            bytes.len() == self.stored as usize && codec::checksum(bytes) == self.checksum,
-            "series payload checksum mismatch",
+            bytes.len() == self.stored as usize,
+            "series payload length mismatch",
         )?;
         codec::decompress(bytes, self.compression, self.decoded as usize)
     }
@@ -123,7 +123,7 @@ pub(crate) fn pack(
     Ok((reference, stored))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PageReference {
     pub(crate) first: MetricSeriesId,
     pub(crate) last: MetricSeriesId,
@@ -293,6 +293,13 @@ pub(crate) enum Page {
     Internal(Vec<PageReference>),
 }
 impl Page {
+    pub(crate) fn blocks(&self) -> Result<&[Block]> {
+        match self {
+            Self::Leaf(blocks) => Ok(blocks),
+            Self::Internal(_) => Err(unsupported("expected a series metadata leaf")),
+        }
+    }
+
     pub(crate) fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
             + match self {
@@ -464,10 +471,7 @@ impl Trailer {
         }
         let length = c.u64()?;
         let payload_end = c.u64()?;
-        require(
-            c.take(8)? == MAGIC && c.u64()? == codec::checksum(&bytes[..88]),
-            "series trailer checksum/magic mismatch",
-        )?;
+        require(c.take(8)? == MAGIC, "series trailer magic mismatch")?;
         require(
             length == file_length
                 && payload_end >= HEADER_SIZE
