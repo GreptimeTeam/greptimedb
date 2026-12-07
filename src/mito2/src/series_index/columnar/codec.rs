@@ -156,24 +156,16 @@ impl PayloadDecoder {
                         self.context.insert(created)
                     }
                 };
-                // Reset even after a previous corrupt, truncated, or oversized frame.
-                context
-                    .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
-                    .map_err(|e| invalid(format!("series decoder reset: {e}")))?;
-                self.output.clear();
-                // The bounded, validated metadata length controls the allocation,
-                // never the frame's claimed size. One extra byte detects overflow.
+                // The validated metadata length bounds the destination, even if the reused
+                // allocation is larger or the frame declares a different decoded size.
                 self.output
-                    .try_reserve_exact(decoded + 1)
+                    .try_reserve_exact(decoded.saturating_sub(self.output.len()))
                     .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
-                zstd::stream::read::Decoder::with_context(bytes, context)
-                    .take(decoded as u64 + 1)
-                    .read_to_end(&mut self.output)
+                self.output.resize(decoded, 0);
+                let written = context
+                    .decompress(self.output.as_mut_slice(), bytes)
                     .map_err(|e| invalid(format!("series decompression: {e}")))?;
-                require(
-                    self.output.len() == decoded,
-                    "series decoded length mismatch",
-                )?;
+                require(written == decoded, "series decoded length mismatch")?;
                 Ok(&self.output)
             }
             id => Err(unsupported(format!("series compression {id}"))),
