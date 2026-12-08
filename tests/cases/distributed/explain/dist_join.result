@@ -166,7 +166,6 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 +-+-+-+
 | 0_| 0_|_SortPreservingMergeExec: [p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST] REDACTED
 |_|_|_SortExec: expr=[p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
-|_|_|_ProjectionExec: expr=[p_id@0 as p_id, p_key@1 as p_key, p_val@2 as p_val, b_id@5 as b_id, b_key@6 as b_key, b_val@7 as b_val] REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_MaterializeExec REDACTED
@@ -181,13 +180,6 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
-|_|_|_SeqScan
-|_|_|_|
-| 1_| 2_|_REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
 |_|_|_RepartitionExec: partitioning=REDACTED
@@ -222,6 +214,27 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 | 6    | 10    | 700   | 1    | 10    | 1     |
 | 6    | 10    | 700   | 2    | 10    | 2     |
 +------+-------+-------+------+-------+-------+
+
+-- The two sides share the column name `ts`, and the sort below pushes a dynamic filter on
+-- `b.ts` down. The broadcast stage publishes no remote dynamic filter, so no bound of `b.ts`
+-- can be resolved to the `ts` of the probe side and drop the rows that join here.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, b.b_id, b.ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY b.ts DESC, p.p_id, b.b_id
+LIMIT 5;
+
++------+------+-------------------------+
+| p_id | b_id | ts                      |
++------+------+-------------------------+
+| 4    | 101  | 1970-01-01 00:00:02.003 |
+| 2    | 2    | 1970-01-01 00:00:02.002 |
+| 6    | 2    | 1970-01-01 00:00:02.002 |
+| 2    | 1    | 1970-01-01 00:00:02.001 |
+| 6    | 1    | 1970-01-01 00:00:02.001 |
++------+------+-------------------------+
 
 DROP TABLE dist_join_probe;
 

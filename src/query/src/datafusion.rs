@@ -199,9 +199,12 @@ impl DatafusionQueryEngine {
 
     /// Rewrites a join of two distributed inputs into a materialized broadcast join when the
     /// statistics of the query favor a broadcast build side.
+    ///
+    /// Runs on the optimized plan: the columns of both sides are the ones the query reads, so the
+    /// template and the materialized payload are as narrow as the plan itself.
     async fn maybe_materialize_volatile_broadcast(
         &self,
-        analyzed_plan: &LogicalPlan,
+        optimized_plan: &LogicalPlan,
         ctx: &QueryEngineContext,
     ) -> Result<LogicalPlan> {
         use crate::dist_plan::{
@@ -254,6 +257,32 @@ impl DatafusionQueryEngine {
             plan.inputs().iter().any(|input| contains_zero_limit(input))
         }
 
+        /// Whether `expr` holds a subquery anywhere: an uncorrelated scalar subquery, an
+        /// `IN (SELECT ...)`, an `EXISTS`, or a set comparison.
+        ///
+        /// The remote join runs once per probe region, so a subquery in its condition would run
+        /// once per region: every region would scan the subquery's tables again, and the regions
+        /// could compare against different values. `Expr::is_volatile` does not look into a
+        /// subquery's plan, so this is checked separately.
+        fn contains_subquery(expr: &datafusion_expr::Expr) -> bool {
+            let mut found = false;
+            let _ = expr.apply(|expr| {
+                if matches!(
+                    expr,
+                    datafusion_expr::Expr::ScalarSubquery(_)
+                        | datafusion_expr::Expr::InSubquery(_)
+                        | datafusion_expr::Expr::Exists(_)
+                        | datafusion_expr::Expr::SetComparison(_)
+                ) {
+                    found = true;
+                    Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop)
+                } else {
+                    Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+                }
+            });
+            found
+        }
+
         fn find_materializable_small(
             plan: &LogicalPlan,
         ) -> Option<(
@@ -277,6 +306,12 @@ impl DatafusionQueryEngine {
                     .on
                     .iter()
                     .any(|(left, right)| left.is_volatile() || right.is_volatile())
+                // A subquery in the join condition would run once per probe region.
+                && !join
+                    .on
+                    .iter()
+                    .any(|(left, right)| contains_subquery(left) || contains_subquery(right))
+                && !join.filter.as_ref().is_some_and(contains_subquery)
                 && !join.on.is_empty()
                 && let Some((large_plan, large)) = strip_merge_scan(&join.left)
                 && let Some((small_plan, small)) = strip_merge_scan(&join.right)
@@ -298,15 +333,15 @@ impl DatafusionQueryEngine {
             .configuration_parameter()
             .experimental_dist_join()
         {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         }
-        if contains_zero_limit(analyzed_plan) {
-            return Ok(analyzed_plan.clone());
+        if contains_zero_limit(optimized_plan) {
+            return Ok(optimized_plan.clone());
         }
         let Some((original_join, large_plan, large, small_plan, small_scan)) =
-            find_materializable_small(analyzed_plan)
+            find_materializable_small(optimized_plan)
         else {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         };
         // The materialized payload is encoded from the remote plan, and Substrait/Arrow IPC can
         // drop the JSON2 extension type that `JsonSchemaConcretizeRule` put on a boundary schema.
@@ -314,7 +349,7 @@ impl DatafusionQueryEngine {
         if has_json2_boundary_schema(large.schema())
             || has_json2_boundary_schema(small_scan.schema())
         {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         }
         // Apply the same cost heuristic as the materialized broadcast rewrite, trying both
         // orientations:
@@ -327,13 +362,13 @@ impl DatafusionQueryEngine {
             .extensions
             .get::<DistJoinStats>()
         else {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         };
         let (Some(left_table), Some(right_table)) = (
             side_base_table_id(large.input()),
             side_base_table_id(small_scan.input()),
         ) else {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         };
         // `favors_right_build(probe, build)` = probe_regions * build_bytes < probe_bytes.
         let materialize_right = stats.favors_right_build(left_table, right_table);
@@ -341,7 +376,7 @@ impl DatafusionQueryEngine {
         if materialize_right == materialize_left {
             // Neither orientation favors a broadcast, or both do (degenerate equal stats):
             // keep the plan unchanged.
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         }
         // The build side is materialized in the frontend's memory, so a build table above the
         // planning bound keeps the frontend join. This is the only size decision of the
@@ -355,17 +390,18 @@ impl DatafusionQueryEngine {
         let Some(build_stats) = stats.tables.get(&build_table) else {
             // The heuristic above already requires the build table, but without its statistics
             // there is nothing to bound the broadcast with: keep the plan unchanged.
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         };
         if build_stats.total_bytes > MAX_BROADCAST_BUILD_BYTES {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         }
-        // From here on `large`/`small` mean the probe/build sides of the broadcast:
-        // swap them when the heuristic favors the original left side as the build.
-        let (large_plan, large, small_scan) = if materialize_left {
-            (small_plan, small_scan, large)
+        // From here on `large_plan`/`small_scan` mean the probe/build sides of the broadcast:
+        // swap them when the heuristic favors the original left side as the build. Only the plan
+        // of the probe side and the `MergeScan` of the build side are used below.
+        let (large_plan, small_scan) = if materialize_left {
+            (small_plan, large)
         } else {
-            (large_plan, large, small_scan)
+            (large_plan, small_scan)
         };
         // The build side is evaluated once, on the frontend: `Materialize` is the local
         // child of the broadcast merge stage, and the remote join reads its batches from
@@ -409,15 +445,23 @@ impl DatafusionQueryEngine {
             }
         };
         let Some(remote_input) = restored_plan else {
-            return Ok(analyzed_plan.clone());
+            return Ok(optimized_plan.clone());
         };
+        // The remote join is encoded after the build side is materialized, so a plan the pinned
+        // Substrait producer rejects (e.g. a `SimilarTo` the producer does not support) would
+        // fail the query there. Check the encoding of the template with the data slot still
+        // empty, while keeping the frontend join is still possible.
+        if !crate::dist_plan::encodes_remote_plan(&remote_input) {
+            return Ok(optimized_plan.clone());
+        }
         // The regions run `remote_input`; its only table scan is the probe fragment, so the
         // merge stage is routed to the probe regions. The frontend runs
         // `Materialize(build)` and binds the batches into the data slot of `remote_input`.
-        let mut outer = MaterializeBroadcastJoin::new(remote_input, build_materialize);
-        if let Some(id) = large.remote_dyn_filter_producer_id() {
-            outer = outer.with_remote_dyn_filter_producer_id(id);
-        }
+        //
+        // The stage takes no remote dynamic filter producer id: the join output holds columns of
+        // both tables, so a region cannot tell which side a pushed filter names when both sides
+        // share a column name, and resolving it by name would silently drop valid rows.
+        let outer = MaterializeBroadcastJoin::new(remote_input, build_materialize);
 
         struct Replace {
             original: Join,
@@ -437,7 +481,7 @@ impl DatafusionQueryEngine {
                 Ok(Transformed::no(plan))
             }
         }
-        Ok(analyzed_plan
+        Ok(optimized_plan
             .clone()
             .rewrite(&mut Replace {
                 original: original_join,
@@ -859,9 +903,6 @@ impl DatafusionQueryEngine {
                 |_, _| {},
             )?
         };
-        let analyzed_plan = self
-            .maybe_materialize_volatile_broadcast(&analyzed_plan, ctx)
-            .await?;
 
         expr_depth::validate_plan(&analyzed_plan)?;
         logger.after_analyze = Some(analyzed_plan.clone());
@@ -879,6 +920,14 @@ impl DatafusionQueryEngine {
                 .optimizer()
                 .optimize(analyzed_plan, state, |_, _| {})?
         };
+
+        // The broadcast rewrite runs on the optimized plan, so the projection pruning of the
+        // optimizer has already narrowed both sides of the join to the columns the query reads:
+        // the remote join template, the materialized build side and the payload derived from it
+        // carry only those columns.
+        let optimized_plan = self
+            .maybe_materialize_volatile_broadcast(&optimized_plan, ctx)
+            .await?;
 
         expr_depth::validate_plan(&optimized_plan)?;
         common_telemetry::debug!("Create physical plan, optimized plan: {optimized_plan}");
@@ -3301,8 +3350,8 @@ mod tests {
         panic!("the EXPLAIN output has no logical plan: {batches:?}");
     }
 
-    /// The analyzed and materialized logical plan of `plan`, as the engine plans it for
-    /// execution: the distributed analyzer runs first, then the broadcast rewrite.
+    /// The logical plan of `plan` as the engine plans it for execution: the distributed analyzer
+    /// runs first, then the optimizer, then the broadcast rewrite.
     async fn materialized_logical_plan(
         engine: &DatafusionQueryEngine,
         ctx: &mut QueryEngineContext,
@@ -3320,8 +3369,12 @@ mod tests {
             .analyzer()
             .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
             .unwrap();
+        let optimized = state
+            .optimizer()
+            .optimize(analyzed, state, |_, _| {})
+            .unwrap();
         engine
-            .maybe_materialize_volatile_broadcast(&analyzed, ctx)
+            .maybe_materialize_volatile_broadcast(&optimized, ctx)
             .await
             .unwrap()
     }
@@ -3439,6 +3492,79 @@ mod tests {
         let explained = explain_logical_plan(query_engine, &mut ctx, &plan).await;
         assert!(!explained.contains("MaterializeBroadcastJoin"));
         assert_eq!(3, calls.load(Ordering::SeqCst));
+    }
+
+    /// The rewrite runs on the optimized plan, so the projection pruning of the optimizer has
+    /// already narrowed both sides of the join: neither the remote join template nor the
+    /// materialized build side carries a column the query does not read.
+    #[tokio::test]
+    async fn test_materialize_broadcast_uses_the_pruned_join_sides() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let mut ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        // Only the join keys are read, so `host` is unused on both sides.
+        let plan = LogicalPlanBuilder::from(dist_join_test_plan())
+            .project(vec![col("probe.number"), col("build.number")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
+        let broadcast = assert_materialized_broadcast(&materialized);
+
+        let probe = broadcast
+            .probe_input()
+            .expect("the template joins the data slot with the probe fragment");
+        assert_eq!(
+            vec!["number"],
+            probe
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            "the probe fragment carries only the columns the query reads, got:\n{}",
+            probe.display_indent()
+        );
+
+        let build = broadcast.build_input();
+        assert_eq!(
+            vec!["number"],
+            build
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            "the materialized build side carries only the columns the query reads, got:\n{}",
+            build.display_indent()
+        );
+
+        // The data slot the regions read has the schema of the build side, so the payload holds
+        // exactly those columns.
+        let mut slot_schema = None;
+        let _ = broadcast.remote_input().apply(|node| {
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(slot) = extension.node.as_any().downcast_ref::<MaterializedInput>()
+            {
+                slot_schema = Some(slot.schema().clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        assert_eq!(
+            Some(build.schema()),
+            slot_schema.as_ref(),
+            "the data slot expects the columns the build side materializes"
+        );
     }
 
     /// The gating of the automatic path: without the session opt-in, without the distributed
@@ -3877,6 +4003,129 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    /// `merge_scan_join_plan(None)` with `filter` as the residual join predicate.
+    fn merge_scan_join_plan_with_filter(filter: Option<datafusion_expr::Expr>) -> LogicalPlan {
+        let LogicalPlan::Join(join) = merge_scan_join_plan(None) else {
+            panic!("the fixture is a join")
+        };
+        LogicalPlan::Join(
+            datafusion_expr::Join::try_new(
+                join.left,
+                join.right,
+                join.on,
+                filter,
+                join.join_type,
+                join.join_constraint,
+                join.null_equality,
+                join.null_aware,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn broadcast_ctx(query_engine: &DatafusionQueryEngine) -> QueryEngineContext {
+        let mut ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        // The statistics favor the build table, so only the guard of the test can keep the plan.
+        ctx.state_mut()
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(DistJoinStats {
+                tables: dist_join_test_stats(),
+            });
+        ctx
+    }
+
+    /// A subquery in the join condition keeps the frontend join: the remote join runs once per
+    /// probe region, so the subquery would run once per region and the regions could compare
+    /// against different values.
+    #[tokio::test]
+    async fn test_materialize_broadcast_rejects_subquery_join_condition() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        let scalar_subquery = datafusion_expr::Expr::ScalarSubquery(datafusion_expr::Subquery {
+            subquery: Arc::new(
+                LogicalPlanBuilder::empty(true)
+                    .project(vec![lit(1i64).alias("max_v")])
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ),
+            outer_ref_columns: Vec::new(),
+            spans: Default::default(),
+        });
+        // `probe.number + build.number > (SELECT 1)`, i.e. a subquery in `Join.filter`.
+        let filter = (col("probe.number") + col("build.number")).gt(scalar_subquery);
+        let plan = merge_scan_join_plan_with_filter(Some(filter));
+
+        let ctx = broadcast_ctx(query_engine);
+        let materialized = query_engine
+            .maybe_materialize_volatile_broadcast(&plan, &ctx)
+            .await
+            .unwrap();
+
+        assert!(
+            find_broadcast_join(&materialized).is_none(),
+            "a subquery in the join condition must keep the frontend join, got:\n{}",
+            materialized.display_indent()
+        );
+        assert_eq!(plan, materialized);
+    }
+
+    /// An expression the pinned Substrait producer rejects (`SIMILAR TO`) keeps the frontend
+    /// join: the remote join is encoded only after the build side is materialized, so the rewrite
+    /// checks the encoding of the empty template first instead of failing the query there.
+    #[tokio::test]
+    async fn test_materialize_broadcast_rejects_unencodable_join_condition() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        let similar_to = datafusion_expr::Expr::SimilarTo(datafusion_expr::Like {
+            negated: false,
+            expr: Box::new(col("probe.host")),
+            pattern: Box::new(lit("p%")),
+            escape_char: None,
+            case_insensitive: false,
+        });
+        for (name, filter, rewritten) in [
+            ("similar to", similar_to, false),
+            ("plain comparison", col("probe.number").gt(lit(1i64)), true),
+        ] {
+            let plan = merge_scan_join_plan_with_filter(Some(filter));
+            let ctx = broadcast_ctx(query_engine);
+            let materialized = query_engine
+                .maybe_materialize_volatile_broadcast(&plan, &ctx)
+                .await
+                .unwrap();
+
+            if rewritten {
+                assert_materialized_broadcast(&materialized);
+            } else {
+                assert!(
+                    find_broadcast_join(&materialized).is_none(),
+                    "an unencodable join condition ({name}) must keep the frontend join, got:\n{}",
+                    materialized.display_indent()
+                );
+                assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
+            }
+        }
     }
 
     /// A JSON2 column on either boundary of the candidate join keeps the frontend join: the

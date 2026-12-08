@@ -541,6 +541,34 @@ fn materialize_under_repartition(child: &Arc<dyn ExecutionPlan>) -> Option<Arc<M
     Some(Arc::new(stage.clone()))
 }
 
+/// Whether the pinned Substrait producer encodes `plan`, i.e. whether a remote stage can run it.
+///
+/// A broadcast merge stage encodes its remote join only after the build side is materialized, so
+/// a plan the producer rejects would fail the query there. A caller that can keep another plan
+/// (the materialized broadcast join rewrite) checks the same encoding first.
+pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
+    MergeScanExec::encode_plan(plan).is_ok()
+}
+
+/// Upper bound on the encoded payload of one broadcast build side.
+///
+/// A region request carries the whole encoded remote join in one gRPC message, and the default
+/// transport limit is 512 MiB (`common_grpc::channel_manager::DEFAULT_MAX_GRPC_SEND_MESSAGE_SIZE`).
+/// The build side is bounded by its on-disk size while the plan is built, which uncompressed IPC
+/// can expand beyond that limit, so the size of the payload is checked before it is shipped.
+pub(crate) const MAX_BROADCAST_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+/// Rejects an encoded remote plan that no region request can carry.
+fn ensure_broadcast_payload_fits(payload: usize) -> Result<()> {
+    if payload <= MAX_BROADCAST_PAYLOAD_BYTES {
+        return Ok(());
+    }
+
+    Err(DataFusionError::ResourcesExhausted(format!(
+        "the encoded broadcast build side is {payload} bytes, above the {MAX_BROADCAST_PAYLOAD_BYTES} bytes one region request can carry"
+    )))
+}
+
 /// The broadcast variant additionally owns the [`MaterializeExec`] that evaluates the build
 /// side on the frontend, and the shared payload of the bound remote join. Both are computed
 /// once and reused by every output partition.
@@ -758,7 +786,7 @@ impl MergeScanExec {
     }
 
     /// Encodes the remote join once per stage; every region request reuses the bytes.
-    fn encode_plan(plan: &LogicalPlan) -> Result<Bytes> {
+    pub(crate) fn encode_plan(plan: &LogicalPlan) -> Result<Bytes> {
         DFLogicalSubstraitConvertor
             .encode(plan, DefaultSerializer)
             .map_err(|error| DataFusionError::External(Box::new(error)))
@@ -826,7 +854,11 @@ impl MergeScanExec {
                     let encode_input = bound_plan.clone();
                     let prepared = broadcast
                         .prepared
-                        .get_or_try_init(move || async move { Self::encode_plan(&encode_input) })
+                        .get_or_try_init(move || async move {
+                            let payload = Self::encode_plan(&encode_input)?;
+                            ensure_broadcast_payload_fits(payload.len())?;
+                            Ok::<Bytes, DataFusionError>(payload)
+                        })
                         .await
                         .cloned()?;
                     (bound_plan, Some(prepared))
@@ -1343,10 +1375,13 @@ impl ExecutionPlan for MergeScanExec {
         }
 
         let Some(remote_dyn_filter_producer_id) = self.remote_dyn_filter_producer_id else {
-            // Missing RDF identity disables only RDF, not normal execution.
-            common_telemetry::warn!(
-                "MergeScan remote dynamic filter producer id is not assigned; skipping remote dynamic filter pushdown"
-            );
+            // Missing RDF identity disables only RDF, not normal execution. A broadcast stage
+            // never has one on purpose, so only an unexpected missing id is reported.
+            if self.broadcast.is_none() {
+                common_telemetry::warn!(
+                    "MergeScan remote dynamic filter producer id is not assigned; skipping remote dynamic filter pushdown"
+                );
+            }
             self.captured_remote_dyn_filters.lock().unwrap()[pushdown_phase_slot(phase)].clear();
             let new_self = Arc::new(self.clone());
 
@@ -1646,7 +1681,7 @@ mod tests {
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use datafusion_common::DFSchema;
-    use datafusion_expr::{LogicalPlanBuilder, col, lit};
+    use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{
         Column, DynamicFilterPhysicalExpr, lit as physical_lit,
@@ -1843,6 +1878,21 @@ mod tests {
         );
     }
 
+    /// The encoded build side has to fit in one region request: one byte above the transport
+    /// limit is rejected where the payload is encoded, so the query does not fail in the
+    /// transport with an opaque message-size error.
+    #[test]
+    fn broadcast_payload_size_is_checked_against_the_transport_limit() {
+        assert!(ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES).is_ok());
+
+        let error = ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES + 1)
+            .expect_err("an oversized payload is rejected");
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(_)),
+            "an oversized payload is a resource limit, got {error:?}"
+        );
+    }
+
     #[test]
     fn merge_scan_advertises_ordering_when_each_partition_reads_at_most_one_region() {
         let exec = merge_scan_exec_with_sorted_input(3, 3);
@@ -1984,6 +2034,81 @@ mod tests {
                 .windows(2)
                 .all(|pair| std::ptr::eq::<[u8]>(pair[0].as_ref(), pair[1].as_ref())),
             "both partitions ship the same encoded payload"
+        );
+    }
+
+    /// A broadcast stage ships no remote dynamic filter: its output holds the columns of both
+    /// joined tables, so a filter on a name both sides share (`ts`) cannot be remapped to the
+    /// right side in the region, and pushing it would silently drop valid rows.
+    #[tokio::test]
+    async fn merge_scan_broadcast_pushes_no_remote_dyn_filter_on_a_shared_column_name() {
+        // The join of the two tables shares the column name `ts`: `d.ts` and `b.ts` are two
+        // fields named `ts`, exactly like the remote join of a probe and a build table.
+        let side = |alias: &str, value: i64| {
+            LogicalPlanBuilder::empty(true)
+                .project(vec![lit(value).alias("ts")])
+                .unwrap()
+                .alias(alias)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let remote_plan = LogicalPlanBuilder::from(side("d", 1))
+            .join_on(
+                side("b", 2),
+                JoinType::Inner,
+                vec![col("d.ts").eq(col("b.ts"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let schema = Arc::new(remote_plan.schema().as_arrow().clone());
+        let (build, _executions) = CountingBuild::new(Vec::new(), schema.clone());
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            vec![RegionId::new(1024, 1)],
+            remote_plan,
+            schema.as_ref(),
+            Arc::new(TestRegionQueryHandler::new(Vec::new())),
+            QueryContext::arc(),
+            1,
+            // A broadcast stage never has an RDF producer id.
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
+            build,
+        ))));
+
+        // The filter above the join names `ts`; the two sides share that name.
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("ts", 1)) as Arc<_>],
+            physical_lit(true) as _,
+        ));
+        let propagation = exec
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: dyn_filter as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                        child_results: vec![PushedDown::Yes],
+                    }],
+                    self_filters: Vec::new(),
+                },
+                &ConfigOptions::new(),
+            )
+            .unwrap();
+
+        assert!(
+            matches!(propagation.filters.as_slice(), [PushedDown::No]),
+            "the filter must not be pushed down, got {:?}",
+            propagation.filters
+        );
+        assert!(
+            exec.captured_remote_dyn_filters().is_empty(),
+            "no filter may be shipped to the regions of a broadcast stage"
         );
     }
 

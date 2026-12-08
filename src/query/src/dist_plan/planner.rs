@@ -246,14 +246,16 @@ impl ExtensionPlanner for DistExtensionPlanner {
         // slot at execution time, encodes the bound join once and ships it to the regions.
         if let Some(broadcast_join) = node.as_any().downcast_ref::<MaterializeBroadcastJoin>() {
             let remote_input = broadcast_join.remote_input();
-            let Some(table_name) = Self::extract_full_table_name(remote_input)? else {
+            // `MaterializedInput` is a leaf, so the probe fragment is the only scan of the
+            // template. Routing and pruning only look at the probe fragment: a plan with two
+            // inputs clears the extracted predicates, which would disable region pruning.
+            let routing_plan = broadcast_join.probe_input().unwrap_or(remote_input);
+            let Some(table_name) = Self::extract_full_table_name(routing_plan)? else {
                 return Err(DataFusionError::Plan(
                     "a materialized broadcast join has no region route table".to_string(),
                 ));
             };
-            // `MaterializedInput` is a leaf, so the probe fragment is the only scan of the
-            // template and it selects the region route.
-            let (regions, series_disjoint) = self.get_regions(&table_name, remote_input).await?;
+            let (regions, series_disjoint) = self.get_regions(&table_name, routing_plan).await?;
 
             let session_state =
                 session
@@ -299,7 +301,9 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 self.region_query_handler.clone(),
                 query_ctx,
                 session.config().target_partitions(),
-                broadcast_join.remote_dyn_filter_producer_id(),
+                // The stage publishes no remote dynamic filters: its output spans both joined
+                // tables, so a filter cannot be remapped by unqualified column name.
+                None,
                 self.enable_per_region_metrics,
             )?
             .with_raw_series_disjoint(series_disjoint)?
@@ -978,7 +982,10 @@ mod tests {
     use table::table_name::TableName;
     use table::test_util::EmptyTable;
 
+    use datafusion_expr::JoinType;
+
     use super::{DistExtensionPlanner, physical_regions_disjoint};
+    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput};
     use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
 
     const LOGICAL_TABLE_ID: u32 = 1024;
@@ -1601,6 +1608,51 @@ mod tests {
             .unwrap();
         assert_eq!(regions.len(), 3);
         assert!(!disjoint);
+    }
+
+    /// Region pruning of a materialized broadcast join reads the probe fragment: the extracted
+    /// predicates of a plan with two inputs are cleared, so routing on the join template would
+    /// read every region of the probe table.
+    #[tokio::test]
+    async fn broadcast_region_pruning_uses_the_probe_fragment() {
+        let (planner, probe, table_name) =
+            planner_and_plan(vec![0, 1], physical_partition_expressions()).await;
+        // The probe filter alone selects the first region.
+        let (probe_regions, _) = planner.get_regions(&table_name, &probe).await.unwrap();
+        assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], probe_regions);
+
+        // The data slot carries the build side, which is unrelated to the probe's columns.
+        let build = LogicalPlanBuilder::empty(true)
+            .project(vec![lit(1i64).alias("build_key")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let slot = MaterializedInput::new(build.schema().clone(), Vec::new()).into_logical_plan();
+        let template = LogicalPlanBuilder::from(slot)
+            .join_on(
+                probe.clone(),
+                JoinType::Inner,
+                vec![df_col("build_key").eq(df_col("logical.host"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let node = MaterializeBroadcastJoin::new(template, build);
+
+        let (template_regions, _) = planner
+            .get_regions(&table_name, node.remote_input())
+            .await
+            .unwrap();
+        assert_all_logical_regions(template_regions);
+
+        let probe_fragment = node
+            .probe_input()
+            .expect("the template joins the data slot with the probe fragment");
+        let (regions, _) = planner
+            .get_regions(&table_name, probe_fragment)
+            .await
+            .unwrap();
+        assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
     }
 
     fn assert_all_logical_regions(mut regions: Vec<RegionId>) {
