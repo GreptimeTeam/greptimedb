@@ -98,8 +98,9 @@ template's subsections in its order:
 
 Delete the three conditional subsections when they do not apply; never leave an
 empty heading, an empty table row, or "N/A". A small PR answers each field in
-one line. Check every claim against the diff; mark what you could not check as
-"not verified".
+one line. These rules do not relax because an agent drafts the text: the author
+is accountable for every claim, so check each one against the diff or the
+linked issue and mark what you could not check as "not verified".
 
 Do not write design reasoning and do not argue correctness. No "we chose X
 because", "this is safe because", rejected alternatives, or how the bug was

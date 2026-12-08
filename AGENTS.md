@@ -125,12 +125,12 @@ portability and validation guidance in
 
 ## Before opening a PR
 
-Agents open or update PRs with the `greptimedb-create-pr` skill, not a personal
-skill of the same purpose. It writes the description in
-[PR descriptions](#pr-descriptions) and, when the author can access the private
-review repository, publishes the author's rationale there. After pushing new
-commits to an open PR, for example review fixes, publish a revision of the
-rationale (Step 6 of `greptimedb-create-pr`).
+Create or update every pull request with the `greptimedb-create-pr` skill, not
+a personal skill of the same purpose and not by hand. The skill defines the PR
+title and description and publishes the author's rationale to the private
+review repository when the author has access. After pushing new commits to an
+open PR, for example review fixes, run it again to update the description and
+publish a revision of the rationale.
 
 Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
 followed by a comparison with the published rationale, is optional; install it
@@ -154,41 +154,11 @@ as described in [`.agents/README.md`](.agents/README.md).
    `licenserc.toml` (`excludes`), and run `make check-enterprise-license`.
 9. Use a conventional-commit title, sign off commits (`git commit -s`), and sign
    the CLA.
-10. When creating or updating a pull request, follow
-   [`.github/pull_request_template.md`](.github/pull_request_template.md): include
-   the CLA statement, fill the change-intention subsections as described in
-   [PR descriptions](#pr-descriptions), and update checklist items accurately.
-   "This PR requires documentation updates" refers to the official docs site
-   repository ([`GreptimeTeam/docs`](https://github.com/GreptimeTeam/docs)), not
-   to rustdoc or comments in this repo. Check it only when that site would be
-   wrong or incomplete without a matching change; a change users cannot observe
-   does not need it.
-11. If the change must also land on release branches, add the matching
+10. If the change must also land on release branches, add the matching
    `backport-<target>` labels (e.g. `backport-v1.3` targets `release/v1.3`). The
    Backport workflow (`.github/workflows/backport.yml`) cherry-picks a merged PR
    onto each target branch and opens a backport PR automatically; on conflicts
    it aborts and files an issue for a manual backport.
-
-## PR descriptions
-
-[`.github/pull_request_template.md`](.github/pull_request_template.md) and
-`greptimedb-create-pr` define the same fields. The rules do not relax when an
-agent drafts the text: verify every claim against the diff, mark unchecked
-claims "not verified"; the author is accountable for what the description
-states. Leave out design reasoning (why this approach, rejected alternatives,
-why it is safe); it anchors reviewers to the author's view.
-
-| Field | Required content |
-| --- | --- |
-| Related issue or discussion | The issue, discussion, RFC, or incident; "No prior issue" when there is none. |
-| Problem | What is wrong or missing. |
-| Change | What the PR does, grouped by module or behavior rather than file by file. |
-| Behavior changes (if any) | Per case: previous behavior, new behavior. Not only the new behavior. |
-| New dependencies (if any) | Source, why existing dependencies do not cover the need, last release, recent activity, open issues, license. |
-| Storage format or public API changes (if any) | A bold summary plus a compatibility matrix covering upgrade, downgrade, mixed-version cluster, wire protocol, and public API, with evidence per row; follow invariant 1 in [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md). |
-| Non-goals | What the PR leaves out that a reviewer might expect, or "None." |
-| Constraints | Interface contracts, performance requirements, known limitations, or "None." |
-| Verification | What was run and the result. |
 
 ## More
 
