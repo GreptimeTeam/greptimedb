@@ -21,7 +21,7 @@ use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, Se
 use store_api::storage::{CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, piece_cursor, piece_identity, piece_scan, scan_error,
+    create_region, legacy_scan, piece, piece_cursor, piece_identity, piece_scan, scan_error,
     scan_open_error, scan_row_sequences, with_own_piece,
 };
 use crate::config::MitoConfig;
@@ -205,6 +205,33 @@ async fn create_target_with_expr(engine: &MitoEngine, target: RegionId, partitio
         .handle_request(target, RegionRequest::Create(request))
         .await
         .unwrap();
+}
+
+/// The range `region` reports it reads of `creator`'s data, as the refusal of `probe` states it.
+///
+/// A holder whose data does not fit the dispatched layout refuses the round and states the layout
+/// it actually holds, which is what the caller dispatches next.
+async fn reported_range(
+    engine: &MitoEngine,
+    region: RegionId,
+    creator: RegionId,
+    probe: ScanRequest,
+) -> String {
+    let err = scan_open_error(engine, region, probe).await;
+    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+        panic!("a dispatch that does not describe the data held must refuse the round: {err}");
+    };
+    discovered
+        .get(&creator.as_u64())
+        .and_then(|shards| shards.first())
+        .and_then(|shard| shard.partition_expr.clone())
+        .expect("the reported layout names the creator and its expression")
+}
+
+/// Two cursors, 0 and 1, on the same stated domain: the row each piece owes still comes from its
+/// own lower bound.
+fn piece_shards(lo: &str, hi: &str) -> Vec<CursorShard> {
+    vec![piece_cursor(lo, hi, 0), piece_cursor(lo, hi, 1)]
 }
 
 /// Creates the target region of a repartition in `partition_expr`, returning its schema.
@@ -689,12 +716,27 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
     // Two pieces of the window each holder reads, cursors 0 and 1: the row of series 1 (number 1)
     // and the row of series 4 (number 2) are owed by both, while the row of series 7 falls outside
     // the window, so the region filter drops it before anything attributes it to a piece.
-    let shards = |lo: &str, hi: &str| vec![piece_cursor(lo, hi, 0), piece_cursor(lo, hi, 1)];
+    //
+    // The range this holder reads of the file's domain is the range the refusal reports — the
+    // file's domain narrowed by the window — so the read is stated with exactly that range.
+    let target_range = reported_range(
+        &engine,
+        target,
+        source,
+        piece_scan(source, piece_shards("0", "5"), 0, 10),
+    )
+    .await;
+    let shards = |domain: String| {
+        vec![
+            CursorShard::new(Some(domain.clone()), 0),
+            CursorShard::new(Some(domain), 1),
+        ]
+    };
     let rows = scan_row_sequences(
         &engine,
         target,
         with_own_piece(
-            piece_scan(source, shards("0", "5"), 0, 10),
+            piece_scan(source, shards(target_range.clone()), 0, 10),
             target,
             vec![piece_cursor("0", "5", 0)],
         ),
@@ -709,11 +751,18 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
 
     // The same file read through a region window that owns the row of series 7 as well: no piece
     // selects it and the candidates disagree, so the read refuses instead of guessing a bound.
+    let sibling_range = reported_range(
+        &engine,
+        sibling,
+        source,
+        piece_scan(source, piece_shards("0", "6"), 0, 10),
+    )
+    .await;
     let err = scan_error(
         &engine,
         sibling,
         with_own_piece(
-            piece_scan(source, shards("0", "6"), 0, 10),
+            piece_scan(source, shards(sibling_range), 0, 10),
             sibling,
             vec![piece_cursor("0", "9", 0)],
         ),
@@ -739,19 +788,28 @@ async fn test_piece_scan_keeps_the_region_filter_for_an_identity_without_an_expr
     create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
     adopt_file(&engine, target, source_file).await;
 
-    // A cursor of 0 over the window the holder reads owes every row of it, and only those.
+    // A cursor of 0 over the range the holder reads owes every row of it, and only those. The
+    // range is the one the refusal reports — the file's domain narrowed by the window — because
+    // no API narrows that conjunction to the window alone.
     let expected = vec![(0, 1), (1000, 2)];
+    let held_range = reported_range(
+        &engine,
+        target,
+        source,
+        piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+    )
+    .await;
     let rows = scan_row_sequences(
         &engine,
         target,
         with_own_piece(
-            piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+            piece_scan(source, vec![CursorShard::new(Some(held_range), 0)], 0, 10),
             target,
             vec![piece_cursor("0", "5", 0)],
         ),
     )
     .await;
-    assert_eq!(expected, rows, "the window keeps the region filter");
+    assert_eq!(expected, rows, "the range keeps the region filter");
 
     // The same cursor stating no expression at all, which selects the creator's whole domain and
     // so claims rows this holder never delivers.
@@ -900,6 +958,10 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
             "a holder whose data does not fit the dispatched layout must refuse the round: {err}"
         );
     };
+    // The range the holder reads of the source's domain is the conjunction of the two
+    // expressions, which is what `PartitionExpr` states: no API narrows it to the window alone.
+    let left_range = piece("0", "9").and(piece("0", "5")).canonicalize();
+    let left_range_identity = left_range.as_json_str().unwrap();
     assert_eq!(
         BTreeMap::from([
             (
@@ -908,12 +970,18 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
             ),
             (
                 source.as_u64(),
-                vec![CursorShard::new(Some(piece_identity("0", "5")), 0)]
+                vec![CursorShard::new(Some(left_range_identity.clone()), 0)]
             ),
         ]),
         *discovered,
-        "the refusal states the window the holder reads and the domain it writes in"
+        "the refusal states the range the holder reads and the domain it writes in"
     );
+    // The reported range is what the caller re-dispatches, at the cursor it already committed.
+    let left_reported = discovered[&source.as_u64()][0]
+        .partition_expr
+        .clone()
+        .expect("the reported range names an expression");
+    assert_eq!(left_range_identity, left_reported);
 
     // The right holder is not in the dispatch at all, yet it holds data of the source.
     let err = scan_open_error(
@@ -925,6 +993,8 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let Error::PieceLayoutMismatch { discovered, .. } = err else {
         panic!("a holder the dispatch does not name must refuse the round: {err}");
     };
+    let right_range = piece("0", "9").and(piece("5", "9")).canonicalize();
+    let right_range_identity = right_range.as_json_str().unwrap();
     assert_eq!(
         BTreeMap::from([
             (
@@ -933,21 +1003,32 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
             ),
             (
                 source.as_u64(),
-                vec![CursorShard::new(Some(piece_identity("5", "9")), 0)]
+                vec![CursorShard::new(Some(right_range_identity.clone()), 0)]
             ),
         ]),
         *discovered,
-        "a holder states the creator it holds under the window it reads, and the domain it writes \
+        "a holder states the creator it holds under the range it reads, and the domain it writes \
          in, not the creator the dispatch names"
     );
+    let right_reported = discovered[&source.as_u64()][0]
+        .partition_expr
+        .clone()
+        .expect("the reported range names an expression");
+    assert_eq!(right_range_identity, right_reported);
 
-    // Corrected, each holder reads the rows its own window owns: the windows keep them apart, so
-    // the same file read by both delivers no row twice.
+    // Re-dispatched with the reported range, at the cursor already committed, each holder reads
+    // the rows its own window owns: the ranges keep them apart, so the same file read by both
+    // delivers no row twice.
     let rows = scan_row_sequences(
         &engine,
         left,
         with_own_piece(
-            piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+            piece_scan(
+                source,
+                vec![CursorShard::new(Some(left_reported), 0)],
+                0,
+                10,
+            ),
             left,
             vec![piece_cursor("0", "5", 0)],
         ),
@@ -962,7 +1043,12 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
         &engine,
         right,
         with_own_piece(
-            piece_scan(source, vec![piece_cursor("5", "9", 0)], 0, 10),
+            piece_scan(
+                source,
+                vec![CursorShard::new(Some(right_reported), 0)],
+                0,
+                10,
+            ),
             right,
             vec![piece_cursor("5", "9", 0)],
         ),

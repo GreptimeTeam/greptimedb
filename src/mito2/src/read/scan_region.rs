@@ -50,7 +50,7 @@ use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::value::{Value, timestamp_to_scalar_value};
+use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
@@ -631,11 +631,6 @@ impl ScanRegion {
                 continue;
             }
             let domain = narrow_piece_domain(meta.partition_expr.as_deref(), own_domain.as_ref());
-            // A file whose rows all fall outside the domain this holder routes in delivers no
-            // row: it is no part of the layout of what is read here.
-            if piece_domain_is_empty(&domain) {
-                continue;
-            }
             held.entry(meta.region_id.as_u64())
                 .or_default()
                 .push(domain);
@@ -664,7 +659,7 @@ impl ScanRegion {
             self.held_piece_layout()
                 .into_iter()
                 .map(|(creator, domains)| {
-                    let shards = piece_domain_identities(&reduced_piece_domains(&domains))
+                    let shards = piece_domain_identities(&domains)
                         .into_iter()
                         .map(|domain| CursorShard::new(domain, 0))
                         .collect();
@@ -2767,7 +2762,9 @@ type PieceDomain = Option<PartitionExpr>;
 /// The rows a file is read with: the domain its creator wrote it in, narrowed by the domain this
 /// holder routes in, because the region filter drops the rows outside it.
 ///
-/// `None` is the whole domain, which contributes nothing to narrow.
+/// The narrowing is [`PartitionExpr::and`], and the result is [`PartitionExpr::canonicalize`]d so
+/// that it is stated in the same form every parsed domain is, which is what makes the two
+/// comparable. `None` is the whole domain, which contributes nothing to narrow.
 fn narrow_piece_domain(
     file: Option<&PartitionExpr>,
     holder: Option<&PartitionExpr>,
@@ -2775,16 +2772,10 @@ fn narrow_piece_domain(
     match (file, holder) {
         (None, holder) => holder.cloned(),
         (file, None) => file.cloned(),
-        (Some(file), Some(holder)) => {
-            // The two domains are the same exactly when they name the same expression, which is
-            // the common case: stating their conjunction would describe the same rows in a form
-            // the dispatch does not name.
-            if file == holder {
-                Some(file.clone())
-            } else {
-                Some(file.clone().and(holder.clone()))
-            }
-        }
+        // The same domain narrows to itself: stating their conjunction would name the same rows
+        // in a form no dispatch states.
+        (Some(file), Some(holder)) if file == holder => Some(file.clone()),
+        (Some(file), Some(holder)) => Some(file.clone().and(holder.clone()).canonicalize()),
     }
 }
 
@@ -2805,21 +2796,48 @@ fn piece_domain_set(shards: &[CursorShard]) -> Result<Vec<PieceDomain>> {
         .collect()
 }
 
-/// Whether the two sets of domains admit the same rows.
+/// Whether the two sets of domains state the same value domains.
 ///
-/// The sets are compared over the values they admit, never over the number of entries: one domain
-/// a dispatch states as several adjacent pieces is the same domain, and the pieces keep their own
-/// cursors. Domains this layer cannot reduce to one column's intervals are compared by the
-/// expression they name, so an undecidable pair is unequal rather than silently accepted.
+/// The pieces one creator states are the domains one read covers, so they are combined into the
+/// single expression their disjunction states — with [`PartitionExpr`]'s own constructors — and
+/// handed to [`partition::simplify::simplify_merged_partition_expr`], which merges the adjacent
+/// ranges of a partitioned region and leaves every shape it cannot prove unchanged. The two sides
+/// are then compared by [`PartitionExpr`]'s own equality, so a domain a dispatch states as several
+/// adjacent pieces is the one domain it covers, while a pair the simplifier leaves different stays
+/// a disagreement: this layer proves nothing about what an expression admits.
+///
+/// A domain a creator states once per cursor is one domain, so identical pieces are folded once
+/// before the disjunction is built.
+///
+/// `None` states the whole value domain on both sides and is compared as such: it absorbs nothing
+/// it is not, and it equals only a side that also covers the whole domain.
 fn piece_domain_sets_equal(stated: &[PieceDomain], actual: &[PieceDomain]) -> bool {
-    if let (Some(stated_union), Some(actual_union)) =
-        (piece_domain_union(stated), piece_domain_union(actual))
-    {
-        return stated_union == actual_union;
+    piece_domain_union(stated) == piece_domain_union(actual)
+}
+
+/// The domain `domains` cover together, as the simplifier states their disjunction; `None` for the
+/// whole value domain.
+fn piece_domain_union(domains: &[PieceDomain]) -> PieceDomain {
+    let mut distinct: Vec<PartitionExpr> = Vec::with_capacity(domains.len());
+    for domain in domains {
+        let Some(expr) = domain else {
+            return None;
+        };
+        // A creator that states one domain once per cursor states one domain.
+        if !distinct.contains(expr) {
+            distinct.push(expr.clone());
+        }
     }
-    let stated = piece_domain_identities(stated);
-    let actual = piece_domain_identities(actual);
-    stated == actual
+    let mut union: Option<PartitionExpr> = None;
+    for expr in distinct {
+        union = Some(match union {
+            None => expr,
+            Some(union) => {
+                PartitionExpr::new(Operand::Expr(union), RestrictedOp::Or, Operand::Expr(expr))
+            }
+        });
+    }
+    union.map(partition::simplify::simplify_merged_partition_expr)
 }
 
 /// The canonical identities of `domains`, deduplicated, for stating a layout back.
@@ -2840,280 +2858,6 @@ fn describe_piece_domains(domains: &[PieceDomain]) -> String {
         .map(|identity| identity.unwrap_or_else(|| "whole value domain".to_string()))
         .collect();
     format!("[{}]", names.join(", "))
-}
-
-/// A set of value domains reduced to the values it admits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PieceDomainUnion {
-    /// Every value: a whole domain on either side.
-    Whole,
-    /// One column's intervals, sorted and merged; a value outside them is not admitted.
-    Intervals {
-        column: String,
-        ranges: Vec<PieceValueRange>,
-    },
-}
-
-/// One interval of a column's values; `inclusive` says whether the bound itself is admitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PieceValueRange {
-    lower: Option<(Value, bool)>,
-    upper: Option<(Value, bool)>,
-}
-
-impl PieceValueRange {
-    fn is_empty(&self) -> bool {
-        let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) =
-            (&self.lower, &self.upper)
-        else {
-            return false;
-        };
-        match lower.partial_cmp(upper) {
-            Some(std::cmp::Ordering::Less) => false,
-            Some(std::cmp::Ordering::Greater) => true,
-            Some(std::cmp::Ordering::Equal) => !(*lower_inclusive && *upper_inclusive),
-            // Values of different types never bound one interval.
-            None => true,
-        }
-    }
-
-    /// Whether `self` ends where `next` begins or after it, so the two admit one interval.
-    fn meets(&self, next: &Self) -> bool {
-        match (&self.upper, &next.lower) {
-            (None, _) | (_, None) => true,
-            (Some((upper, upper_inclusive)), Some((lower, lower_inclusive))) => {
-                match upper.partial_cmp(lower) {
-                    Some(std::cmp::Ordering::Less) => false,
-                    Some(std::cmp::Ordering::Equal) => *upper_inclusive || *lower_inclusive,
-                    Some(std::cmp::Ordering::Greater) => true,
-                    None => false,
-                }
-            }
-        }
-    }
-
-    fn merge_with(&mut self, next: &Self) {
-        let take_next_upper = match (&self.upper, &next.upper) {
-            (None, _) => false,
-            (Some(_), None) => true,
-            (Some((upper, upper_inclusive)), Some((next_upper, next_inclusive))) => {
-                match upper.partial_cmp(next_upper) {
-                    Some(std::cmp::Ordering::Less) => true,
-                    Some(std::cmp::Ordering::Equal) => *next_inclusive && !*upper_inclusive,
-                    _ => false,
-                }
-            }
-        };
-        if take_next_upper {
-            self.upper = next.upper.clone();
-        }
-    }
-}
-
-/// `domains` as the value domains they reduce to, so a layout states the domain it holds rather
-/// than the conjunction a file's domain and the holder's window happened to form.
-fn reduced_piece_domains(domains: &[PieceDomain]) -> Vec<PieceDomain> {
-    domains
-        .iter()
-        .map(
-            |domain| match piece_domain_union(std::slice::from_ref(domain)) {
-                Some(PieceDomainUnion::Whole) => None,
-                Some(PieceDomainUnion::Intervals { column, ranges }) => {
-                    piece_domain_from_ranges(&column, &ranges).unwrap_or_else(|| domain.clone())
-                }
-                None => domain.clone(),
-            },
-        )
-        .collect()
-}
-
-/// The expression of one column's single interval, or `None` for the whole domain or a shape this
-/// layer does not state back (several intervals are stated by the domains they came from).
-fn piece_domain_from_ranges(column: &str, ranges: &[PieceValueRange]) -> Option<PieceDomain> {
-    let [range] = ranges else {
-        return None;
-    };
-    let mut expr: Option<PartitionExpr> = None;
-    if let Some((value, inclusive)) = &range.lower {
-        let op = if *inclusive {
-            RestrictedOp::GtEq
-        } else {
-            RestrictedOp::Gt
-        };
-        expr = Some(PartitionExpr::new(
-            Operand::Column(column.to_string()),
-            op,
-            Operand::Value(value.clone()),
-        ));
-    }
-    if let Some((value, inclusive)) = &range.upper {
-        let op = if *inclusive {
-            RestrictedOp::LtEq
-        } else {
-            RestrictedOp::Lt
-        };
-        let upper = PartitionExpr::new(
-            Operand::Column(column.to_string()),
-            op,
-            Operand::Value(value.clone()),
-        );
-        expr = Some(match expr {
-            Some(lower) => lower.and(upper),
-            None => upper,
-        });
-    }
-    Some(expr)
-}
-
-/// Whether `domain` admits no row at all, so no read here delivers one of it.
-fn piece_domain_is_empty(domain: &PieceDomain) -> bool {
-    matches!(
-        piece_domain_union(std::slice::from_ref(domain)),
-        Some(PieceDomainUnion::Intervals { ranges, .. }) if ranges.is_empty()
-    )
-}
-
-/// The values `domains` admit together, or `None` when this layer cannot reduce them: a domain
-/// that is not one column's comparisons, values of different types, or an unreadable expression.
-///
-/// A partition expression states a value domain as a conjunction of comparisons on one column in
-/// every shape this read meets (a routed window, a file's window, a piece that slices one), so the
-/// reduction is one column's interval arithmetic. Anything else is left undecided on purpose.
-fn piece_domain_union(domains: &[PieceDomain]) -> Option<PieceDomainUnion> {
-    let mut column: Option<String> = None;
-    let mut ranges: Vec<PieceValueRange> = Vec::new();
-    for domain in domains {
-        let Some(expr) = domain else {
-            return Some(PieceDomainUnion::Whole);
-        };
-        let mut comparisons = Vec::new();
-        if !collect_piece_comparisons(expr, &mut comparisons) {
-            return None;
-        }
-        let mut range = PieceValueRange {
-            lower: None,
-            upper: None,
-        };
-        for (name, op, value) in comparisons {
-            if column.as_deref().is_some_and(|column| column != name) {
-                return None;
-            }
-            column = Some(name);
-            match op {
-                RestrictedOp::Gt | RestrictedOp::GtEq => {
-                    let inclusive = op == RestrictedOp::GtEq;
-                    let lower = narrow_piece_lower(range.lower.take(), (value, inclusive))?;
-                    range.lower = lower;
-                }
-                RestrictedOp::Lt | RestrictedOp::LtEq => {
-                    let inclusive = op == RestrictedOp::LtEq;
-                    let upper = narrow_piece_upper(range.upper.take(), (value, inclusive))?;
-                    range.upper = upper;
-                }
-                // `=` and `<>` are not the shape a routed window or a piece states.
-                _ => return None,
-            }
-        }
-        if !range.is_empty() {
-            ranges.push(range);
-        }
-    }
-    let column = column?;
-    let ranges = merge_piece_ranges(ranges)?;
-    Some(PieceDomainUnion::Intervals { column, ranges })
-}
-
-/// The tighter of two lower bounds.
-fn narrow_piece_lower(
-    current: Option<(Value, bool)>,
-    bound: (Value, bool),
-) -> Option<Option<(Value, bool)>> {
-    Some(match current {
-        None => Some(bound),
-        Some(current) => match bound.0.partial_cmp(&current.0)? {
-            std::cmp::Ordering::Greater => Some(bound),
-            std::cmp::Ordering::Equal => Some((current.0, current.1 && bound.1)),
-            std::cmp::Ordering::Less => Some(current),
-        },
-    })
-}
-
-/// The tighter of two upper bounds.
-fn narrow_piece_upper(
-    current: Option<(Value, bool)>,
-    bound: (Value, bool),
-) -> Option<Option<(Value, bool)>> {
-    Some(match current {
-        None => Some(bound),
-        Some(current) => match bound.0.partial_cmp(&current.0)? {
-            std::cmp::Ordering::Less => Some(bound),
-            std::cmp::Ordering::Equal => Some((current.0, current.1 && bound.1)),
-            std::cmp::Ordering::Greater => Some(current),
-        },
-    })
-}
-
-/// Sorts `ranges` by their lower bound and merges the ones that admit adjacent values.
-fn merge_piece_ranges(ranges: Vec<PieceValueRange>) -> Option<Vec<PieceValueRange>> {
-    let mut sorted: Vec<PieceValueRange> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let mut position = sorted.len();
-        for (index, existing) in sorted.iter().enumerate() {
-            if lower_precedes(&range, existing)? {
-                position = index;
-                break;
-            }
-        }
-        sorted.insert(position, range);
-    }
-    let mut merged: Vec<PieceValueRange> = Vec::with_capacity(sorted.len());
-    for range in sorted {
-        match merged.last_mut() {
-            Some(last) if last.meets(&range) => last.merge_with(&range),
-            _ => merged.push(range),
-        }
-    }
-    Some(merged)
-}
-
-/// Whether `left`'s lower bound sorts before `right`'s; `None` when the two cannot be ordered.
-fn lower_precedes(left: &PieceValueRange, right: &PieceValueRange) -> Option<bool> {
-    Some(match (&left.lower, &right.lower) {
-        (None, None) => false,
-        (None, Some(_)) => true,
-        (Some(_), None) => false,
-        (Some((left, left_inclusive)), Some((right, right_inclusive))) => {
-            match left.partial_cmp(right)? {
-                std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Greater => false,
-                std::cmp::Ordering::Equal => *left_inclusive && !*right_inclusive,
-            }
-        }
-    })
-}
-
-/// Collects the comparisons a value domain states, or `false` for a shape this layer does not
-/// reduce: a disjunction, a comparison against something that is not a literal, or a hash.
-fn collect_piece_comparisons(
-    expr: &PartitionExpr,
-    out: &mut Vec<(String, RestrictedOp, Value)>,
-) -> bool {
-    match expr.op {
-        RestrictedOp::And => {
-            let (Operand::Expr(left), Operand::Expr(right)) = (&*expr.lhs, &*expr.rhs) else {
-                return false;
-            };
-            collect_piece_comparisons(left, out) && collect_piece_comparisons(right, out)
-        }
-        RestrictedOp::Gt | RestrictedOp::GtEq | RestrictedOp::Lt | RestrictedOp::LtEq => {
-            let (Operand::Column(column), Operand::Value(value)) = (&*expr.lhs, &*expr.rhs) else {
-                return false;
-            };
-            out.push((column.clone(), expr.op.clone(), value.clone()));
-            true
-        }
-        _ => false,
-    }
 }
 
 /// One piece this read attributes rows by, compiled for the schema of the batches it decides.
