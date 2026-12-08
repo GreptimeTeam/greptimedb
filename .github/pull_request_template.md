@@ -15,7 +15,9 @@ never leave empty headings or "N/A".
 
 These rules do not relax when an LLM agent drafts the text. The author is
 accountable for every claim in the description: verify it against the diff or
-the linked issue instead of trusting generated text.
+the linked issue instead of trusting generated text. Call out assumptions and
+unknowns: when you are unsure how a piece works, say so and name what a
+reviewer should check instead of presenting it as verified.
 -->
 
 ### Purpose
