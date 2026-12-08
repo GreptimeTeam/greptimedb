@@ -356,6 +356,16 @@ impl StagingPartitionInfo {
     }
 }
 
+/// Outcome of [MitoRegion::reenter_staging].
+pub(crate) enum StagingReentry {
+    /// The region stays staging with the same directive and a raised fence.
+    Refreshed,
+    /// The region stages another directive.
+    Conflicts(Option<StagingPartitionInfo>),
+    /// The region is not staging.
+    NotStaging,
+}
+
 impl MitoRegion {
     /// Publishes the current size when this instance enters the live map.
     pub(crate) fn activate_region_manifest_size_metric(&self) {
@@ -719,16 +729,23 @@ impl MitoRegion {
     }
 
     /// Raises the fence of [Self::set_entering_staging] again for an EnterStaging repeated on a
-    /// staging region: a Leader lease granted before the repeated request marked the route staging
-    /// must not end the session. Returns false if a Leader lease ended staging in the meantime.
-    pub(crate) fn refresh_staging_fence(&self) -> bool {
+    /// staging region with the same directive: a Leader lease granted before the repeated request
+    /// marked the route staging must not end the session.
+    pub(crate) fn reenter_staging(
+        &self,
+        partition_directive: &StagingPartitionDirective,
+    ) -> StagingReentry {
+        // A Leader lease ends staging and clears the staging info under this lock.
         let mut fence = self.manifest_ctx.promotion_fence.lock().unwrap();
-        // A Leader lease changes the state under this lock.
         if !self.is_staging() {
-            return false;
+            return StagingReentry::NotStaging;
+        }
+        let info = self.manifest_ctx.staging_partition_info();
+        if info.as_ref().map(|info| &info.partition_directive) != Some(partition_directive) {
+            return StagingReentry::Conflicts(info);
         }
         fence.staging_started_at = Instant::now();
-        true
+        StagingReentry::Refreshed
     }
 
     /// Exits the staging state back to writable.

@@ -1972,8 +1972,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 &region,
             )
             .await;
+            // A staging session may still be writing its staging files.
             #[cfg(feature = "hdfs-object-store")]
-            if region.is_writable() {
+            if region.may_finish_deferred_lease_work() {
                 temp_file_sweeper::spawn_region_sweep(
                     region.access_layer(),
                     region_id,
