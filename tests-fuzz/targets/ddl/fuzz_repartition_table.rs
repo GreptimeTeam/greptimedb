@@ -541,11 +541,8 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     Ok(())
 }
 
-/// Merge is kept at a reduced rate: a merge the guard refuses needs a strict-window settle
-/// (~1044s for one region), so merges are an occasional probe rather than every other action.
-/// The per-unit timeout was caused by the per-table validation cost, not by merges: two
-/// serial COUNT queries per table dominated the run, and those are now one scan per table,
-/// validated concurrently.
+/// Probability that a repartition attempts a merge instead of a split when the table's partition
+/// definition has more than two expressions.
 const MERGE_PROBABILITY: f64 = 0.25;
 
 fn repartition_operation<R: Rng + 'static>(

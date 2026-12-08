@@ -154,7 +154,7 @@ pub struct ValueCount {
     pub count: i64,
 }
 
-/// Row and distinct-timestamp counters from a single scan.
+/// Row and distinct-timestamp counters returned by one query.
 #[derive(Debug, sqlx::FromRow)]
 pub struct RowAndDistinctCount {
     pub count: i64,
