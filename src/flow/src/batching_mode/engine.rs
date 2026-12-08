@@ -164,6 +164,11 @@ impl BatchingEngine {
         }
     }
 
+    /// Returns the query engine this engine runs its flow SQL with.
+    pub fn query_engine(&self) -> QueryEngineRef {
+        self.query_engine.clone()
+    }
+
     /// Returns last execution timestamps (millisecond) for all batching flows.
     pub async fn get_last_exec_time_map(&self) -> BTreeMap<FlowId, i64> {
         let runtime = self.runtime.read().await;
