@@ -202,6 +202,11 @@ impl BulkParts {
         self.parts.len() + unordered_count
     }
 
+    /// Returns the number of charge entries visited by [`Self::held_bytes`].
+    fn held_charge_count(&self) -> usize {
+        self.unordered_charges.len() + self.parts.len()
+    }
+
     /// Returns the charged bytes of the parts this memtable holds.
     fn held_bytes(&self) -> usize {
         let unordered: usize = self.unordered_charges.iter().map(|c| c.bytes()).sum();
@@ -674,47 +679,16 @@ impl Memtable for BulkMemtable {
     }
 
     fn stats(&self) -> MemtableStats {
-        // Only the parts this memtable holds: flushing it cannot free the parts readers hold.
-        let (estimated_bytes, num_ranges) = {
-            let bulk_parts = self.parts.read().unwrap();
-            (bulk_parts.held_bytes(), bulk_parts.num_parts())
-        };
+        self.collect_stats(None)
+            .expect("unbounded memtable stats collection cannot fail")
+            .0
+    }
 
-        let decoded_bytes = Some(self.written_bytes.load(Ordering::Relaxed));
-        if estimated_bytes == 0 || self.num_rows.load(Ordering::Relaxed) == 0 {
-            return MemtableStats {
-                estimated_bytes,
-                decoded_bytes,
-                time_range: None,
-                num_rows: 0,
-                num_ranges: 0,
-                max_sequence: 0,
-                min_sequence: 0,
-                series_count: 0,
-            };
-        }
-
-        let ts_type = self
-            .metadata
-            .time_index_column()
-            .column_schema
-            .data_type
-            .clone()
-            .as_timestamp()
-            .expect("Timestamp column must have timestamp type");
-        let max_timestamp = ts_type.create_timestamp(self.max_timestamp.load(Ordering::Relaxed));
-        let min_timestamp = ts_type.create_timestamp(self.min_timestamp.load(Ordering::Relaxed));
-
-        MemtableStats {
-            estimated_bytes,
-            decoded_bytes,
-            time_range: Some((min_timestamp, max_timestamp)),
-            num_rows: self.num_rows.load(Ordering::Relaxed),
-            num_ranges,
-            max_sequence: self.max_sequence.load(Ordering::Relaxed),
-            min_sequence: self.min_sequence.load(Ordering::Relaxed),
-            series_count: self.estimated_series_count(),
-        }
+    fn bounded_stats(
+        &self,
+        max_work_units: Option<usize>,
+    ) -> std::result::Result<(MemtableStats, usize), usize> {
+        self.collect_stats(max_work_units)
     }
 
     fn min_sequence(&self) -> SequenceNumber {
@@ -746,6 +720,66 @@ impl Memtable for BulkMemtable {
 }
 
 impl BulkMemtable {
+    fn collect_stats(
+        &self,
+        max_work_units: Option<usize>,
+    ) -> std::result::Result<(MemtableStats, usize), usize> {
+        // Only the parts this memtable holds: flushing it cannot free the parts readers hold.
+        let (estimated_bytes, num_ranges, work_units) = {
+            let bulk_parts = self.parts.read().unwrap();
+            let num_ranges = bulk_parts.num_parts();
+            let work_units = num_ranges.max(bulk_parts.held_charge_count());
+            if let Some(limit) = max_work_units
+                && work_units > limit
+            {
+                return Err(work_units);
+            }
+            (bulk_parts.held_bytes(), num_ranges, work_units)
+        };
+
+        let decoded_bytes = Some(self.written_bytes.load(Ordering::Relaxed));
+        if estimated_bytes == 0 || self.num_rows.load(Ordering::Relaxed) == 0 {
+            return Ok((
+                MemtableStats {
+                    estimated_bytes,
+                    decoded_bytes,
+                    time_range: None,
+                    num_rows: 0,
+                    num_ranges: 0,
+                    max_sequence: 0,
+                    min_sequence: 0,
+                    series_count: 0,
+                },
+                work_units,
+            ));
+        }
+
+        let ts_type = self
+            .metadata
+            .time_index_column()
+            .column_schema
+            .data_type
+            .clone()
+            .as_timestamp()
+            .expect("Timestamp column must have timestamp type");
+        let max_timestamp = ts_type.create_timestamp(self.max_timestamp.load(Ordering::Relaxed));
+        let min_timestamp = ts_type.create_timestamp(self.min_timestamp.load(Ordering::Relaxed));
+
+        Ok((
+            MemtableStats {
+                estimated_bytes,
+                decoded_bytes,
+                time_range: Some((min_timestamp, max_timestamp)),
+                num_rows: self.num_rows.load(Ordering::Relaxed),
+                num_ranges,
+                max_sequence: self.max_sequence.load(Ordering::Relaxed),
+                min_sequence: self.min_sequence.load(Ordering::Relaxed),
+                series_count: self.estimated_series_count(),
+            },
+            work_units,
+        ))
+    }
+
     fn fork_inner(&self, id: MemtableId, metadata: &RegionMetadataRef) -> Arc<BulkMemtable> {
         Arc::new(Self {
             id,

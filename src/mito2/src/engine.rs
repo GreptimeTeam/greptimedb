@@ -142,9 +142,10 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BatchPutResponse, BatchResponses, MitoCopyRegionFromRequest, MitoCopyRegionFromResponse,
-    RegionEngine, RegionManifestInfo, RegionRole, RegionScanEstimateRequest, RegionScannerRef,
-    RegionStatistic, RemapManifestsRequest, RemapManifestsResponse, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionEngine, RegionManifestInfo, RegionRole, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
+    SetRegionRoleStateResponse, SettableRegionRoleState, SyncRegionFromRequest,
+    SyncRegionFromResponse,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
@@ -1530,7 +1531,6 @@ impl EngineInner {
             request,
             CacheStrategy::EnableAll(cache_manager),
         )
-        .with_is_dropped(version_data.is_dropped)
         .with_query_stat_counters(region.region_stats.query_stat_counters())
         .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
         .with_scan_memory_tracker(self.scan_memory_tracker.clone())
@@ -1551,25 +1551,27 @@ impl EngineInner {
         Ok(scan_region)
     }
 
-    async fn estimate_scan_rows(
+    async fn scan_bounds(
         &self,
         region_id: RegionId,
-        request: RegionScanEstimateRequest,
-    ) -> Option<u64> {
-        let region = self.workers.get_region(region_id)?;
+        request: &RegionScanBoundsRequest,
+    ) -> RegionScanBoundsOutcome {
+        let Some(region) = self.workers.get_region(region_id) else {
+            return RegionScanBoundsOutcome::default();
+        };
         #[cfg(feature = "enterprise")]
         if region.is_follower() && self.extension_range_provider_factory.is_some() {
-            return None;
+            return RegionScanBoundsOutcome::default();
         }
         let version_data = region.version_control.current();
         if version_data.is_dropped {
-            return None;
+            return RegionScanBoundsOutcome::default();
         }
         let cache_strategy = CacheStrategy::EnableAll(self.workers.cache_manager());
-        crate::read::scan_region::estimate::estimate_version_scan(
+        crate::read::scan_region::estimate::scan_version_bounds(
             &version_data.version,
             &cache_strategy,
-            &request,
+            request,
         )
         .await
     }
@@ -1964,12 +1966,12 @@ impl RegionEngine for MitoEngine {
             .map_err(BoxedError::new)
     }
 
-    async fn estimate_scan_rows(
+    async fn scan_bounds(
         &self,
         region_id: RegionId,
-        request: RegionScanEstimateRequest,
-    ) -> Result<Option<u64>, BoxedError> {
-        Ok(self.inner.estimate_scan_rows(region_id, request).await)
+        request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(self.inner.scan_bounds(region_id, request).await)
     }
 
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {

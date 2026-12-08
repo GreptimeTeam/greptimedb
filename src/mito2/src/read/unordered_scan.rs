@@ -358,12 +358,8 @@ impl RegionScanner for UnorderedScan {
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
-        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        if matched.iter().any(|&m| m) {
-            self.properties.clear_exact_num_rows();
-            self.properties.clear_estimated_num_rows();
-        }
-        matched
+        self.properties.clear_exact_num_rows();
+        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
     }
 
     fn reset_state(&mut self) {

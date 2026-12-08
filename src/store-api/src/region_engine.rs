@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
+use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
@@ -340,10 +341,6 @@ pub struct ScannerProperties {
     /// read view. Unknown unless an engine has proved all visibility conditions.
     exact_num_rows: Option<usize>,
 
-    /// Expected rows after static query predicates, estimated from resident
-    /// metadata when no exact proof applies.
-    estimated_num_rows: Option<usize>,
-
     /// Whether to yield an empty batch to distinguish partition ranges.
     pub distinguish_partition_range: bool,
 
@@ -395,22 +392,6 @@ impl ScannerProperties {
         self.exact_num_rows = None;
     }
 
-    /// Sets an estimated row count for the complete scan, including static predicates.
-    pub fn with_estimated_num_rows(mut self, rows: Option<usize>) -> Self {
-        self.estimated_num_rows = rows;
-        self
-    }
-
-    /// Returns the prepared expected row count estimate after static scan predicates.
-    pub fn estimated_num_rows(&self) -> Option<usize> {
-        self.estimated_num_rows
-    }
-
-    /// Invalidates estimated row count statistics when the scan gains a dynamic predicate.
-    pub fn clear_estimated_num_rows(&mut self) {
-        self.estimated_num_rows = None;
-    }
-
     /// Creates a new [`ScannerProperties`] with the given partitioning.
     pub fn new(partitions: Vec<Vec<PartitionRange>>, append_mode: bool, total_rows: usize) -> Self {
         Self {
@@ -419,7 +400,6 @@ impl ScannerProperties {
             total_rows,
             total_rows_is_exact: false,
             exact_num_rows: None,
-            estimated_num_rows: None,
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
@@ -431,13 +411,10 @@ impl ScannerProperties {
     /// Updates the properties with the given [PrepareRequest].
     pub fn prepare(&mut self, request: PrepareRequest) {
         if let Some(ranges) = request.ranges {
-            if (self.exact_num_rows.is_some()
-                || self.estimated_num_rows.is_some()
-                || self.total_rows_is_exact)
+            if (self.exact_num_rows.is_some() || self.total_rows_is_exact)
                 && !same_partition_ranges(&self.partitions, &ranges)
             {
                 self.exact_num_rows = None;
-                self.estimated_num_rows = None;
                 self.total_rows_is_exact = false;
             }
             self.partitions = ranges;
@@ -1152,11 +1129,9 @@ mod tests {
         ] {
             let mut properties = ScannerProperties::new(original.clone(), true, 10)
                 .with_exact_num_rows(Some(10))
-                .with_estimated_num_rows(Some(7))
                 .with_total_rows_is_exact(true);
             properties.prepare(PrepareRequest::default().with_ranges(replacement));
             assert_eq!(properties.exact_num_rows(), exact.then_some(10));
-            assert_eq!(properties.estimated_num_rows(), exact.then_some(7));
             assert_eq!(properties.total_rows_is_exact(), exact);
         }
     }
@@ -1571,28 +1546,56 @@ pub struct MitoCopyRegionFromResponse {
     pub copied_file_ids: Vec<FileId>,
 }
 
-/// Bound column expectation for [`RegionScanEstimateRequest`].
+/// Identity and semantic role of a column bound by the Frontend planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanColumnBinding {
+    /// Physical column identifier expected in the region metadata.
+    pub column_id: ColumnId,
+    /// Expected semantic role (tag, field, or timestamp) of the column.
+    pub semantic_type: SemanticType,
+}
+
+/// Expected schema binding for one column referenced by a scan or filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedScanColumn {
     /// Column name referenced by the scan plan.
     pub name: String,
+    /// Physical column identifier and semantic role expected by the caller.
+    pub binding: ScanColumnBinding,
     /// Expected Arrow data type observed by the caller.
     pub data_type: datatypes::arrow::datatypes::DataType,
+    /// Expected nullability of the column.
+    pub is_nullable: bool,
 }
 
-/// Request to estimate expected output rows of a static region scan from
-/// resident in-memory metadata without performing disk or object-store I/O.
+/// Conservative upper bounds over non-disjoint sources in a region's current read view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionScanBounds {
+    /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
+    pub max_rows: u64,
+    /// Upper bound on compressed storage bytes across non-disjoint SSTs and time-intersecting memtables.
+    pub max_storage_bytes: u64,
+}
+
+/// Outcome of a bounded memory-only scan-bound inspection on one region.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegionScanBoundsOutcome {
+    /// Conservative upper bounds when all covered sources are bounded within the budget.
+    pub bounds: Option<RegionScanBounds>,
+    /// Metadata work units consumed by this inspection.
+    pub consumed_work_units: usize,
+}
+
+/// Memory-only request for conservative scan upper bounds on one region.
 #[derive(Debug, Clone, Default)]
-pub struct RegionScanEstimateRequest {
-    /// Columns referenced by the scan or predicates for schema-binding validation.
+pub struct RegionScanBoundsRequest {
+    /// Referenced columns validated against the region's current metadata.
     pub expected_columns: Vec<ExpectedScanColumn>,
-    /// Static conjunction of scan filters; every conjunct must match the engine's whitelist.
+    /// Static top-level conjunction of scan predicates ([`ScanRequest::filters`] convention).
     pub filters: Vec<datafusion_expr::Expr>,
-    /// Optional per-region structural row cap (e.g. outer `LIMIT fetch` with `skip == 0`).
-    pub limit: Option<usize>,
-    /// Optional planning deadline; estimation aborts and returns `None` if exceeded.
+    /// Optional monotonic planning deadline; returns `bounds = None` if exceeded.
     pub deadline: Option<Instant>,
-    /// Optional maximum metadata units (SSTs / row groups) to inspect before returning `None`.
+    /// Optional cap on metadata work units (memtables, SSTs, and resident footer row groups).
     pub max_work_units: Option<usize>,
 }
 
@@ -1737,18 +1740,19 @@ pub trait RegionEngine: Send + Sync {
         request: ScanRequest,
     ) -> Result<RegionScannerRef, BoxedError>;
 
-    /// Estimates the expected output rows of a static scan against resident
-    /// in-memory metadata without performing disk or object-store I/O.
+    /// Computes conservative upper bounds on physical rows and compressed storage
+    /// bytes for a static scan against resident in-memory metadata without
+    /// performing compact-footer decodes, disk reads, or object-store I/O.
     ///
-    /// Returns `Ok(None)` when the engine does not support memory-only scan
-    /// estimation or when the region's current read view, schema, or predicates
-    /// cannot be safely estimated within the budget.
-    async fn estimate_scan_rows(
+    /// Returns `bounds = None` in [`RegionScanBoundsOutcome`] when the engine does
+    /// not support memory-only scan bounds or when the region's current read view,
+    /// schema bindings, or metadata budget cannot bound all sources safely.
+    async fn scan_bounds(
         &self,
         _region_id: RegionId,
-        _request: RegionScanEstimateRequest,
-    ) -> Result<Option<u64>, BoxedError> {
-        Ok(None)
+        _request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(RegionScanBoundsOutcome::default())
     }
 
     /// Returns the query memory tracker for scan execution.

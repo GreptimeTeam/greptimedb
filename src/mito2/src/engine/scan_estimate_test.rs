@@ -18,81 +18,36 @@ use std::time::{Duration, Instant};
 
 use api::v1::helper::row;
 use api::v1::value::ValueData;
-use api::v1::{Row, Rows};
-use async_trait::async_trait;
+use api::v1::{ArrowIpc, Row, Rows, SemanticType};
 use common_base::readable_size::ReadableSize;
-use datafusion::catalog::Session;
-use datafusion::datasource::TableProvider;
-use datafusion::logical_expr::{Expr, TableType};
-use datafusion::physical_plan::expressions::Column;
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{
-    ExecutionPlan, StatisticsArgs, StatisticsContext, collect, displayable,
-};
-use datafusion::prelude::SessionContext;
+use common_recordbatch::DfRecordBatch;
+use common_test_util::flight::encode_to_flight_data;
 use datafusion_common::ScalarValue;
-use datafusion_common::stats::Precision;
 use datafusion_expr::{col, lit};
+use datatypes::arrow::array::{ArrayRef, Float64Array, StringArray, TimestampMillisecondArray};
 use datatypes::arrow::datatypes::{
-    DataType as ArrowDataType, SchemaRef, TimeUnit as ArrowTimeUnit,
+    DataType as ArrowDataType, Field, Schema, TimeUnit as ArrowTimeUnit,
 };
 use datatypes::value::Value;
 use object_store::layers::mock::MockLayerBuilder;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use partition::expr::col as partition_col;
+use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{
-    ExpectedScanColumn, RegionEngine, RegionScanEstimateRequest, RemapManifestsRequest,
+    ExpectedScanColumn, RegionEngine, RegionScanBounds, RegionScanBoundsOutcome,
+    RegionScanBoundsRequest, RemapManifestsRequest, ScanColumnBinding,
 };
 use store_api::region_request::{
-    ApplyStagingManifestRequest, EnterStagingRequest, PathType, RegionRequest,
-    StagingPartitionDirective,
+    AddColumn, AlterKind, ApplyStagingManifestRequest, EnterStagingRequest, PathType,
+    RegionAlterRequest, RegionBulkInsertsRequest, RegionRequest, StagingPartitionDirective,
 };
-use store_api::storage::{RegionId, ScanRequest};
-use table::table::scan::RegionScanExec;
+use store_api::storage::RegionId;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::sst::file::RegionFileId;
 use crate::sst::location::sst_file_path;
 use crate::test_util::{self, CreateRequestBuilder, TestEnv, flush_region, put_rows, rows_schema};
-
-#[derive(Debug)]
-struct CountTable {
-    plan: Arc<dyn ExecutionPlan>,
-}
-
-#[async_trait]
-impl TableProvider for CountTable {
-    fn schema(&self) -> SchemaRef {
-        self.plan.schema()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        if let Some(projection) = projection {
-            let schema = self.plan.schema();
-            let exprs: Vec<(Arc<dyn datafusion::physical_plan::PhysicalExpr>, String)> = projection
-                .iter()
-                .map(|index| {
-                    let name = schema.field(*index).name();
-                    (Arc::new(Column::new(name, *index)) as _, name.clone())
-                })
-                .collect();
-            Ok(Arc::new(ProjectionExec::try_new(exprs, self.plan.clone())?))
-        } else {
-            Ok(self.plan.clone())
-        }
-    }
-}
 
 fn build_ms_rows(timestamps_ms: &[i64]) -> Vec<Row> {
     timestamps_ms
@@ -106,6 +61,48 @@ fn build_ms_rows(timestamps_ms: &[i64]) -> Vec<Row> {
             ])
         })
         .collect()
+}
+
+fn build_bulk_insert_request(
+    region_id: RegionId,
+    timestamps_ms: &[i64],
+) -> RegionBulkInsertsRequest {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("tag_0", ArrowDataType::Utf8, true),
+        Field::new("field_0", ArrowDataType::Float64, true),
+        Field::new(
+            "ts",
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+            false,
+        ),
+    ]));
+    let tag = Arc::new(StringArray::from_iter_values(
+        timestamps_ms
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("k{i}")),
+    )) as ArrayRef;
+    let field = Arc::new(Float64Array::from_iter_values(
+        timestamps_ms.iter().enumerate().map(|(i, _)| i as f64),
+    )) as ArrayRef;
+    let ts = Arc::new(TimestampMillisecondArray::from_iter_values(
+        timestamps_ms.iter().copied(),
+    )) as ArrayRef;
+    let payload = DfRecordBatch::try_new(schema, vec![tag, field, ts]).unwrap();
+    let (schema_flight, batch_flight) = encode_to_flight_data(payload.clone());
+
+    RegionBulkInsertsRequest {
+        skip_wal: false,
+        region_id,
+        payload,
+        raw_data: ArrowIpc {
+            schema: schema_flight.data_header,
+            data_header: batch_flight.data_header,
+            payload: batch_flight.data_body,
+        },
+        partition_expr_version: None,
+        aligned_schema_version: None,
+    }
 }
 
 async fn wait_for_decoded_footer(engine: &MitoEngine, file_id: RegionFileId) {
@@ -126,30 +123,8 @@ async fn wait_for_decoded_footer(engine: &MitoEngine, file_id: RegionFileId) {
     .expect("decoded footer cache should populate after flush");
 }
 
-fn whole_scan_stats(exec: &RegionScanExec) -> Arc<datafusion_common::Statistics> {
-    StatisticsContext::new()
-        .compute(exec, &StatisticsArgs::new())
-        .unwrap()
-}
-
-async fn run_count_sql(scan_exec: Arc<dyn ExecutionPlan>) -> (String, i64) {
-    let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::new(CountTable { plan: scan_exec }))
-        .unwrap();
-    let df = ctx.sql("SELECT count(*) FROM t").await.unwrap();
-    let plan = df.create_physical_plan().await.unwrap();
-    let plan_text = displayable(plan.as_ref()).indent(true).to_string();
-    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-    let ScalarValue::Int64(Some(count)) =
-        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap()
-    else {
-        panic!("unexpected count result scalar");
-    };
-    (plan_text, count)
-}
-
 #[tokio::test]
-async fn test_scan_to_count_contract_and_empty_read_set_exact_zero() {
+async fn test_scan_bounds_contract_column_binding_and_empty_windows() {
     let reads = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
     let layer = MockLayerBuilder::default()
@@ -181,7 +156,6 @@ async fn test_scan_to_count_contract_and_empty_read_set_exact_zero() {
         .await
         .unwrap();
 
-    // Flush 3 rows at 0, 50, 99 ms into 1 SST (`D = 99 - 0 + 1 = 100` ticks).
     put_rows(
         &engine,
         region_id,
@@ -195,94 +169,180 @@ async fn test_scan_to_count_contract_and_empty_read_set_exact_zero() {
 
     let files = engine.region_file_metas(region_id);
     assert_eq!(files.len(), 1);
+    let sst_size = files[0].file_size;
     wait_for_decoded_footer(&engine, files[0].file_id()).await;
 
     let ts = |v| lit(ScalarValue::TimestampMillisecond(Some(v), None));
 
-    // 1. `[50, 51) ms`: `round_half_up(3 * 1 / 100) = 0` -> `Inexact(0)`, never folded to 0!
-    {
-        let req = ScanRequest {
-            filters: vec![col("ts").gt_eq(ts(50)).and(col("ts").lt(ts(51)))],
-            ..Default::default()
-        };
-        let scanner = engine.handle_query(region_id, req.clone()).await.unwrap();
-        let exec = Arc::new(RegionScanExec::new(scanner, req, None).unwrap());
-        let stats = whole_scan_stats(&exec);
-        assert_eq!(stats.num_rows, Precision::Inexact(0));
-        assert_eq!(stats.total_byte_size, Precision::Absent);
+    // 1. Partial window `[50, 51) ms` inside `[0, 99] ms` (where 1 row matches) must NOT
+    // publish a rounded `0` expected count as `max_rows`.
+    let partial_single_tick = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                filters: vec![col("ts").gt_eq(ts(50)).and(col("ts").lt(ts(51)))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        partial_single_tick.bounds, None,
+        "partial tick overlap must never publish a rounded zero bound"
+    );
 
-        let (plan_text, actual_count) = run_count_sql(exec).await;
-        assert!(
-            !plan_text.contains("PlaceholderRowExec"),
-            "Inexact(0) must never fold COUNT(*) to PlaceholderRowExec: {plan_text}"
-        );
-        assert_eq!(actual_count, 1);
-    }
+    // Covering window `[0, 100) ms` publishes exact physical `(3, sst_size)`.
+    let covering = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                filters: vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(100)))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        covering.bounds,
+        Some(RegionScanBounds {
+            max_rows: 3,
+            max_storage_bytes: sst_size,
+        })
+    );
 
-    // 2. `[1, 40) ms`: `round_half_up(3 * 39 / 100) = 1` -> `Inexact(1)`, actual SQL count is 0.
-    {
-        let req = ScanRequest {
-            filters: vec![col("ts").gt_eq(ts(1)).and(col("ts").lt(ts(40)))],
-            ..Default::default()
-        };
-        let scanner = engine.handle_query(region_id, req.clone()).await.unwrap();
-        let exec = Arc::new(RegionScanExec::new(scanner, req, None).unwrap());
-        let stats = whole_scan_stats(&exec);
-        assert_eq!(stats.num_rows, Precision::Inexact(1));
+    // 2. Disjoint time window `[100, 101) ms` and contradictory window `ts >= 30 AND ts < 20`
+    // both return `(0, 0)` with zero Parquet object-store I/O.
+    reads.store(0, Ordering::Relaxed);
+    let disjoint = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                filters: vec![col("ts").gt_eq(ts(100)).and(col("ts").lt(ts(101)))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        disjoint.bounds,
+        Some(RegionScanBounds {
+            max_rows: 0,
+            max_storage_bytes: 0,
+        })
+    );
+    assert!(disjoint.consumed_work_units > 0);
 
-        let (plan_text, actual_count) = run_count_sql(exec).await;
-        assert!(
-            !plan_text.contains("PlaceholderRowExec"),
-            "Inexact(1) must retain RegionScanExec: {plan_text}"
-        );
-        assert_eq!(actual_count, 0);
-    }
+    let contradictory = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                filters: vec![col("ts").gt_eq(ts(30)).and(col("ts").lt(ts(20)))],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        contradictory.bounds,
+        Some(RegionScanBounds {
+            max_rows: 0,
+            max_storage_bytes: 0,
+        })
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
 
-    // 3. `[100, 101) ms`: disjoint from SST `[0, 99]` and empty memtable -> `Exact(0)` even with
-    // `experimental_metadata_aggr == false`, folding COUNT(*) with zero Parquet I/O.
-    {
-        reads.store(0, Ordering::Relaxed);
-        let req = ScanRequest {
-            filters: vec![col("ts").gt_eq(ts(100)).and(col("ts").lt(ts(101)))],
-            ..Default::default()
-        };
-        let scanner = engine.handle_query(region_id, req.clone()).await.unwrap();
-        let exec = Arc::new(RegionScanExec::new(scanner, req, None).unwrap());
-        let stats = whole_scan_stats(&exec);
-        assert_eq!(stats.num_rows, Precision::Exact(0));
+    // 3. Dropping and recreating `field_0` with the same name, type, and nullability changes
+    // its `column_id`; stale `ScanColumnBinding` from before the DDL must be rejected.
+    let before_meta = engine.get_metadata(region_id).await.unwrap();
+    let old_field = before_meta.column_by_name("field_0").unwrap().clone();
+    let stale_field_expectation = ExpectedScanColumn {
+        name: "field_0".to_string(),
+        binding: ScanColumnBinding {
+            column_id: old_field.column_id,
+            semantic_type: old_field.semantic_type,
+        },
+        data_type: ArrowDataType::Float64,
+        is_nullable: old_field.column_schema.is_nullable(),
+    };
 
-        let (plan_text, actual_count) = run_count_sql(exec).await;
-        assert!(
-            plan_text.contains("PlaceholderRowExec"),
-            "Exact(0) should fold COUNT(*) to PlaceholderRowExec: {plan_text}"
-        );
-        assert_eq!(actual_count, 0);
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-    }
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::DropColumns {
+                    names: vec!["field_0".to_string()],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: old_field.column_schema.clone(),
+                            semantic_type: SemanticType::Field,
+                            column_id: old_field.column_id + 100,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
 
-    // 4. Contradictory time window `ts >= 30ms AND ts < 20ms`: `Exact(0)` -> folds COUNT(*).
-    {
-        reads.store(0, Ordering::Relaxed);
-        let req = ScanRequest {
-            filters: vec![col("ts").gt_eq(ts(30)).and(col("ts").lt(ts(20)))],
-            ..Default::default()
-        };
-        let scanner = engine.handle_query(region_id, req.clone()).await.unwrap();
-        let exec = Arc::new(RegionScanExec::new(scanner, req, None).unwrap());
-        let stats = whole_scan_stats(&exec);
-        assert_eq!(stats.num_rows, Precision::Exact(0));
+    let recreated_meta = engine.get_metadata(region_id).await.unwrap();
+    let new_field = recreated_meta.column_by_name("field_0").unwrap();
+    assert_ne!(new_field.column_id, old_field.column_id);
 
-        let (plan_text, actual_count) = run_count_sql(exec).await;
-        assert!(plan_text.contains("PlaceholderRowExec"), "{plan_text}");
-        assert_eq!(actual_count, 0);
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-    }
+    let stale_outcome = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![stale_field_expectation],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_outcome,
+        RegionScanBoundsOutcome {
+            bounds: None,
+            consumed_work_units: 0,
+        },
+        "drop-and-recreated column with stale ColumnId must be rejected"
+    );
+
+    let fresh_outcome = engine
+        .scan_bounds(
+            region_id,
+            &RegionScanBoundsRequest {
+                expected_columns: vec![ExpectedScanColumn {
+                    name: "field_0".to_string(),
+                    binding: ScanColumnBinding {
+                        column_id: new_field.column_id,
+                        semantic_type: new_field.semantic_type,
+                    },
+                    data_type: ArrowDataType::Float64,
+                    is_nullable: new_field.column_schema.is_nullable(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fresh_outcome.bounds.is_some());
 
     engine.stop().await.unwrap();
 }
 
 #[tokio::test]
-async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
+async fn test_scan_bounds_guards_memtable_partition_budget_and_zero_io() {
     let reads = Arc::new(AtomicUsize::new(0));
     let observed = reads.clone();
     let layer = MockLayerBuilder::default()
@@ -312,7 +372,7 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
         .unwrap();
     let create = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
-        .partition_expr_json(Some(init_part_expr.clone()))
+        .partition_expr_json(Some(init_part_expr))
         .build();
     let schema = rows_schema(&create);
     let table_dir = create.table_dir.clone();
@@ -333,13 +393,14 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
     .await;
     flush_region(&engine, region_id, None).await;
 
-    // 1. Cold-cache reopen: zero `.parquet` reads during reopen, `handle_query` statistics, and
-    // `estimate_scan_rows`.
+    // 1. Cold-cache reopen: zero `.parquet` reads during reopen and `scan_bounds`.
     let engine = env.reopen_engine(engine, config).await;
     reads.store(0, Ordering::Relaxed);
     test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
     let files = engine.region_file_metas(region_id);
     assert_eq!(files.len(), 1);
+    let sst_size = files[0].file_size;
+    assert!(sst_size > 0);
     assert!(
         engine
             .cache_manager()
@@ -348,100 +409,135 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
             .is_none()
     );
 
-    let ts = |v| lit(ScalarValue::TimestampMillisecond(Some(v), None));
-    let half_window = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(5)))];
-    let scanner = engine
-        .handle_query(
-            region_id,
-            ScanRequest {
-                filters: half_window.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(scanner.properties().estimated_num_rows(), Some(5));
-    drop(scanner);
+    let region_meta = engine.get_metadata(region_id).await.unwrap();
+    let tag_col = region_meta.column_by_name("tag_0").unwrap();
+    let ts_col = region_meta.column_by_name("ts").unwrap();
 
-    let est_req = RegionScanEstimateRequest {
-        filters: half_window.clone(),
-        limit: Some(3),
+    let ts = |v| lit(ScalarValue::TimestampMillisecond(Some(v), None));
+    let partial_window = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(5)))];
+    let covering_sst_window = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(10)))];
+
+    // Partial window on cold cache refuses to publish an interpolated row bound.
+    assert_eq!(
+        engine
+            .scan_bounds(
+                region_id,
+                &RegionScanBoundsRequest {
+                    filters: partial_window,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .bounds,
+        None
+    );
+
+    let req = RegionScanBoundsRequest {
+        filters: covering_sst_window.clone(),
         expected_columns: vec![
             ExpectedScanColumn {
                 name: "tag_0".to_string(),
+                binding: ScanColumnBinding {
+                    column_id: tag_col.column_id,
+                    semantic_type: SemanticType::Tag,
+                },
                 data_type: ArrowDataType::Dictionary(
                     Box::new(ArrowDataType::UInt32),
                     Box::new(ArrowDataType::Utf8),
                 ),
+                is_nullable: tag_col.column_schema.is_nullable(),
             },
             ExpectedScanColumn {
                 name: "ts".to_string(),
+                binding: ScanColumnBinding {
+                    column_id: ts_col.column_id,
+                    semantic_type: SemanticType::Timestamp,
+                },
                 data_type: ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                is_nullable: ts_col.column_schema.is_nullable(),
             },
         ],
         deadline: Some(Instant::now() + Duration::from_secs(5)),
         max_work_units: Some(16),
     };
+    let outcome = engine.scan_bounds(region_id, &req).await.unwrap();
     assert_eq!(
-        engine
-            .estimate_scan_rows(region_id, est_req.clone())
-            .await
-            .unwrap(),
-        Some(3),
-        "limit cap and Dictionary(UInt32, Utf8) Tag schema check must succeed on cold cache"
+        outcome,
+        RegionScanBoundsOutcome {
+            bounds: Some(RegionScanBounds {
+                max_rows: 10,
+                max_storage_bytes: sst_size,
+            }),
+            // Empty active memtable is omitted by `list_memtables()`, so only the 1 SST is charged.
+            consumed_work_units: 1,
+        },
+        "Dictionary(UInt32, Utf8) Tag schema check and work-unit accounting must succeed on cold cache"
     );
     assert_eq!(
         reads.load(Ordering::Relaxed),
         0,
-        "cold-cache estimation must perform zero Parquet I/O"
+        "cold-cache scan_bounds must perform zero Parquet I/O"
     );
 
-    // Schema mismatch, zero budget, and expired deadline on `estimate_scan_rows` return `Ok(None)`.
+    // Schema mismatch, zero budget, and expired deadline return `bounds = None`.
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
+                &RegionScanBoundsRequest {
                     expected_columns: vec![ExpectedScanColumn {
                         name: "tag_0".to_string(),
+                        binding: ScanColumnBinding {
+                            column_id: tag_col.column_id,
+                            semantic_type: SemanticType::Tag,
+                        },
                         data_type: ArrowDataType::Int64,
+                        is_nullable: tag_col.column_schema.is_nullable(),
                     }],
-                    ..est_req.clone()
+                    ..req.clone()
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .bounds,
         None
     );
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
+                &RegionScanBoundsRequest {
                     max_work_units: Some(0),
-                    ..est_req.clone()
+                    ..req.clone()
                 },
             )
             .await
             .unwrap(),
-        None
+        RegionScanBoundsOutcome {
+            bounds: None,
+            consumed_work_units: 0,
+        }
     );
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
+                &RegionScanBoundsRequest {
                     deadline: Some(Instant::now() - Duration::from_secs(1)),
-                    ..est_req
+                    ..req.clone()
                 },
             )
             .await
             .unwrap(),
-        None
+        RegionScanBoundsOutcome {
+            bounds: None,
+            consumed_work_units: 0,
+        }
     );
 
-    // 2. Memtable window guard: unflushed rows at `[500, 502] ms` do NOT block `[0, 5) ms`,
-    // but DO block `[0, 600) ms` and unfiltered `estimate_scan_rows`.
+    // 2. Memtable window guard (prior to Step 3 memtable inclusion): unflushed rows at
+    // `[500, 502] ms` do NOT block `[0, 10) ms`, and charge `1 + stats.num_ranges` units.
     put_rows(
         &engine,
         region_id,
@@ -452,63 +548,58 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
     )
     .await;
 
-    let disjoint_scanner = engine
-        .handle_query(
-            region_id,
-            ScanRequest {
-                filters: half_window.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(disjoint_scanner.properties().estimated_num_rows(), Some(5));
+    // With 1 live memtable (`num_ranges == 1`) + 1 SST, a budget of 1 work unit charges
+    // the memtable entry and aborts in `bounded_stats` before inspecting ranges or SSTs.
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
-                    filters: half_window.clone(),
-                    ..Default::default()
+                &RegionScanBoundsRequest {
+                    max_work_units: Some(1),
+                    ..req
                 },
             )
             .await
             .unwrap(),
-        Some(5)
+        RegionScanBoundsOutcome {
+            bounds: None,
+            consumed_work_units: 1,
+        }
     );
 
-    let overlapping_window = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(600)))];
-    let overlapping_scanner = engine
-        .handle_query(
+    let disjoint_memtable = engine
+        .scan_bounds(
             region_id,
-            ScanRequest {
-                filters: overlapping_window.clone(),
+            &RegionScanBoundsRequest {
+                filters: covering_sst_window.clone(),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(overlapping_scanner.properties().estimated_num_rows(), None);
+    assert_eq!(
+        disjoint_memtable.bounds,
+        Some(RegionScanBounds {
+            max_rows: 10,
+            max_storage_bytes: sst_size,
+        })
+    );
+    assert!(disjoint_memtable.consumed_work_units >= 2);
+
+    let overlapping_window = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(600)))];
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
+                &RegionScanBoundsRequest {
                     filters: overlapping_window,
                     ..Default::default()
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .bounds,
         None
-    );
-    assert_eq!(
-        engine
-            .estimate_scan_rows(region_id, RegionScanEstimateRequest::default())
-            .await
-            .unwrap(),
-        None,
-        "unfiltered estimate_scan_rows must return None when memtable has rows"
     );
 
     flush_region(&engine, region_id, None).await;
@@ -554,32 +645,18 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
         .await
         .unwrap();
 
-    let mismatch_scanner = engine
-        .handle_query(
-            region_id,
-            ScanRequest {
-                filters: half_window.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        mismatch_scanner.properties().estimated_num_rows(),
-        None,
-        "shared SST whose FileMeta.partition_expr differs from region_partition_expr must return Absent"
-    );
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
-                    filters: half_window,
+                &RegionScanBoundsRequest {
+                    filters: covering_sst_window,
                     ..Default::default()
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .bounds,
         None
     );
 
@@ -587,7 +664,158 @@ async fn test_scan_estimate_guards_memtable_partition_and_zero_io() {
 }
 
 #[tokio::test]
-async fn test_scan_estimate_stale_manifest_bounds_contradiction_returns_absent() {
+async fn test_scan_bounds_multipart_bulk_memtable_and_row_group_budget_reservation() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+
+    let region_id = RegionId::new(13, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("max_row_group_row_count", "3")
+        .insert_option("memtable.type", "bulk")
+        .insert_option("memtable.bulk.merge_threshold", "16")
+        .insert_option("memtable.bulk.encode_row_threshold", "1")
+        .build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    // Flush 10 rows (`[0..10] ms`) with `max_row_group_size = 3` -> 1 SST with 4 row groups (`3+3+3+1`).
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_ms_rows(&(0..10).collect::<Vec<_>>()),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    let files = engine.region_file_metas(region_id);
+    assert_eq!(files.len(), 1);
+    let sst_size = files[0].file_size;
+    wait_for_decoded_footer(&engine, files[0].file_id()).await;
+    let cached_rg_count = engine
+        .cache_manager()
+        .get_parquet_meta_data_from_mem_cache(files[0].file_id())
+        .await
+        .unwrap()
+        .row_groups()
+        .len();
+    assert_eq!(cached_rg_count, 4);
+
+    let ts = |v| lit(ScalarValue::TimestampMillisecond(Some(v), None));
+    let covering_sst_window = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(10)))];
+
+    // 1. Row-group reservation before reconciliation: after `flush_region`, `list_memtables()`
+    // holds 1 empty forked partition (`1` unit) + 1 SST (`1` unit). Budget `3` leaves `1` unit
+    // (`< 4` row groups), aborting upfront at `consumed_work_units = 2` without walking row groups.
+    assert_eq!(
+        engine
+            .scan_bounds(
+                region_id,
+                &RegionScanBoundsRequest {
+                    filters: covering_sst_window.clone(),
+                    max_work_units: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        RegionScanBoundsOutcome {
+            bounds: None,
+            consumed_work_units: 2,
+        }
+    );
+
+    // Budget `6` (`1` empty forked memtable + `1` SST + `4` row groups) succeeds.
+    assert_eq!(
+        engine
+            .scan_bounds(
+                region_id,
+                &RegionScanBoundsRequest {
+                    filters: covering_sst_window.clone(),
+                    max_work_units: Some(6),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        RegionScanBoundsOutcome {
+            bounds: Some(RegionScanBounds {
+                max_rows: 10,
+                max_storage_bytes: sst_size,
+            }),
+            consumed_work_units: 6,
+        }
+    );
+
+    // 2. Append 4 distinct `BulkPart`s (`[1000..4000] ms`, disjoint from `[0, 10) ms`) into the
+    // active `BulkMemtable` without merging (`merge_threshold = 16`).
+    for part_idx in 0..4_i64 {
+        let base = 1000 + part_idx * 100;
+        let bulk_req = build_bulk_insert_request(region_id, &[base, base + 1]);
+        engine
+            .handle_request(region_id, RegionRequest::BulkInserts(bulk_req))
+            .await
+            .unwrap();
+    }
+
+    // Budget `3` (`1` memtable entry + `2` remaining < `4` parts) rejects inside `bounded_stats`
+    // before traversing `BulkParts::held_bytes()` and charges only the 1 memtable entry unit.
+    assert_eq!(
+        engine
+            .scan_bounds(
+                region_id,
+                &RegionScanBoundsRequest {
+                    filters: covering_sst_window.clone(),
+                    max_work_units: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        RegionScanBoundsOutcome {
+            bounds: None,
+            consumed_work_units: 1,
+        }
+    );
+
+    // Budget `10` (`1` memtable + `4` parts + `1` SST + `4` row groups = `10`) succeeds.
+    assert_eq!(
+        engine
+            .scan_bounds(
+                region_id,
+                &RegionScanBoundsRequest {
+                    filters: covering_sst_window,
+                    max_work_units: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        RegionScanBoundsOutcome {
+            bounds: Some(RegionScanBounds {
+                max_rows: 10,
+                max_storage_bytes: sst_size,
+            }),
+            consumed_work_units: 10,
+        }
+    );
+
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_scan_bounds_stale_manifest_bounds_contradiction_returns_none() {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -662,6 +890,8 @@ async fn test_scan_estimate_stale_manifest_bounds_contradiction_returns_absent()
         .unwrap()
         .metadata()
         .clone();
+    let wider_rg_count = wider_parquet.row_groups().len();
+    assert!(wider_rg_count >= 1);
     let target_region_meta = engine.get_metadata(region_id).await.unwrap();
     engine
         .cache_manager()
@@ -674,35 +904,23 @@ async fn test_scan_estimate_stale_manifest_bounds_contradiction_returns_absent()
 
     assert_eq!(engine.region_file_metas(region_id).len(), 1);
     let ts = |v| lit(ScalarValue::TimestampMillisecond(Some(v), None));
-    let filters = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(5)))];
-    let scanner = engine
-        .handle_query(
-            region_id,
-            ScanRequest {
-                filters: filters.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(scanner.properties().exact_num_rows(), None);
-    assert_eq!(
-        scanner.properties().estimated_num_rows(),
-        None,
-        "resident footer exceeding manifest time_range must invalidate estimation"
-    );
+    let filters = vec![col("ts").gt_eq(ts(0)).and(col("ts").lt(ts(10)))];
     assert_eq!(
         engine
-            .estimate_scan_rows(
+            .scan_bounds(
                 region_id,
-                RegionScanEstimateRequest {
+                &RegionScanBoundsRequest {
                     filters,
                     ..Default::default()
                 },
             )
             .await
             .unwrap(),
-        None
+        RegionScanBoundsOutcome {
+            bounds: None,
+            // 1 empty forked memtable + 1 SST + `wider_rg_count` row groups reserved before reconciliation.
+            consumed_work_units: 2 + wider_rg_count,
+        }
     );
 
     engine.stop().await.unwrap();

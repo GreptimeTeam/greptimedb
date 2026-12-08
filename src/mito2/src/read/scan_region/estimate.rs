@@ -14,7 +14,7 @@
 
 //! Memory-resident scan cardinality estimator for append-mode Parquet SSTs.
 //!
-//! Reads only the pinned [`Version`] / [`ScanInput`] manifest view and already-decoded
+//! Reads only the pinned [`Version`] manifest view and already-decoded
 //! Parquet footers in [`CacheStrategy::get_sst_meta_data_from_mem_cache`] with
 //! [`PageIndexPolicy::Skip`], performing zero compact-footer decodes and zero
 //! disk or object-store I/O.
@@ -40,12 +40,13 @@ use parquet::file::statistics::Statistics as ParquetStatistics;
 use partition::expr::PartitionExpr;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
-use store_api::region_engine::{ExpectedScanColumn, RegionScanEstimateRequest};
-use store_api::storage::{ColumnId, ScanRequest};
+use store_api::region_engine::{
+    ExpectedScanColumn, RegionScanBounds, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+};
+use store_api::storage::ColumnId;
 
 use crate::cache::{CacheStrategy, CachedSstMeta};
 use crate::read::scan_region::aggr::{eq_literal, leftmost_primary_key, split_and};
-use crate::read::scan_region::{ScanInput, request_preserves_rows};
 use crate::region::version::Version;
 use crate::sst::FormatType;
 use crate::sst::file::FileHandle;
@@ -54,79 +55,55 @@ use crate::sst::parquet::format::scalar_leaf_index;
 use crate::sst::parquet::metadata::{primary_key_leaf_index, time_index_leaf_and_unit};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
-/// Fixed-point fractional scale (`10^18 < 2^60`) so `rem * SCALE` never overflows `u128`
-/// for any `rem < 2^64`.
-const FRAC_SCALE: u128 = 1_000_000_000_000_000_000;
-
-/// Estimates expected output rows for a prepared [`ScanInput`] when no exact proof applies.
-pub(crate) async fn estimate_scan_input(
-    input: &ScanInput,
-    request: &ScanRequest,
-    has_time_intersecting_memtable: bool,
-) -> Option<usize> {
-    if !input.append_mode
-        || has_time_intersecting_memtable
-        || !input.memtables.is_empty()
-        || !input.allows_exact_row_count()
-        || !request_preserves_rows(request)
-    {
-        return None;
-    }
-
-    let metadata = input.region_metadata();
-    let parsed = ParsedFilters::parse(metadata, &request.filters)?;
-    let mut budget = BudgetTracker::unbounded();
-    let rows = estimate_files(
-        metadata,
-        input.primary_key_mapper(),
-        input.region_partition_expr.as_ref(),
-        &input.cache_strategy,
-        input.files.iter(),
-        &parsed,
-        &mut budget,
-    )
-    .await?;
-    usize::try_from(rows).ok()
-}
-
-/// Estimates expected output rows directly against a pinned [`Version`] without opening a scanner.
-pub(crate) async fn estimate_version_scan(
+/// Computes memory-resident scan bounds directly against a pinned [`Version`] without opening a scanner.
+pub(crate) async fn scan_version_bounds(
     version: &Version,
     cache_strategy: &CacheStrategy,
-    request: &RegionScanEstimateRequest,
-) -> Option<u64> {
+    request: &RegionScanBoundsRequest,
+) -> RegionScanBoundsOutcome {
     let mut budget = BudgetTracker::new(request.deadline, request.max_work_units);
     if !budget.check_deadline() {
-        return None;
+        return budget.outcome(None);
     }
     if version.has_pending_tails()
         || !version.options.append_mode
         || version.options.sst_format == Some(FormatType::Narthex)
     {
-        return None;
+        return budget.outcome(None);
     }
 
     let metadata = &version.metadata;
     if !expected_columns_match(metadata, &request.expected_columns) {
-        return None;
+        return budget.outcome(None);
     }
 
     let region_partition_expr = match metadata.partition_expr.as_deref() {
-        Some(expr_json) if !expr_json.is_empty() => {
-            Some(PartitionExpr::from_json_str(expr_json).ok()??)
-        }
+        Some(expr_json) if !expr_json.is_empty() => match PartitionExpr::from_json_str(expr_json) {
+            Ok(Some(expr)) => Some(expr),
+            _ => return budget.outcome(None),
+        },
         _ => None,
     };
 
-    let parsed = ParsedFilters::parse(metadata, &request.filters)?;
-    if let Some(pruning_range) = parsed.pruning_time_range() {
-        for memtable in version.memtables.list_memtables() {
-            let Some((start, end)) = memtable.stats().time_range() else {
-                continue;
-            };
-            if TimestampRange::new_inclusive(Some(start), Some(end)).intersects(&pruning_range) {
-                return None;
-            }
+    let Some(parsed) = ParsedFilters::parse(metadata, &request.filters) else {
+        return budget.outcome(None);
+    };
+    let pruning_range = parsed.pruning_time_range();
+    for memtable in version.memtables.list_memtables() {
+        if !budget.consume(1) {
+            return budget.outcome(None);
+        }
+        let Ok((stats, range_units)) = memtable.bounded_stats(budget.remaining_units()) else {
+            return budget.outcome(None);
+        };
+        if range_units > 0 && !budget.consume(range_units) {
+            return budget.outcome(None);
+        }
+        if let Some(pruning_range) = &pruning_range
+            && let Some((start, end)) = stats.time_range()
+            && TimestampRange::new_inclusive(Some(start), Some(end)).intersects(pruning_range)
+        {
+            return budget.outcome(None);
         }
     }
 
@@ -135,7 +112,7 @@ pub(crate) async fn estimate_version_scan(
         .levels()
         .iter()
         .flat_map(|level| level.files.values());
-    let mut rows = estimate_files(
+    let bounds = estimate_files(
         metadata,
         version.ssts.primary_key_mapper().as_ref(),
         region_partition_expr.as_ref(),
@@ -144,13 +121,9 @@ pub(crate) async fn estimate_version_scan(
         &parsed,
         &mut budget,
     )
-    .await?;
+    .await;
 
-    if let Some(limit) = request.limit {
-        let cap = u64::try_from(limit).unwrap_or(u64::MAX);
-        rows = rows.min(cap);
-    }
-    Some(rows)
+    budget.outcome(bounds)
 }
 
 fn expected_columns_match(metadata: &RegionMetadata, expected: &[ExpectedScanColumn]) -> bool {
@@ -158,6 +131,12 @@ fn expected_columns_match(metadata: &RegionMetadata, expected: &[ExpectedScanCol
         let Some(col) = metadata.column_by_name(&col_spec.name) else {
             return false;
         };
+        if col.column_id != col_spec.binding.column_id
+            || col.semantic_type != col_spec.binding.semantic_type
+            || col.column_schema.is_nullable() != col_spec.is_nullable
+        {
+            return false;
+        }
         let actual_arrow = col.column_schema.data_type.as_arrow_type();
         actual_arrow == col_spec.data_type
             || (col.semantic_type == SemanticType::Tag
@@ -415,6 +394,9 @@ fn parse_leading_tag_eq<'a>(
     metadata: &'a RegionMetadata,
     expr: &Expr,
 ) -> Option<(&'a ColumnMetadata, Value)> {
+    if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+        return None;
+    }
     let pk0 = leftmost_primary_key(metadata)?;
     let col_arrow_type = pk0.column_schema.data_type.as_arrow_type();
     if let Some(scalar) = eq_literal(expr, &pk0.column_schema.name, &col_arrow_type) {
@@ -465,14 +447,17 @@ fn parse_leading_tag_eq<'a>(
 struct BudgetTracker {
     deadline: Option<Instant>,
     remaining_units: Option<usize>,
+    consumed_units: usize,
     steps_since_clock: usize,
 }
 
 impl BudgetTracker {
+    #[cfg(test)]
     fn unbounded() -> Self {
         Self {
             deadline: None,
             remaining_units: None,
+            consumed_units: 0,
             steps_since_clock: 0,
         }
     }
@@ -481,12 +466,17 @@ impl BudgetTracker {
         Self {
             deadline,
             remaining_units: max_work_units,
+            consumed_units: 0,
             steps_since_clock: 0,
         }
     }
 
     fn check_deadline(&self) -> bool {
         self.deadline.is_none_or(|d| Instant::now() < d)
+    }
+
+    fn remaining_units(&self) -> Option<usize> {
+        self.remaining_units
     }
 
     fn consume(&mut self, units: usize) -> bool {
@@ -496,6 +486,7 @@ impl BudgetTracker {
             };
             *rem = next;
         }
+        self.consumed_units = self.consumed_units.saturating_add(units);
         self.steps_since_clock = self.steps_since_clock.saturating_add(units);
         if self.steps_since_clock >= 64 {
             self.steps_since_clock = 0;
@@ -505,12 +496,18 @@ impl BudgetTracker {
         }
         true
     }
+
+    fn outcome(&self, bounds: Option<RegionScanBounds>) -> RegionScanBoundsOutcome {
+        RegionScanBoundsOutcome {
+            bounds,
+            consumed_work_units: self.consumed_units,
+        }
+    }
 }
 
 #[derive(Default)]
 struct ScaledRowAccumulator {
     whole_rows: u128,
-    scaled_rem: u128,
     eligible_rows: u128,
 }
 
@@ -524,31 +521,22 @@ impl ScaledRowAccumulator {
         if rows == 0 || hit_ticks == 0 {
             return Some(());
         }
-        if hit_ticks >= total_ticks {
-            self.whole_rows = self.whole_rows.checked_add(u128::from(rows))?;
-            return Some(());
+        // Until Step 3 removes tick interpolation in favor of pruning-only retention,
+        // never publish an interpolated/rounded expected count as `max_rows`.
+        if hit_ticks < total_ticks {
+            return None;
         }
-        let prod = u128::from(rows).checked_mul(hit_ticks)?;
-        let q = prod / total_ticks;
-        let rem = prod % total_ticks;
-        let frac = rem.checked_mul(FRAC_SCALE)?.checked_add(total_ticks / 2)? / total_ticks;
-        self.whole_rows = self.whole_rows.checked_add(q)?;
-        self.scaled_rem = self.scaled_rem.checked_add(frac)?;
+        self.whole_rows = self.whole_rows.checked_add(u128::from(rows))?;
         Some(())
     }
 
     fn merge(&mut self, other: &Self) -> Option<()> {
         self.whole_rows = self.whole_rows.checked_add(other.whole_rows)?;
-        self.scaled_rem = self.scaled_rem.checked_add(other.scaled_rem)?;
         Some(())
     }
 
     fn finish_u64(&self) -> Option<u64> {
-        let rounded_frac = self.scaled_rem.checked_add(FRAC_SCALE / 2)? / FRAC_SCALE;
-        let total = self
-            .whole_rows
-            .checked_add(rounded_frac)?
-            .min(self.eligible_rows);
+        let total = self.whole_rows.min(self.eligible_rows);
         let rows = u64::try_from(total).ok()?;
         i64::try_from(rows).ok()?;
         Some(rows)
@@ -840,7 +828,7 @@ async fn estimate_files<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     parsed: &ParsedFilters,
     budget: &mut BudgetTracker,
-) -> Option<u64> {
+) -> Option<RegionScanBounds> {
     let Some(pruning_range) = parsed.pruning_time_range() else {
         // Empty time window: verify manifest bounds aren't inverted on scanned files.
         for file in files {
@@ -852,10 +840,14 @@ async fn estimate_files<'a>(
                 return None;
             }
         }
-        return Some(0);
+        return Some(RegionScanBounds {
+            max_rows: 0,
+            max_storage_bytes: 0,
+        });
     };
 
     let mut acc = ScaledRowAccumulator::default();
+    let mut retained_bytes: u64 = 0;
 
     for file in files {
         if !budget.consume(1) {
@@ -872,6 +864,7 @@ async fn estimate_files<'a>(
         // Candidate SST eligibility guards (P0-1 & Legacy SST Policy 1):
         if !file.meta_ref().format.is_parquet()
             || file.num_rows() == 0
+            || file.size() == 0
             || !partition_expr_matches(region_partition_expr, file)
         {
             return None;
@@ -916,12 +909,17 @@ async fn estimate_files<'a>(
                 KeyClassification::AllMatch => {
                     let (hit, total) = parsed.window.overlap_ticks(f_min, f_max)?;
                     acc.add_unit(manifest_rows, hit, total)?;
+                    retained_bytes = retained_bytes.checked_add(file.size())?;
                     continue;
                 }
                 KeyClassification::MixedOrUnknown => return None,
             }
         };
 
+        let parquet_meta = sst.parquet_metadata();
+        if !budget.consume(parquet_meta.row_groups().len()) {
+            return None;
+        }
         let reconciled = reconcile_resident_footer(
             file,
             f_min,
@@ -931,10 +929,6 @@ async fn estimate_files<'a>(
             parsed.time_unit,
             parsed.leading_tag_eq.is_some(),
         )?;
-        let parquet_meta = sst.parquet_metadata();
-        if !budget.consume(parquet_meta.row_groups().len()) {
-            return None;
-        }
 
         let not_null_leaves = match plan_not_null_checks(
             &sst,
@@ -953,6 +947,7 @@ async fn estimate_files<'a>(
         // never mix row-group and file-level estimates within one file.
         if let Some(rg_time_bounds) = &reconciled.row_group_time_bounds {
             let mut file_rg_acc = ScaledRowAccumulator::default();
+            let mut file_rg_retained = false;
             let mut fallback_to_file_level = false;
 
             for (rg, maybe_bounds) in parquet_meta.row_groups().iter().zip(rg_time_bounds.iter()) {
@@ -996,10 +991,14 @@ async fn estimate_files<'a>(
 
                 let (hit, total) = parsed.window.overlap_ticks(rg_min, rg_max)?;
                 file_rg_acc.add_unit(rg_rows, hit, total)?;
+                file_rg_retained = true;
             }
 
             if !fallback_to_file_level {
                 acc.merge(&file_rg_acc)?;
+                if file_rg_retained {
+                    retained_bytes = retained_bytes.checked_add(file.size())?;
+                }
                 continue;
             }
         }
@@ -1015,13 +1014,21 @@ async fn estimate_files<'a>(
         }
         let (hit, total) = parsed.window.overlap_ticks(f_min, f_max)?;
         acc.add_unit(manifest_rows, hit, total)?;
+        retained_bytes = retained_bytes.checked_add(file.size())?;
     }
 
-    if parsed.contradictory_non_time {
-        return Some(0);
+    if parsed.contradictory_non_time || retained_bytes == 0 {
+        return Some(RegionScanBounds {
+            max_rows: 0,
+            max_storage_bytes: 0,
+        });
     }
 
-    acc.finish_u64()
+    let max_rows = acc.finish_u64()?;
+    Some(RegionScanBounds {
+        max_rows,
+        max_storage_bytes: retained_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1036,18 +1043,15 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::region_engine::ScanColumnBinding;
     use store_api::storage::{FileId, RegionId};
-    use table::predicate::build_time_range_predicate;
 
     use super::*;
     use crate::cache::CacheManager;
-    use crate::read::flat_projection::FlatProjectionMapper;
-    use crate::read::scan_region::PredicateGroup;
     use crate::sst::file::FileMeta;
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use crate::test_util::memtable_util::metadata_with_primary_key;
     use crate::test_util::new_noop_file_purger;
-    use crate::test_util::scheduler_util::SchedulerEnv;
 
     fn ts_ms(v: i64) -> Expr {
         lit(ScalarValue::TimestampMillisecond(Some(v), None))
@@ -1058,6 +1062,7 @@ mod tests {
             FileMeta {
                 region_id: RegionId::new(1, 1),
                 file_id: FileId::random(),
+                file_size: 4096,
                 num_rows: rows,
                 time_range: (
                     Timestamp::new_millisecond(start),
@@ -1069,6 +1074,75 @@ mod tests {
         )
     }
 
+    async fn eval_files(
+        metadata: &RegionMetadataRef,
+        cache_strategy: &CacheStrategy,
+        files: &[FileHandle],
+        filters: &[Expr],
+    ) -> Option<RegionScanBounds> {
+        let parsed = ParsedFilters::parse(metadata, filters)?;
+        let mapper = PrimaryKeyRangeMapper::new(metadata.clone());
+        let mut budget = BudgetTracker::unbounded();
+        estimate_files(
+            metadata,
+            &mapper,
+            None,
+            cache_strategy,
+            files.iter(),
+            &parsed,
+            &mut budget,
+        )
+        .await
+    }
+
+    #[test]
+    fn test_expected_columns_match_validates_binding_and_nullability() {
+        let metadata = metadata_with_primary_key(vec![0, 1], false);
+        let k0 = metadata.column_by_name("k0").unwrap();
+        let ts = metadata.column_by_name("ts").unwrap();
+
+        let valid_dict_tag = ExpectedScanColumn {
+            name: "k0".to_string(),
+            binding: ScanColumnBinding {
+                column_id: k0.column_id,
+                semantic_type: SemanticType::Tag,
+            },
+            data_type: ArrowDataType::Dictionary(
+                Box::new(ArrowDataType::UInt32),
+                Box::new(ArrowDataType::Utf8),
+            ),
+            is_nullable: k0.column_schema.is_nullable(),
+        };
+        let valid_ts = ExpectedScanColumn {
+            name: "ts".to_string(),
+            binding: ScanColumnBinding {
+                column_id: ts.column_id,
+                semantic_type: SemanticType::Timestamp,
+            },
+            data_type: ts.column_schema.data_type.as_arrow_type(),
+            is_nullable: ts.column_schema.is_nullable(),
+        };
+        assert!(expected_columns_match(
+            &metadata,
+            &[valid_dict_tag.clone(), valid_ts]
+        ));
+
+        // Drop-and-recreate same-name column changes `column_id`.
+        let mut wrong_id = valid_dict_tag.clone();
+        wrong_id.binding.column_id = k0.column_id + 100;
+        assert!(!expected_columns_match(&metadata, &[wrong_id]));
+
+        // Semantic role mismatch (`Field` instead of `Tag`).
+        let mut wrong_semantic = valid_dict_tag.clone();
+        wrong_semantic.binding.semantic_type = SemanticType::Field;
+        assert!(!expected_columns_match(&metadata, &[wrong_semantic]));
+
+        // Nullability mismatch.
+        let mut wrong_nullable = valid_dict_tag;
+        wrong_nullable.is_nullable = !wrong_nullable.is_nullable;
+        assert!(!expected_columns_match(&metadata, &[wrong_nullable]));
+    }
+
     #[test]
     fn test_discrete_time_window_overflow_and_extremes() {
         let mut full = DiscreteTimeWindow::default();
@@ -1078,12 +1152,14 @@ mod tests {
 
         let mut acc = ScaledRowAccumulator::default();
         acc.add_eligible_file(100).unwrap();
-        // Half of the full i64 domain [0, i64::MAX] has 2^63 ticks out of 2^64.
+        // Half of the full i64 domain [0, i64::MAX] has 2^63 ticks out of 2^64;
+        // partial overlap returns None rather than an interpolated row bound.
         full.low = 0;
         let (hit_half, total_full) = full.overlap_ticks(i64::MIN, i64::MAX).unwrap();
         assert_eq!(hit_half, 1u128 << 63);
-        acc.add_unit(100, hit_half, total_full).unwrap();
-        assert_eq!(acc.finish_u64(), Some(50));
+        assert_eq!(acc.add_unit(100, hit_half, total_full), None);
+        acc.add_unit(100, total_full, total_full).unwrap();
+        assert_eq!(acc.finish_u64(), Some(100));
 
         // Single tick D = 1.
         let mut single = DiscreteTimeWindow::default();
@@ -1105,42 +1181,27 @@ mod tests {
 
     #[tokio::test]
     async fn test_manifest_time_interpolation_and_legacy_policy() {
-        let env = SchedulerEnv::new().await;
         let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
         let known = make_file(0, 99, 1000);
         let legacy = make_file(200, 299, 0);
 
         let run = |files: Vec<FileHandle>, filters: Vec<Expr>| {
-            let access_layer = env.access_layer.clone();
             let metadata = metadata.clone();
             async move {
-                let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
-                let input = ScanInput::builder(access_layer, mapper)
-                    .with_append_mode(true)
-                    .with_files(files)
-                    .with_predicate(PredicateGroup::new(&metadata, &filters).unwrap())
-                    .with_time_range(Some(build_time_range_predicate(
-                        "ts",
-                        TimeUnit::Millisecond,
-                        &filters,
-                    )))
-                    .build();
-                let req = ScanRequest {
-                    filters,
-                    ..Default::default()
-                };
-                estimate_scan_input(&input, &req, false).await
+                eval_files(&metadata, &CacheStrategy::Disabled, &files, &filters)
+                    .await
+                    .map(|b| b.max_rows)
             }
         };
 
-        // [20, 30) ms covers 10 of 100 ticks -> 100 rows.
+        // Partial overlap [20, 30) ms on [0, 99] ms returns None instead of an interpolated bound.
         assert_eq!(
             run(
                 vec![known.clone()],
                 vec![col("ts").gt_eq(ts_ms(20)), col("ts").lt(ts_ms(30))],
             )
             .await,
-            Some(100)
+            None
         );
         // Legacy SST intersecting query window -> whole scan returns None (Policy 1).
         assert_eq!(run(vec![known.clone(), legacy.clone()], vec![]).await, None);
@@ -1153,7 +1214,7 @@ mod tests {
             .await,
             Some(1000)
         );
-        // Unknown field predicate -> None.
+        // Unknown field predicate -> None (prior to permissive upper-bound pruning in Step 3).
         assert_eq!(
             run(vec![known], vec![col("v0").gt(lit(500i64))]).await,
             None
@@ -1162,7 +1223,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_leading_tag_utf8_dict_and_contradiction() {
-        let env = SchedulerEnv::new().await;
         let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
         let codec = DensePrimaryKeyCodec::new(&metadata);
         let encode = |(k0, k1): (&str, u32)| {
@@ -1176,6 +1236,7 @@ mod tests {
             FileMeta {
                 region_id: RegionId::new(1, 1),
                 file_id: FileId::random(),
+                file_size: 4096,
                 num_rows: 100,
                 time_range: (
                     Timestamp::new_millisecond(0),
@@ -1189,27 +1250,9 @@ mod tests {
         );
 
         let eval = |filters: Vec<Expr>| {
-            let access_layer = env.access_layer.clone();
             let metadata = metadata.clone();
-            let file_a = file_a.clone();
-            async move {
-                let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
-                let input = ScanInput::builder(access_layer, mapper)
-                    .with_append_mode(true)
-                    .with_files(vec![file_a])
-                    .with_predicate(PredicateGroup::new(&metadata, &filters).unwrap())
-                    .with_time_range(Some(build_time_range_predicate(
-                        "ts",
-                        TimeUnit::Millisecond,
-                        &filters,
-                    )))
-                    .build();
-                let req = ScanRequest {
-                    filters,
-                    ..Default::default()
-                };
-                estimate_scan_input(&input, &req, false).await
-            }
+            let files = vec![file_a.clone()];
+            async move { eval_files(&metadata, &CacheStrategy::Disabled, &files, &filters).await }
         };
 
         // Dictionary(UInt32, Utf8) literal and lossless CAST(k0 AS Utf8) both work on Utf8 leading key.
@@ -1217,15 +1260,36 @@ mod tests {
             Box::new(ArrowDataType::UInt32),
             Box::new(ScalarValue::Utf8(Some("a".to_string()))),
         );
-        assert_eq!(eval(vec![col("k0").eq(lit(dict_a))]).await, Some(100));
+        assert_eq!(
+            eval(vec![col("k0").eq(lit(dict_a))]).await,
+            Some(RegionScanBounds {
+                max_rows: 100,
+                max_storage_bytes: 4096,
+            })
+        );
         let cast_k0 = Expr::Cast(Cast::new(Box::new(col("k0")), ArrowDataType::Utf8));
-        assert_eq!(eval(vec![cast_k0.eq(lit("a"))]).await, Some(100));
-        // Disjoint leading tag -> 0.
-        assert_eq!(eval(vec![col("k0").eq(lit("z"))]).await, Some(0));
-        // Contradictory leading tag equalities on eligible SST -> Inexact(0).
+        assert_eq!(
+            eval(vec![cast_k0.eq(lit("a"))]).await,
+            Some(RegionScanBounds {
+                max_rows: 100,
+                max_storage_bytes: 4096,
+            })
+        );
+        // Disjoint leading tag -> (0, 0).
+        assert_eq!(
+            eval(vec![col("k0").eq(lit("z"))]).await,
+            Some(RegionScanBounds {
+                max_rows: 0,
+                max_storage_bytes: 0,
+            })
+        );
+        // Contradictory leading tag equalities on eligible SST -> (0, 0).
         assert_eq!(
             eval(vec![col("k0").eq(lit("a")), col("k0").eq(lit("b"))]).await,
-            Some(0)
+            Some(RegionScanBounds {
+                max_rows: 0,
+                max_storage_bytes: 0,
+            })
         );
     }
 
@@ -1312,6 +1376,7 @@ mod tests {
             FileMeta {
                 region_id,
                 file_id: FileId::random(),
+                file_size: 4096,
                 num_rows: 4,
                 time_range: (Timestamp::new_millisecond(0), Timestamp::new_millisecond(3)),
                 ..Default::default()
@@ -1328,29 +1393,13 @@ mod tests {
             .put_parquet_meta_data(file.file_id(), parquet_meta, Some(old_meta.clone()))
             .await;
 
-        let env = SchedulerEnv::new().await;
         let eval_with_meta = |meta: RegionMetadataRef, filters: Vec<Expr>| {
-            let access_layer = env.access_layer.clone();
             let cache = cache_strategy.clone();
-            let file = file.clone();
+            let files = vec![file.clone()];
             async move {
-                let mapper = FlatProjectionMapper::new(&meta, [0, 1, 2]).unwrap();
-                let input = ScanInput::builder(access_layer, mapper)
-                    .with_append_mode(true)
-                    .with_cache(cache)
-                    .with_files(vec![file])
-                    .with_predicate(PredicateGroup::new(&meta, &filters).unwrap())
-                    .with_time_range(Some(build_time_range_predicate(
-                        "ts",
-                        TimeUnit::Millisecond,
-                        &filters,
-                    )))
-                    .build();
-                let req = ScanRequest {
-                    filters,
-                    ..Default::default()
-                };
-                estimate_scan_input(&input, &req, false).await
+                eval_files(&meta, &cache, &files, &filters)
+                    .await
+                    .map(|b| b.max_rows)
             }
         };
 

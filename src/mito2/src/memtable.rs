@@ -323,6 +323,23 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
 
+    /// Returns [`MemtableStats`] together with the range-inspection work units
+    /// consumed, or `Err(required_units)` without traversing individual parts
+    /// when the work exceeds `max_work_units`.
+    fn bounded_stats(
+        &self,
+        max_work_units: Option<usize>,
+    ) -> std::result::Result<(MemtableStats, usize), usize> {
+        let stats = self.stats();
+        let num_ranges = stats.num_ranges;
+        if let Some(limit) = max_work_units
+            && num_ranges > limit
+        {
+            return Err(num_ranges);
+        }
+        Ok((stats, num_ranges))
+    }
+
     /// Returns a conservative row-sequence lower bound without computing full statistics.
     /// Returns zero when write statistics are unavailable. Callers must ignore
     /// empty memtables when using this bound to constrain compaction.

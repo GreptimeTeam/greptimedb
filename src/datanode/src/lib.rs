@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![recursion_limit = "256"]
-
 pub mod alive_keeper;
 pub mod config;
 pub mod datanode;
@@ -21,8 +19,6 @@ pub mod error;
 pub mod event_listener;
 mod greptimedb_telemetry;
 pub mod heartbeat;
-#[cfg(test)]
-mod join_selection_poc_test;
 pub mod metrics;
 mod partition_expr_fetcher;
 pub mod query_stream;

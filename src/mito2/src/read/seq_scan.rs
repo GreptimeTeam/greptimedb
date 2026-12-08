@@ -744,14 +744,10 @@ impl RegionScanner for SeqScan {
             // rather than claiming pushdown that discovery cannot honor.
             return vec![false; filter_exprs.len()];
         }
-        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        if matched.iter().any(|&m| m) {
-            // Prepared counts did not see the dynamic predicate.
-            self.properties.clear_exact_num_rows();
-            self.properties.clear_estimated_num_rows();
-            self.statistics_split = None;
-        }
-        matched
+        // Prepared counts did not see the dynamic predicate.
+        self.properties.clear_exact_num_rows();
+        self.statistics_split = None;
+        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
     }
 
     fn reset_state(&mut self) {
