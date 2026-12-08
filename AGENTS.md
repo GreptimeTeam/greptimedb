@@ -125,12 +125,16 @@ portability and validation guidance in
 
 ## Before opening a PR
 
-Open or update a PR with the `greptimedb-create-pr` skill and review one with
-`greptimedb-review-pr`, rather than a personal skill of the same purpose. They
-split the author's context into a public PR body and a private rationale that
-reviewers read only after a blind review. After pushing new commits to an open
-PR, for example review fixes, publish a revision of the rationale (Step 6 of
-`greptimedb-create-pr`).
+Agents open or update PRs with the `greptimedb-create-pr` skill, not a personal
+skill of the same purpose. It writes the description in
+[PR descriptions](#pr-descriptions) and, when the author can access the private
+review repository, publishes the author's rationale there. After pushing new
+commits to an open PR, for example review fixes, publish a revision of the
+rationale (Step 6 of `greptimedb-create-pr`).
+
+Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
+followed by a comparison with the published rationale, is optional; install it
+as described in [`.agents/README.md`](.agents/README.md).
 
 1. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license
    header with `hawkeye format` followed by `hawkeye check`. Use the inception
@@ -167,20 +171,24 @@ PR, for example review fixes, publish a revision of the rationale (Step 6 of
 
 ## PR descriptions
 
-Follow
-[`.github/pull_request_template.md`](.github/pull_request_template.md) and delete
-the subsections that do not apply. These rules do not relax when an LLM agent
-drafts the text: use plain, concrete sentences, skip preamble and marketing
-language, and verify every claim against the diff. The author, not the agent, is
-accountable for what the description states.
+[`.github/pull_request_template.md`](.github/pull_request_template.md) and
+`greptimedb-create-pr` define the same fields. The rules do not relax when an
+agent drafts the text: verify every claim against the diff, mark unchecked
+claims "not verified"; the author is accountable for what the description
+states. Leave out design reasoning (why this approach, rejected alternatives,
+why it is safe); it anchors reviewers to the author's view.
 
-| Subsection | Required content |
+| Field | Required content |
 | --- | --- |
-| Purpose | The problem, why this approach fits, and the requirement source (issue, discussion, RFC, incident); link it, or state that none exists. |
-| Changes | What the PR does, grouped by module or behavior rather than file by file. |
-| Behavior changes | Per case: previous behavior, new behavior, and the difference a user or operator sees. Not only the new behavior. |
-| New dependencies | Source (crates.io, git, vendored fork), why existing dependencies do not cover the need, last release, recent activity, open issues, license. |
-| Storage format or public API | A bold summary plus a compatibility matrix covering upgrade, downgrade, mixed-version cluster, wire protocol, and public API, with evidence per row; follow invariant 1 in [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md). |
+| Related issue or discussion | The issue, discussion, RFC, or incident; "No prior issue" when there is none. |
+| Problem | What is wrong or missing. |
+| Change | What the PR does, grouped by module or behavior rather than file by file. |
+| Behavior changes (if any) | Per case: previous behavior, new behavior. Not only the new behavior. |
+| New dependencies (if any) | Source, why existing dependencies do not cover the need, last release, recent activity, open issues, license. |
+| Storage format or public API changes (if any) | A bold summary plus a compatibility matrix covering upgrade, downgrade, mixed-version cluster, wire protocol, and public API, with evidence per row; follow invariant 1 in [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md). |
+| Non-goals | What the PR leaves out that a reviewer might expect, or "None." |
+| Constraints | Interface contracts, performance requirements, known limitations, or "None." |
+| Verification | What was run and the result. |
 
 ## More
 

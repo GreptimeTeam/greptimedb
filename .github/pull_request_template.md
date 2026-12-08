@@ -7,35 +7,36 @@ I hereby agree to the terms of the [GreptimeDB CLA](https://github.com/GreptimeT
 ## What's changed and what's your intention?
 
 <!--
-Write for a reviewer who has not read the diff. Be concise and concrete: state
-facts in plain sentences, skip preamble and marketing language, and do not
-restate the diff file by file. Small PRs can be brief — two accurate sentences
-beat a padded template. Fill the subsections that apply and delete the others;
-never leave empty headings or "N/A".
+Write for a reviewer who has not read the diff. State facts in plain sentences;
+skip preamble and marketing language; do not restate the diff file by file. A
+small PR can answer each field in one line.
 
-These rules do not relax when an LLM agent drafts the text. The author is
-accountable for every claim in the description: verify it against the diff or
-the linked issue instead of trusting generated text. Call out assumptions and
-unknowns: when you are unsure how a piece works, say so and name what a
-reviewer should check instead of presenting it as verified.
+Problem, Change, Non-goals, Constraints, and Verification are always present;
+write "None." when a field has nothing. Delete Behavior changes, New
+dependencies, and Storage format or public API changes when they do not apply.
+
+Leave out design reasoning: why this approach, rejected alternatives, why it is
+safe. It anchors the reviewer to the author's view before they read the code.
+
+These rules do not relax when an agent drafts the text. The author is
+accountable for every claim: check it against the diff or the linked issue, and
+mark anything unchecked as "not verified".
 -->
 
-### Purpose
+### Problem
 
-<!-- What problem does this PR solve, why is this approach reasonable, and where
-does the requirement come from (issue, discussion, RFC, incident, customer
-report)? Link it. -->
+<!-- What is wrong or missing, in one to three sentences. -->
 
-### Changes
+### Change
 
-<!-- What the PR does, grouped by module or behavior rather than file by file.
-Keep only what a reviewer needs to follow the change. -->
+<!-- What the PR does, grouped by module or behavior. For a large or subtle
+diff, end with a "Review focus:" list of three to five places and the invariant
+that must hold at each. -->
 
 ### Behavior changes
 
-<!-- Delete this subsection if nothing observable changes. For each behavior
-change give the previous behavior, the new behavior, and the difference a user
-or operator will notice. Describing only the new behavior is not enough. -->
+<!-- Delete if nothing a user or operator can observe changes. Describe the
+previous behavior too, not only the new one. -->
 
 | Case | Before | After |
 | --- | --- | --- |
@@ -43,9 +44,7 @@ or operator will notice. Describing only the new behavior is not enough. -->
 
 ### New dependencies
 
-<!-- Delete this subsection if none. For each new crate, tool, or service, give
-its source, why no existing dependency covers the need, and its maintenance
-status. -->
+<!-- Delete if none. One row per new crate, tool, or service. -->
 
 | Dependency | Source (crates.io / git / vendored fork) | Why existing deps don't cover it | Maintenance (last release, recent activity, open issues) | License |
 | --- | --- | --- | --- | --- |
@@ -53,11 +52,11 @@ status. -->
 
 ### Storage format or public API changes
 
-<!-- Delete this subsection if none. Otherwise keep the bold summary line and
-fill every row of the matrix. Cite evidence per row: a test name, a manual
-check, or "not verified", and state any row that does not hold. Example
-summary: "The region manifest gains an optional field. Older readers ignore it
-and newer readers default it, so both directions decode the same manifest." -->
+<!-- Delete if none. Keep the summary line and fill every row, with evidence per
+row: a test name, a manual check, or "not verified". State any row that does
+not hold. Example summary: "The region manifest gains an optional field. Older
+readers ignore it and newer readers default it, so both directions decode the
+same manifest." -->
 
 **Storage/API impact:**
 
@@ -68,6 +67,20 @@ and newer readers default it, so both directions decode the same manifest." -->
 | Mixed-version cluster during a rolling upgrade |  |  |
 | Wire protocol between old and new components |  |  |
 | Public API: SQL, HTTP, gRPC, or configuration surface |  |  |
+
+### Non-goals
+
+<!-- What this PR deliberately leaves out that a reviewer might expect. -->
+
+### Constraints
+
+<!-- Interface contracts and performance requirements the change must hold, and
+known limitations. Format and API compatibility goes in the matrix above. -->
+
+### Verification
+
+<!-- What was run and the result, one line each: tests, sqlness cases,
+benchmarks, manual scenarios. -->
 
 ## PR Checklist
 Please convert it to a draft if some of the following conditions are not met.

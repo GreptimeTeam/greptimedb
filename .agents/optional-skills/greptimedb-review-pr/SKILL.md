@@ -56,7 +56,7 @@ ends after Step 2; nothing is written to the private repository.
 ## Step 2: Blind review
 
 Run the `greptimedb-blind-reviewer` instructions
-(`.claude/agents/greptimedb-blind-reviewer.md`) in an isolated reviewer that
+(`agents/greptimedb-blind-reviewer.md` in this skill) in an isolated reviewer that
 has no GitHub credentials, then record its output.
 
 | Agent | Run | `--isolation` |

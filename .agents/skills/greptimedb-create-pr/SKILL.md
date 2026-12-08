@@ -1,6 +1,6 @@
 ---
 name: greptimedb-create-pr
-description: Create or update a GreptimeDB pull request for the current branch. Runs the pre-PR checks, writes a conventional title and a body with fixed fields (problem, non-goals, constraints, verification) in plain English, opens it as a draft, then publishes the author's rationale and agent session to the private review repository when the author has access. Use when asked to open, create, or update a GreptimeDB PR.
+description: Create or update a GreptimeDB pull request for the current branch. Runs the pre-PR checks, writes a conventional title and a body that fills the PR template's fields in plain English, opens it as a draft, then publishes the author's rationale and agent session to the private review repository when the author has access. Use when asked to open, create, or update a GreptimeDB PR.
 argument-hint: "[notes, e.g. ready, related issue, extra sessions codex:<id>]"
 ---
 
@@ -11,10 +11,11 @@ argument-hint: "[notes, e.g. ready, related issue, extra sessions codex:<id>]"
 Invoking this skill is the request to push and open the PR. Marking it ready,
 labels, and reviewers only when the notes or the user say so.
 
-The PR carries two outputs. The public PR body holds what defines correctness:
-the problem, non-goals, constraints, and verification. The author's reasoning
+The PR carries two outputs. The public PR body holds what defines correctness, in
+the fields of `.github/pull_request_template.md`. The author's reasoning
 (design choices, rejected options, open doubts) and the agent session go to the
-private review repository, where reviewers read them only after a blind review.
+private review repository, where `greptimedb-review-pr` releases them to a
+reviewer only after a blind review.
 Reasoning in the PR body anchors reviewers to the author's view, so keep it out.
 
 Requires Python 3.9+, `git`, `gh` (authenticated), and `gitleaks` for the
@@ -45,7 +46,7 @@ S=.agents/review-context/review_context.py
 ## Step 2: Pre-flight
 
 - Review the branch diff against
-  `.agents/skills/greptimedb-review-pr/references/review-criteria.md`, unless
+  `.agents/optional-skills/greptimedb-review-pr/references/review-criteria.md`, unless
   a review already ran over the same changes. Moderate or complex findings wait
   for the user's decision.
 - Run the checks in `AGENTS.md` that apply to the change (format, lint, tests
@@ -68,31 +69,37 @@ allocations when building bloom indexes", not "improve index performance").
 
 The title and body are public and always in English.
 
-Keep the template's CLA line, headings, and checklist. Put the issue link under
-"Refer to a related PR or issue link" (`Closes #N` when it closes it). Under
-"What's changed and what's your intention?" write these fields, all present,
-in this order:
+Keep the template's CLA line, headings, checklist, and merge-timing block;
+drop its HTML comments. Under "Related issue or discussion" link the issue,
+discussion, RFC, or incident (`Closes #N` when the PR closes it), or write
+"No prior issue". Under "What's changed and what's your intention?" write the
+template's subsections in its order:
 
-```
-### Problem
-What is wrong or missing, in one to three sentences.
+- Problem: what is wrong or missing, in one to three sentences.
+- Change: what the code now does, grouped by component when there are several.
+- Behavior changes: only when a user or operator can observe a difference. The
+  template's `Case | Before | After` table; the previous behavior is required.
+- New dependencies: only when the PR adds a crate, tool, or service. One table
+  row each with source, why existing dependencies do not cover it, last
+  release, recent activity, open issues, and license, checked on crates.io or
+  the repository rather than recalled.
+- Storage format or public API changes: only when a persisted format, wire
+  protocol, SQL/HTTP/gRPC surface, or configuration changes. The bold
+  `Storage/API impact:` summary and every matrix row, each with evidence (a
+  test name, a manual check, or "not verified"); state rows that do not hold.
+  Follow invariant 1 in `.agents/architecture-invariants.md`.
+- Non-goals: what the PR deliberately leaves out that a reviewer would expect;
+  "None." otherwise.
+- Constraints: interface contracts and performance requirements the change
+  must hold, and known limitations; "None." otherwise. Compatibility belongs in
+  the matrix.
+- Verification: what was run and the result, one line each: tests, sqlness
+  cases, benchmarks, manual scenarios.
 
-### Change
-What the code now does, grouped by component when there are several.
-
-### Non-goals
-What this PR deliberately does not handle. "None." if nothing a reviewer
-would expect is left out.
-
-### Constraints
-Interface contracts, compatibility (persisted and wire formats, config, APIs),
-and performance requirements the change must hold. State breaks and known
-limitations here plainly. "None." if there are none.
-
-### Verification
-What was run and the result, one line each: tests, sqlness cases, benchmarks,
-manual scenarios. Facts only.
-```
+Delete the three conditional subsections when they do not apply; never leave an
+empty heading, an empty table row, or "N/A". A small PR answers each field in
+one line. Check every claim against the diff; mark what you could not check as
+"not verified".
 
 Do not write design reasoning and do not argue correctness. No "we chose X
 because", "this is safe because", rejected alternatives, or how the bug was
@@ -111,9 +118,12 @@ and prose would take a paragraph. When the PR claims a performance effect, put
 it in a table with baseline commit, hardware, and how it was run; report
 regressions in the same table; no numbers you did not measure.
 
-Checklist: tick only what is true. The docs box refers to the docs site
-repository (`GreptimeTeam/docs`); tick it only when that site would be wrong or
-incomplete without a matching change. Backport labels only when asked.
+Checklist: tick only what you can point to evidence for; the compatibility
+matrix is the evidence for the two compatibility items. The docs box refers to
+the docs site repository (`GreptimeTeam/docs`); tick it only when that site
+would be wrong or incomplete without a matching change, and keep its text
+byte-identical, because `.github/workflows/docbot.yml` matches it. Backport
+labels only when asked.
 
 The PR body is public and keeps edit history. Never mention the private review
 repository, people's permissions, internal infrastructure, private benchmarks,

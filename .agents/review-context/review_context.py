@@ -38,10 +38,9 @@ PRIVATE = "GreptimeTeam/review-sessions"
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 GITLEAKS_CONFIG = SCRIPT_DIR / "gitleaks.toml"
-BLIND_REVIEWER = REPO_ROOT / ".claude" / "agents" / "greptimedb-blind-reviewer.md"
-REVIEW_CRITERIA = (
-    REPO_ROOT / ".agents" / "skills" / "greptimedb-review-pr" / "references" / "review-criteria.md"
-)
+REVIEW_SKILL = REPO_ROOT / ".agents" / "optional-skills" / "greptimedb-review-pr"
+BLIND_REVIEWER = REVIEW_SKILL / "agents" / "greptimedb-blind-reviewer.md"
+REVIEW_CRITERIA = REVIEW_SKILL / "references" / "review-criteria.md"
 GH_CREDENTIAL_HELPER = "!gh auth git-credential"
 BLIND_SECTIONS = ("## Findings", "## Reconstructed intent")
 ISOLATION_MODES = ("claude-subagent", "codex-exec", "opencode-run", "none")

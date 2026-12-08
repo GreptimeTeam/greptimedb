@@ -11,11 +11,23 @@ Shared agent skills live in `.agents/skills`.
 - Add or update shared skills under `.agents/skills/<skill-name>/SKILL.md`.
 - If a new skill does not appear, restart the agent or start a new thread.
 
+Optional skills live in `.agents/optional-skills` and are not discovered
+automatically. `greptimedb-review-pr` is one of them; to install it, run from
+the repository root:
+
+```bash
+# Claude Code: the skill and the blind reviewer subagent it runs
+ln -s "$PWD/.agents/optional-skills/greptimedb-review-pr" ~/.claude/skills/
+mkdir -p ~/.claude/agents
+ln -s "$PWD/.agents/optional-skills/greptimedb-review-pr/agents/greptimedb-blind-reviewer.md" ~/.claude/agents/
+# Codex
+ln -s "$PWD/.agents/optional-skills/greptimedb-review-pr" ~/.codex/skills/
+```
+
 `greptimedb-create-pr` and `greptimedb-review-pr` share
 [`review-context/review_context.py`](review-context/review_context.py), which
 publishes the author's rationale and sessions to the private review repository
-and gates when a reviewer may read them. The blind reviewer they use is
-defined in [`../.claude/agents/greptimedb-blind-reviewer.md`](../.claude/agents/greptimedb-blind-reviewer.md).
+and gates when a reviewer may read them.
 
 ## Per-directory guides
 
