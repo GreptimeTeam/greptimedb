@@ -40,6 +40,7 @@ use partition::function::IcebergHash;
 use partition::manager::{
     PartitionInfo, PartitionRuleManagerRef, create_partitions_from_region_routes,
 };
+use promql::extension_plan::FusedSeries;
 use session::context::QueryContext;
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
@@ -177,10 +178,21 @@ impl ExtensionPlanner for DistExtensionPlanner {
         planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(fused) = node.as_any().downcast_ref::<FusedSeries>() {
+            if let [input] = physical_inputs
+                && let Some(merge) = input.downcast_ref::<MergeScanExec>()
+                && let Some(state) = session.as_any().downcast_ref::<SessionState>()
+            {
+                return Ok(merge
+                    .try_push_partial_aggregate(state, fused)?
+                    .map(|plan| Arc::new(plan) as Arc<dyn ExecutionPlan>));
+            }
+            return Ok(None);
+        }
         let Some(merge_scan) = node.as_any().downcast_ref::<MergeScanLogicalPlan>() else {
             return Ok(None);
         };

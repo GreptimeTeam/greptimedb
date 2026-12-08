@@ -800,12 +800,17 @@ impl DfQueryPlanner {
         if let (Some(region_query_handler), Some(partition_rule_manager)) =
             (region_query_handler, partition_rule_manager)
         {
-            planners.push(Arc::new(DistExtensionPlanner::new(
-                catalog_manager,
-                partition_rule_manager,
-                region_query_handler,
-                enable_per_region_metrics,
-            )));
+            // Give the distributed planner the chance to place a native Partial
+            // under the region boundary before the PromQL planner adds a raw exchange.
+            planners.insert(
+                0,
+                Arc::new(DistExtensionPlanner::new(
+                    catalog_manager,
+                    partition_rule_manager,
+                    region_query_handler,
+                    enable_per_region_metrics,
+                )),
+            );
             planners.push(Arc::new(MergeSortExtensionPlanner {}));
         }
         Self {
