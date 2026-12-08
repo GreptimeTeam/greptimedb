@@ -112,25 +112,51 @@ fn keep_only_and_remove_all_handle_metric_name_and_ordinary_labels() {
 #[test]
 fn batch_labels_borrow_values_and_retain_owner() {
     use super::{LabelStorage, SeriesLabelBatch};
-    use arrow::array::{ArrayRef, StringArray};
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
     use arrow::record_batch::RecordBatch;
     let owner = Arc::new(());
     let weak = Arc::downgrade(&owner);
-    let batch = RecordBatch::try_from_iter(vec![(
-        "host",
-        Arc::new(StringArray::from(vec![Some(""), None, Some("node")])) as ArrayRef,
-    )])
+    let other: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+    let weak_column = Arc::downgrade(&other);
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "host",
+            Arc::new(StringArray::from(vec![Some(""), None, Some("node")])) as ArrayRef,
+        ),
+        ("other", other),
+    ])
     .unwrap();
     let batch =
         Arc::new(SeriesLabelBatch::try_new(batch, vec![(Arc::from("host"), 0)], owner).unwrap());
+    assert!(weak_column.upgrade().is_none());
     let empty = SeriesLabels::from_batch(Some(Arc::from("cpu")), batch.clone(), 0).unwrap();
     let absent = SeriesLabels::from_batch(None, batch.clone(), 1).unwrap();
     assert!(SeriesLabels::from_batch(None, batch.clone(), 3).is_err());
     assert_eq!(empty.get("host"), Some(""));
     assert_eq!(absent.get("host"), None);
+    assert_eq!(empty.logical_byte_size(), "cpu".len() + "host".len());
+    assert_eq!(absent.logical_byte_size(), 0);
+    assert_eq!(empty.tag_count(), 1);
+    assert_eq!(absent.tag_count(), 0);
+    assert_eq!(
+        empty.logical_owned_bytes(),
+        "cpu".len() + "host".len() + std::mem::size_of::<Label>()
+    );
+    assert_eq!(absent.logical_owned_bytes(), 0);
+    let mut named = SeriesLabels::from_batch(Some(Arc::from("cpu")), batch.clone(), 2).unwrap();
+    named.remove("__name__");
+    assert_eq!(named.logical_byte_size(), "host".len() + "node".len());
+    drop(named);
     let LabelStorage::Batch(view) = &empty.tags else {
         panic!("expected row view")
     };
+    assert!(view.materialized.get().is_none());
+    assert!(empty.select_tags(|_, value| !value.is_empty()).is_empty());
+    assert!(absent.select_tags(|_, _| true).is_empty());
+    assert_eq!(
+        empty.select_tags(|name, _| name == "host"),
+        [label("host", "")]
+    );
     assert!(view.materialized.get().is_none());
     let mut clone = empty.clone();
     clone.set("host", Arc::from("other")).unwrap();

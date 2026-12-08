@@ -369,11 +369,19 @@ impl RecordBatchStreamAdapter {
                     self.metrics_2 = Metrics::PartialResolved(df_plan, metrics);
                 }
                 Metrics::PartialResolved(df_plan, metrics) => {
-                    *metrics = Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        explain_verbose,
-                        query_load_region_id,
-                    );
+                    if explain_verbose {
+                        *metrics = Self::collect_partial_metrics(
+                            df_plan.as_ref(),
+                            true,
+                            query_load_region_id,
+                        );
+                    } else {
+                        refresh_lightweight_query_load_metrics(
+                            df_plan.as_ref(),
+                            query_load_region_id,
+                            metrics,
+                        );
+                    }
                 }
                 Metrics::Unavailable | Metrics::Resolved(_) => {}
             }
@@ -427,12 +435,23 @@ fn collect_lightweight_query_load_metrics(
     df_plan: &dyn ExecutionPlan,
     query_load_region_id: Option<u64>,
 ) -> RecordBatchMetrics {
-    let mut metrics = RecordBatchMetrics {
-        query_load_region_id,
-        ..Default::default()
-    };
-    collect_lightweight_query_load_metrics_inner(df_plan, 0, &mut metrics);
+    let mut metrics = RecordBatchMetrics::default();
+    refresh_lightweight_query_load_metrics(df_plan, query_load_region_id, &mut metrics);
     metrics
+}
+
+fn refresh_lightweight_query_load_metrics(
+    df_plan: &dyn ExecutionPlan,
+    query_load_region_id: Option<u64>,
+    metrics: &mut RecordBatchMetrics,
+) {
+    metrics.elapsed_compute = 0;
+    metrics.memory_usage = 0;
+    metrics.query_load_region_id = query_load_region_id;
+    metrics.region_watermarks.clear();
+    let mut used = 0;
+    collect_lightweight_query_load_metrics_inner(df_plan, 0, metrics, &mut used);
+    metrics.plan_metrics.truncate(used);
 }
 
 /// Recursively walks the physical plan and reads raw metric values without
@@ -441,8 +460,10 @@ fn collect_lightweight_query_load_metrics_inner(
     df_plan: &dyn ExecutionPlan,
     level: usize,
     record_batch_metrics: &mut RecordBatchMetrics,
+    used: &mut usize,
 ) {
-    let is_region_scan = is_region_scan_name(df_plan.name());
+    let name = df_plan.name();
+    let is_region_scan = is_region_scan_name(name);
     let mut region_scan_output_bytes = None;
 
     if let Some(metrics) = df_plan.metrics() {
@@ -465,13 +486,32 @@ fn collect_lightweight_query_load_metrics_inner(
     }
 
     if let Some(output_bytes) = region_scan_output_bytes {
-        record_batch_metrics.plan_metrics.push(PlanMetrics {
-            plan: df_plan.name().to_string(),
-            plan_name: df_plan.name().to_string(),
+        let metrics = &mut record_batch_metrics.plan_metrics;
+        let new_entry = || PlanMetrics {
+            plan: name.to_string(),
+            plan_name: name.to_string(),
             level,
             metrics: vec![("output_bytes".to_string(), output_bytes)],
             native: None,
-        });
+        };
+        if let Some(entry) = metrics.get_mut(*used) {
+            // Plans may register scan metrics lazily or switch to lightweight reporting.
+            // Reuse an entry only if it already has the lightweight shape for this node.
+            if entry.plan == name
+                && entry.plan_name == name
+                && entry.native.is_none()
+                && let [(metric, value)] = entry.metrics.as_mut_slice()
+                && metric == "output_bytes"
+            {
+                entry.level = level;
+                *value = output_bytes;
+            } else {
+                *entry = new_entry();
+            }
+        } else {
+            metrics.push(new_entry());
+        }
+        *used += 1;
     }
 
     for child in df_plan.children() {
@@ -479,6 +519,7 @@ fn collect_lightweight_query_load_metrics_inner(
             child.as_ref(),
             level + 1,
             record_batch_metrics,
+            used,
         );
     }
 }
@@ -1275,6 +1316,44 @@ mod test {
             metrics.plan_metrics[0].metrics,
             vec![("output_bytes".to_string(), 42)]
         );
+    }
+
+    #[test]
+    fn test_refresh_query_load_metrics_reuses_detail_and_replaces_stale_nodes() {
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let make_scan = |name, bytes: &[usize]| {
+            TestMetricsExec::with_output_bytes_and_formatting(
+                schema.arrow_schema().clone(),
+                bytes,
+                true,
+                name,
+            )
+        };
+        let plan = make_scan(REGION_SCAN_EXEC_NAME, &[24]);
+        let mut metrics = collect_lightweight_query_load_metrics(&plan, Some(42));
+        let detail_allocation = metrics.plan_metrics[0].metrics.as_ptr();
+
+        let plan = make_scan(REGION_SCAN_EXEC_NAME, &[3, 17]);
+        refresh_lightweight_query_load_metrics(&plan, Some(43), &mut metrics);
+        assert_eq!(metrics.plan_metrics[0].metrics.as_ptr(), detail_allocation);
+        assert_eq!(metrics.query_load_region_id, Some(43));
+        assert_eq!(metrics.elapsed_compute, 42);
+        assert_eq!(region_scan_output_bytes(&metrics), 20);
+
+        let plan = make_scan(SERIES_SCAN_EXEC_NAME, &[13]);
+        refresh_lightweight_query_load_metrics(&plan, Some(43), &mut metrics);
+        assert_eq!(metrics.plan_metrics[0].plan_name, SERIES_SCAN_EXEC_NAME);
+        assert_eq!(region_scan_output_bytes(&metrics), 13);
+
+        let plan = make_scan("OtherExec", &[99]);
+        refresh_lightweight_query_load_metrics(&plan, None, &mut metrics);
+        assert!(metrics.plan_metrics.is_empty());
+        assert_eq!(metrics.query_load_region_id, None);
+        assert_eq!(metrics.elapsed_compute, 42);
     }
 
     #[tokio::test]
