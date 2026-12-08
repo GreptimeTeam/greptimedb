@@ -924,6 +924,8 @@ mod tests {
     use common_query::request::QueryRequest;
     use common_recordbatch::SendableRecordBatchStream;
     use datafusion::datasource::DefaultTableSource;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, col as df_col, lit};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
@@ -946,7 +948,9 @@ mod tests {
     use datafusion_expr::JoinType;
 
     use super::{DistExtensionPlanner, physical_regions_disjoint};
-    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput};
+    use crate::dist_plan::{
+        MaterializeBroadcastJoin, MaterializeLogicalPlan, MaterializedInput, MergeScanExec,
+    };
     use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
 
     const LOGICAL_TABLE_ID: u32 = 1024;
@@ -1051,19 +1055,49 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         expressions: Vec<Option<PartitionExpr>>,
     ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
-        let routes = expressions
-            .into_iter()
-            .enumerate()
-            .map(|(index, expression)| region_route(index as u32 + 1, expression))
-            .collect();
-        planner_and_plan_for_routes(physical_partition_keys, routes).await
+        let (planner, table_source, table_name) =
+            planner_and_source(&["host"], physical_partition_keys, expressions).await;
+        (planner, filtered_probe_plan(table_source), table_name)
     }
 
     async fn planner_and_plan_for_routes(
         physical_partition_keys: Vec<usize>,
         routes: Vec<RegionRoute>,
     ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
-        let logical_info = table_info(LOGICAL_TABLE_ID, "logical", &["host"], vec![0]);
+        let (planner, table_source, table_name) =
+            planner_and_source_for_routes(&["host"], physical_partition_keys, routes).await;
+        (planner, filtered_probe_plan(table_source), table_name)
+    }
+
+    /// The probe plan of the fixture: a filter on the logical partition column.
+    fn filtered_probe_plan(table_source: Arc<DefaultTableSource>) -> LogicalPlan {
+        LogicalPlanBuilder::scan_with_filters("logical", table_source, None, vec![])
+            .unwrap()
+            .filter(df_col("host").eq(lit("a")))
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    async fn planner_and_source(
+        logical_columns: &[&str],
+        physical_partition_keys: Vec<usize>,
+        expressions: Vec<Option<PartitionExpr>>,
+    ) -> (DistExtensionPlanner, Arc<DefaultTableSource>, TableName) {
+        let routes = expressions
+            .into_iter()
+            .enumerate()
+            .map(|(index, expression)| region_route(index as u32 + 1, expression))
+            .collect();
+        planner_and_source_for_routes(logical_columns, physical_partition_keys, routes).await
+    }
+
+    async fn planner_and_source_for_routes(
+        logical_columns: &[&str],
+        physical_partition_keys: Vec<usize>,
+        routes: Vec<RegionRoute>,
+    ) -> (DistExtensionPlanner, Arc<DefaultTableSource>, TableName) {
+        let logical_info = table_info(LOGICAL_TABLE_ID, "logical", logical_columns, vec![0]);
         let physical_info = table_info(
             PHYSICAL_TABLE_ID,
             "physical",
@@ -1157,15 +1191,9 @@ mod tests {
         let table_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(logical_table),
         )));
-        let plan = LogicalPlanBuilder::scan_with_filters("logical", table_source, None, vec![])
-            .unwrap()
-            .filter(df_col("host").eq(lit("a")))
-            .unwrap()
-            .build()
-            .unwrap();
         (
             planner,
-            plan,
+            table_source,
             TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "logical"),
         )
     }
@@ -1522,29 +1550,45 @@ mod tests {
 
     /// The shell of the probe fragment must not select the regions. The fragment is what the
     /// regions run, so its predicates are written against the columns of the boundary: a filter
-    /// on a renamed partition column (`f.k = 7`, where the boundary's `k` is the physical
-    /// `other` of the review) is matched by bare name against the physical table, which would
-    /// read one region and silently drop the rows of the others. An ordinary `MergeScan` of the
-    /// same side routes on its own input, so the broadcast stage routes on the probe's merge scan
-    /// input and keeps the same, full region set.
+    /// on a renamed partition column (`host` here, the boundary's `k` of the review, carrying the
+    /// data of the fixture's `rack`) is matched by bare name against the physical table, which
+    /// reads two of the three regions and silently drops the rows of the third. An ordinary
+    /// `MergeScan` of the same side routes on its own input, so the broadcast stage routes on the
+    /// probe's merge scan input and keeps the same, full region set.
     #[tokio::test]
     async fn broadcast_region_pruning_ignores_the_probe_shell() {
-        let (planner, probe, table_name) =
-            planner_and_plan(vec![0, 1], physical_partition_expressions()).await;
-        let LogicalPlan::Filter(filter) = &probe else {
-            panic!("the fixture filters the probe table")
-        };
-        // The routing plan of an ordinary `MergeScan`: the scan below, without the shell.
-        let routing_plan = filter.input.as_ref().clone();
-        let (routing_regions, _) = planner
-            .get_regions(&table_name, &routing_plan)
-            .await
+        let (planner, table_source, table_name) = planner_and_source(
+            &["host", "rack"],
+            vec![0, 1],
+            physical_partition_expressions(),
+        )
+        .await;
+        // The plan an ordinary `MergeScan` of the probe side routes on: its own scan.
+        let routing_plan =
+            LogicalPlanBuilder::scan_with_filters("logical", table_source, None, vec![])
+                .unwrap()
+                .build()
+                .unwrap();
+        // The fragment the regions run: the shell of the probe side above the scan, renaming
+        // `rack` to the partition column `host` and filtering on the alias.
+        let probe = LogicalPlanBuilder::from(routing_plan.clone())
+            .project(vec![df_col("rack").alias("host")])
+            .unwrap()
+            .filter(df_col("host").eq(lit("zzz")))
+            .unwrap()
+            .build()
             .unwrap();
-        assert_all_logical_regions(routing_regions);
 
-        // The same predicate as the shell of the fragment keeps a single region.
-        let (fragment_regions, _) = planner.get_regions(&table_name, &probe).await.unwrap();
-        assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], fragment_regions);
+        // Routing on the fragment keeps the two regions whose rules accept `host = 'zzz'`.
+        let (mut fragment_regions, _) = planner.get_regions(&table_name, &probe).await.unwrap();
+        fragment_regions.sort_unstable();
+        assert_eq!(
+            vec![
+                RegionId::new(LOGICAL_TABLE_ID, 2),
+                RegionId::new(LOGICAL_TABLE_ID, 3)
+            ],
+            fragment_regions
+        );
 
         let build = LogicalPlanBuilder::empty(true)
             .project(vec![lit(1i64).alias("build_key")])
@@ -1556,20 +1600,33 @@ mod tests {
             .join_on(
                 probe.clone(),
                 JoinType::Inner,
-                vec![df_col("build_key").eq(df_col("logical.host"))],
+                vec![df_col("build_key").eq(df_col("host"))],
             )
             .unwrap()
             .build()
             .unwrap();
-        let node = MaterializeBroadcastJoin::new(template, build).with_probe_routing(routing_plan);
+        let node = MaterializeBroadcastJoin::new(
+            template,
+            MaterializeLogicalPlan::new(build).into_logical_plan(),
+        )
+        .with_probe_routing(routing_plan);
 
-        // The stage keeps the whole route: routing on the fragment would drop the rows of the
+        // The stage keeps the whole route: planning it on the fragment would drop the rows of the
         // regions the shell's predicate excludes.
-        let routing = node
-            .probe_routing()
-            .expect("the stage carries the routing plan of the probe side");
-        let (regions, _) = planner.get_regions(&table_name, routing).await.unwrap();
-        assert_all_logical_regions(regions);
+        let session = SessionStateBuilder::new()
+            .with_default_features()
+            .with_physical_optimizer_rules(vec![])
+            .build();
+        let physical_planner =
+            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(planner)]);
+        let physical = physical_planner
+            .create_physical_plan(&node.into_logical_plan(), &session)
+            .await
+            .unwrap();
+        let merge_scan = physical
+            .downcast_ref::<MergeScanExec>()
+            .expect("the broadcast stage plans to a MergeScanExec");
+        assert_all_logical_regions(merge_scan.regions().to_vec());
     }
 
     fn assert_all_logical_regions(mut regions: Vec<RegionId>) {
