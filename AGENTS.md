@@ -133,8 +133,8 @@ PR, for example review fixes, run the skill again to update the description
 and publish a revision.
 
 Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
-followed by a comparison with the rationale when one is published, is optional; install it
-as described in [`.agents/README.md`](.agents/README.md).
+followed by a comparison with the rationale when one is published, is optional;
+install it as described in [`.agents/README.md`](.agents/README.md).
 
 1. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license
    header with `hawkeye format` followed by `hawkeye check`. Use the inception
