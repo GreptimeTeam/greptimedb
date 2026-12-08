@@ -448,23 +448,17 @@ mod tests {
     #[tokio::test]
     async fn test_drop_read_request_cancels_execution()
     -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "cancel_read").into();
         // Payloads are opaque here; cancellation is tested before do_query returns Output.
-        for (idx, query) in [
+        for query in [
             Query::LogicalPlan(Vec::new()),
             Query::PromRangeQuery(Default::default()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ] {
             let request = QueryRequest::Query(ApiQueryRequest { query: Some(query) });
-            for (label, runtime) in [
-                ("inline", None),
-                ("spawned", Some(common_runtime::query_runtime())),
-            ] {
-                let query_ctx =
-                    QueryContext::with(DEFAULT_CATALOG_NAME, &format!("cancel_read_{idx}_{label}"))
-                        .into();
-                check_request_cancellation(request.clone(), query_ctx, runtime, true).await?;
+            for runtime in [None, Some(common_runtime::query_runtime())] {
+                check_request_cancellation(request.clone(), query_ctx.clone(), runtime, true)
+                    .await?;
             }
         }
         Ok(())
@@ -473,6 +467,8 @@ mod tests {
     #[tokio::test]
     async fn test_drop_other_request_preserves_spawned_execution()
     -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "cancel_other").into();
         let requests = [
             QueryRequest::Inserts(Default::default()),
             QueryRequest::RowInserts(Default::default()),
@@ -495,19 +491,12 @@ mod tests {
                 )),
             }),
         ];
-        for (idx, request) in requests.into_iter().enumerate() {
-            for (label, runtime) in [
-                ("inline", None),
-                ("spawned", Some(common_runtime::query_runtime())),
-            ] {
+        for request in requests {
+            for runtime in [None, Some(common_runtime::query_runtime())] {
                 // Without a separate runtime, preserve the existing inline cancellation behavior.
                 let cancels = runtime.is_none();
-                let query_ctx = QueryContext::with(
-                    DEFAULT_CATALOG_NAME,
-                    &format!("cancel_other_{idx}_{label}"),
-                )
-                .into();
-                check_request_cancellation(request.clone(), query_ctx, runtime, cancels).await?;
+                check_request_cancellation(request.clone(), query_ctx.clone(), runtime, cancels)
+                    .await?;
             }
         }
         Ok(())
@@ -549,58 +538,47 @@ mod tests {
 
     #[tokio::test]
     async fn test_request_timer_records_ok_and_error_status_code() {
+        let request = QueryRequest::Inserts(Default::default());
+        let req_type = request_type(&request);
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "timer_ok_and_err").into();
+        let db = query_ctx.get_db_string();
+
         for (label, runtime) in [
             ("inline", None),
             ("spawned", Some(common_runtime::query_runtime())),
         ] {
-            let request = QueryRequest::Inserts(Default::default());
-            let req_type = request_type(&request);
-
-            let ok_ctx: QueryContextRef =
-                QueryContext::with(DEFAULT_CATALOG_NAME, &format!("timer_ok_{label}")).into();
-            let ok_db = ok_ctx.get_db_string();
-            let before_ok = timer_sample_count(&ok_db, req_type, StatusCode::Success);
-            let ok_handler = GreptimeRequestHandler::new(
-                Arc::new(MockQueryHandler::Ok),
-                None,
-                runtime.clone(),
-                FlightCompression::default(),
-            );
-            ok_handler
-                .handle_request_with_query_ctx(request.clone(), ok_ctx)
-                .await
-                .unwrap();
-            assert_eq!(
-                timer_sample_count(&ok_db, req_type, StatusCode::Success),
-                before_ok + 1
-            );
-
-            let err_ctx: QueryContextRef =
-                QueryContext::with(DEFAULT_CATALOG_NAME, &format!("timer_err_{label}")).into();
-            let err_db = err_ctx.get_db_string();
-            let before_err_success = timer_sample_count(&err_db, req_type, StatusCode::Success);
-            let before_err = timer_sample_count(&err_db, req_type, StatusCode::InvalidArguments);
-            let err_handler = GreptimeRequestHandler::new(
-                Arc::new(MockQueryHandler::InvalidParam),
-                None,
-                runtime,
-                FlightCompression::default(),
-            );
-            let err = err_handler
-                .handle_request_with_query_ctx(request, err_ctx)
-                .await
-                .unwrap_err();
-            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
-            assert_eq!(
-                timer_sample_count(&err_db, req_type, StatusCode::InvalidArguments),
-                before_err + 1,
-                "expected InvalidArguments timer sample for {label} path"
-            );
-            assert_eq!(
-                timer_sample_count(&err_db, req_type, StatusCode::Success),
-                before_err_success,
-                "did not expect Success timer sample on error for {label} path"
-            );
+            for (outcome, expected_status) in [
+                (MockQueryHandler::Ok, StatusCode::Success),
+                (MockQueryHandler::InvalidParam, StatusCode::InvalidArguments),
+            ] {
+                let before_expected = timer_sample_count(&db, req_type, expected_status);
+                let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
+                let handler = GreptimeRequestHandler::new(
+                    Arc::new(outcome),
+                    None,
+                    runtime.clone(),
+                    FlightCompression::default(),
+                );
+                let result = handler
+                    .handle_request_with_query_ctx(request.clone(), query_ctx.clone())
+                    .await;
+                if expected_status == StatusCode::Success {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().status_code(), expected_status);
+                    assert_eq!(
+                        timer_sample_count(&db, req_type, StatusCode::Success),
+                        before_success,
+                        "did not expect Success timer sample on error for {label} path"
+                    );
+                }
+                assert_eq!(
+                    timer_sample_count(&db, req_type, expected_status),
+                    before_expected + 1,
+                    "expected {expected_status:?} timer sample for {label} path"
+                );
+            }
         }
     }
 
@@ -647,10 +625,9 @@ mod tests {
             FlightCompression::default(),
         );
         let join_err =
-            tokio::spawn(inline_handler.handle_request_with_query_ctx(request.clone(), inline_ctx))
+            tokio::spawn(inline_handler.handle_request_with_query_ctx(request, inline_ctx))
                 .await
                 .unwrap_err();
-        assert!(join_err.is_panic());
         assert_eq!(
             join_err.into_panic().downcast_ref::<&str>(),
             Some(&"mock do_query panic")
@@ -663,34 +640,6 @@ mod tests {
             timer_sample_count(&inline_db, req_type, StatusCode::Success),
             before_inline_success
         );
-
-        let unpolled_unwind_ctx: QueryContextRef =
-            QueryContext::with(DEFAULT_CATALOG_NAME, "timer_unpolled_unrelated_panic").into();
-        let unpolled_unwind_db = unpolled_unwind_ctx.get_db_string();
-        let before_cancelled =
-            timer_sample_count(&unpolled_unwind_db, req_type, StatusCode::Cancelled);
-        let before_unwind_unexpected =
-            timer_sample_count(&unpolled_unwind_db, req_type, StatusCode::Unexpected);
-        let unwind_handler = GreptimeRequestHandler::new(
-            Arc::new(MockQueryHandler::Ok),
-            None,
-            None,
-            FlightCompression::default(),
-        );
-        let unwind_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _future =
-                unwind_handler.handle_request_with_query_ctx(request, unpolled_unwind_ctx);
-            panic!("unrelated caller panic");
-        }));
-        assert!(unwind_result.is_err());
-        assert_eq!(
-            timer_sample_count(&unpolled_unwind_db, req_type, StatusCode::Cancelled),
-            before_cancelled + 1
-        );
-        assert_eq!(
-            timer_sample_count(&unpolled_unwind_db, req_type, StatusCode::Unexpected),
-            before_unwind_unexpected
-        );
     }
 
     #[test]
@@ -702,17 +651,16 @@ mod tests {
         let query_ctx: QueryContextRef =
             QueryContext::with(DEFAULT_CATALOG_NAME, "timer_drop_before_poll").into();
         let db = query_ctx.get_db_string();
-        let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
-        let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
-
         let handler = GreptimeRequestHandler::new(
             Arc::new(MockQueryHandler::Ok),
             None,
             None,
             FlightCompression::default(),
         );
-        drop(handler.handle_request_with_query_ctx(request, query_ctx));
 
+        let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
+        let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
+        drop(handler.handle_request_with_query_ctx(request.clone(), query_ctx.clone()));
         assert_eq!(
             timer_sample_count(&db, req_type, StatusCode::Cancelled),
             before_cancelled + 1
@@ -720,6 +668,22 @@ mod tests {
         assert_eq!(
             timer_sample_count(&db, req_type, StatusCode::Success),
             before_success
+        );
+
+        let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
+        let before_unexpected = timer_sample_count(&db, req_type, StatusCode::Unexpected);
+        let unwind_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _future = handler.handle_request_with_query_ctx(request, query_ctx);
+            panic!("unrelated caller panic");
+        }));
+        assert!(unwind_result.is_err());
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Cancelled),
+            before_cancelled + 1
+        );
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Unexpected),
+            before_unexpected
         );
     }
 
