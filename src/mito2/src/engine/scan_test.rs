@@ -70,7 +70,7 @@ use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::read::read_columns::ReadColumns;
 use crate::read::scan_region::Scanner;
-use crate::series_index::format::{FormatReader, SamplesFormatReader};
+use crate::series_index::format::FormatReader;
 use crate::sst::file::{FileHandle, FileMeta};
 use crate::test_util;
 use crate::test_util::batch_util::sort_batches_and_print;
@@ -305,8 +305,6 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
     let mut env = TestEnv::new().await.with_mock_layer(layer);
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
             schedule_compaction_after_edit: false,
             sst_meta_cache_size: ReadableSize(0),
             ..Default::default()
@@ -406,125 +404,10 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
 }
 
 #[tokio::test]
-async fn test_narthex_build_threshold_counts_uncovered_files_per_window() -> WhateverResult<()> {
-    let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 4,
-            experimental_series_index_bucket_width: Duration::from_secs(10),
-            ..Default::default()
-        })
-        .await;
-    let id = RegionId::new(1024, 0);
-    engine
-        .handle_request(
-            id,
-            RegionRequest::Create(sparse_metric_create_request("narthex")),
-        )
-        .await?;
-    let pause = engine.pause_compaction(id).await?;
-    let region = engine.get_region(id).unwrap();
-    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    // The first window starts at 0, the second at 10 seconds.
-    for (times, expected_indexes) in [
-        (&[1000, 2000, 3000, 10000][..], 0),
-        (&[4000][..], 1),
-        (&[5000, 6000, 7000][..], 1),
-        (&[8000][..], 2),
-    ] {
-        for &ts in times {
-            engine
-                .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
-                .await?;
-            test_util::flush_region(&engine, id, None).await;
-        }
-        engine
-            .handle_request(id, build_series_index_request())
-            .await?;
-        assert_eq!(
-            region.version().ssts.series_indexes().len(),
-            expected_indexes
-        );
-    }
-    drop(pause);
-    engine.stop().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_narthex_spanning_sample_keeps_window_width_on_reopen() -> WhateverResult<()> {
-    let mut env = TestEnv::new().await;
-    let config = MitoConfig {
-        experimental_enable_series_index: true,
-        experimental_series_index_min_files: 1,
-        experimental_series_index_bucket_width: Duration::from_secs(10),
-        schedule_compaction_after_edit: false,
-        ..Default::default()
-    };
-    let engine = env.create_engine(config.clone()).await;
-    let id = RegionId::new(1, 0);
-    let request = sparse_metric_create_request("narthex");
-    let table_dir = request.table_dir.clone();
-    engine
-        .handle_request(id, RegionRequest::Create(request))
-        .await?;
-    let key = new_sparse_primary_key(&["api"], &engine.get_region(id).unwrap().metadata(), 42, 7);
-    for ts in [9000, 10000] {
-        engine
-            .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
-            .await?;
-    }
-    test_util::flush_region(&engine, id, None).await;
-    engine
-        .handle_request(id, build_series_index_request())
-        .await?;
-    let region = engine.get_region(id).unwrap();
-    let manifest = region.manifest_ctx.manifest().await;
-    assert_eq!(1, manifest.files.len());
-    assert_eq!(2, manifest.series_indexes.len());
-    assert_eq!(Some(10), manifest.series_window_seconds);
-    let engine = env
-        .reopen_engine(
-            engine,
-            MitoConfig {
-                experimental_series_index_bucket_width: Duration::from_secs(60),
-                ..config
-            },
-        )
-        .await;
-    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
-    engine
-        .handle_request(id, test_util::sparse_metric_put(key, 21000, Some(2.0)))
-        .await?;
-    test_util::flush_region(&engine, id, None).await;
-    engine
-        .handle_request(id, build_series_index_request())
-        .await?;
-    let manifest = engine.get_region(id).unwrap().manifest_ctx.manifest().await;
-    let mut bounds: Vec<_> = manifest
-        .series_indexes
-        .values()
-        .map(|file| {
-            let w = file.series_window().unwrap();
-            (w.start, w.end)
-        })
-        .collect();
-    bounds.sort_unstable();
-    assert_eq!(bounds, [(0, 10), (10, 20), (20, 30)]);
-    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
-        .await?;
-    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
-    engine.stop().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn test_parquet_region_rejects_manual_series_build() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
             ..Default::default()
         })
         .await;
@@ -673,8 +556,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .create_engine(
             MitoConfig {
                 enable_refill_cache_on_read: false,
-                experimental_enable_series_index: true,
-                experimental_series_index_min_files: 1,
+
                 ..Default::default()
             }
             .enable_write_cache(
@@ -715,9 +597,6 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         }
         test_util::flush_region(&engine, id, None).await;
     }
-    engine
-        .handle_request(id, build_series_index_request())
-        .await?;
     let version = region.version();
     let encoded = encoded.unwrap();
     assert!(
@@ -725,14 +604,26 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
             .files
             .contains_key(&encoded.file_id())
     );
-    let file = version.ssts.series_indexes().values().next().unwrap();
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    assert!(
+        version.ssts.levels()[0]
+            .files
+            .values()
+            .all(|file| file.meta_ref().series_index_covered())
+    );
+    let file = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0 == Timestamp::new_millisecond(1000))
+        .unwrap();
     let disk = engine.cache_manager().write_cache().unwrap().file_cache();
     for handle in version
         .ssts
         .levels()
         .iter()
         .flat_map(|level| level.files.values())
-        .chain(std::iter::once(file))
+        .chain(version.ssts.series_indexes().values())
     {
         let objects = crate::cache::file_cache::IndexKey::narthex_objects(
             handle.meta_ref(),
@@ -795,537 +686,68 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         "{error}"
     );
     assert!(disk.contains_key(&manifest_key));
-    // Read the authoritative series index to verify its stored row counts.
-    let reader = crate::series_index::columnar::reader::ColumnarReader::open(
-        region.access_layer.object_store().clone(),
-        file.clone(),
-        &region_dir,
-    )
-    .await?;
-    let mut stream = reader.read(request)?;
-    let batch = stream.try_next().await?.unwrap();
-    let counts = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<datatypes::arrow::array::UInt64Array>()
-        .unwrap();
-    assert_eq!(counts.values().as_ref(), &[3]);
-    assert!(stream.try_next().await?.is_none());
+    // Read both authoritative series indexes to verify the stored row counts.
+    let mut total = 0;
+    for file in version.ssts.series_indexes().values() {
+        let reader = crate::series_index::columnar::reader::ColumnarReader::open(
+            region.access_layer.object_store().clone(),
+            file.clone(),
+            &region_dir,
+        )
+        .await?;
+        let mut stream = reader.read(request.clone())?;
+        let batch = stream.try_next().await?.unwrap();
+        let counts = batch.column(0).as_primitive::<UInt64Type>();
+        total += counts.value(0);
+        assert!(stream.try_next().await?.is_none());
+    }
+    assert_eq!(total, 3);
     engine.stop().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
-    use crate::series_index::columnar::reader::ColumnarReader;
-    use crate::series_index::format::SeriesReadRequest;
-    use crate::sst::file::WindowSequence;
-
-    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured = reads.clone();
-    let layer = object_store::layers::mock::MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            captured.lock().unwrap().push(path.to_owned());
-            inner
-        }))
-        .build()
-        .unwrap();
-    let mut env = TestEnv::new().await.with_mock_layer(layer);
-    let engine = env
-        .create_engine(MitoConfig {
-            num_workers: 1,
-            experimental_enable_series_index: true,
-            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-            experimental_series_index_bucket_width: Duration::from_secs(10),
-            experimental_series_index_min_files: 100,
-            schedule_compaction_after_edit: false,
-            ..Default::default()
-        })
-        .await;
-    let id = RegionId::new(1234, 0);
-    let request = sparse_metric_create_request("narthex");
-    let table_dir = request.table_dir.clone();
+async fn test_narthex_coverage_survives_sample_compaction() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
     engine
-        .handle_request(id, RegionRequest::Create(request))
-        .await?;
-    let region = engine.get_region(id).unwrap();
-    let pause = engine.pause_compaction(id).await?;
-    let dir = region.access_layer.build_region_dir(id);
-    let store = region.access_layer.object_store().clone();
-    // Seed one index per sample SST, as incremental builds leave them.
-    // There are enough covered inputs for two successive merges.
-    let mut seed = RegionEdit::default();
-    let mut sample_paths = Vec::new();
-    for (n, ts) in [11000, 1000, 2000, 3000, 4000, 5000, 6000, 7000]
-        .into_iter()
-        .enumerate()
-    {
-        if n == 4 {
-            engine
-                .handle_request(
-                    id,
-                    RegionRequest::Alter(RegionAlterRequest {
-                        kind: AlterKind::AddColumns {
-                            columns: vec![AddColumn {
-                                column_metadata: ColumnMetadata {
-                                    column_schema: ColumnSchema::new(
-                                        "tag_1",
-                                        ConcreteDataType::string_datatype(),
-                                        true,
-                                    ),
-                                    semantic_type: SemanticType::Tag,
-                                    column_id: 3,
-                                },
-                                location: None,
-                            }],
-                        },
-                    }),
-                )
-                .await?;
-        }
-        let tags: &[&str] = if n >= 4 { &["api", "west"] } else { &["api"] };
-        let key = new_sparse_primary_key(tags, &region.metadata(), 42, 7);
-        engine
-            .handle_request(id, test_util::sparse_metric_put(key, ts, Some(1.0)))
-            .await?;
-        test_util::flush_region(&engine, id, None).await;
-        let version = region.version();
-        let source = version
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|l| l.files.values())
-            .max_by_key(|f| f.meta_ref().sequence)
-            .unwrap();
-        sample_paths.extend(
-            source
-                .meta_ref()
-                .narthex_objects(&dir)
-                .unwrap()
-                .into_iter()
-                .map(|o| o.path),
-        );
-        let start = if n == 0 { 10 } else { 0 };
-        let window = WindowSequence {
-            start,
-            end: start + 10,
-            max_sequence: source.meta_ref().sequence.unwrap().get(),
-        };
-        seed.series_indexes_to_add.push(
-            crate::sst::narthex::write_series(
-                &region.access_layer,
-                None,
-                region.metadata(),
-                std::slice::from_ref(source),
-                window,
-            )
-            .await?,
-        );
-    }
-    let scan = async || -> WhateverResult<String> {
-        let rows =
-            RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
-                .await?;
-        Ok(sort_batches_and_print(&rows, &["ts"]))
-    };
-    let discovery = scan().await?;
-    // Drain the flush wakes before publishing the inputs for the manual merges.
-    engine
-        .handle_request(id, build_series_index_request())
-        .await?;
-    let neighbor = seed.series_indexes_to_add[0].clone();
-    let watermark = seed
-        .series_indexes_to_add
-        .last()
-        .unwrap()
-        .series_window()
-        .unwrap()
-        .max_sequence;
-    let truncated = region.version().truncated_entry_id;
-    region
-        .manifest_ctx
-        .publish_series_indexes(&seed, truncated, &HashMap::new())
-        .await?;
-    region
-        .version_control
-        .apply_edit(Some(seed), &[], region.file_purger.clone());
-    let pins = region.version();
-    let old = pins
-        .ssts
-        .series_indexes()
-        .values()
-        .find(|f| f.meta_ref().series_window().unwrap().start == 0)
-        .unwrap();
-    let retired_id = old.file_id();
-    let old_path = old.meta_ref().narthex_objects(&dir).unwrap()[0]
-        .path
-        .clone();
-    let count_request = || SeriesReadRequest {
-        projection: vec![crate::series_index::ROW_COUNT_COLUMN.to_owned()],
-        ..Default::default()
-    };
-
-    let pinned_reader = ColumnarReader::open(store.clone(), old.clone(), &dir).await?;
-    let mut pinned_stream = pinned_reader.read(count_request())?;
-    drop(pinned_reader);
-    for expected in [5, 2] {
-        reads.lock().unwrap().clear();
-        engine
-            .handle_request(id, build_series_index_request())
-            .await?;
-        assert_eq!(expected, region.version().ssts.series_indexes().len());
-        let paths = reads.lock().unwrap();
-        assert!(paths.iter().any(|p| p.ends_with(".series")));
-        assert!(!paths.iter().any(|p| {
-            sample_paths
-                .iter()
-                .any(|s| p.trim_start_matches('/') == s.trim_start_matches('/'))
-        }));
-    }
-    let merged = region
-        .version()
-        .ssts
-        .series_indexes()
-        .values()
-        .find(|f| f.meta_ref().series_window().unwrap().start == 0)
-        .unwrap()
-        .clone();
-    let window = merged.meta_ref().series_window().unwrap();
-    assert_eq!(window.max_sequence, watermark);
-    let reader = ColumnarReader::open(store.clone(), merged.clone(), &dir).await?;
-    let mut stream = reader.read(count_request())?;
-    let mut counts = Vec::new();
-    while let Some(batch) = stream.try_next().await? {
-        counts.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
-    }
-    counts.sort_unstable();
-    assert_eq!(counts, [3, 4]);
-    // Replaying the old selection sees the same watermark but missing inputs.
-    let stale = RegionEdit {
-        series_indexes_to_add: vec![merged.meta_ref().clone()],
-        series_indexes_to_remove: pins
-            .ssts
-            .series_indexes()
-            .values()
-            .filter(|f| f.meta_ref().series_window().unwrap().start == 0)
-            .take(4)
-            .map(FileHandle::file_id)
-            .collect(),
-        ..Default::default()
-    };
-    assert!(matches!(
-        region
-            .manifest_ctx
-            .publish_series_indexes(&stale, truncated, &HashMap::from([(0, watermark)]))
-            .await,
-        Err(Error::RegionBusy { .. })
-    ));
-    drop(pins);
-    assert!(pinned_stream.try_next().await?.is_some());
-    drop(pinned_stream);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while store.exists(&old_path).await.unwrap() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("retired input was not purged after releasing its last reader");
-    drop(pause);
-    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
-    let manifest = engine.get_region(id).unwrap().manifest_ctx.manifest().await;
-    assert_eq!(manifest.series_indexes.len(), 2);
-    assert_eq!(
-        manifest.series_indexes[&neighbor.file_id].series_window(),
-        neighbor.series_window()
-    );
-    assert_eq!(
-        manifest.series_indexes[&merged.meta_ref().file_id].series_window(),
-        Some(window)
-    );
-    assert_eq!(scan().await?, discovery);
-    // Fail the second discovery reader after the first window supplied candidates.
-    // Both windows contain the same TSID, and the main window has two exact keys.
-    let snapshot = engine.get_region(id).unwrap().version();
-    let parts: Vec<_> = snapshot
-        .ssts
-        .series_indexes()
-        .values()
-        .map(|handle| {
-            handle
-                .meta_ref()
-                .narthex_objects(&dir)
-                .unwrap()
-                .into_iter()
-                .find(|object| object.path.ends_with(".series"))
-                .unwrap()
-                .path
-        })
-        .collect();
-    let [healthy, missing] = parts.as_slice() else {
-        panic!("expected two index parts")
-    };
-    let saved = store.read(missing).await.unwrap().to_bytes();
-    store.delete(missing).await.unwrap();
-    reads.lock().unwrap().clear();
-    assert_eq!(scan().await?, discovery);
-    assert!(
-        reads
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.trim_start_matches('/') == healthy.trim_start_matches('/'))
-    );
-    store.write(missing, saved).await.unwrap();
-    let error = engine
-        .edit_region(
+        .handle_request(
             id,
-            RegionEdit {
-                series_indexes_to_remove: vec![neighbor.file_id(), retired_id],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.status_code(), StatusCode::RegionBusy);
-    let region = engine.get_region(id).unwrap();
-    let current = region.manifest_ctx.manifest().await;
-    assert_eq!(current.series_indexes, manifest.series_indexes);
-    let replacement = current
-        .series_indexes
-        .values()
-        .find(|f| f.series_window() == Some(window))
-        .unwrap();
-    engine
-        .edit_region(
-            id,
-            RegionEdit {
-                series_indexes_to_remove: vec![replacement.file_id()],
-                ..Default::default()
-            },
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
         )
         .await?;
-    let current = region.manifest_ctx.manifest().await;
-    assert_eq!(current.series_indexes.len(), 1);
-    assert_eq!(
-        current.series_indexes[&neighbor.file_id].series_window(),
-        neighbor.series_window()
-    );
-    assert_eq!(scan().await?, discovery);
-    engine.stop().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()> {
-    let series_reads = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let reads = series_reads.clone();
-    let layer = object_store::layers::mock::MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            reads.lock().unwrap().push(path.to_owned());
-            inner
-        }))
-        .build()
-        .unwrap();
-    let mut env = TestEnv::new().await.with_mock_layer(layer);
-    let engine = env
-        .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
-            sst_meta_cache_size: ReadableSize(0),
-            schedule_compaction_after_edit: false,
-            ..Default::default()
-        })
-        .await;
-    let region_id = RegionId::new(1024, 0);
-    let request = sparse_metric_create_request("narthex");
-    let table_dir = request.table_dir.clone();
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await?;
-    let region = engine.find_region(region_id).unwrap();
+    let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
     for value in [1.0, 2.0] {
         engine
             .handle_request(
-                region_id,
+                id,
                 test_util::sparse_metric_put(key.clone(), 1000, Some(value)),
             )
             .await?;
-        test_util::flush_region(&engine, region_id, None).await;
+        test_util::flush_region(&engine, id, None).await;
     }
-    let unindexed = RecordBatches::try_collect(
-        engine
-            .scan_to_stream(region_id, ScanRequest::default())
-            .await?,
-    )
-    .await?
-    .pretty_print()?;
-    engine
-        .handle_request(region_id, build_series_index_request())
-        .await?;
     let snapshot = region.version();
-    let index = snapshot.ssts.series_indexes().values().next().unwrap();
-    let index_id = index.meta_ref().file_id;
-    let window = index.meta_ref().series_window().unwrap();
-    reopen_region(&engine, region_id, table_dir.clone(), true, HashMap::new()).await;
-    let region = engine.find_region(region_id).unwrap();
+    assert_eq!(snapshot.ssts.series_indexes().len(), 2);
+    crate::engine::compaction_test::compact(&engine, id).await;
+    let current = region.version();
+    assert!(current.ssts.levels()[0].files.is_empty());
     assert!(
-        region
-            .version()
-            .ssts
-            .series_indexes()
-            .contains_key(&index_id)
-    );
-    let indexed = engine
-        .scan_to_stream(region_id, ScanRequest::default())
-        .await?;
-    assert_eq!(
-        RecordBatches::try_collect(indexed).await?.pretty_print()?,
-        unindexed
-    );
-    let old_samples = region
-        .version()
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files.values())
-        .next()
-        .unwrap()
-        .clone();
-    let samples_reader = crate::series_index::samples::reader::SamplesReader::open(
-        region.access_layer.object_store().clone(),
-        old_samples,
-        &region.access_layer.build_region_dir(region_id),
-    )
-    .await?;
-    let inputs: std::collections::HashSet<_> = region
-        .version()
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files.keys().copied())
-        .collect();
-    assert_eq!(inputs.len(), 2);
-    crate::engine::compaction_test::compact(&engine, region_id).await;
-    let outputs: Vec<_> = region
-        .version()
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files.values().cloned())
-        .collect();
-    assert!(!outputs.is_empty());
-    assert!(
-        region
-            .version()
-            .ssts
-            .series_indexes()
-            .contains_key(&index_id)
-    );
-    assert!(
-        samples_reader
-            .read(Default::default())?
-            .try_next()
-            .await?
-            .is_some()
-    );
-
-    assert!(
-        outputs
-            .iter()
-            .all(|file| !inputs.contains(&file.meta_ref().file_id))
-    );
-    assert!(outputs.iter().all(|file| matches!(
-        file.meta_ref().format,
-        crate::sst::file::FileFormat::NarthexSamples(_)
-    )));
-    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
-    let region = engine.find_region(region_id).unwrap();
-    let objects = index
-        .meta_ref()
-        .narthex_objects(&region.access_layer.build_region_dir(region_id))
-        .unwrap();
-    let part = &objects
-        .iter()
-        .find(|object| object.path.ends_with(".series"))
-        .unwrap()
-        .path;
-    series_reads.lock().unwrap().clear();
-    let scan = async || -> WhateverResult<String> {
-        let stream = engine
-            .scan_to_stream(region_id, ScanRequest::default())
-            .await?;
-        Ok(RecordBatches::try_collect(stream).await?.pretty_print()?)
-    };
-    assert_eq!(scan().await?, unindexed);
-    assert!(
-        series_reads
-            .lock()
+        current.ssts.levels()[1]
+            .files
+            .values()
+            .next()
             .unwrap()
-            .iter()
-            .any(|path| path.trim_start_matches('/') == part.trim_start_matches('/')),
-        "scan preparation must read the original index for compacted samples"
+            .meta_ref()
+            .series_index_covered()
     );
-    let late = new_sparse_primary_key(&["late"], &region.metadata(), 42, 7);
-    engine
-        .handle_request(
-            region_id,
-            test_util::sparse_metric_put(late, 1000, Some(3.0)),
-        )
-        .await?;
-    test_util::flush_region(&engine, region_id, None).await;
-    let rows = scan().await?;
-    assert!(rows.contains("late") && rows.contains("api"), "{rows}");
-    series_reads.lock().unwrap().clear();
-    engine
-        .handle_request(region_id, build_series_index_request())
-        .await?;
-    let covered_paths: Vec<_> = outputs
-        .iter()
-        .flat_map(|file| {
-            file.meta_ref()
-                .narthex_objects(&region.access_layer.build_region_dir(region_id))
-                .unwrap()
-        })
-        .collect();
-    assert!(!series_reads.lock().unwrap().iter().any(|path| {
-        covered_paths
-            .iter()
-            .any(|obj| path.trim_start_matches('/') == obj.path.trim_start_matches('/'))
-    }));
-    let indexed = region.version();
-    assert_eq!(indexed.ssts.series_indexes().len(), 2);
-    assert!(indexed.ssts.series_indexes().contains_key(&index_id));
-    assert!(indexed.ssts.series_indexes().values().any(|file| matches!(
-        &file.meta_ref().format, crate::sst::file::FileFormat::NarthexSeriesIndex(meta)
-            if meta.window.start == window.start && meta.window.max_sequence > window.max_sequence
-    )));
-    series_reads.lock().unwrap().clear();
-    engine
-        .handle_request(region_id, build_series_index_request())
-        .await?;
-    assert!(
-        series_reads.lock().unwrap().is_empty(),
-        "covered build read an object"
-    );
-    assert!(
-        indexed.ssts.series_indexes().keys().all(|id| region
-            .version()
-            .ssts
-            .series_indexes()
-            .contains_key(id))
-    );
-    assert_eq!(scan().await?, rows);
-    region
-        .access_layer
-        .object_store()
-        .delete(part)
-        .await
-        .unwrap();
-    assert_eq!(scan().await?, rows);
+    assert_eq!(current.ssts.series_indexes().len(), 2);
+
+    let index = snapshot.ssts.series_indexes().values().next().unwrap();
     engine
         .edit_region(
-            region_id,
+            id,
             RegionEdit {
                 series_indexes_to_remove: vec![index.file_id()],
                 ..Default::default()
@@ -1333,14 +755,22 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
         )
         .await?;
     assert!(
-        region
-            .manifest_ctx
-            .manifest()
-            .await
-            .series_indexes
-            .is_empty()
+        !region.version().ssts.levels()[1]
+            .files
+            .values()
+            .next()
+            .unwrap()
+            .meta_ref()
+            .series_index_covered()
     );
-    assert_eq!(scan().await?, rows);
+    let batches =
+        RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+            .await?;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    assert!(batches.pretty_print()?.contains("2.0"));
     engine.stop().await?;
     Ok(())
 }

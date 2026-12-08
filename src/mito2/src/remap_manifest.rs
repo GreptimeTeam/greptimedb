@@ -182,7 +182,6 @@ impl RemapManifest {
                 append_mode: None,
                 pending_tails: Default::default(),
                 series_indexes: Default::default(),
-                series_window_seconds: None,
                 handoff_floors: Default::default(),
             };
 
@@ -241,7 +240,7 @@ impl RemapManifest {
                 // ownership and object inventory must still agree in all builds.
                 let same_inventory = match (&existing.format, &file_meta.format) {
                     (FileFormat::NarthexSamples(left), FileFormat::NarthexSamples(right)) => {
-                        left == right
+                        left.parts == right.parts
                     }
                     _ => false,
                 };
@@ -253,7 +252,9 @@ impl RemapManifest {
                     }
                 );
             }
-            let file_meta_clone = file_meta.clone();
+            let mut file_meta_clone = file_meta.as_ref().clone();
+            file_meta_clone.set_series_index_covered(false);
+            let file_meta_clone = file_meta_clone.into();
 
             // Insert or merge into target manifest
             // Same file might be added from multiple overlapping old regions
@@ -648,7 +649,6 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
         }
     }

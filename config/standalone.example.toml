@@ -824,22 +824,12 @@ manifest_checkpoint_distance = 10
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Build certified series indexes for Narthex regions.
-#+ experimental_enable_series_index = false
-
-## Fallback interval for series-index maintenance. Zero uses the default of five minutes.
-#+ experimental_series_index_maintenance_interval = "5m"
+## Interval for series-index backfill and repair. Zero uses the default of 30 minutes.
+#+ experimental_series_index_maintenance_interval = "30m"
 
 ## Minimum age of a sample SST before an automatic series-index build considers it.
 ## Zero disables the age check.
 #+ experimental_series_index_grace_period = "5s"
-
-## Series-index window width (default: 5 days). Native series indexes persist the
-## width on first build.
-#+ experimental_series_index_bucket_width = "5days"
-
-## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1.
-#+ experimental_series_index_min_files = 1
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"

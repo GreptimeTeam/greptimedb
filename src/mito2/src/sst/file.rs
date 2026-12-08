@@ -14,7 +14,7 @@
 
 //! Structures to describe metadata of files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -266,76 +266,9 @@ pub struct NarthexSamplePartMeta {
 pub struct NarthexSamplesMeta {
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexSamplePartMeta; 1]>,
-}
-
-/// Sequence summary of a half-open time window in Unix seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowSequence {
-    pub start: i64,
-    pub end: i64,
-    pub max_sequence: u64,
-}
-
-impl WindowSequence {
-    /// Every fixed window touched by the inclusive SST bounds, including pre-epoch timestamps.
-    pub(crate) fn starts(range: FileTimeRange, width: i64) -> impl Iterator<Item = i64> {
-        Self::starts_rotated(range, width, None)
-    }
-
-    /// Visits the windows after the cursor first, then wraps to the start of the range.
-    pub(crate) fn starts_rotated(
-        range: FileTimeRange,
-        width: i64,
-        after: Option<i64>,
-    ) -> impl Iterator<Item = i64> {
-        let first = range.0.split().0.div_euclid(width);
-        let last = range.1.split().0.div_euclid(width);
-        let after = after.map(|start| start.div_euclid(width));
-        let (suffix, prefix) = match after {
-            Some(cursor) => (
-                cursor.checked_add(1).map(|next| first.max(next)..=last),
-                Some(first..=last.min(cursor)),
-            ),
-            None => (Some(first..=last), None),
-        };
-        suffix
-            .into_iter()
-            .flatten()
-            .chain(prefix.into_iter().flatten())
-            .filter_map(move |n| {
-                n.checked_mul(width)
-                    .filter(|s| s.checked_add(width).is_some())
-            })
-    }
-
-    pub(crate) fn intersects(&self, range: FileTimeRange) -> bool {
-        self.start <= range.1.split().0 && range.0.split().0 < self.end
-    }
-}
-
-/// Checks the collective watermark across every window spanned by a sample SST.
-pub(crate) fn series_windows_cover(
-    windows: &BTreeMap<i64, WindowSequence>,
-    file: &FileMeta,
-) -> bool {
-    let Some(seq) = file.sequence else {
-        return false;
-    };
-    let (first, last) = file.time_range;
-    let mut cursor = first.split().0;
-    let Some((&start, _)) = windows.range(..=cursor).next_back() else {
-        return false;
-    };
-    for (_, w) in windows.range(start..) {
-        if w.start > cursor || w.end <= cursor || w.max_sequence < seq.get() {
-            return false;
-        }
-        if last.split().0 < w.end {
-            return true;
-        }
-        cursor = w.end;
-    }
-    false
+    /// Every sample key is covered by the region's indexes at its sample timestamps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub series_index_covered: bool,
 }
 
 /// Immutable narthex series index. Coverage identifies samples; it does not own them.
@@ -345,8 +278,6 @@ pub struct NarthexSeriesIndexMeta {
     pub catalog_tail_size: u64,
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexPartMeta; 1]>,
-    /// Fixed time window and sequence watermark covered by this index.
-    pub window: WindowSequence,
 }
 
 /// Provenance of the physical `__sequence` column of an immutable SST.
@@ -636,11 +567,31 @@ fn is_zero(version: &u8) -> bool {
 }
 
 impl FileMeta {
-    pub(crate) fn series_window(&self) -> Option<WindowSequence> {
-        match &self.format {
-            FileFormat::NarthexSeriesIndex(meta) => Some(meta.window),
-            _ => None,
+    /// Whether the region's series indexes cover this samples file.
+    pub(crate) fn series_index_covered(&self) -> bool {
+        matches!(&self.format, FileFormat::NarthexSamples(meta) if meta.series_index_covered)
+    }
+
+    /// Updates the manifest's coverage of this samples file.
+    pub(crate) fn set_series_index_covered(&mut self, covered: bool) {
+        if let FileFormat::NarthexSamples(meta) = &mut self.format {
+            meta.series_index_covered = covered;
         }
+    }
+
+    /// Checks whether two manifest entries describe the same compaction input.
+    /// Index generations and series coverage may change after a unit picks its samples.
+    pub(crate) fn same_compaction_data(&self, other: &Self) -> bool {
+        let mut picked = self.clone();
+        let mut current = other.clone();
+        for meta in [&mut picked, &mut current] {
+            meta.available_indexes = Default::default();
+            meta.indexes = Default::default();
+            meta.index_file_size = 0;
+            meta.index_version = 0;
+            meta.set_series_index_covered(false);
+        }
+        picked == current
     }
 
     /// Returns the authoritative object path, using the first part for Narthex files.
@@ -1366,7 +1317,7 @@ pub async fn delete_files(
 #[derive(Clone, Copy)]
 enum UncommittedFile {
     Parquet { index_version: u64, has_index: bool },
-    Narthex { samples_parts: Option<usize> },
+    Narthex { parts: usize, samples: bool },
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1387,10 +1338,15 @@ impl SstWriteGuard for UncommittedSsts {
         self.files.lock().unwrap().insert(
             file_id.file_id(),
             UncommittedFile::Narthex {
-                samples_parts: None,
+                parts: 0,
+                samples: false,
             },
         );
         Ok(())
+    }
+
+    fn narthex_samples_written(&self, info: &SstInfo) {
+        self.track(std::slice::from_ref(info));
     }
 
     async fn before_create(&self, file_id: RegionFileId) -> crate::error::Result<()> {
@@ -1426,11 +1382,26 @@ impl UncommittedSsts {
                         has_index: sst.index_metadata.file_size > 0,
                     },
                     FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
-                        samples_parts: Some(samples.parts.len()),
+                        parts: samples.parts.len(),
+                        samples: true,
                     },
-                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
-                        samples_parts: None,
+                    FileFormat::NarthexSeriesIndex(index) => UncommittedFile::Narthex {
+                        parts: index.parts.len(),
+                        samples: false,
                     },
+                },
+            );
+        }
+    }
+
+    /// Records the parts of a finalized series index before publication.
+    pub(crate) fn track_series_index(&self, file: &FileMeta) {
+        if let FileFormat::NarthexSeriesIndex(index) = &file.format {
+            self.files.lock().unwrap().insert(
+                file.file_id,
+                UncommittedFile::Narthex {
+                    parts: index.parts.len(),
+                    samples: false,
                 },
             );
         }
@@ -1486,15 +1457,15 @@ impl UncommittedSsts {
                     file_ids.push((id, index_version));
                     delete_index |= has_index;
                 }
-                UncommittedFile::Narthex { samples_parts } => {
-                    if let Some(parts) = samples_parts
-                        && let Some(cache) =
-                            self.cache_manager.as_ref().and_then(|c| c.write_cache())
-                    {
+                UncommittedFile::Narthex { parts, samples } => {
+                    if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
                         for part in 0..parts as u32 {
-                            cache
-                                .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
-                                .await;
+                            let kind = if samples {
+                                FileType::Samples(part)
+                            } else {
+                                FileType::Series(part)
+                            };
+                            cache.remove(IndexKey::new(self.region_id, id, kind)).await;
                         }
                     }
 
@@ -1653,37 +1624,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixed_windows_cover_spanning_samples() {
-        let file = FileMeta {
-            time_range: (Timestamp::new_millisecond(-1), Timestamp::new_second(10)),
-            sequence: NonZeroU64::new(8),
-            ..Default::default()
-        };
-        let starts = WindowSequence::starts(file.time_range, 10).collect::<Vec<_>>();
-        assert_eq!(starts, [-10, 0, 10]);
-        let mut windows = starts
-            .into_iter()
-            .map(|start| {
-                (
-                    start,
-                    WindowSequence {
-                        start,
-                        end: start + 10,
-                        max_sequence: 8,
-                    },
-                )
-            })
-            .collect();
-        assert!(series_windows_cover(&windows, &file));
-        windows.get_mut(&0).unwrap().max_sequence = 7;
-        assert!(!series_windows_cover(&windows, &file));
-        windows.remove(&0);
-        assert!(!series_windows_cover(&windows, &file));
-    }
-
-    #[test]
     fn test_narthex_part_paths_follow_inventory_order() {
         let samples = FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            series_index_covered: false,
             parts: smallvec::smallvec![
                 NarthexSamplePartMeta {
                     file_size: 11,
@@ -1696,11 +1639,6 @@ mod tests {
             ],
         }));
         let series = FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            window: WindowSequence {
-                start: 0,
-                end: 10,
-                max_sequence: 7,
-            },
             catalog_tail_size: 150,
             parts: smallvec::smallvec![
                 NarthexPartMeta { file_size: 200 },
@@ -2181,6 +2119,7 @@ mod tests {
         // A non-Parquet encoding has no sequence column this statement could describe.
         let non_parquet = FileMeta {
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                series_index_covered: false,
                 parts: Default::default(),
             })),
             ..file_meta.clone()

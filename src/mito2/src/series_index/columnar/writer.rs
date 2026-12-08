@@ -70,6 +70,11 @@ pub(crate) struct ColumnarWriter {
     failed: bool,
 }
 impl ColumnarWriter {
+    /// Sets the final sample bounds before writing the inline catalog.
+    pub(crate) fn set_time_range(&mut self, time_range: crate::sst::file::FileTimeRange) {
+        self.time_range = time_range;
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         self.outputs.upload = Some(upload);
     }

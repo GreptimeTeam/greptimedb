@@ -701,16 +701,11 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
 }
 
 #[rstest::rstest]
-#[case::samples_only(false, false, false)]
-#[case::physical_copy(false, true, false)]
-#[case::remap_references(true, true, false)]
-#[case::copy_retry(false, true, true)]
+#[case::physical_copy(false, false)]
+#[case::remap_references(true, false)]
+#[case::copy_retry(false, true)]
 #[tokio::test]
-async fn test_narthex_copy_and_remap(
-    #[case] remap: bool,
-    #[case] with_index: bool,
-    #[case] fail_copy: bool,
-) {
+async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: bool) {
     use crate::sst::file::FileFormat;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
     use crate::test_util::{flush_region, reopen_region};
@@ -729,8 +724,6 @@ async fn test_narthex_copy_and_remap(
     ));
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: with_index,
-            experimental_series_index_min_files: 1,
             schedule_compaction_after_edit: false,
             gc: crate::gc::GcConfig {
                 enable: true,
@@ -775,61 +768,12 @@ async fn test_narthex_copy_and_remap(
         flush_region(&engine, source, None).await;
     }
     let owner = engine.get_region(source).unwrap();
-    if with_index {
-        engine
-            .handle_request(source, crate::test_util::build_series_index_request())
-            .await
-            .unwrap();
-    }
     let source_dir = owner.access_layer.build_region_dir(source);
     let before = owner.manifest_ctx.manifest().await;
-    assert_eq!(before.series_indexes.len(), usize::from(with_index));
-    if with_index && !remap && !fail_copy {
-        use crate::region::{FileDescriptor, RegionFileCopier};
-        use crate::series_index::columnar::reader::ColumnarReader;
-        use futures::TryStreamExt;
-        let source_meta = before.series_indexes.values().next().unwrap().as_ref();
-        let mut copied_meta = source_meta.clone();
-        copied_meta.region_id = target;
-        let target_dir = owner.access_layer.build_region_dir(target);
-        let sources = source_meta.narthex_objects(&source_dir).unwrap();
-        let targets = copied_meta.narthex_objects(&target_dir).unwrap();
-        let descriptors = sources
-            .iter()
-            .zip(&targets)
-            .map(|(source, target)| FileDescriptor::NarthexObject {
-                source: source.path.clone(),
-                target: target.path.clone(),
-                size: target.file_size,
-            })
-            .collect();
-        RegionFileCopier::new(owner.access_layer.clone())
-            .copy_files(source, target, descriptors, 2)
-            .await
-            .unwrap();
-        let store = owner.access_layer.object_store();
-        for (source, target) in sources.iter().zip(&targets) {
-            assert_eq!(
-                store.read(&source.path).await.unwrap().to_bytes(),
-                store.read(&target.path).await.unwrap().to_bytes()
-            );
-        }
-        let handle = crate::sst::file::FileHandle::new(
-            copied_meta,
-            crate::test_util::new_noop_file_purger(),
-        );
-        let reader = ColumnarReader::open(store.clone(), handle, &target_dir)
-            .await
-            .unwrap();
-        let keys: Vec<_> = reader.read_full_keys().try_collect().await.unwrap();
-        assert_eq!(keys.len(), 2);
-        for target in targets {
-            store.delete(&target.path).await.unwrap();
-        }
-    }
+    assert_eq!(before.series_indexes.len(), 2);
     if fail_copy {
         let missing = before
-            .files
+            .series_indexes
             .values()
             .next()
             .unwrap()
@@ -947,7 +891,29 @@ async fn test_narthex_copy_and_remap(
         assert_eq!(file.is_effective_target_sequence_trusted(target), remap);
     }
 
-    assert!(after.series_indexes.is_empty());
+    assert_eq!(
+        after.series_indexes.len(),
+        if remap {
+            0
+        } else {
+            before.series_indexes.len()
+        }
+    );
+    assert!(
+        after
+            .files
+            .values()
+            .all(|file| file.series_index_covered() != remap)
+    );
+    if !remap {
+        assert_eq!(
+            before
+                .series_indexes
+                .keys()
+                .collect::<std::collections::HashSet<_>>(),
+            after.series_indexes.keys().collect()
+        );
+    }
     let physical_owner = if remap { source } else { target };
     for meta in after.all_files() {
         assert_eq!(meta.region_id, physical_owner);
@@ -1050,14 +1016,39 @@ async fn test_narthex_copy_and_remap(
     let text = batches.pretty_print().unwrap();
     assert!(text.contains("api"));
     assert_eq!(text.contains("worker"), !remap);
-    // Reopening wakes maintenance, which may already have built fresh target indexes.
-    // Neither reopen nor sample compaction may restore a source index reference.
+    if !remap {
+        use futures::TryStreamExt;
+        let region = engine.get_region(target).unwrap();
+        let version = region.version();
+        let mut keys = Vec::new();
+        for index in version.ssts.series_indexes().values() {
+            let reader = crate::series_index::columnar::reader::ColumnarReader::open(
+                region.access_layer.object_store().clone(),
+                index.clone(),
+                &region.access_layer.build_region_dir(target),
+            )
+            .await
+            .unwrap();
+            keys.extend(
+                reader
+                    .read_full_keys()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(keys.len(), 2);
+    }
     let assert_target_indexes = || {
-        let version = engine.get_region(target).unwrap().version();
+        let region = engine.get_region(target).unwrap();
+        let version = region.version();
+        assert_eq!(
+            version.ssts.series_indexes().len(),
+            if remap { 0 } else { 2 }
+        );
         for (id, file) in version.ssts.series_indexes() {
-            assert!(remap && with_index);
             assert_eq!(file.region_id(), target);
-            assert!(!before.series_indexes.contains_key(id));
+            assert!(before.series_indexes.contains_key(id));
         }
     };
     assert_target_indexes();
@@ -1091,7 +1082,7 @@ async fn test_narthex_copy_and_remap(
     .await
     .unwrap();
     assert_eq!(result.pretty_print().unwrap(), text);
-    if with_index && !remap && !fail_copy {
+    if !remap && !fail_copy {
         // A second copy uses the compacted samples.
         let next = RegionId::new(2, 3);
         engine
@@ -1283,6 +1274,7 @@ async fn test_region_storage_format_admission(
 
     let foreign_format = if source_format == "narthex" {
         FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            series_index_covered: false,
             parts: Default::default(),
         }))
     } else {
@@ -1316,11 +1308,6 @@ async fn test_region_storage_format_admission(
         FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
             catalog_tail_size: 1,
             parts: Default::default(),
-            window: crate::sst::file::WindowSequence {
-                start: 0,
-                end: 10,
-                max_sequence: 7,
-            },
         }))
     };
     let error = engine

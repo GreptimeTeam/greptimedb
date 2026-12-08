@@ -9,7 +9,8 @@ exact series identities and tags.
 ```text
 Region manifest
 └─ narthex_samples
-   └─ parts[part_id] = { file_size, tail_size }
+   ├─ parts[part_id] = { file_size, tail_size }
+   └─ series_index_covered = true  (when indexed)
 
 <region_dir>/<file_id>/part-<part_id>.samples
 ┌───────────────────────┬──────────────────────────────────────────────────┐

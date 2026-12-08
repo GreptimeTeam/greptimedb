@@ -252,6 +252,9 @@ pub trait SstWriteGuard: Send + Sync {
     async fn before_create_narthex(&self, file_id: RegionFileId) -> Result<()> {
         self.before_create(file_id).await
     }
+
+    /// Records the complete part inventory for cleanup after a later write fails.
+    fn narthex_samples_written(&self, _info: &crate::sst::parquet::SstInfo) {}
 }
 
 /// Optional ownership and cancellation for an SST write.

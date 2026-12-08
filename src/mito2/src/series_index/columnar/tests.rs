@@ -39,9 +39,7 @@ use crate::series_index::artifact::ArtifactMetadata;
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::file::{
-    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta, WindowSequence,
-};
+use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta};
 use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 
@@ -64,11 +62,6 @@ fn entry() -> FileMeta {
         format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
             catalog_tail_size: 0,
             parts: Default::default(),
-            window: WindowSequence {
-                start: 0,
-                end: 100,
-                max_sequence: 2,
-            },
         })),
         ..Default::default()
     }

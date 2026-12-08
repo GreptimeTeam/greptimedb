@@ -32,8 +32,7 @@ use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
-const DEFAULT_SERIES_INDEX_MIN_FILES: usize = 1;
-const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Default maximum number of SST files to scan concurrently.
 pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 
@@ -101,21 +100,13 @@ pub struct MitoConfig {
     // Background job configs:
     /// Max number of running background index build jobs (default: 1/8 of cpu cores).
     pub max_background_index_builds: usize,
-    /// Build certified series indexes for authoritative Narthex regions.
-    pub experimental_enable_series_index: bool,
-    /// Fallback interval for series-index maintenance. Zero uses the default of five minutes.
+    /// Interval for series-index backfill and repair. Zero uses the default of 30 minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
     /// Minimum age of a sample SST before an automatic series-index build considers it.
     /// Zero disables the age check.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_grace_period: Duration,
-    /// Under development. Native series indexes persist this window width on first build.
-    #[serde(with = "humantime_serde")]
-    pub experimental_series_index_bucket_width: Duration,
-    /// Minimum uncovered live sample SSTs per native series index window.
-    /// Zero uses the default of 1.
-    pub experimental_series_index_min_files: usize,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
     /// Max number of running background compaction jobs (default: 1/4 of cpu cores).
@@ -253,12 +244,11 @@ impl Default for MitoConfig {
             experimental_manifest_keep_removed_file_ttl: Duration::from_secs(60 * 60),
             compress_manifest: false,
             max_background_index_builds: divide_num_cpus(8),
-            experimental_enable_series_index: false,
-            experimental_series_index_min_files: DEFAULT_SERIES_INDEX_MIN_FILES,
+
             experimental_series_index_maintenance_interval:
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL,
             experimental_series_index_grace_period: Duration::from_secs(5),
-            experimental_series_index_bucket_width: Duration::from_secs(5 * 24 * 60 * 60),
+
             max_background_flushes: divide_num_cpus(2),
             max_background_compactions: divide_num_cpus(4),
             max_background_purges: get_total_cpu_cores(),
@@ -355,10 +345,6 @@ impl MitoConfig {
             let cpu_cores = get_total_cpu_cores();
             warn!("Sanitize max background purges 0 to {}", cpu_cores);
             self.max_background_purges = cpu_cores;
-        }
-
-        if self.experimental_series_index_min_files == 0 {
-            self.experimental_series_index_min_files = DEFAULT_SERIES_INDEX_MIN_FILES;
         }
 
         if self
@@ -516,41 +502,26 @@ mod tests {
 
     #[test]
     fn test_series_index_config() {
-        let defaults: MitoConfig = toml::from_str("").unwrap();
-        assert_eq!(1, defaults.experimental_series_index_min_files);
-        assert!(!MitoConfig::default().experimental_enable_series_index);
         assert_eq!(
-            MitoConfig::default().experimental_series_index_bucket_width,
-            Duration::from_secs(5 * 24 * 60 * 60)
+            MitoConfig::default().experimental_series_index_maintenance_interval,
+            Duration::from_secs(30 * 60)
         );
         let mut config: MitoConfig = toml::from_str(
-            "experimental_enable_series_index = true
-             experimental_series_index_maintenance_interval = '30s'
-             experimental_series_index_grace_period = '0s'
-             experimental_series_index_min_files = 2
-             experimental_series_index_bucket_width = '2days'",
+            "experimental_series_index_maintenance_interval = '30s'
+             experimental_series_index_grace_period = '0s'",
         )
         .unwrap();
         config.sanitize("/data").unwrap();
-        assert_eq!(2, config.experimental_series_index_min_files);
-        assert!(config.experimental_enable_series_index);
         assert_eq!(
             config.experimental_series_index_maintenance_interval,
             Duration::from_secs(30)
         );
         assert_eq!(
-            config.experimental_series_index_bucket_width,
-            Duration::from_secs(2 * 24 * 60 * 60)
-        );
-        assert_eq!(
-            Duration::ZERO,
-            config.experimental_series_index_grace_period
+            config.experimental_series_index_grace_period,
+            Duration::ZERO
         );
         let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(config, restored);
-        config.experimental_series_index_min_files = 0;
-        config.sanitize("/data").unwrap();
-        assert_eq!(1, config.experimental_series_index_min_files);
 
         let mut config: MitoConfig =
             toml::from_str("experimental_series_index_maintenance_interval = '0s'").unwrap();

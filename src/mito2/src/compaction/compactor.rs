@@ -565,6 +565,12 @@ impl CompactionContext {
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
         let edit = merge_output.into_region_edit();
+        if self.region_options.sst_format == Some(FormatType::Narthex) {
+            return self
+                .manifest_ctx
+                .update_manifest_for_remote_compaction(edit, |_, _| Ok(()))
+                .await;
+        }
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let manifest_version = self
             .manifest_ctx
@@ -1769,6 +1775,7 @@ mod tests {
                 region_id,
                 &[proved_input(region_id)],
                 &FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    series_index_covered: false,
                     parts: Default::default(),
                 }))
             )

@@ -667,14 +667,6 @@ impl MitoEngine {
         self.find_region(id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
-        self.inner
-            .workers
-            .worker(region_id)
-            .has_pending_series_index_wake(region_id)
-    }
-
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {
         self.inner.workers.get_region(region_id)
     }

@@ -38,7 +38,9 @@ use store_api::metric_engine_consts::{
 };
 use store_api::storage::consts::ReservedColumnId;
 
-pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
+pub(crate) use crate::series_index::task::{
+    SeriesIndexRemoval, SeriesIndexTaskState, spawn_series_index_tasks,
+};
 
 pub(crate) const MIN_TS_COLUMN: &str = "__series_min_ts";
 pub(crate) const MAX_TS_COLUMN: &str = "__series_max_ts";

@@ -112,9 +112,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.node_lease.seed(&region.manifest_ctx.leader_deadline);
         // Insert the MitoRegion into the RegionMap.
         self.register_region(region);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
 
         Ok(0)
     }

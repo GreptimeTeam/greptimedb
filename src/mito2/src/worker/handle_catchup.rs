@@ -522,9 +522,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if let Some(hook) = catchup_hook {
             hook.fire().await;
         }
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
         info!("Region {region_id} is caught up again into a new instance");
         let promoted = set_writable && {
             // The region takes writes under the node lease until its next Leader grant.
@@ -696,9 +693,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .update_last_sequence(region.version_control.current().last_sequence);
         self.register_region(reopened_region.clone());
         drop(manager);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
 
         Ok(reopened_region)
     }

@@ -28,7 +28,7 @@ use crate::region::{
 use crate::request::{
     BackgroundNotify, CopyRegionFromFinished, CopyRegionFromRequest, WorkerRequest,
 };
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, overlaps};
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::{RegionWorkerLoop, WorkerRequestWithTime};
 
@@ -261,9 +261,37 @@ impl<S> RegionWorkerLoop<S> {
                 new_file_metas.push(copied);
             }
         }
-        // Native series coverage belongs to the source region's sequence domain.
         if new_file_metas.is_empty() {
             return Ok((None, source_file_ids));
+        }
+
+        let mut copied_indexes = Vec::new();
+        let mut reused_indexes = Vec::new();
+        if narthex_format {
+            for index in source_region_manifest
+                .series_indexes
+                .values()
+                .filter(|index| {
+                    new_file_metas.iter().any(|file| {
+                        file.series_index_covered() && overlaps(&file.time_range, &index.time_range)
+                    })
+                })
+            {
+                let (copied, objects) = prepare_narthex_copy(region, index)?;
+                if let Some(existing) = target_region_manifest.series_indexes.get(&copied.file_id) {
+                    ensure!(
+                        existing.as_ref() == &copied,
+                        InvalidRequestSnafu {
+                            region_id: target_region_id,
+                            reason: "Copied series index disagrees with destination inventory",
+                        }
+                    );
+                    reused_indexes.push(copied);
+                } else {
+                    copied_indexes.push(copied);
+                    file_descriptors.extend(objects);
+                }
+            }
         }
 
         debug!("File descriptors to copy: {:?}", file_descriptors);
@@ -279,6 +307,7 @@ impl<S> RegionWorkerLoop<S> {
             .await?;
         let edit = RegionEdit {
             files_to_add: new_file_metas,
+            series_indexes_to_add: copied_indexes,
             files_to_remove: vec![],
             timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
             compaction_time_window: None,
@@ -287,15 +316,23 @@ impl<S> RegionWorkerLoop<S> {
             committed_sequence: None,
             ..Default::default()
         };
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         info!(
             "Applying {:?} to region {target_region_id}, reason: CopyRegionFrom",
             edit
         );
-        let version = region
-            .manifest_ctx
-            .update_manifest(RegionLeaderState::Writable, action_list, false)
-            .await?;
+        let version = if narthex_format {
+            region
+                .manifest_ctx
+                .publish_narthex_copy(&edit, &reused_indexes)
+                .await?
+        } else {
+            let action_list =
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+            region
+                .manifest_ctx
+                .update_manifest(RegionLeaderState::Writable, action_list, false)
+                .await?
+        };
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"
         );
@@ -352,6 +389,9 @@ fn prepare_narthex_copy(
     use crate::series_index::columnar::invalid;
 
     let layer = region.access_layer();
+    if !source.valid_inventory() {
+        return Err(invalid("invalid Narthex copy source inventory"));
+    }
     let source_objects = source
         .narthex_objects(&layer.build_region_dir(source.region_id))
         .ok_or_else(|| invalid("expected Narthex copy source"))?;

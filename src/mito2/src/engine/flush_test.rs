@@ -137,18 +137,24 @@ async fn narthex_flush_sequence_override(
 }
 
 #[rstest]
-#[case::rejected(ManifestWriteFailure::BeforeWrite)]
-#[case::lost_reply(ManifestWriteFailure::AfterWrite)]
+#[case::rejected(ManifestWriteFailure::BeforeWrite, false)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite, false)]
+#[case::series_upload(ManifestWriteFailure::BeforeWrite, true)]
 #[tokio::test]
-async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
+async fn direct_narthex_flush_manifest_failure(
+    #[case] failure: ManifestWriteFailure,
+    #[case] fail_index: bool,
+) {
     let armed = Arc::new(AtomicBool::new(false));
     let inject = armed.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _, inner| {
-            if path.contains("/manifest/")
-                && path.contains(".json")
-                && inject.swap(false, Ordering::SeqCst)
-            {
+            let matching_object = if fail_index {
+                path.ends_with(".series")
+            } else {
+                path.contains("/manifest/") && path.contains(".json")
+            };
+            if matching_object && inject.swap(false, Ordering::SeqCst) {
                 failure.writer(inner)
             } else {
                 inner
@@ -199,13 +205,24 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     let file_id = encoded.sst_info.file_id;
     let prefix =
         crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    let before = region.manifest_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
-    engine
+    let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
-        .await
-        .unwrap_err();
+        .await;
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
+    assert_eq!(result.is_ok(), landed);
+    let after = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        after.manifest_version,
+        before.manifest_version + u64::from(landed)
+    );
+    assert_eq!(after.series_indexes.len(), usize::from(landed));
+    if !landed {
+        assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
+        assert!(!region.version().memtables.is_empty());
+    }
     let store = region.access_layer.object_store();
     assert_eq!(
         landed,
@@ -237,6 +254,13 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
         );
         assert!(disk.get(key).await.is_some());
     }
+    let snapshot = region.version();
+    assert!(
+        snapshot.ssts.levels()[0].files[&file_id]
+            .meta_ref()
+            .series_index_covered()
+    );
+    assert_eq!(snapshot.ssts.series_indexes().len(), 1);
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
     let region = engine.get_region(id).unwrap();
     assert!(

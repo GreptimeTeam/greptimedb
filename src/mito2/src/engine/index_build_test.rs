@@ -2291,7 +2291,6 @@ async fn test_build_series_index_rejects_non_metric_region() {
     let mut env = TestEnv::with_prefix("series-unsupported-schema").await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
             ..Default::default()
         })
         .await;

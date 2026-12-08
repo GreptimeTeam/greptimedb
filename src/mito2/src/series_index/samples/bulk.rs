@@ -123,6 +123,14 @@ impl NarthexBulkPart {
         self.0.keys.slice(start..start + block.key.length as usize)
     }
 
+    /// Streams encoded keys and row counts without decoding the samples payload.
+    pub(crate) fn series_keys(&self) -> impl Iterator<Item = (Bytes, u64)> + '_ {
+        self.0
+            .blocks
+            .iter()
+            .map(|(_, block)| (self.key(block), u64::from(block.rows)))
+    }
+
     pub(crate) fn primary_keys(&self) -> crate::memtable::BoxedPrimaryKeyIterator {
         let part = self.clone();
         Box::new((0..part.0.blocks.len()).map(move |index| {

@@ -455,8 +455,10 @@ impl AccessLayer {
                 override_sequence,
                 context.guard,
                 context.cancellation,
+                false,
             )
-            .await;
+            .await
+            .map(|(samples, _)| samples);
         }
         let guard = context.guard.clone();
         let cancellation = context.cancellation.clone();

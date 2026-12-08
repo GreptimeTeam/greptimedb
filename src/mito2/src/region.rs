@@ -70,7 +70,7 @@ use crate::memtable::MemtableId;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileHandle, FileMeta};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::time_provider::TimeProviderRef;
@@ -444,7 +444,8 @@ impl MitoRegion {
         // An edit can publish while an earlier writer, or a notification of another object, is
         // still firing its manifest hook. Install what the manifest commits for the file ID
         // instead, under the manifest lock.
-        let manifest_guard = if edit.files_to_add.iter().any(&disagrees_with_visible) {
+        let narthex = self.version().options.sst_format == Some(crate::sst::FormatType::Narthex);
+        let manifest_guard = if narthex || edit.files_to_add.iter().any(&disagrees_with_visible) {
             Some(self.manifest_ctx.manifest_manager.read().await)
         } else {
             None
@@ -452,11 +453,21 @@ impl MitoRegion {
         if let Some(manager) = &manifest_guard {
             let manifest = manager.manifest();
             edit.files_to_add.retain_mut(|file| {
-                if !disagrees_with_visible(file) {
+                if !narthex && !disagrees_with_visible(file) {
                     return true;
                 }
                 let Some(current) = manifest.files.get(&file.file_id) else {
-                    return false;
+                    // A coverage invalidation can land before the notification for a later
+                    // sample removal. Clear the old runtime file's coverage in the meantime.
+                    return narthex
+                        && !file.series_index_covered()
+                        && ssts
+                            .levels()
+                            .iter()
+                            .filter_map(|level| level.files.get(&file.file_id))
+                            .any(|visible| {
+                                visible.file_id() == file.file_id() && visible.level() == file.level
+                            });
                 };
                 if current.level != file.level {
                     return false;
@@ -464,6 +475,21 @@ impl MitoRegion {
                 *file = current.as_ref().clone();
                 true
             });
+            if narthex {
+                edit.files_to_remove
+                    .retain(|file| !manifest.files.contains_key(&file.file_id));
+                // A newer sample compaction may rely on a backfill whose notification
+                // is still queued. Install the indexes it can see at commit. Keep runtime
+                // indexes until their own removal notification applies the invalidations.
+                edit.series_indexes_to_add = manifest
+                    .series_indexes
+                    .values()
+                    .filter(|file| !ssts.series_indexes().contains_key(&file.file_id))
+                    .map(|file| file.as_ref().clone())
+                    .collect();
+                edit.series_indexes_to_remove
+                    .retain(|id| !manifest.series_indexes.contains_key(&id.file_id()));
+            }
         }
         self.version_control
             .apply_edit(Some(edit), memtables_to_remove, self.file_purger.clone());
@@ -1987,6 +2013,24 @@ impl ManifestContext {
         let mut manager = self.manifest_manager.write().await;
         let manifest = self.remote_compaction_manifest(&manager)?;
         check(&manifest, &mut edit)?;
+        if manifest.sst_format == crate::sst::FormatType::Narthex {
+            let mut covered = !edit.files_to_remove.is_empty();
+            for input in &mut edit.files_to_remove {
+                let current = manifest
+                    .files
+                    .get(&input.file_id)
+                    .filter(|current| input.same_compaction_data(current))
+                    .with_context(|| crate::error::StaleCompactionExecutionSnafu {
+                        region_id: manifest.metadata.region_id,
+                    })?;
+                covered &= current.series_index_covered();
+                *input = current.as_ref().clone();
+            }
+            for file in &mut edit.files_to_add {
+                file.set_series_index_covered(covered);
+            }
+        }
+
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
         let pending = match self.update_locked(&mut manager, action_list, false).await {
@@ -2039,12 +2083,14 @@ impl ManifestContext {
         Ok(())
     }
 
-    /// Publish against the same truncate boundary and the watermarks used to select inputs.
+    /// Validates the pinned inputs and publishes a maintenance edit under one lock.
     pub(crate) async fn publish_series_indexes(
         &self,
-        edit: &crate::manifest::action::RegionEdit,
+        edit: &mut RegionEdit,
         truncated: Option<crate::wal::EntryId>,
-        expected: &HashMap<i64, u64>,
+        metadata: &RegionMetadataRef,
+        inputs: &[FileHandle],
+        removal: Option<crate::series_index::SeriesIndexRemoval>,
     ) -> Result<()> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
@@ -2053,40 +2099,40 @@ impl ManifestContext {
             !manager.is_stopped()
                 && self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
                 && manifest.truncated_entry_id == truncated
-                && manifest.pending_tails.is_empty(),
+                && manifest.pending_tails.is_empty()
+                && manifest.metadata == *metadata,
             RegionBusySnafu { region_id }
         );
-        // A competing merge may replace inputs without advancing the watermark.
-        for id in &edit.series_indexes_to_remove {
+        for input in inputs {
+            let current = match input.meta_ref().format {
+                crate::sst::file::FileFormat::NarthexSeriesIndex(_) => &manifest.series_indexes,
+                _ => &manifest.files,
+            };
             ensure!(
-                manifest
-                    .series_indexes
-                    .get(&id.file_id())
-                    .is_some_and(|file| file.file_id() == *id),
+                current.get(&input.file_id().file_id()).map(AsRef::as_ref)
+                    == Some(input.meta_ref()),
                 RegionBusySnafu { region_id }
             );
         }
-        let mut current = HashMap::<i64, u64>::new();
-        for w in manifest
-            .series_indexes
-            .values()
-            .filter_map(|f| f.series_window())
-        {
-            let seq = current.entry(w.start).or_default();
-            *seq = (*seq).max(w.max_sequence);
-        }
-        for window in edit
-            .series_indexes_to_add
-            .iter()
-            .filter_map(FileMeta::series_window)
-        {
-            ensure!(
-                manifest
-                    .series_window_seconds
-                    .is_none_or(|width| width == window.end - window.start)
-                    && current.get(&window.start) == expected.get(&window.start),
-                RegionBusySnafu { region_id }
-            );
+        if let Some(removal) = removal {
+            let overlapping = manifest.files.values().filter(|file| {
+                file.series_index_covered()
+                    && inputs.iter().any(|index| {
+                        crate::sst::file::overlaps(&file.time_range, &index.time_range())
+                    })
+            });
+            match removal {
+                crate::series_index::SeriesIndexRemoval::Unreferenced => {
+                    ensure!(overlapping.count() == 0, RegionBusySnafu { region_id });
+                }
+                crate::series_index::SeriesIndexRemoval::Damaged => {
+                    edit.files_to_add.extend(overlapping.map(|file| {
+                        let mut file = file.as_ref().clone();
+                        file.set_series_index_covered(false);
+                        file
+                    }));
+                }
+            }
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         match self.update_locked(&mut manager, actions, false).await {
@@ -2094,13 +2140,111 @@ impl ManifestContext {
                 self.unlock_and_fire(manager, pending).await;
             }
             Err(error) => {
-                if error.may_have_persisted_manifest_update() {
-                    manager.stop().await;
+                if !manager.is_stopped() && error.may_have_persisted_manifest_update() {
+                    self.fence_for_reload(&mut manager, region_id).await;
                 }
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// Clears sample coverage in the same edit that invalidates a series index.
+    pub(crate) async fn invalidate_series_indexes(
+        &self,
+        edit: &mut RegionEdit,
+        is_staging: bool,
+    ) -> Result<ManifestVersion> {
+        let mut manager = self.manifest_manager.write().await;
+        let manifest = if is_staging {
+            manager
+                .staging_manifest()
+                .unwrap_or_else(|| manager.manifest())
+        } else {
+            manager.manifest()
+        };
+        let region_id = manifest.metadata.region_id;
+        ensure!(
+            matches!(
+                self.state.load(),
+                RegionRoleState::Leader(
+                    RegionLeaderState::Editing | RegionLeaderState::Downgrading
+                )
+            ),
+            RegionBusySnafu { region_id }
+        );
+        let affected = edit
+            .series_indexes_to_remove
+            .iter()
+            .map(|id| {
+                manifest
+                    .series_indexes
+                    .get(&id.file_id())
+                    .filter(|file| file.file_id() == *id)
+                    .map(|file| file.time_range)
+                    .context(RegionBusySnafu { region_id })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let changed: std::collections::HashSet<_> = edit
+            .files_to_add
+            .iter()
+            .chain(&edit.files_to_remove)
+            .map(|file| file.file_id)
+            .collect();
+        edit.files_to_add.extend(
+            manifest
+                .files
+                .values()
+                .filter(|file| {
+                    file.series_index_covered()
+                        && !changed.contains(&file.file_id)
+                        && affected
+                            .iter()
+                            .any(|range| crate::sst::file::overlaps(range, &file.time_range))
+                })
+                .map(|file| {
+                    let mut file = file.as_ref().clone();
+                    file.set_series_index_covered(false);
+                    file
+                }),
+        );
+        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        Self::validate_edit_actions(&manifest, &actions)?;
+        let pending = self
+            .update_locked(&mut manager, actions, is_staging)
+            .await?;
+        Ok(self.unlock_and_fire(manager, pending).await)
+    }
+
+    /// Commits copied samples with their series indexes and verifies reused indexes under the lock.
+    pub(crate) async fn publish_narthex_copy(
+        &self,
+        edit: &RegionEdit,
+        reused: &[FileMeta],
+    ) -> Result<ManifestVersion> {
+        let mut manager = self.manifest_manager.write().await;
+        let manifest = manager.manifest();
+        let region_id = manifest.metadata.region_id;
+        ensure!(
+            self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
+                && reused.iter().all(|index| manifest
+                    .series_indexes
+                    .get(&index.file_id)
+                    .map(AsRef::as_ref)
+                    == Some(index))
+                && edit
+                    .files_to_add
+                    .iter()
+                    .chain(&edit.series_indexes_to_add)
+                    .all(|file| {
+                        !manifest.files.contains_key(&file.file_id)
+                            && !manifest.series_indexes.contains_key(&file.file_id)
+                    }),
+            RegionBusySnafu { region_id }
+        );
+        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        let pending = self.update_locked(&mut manager, actions, false).await?;
+        Ok(self.unlock_and_fire(manager, pending).await)
     }
 
     /// Conditionally publishes rebuilt index metadata for `source`.
@@ -2338,15 +2482,34 @@ impl ManifestContext {
         let allow_checkpoint = !is_staging
             && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
             && !awaited_leader_lease;
-        let version = self
+        let indexed_flush = action_list.actions.iter().any(|action| {
+            matches!(action, RegionMetaAction::Edit(edit) if edit.flushed_entry_id.is_some()
+                && edit.wal_recovery.pending_tails.is_none()
+                && !edit.series_indexes_to_add.is_empty())
+        });
+        let conditional = manager.is_conditional_publication();
+        let retry = || !self.stopped.is_cancelled() && (!conditional || !self.must_verify_commit());
+        let result = self
             .commit_locked(manager, async |manager| {
                 manager
-                    .update_with_verification(action_list, is_staging, allow_checkpoint, || {
-                        awaited_leader_lease || self.must_verify_commit()
-                    })
+                    .update_with_retry(
+                        action_list,
+                        is_staging,
+                        allow_checkpoint,
+                        || awaited_leader_lease || self.must_verify_commit(),
+                        indexed_flush.then_some(&retry as &(dyn Fn() -> bool + Sync)),
+                    )
                     .await
             })
-            .await?;
+            .await;
+        if let Err(error) = &result
+            && indexed_flush
+            && !manager.is_stopped()
+            && error.may_have_persisted_manifest_update()
+        {
+            self.fence_for_reload(manager, region_id).await;
+        }
+        let version = result?;
 
         Ok(PendingManifestHook::new(
             region_id,
@@ -3606,6 +3769,7 @@ mod tests {
             region_id: region.region_id,
             file_size: 2,
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                series_index_covered: false,
                 parts: smallvec::smallvec![NarthexSamplePartMeta {
                     file_size: 2,
                     tail_size: 1

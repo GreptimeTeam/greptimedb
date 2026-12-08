@@ -5108,11 +5108,11 @@ manifest_checkpoint_distance = 10
 experimental_manifest_keep_removed_file_count = 256
 experimental_manifest_keep_removed_file_ttl = "1h"
 compress_manifest = false
-experimental_enable_series_index = false
-experimental_series_index_maintenance_interval = "5m"
+
+experimental_series_index_maintenance_interval = "30m"
 experimental_series_index_grace_period = "5s"
-experimental_series_index_bucket_width = "5days"
-experimental_series_index_min_files = 1
+
+
 experimental_compaction_memory_limit = "unlimited"
 experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1

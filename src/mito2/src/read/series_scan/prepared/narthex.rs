@@ -14,7 +14,7 @@
 
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
@@ -39,7 +39,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
-use crate::sst::file::WindowSequence;
+use crate::sst::file::{FileTimeRange, overlaps};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
@@ -78,17 +78,15 @@ fn file_indices(context: &StreamContext, ranges: &[PartitionRange]) -> Result<BT
 impl SeriesDiscovery {
     pub(crate) fn fallback_to_samples(
         &mut self,
-        window: WindowSequence,
+        failed_range: FileTimeRange,
         samples: &[PreparedSamplesSource],
         metadata: &RegionMetadataRef,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> Result<()> {
-        self.readers
-            .retain(|(_, coverage)| coverage.is_none_or(|w| w.start != window.start));
-        // A sample spanning multiple failed windows needs only one discovery pass.
+        // Several broken indexes can intersect the same samples file.
         for (_, i) in self
             .covered_samples
-            .extract_if(.., |(range, _)| window.intersects(*range))
+            .extract_if(.., |(range, _)| overlaps(&failed_range, range))
         {
             let reader = NarthexSeriesReader::new(
                 metadata.clone(),
@@ -109,16 +107,16 @@ pub(crate) async fn open_sources(
     let mut samples = Vec::new();
     let mut series = SeriesDiscovery::default();
     let indices = file_indices(context, ranges)?;
-    let mut windows = BTreeMap::new();
-    let mut unavailable = BTreeSet::new();
+    let mut opened_ranges = Vec::new();
+    let mut failed_ranges = Vec::new();
     for file in &context.input.narthex_series_indexes {
-        let Some(window) = file.meta_ref().series_window() else {
-            continue;
-        };
+        let index_range = file.time_range();
         if file.region_id() != context.input.region_metadata().region_id
-            || !indices
-                .iter()
-                .any(|i| window.intersects(context.input.files[*i].time_range()))
+            || !indices.iter().any(|i| {
+                let sample = &context.input.files[*i];
+                sample.meta_ref().series_index_covered()
+                    && overlaps(&index_range, &sample.time_range())
+            })
         {
             continue;
         }
@@ -137,26 +135,23 @@ pub(crate) async fn open_sources(
             Ok::<_, crate::error::Error>(reader)
         }
         .await;
-        let reader = match opened {
-            Ok(reader) => reader,
+        match opened {
+            Ok(reader) => {
+                opened_ranges.push(index_range);
+                series
+                    .readers
+                    .push_back((Box::new(reader), Some(index_range)));
+            }
             Err(error) => {
                 common_telemetry::warn!(
                     ?error,
-                    ?window,
+                    index = ?file.file_id(),
                     "Failed to open series index, discovering keys from samples"
                 );
-                unavailable.insert(window.start);
-                continue;
+                failed_ranges.push(index_range);
             }
-        };
-        let current = windows.entry(window.start).or_insert(window);
-        current.max_sequence = current.max_sequence.max(window.max_sequence);
-        series.readers.push_back((Box::new(reader), Some(window)));
+        }
     }
-    series
-        .readers
-        .retain(|(_, window)| window.is_none_or(|w| !unavailable.contains(&w.start)));
-    windows.retain(|start, _| !unavailable.contains(start));
     for i in indices {
         let file = &context.input.files[i];
         let reader = SamplesReader::open_cached(
@@ -179,7 +174,11 @@ pub(crate) async fn open_sources(
         };
         let reader: Arc<dyn SamplesFormatReader> =
             Arc::new(NarthexSamplesReader { reader, sequence });
-        if !crate::sst::file::series_windows_cover(&windows, file.meta_ref()) {
+        let range = file.time_range();
+        if !file.meta_ref().series_index_covered()
+            || !opened_ranges.iter().any(|index| overlaps(index, &range))
+            || failed_ranges.iter().any(|index| overlaps(index, &range))
+        {
             series.readers.push_back((
                 Box::new(NarthexSeriesReader::new(
                     context.input.region_metadata().clone(),

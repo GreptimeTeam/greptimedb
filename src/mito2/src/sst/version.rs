@@ -160,7 +160,8 @@ impl SstVersion {
                         }
                         let current = f.meta_ref();
                         if current.file_id() == file.file_id()
-                            && current.dedup_marker_trusted != file.dedup_marker_trusted
+                            && (current.dedup_marker_trusted != file.dedup_marker_trusted
+                                || current.series_index_covered() != file.series_index_covered())
                         {
                             // Adopt the committed provenance with its file bounds and partition
                             // scope while keeping the current index generation.

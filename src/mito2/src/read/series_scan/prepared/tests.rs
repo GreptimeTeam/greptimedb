@@ -92,7 +92,6 @@ async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
         &mut env,
         &[1000, 1000, 2000],
         MitoConfig {
-            experimental_enable_series_index: true,
             experimental_series_index_maintenance_interval: Duration::from_secs(3600),
             min_compaction_interval: Duration::from_secs(3600),
             ..Default::default()
@@ -1050,7 +1049,7 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
 }
 
 #[tokio::test]
-async fn overlapping_buckets_retain_only_new_label_rows() {
+async fn overlapping_indexes_retain_only_new_label_rows() {
     let (_env, engine, region) = fixture().await;
     const LATER: i64 = 6 * 86_400_000;
     for timestamp in [3000, LATER] {
@@ -1075,7 +1074,7 @@ async fn overlapping_buckets_retain_only_new_label_rows() {
     .unwrap();
     let prepared = scan.prepared.source.get().unwrap().as_ref().unwrap();
     assert_eq!(34, prepared.candidates.len());
-    // Duplicate rows from the overlapping bucket are dropped before labels are retained, so no
+    // Duplicate rows from an overlapping index are dropped before labels are retained, so no
     // series keeps the same timestamp twice. Asserted on this preparation's own rows instead of
     // on the process-global counters: concurrent preparations in the same process move those
     // counters too, which made a delta comparison fail under parallel test runs.
@@ -1113,8 +1112,10 @@ async fn overlapping_buckets_retain_only_new_label_rows() {
 #[case::direct(false)]
 #[case::mixed_fallback(true)]
 #[tokio::test]
-async fn overlapping_buckets_keep_colliding_physical_tags(#[case] mixed: bool) {
-    let (_env, engine, region) = fixture().await;
+async fn overlapping_indexes_keep_colliding_physical_tags(#[case] mixed: bool) {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    write(&engine, &region, 0, 1000, Some(1.0)).await;
+    flush_region(&engine, region.region_id, None).await;
     write_with_tags(
         &engine,
         &region,
@@ -1629,7 +1630,6 @@ async fn authoritative_narthex_preparation_without_sidecars(
     let mut env = TestEnv::with_prefix("narthex-prepared-authoritative").await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: false,
             ..Default::default()
         })
         .await;
@@ -1801,25 +1801,43 @@ async fn authoritative_narthex_preparation_without_sidecars(
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::open(false)]
+#[case::stream(true)]
 #[tokio::test]
-async fn narthex_index_open_error_falls_back_to_samples() {
+async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: bool) {
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
 
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
-    struct FailingReader;
+    struct FailingReader {
+        inner: mock::Reader,
+        catalog_start: Option<u64>,
+    }
+    impl FailingReader {
+        fn fails(&self, range: mock::BytesRange) -> bool {
+            self.catalog_start
+                .is_none_or(|start| range.offset() != 0 && range.offset() < start)
+        }
+    }
     impl mock::Read for FailingReader {
         async fn read(
             &self,
-            _range: mock::BytesRange,
+            range: mock::BytesRange,
         ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
-            Err(injected_failure())
+            if self.fails(range) {
+                return Err(injected_failure());
+            }
+            self.inner.read(range).await
         }
 
         async fn open(
             &self,
-            _range: mock::BytesRange,
+            range: mock::BytesRange,
         ) -> object_store::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
-            Err(injected_failure())
+            if self.fails(range) {
+                return Err(injected_failure());
+            }
+            self.inner.open(range).await
         }
     }
 
@@ -1832,13 +1850,19 @@ async fn narthex_index_open_error_falls_back_to_samples() {
 
     let failed_path = Arc::new(Mutex::new(String::new()));
     let observed = failed_path.clone();
+    let catalog_start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let observed_start = catalog_start.clone();
     let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = failures.clone();
     let layer = MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
             if path.trim_start_matches('/') == observed.lock().unwrap().trim_start_matches('/') {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Box::new(FailingReader)
+                Box::new(FailingReader {
+                    inner,
+                    catalog_start: stream_failure
+                        .then(|| observed_start.load(std::sync::atomic::Ordering::Relaxed)),
+                })
             } else {
                 inner
             }
@@ -1848,8 +1872,6 @@ async fn narthex_index_open_error_falls_back_to_samples() {
     let mut env = TestEnv::new().await.with_mock_layer(layer);
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
             sst_meta_cache_size: common_base::readable_size::ReadableSize(0),
             ..Default::default()
         })
@@ -1863,23 +1885,28 @@ async fn narthex_index_open_error_falls_back_to_samples() {
         .await
         .unwrap();
     let region = engine.get_region(id).unwrap();
-    let key = new_sparse_primary_key(&["west"], &region.metadata(), 42, 7);
-    engine
-        .handle_request(id, sparse_metric_put(key, 1000, Some(1.0)))
-        .await
-        .unwrap();
-    flush_region(&engine, id, None).await;
-    build(&engine, &region).await;
+    for label in ["east", "west"] {
+        let key = new_sparse_primary_key(&[label], &region.metadata(), 42, 7);
+        engine
+            .handle_request(id, sparse_metric_put(key, 1000, Some(1.0)))
+            .await
+            .unwrap();
+        flush_region(&engine, id, None).await;
+    }
     let version = region.version();
     let index = version.ssts.series_indexes().values().next().unwrap();
     let dir = region.access_layer.build_region_dir(id);
-    *failed_path.lock().unwrap() = index
+    let object = index
         .meta_ref()
         .narthex_objects(&dir)
         .unwrap()
         .pop()
-        .unwrap()
-        .path;
+        .unwrap();
+    catalog_start.store(
+        object.file_size - object.tail_size.unwrap(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    *failed_path.lock().unwrap() = object.path;
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
@@ -1887,8 +1914,9 @@ async fn narthex_index_open_error_falls_back_to_samples() {
     let rows = common_recordbatch::RecordBatches::try_collect(stream)
         .await
         .unwrap();
-    assert_eq!(1, rows.iter().map(|b| b.num_rows()).sum::<usize>());
-    assert!(rows.pretty_print().unwrap().contains("west"));
+    assert_eq!(2, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    let formatted = rows.pretty_print().unwrap();
+    assert!(formatted.contains("east") && formatted.contains("west"));
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
     engine.stop().await.unwrap();
 }
@@ -1905,9 +1933,7 @@ async fn authoritative_fixture_with(
     let engine = env
         .create_engine(MitoConfig {
             schedule_compaction_after_edit: false,
-            experimental_enable_series_index: true,
-            experimental_series_index_bucket_width: Duration::from_secs(100),
-            experimental_series_index_min_files: 1,
+
             ..Default::default()
         })
         .await;
@@ -2424,72 +2450,6 @@ async fn narthex_region(
     (env, engine, region)
 }
 
-/// Publishes one Narthex series index over every flushed samples file, so preparation discovers
-/// series from the artifact instead of from sample payloads.
-///
-/// The index records keys only; row semantics stay with the sample readers.
-async fn build_narthex_index(engine: &MitoEngine, region: &MitoRegionRef) {
-    let sources: Vec<_> = region
-        .version()
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files())
-        .cloned()
-        .collect();
-    assert!(!sources.is_empty(), "a Narthex index needs flushed samples");
-    let window = crate::sst::file::WindowSequence {
-        start: sources
-            .iter()
-            .map(|file| file.time_range().0.split().0)
-            .min()
-            .expect("a window over the sources"),
-        end: sources
-            .iter()
-            .map(|file| file.time_range().1.split().0 + 1)
-            .max()
-            .expect("a window over the sources"),
-        max_sequence: sources
-            .iter()
-            .filter_map(|file| file.meta_ref().sequence.map(|seq| seq.get()))
-            .max()
-            .unwrap_or(0),
-    };
-    let index = crate::sst::narthex::write_series(
-        &region.access_layer,
-        engine.cache_manager().write_cache(),
-        region.metadata(),
-        &sources,
-        window,
-    )
-    .await
-    .unwrap();
-    let edit = crate::manifest::action::RegionEdit {
-        series_indexes_to_add: vec![index],
-        ..Default::default()
-    };
-    let truncated = region.version().truncated_entry_id;
-    region
-        .manifest_ctx
-        .publish_series_indexes(&edit, truncated, &std::collections::HashMap::new())
-        .await
-        .unwrap();
-    region
-        .version_control
-        .apply_edit(Some(edit), &[], region.file_purger.clone());
-    // The scan input carries the region version's indexes, so that is what must hold the artifact.
-    assert!(
-        !engine
-            .get_region(region.region_id)
-            .unwrap()
-            .version()
-            .ssts
-            .series_indexes()
-            .is_empty(),
-        "a published Narthex series index must be visible to preparation"
-    );
-}
-
 /// Reads every series of `region_id` through the bound-label prepared path and returns the chunks
 /// in the order the stream yields them.
 async fn prepared_raw_chunks(
@@ -2584,7 +2544,6 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     write_with_tags(&engine, &region, 8, 2500, Some(5.0), &["b", "x"]).await;
     write_with_tags(&engine, &region, 8, 3500, Some(6.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;
-    build_narthex_index(&engine, &region).await;
 
     let chunks = prepared_raw_chunks(&engine, region.region_id).await;
     let mut series = BTreeMap::<Vec<u8>, Vec<usize>>::new();
@@ -2649,7 +2608,6 @@ async fn narthex_prepared_raw_orders_same_timestamp_across_parts() {
     write(&engine, &region, 7, 3000, Some(3.0)).await;
     write_with_tags(&engine, &region, 8, 1500, Some(8.5), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;
-    build_narthex_index(&engine, &region).await;
 
     let rows = keyed_rows(&prepared_raw_chunks(&engine, region.region_id).await);
     for pair in rows.windows(2) {

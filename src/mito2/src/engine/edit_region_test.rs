@@ -54,8 +54,6 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
             ..Default::default()
         })
         .await;
@@ -464,6 +462,7 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
         file_size: 10,
         format: crate::sst::file::FileFormat::NarthexSamples(Box::new(
             crate::sst::file::NarthexSamplesMeta {
+                series_index_covered: false,
                 parts: [4, 6]
                     .into_iter()
                     .map(|file_size| crate::sst::file::NarthexSamplePartMeta {

@@ -1380,7 +1380,10 @@ impl EncodedBulkPart {
                 file_size: parts.iter().map(|part| part.file_size).sum(),
                 num_rows: self.metadata.num_rows,
                 num_series: self.metadata.num_series,
-                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    series_index_covered: false,
+                    parts,
+                })),
                 ..Default::default()
             });
         }
