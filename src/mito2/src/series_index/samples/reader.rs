@@ -80,7 +80,7 @@ fn decode_float_column(
 ) -> Result<ArrayRef> {
     if encoding == SHUFFLED_FLOAT64_ENCODING {
         require(nulls == 0, "shuffled samples float chunk has nulls")?;
-        return Ok(Arc::new(Float64Array::from(codec::decode_shuffled_float(
+        return Ok(Arc::new(Float64Array::from(codec::gather_shuffled_float(
             bytes, rows, selected,
         )?)));
     }
