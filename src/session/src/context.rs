@@ -37,9 +37,8 @@ use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
 pub use crate::hints::{
-    EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY, LIVE_ANALYZE_METRICS_EXTENSION_KEY,
-    READ_PREFERENCE_EXTENSION_KEY, REMOTE_QUERY_ID_EXTENSION_KEY,
-    SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
+    LIVE_ANALYZE_METRICS_EXTENSION_KEY, READ_PREFERENCE_EXTENSION_KEY,
+    REMOTE_QUERY_ID_EXTENSION_KEY, SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
 use crate::protocol_ctx::ProtocolCtx;
 use crate::query_id::QueryId;
@@ -312,11 +311,6 @@ impl TryFrom<api::v1::QueryContext> for QueryContext {
     type Error = crate::session_config::Error;
 
     fn try_from(mut ctx: api::v1::QueryContext) -> Result<Self, Self::Error> {
-        let experimental_dist_join = ctx
-            .extensions
-            .remove(EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY)
-            .as_deref()
-            == Some("true");
         let read_preference = ctx.extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
         let read_preference = match read_preference {
             Some(value) => ReadPreference::from_str(&value).map_err(|_| {
@@ -349,11 +343,6 @@ impl TryFrom<api::v1::QueryContext> for QueryContext {
             .explain_options(ctx.explain)
             .read_preference(read_preference)
             .build();
-        if experimental_dist_join {
-            query_context
-                .configuration_parameter()
-                .set_experimental_dist_join(true);
-        }
         Ok(query_context)
     }
 }
@@ -368,7 +357,6 @@ impl From<QueryContext> for api::v1::QueryContext {
             snapshot_seqs,
             sst_min_sequences,
             mutable_query_context_data,
-            configuration_parameter,
             ..
         }: QueryContext,
     ) -> Self {
@@ -376,13 +364,6 @@ impl From<QueryContext> for api::v1::QueryContext {
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
-        extensions.remove(EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY);
-        if configuration_parameter.experimental_dist_join() {
-            extensions.insert(
-                EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY.to_string(),
-                "true".to_string(),
-            );
-        }
         if mutable_inner.read_preference != ReadPreference::Leader {
             extensions.insert(
                 READ_PREFERENCE_EXTENSION_KEY.to_string(),
@@ -1229,25 +1210,19 @@ mod test {
         );
     }
 
+    /// The opt-in is frontend-local: it is never carried by the wire context, so a context
+    /// restored from the wire (e.g. on a datanode) never sees it.
     #[test]
-    fn test_experimental_dist_join_query_context_roundtrip() {
+    fn test_experimental_dist_join_is_not_carried_by_the_wire_context() {
         let enabled = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
         enabled
             .configuration_parameter()
             .set_experimental_dist_join(true);
         let wire: api::v1::QueryContext = enabled.into();
         assert_eq!(
-            Some(&"true".to_string()),
-            wire.extensions.get(EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY)
-        );
-        let restored = QueryContext::try_from(wire).unwrap();
-        assert!(restored.configuration_parameter().experimental_dist_join());
-
-        let wire: api::v1::QueryContext = QueryContext::with(DEFAULT_CATALOG_NAME, "public").into();
-        assert!(
-            !wire
-                .extensions
-                .contains_key(EXPERIMENTAL_DIST_JOIN_EXTENSION_KEY)
+            None,
+            wire.extensions.get("query.experimental_dist_join"),
+            "the session opt-in must stay frontend-local"
         );
         let restored = QueryContext::try_from(wire).unwrap();
         assert!(!restored.configuration_parameter().experimental_dist_join());
