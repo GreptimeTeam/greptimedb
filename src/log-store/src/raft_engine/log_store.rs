@@ -39,7 +39,7 @@ use crate::error::{
 use crate::metrics;
 use crate::raft_engine::backend::SYSTEM_NAMESPACE;
 use crate::raft_engine::close_engine;
-use crate::raft_engine::protos::logstore::{EntryImpl, NamespaceImpl};
+use crate::raft_engine::protos::{EntryImpl, NamespaceImpl};
 
 const NAMESPACE_PREFIX: &str = "$sys/";
 
@@ -304,7 +304,6 @@ impl RaftEngineLogStore {
                         id: entry_id,
                         namespace_id: region_id.as_u64(),
                         data: e.into_bytes(),
-                        ..Default::default()
                     }],
                 )
                 .context(AddEntryLogBatchSnafu)?;
@@ -492,10 +491,7 @@ impl LogStore for RaftEngineLogStore {
             .put_message::<NamespaceImpl>(
                 SYSTEM_NAMESPACE,
                 key,
-                &NamespaceImpl {
-                    id: namespace_id,
-                    ..Default::default()
-                },
+                &NamespaceImpl { id: namespace_id },
             )
             .context(RaftEngineSnafu)?;
         let _ = self
@@ -649,7 +645,7 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::raft_engine::log_store::RaftEngineLogStore;
-    use crate::raft_engine::protos::logstore::EntryImpl;
+    use crate::raft_engine::protos::EntryImpl;
     use crate::raft_engine::{PREALLOCATION_THRESHOLD, log_files_size};
 
     #[tokio::test]

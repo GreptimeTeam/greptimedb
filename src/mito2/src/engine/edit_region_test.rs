@@ -42,7 +42,7 @@ use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
+use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
 use crate::time_provider::mock::MockTimeProvider;
 
 #[tokio::test]
@@ -459,11 +459,7 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
     let owner = RegionId::new(1024, 1);
     let file = FileMeta {
         region_id: owner,
-        level: if cfg!(feature = "enterprise") {
-            crate::sst::file::LEVEL_SHARED
-        } else {
-            0
-        },
+        level: 0,
         file_id: FileId::random(),
         file_size: 10,
         format: crate::sst::file::FileFormat::NarthexSamples(Box::new(
@@ -964,6 +960,146 @@ async fn test_region_edit_clears_preserve_row_sequence() {
         .1;
     assert!(!file.meta_ref().preserve_row_sequence);
     assert_eq!(Some(1), file.meta_ref().sequence.map(|s| s.get()));
+}
+
+#[tokio::test]
+async fn test_region_edit_clears_row_sequence_provenance() {
+    use crate::sst::file::RowSequenceProvenance;
+
+    let mut env = TestEnv::new().await;
+    let (engine, _) = create_engine_with_request_listener(&mut env).await;
+
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+
+    let file_id = FileId::random();
+    let mut edit = test_region_edit(region.region_id, file_id);
+    // The caller claims the file carries this region's allocator numbers...
+    edit.files_to_add[0].row_sequence_provenance = Some(RowSequenceProvenance::Original);
+
+    engine.edit_region(region.region_id, edit).await.unwrap();
+
+    // ...but a generic region edit installs an object this region never saw, so the claim is
+    // dropped from the version and from the manifest a reopen rebuilds it from.
+    let version = region.version();
+    let file = version.ssts.levels()[0]
+        .files
+        .iter()
+        .find(|(id, _)| **id == file_id)
+        .unwrap()
+        .1;
+    assert_eq!(None, file.meta_ref().row_sequence_provenance);
+    assert!(!file.meta_ref().has_original_row_sequences());
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        None, manifest.files[&file_id].row_sequence_provenance,
+        "the persisted metadata must agree with the version"
+    );
+}
+
+/// A region's own indexed, proved L0 file re-imported through the external edit API. The proof is
+/// a statement about bytes this region already shows, so re-admission keeps it rather than taking
+/// the cleared copy the caller sent.
+#[tokio::test]
+async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
+    use crate::sst::file::RowSequenceProvenance;
+    use crate::test_util::{build_rows_for_key, flush_region, reopen_region};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build_with_index();
+    let schema = rows_schema(&request);
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("a", 0, 3, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let before = region.version().ssts.levels()[0]
+        .files()
+        .next()
+        .expect("the flush writes one file")
+        .clone();
+    let own_meta = before.meta_ref().clone();
+    assert!(own_meta.has_original_row_sequences());
+    assert!(own_meta.exists_index());
+    assert!(!own_meta.dedup_marker_trusted);
+
+    let mut resubmitted = own_meta.clone();
+    resubmitted.row_sequence_provenance = None;
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![resubmitted.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let version = region.version();
+    let after = &version.ssts.levels()[0].files[&resubmitted.file_id];
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        after.meta_ref().row_sequence_provenance,
+        "the visible object keeps the proof it already states"
+    );
+    assert!(after.meta_ref().has_original_row_sequences());
+    assert_eq!(before.index_id(), after.index_id());
+    assert_eq!(
+        before.meta_ref().index_version,
+        after.meta_ref().index_version
+    );
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        manifest.files[&resubmitted.file_id].row_sequence_provenance,
+        "the caller states nothing about the bytes the region already shows"
+    );
+
+    reopen_region(&engine, region_id, table_dir, false, options).await;
+    let reopened = engine.get_region(region_id).unwrap();
+    let manifest = reopened.manifest_ctx.manifest().await;
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        manifest.files[&resubmitted.file_id].row_sequence_provenance,
+        "a reopen rebuilds the version from this manifest, so the proof survives"
+    );
+    assert_eq!(
+        Some(RowSequenceProvenance::Original),
+        reopened.version().ssts.levels()[0].files[&resubmitted.file_id]
+            .meta_ref()
+            .row_sequence_provenance
+    );
 }
 
 async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {

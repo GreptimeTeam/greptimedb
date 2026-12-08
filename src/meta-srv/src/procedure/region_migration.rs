@@ -348,6 +348,8 @@ pub struct VolatileContext {
     /// The regions whose upgrade reply from the candidate has been accepted. A retry of the
     /// upgrade does not send them again.
     upgraded_regions: HashSet<RegionId>,
+    /// Why a step rolls the migration back, if it is not a failed upgrade of the candidate.
+    rollback_reason: Option<String>,
     /// Metrics of region migration.
     metrics: Metrics,
 }

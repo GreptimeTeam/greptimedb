@@ -1567,10 +1567,7 @@ pub struct MitoCopyRegionFromRequest {
 
 #[derive(Debug, Clone)]
 pub struct MitoCopyRegionFromResponse {
-    /// Source SST IDs installed in the target by this copy. Shared references may
-    /// be installed without copying their physical objects. If no new references
-    /// need installation, returns the source IDs already present in the target.
-    /// This is not a count or inventory of physical object transfers.
+    /// Source SST IDs installed in the target by this copy.
     pub copied_file_ids: Vec<FileId>,
 }
 
@@ -1603,6 +1600,22 @@ pub struct RegionScanEstimateRequest {
 pub trait RegionEngine: Send + Sync {
     /// Name of this engine
     fn name(&self) -> &str;
+
+    /// Captures a local view of an open region and its persisted indexes.
+    /// Engines may return [`StatusCode::Unsupported`] for region types they cannot
+    /// snapshot. MetricEngine accepts only registered physical regions.
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn crate::index_snapshot::RegionIndexSnapshot>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "Engine {} does not support index snapshots for {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
 
     /// Handles batch open region requests.
     async fn handle_batch_open_requests(
@@ -1850,6 +1863,15 @@ pub trait RegionEngine: Send + Sync {
     fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
         self.role(region_id)
             .map(|role| role != RegionRole::Follower)
+    }
+
+    /// Returns whether the region may hold rows that only a flush persists: rows written with
+    /// `skip_wal`, or any row of a region without a WAL. True may be conservative; false means
+    /// exactly that the region holds no such unflushed rows. Whether another node can recover the
+    /// region's logged rows from its WAL, and up to which entry, is a separate condition. The
+    /// default returns false, which suits an engine that keeps no such rows.
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any;

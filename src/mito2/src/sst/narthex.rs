@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{cast, max, min};
@@ -26,13 +27,14 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
-use store_api::storage::FileId;
+use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
+use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
@@ -46,6 +48,7 @@ use crate::sst::file::{
 };
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
+use crate::sst::parquet::flat_format::replace_sequence_column;
 use crate::sst::parquet::writer::SstWriteGuard;
 
 /// Counts changes in a sorted key stream, including across independent Arrow dictionaries.
@@ -125,6 +128,7 @@ fn sample_primary_keys(batch: &RecordBatch) -> Result<&dyn Array> {
 pub(crate) async fn write_samples(
     layer: &AccessLayer,
     mut request: SstWriteRequest,
+    override_sequence: Option<SequenceNumber>,
     guard: Option<Arc<dyn SstWriteGuard>>,
     cancellation: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<SstInfoArray> {
@@ -226,7 +230,10 @@ pub(crate) async fn write_samples(
             upper = upper.max(max(&values).unwrap_or(upper));
             series += count_series(sample_primary_keys(&batch)?, &mut previous_key)?;
             rows += batch.num_rows();
-            // Narthex files always retain row sequences; import barriers are applied by readers.
+            let batch = match override_sequence {
+                Some(sequence) => replace_sequence_column(&batch, sequence)?,
+                None => batch,
+            };
             writer.write(&batch).await?;
         }
         Ok(())
@@ -293,6 +300,14 @@ pub(crate) async fn write_series(
     window: crate::sst::file::WindowSequence,
 ) -> Result<crate::sst::file::FileMeta> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
+    let operation = if matches!(
+        sources[0].meta_ref().format,
+        FileFormat::NarthexSeriesIndex(_)
+    ) {
+        "merge"
+    } else {
+        "build"
+    };
     let id = FileId::random();
     let prefix = location::narthex_file_dir(&layer.build_region_dir(metadata.region_id), id);
     let mut file = FileMeta {
@@ -332,6 +347,7 @@ pub(crate) async fn write_series(
         ));
     }
     let write_result: Result<()> = async {
+        let open_sources = Instant::now();
         let mut streams = Vec::with_capacity(sources.len());
         let mut heads = BinaryHeap::new();
         for source in sources {
@@ -365,19 +381,30 @@ pub(crate) async fn write_series(
             }
             streams.push(stream);
         }
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, "open_sources"])
+            .observe(open_sources.elapsed().as_secs_f64());
+        let merge_and_write = Instant::now();
         while let Some(Reverse((key, index, rows))) = heads.pop() {
             writer.append_key(key.bytes(), rows).await?;
             if let Some((key, rows)) = streams[index].try_next().await? {
                 heads.push(Reverse((key, index, rows)));
             }
         }
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, "merge_and_write"])
+            .observe(merge_and_write.elapsed().as_secs_f64());
         Ok(())
     }
     .await;
     if let Err(error) = write_result {
         return Err(abort_narthex_write(writer, error).await);
     }
+    let finish = Instant::now();
     let artifact = writer.finish().await?;
+    SERIES_INDEX_BUILD_ELAPSED
+        .with_label_values(&[operation, "finish"])
+        .observe(finish.elapsed().as_secs_f64());
     file.file_size = artifact.file_size;
     if let FileFormat::NarthexSeriesIndex(index) = &mut file.format {
         // The series codec returns its manifest after the ordered parts.

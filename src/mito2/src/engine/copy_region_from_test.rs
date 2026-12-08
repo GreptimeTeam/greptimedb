@@ -28,179 +28,56 @@ use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
 
-#[cfg(feature = "enterprise")]
-#[rstest::rstest]
-#[case::shared_only(false, false, false)]
-#[case::mixed(true, false, false)]
-#[case::metadata_rejected_before_copy(true, true, false)]
-#[case::trusted_shared(false, false, true)]
+/// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
+/// numbers inside them: the copy states nothing about the numbering it carries.
 #[tokio::test]
-async fn test_copy_shared_reference_contract(
-    #[case] mixed: bool,
-    #[case] metadata: bool,
-    #[case] trusted_shared: bool,
-) {
-    use crate::manifest::action::RegionEdit;
-    use crate::request::{RegionEditRequest, WorkerRequest};
-    use crate::sst::file::{FileMeta, LEVEL_SHARED, RegionFileId, SHARED_LEVEL_SLOT};
-    use crate::test_util::flush_region;
-    use std::collections::HashSet;
-    use store_api::region_request::PathType;
+async fn test_copy_region_from_drops_the_row_sequence_proof() {
+    use crate::test_util::{build_rows_for_key, flush_region};
 
-    let mut env = TestEnv::new().await;
+    let mut env = TestEnv::with_prefix("copy-region-row-sequence-proof").await;
     let engine = env
         .create_engine(MitoConfig {
             schedule_compaction_after_edit: false,
             ..Default::default()
         })
         .await;
-    let owner_id = RegionId::new(1, 0);
     let source_id = RegionId::new(1, 1);
     let target_id = RegionId::new(1, 2);
-    let path_type = if metadata {
-        PathType::Metadata
-    } else {
-        PathType::Bare
-    };
-    let mut create = CreateRequestBuilder::new().build();
-    create.path_type = path_type;
-    for id in [owner_id, source_id, target_id] {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let schema = rows_schema(&request);
+    for id in [source_id, target_id] {
         engine
-            .handle_request(id, RegionRequest::Create(create.clone()))
+            .handle_request(id, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
     }
-    for (id, start) in [(owner_id, 0), (source_id, 10)] {
-        if id == source_id && !mixed {
-            continue;
-        }
-        put_rows(
-            &engine,
-            id,
-            Rows {
-                schema: rows_schema(&create),
-                rows: build_rows(start, start + 3),
-            },
-        )
-        .await;
-        flush_region(&engine, id, None).await;
-    }
-    let owner = engine.get_region(owner_id).unwrap();
-    let shared = FileMeta {
-        level: LEVEL_SHARED,
-        ..owner.version().ssts.levels()[0]
-            .files()
-            .next()
-            .unwrap()
-            .meta_ref()
-            .clone()
-    };
-    for id in [owner_id, source_id] {
-        let edit = RegionEdit {
-            files_to_add: vec![shared.clone()],
-            ..Default::default()
-        };
-        if trusted_shared {
-            assert!(shared.dedup_marker_trusted);
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let request = RegionEditRequest::new(id, edit, false, tx).for_copy_region();
-            engine
-                .inner
-                .workers
-                .submit_to_worker(id, WorkerRequest::EditRegion(request))
-                .await
-                .unwrap();
-            rx.await.unwrap().unwrap();
-        } else {
-            engine.edit_region(id, edit).await.unwrap();
-        }
-    }
-    let source = engine
+    put_rows(
+        &engine,
+        source_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("0", 0, 3, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, source_id, None).await;
+    let source_file = engine
         .get_region(source_id)
         .unwrap()
-        .manifest_ctx
-        .manifest()
-        .await;
-    assert_eq!(
-        source.files[&shared.file_id].dedup_marker_trusted,
-        trusted_shared
-    );
-    let target = engine.get_region(target_id).unwrap();
-    let before = target.manifest_ctx.manifest().await;
-    let target_path = |file_id| {
-        crate::sst::location::sst_file_path(
-            target.access_layer.table_dir(),
-            RegionFileId::new(target_id, file_id),
-            path_type,
-        )
-    };
-    let result = engine
-        .copy_region_from(
-            target_id,
-            MitoCopyRegionFromRequest {
-                source_region_id: source_id,
-                parallelism: 1,
-            },
-        )
-        .await;
-    if metadata {
-        assert!(matches!(result, Err(Error::InvalidRequest { .. })));
-        let after = target.manifest_ctx.manifest().await;
-        assert_eq!(before.manifest_version, after.manifest_version);
-        assert_eq!(before.files, after.files);
-        assert_eq!(0, target.version_control.current().last_sequence);
-        for id in source.files.keys() {
-            assert!(
-                !target
-                    .access_layer
-                    .object_store()
-                    .exists(&target_path(*id))
-                    .await
-                    .unwrap()
-            );
-        }
-        return;
-    }
-    let expected_ids = source.files.keys().copied().collect::<HashSet<_>>();
-    assert_eq!(
-        expected_ids,
-        result
-            .unwrap()
-            .copied_file_ids
-            .into_iter()
-            .collect::<HashSet<_>>()
-    );
-    let installed = target.manifest_ctx.manifest().await;
-    assert_eq!(
-        expected_ids,
-        installed.files.keys().copied().collect::<HashSet<_>>()
-    );
-    for file in installed.files.values() {
-        assert_eq!(
-            if file.level == LEVEL_SHARED {
-                owner_id
-            } else {
-                target_id
-            },
-            file.region_id
-        );
-        assert_eq!(
-            file.level != LEVEL_SHARED,
-            target
-                .access_layer
-                .object_store()
-                .exists(&target_path(file.file_id))
-                .await
-                .unwrap()
-        );
-        assert_eq!(Some(1), file.sequence.map(|sequence| sequence.get()));
-        assert_eq!(
-            file.dedup_marker_trusted,
-            file.level != LEVEL_SHARED || trusted_shared
-        );
-    }
-    let sequence = target.version_control.current().last_sequence;
-    let retry = engine
+        .version()
+        .ssts
+        .levels()[0]
+        .files()
+        .next()
+        .expect("the preserving flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(source_file.has_original_row_sequences());
+
+    let copied = engine
         .copy_region_from(
             target_id,
             MitoCopyRegionFromRequest {
@@ -210,46 +87,147 @@ async fn test_copy_shared_reference_contract(
         )
         .await
         .unwrap();
+    assert_eq!(vec![source_file.file_id], copied.copied_file_ids);
+
+    let target = engine.get_region(target_id).unwrap();
+    let installed = target.version();
+    let copy = installed.ssts.levels()[0].files[&source_file.file_id].meta_ref();
+    assert_eq!(target_id, copy.region_id);
+    assert_eq!(None, copy.row_sequence_provenance);
+    assert!(!copy.has_original_row_sequences());
+    let manifest = target.manifest_ctx.manifest().await;
     assert_eq!(
-        expected_ids,
-        retry.copied_file_ids.into_iter().collect::<HashSet<_>>()
+        None,
+        manifest.files[&source_file.file_id].row_sequence_provenance
     );
-    assert_eq!(installed.files, target.manifest_ctx.manifest().await.files);
-    assert_eq!(sequence, target.version_control.current().last_sequence);
-    if trusted_shared {
+}
+
+/// A copy keeps the source's `FileId` but names itself the creator. Re-importing the source's own
+/// `(source, file_id)` metadata is an add-only edit whose slot already holds the copy's
+/// `(target, file_id)` handle: admission looks the slot up, misses on the creator, and drops the
+/// caller's proof, so the slot must end up naming the creator the manifest commits.
+#[tokio::test]
+async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::RegionFileId;
+    use crate::test_util::{build_rows_for_key, flush_region};
+
+    let mut env = TestEnv::with_prefix("copy-region-reimport").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let source_id = RegionId::new(1, 1);
+    let target_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build_with_index();
+    let schema = rows_schema(&request);
+    for id in [source_id, target_id] {
         engine
-            .edit_region(
-                target_id,
-                RegionEdit {
-                    files_to_add: vec![FileMeta {
-                        dedup_marker_trusted: false,
-                        ..installed.files[&shared.file_id].as_ref().clone()
-                    }],
-                    ..Default::default()
-                },
-            )
+            .handle_request(id, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
-        let manifest = target.manifest_ctx.manifest().await;
-        let version = target.version();
-        let handle = &version.ssts.levels()[SHARED_LEVEL_SLOT].files[&shared.file_id];
-        assert!(manifest.files[&shared.file_id].dedup_marker_trusted);
-        assert!(handle.dedup_marker_trusted());
-        assert_eq!(installed.files, manifest.files);
-        assert_eq!(sequence, target.version_control.current().last_sequence);
     }
-    let rows = RecordBatches::try_collect(
-        engine
-            .scan_to_stream(target_id, Default::default())
-            .await
-            .unwrap(),
+    put_rows(
+        &engine,
+        source_id,
+        Rows {
+            schema,
+            rows: build_rows_for_key("0", 0, 3, 0),
+        },
     )
-    .await
-    .unwrap();
+    .await;
+    flush_region(&engine, source_id, None).await;
+    let source_file = engine
+        .get_region(source_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()[0]
+        .files()
+        .next()
+        .expect("the flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(source_file.has_original_row_sequences());
+    // The copy carries the source's index, so the slot refresh for an up-to-date index must not
+    // keep the copied handle.
+    assert!(source_file.exists_index());
+
+    engine
+        .copy_region_from(
+            target_id,
+            MitoCopyRegionFromRequest {
+                source_region_id: source_id,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let target = engine.get_region(target_id).unwrap();
+    let copy = target.version().ssts.levels()[0].files[&source_file.file_id]
+        .meta_ref()
+        .clone();
+    assert_eq!(target_id, copy.region_id);
+    assert_eq!(None, copy.row_sequence_provenance);
+
+    // The admission lookup runs and misses on the creator, so the incoming `(source, file_id)`
+    // replaces the copy's `(target, file_id)` handle.
+    engine
+        .edit_region(
+            target_id,
+            RegionEdit {
+                files_to_add: vec![source_file.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let target = engine.get_region(target_id).unwrap();
+    let version = target.version();
+    for level in version.ssts.levels() {
+        if let Some(handle) = level.files.get(&source_file.file_id) {
+            assert_eq!(
+                RegionFileId::new(source_id, source_file.file_id),
+                handle.file_id(),
+                "the copy's handle must leave its slot instead of staying under another creator"
+            );
+        }
+    }
     assert_eq!(
-        if mixed { 6 } else { 3 },
-        rows.iter().map(|batch| batch.num_rows()).sum::<usize>()
+        source_id,
+        version.ssts.levels()[0].files[&source_file.file_id].region_id()
     );
+    let manifest = target.manifest_ctx.manifest().await;
+    assert_eq!(
+        source_id, manifest.files[&source_file.file_id].region_id,
+        "the re-imported creator is what the manifest commits"
+    );
+
+    // The inverse order is handled the same way: re-installing the copy's own metadata takes the
+    // slot back, so the version never names a creator the manifest does not.
+    engine
+        .edit_region(
+            target_id,
+            RegionEdit {
+                files_to_add: vec![copy.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let target = engine.get_region(target_id).unwrap();
+    assert_eq!(
+        target_id,
+        target.version().ssts.levels()[0].files[&source_file.file_id].region_id()
+    );
+    let manifest = target.manifest_ctx.manifest().await;
+    assert_eq!(target_id, manifest.files[&source_file.file_id].region_id);
 }
 
 #[tokio::test]

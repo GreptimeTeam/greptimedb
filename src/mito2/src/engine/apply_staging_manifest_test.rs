@@ -449,6 +449,118 @@ async fn test_apply_staging_manifest_sequence_domain_with_format(
     }
 }
 
+/// A repartition publishes the source's files by reference, so the holder states the numbering of
+/// the region that allocated it, before and after a reopen.
+#[tokio::test]
+async fn test_apply_staging_manifest_keeps_the_creator_row_sequence_proof() {
+    let mut env = TestEnv::with_prefix("apply-staging-row-sequence-proof").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(source, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        source,
+        Rows {
+            schema,
+            rows: build_rows_for_key("0", 0, 5, 0),
+        },
+    )
+    .await;
+    engine
+        .handle_request(source, RegionRequest::Flush(RegionFlushRequest::default()))
+        .await
+        .unwrap();
+    let source_file = engine.get_region(source).unwrap().version().ssts.levels()[0]
+        .files()
+        .next()
+        .expect("the preserving flush writes one file")
+        .meta_ref()
+        .clone();
+    assert!(source_file.has_original_row_sequences());
+
+    engine
+        .set_region_role_state_gracefully(source, SettableRegionRoleState::StagingLeader)
+        .await
+        .unwrap();
+    let partition_expr = col("field_0").lt(Value::from(100.0)).as_json_str().unwrap();
+    let remapped = engine
+        .remap_manifests(RemapManifestsRequest {
+            validate_only: false,
+            region_id: source,
+            input_regions: vec![source],
+            region_mapping: [(source, vec![target])].into_iter().collect(),
+            new_partition_exprs: [(target, partition_expr.clone())].into_iter().collect(),
+        })
+        .await
+        .unwrap();
+    engine
+        .handle_request(target, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            target,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                    partition_expr.clone(),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            target,
+            RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                partition_expr,
+                central_region_id: source,
+                manifest_path: remapped.manifest_paths[&target].clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let installed = engine.get_region(target).unwrap().version();
+    let imported = installed.ssts.levels()[0].files[&source_file.file_id].meta_ref();
+    assert_eq!(source, imported.region_id);
+    assert_eq!(
+        source_file.row_sequence_provenance, imported.row_sequence_provenance,
+        "the holder references the creator's object, so it states the creator's own proof"
+    );
+    assert!(imported.has_original_row_sequences());
+
+    reopen_region(
+        &engine,
+        target,
+        request.table_dir.clone(),
+        false,
+        request.options.clone(),
+    )
+    .await;
+    let reopened = engine.get_region(target).unwrap();
+    let manifest = reopened.manifest_ctx.manifest().await;
+    assert_eq!(
+        source_file.row_sequence_provenance,
+        manifest.files[&source_file.file_id].row_sequence_provenance,
+        "the proof is persisted, so a reopen states the creator's own proof"
+    );
+    assert!(manifest.files[&source_file.file_id].has_original_row_sequences());
+}
+
 fn current_file_ids(engine: &crate::engine::MitoEngine, region_id: RegionId) -> HashSet<FileId> {
     engine
         .get_region(region_id)

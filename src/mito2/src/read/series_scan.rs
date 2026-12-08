@@ -43,7 +43,7 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
@@ -58,9 +58,10 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
+use crate::compaction::format_panic_reason;
 use crate::error::{
     Error, InvalidRecordBatchSnafu, InvalidSenderSnafu, JoinSnafu, PartitionOutOfRangeSnafu,
-    Result, ScanMultiTimesSnafu, ScanSeriesSnafu, TooManyFilesToReadSnafu,
+    Result, ScanMultiTimesSnafu, ScanSeriesSnafu, TooManyFilesToReadSnafu, UnexpectedSnafu,
 };
 use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
 use crate::read::ScannerMetrics;
@@ -623,7 +624,11 @@ impl SeriesScan {
         let span = tracing::info_span!("SeriesScan::distributor", region_id = %region_id);
         common_runtime::spawn_query(
             async move {
-                distributor.execute().await;
+                // A panic would drop the senders and every partition would end as
+                // if the scan were complete, so report it to the partitions instead.
+                if let Err(e) = catch_distributor_panic(distributor.execute()).await {
+                    distributor.senders.send_error(e).await;
+                }
             }
             .instrument(span),
         );
@@ -703,6 +708,20 @@ impl SeriesScan {
 
         Ok(())
     }
+}
+
+/// Runs the distributor and turns a panic into an error for its partitions.
+async fn catch_distributor_panic(run: impl Future<Output = ()>) -> Result<()> {
+    std::panic::AssertUnwindSafe(run)
+        .catch_unwind()
+        .await
+        .map_err(|payload| {
+            let reason = format!(
+                "Series distributor panicked: {}",
+                format_panic_reason(payload.as_ref())
+            );
+            UnexpectedSnafu { reason }.build()
+        })
 }
 
 fn new_legacy_channel_list(num_partitions: usize) -> (SenderList, LegacyReceiverList) {
@@ -919,24 +938,8 @@ impl RegionScanner for SeriesScan {
 
 impl DisplayAs for SeriesScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "SeriesScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)?;
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-            }
-        }
-        write!(f, ", \"mode\":\"{}\"", self.mode.as_str())?;
-        if matches!(t, DisplayFormatType::Verbose) {
-            self.metrics_list.format_verbose_metrics(f)?;
-        }
-        Ok(())
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, Some(self.mode.as_str()), t, f)
     }
 }
 
@@ -1258,10 +1261,15 @@ impl SenderList {
 
     async fn send_error(&self, error: Error) {
         let error = Arc::new(error);
-        for sender in self.senders.iter().flatten() {
+        // Sends to every partition at once, so a full partition that nobody
+        // reads doesn't hold the error back from the others.
+        futures::future::join_all(self.senders.iter().flatten().map(|sender| {
             let result = Err(error.clone()).context(ScanSeriesSnafu);
-            let _ = sender.send(result).await;
-        }
+            async move {
+                let _ = sender.send(result).await;
+            }
+        }))
+        .await;
     }
 
     fn fetch_add_sender_idx(&mut self) -> usize {
@@ -1447,6 +1455,81 @@ mod tests {
             .expect("the distributor stalled on partitions the consumer was not reading");
         producer.await.unwrap();
         assert_eq!(NUM_BATCHES, received);
+    }
+
+    #[tokio::test]
+    async fn distributor_panic_is_reported_to_every_partition() {
+        let (mut senders, receivers) = new_legacy_channel_list(2);
+        let result = catch_distributor_panic(async {
+            senders
+                .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+                .await
+                .unwrap();
+            panic!("distributor failed");
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("distributor failed"), "{error}");
+        // Partitions are read while the error is sent, as during a query.
+        let report = async move {
+            senders.send_error(error).await;
+        };
+        let read = async {
+            let mut errors = 0;
+            let mut batches = 0;
+            for mut receiver in receivers.into_iter().flatten() {
+                // The partition that already got a batch sees the error after it.
+                let mut last = None;
+                while let Some(item) = receiver.recv().await {
+                    if item.is_ok() {
+                        batches += 1;
+                    }
+                    last = Some(item);
+                }
+                if last.is_some_and(|item| item.is_err()) {
+                    errors += 1;
+                }
+            }
+            (batches, errors)
+        };
+        let ((), (batches, errors)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(report, read)
+            })
+            .await
+            .unwrap();
+        assert_eq!(1, batches);
+        assert_eq!(2, errors);
+    }
+
+    #[tokio::test]
+    async fn distributor_error_reaches_a_partition_while_another_is_full() {
+        let (mut senders, mut receivers) = new_legacy_channel_list(2);
+        // Fills partition 0, which nobody reads in this test.
+        senders
+            .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+            .await
+            .unwrap();
+        let mut partition_1 = receivers[1].take().unwrap();
+        let report = async move {
+            senders
+                .send_error(
+                    UnexpectedSnafu {
+                        reason: "distributor failed",
+                    }
+                    .build(),
+                )
+                .await;
+        };
+        let read = async move { partition_1.recv().await };
+        let report = tokio::spawn(report);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("partition 1 never got the error");
+        assert!(first.is_some_and(|item| item.is_err()));
+        // Partition 0's pending send ends once its receiver is dropped.
+        drop(receivers);
+        report.await.unwrap();
     }
 
     fn new_test_record_batch(
