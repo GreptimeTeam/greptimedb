@@ -333,8 +333,7 @@ impl RegionScanner for UnorderedScan {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.ranges_narrowed |= !request.preserves_ranges(&self.properties.partitions);
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         Ok(())
     }

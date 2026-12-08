@@ -865,8 +865,7 @@ impl RegionScanner for SeriesScan {
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        self.ranges_narrowed |= !request.preserves_ranges(&self.properties.partitions);
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 

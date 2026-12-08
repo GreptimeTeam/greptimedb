@@ -4483,6 +4483,18 @@ async fn test_scanner_time_range_fingerprint() {
         .unwrap();
     assert_eq!(None, fp(&prepared, 0, 10));
 
+    let snapshot = engine
+        .handle_query(
+            region_id,
+            ScanRequest {
+                snapshot_on_scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, fp(&snapshot, 0, 10));
+
     // A late write into the flushed range, then flushed.
     put(5, 6).await;
     assert_eq!(None, fp(&scanner().await, 0, 10));

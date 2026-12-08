@@ -719,11 +719,10 @@ impl RegionScanner for SeqScan {
         if let Some(preparation) = &mut self.narthex_preparation {
             *preparation = Arc::new(crate::read::series_scan::prepared::Preparation::default());
         }
-        if !request.preserves_ranges(&self.properties.partitions) {
+        if !self.properties.prepare(request) {
             self.statistics_split = None;
             self.ranges_narrowed = true;
         }
-        self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 

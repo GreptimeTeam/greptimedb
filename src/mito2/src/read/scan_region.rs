@@ -2289,9 +2289,12 @@ impl StreamContext {
         if !input.extension_ranges.is_empty() {
             return None;
         }
-        // A series row selector picks rows across the whole scan, so a file outside the
-        // range can change the rows selected inside it.
+        // A snapshot bound hides rows of files that keep their source sequences, and two
+        // scans of the same files can bind different bounds. A series row selector picks
+        // rows across the whole scan, so a file outside the range can change the rows
+        // selected inside it.
         if input.sequence_range.is_some()
+            || input.snapshot_sequence.is_some()
             || input.compaction
             || !input.filter_deleted
             || input.series_row_selector.is_some()
@@ -2321,7 +2324,7 @@ impl StreamContext {
             .map(|file| {
                 let meta = file.meta_ref();
                 (
-                    file.file_id().file_id().as_bytes().to_vec(),
+                    file.file_id().file_id(),
                     file.region_id().as_u64(),
                     meta.index_version,
                     meta.sequence.map_or(0, |s| s.get()),
@@ -2345,7 +2348,7 @@ impl StreamContext {
             MergeMode::LastNonNull => 1,
         });
         for (file_id, source_region, index_version, sequence, preserve_row_sequence) in files {
-            bytes.extend_from_slice(&file_id);
+            bytes.extend_from_slice(file_id.as_bytes());
             bytes.extend_from_slice(&source_region.to_le_bytes());
             bytes.extend_from_slice(&index_version.to_le_bytes());
             bytes.extend_from_slice(&sequence.to_le_bytes());

@@ -407,12 +407,13 @@ impl ScannerProperties {
         }
     }
 
-    /// Updates the properties with the given [PrepareRequest].
-    pub fn prepare(&mut self, request: PrepareRequest) {
+    /// Updates the properties with the given [PrepareRequest]. Returns whether the ranges
+    /// after it only reorder or regroup the ranges before it.
+    pub fn prepare(&mut self, request: PrepareRequest) -> bool {
+        let mut preserved = true;
         if let Some(ranges) = request.ranges {
-            if (self.exact_num_rows.is_some() || self.total_rows_is_exact)
-                && !same_partition_ranges(&self.partitions, &ranges)
-            {
+            preserved = same_partition_ranges(&self.partitions, &ranges);
+            if !preserved {
                 self.exact_num_rows = None;
                 self.total_rows_is_exact = false;
             }
@@ -424,6 +425,7 @@ impl ScannerProperties {
         if let Some(target_partitions) = request.target_partitions {
             self.target_partitions = target_partitions;
         }
+        preserved
     }
 
     /// Returns the number of actual partitions.
@@ -511,13 +513,6 @@ pub struct PrepareRequest {
 }
 
 impl PrepareRequest {
-    /// Returns whether this request preserves all ranges of the given layout.
-    pub fn preserves_ranges(&self, current: &[Vec<PartitionRange>]) -> bool {
-        self.ranges
-            .as_ref()
-            .is_none_or(|replacement| same_partition_ranges(current, replacement))
-    }
-
     /// Sets the ranges.
     pub fn with_ranges(mut self, ranges: Vec<Vec<PartitionRange>>) -> Self {
         self.ranges = Some(ranges);
