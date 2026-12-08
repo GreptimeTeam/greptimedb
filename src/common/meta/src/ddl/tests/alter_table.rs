@@ -28,7 +28,7 @@ use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENG
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_procedure::store::poison_store::PoisonStore;
-use common_procedure::{Procedure, ProcedureId, Status};
+use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
@@ -56,7 +56,7 @@ use crate::error::{Error, Result};
 use crate::key::datanode_table::DatanodeTableKey;
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
-use crate::lock_key::RegionLock;
+use crate::lock_key::{RegionLock, TableLock};
 use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
@@ -750,7 +750,7 @@ async fn test_skip_wal_rejects_file_engine_table() {
 }
 
 #[test]
-fn test_skip_wal_holds_region_locks() {
+fn test_skip_wal_locks_table_before_regions() {
     let table_id = 1024;
     let region_ids = vec![RegionId::new(table_id, 2), RegionId::new(table_id, 1)];
     let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
@@ -777,13 +777,19 @@ fn test_skip_wal_holds_region_locks() {
         .unwrap();
 
         let lock_key = procedure.lock_key();
-        for region_id in &region_ids {
-            assert!(
-                lock_key
-                    .keys_to_lock()
-                    .any(|key| key == &RegionLock::Write(*region_id).into())
-            );
-        }
+        let write_locks = lock_key
+            .keys_to_lock()
+            .filter(|key| matches!(key, StringKey::Exclusive(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            write_locks,
+            vec![
+                TableLock::Write(table_id).into(),
+                RegionLock::Write(region_ids[1]).into(),
+                RegionLock::Write(region_ids[0]).into(),
+            ]
+        );
 
         let recovered =
             AlterTableProcedure::from_json(&procedure.dump().unwrap(), context.clone()).unwrap();

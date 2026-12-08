@@ -1057,18 +1057,16 @@ impl MitoRegion {
         let memtables = &version.memtables;
         let memtable_usage = (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
 
-        let sst_usage = version.ssts.owned_sst_usage(self.region_id);
-        let index_usage = version.ssts.owned_index_usage(self.region_id);
+        let sst_stats = version.ssts.statistics(self.region_id);
         let flushed_entry_id = version.flushed_entry_id;
 
         let wal_usage = self.estimated_wal_usage(memtables.decoded_bytes() as u64);
         let manifest_usage = self.manifest_size();
-        let num_rows = version.ssts.owned_num_rows(self.region_id) + version.memtables.num_rows();
-        let num_files = version.ssts.owned_num_files(self.region_id);
+        let num_rows = sst_stats.num_rows + memtables.num_rows();
         let manifest_version = self.stats.manifest_version();
         let file_removed_cnt = self.stats.file_removed_cnt();
 
-        let time_range = match (version.ssts.time_range(), version.memtables.time_range()) {
+        let time_range = match (sst_stats.time_range, memtables.time_range()) {
             (Some((sst_min, sst_max)), Some((mem_min, mem_max))) => {
                 Some((sst_min.min(mem_min), sst_max.max(mem_max)))
             }
@@ -1088,9 +1086,9 @@ impl MitoRegion {
             memtable_size: memtable_usage,
             wal_size: wal_usage,
             manifest_size: manifest_usage,
-            sst_size: sst_usage,
-            sst_num: num_files,
-            index_size: index_usage,
+            sst_size: sst_stats.sst_size,
+            sst_num: sst_stats.num_files,
+            index_size: sst_stats.index_size,
             manifest: RegionManifestInfo::Mito {
                 manifest_version,
                 flushed_entry_id,
