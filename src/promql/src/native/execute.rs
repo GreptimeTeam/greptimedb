@@ -2358,24 +2358,22 @@ const BUFFER_HEADER_BYTES: usize = 64;
 /// An upper bound of the bytes a [`GridSeriesBuilder`] allocates for a result of `fields` float
 /// fields whose positions are a subset of `rows` positions in `runs` runs.
 ///
-/// Keeping `kept` rows in `split` runs costs `2 * kept + 4` entries per growing column plus a span
-/// per run. Dropping a position splits at most one run, so `split <= min(kept, runs + rows - kept)`
+/// Keeping `kept` rows in `split` runs costs `2 * kept + 4` entries per growing column.
+/// An axis with several runs holds a growing span vector, its shared span array, and the
+/// cumulative row counts. Dropping a position splits at most one run, so
+/// `split <= min(kept, runs + rows - kept)`
 /// and the maximum is at one end of that range. Pass `runs = rows` when the result's positions are
 /// not a subset of the input's.
 fn built_workspace_bytes(rows: usize, runs: usize, fields: usize) -> Result<usize> {
     let cost = |kept: usize, split: usize| {
         let capacity = kept.checked_mul(2)?.checked_add(4)?;
-        let indices = capacity.checked_mul(std::mem::size_of::<usize>())?;
         let validity = kept.div_ceil(8).checked_mul(2)?.checked_add(64)?;
         let field = capacity
             .checked_mul(std::mem::size_of::<f64>())?
             .checked_add(validity)?;
         let spans = split
-            .checked_mul(2 * std::mem::size_of::<GridSpan>() + 2 * std::mem::size_of::<usize>())?;
-        fields
-            .checked_mul(field)?
-            .checked_add(indices)?
-            .checked_add(spans)
+            .checked_mul(3 * std::mem::size_of::<GridSpan>() + 2 * std::mem::size_of::<usize>())?;
+        fields.checked_mul(field)?.checked_add(spans)
     };
     let runs = runs.min(rows);
     let fragmented = rows.checked_add(runs).map(|total| total.div_ceil(2));

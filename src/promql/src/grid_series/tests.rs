@@ -125,6 +125,24 @@ fn float_column_skips_missing_rows_and_keeps_grid_order() {
 }
 
 #[test]
+fn grid_builder_coalesces_runs_across_handouts() {
+    let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 8)).unwrap();
+    for (index, value) in [None, Some(1.0), Some(2.0), Some(3.0), None]
+        .into_iter()
+        .enumerate()
+    {
+        builder.push(index, &[value]).unwrap();
+    }
+    let dense = builder.take_buffered(metric(0)).unwrap().unwrap();
+    assert!(matches!(&dense.time, TimeAxis::Grid(range) if range.start() == 1 && range.len() == 3));
+    for (index, value) in [(5, Some(5.0)), (6, None), (7, Some(7.0))] {
+        builder.push(index, &[value]).unwrap();
+    }
+    let sparse = builder.finish(metric(0)).unwrap().unwrap();
+    assert!(sparse.time.positions().map(|(index, _)| index).eq([5, 7]));
+}
+
+#[test]
 fn merge_treats_empty_label_values_as_absent() {
     let schema = grid_schema(1, 2);
     let labels = |host: Option<&str>| {

@@ -26,7 +26,7 @@ use datatypes::series::histogram::{HistogramBatch, HistogramBatchBuilder};
 use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
-use datatypes::series::time::{EvalGrid, GridSpan, TimeAxis};
+use datatypes::series::time::{EvalGrid, GridRange, GridSpan, TimeAxis};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 
@@ -110,8 +110,10 @@ pub struct GridSeriesBuilder {
     grid: Arc<EvalGrid>,
     /// Smallest index the next push may use.
     next: usize,
-    /// Grid index of each retained row, ascending.
-    indices: Vec<usize>,
+    /// Completed runs of retained rows, in ascending order.
+    spans: Vec<GridSpan>,
+    /// The current run. Keeping it inline avoids allocation for a dense result.
+    current_span: Option<GridSpan>,
     /// Empty until the first retained row of a hand-out.
     fields: Vec<FieldBuilder>,
 }
@@ -158,7 +160,8 @@ impl GridSeriesBuilder {
             schema,
             grid,
             next: 0,
-            indices: Vec::new(),
+            spans: Vec::new(),
+            current_span: None,
             fields: Vec::new(),
         })
     }
@@ -168,11 +171,6 @@ impl GridSeriesBuilder {
     /// Call after `begin_series` and before its first push; callers that skip it rely on normal
     /// growth.
     pub(crate) fn reserve_rows(&mut self, rows: usize) -> Result<()> {
-        self.indices
-            .try_reserve_exact(rows.saturating_sub(self.indices.len()))
-            .map_err(|error| {
-                DataFusionError::Execution(format!("cannot reserve grid row indices: {error}"))
-            })?;
         if rows == 0 {
             return Ok(());
         }
@@ -343,13 +341,13 @@ impl GridSeriesBuilder {
         if self.fields.is_empty() {
             self.fields = (0..len).map(|_| FieldBuilder::new(0)).collect();
         }
-        self.indices.push(index);
+        append_grid_position(&mut self.current_span, &mut self.spans, index);
         Ok(true)
     }
 
     /// Whether the next [`Self::finish`] or [`Self::take_buffered`] has rows to return.
     pub fn has_pending(&self) -> bool {
-        !self.indices.is_empty()
+        self.current_span.is_some()
     }
 
     /// Starts the series the following pushes belong to and resets the index cursor.
@@ -361,7 +359,8 @@ impl GridSeriesBuilder {
             "a new series starts with rows of the previous one still pending"
         );
         self.next = 0;
-        self.indices.clear();
+        self.spans.clear();
+        self.current_span = None;
         self.fields.clear();
     }
 
@@ -381,11 +380,20 @@ impl GridSeriesBuilder {
     }
 
     fn collect(&mut self, metric: SeriesLabels) -> Result<Option<Series>> {
-        if self.indices.is_empty() {
+        let Some(current) = self.current_span.take() else {
             return Ok(None);
-        }
+        };
         let fields = std::mem::take(&mut self.fields);
-        let indices = std::mem::take(&mut self.indices);
+        let time = if self.spans.is_empty() {
+            TimeAxis::Grid(
+                GridRange::try_new(Arc::clone(&self.grid), current.start(), current.len())
+                    .map_err(external)?,
+            )
+        } else {
+            self.spans.push(current);
+            TimeAxis::from_grid_spans(Arc::clone(&self.grid), std::mem::take(&mut self.spans))
+                .map_err(external)?
+        };
         let mut samples = Vec::new();
         samples.try_reserve_exact(fields.len()).map_err(|error| {
             DataFusionError::Execution(format!("cannot reserve grid field descriptions: {error}"))
@@ -404,12 +412,22 @@ impl GridSeriesBuilder {
             samples.push(sample);
         }
         let fields = SeriesFields::try_from_vec(samples).map_err(external)?;
-        let run_count = count_runs(&indices);
-        let spans = spans_of(&indices, run_count)?;
-        let time = TimeAxis::from_grid_spans(self.grid.clone(), spans).map_err(external)?;
         Series::try_new(&self.schema, metric, time, fields)
             .map(Some)
             .map_err(external)
+    }
+}
+
+fn append_grid_position(current: &mut Option<GridSpan>, spans: &mut Vec<GridSpan>, index: usize) {
+    match current {
+        Some(span) if span.start() + span.len() == index => {
+            *span = GridSpan::new(span.start(), span.len() + 1);
+        }
+        _ => {
+            if let Some(span) = current.replace(GridSpan::new(index, 1)) {
+                spans.push(span);
+            }
+        }
     }
 }
 
