@@ -21,7 +21,7 @@ use api::v1::region::build_index_request;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_expr::{col, lit};
+use datafusion_expr::{col, ident, lit};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
@@ -820,11 +820,14 @@ fn series_pushdown_preserves_predicate_semantics() {
 async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
     use common_time::{Timestamp, range::TimestampRange};
     use datafusion_common::ScalarValue;
+    use store_api::metadata::RegionMetadataBuilder;
+
+    use crate::read::range_cache::implied_time_range_from_exprs;
 
     let (_env, engine, region) = fixture().await;
     build(&engine, &region).await;
     let metadata = region.version().metadata.clone();
-    let time = col(&metadata.time_index_column().column_schema.name);
+    let time = ident(&metadata.time_index_column().column_schema.name);
     let range_start = Timestamp::new_millisecond(1000);
     let range_end = Timestamp::new_millisecond(3000);
     let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
@@ -835,7 +838,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         .iter()
         .find(|column| column.semantic_type == api::v1::SemanticType::Field)
         .unwrap();
-    let field_filter = col(&field.column_schema.name).gt(lit(0.0f64));
+    let field_filter = ident(&field.column_schema.name).gt(lit(0.0f64));
     for (scan_start, residuals, covered) in [
         (
             range_start,
@@ -869,6 +872,36 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         assert!(!source.raw.predicates.is_empty());
         assert_eq!(source.scan_range_covers_residuals(), covered);
     }
+
+    // `col()` re-parses the name as an unquoted SQL identifier, so a dotted time
+    // index has to be matched by name verbatim.
+    let mut dotted_columns = metadata.column_metadatas.clone();
+    for column in &mut dotted_columns {
+        if column.semantic_type == api::v1::SemanticType::Timestamp {
+            column.column_schema.name = "Tag.X".to_owned();
+        }
+    }
+    let mut builder = RegionMetadataBuilder::new(metadata.region_id);
+    builder
+        .primary_key(metadata.primary_key.clone())
+        .primary_key_encoding(metadata.primary_key_encoding);
+    for column in dotted_columns {
+        builder.push_column_metadata(column);
+    }
+    let dotted_metadata = builder.build().unwrap();
+    let dotted =
+        ident(&dotted_metadata.time_index_column().column_schema.name).gt_eq(timestamp(1000));
+    let time_filters =
+        PredicateGroup::new(&dotted_metadata, std::slice::from_ref(&dotted)).unwrap();
+    assert!(time_filters.time_filters().is_some());
+    assert_eq!(
+        Some(TimestampRange::from_start(Timestamp::new_millisecond(1000))),
+        implied_time_range_from_exprs(
+            &dotted_metadata.time_index_column().column_schema.name,
+            common_time::timestamp::TimeUnit::Millisecond,
+            &[&dotted],
+        )
+    );
     engine.stop().await.unwrap();
 }
 

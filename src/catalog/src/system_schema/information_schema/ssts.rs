@@ -289,7 +289,9 @@ mod tests {
     fn test_inspect_request_keeps_unsafe_filters_on_frontend() {
         use datafusion::arrow::datatypes::{DataType, TimeUnit};
         use datafusion::logical_expr::expr::Cast;
-        use datafusion::logical_expr::{Expr, col, lit};
+        use datafusion::logical_expr::{Expr, col, ident, lit};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{ColumnSchema, Schema};
 
         for (kind, schema) in [
             (
@@ -303,7 +305,7 @@ mod tests {
                 PuffinIndexMetaEntry::schema(),
             ),
         ] {
-            let safe = col(&schema.column_schemas()[0].name).is_not_null();
+            let safe = ident(&schema.column_schemas()[0].name).is_not_null();
             let scan = ScanRequest {
                 projection: Some(vec![0]),
                 filters: vec![safe.clone()],
@@ -340,6 +342,27 @@ mod tests {
                 );
             }
         }
+
+        // `col()` re-parses the name as an unquoted SQL identifier, so only `ident()`
+        // keeps a mixed-case, dotted column name verbatim.
+        let mixed = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "Tag.X",
+            ConcreteDataType::uint64_datatype(),
+            false,
+        )]));
+        let safe = ident("Tag.X").is_not_null();
+        let requested = utils::inspect_request(
+            DatanodeInspectKind::SstStorage,
+            &mixed,
+            ScanRequest {
+                filters: vec![safe.clone()],
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(vec![safe], requested.scan.filters);
+        assert_eq!(Some(1), requested.scan.limit);
     }
 
     #[tokio::test]
