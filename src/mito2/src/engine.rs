@@ -670,6 +670,11 @@ impl MitoEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.inner.workers.stalling_count(region_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
         self.inner
             .workers

@@ -25,14 +25,15 @@ use common_meta::kv_backend::KvBackendRef;
 use object_store::util::join_path;
 use store_api::region_engine::{RegionEngine, RegionRole};
 use store_api::region_request::{
-    RegionDropRequest, RegionFlushReason, RegionFlushRequest, RegionRequest,
+    RegionDropRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest, RegionRequest,
 };
 use store_api::storage::RegionId;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::flush_test::MockRegionHook;
-use crate::engine::listener::{DropListener, FlushCancellationListener};
+use crate::engine::listener::{CountingStallListener, DropListener, FlushCancellationListener};
 use crate::engine::region_hook::RegionHookRef;
 use crate::test_util::{
     CreateRequestBuilder, MockWriteBufferManager, TestEnv, build_rows_for_key, flush_region,
@@ -525,4 +526,147 @@ async fn test_region_hook_on_drop() {
     // directory is physically deleted.
     hook.wait_for_files_removed().await;
     assert_eq!(hook.files_removed_count.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn test_drop_fails_stalled_writes() {
+    common_telemetry::init_default_ut_logging();
+    let mut env = TestEnv::with_prefix("drop-stalled-writes").await;
+    let write_buffer_manager = Arc::new(MockWriteBufferManager::default());
+    let listener = Arc::new(CountingStallListener::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 1,
+                ..Default::default()
+            },
+            Some(write_buffer_manager.clone()),
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+
+    let dropped_region_id = RegionId::new(1, 1);
+    let peer_region_id = RegionId::new(1, 2);
+
+    let dropped_req = CreateRequestBuilder::new().build();
+    let dropped_schema = rows_schema(&dropped_req);
+    engine
+        .handle_request(dropped_region_id, RegionRequest::Create(dropped_req))
+        .await
+        .unwrap();
+
+    let peer_req = CreateRequestBuilder::new().table_dir("peer").build();
+    let peer_schema = rows_schema(&peer_req);
+    engine
+        .handle_request(peer_region_id, RegionRequest::Create(peer_req))
+        .await
+        .unwrap();
+
+    // Seed the peer region so a later manual flush runs and drains its stalled write.
+    put_rows(
+        &engine,
+        peer_region_id,
+        Rows {
+            schema: peer_schema.clone(),
+            rows: build_rows_for_key("p", 0, 1, 0),
+        },
+    )
+    .await;
+
+    assert_eq!(engine.stalling_count(dropped_region_id), 0);
+
+    write_buffer_manager.set_should_stall(true);
+
+    // Await each stall individually so the worker does not batch them into one on_write_stall call.
+    let row_engine = engine.clone();
+    let row_write = tokio::spawn(async move {
+        row_engine
+            .handle_request(
+                dropped_region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    rows: Rows {
+                        schema: dropped_schema,
+                        rows: build_rows_for_key("a", 0, 2, 0),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                    skip_wal: false,
+                }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), listener.wait_for_count(1))
+        .await
+        .expect("row write should stall");
+
+    let bulk_engine = engine.clone();
+    let bulk_write = tokio::spawn(async move {
+        bulk_engine
+            .handle_request(
+                dropped_region_id,
+                RegionRequest::BulkInserts(build_bulk_insert_request(dropped_region_id, 2)),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), listener.wait_for_count(2))
+        .await
+        .expect("bulk write should stall");
+
+    let peer_engine = engine.clone();
+    let peer_write = tokio::spawn(async move {
+        put_rows(
+            &peer_engine,
+            peer_region_id,
+            Rows {
+                schema: peer_schema,
+                rows: build_rows_for_key("p", 1, 2, 1),
+            },
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), listener.wait_for_count(3))
+        .await
+        .expect("peer write should stall");
+
+    assert_eq!(engine.stalling_count(dropped_region_id), 3);
+    assert!(!row_write.is_finished());
+    assert!(!bulk_write.is_finished());
+    assert!(!peer_write.is_finished());
+
+    engine
+        .handle_request(
+            dropped_region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let row_err = tokio::time::timeout(Duration::from_secs(2), row_write)
+        .await
+        .expect("stalled row write should not hang after drop")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(row_err.status_code(), StatusCode::RegionNotFound);
+
+    let bulk_err = tokio::time::timeout(Duration::from_secs(2), bulk_write)
+        .await
+        .expect("stalled bulk write should not hang after drop")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(bulk_err.status_code(), StatusCode::RegionNotFound);
+
+    assert_eq!(engine.stalling_count(dropped_region_id), 1);
+    assert!(!peer_write.is_finished());
+
+    flush_region(&engine, peer_region_id, None).await;
+    tokio::time::timeout(Duration::from_secs(5), peer_write)
+        .await
+        .expect("peer stalled write should complete after peer flush")
+        .unwrap();
+    assert_eq!(engine.stalling_count(dropped_region_id), 0);
 }
