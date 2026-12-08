@@ -22,7 +22,7 @@ use api::v1::SemanticType;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
-use datatypes::data_type::DataType;
+use datatypes::data_type::{ConcreteDataType, DataType};
 use parquet::file::metadata::RowGroupMetaData;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
@@ -110,6 +110,28 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
         datatypes::arrow::compute::cast(&values, &expected_arrow_type).ok()
     }
 
+    /// Returns whether the file's null counts still describe the values after
+    /// the expected-schema cast.
+    ///
+    /// Safe casts preserve NULL, but casts such as string to integer turn
+    /// non-NULL values into NULL when parsing fails. Those casts make the old
+    /// null count unreliable, so pruning must treat the count as unknown.
+    fn null_counts_are_exact(&self, column_id: ColumnId) -> bool {
+        let Some(expected_metadata) = self.expected_metadata.as_ref() else {
+            return true;
+        };
+        let Some(expected_column) = expected_metadata.column_by_id(column_id) else {
+            return false;
+        };
+        let Some(file_column) = self.read_format.metadata().column_by_id(column_id) else {
+            return false;
+        };
+        cast_never_introduces_null(
+            &file_column.column_schema.data_type,
+            &expected_column.column_schema.data_type,
+        )
+    }
+
     /// Returns the default value of all row groups for `column` according to the metadata.
     fn compat_default_value(&self, column: &str) -> Option<ArrayRef> {
         let metadata = self.expected_metadata.as_ref()?;
@@ -168,7 +190,10 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.null_counts(self.row_groups, column_id) {
-            StatValues::Values(values) => Some(values),
+            // File null counts describe the file's values, not the values after
+            // a lossy read-time cast. Keep them only when the cast cannot turn
+            // a non-NULL value into NULL.
+            StatValues::Values(values) => self.null_counts_are_exact(column_id).then_some(values),
             StatValues::NoColumn => self.compat_null_count(&column.name),
             StatValues::NoStats => None,
         }
@@ -185,12 +210,58 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
     }
 }
 
+/// Returns whether casting a non-NULL value from `from` to `to` is guaranteed
+/// to stay non-NULL.
+///
+/// String parsing, integer narrowing, float-to-integer, and timestamp widening
+/// can all produce NULL, so their old null counts must not be used for pruning.
+/// Float narrowing, numeric-to-string, and timestamp narrowing preserve the
+/// input null bitmap (overflow floats become `±inf`, not NULL).
+fn cast_never_introduces_null(from: &ConcreteDataType, to: &ConcreteDataType) -> bool {
+    if from == to || from.is_null() {
+        return true;
+    }
+
+    // All numeric values fit in a float (possibly with rounding/inf), and
+    // numeric formatting preserves the null bitmap.
+    if from.is_numeric() && (to.is_float() || to.is_string()) {
+        return true;
+    }
+
+    // Timestamp narrowing divides the value; widening can overflow i64.
+    if from.is_timestamp() && to.is_timestamp() && !from.is_timestamp_unit_widening_to(to) {
+        return true;
+    }
+
+    let Some((from_signed, from_bits)) = integer_width(from) else {
+        return false;
+    };
+    let Some((to_signed, to_bits)) = integer_width(to) else {
+        return false;
+    };
+    to_bits > from_bits && (to_signed || !from_signed)
+}
+
+fn integer_width(data_type: &ConcreteDataType) -> Option<(bool, u32)> {
+    Some(match data_type {
+        ConcreteDataType::Int8(_) => (true, 8),
+        ConcreteDataType::Int16(_) => (true, 16),
+        ConcreteDataType::Int32(_) => (true, 32),
+        ConcreteDataType::Int64(_) => (true, 64),
+        ConcreteDataType::UInt8(_) => (false, 8),
+        ConcreteDataType::UInt16(_) => (false, 16),
+        ConcreteDataType::UInt32(_) => (false, 32),
+        ConcreteDataType::UInt64(_) => (false, 64),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use datafusion_common::Column;
-    use datatypes::arrow::array::{Array, Int64Array, TimestampMicrosecondArray};
+    use datatypes::arrow::array::{Array, Int64Array, TimestampMicrosecondArray, UInt64Array};
     use datatypes::arrow::datatypes::TimeUnit;
     use datatypes::prelude::ConcreteDataType;
     use parquet::basic::Type as PhysicalType;
@@ -254,6 +325,55 @@ mod tests {
             .unwrap()
     }
 
+    /// Builds one row group whose `field` column carries a raw INT64 null count.
+    /// The fixture's `field_0` is UInt64, which Parquet stores as INT64.
+    fn row_group_with_field_null_count(
+        read_format: &FlatReadFormat,
+        field: &str,
+        null_count: u64,
+    ) -> RowGroupMetaData {
+        let field_idx = read_format.arrow_schema().index_of(field).unwrap();
+        let fields: Vec<Arc<Type>> = read_format
+            .arrow_schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                Arc::new(
+                    Type::primitive_type_builder(field.name(), PhysicalType::INT64)
+                        .build()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()
+                .unwrap(),
+        )));
+        let chunks: Vec<_> = (0..schema_descr.num_columns())
+            .map(|i| {
+                let mut builder = ColumnChunkMetaData::builder(schema_descr.column(i));
+                if i == field_idx {
+                    builder = builder.set_statistics(Statistics::int64(
+                        None,
+                        None,
+                        None,
+                        Some(null_count),
+                        true,
+                    ));
+                }
+                builder.build().unwrap()
+            })
+            .collect();
+        RowGroupMetaData::builder(schema_descr)
+            .set_num_rows(10)
+            .set_total_byte_size(0)
+            .set_column_metadata(chunks)
+            .build()
+            .unwrap()
+    }
+
     /// The same region metadata but with the time index unit widened to
     /// microsecond, as the region looks after a widening alter.
     fn expected_metadata_us(file_metadata: &RegionMetadataRef) -> RegionMetadataRef {
@@ -275,6 +395,67 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_cast_never_introduces_null() {
+        let int8 = ConcreteDataType::int8_datatype();
+        let int16 = ConcreteDataType::int16_datatype();
+        let int32 = ConcreteDataType::int32_datatype();
+        let int64 = ConcreteDataType::int64_datatype();
+        let uint8 = ConcreteDataType::uint8_datatype();
+        let uint64 = ConcreteDataType::uint64_datatype();
+        let float32 = ConcreteDataType::float32_datatype();
+        let float64 = ConcreteDataType::float64_datatype();
+        let string = ConcreteDataType::string_datatype();
+        let ts_ms = ConcreteDataType::timestamp_millisecond_datatype();
+        let ts_us = ConcreteDataType::timestamp_microsecond_datatype();
+
+        assert!(cast_never_introduces_null(&int32, &int64));
+        assert!(cast_never_introduces_null(&uint8, &int16));
+        assert!(cast_never_introduces_null(&int64, &float64));
+        assert!(cast_never_introduces_null(&float32, &float64));
+        assert!(cast_never_introduces_null(&float64, &float32));
+        assert!(cast_never_introduces_null(&int64, &int64));
+        assert!(cast_never_introduces_null(&int64, &string));
+        assert!(cast_never_introduces_null(&ts_us, &ts_ms));
+
+        assert!(!cast_never_introduces_null(&int64, &int32));
+        assert!(!cast_never_introduces_null(&uint64, &int64));
+        assert!(!cast_never_introduces_null(&int8, &uint8));
+        assert!(!cast_never_introduces_null(&string, &int64));
+        assert!(!cast_never_introduces_null(&float64, &int64));
+        assert!(!cast_never_introduces_null(&ts_ms, &ts_us));
+    }
+
+    /// A lossy expected-type cast makes the file's null count unreliable.
+    #[test]
+    fn test_null_counts_ignore_lossy_type_change() {
+        let file_metadata: RegionMetadataRef =
+            Arc::new(sst_region_metadata_with_encoding(PrimaryKeyEncoding::Dense));
+        let read_format = read_format_for(&file_metadata);
+        let row_group = row_group_with_field_null_count(&read_format, "field_0", 0);
+        let column = Column::new_unqualified("field_0");
+        let groups = [&row_group];
+
+        // Same type: the raw Parquet count is exact.
+        let stats =
+            RowGroupPruningStats::new(&groups, &read_format, Some(file_metadata.clone()), false);
+        let nulls = stats.null_counts(&column).unwrap();
+        let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
+        assert_eq!(0, nulls.value(0));
+
+        // UInt64 -> Int64 is a narrowing change: values above i64::MAX read
+        // back as NULL, so the old count cannot prune.
+        let mut expected = (*file_metadata).clone();
+        for column in &mut expected.column_metadatas {
+            if column.column_schema.name == "field_0" {
+                column.column_schema.data_type = ConcreteDataType::int64_datatype();
+            }
+        }
+        let expected = Arc::new(expected);
+        let stats = RowGroupPruningStats::new(&groups, &read_format, Some(expected), false);
+        assert!(stats.null_counts(&column).is_none());
     }
 
     /// Timestamp stats are raw Int64 in the file's unit: when the expected
