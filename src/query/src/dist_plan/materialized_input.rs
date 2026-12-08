@@ -24,35 +24,40 @@ use datafusion_common::{DFSchemaRef, Result};
 use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 
 /// The data slot of a remote join: the receiving end of the local
-/// [`Materialize`](crate::dist_plan::MaterializeLogicalPlan) stage.
+/// [`Materialize`](crate::dist_plan::Materialize) stage.
 ///
 /// It is a leaf of the remote plan, so it carries the schema of the build side and the
 /// batches the frontend sends along with the plan. Before the frontend binds the data the
 /// batch list is empty; the node is then a schema-only slot that must not be executed,
 /// i.e. encoded as an empty table.
+///
+/// The payload is identified by its allocation, not by its content: two slots holding the
+/// same rows are the same slot only when one is a clone of the other. Comparing the batches
+/// themselves would cost a full payload walk per plan comparison, yet treating every slot of
+/// a schema as one node lets equal-plan rewrites merge slots that read different rows
+/// (`A = A` in the expression simplifier, the scalar subquery set of the physical planner).
 #[derive(Debug, Clone)]
 pub struct MaterializedInput {
     schema: DFSchemaRef,
-    /// Executed payload, deliberately outside the plan identity: `Eq`/`Hash`/`PartialOrd`
-    /// look at `schema` only, so the optimizer's per-pass plan hashing never walks it.
-    batches: Vec<RecordBatch>,
+    batches: Arc<Vec<RecordBatch>>,
     row_count: usize,
 }
 
 impl PartialEq for MaterializedInput {
     fn eq(&self, other: &Self) -> bool {
-        self.schema == other.schema
+        self.schema == other.schema && Arc::ptr_eq(&self.batches, &other.batches)
     }
 }
 impl Eq for MaterializedInput {}
 impl Hash for MaterializedInput {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.schema.hash(state);
+        std::ptr::hash(Arc::as_ptr(&self.batches), state);
     }
 }
 impl PartialOrd for MaterializedInput {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (self.schema == other.schema).then_some(Ordering::Equal)
+        (self == other).then_some(Ordering::Equal)
     }
 }
 
@@ -60,6 +65,11 @@ impl MaterializedInput {
     pub const NAME: &'static str = "greptime.materialized_input";
 
     pub fn new(schema: DFSchemaRef, batches: Vec<RecordBatch>) -> Self {
+        Self::with_batches(schema, Arc::new(batches))
+    }
+
+    /// Assigns the payload by reference, so every slot of a bound plan shares one identity.
+    fn with_batches(schema: DFSchemaRef, batches: Arc<Vec<RecordBatch>>) -> Self {
         let row_count = batches.iter().map(RecordBatch::num_rows).sum();
         Self {
             schema,
@@ -87,7 +97,7 @@ impl MaterializedInput {
             if self.batches.is_empty() {
                 writer.write(&RecordBatch::new_empty(schema.clone()))?;
             } else {
-                for batch in &self.batches {
+                for batch in self.batches.iter() {
                     writer.write(batch)?;
                 }
             }
@@ -115,14 +125,15 @@ impl MaterializedInput {
     /// physical layer fills it with the batches the local [`Materialize`](Materialize)
     /// stage produced. Only the node payload changes, so no re-planning happens here.
     pub fn bind_batches(plan: LogicalPlan, batches: Vec<RecordBatch>) -> Result<LogicalPlan> {
-        let bound = plan.transform(|node| {
+        let batches = Arc::new(batches);
+        let bound = plan.transform(move |node| {
             let LogicalPlan::Extension(extension) = &node else {
                 return Ok(Transformed::no(node));
             };
             let Some(slot) = extension.node.as_any().downcast_ref::<MaterializedInput>() else {
                 return Ok(Transformed::no(node));
             };
-            let slot = MaterializedInput::new(slot.schema.clone(), batches.clone());
+            let slot = MaterializedInput::with_batches(slot.schema.clone(), Arc::clone(&batches));
             Ok(Transformed::yes(slot.into_logical_plan()))
         })?;
         Ok(bound.data)
@@ -176,10 +187,23 @@ pub(crate) fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
 mod tests {
     use std::hash::DefaultHasher;
 
-    use arrow::array::{Int64Array, StringArray};
+    use arrow::array::{BooleanArray, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::DFSchema;
-    use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
+    use async_trait::async_trait;
+    use datafusion::catalog::Session;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::functions_aggregate::expr_fn::max;
+    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion::physical_plan::{ExecutionPlan, collect};
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_common::{DFSchema, DataFusionError};
+    use datafusion_expr::expr::BinaryExpr;
+    use datafusion_expr::simplify::SimplifyContext;
+    use datafusion_expr::{Expr, JoinType, LogicalPlanBuilder, Operator, Subquery, col, lit};
+    use datafusion_optimizer::simplify_expressions::{ExprSimplifier, SimplifyExpressions};
 
     use super::*;
 
@@ -251,6 +275,10 @@ mod tests {
         RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
     }
 
+    fn df_schema_of(schema: &Arc<Schema>) -> DFSchemaRef {
+        Arc::new(DFSchema::try_from(schema.as_ref().clone()).unwrap())
+    }
+
     fn hash_of(node: &MaterializedInput) -> u64 {
         let mut hasher = DefaultHasher::new();
         node.hash(&mut hasher);
@@ -258,9 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn two_slots_with_the_same_schema_and_different_batches_are_equal_and_hash_equal() {
+    fn cloned_slots_keep_their_identity_and_independent_slots_do_not() {
         let schema = id_schema();
-        let df_schema = Arc::new(DFSchema::try_from(schema.as_ref().clone()).unwrap());
+        let df_schema = df_schema_of(&schema);
         let one_row = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
         let other_rows = MaterializedInput::new(
             df_schema,
@@ -270,12 +298,13 @@ mod tests {
             ],
         );
 
-        assert_eq!(
-            one_row, other_rows,
-            "the payload is not part of the identity"
-        );
-        assert_eq!(hash_of(&one_row), hash_of(&other_rows));
-        assert_eq!(Some(Ordering::Equal), one_row.partial_cmp(&other_rows));
+        let clone = one_row.clone();
+        assert_eq!(one_row, clone, "a plan clone is the same slot");
+        assert_eq!(hash_of(&one_row), hash_of(&clone));
+        assert_eq!(Some(Ordering::Equal), one_row.partial_cmp(&clone));
+
+        assert_ne!(one_row, other_rows, "the payload is part of the identity");
+        assert_eq!(None, one_row.partial_cmp(&other_rows));
     }
 
     /// Feeds the byte length of everything hashed into its `finish`, so two equal values
@@ -297,7 +326,7 @@ mod tests {
 
     fn plan_hash_bytes(rows: i64) -> u64 {
         let schema = id_schema();
-        let df_schema = Arc::new(DFSchema::try_from(schema.as_ref().clone()).unwrap());
+        let df_schema = df_schema_of(&schema);
         let slot = MaterializedInput::new(
             df_schema,
             vec![id_batch(&schema, (0..rows).collect::<Vec<_>>())],
@@ -318,5 +347,142 @@ mod tests {
     #[test]
     fn plan_hash_does_not_grow_with_the_bound_payload() {
         assert_eq!(plan_hash_bytes(1), plan_hash_bytes(10_000));
+    }
+
+    /// `SELECT max(id)` over the payload of `slot`, as the subquery of a comparison.
+    fn max_of_slot(slot: &MaterializedInput) -> Expr {
+        let plan = LogicalPlanBuilder::from(slot.clone().into_logical_plan())
+            .aggregate(Vec::<Expr>::new(), vec![max(col("id"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        Expr::ScalarSubquery(Subquery {
+            subquery: Arc::new(plan),
+            outer_ref_columns: Default::default(),
+            spans: Default::default(),
+        })
+    }
+
+    fn comparison(left: &MaterializedInput, right: &MaterializedInput) -> Expr {
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(max_of_slot(left)),
+            Operator::Eq,
+            Box::new(max_of_slot(right)),
+        ))
+    }
+
+    fn subquery_count(expr: &Expr) -> usize {
+        let mut count = 0;
+        expr.apply(|node| {
+            if matches!(node, Expr::ScalarSubquery(_)) {
+                count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walking an expression never fails");
+        count
+    }
+
+    fn simplify(expr: Expr) -> Expr {
+        ExprSimplifier::new(SimplifyContext::default())
+            .simplify(expr)
+            .unwrap()
+    }
+
+    /// `(SELECT max(id) FROM slot_a) = (SELECT max(id) FROM slot_b)`: the simplifier folds
+    /// `A = A` into `A IS NOT NULL OR NULL`, which drops the right side of the comparison.
+    #[test]
+    fn the_cse_does_not_fold_a_comparison_of_two_slots() {
+        let schema = id_schema();
+        let df_schema = df_schema_of(&schema);
+        let one = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
+        let two = MaterializedInput::new(df_schema, vec![id_batch(&schema, vec![2])]);
+
+        assert_eq!(
+            2,
+            subquery_count(&simplify(comparison(&one, &two))),
+            "the slots read different rows, so both subqueries must survive"
+        );
+        assert_eq!(
+            1,
+            subquery_count(&simplify(comparison(&one, &one.clone()))),
+            "a cloned slot is the same slot, so `A = A` still folds"
+        );
+    }
+
+    /// Plans a [`MaterializedInput`] as its own batches, as the distributed planner does.
+    struct SlotPlanner;
+
+    #[async_trait]
+    impl ExtensionPlanner for SlotPlanner {
+        async fn plan_extension(
+            &self,
+            _planner: &dyn PhysicalPlanner,
+            node: &dyn datafusion_expr::UserDefinedLogicalNode,
+            _logical_inputs: &[&LogicalPlan],
+            _physical_inputs: &[Arc<dyn ExecutionPlan>],
+            _session: &dyn Session,
+            _planning_ctx: &PhysicalPlanningContext,
+        ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+            let Some(slot) = node.as_any().downcast_ref::<MaterializedInput>() else {
+                return Ok(None);
+            };
+            let schema = slot
+                .batches()
+                .first()
+                .map(|batch| batch.schema())
+                .unwrap_or_else(|| slot.arrow_schema());
+            let source = MemorySourceConfig::try_new(&[slot.batches().to_vec()], schema, None)?;
+            Ok(Some(Arc::new(DataSourceExec::new(Arc::new(source)))))
+        }
+    }
+
+    /// Runs the projection `(SELECT max(id) FROM left) = (SELECT max(id) FROM right)` and
+    /// returns its only value.
+    async fn compared_value(left: &MaterializedInput, right: &MaterializedInput) -> Result<bool> {
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![comparison(left, right).alias("same")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_optimizer_rules(vec![Arc::new(SimplifyExpressions::new())])
+            .build();
+        let optimized = state.optimize(&plan)?;
+        let physical = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SlotPlanner)])
+            .create_physical_plan(&optimized, &state)
+            .await?;
+        let batches = collect(physical, state.task_ctx()).await?;
+        let batch = batches.first().ok_or_else(|| {
+            DataFusionError::Internal(
+                "the placeholder row of the projection is missing".to_string(),
+            )
+        })?;
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| DataFusionError::Internal("the comparison is a boolean".to_string()))?;
+        Ok(column.value(0))
+    }
+
+    /// The same comparison, executed: the physical planner collects the scalar subqueries of a
+    /// plan into an `IndexSet`, so slots of one schema would share one subquery and one value.
+    #[tokio::test]
+    async fn a_comparison_of_two_slots_executes_both_subqueries() {
+        let schema = id_schema();
+        let df_schema = df_schema_of(&schema);
+        let one = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
+        let two = MaterializedInput::new(df_schema, vec![id_batch(&schema, vec![2])]);
+
+        assert!(
+            !compared_value(&one, &two).await.unwrap(),
+            "1 = 2, so the slots must not share one subquery"
+        );
+        assert!(
+            compared_value(&one, &one.clone()).await.unwrap(),
+            "a cloned slot reads the same rows"
+        );
     }
 }
