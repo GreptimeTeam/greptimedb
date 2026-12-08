@@ -897,9 +897,11 @@ mod tests {
                 schema,
                 batch: Some(batch),
                 metrics: RecordBatchMetrics {
-                    region_watermarks: vec![common_recordbatch::adapter::RegionWatermarkEntry {
-                        region_id: 42,
-                        watermark: Some(99),
+                    piece_watermarks: vec![common_recordbatch::adapter::PieceWatermark {
+                        scanned_region: 42,
+                        creator: 42,
+                        partition_expr: None,
+                        seq_h: 99,
                     }],
                     ..Default::default()
                 },
@@ -1255,7 +1257,7 @@ mod tests {
 
         assert!(terminal_metrics.is_ready());
         assert_eq!(
-            terminal_metrics.region_watermark_map(),
+            terminal_metrics.holder_watermark_map(),
             Some(HashMap::from([(42_u64, 99_u64)]))
         );
     }
@@ -1283,7 +1285,7 @@ mod tests {
         assert!(matches!(peer_desc, Some(PeerDesc::Standalone)));
 
         assert!(result.metrics.is_ready());
-        assert!(result.region_watermark_map().is_none());
+        assert!(result.holder_watermark_map().is_none());
     }
 
     #[tokio::test]
@@ -1309,7 +1311,7 @@ mod tests {
         assert!(matches!(peer_desc, Some(PeerDesc::Standalone)));
 
         assert!(result.metrics.is_ready());
-        assert_eq!(result.region_watermark_map(), None);
+        assert_eq!(result.holder_watermark_map(), None);
     }
 
     #[tokio::test]

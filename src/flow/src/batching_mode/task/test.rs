@@ -30,7 +30,7 @@ use common_error::status_code::StatusCode;
 use common_meta::ddl::create_flow::FLOW_MAX_MEMORY_OPTION_KEY;
 use common_query::Output;
 use common_recordbatch::RecordBatch;
-use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
+use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
 use common_time::{TimeToLive, Timestamp};
 use datatypes::data_type::ConcreteDataType as CDT;
 use datatypes::schema::{ColumnSchema, Schema};
@@ -41,8 +41,8 @@ use pretty_assertions::assert_eq;
 use prost::Message;
 use query::options::{
     FLOW_ID, FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE,
-    FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY, FLOW_MAX_MEMORY_BYTES, FLOW_SCHEDULED_TIME_MILLIS,
-    FLOW_SINK_TABLE_ID, QueryOptions,
+    FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY, FLOW_MAX_MEMORY_BYTES, FLOW_READ_ROW_SEQUENCE,
+    FLOW_SCHEDULED_TIME_MILLIS, FLOW_SINK_TABLE_ID, QueryOptions,
 };
 use session::context::QueryContext;
 use snafu::ResultExt;
@@ -179,6 +179,40 @@ impl crate::BatchingExecution for PlanRecordingExecution {
         self.plans.lock().unwrap().push(plan.clone());
         Ok(plan)
     }
+}
+
+#[tokio::test]
+async fn test_sequence_range_producer_keeps_memtable_only_for_non_mito_source() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "file", true).await;
+    let task = parts.task;
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1024_u64, 10_u64)]));
+
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+
+    assert_eq!(
+        extensions,
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_SINK_TABLE_ID, "1".to_string()),
+            (
+                FLOW_INCREMENTAL_MODE,
+                FLOW_INCREMENTAL_MODE_MEMTABLE_ONLY.to_string(),
+            ),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                serde_json::json!({"1024": 10}).to_string(),
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1514,11 +1548,15 @@ fn recovery_stream_output(
         schema: recovery_timestamp_schema(),
         batches,
         metrics: watermarks.map(|watermarks| RecordBatchMetrics {
-            region_watermarks: watermarks
+            piece_watermarks: watermarks
                 .into_iter()
-                .map(|(region_id, watermark)| RegionWatermarkEntry {
-                    region_id,
-                    watermark,
+                .filter_map(|(region_id, watermark)| {
+                    Some(PieceWatermark {
+                        scanned_region: region_id,
+                        creator: region_id,
+                        partition_expr: None,
+                        seq_h: watermark?,
+                    })
                 })
                 .collect(),
             ..Default::default()
@@ -1949,18 +1987,52 @@ fn test_scheduled_loop_arithmetic_near_i64_boundary() {
     assert!(sleep_delta_secs(100, 200).is_err());
 }
 
-fn output_with_region_watermarks(
-    watermarks: impl IntoIterator<Item = (u64, Option<u64>)>,
+/// One round's terminal metrics as a frontend that states its plan sends them: the regions the
+/// plan asked for a scan of, and what each region that reported delivered of its own numbering.
+fn output_with_plan_regions(
+    plan_regions: Vec<u64>,
+    watermarks: impl IntoIterator<Item = (u64, u64)>,
 ) -> OutputWithMetrics {
     let result = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
     result.metrics.update(Some(RecordBatchMetrics {
-        region_watermarks: watermarks
+        piece_watermarks: watermarks
             .into_iter()
-            .map(|(region_id, watermark)| RegionWatermarkEntry {
-                region_id,
-                watermark,
+            .map(|(region_id, seq_h)| PieceWatermark {
+                scanned_region: region_id,
+                creator: region_id,
+                partition_expr: None,
+                seq_h,
             })
             .collect(),
+        scanned_regions: Some(plan_regions),
+        ..Default::default()
+    }));
+    result.metrics.mark_ready();
+    result
+}
+
+/// One round's terminal metrics over the regions `watermarks` names, as a frontend that states
+/// only region-keyed reports sends them: the regions listed are the ones the round was over, and a
+/// region whose watermark is `None` stated nothing — it has no entry at all, so no number stands in
+/// for the delivery it never proved.
+fn output_with_region_watermarks(
+    watermarks: impl IntoIterator<Item = (u64, Option<u64>)>,
+) -> OutputWithMetrics {
+    let watermarks = watermarks.into_iter().collect::<Vec<_>>();
+    let result = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
+    result.metrics.update(Some(RecordBatchMetrics {
+        piece_watermarks: watermarks
+            .iter()
+            .filter_map(|(region_id, watermark)| {
+                Some(PieceWatermark {
+                    scanned_region: *region_id,
+                    creator: *region_id,
+                    partition_expr: None,
+                    seq_h: (*watermark)?,
+                })
+            })
+            .collect(),
+        scanned_regions: Some(watermarks.iter().map(|(region_id, _)| *region_id).collect()),
         ..Default::default()
     }));
     result.metrics.mark_ready();
@@ -2158,7 +2230,7 @@ async fn test_capture_recovery_windows_terminal_proof_cases_leave_state_unchange
             succeeds: false,
         },
         Case {
-            name: "unknown_none_watermark",
+            name: "unstated_region_watermark",
             lower: BTreeMap::from([(1, 10), (2, 20)]),
             watermarks: Some(vec![(1, Some(10)), (2, None)]),
             succeeds: false,
@@ -2366,6 +2438,97 @@ fn test_apply_query_result_to_state_advances_full_snapshot_to_incremental() {
     );
 }
 
+/// The round this check exists for: the plan read regions 1 and 2, region 1 reported its own
+/// delivery up to 10, and region 2 reported nothing at all because its datanode answers in the
+/// pre-upgrade shape. The plan's region set is what keeps region 2 visible, so the round falls
+/// back to a full snapshot instead of advancing a checkpoint past a region it never heard from.
+#[test]
+fn test_apply_query_result_to_state_refuses_a_planned_region_that_reported_nothing() {
+    let query_ctx = QueryContext::arc();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let mut state = TaskState::new(query_ctx, rx);
+    let result = output_with_plan_regions(vec![1, 2], [(1_u64, 10_u64)]);
+
+    let decision = BatchingTask::apply_query_result_to_state(
+        &mut state,
+        &result,
+        std::time::Duration::from_millis(1),
+        &QueryCoverage::UnfilteredFull,
+    );
+
+    assert_eq!(
+        decision,
+        FlowCheckpointDecision::FallbackToFullSnapshot {
+            previous_mode: CheckpointMode::FullSnapshot,
+            reason: FlowQueryFallbackReason::IncompleteRegionWatermark,
+        }
+    );
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
+    assert!(state.checkpoints().is_empty());
+}
+
+/// The same round in incremental mode: the region that reported is not older than its stored
+/// checkpoint, yet the region that never reported keeps the advance from happening.
+#[test]
+fn test_apply_query_result_to_state_refuses_a_planned_region_that_reported_nothing_incrementally() {
+    let query_ctx = QueryContext::arc();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let mut state = TaskState::new(query_ctx, rx);
+    state.advance_checkpoints(HashMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]));
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+    let result = output_with_plan_regions(vec![1, 2], [(1_u64, 11_u64)]);
+
+    let decision = BatchingTask::apply_query_result_to_state(
+        &mut state,
+        &result,
+        std::time::Duration::from_millis(1),
+        &QueryCoverage::IncrementalDelta,
+    );
+
+    assert_eq!(
+        decision,
+        FlowCheckpointDecision::FallbackToFullSnapshot {
+            previous_mode: CheckpointMode::Incremental,
+            reason: FlowQueryFallbackReason::IncompleteRegionWatermark,
+        }
+    );
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::FullSnapshot);
+    assert_eq!(
+        state.checkpoints(),
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)]),
+        "an incomplete round advances no checkpoint"
+    );
+}
+
+/// Every region the plan read reported, so the round is complete and does advance.
+#[test]
+fn test_apply_query_result_to_state_advances_when_every_planned_region_reports() {
+    let query_ctx = QueryContext::arc();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let mut state = TaskState::new(query_ctx, rx);
+    let result = output_with_plan_regions(vec![1, 2], [(1_u64, 10_u64), (2_u64, 20_u64)]);
+
+    let decision = BatchingTask::apply_query_result_to_state(
+        &mut state,
+        &result,
+        std::time::Duration::from_millis(1),
+        &QueryCoverage::UnfilteredFull,
+    );
+
+    assert_eq!(
+        decision,
+        FlowCheckpointDecision::AdvancedFromFullSnapshot {
+            participating_regions: 2,
+            watermarks: 2,
+        }
+    );
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+    assert_eq!(
+        state.checkpoints(),
+        &BTreeMap::from([(1_u64, 10_u64), (2_u64, 20_u64)])
+    );
+}
+
 #[test]
 fn test_apply_query_result_to_state_stays_full_snapshot_when_incremental_disabled() {
     let query_ctx = QueryContext::arc();
@@ -2405,6 +2568,8 @@ fn test_apply_query_result_to_state_rejects_unproved_watermark() {
     let query_ctx = QueryContext::arc();
     let (_tx, rx) = tokio::sync::oneshot::channel();
     let mut state = TaskState::new(query_ctx, rx);
+    // Region 2 is one the round was over and states no watermark of its own: it delivered nothing
+    // it could prove, so no checkpoint may advance past what it left unproved.
     let result = output_with_region_watermarks([(1_u64, Some(10_u64)), (2_u64, None)]);
 
     let decision = BatchingTask::apply_query_result_to_state(
@@ -3155,8 +3320,138 @@ async fn test_sequence_range_producer_emits_capable_source_extensions() {
     );
 }
 
+/// States fixed piece watermarks for the next delta.
+struct PieceWatermarkExecution {
+    watermarks: Vec<PieceWatermark>,
+}
+
+#[async_trait::async_trait]
+impl crate::BatchingExecution for PieceWatermarkExecution {
+    async fn execute_once(
+        self: Arc<Self>,
+        _guard: BatchingExecutionGuard,
+        _task: &BatchingTask,
+        _engine: &QueryEngineRef,
+        _frontend: &Arc<FrontendClient>,
+        _max_window_cnt: Option<usize>,
+    ) -> ExecuteOnceOutcome {
+        ExecuteOnceOutcome {
+            new_query: None,
+            result: Ok(None),
+        }
+    }
+
+    fn piece_watermarks(&self, _task: &BatchingTask) -> Option<Vec<PieceWatermark>> {
+        Some(self.watermarks.clone())
+    }
+}
+
+fn piece(holder: u64, creator: u64, partition_expr: Option<&str>, seq_h: u64) -> PieceWatermark {
+    PieceWatermark {
+        scanned_region: holder,
+        creator,
+        partition_expr: partition_expr.map(str::to_string),
+        seq_h,
+    }
+}
+
+/// The pieces the execution reports are dispatched per holder: each entry names the region whose
+/// numbers it bounds, so one holder's own numbering and the numbering of every region whose file
+/// it adopted are read side by side, and two holders holding copies of one creator's rows keep
+/// their own cursors instead of one folded figure that would skip the rows only the lagging one
+/// still owes.
 #[tokio::test]
-async fn test_sequence_range_producer_keeps_memtable_only_for_non_mito_source() {
+async fn test_sequence_range_producer_emits_the_pieces_the_execution_states() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let low = "k0 >= 0 AND k0 < 50";
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![
+                piece(1024, 1024, None, 10),
+                // One piece of creator 512 held by two holders: each reads its own copy from the
+                // boundary it proved, so the two cursors are dispatched side by side.
+                piece(1024, 512, Some(low), 7),
+                piece(2048, 512, Some(low), 9),
+            ],
+        })));
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1024_u64, 10_u64), (2048_u64, 20_u64)]));
+
+    let extensions = task.build_flow_query_extensions(true, true).await.unwrap();
+
+    assert_eq!(
+        extensions,
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_SINK_TABLE_ID, "1".to_string()),
+            (FLOW_INCREMENTAL_MODE, "sequence_range".to_string()),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                format!(
+                    r#"{{"1024":{{"version":3,"pieces":[{{"creator":1024,"expr":null,"seq":10}},{{"creator":512,"expr":{},"seq":7}}]}},"2048":{{"version":3,"pieces":[{{"creator":512,"expr":{},"seq":9}},{{"creator":2048,"expr":null,"seq":20}}]}}}}"#,
+                    serde_json::to_string(low).unwrap(),
+                    serde_json::to_string(low).unwrap()
+                ),
+            ),
+        ]
+    );
+}
+
+/// One holder stating two boundaries for the same piece of the same creator is a disagreement
+/// about one range with nothing to fold it by: the greater would skip the rows only the other
+/// statement proves unconsumed, and the lesser would replay rows already delivered. The round is
+/// refused instead of dispatched with either.
+#[tokio::test]
+async fn test_sequence_range_producer_refuses_a_divergent_piece_of_one_holder() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let low = "k0 >= 0 AND k0 < 50";
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![
+                piece(1024, 512, Some(low), 7),
+                piece(1024, 512, Some(low), 9),
+            ],
+        })));
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1024_u64, 10_u64)]));
+
+    let err = task
+        .build_flow_query_extensions(true, true)
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("two different cursors"),
+        "the round names the disagreement: {message}"
+    );
+    assert!(message.contains("512"), "and the piece: {message}");
+}
+
+/// A source read without physical row sequences cannot compare a row against the piece its
+/// creator numbered, so the round keeps its region-keyed cursors whatever the execution reports.
+#[tokio::test]
+async fn test_memtable_only_producer_keeps_region_cursors_despite_piece_watermarks() {
     let parts = new_test_task_engine_and_plan_with_query_and_opts(
         "SELECT number, ts FROM numbers_with_ts",
         "numbers_with_ts",
@@ -3164,7 +3459,11 @@ async fn test_sequence_range_producer_keeps_memtable_only_for_non_mito_source() 
     )
     .await;
     configure_source_capability(&parts.query_engine, "file", true).await;
-    let task = parts.task;
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![piece(1024, 1024, None, 10)],
+        })));
     task.state
         .write()
         .unwrap()
@@ -4793,6 +5092,50 @@ async fn test_fenced_incremental_delta_unsafe_plan_skips_without_full_fallback()
     assert!(state.is_incremental_disabled());
 }
 
+/// The default execution wrapper rejects a fenced incremental delta before the
+/// raw executor runs, so it can neither dispatch a query nor touch checkpoints.
+#[tokio::test]
+async fn test_fenced_incremental_delta_default_wrapper_rejects_before_dispatch() {
+    let TestTaskParts {
+        task,
+        query_engine,
+        plan,
+        ..
+    } = new_fenced_incremental_test_task().await;
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+
+    let recorded = Arc::new(FencedIncrementalHandler::default());
+    let (frontend, _handler) = fenced_incremental_frontend(&recorded);
+    let result = task
+        .execute_logical_plan_unlocked(
+            &query_engine,
+            &frontend,
+            &plan,
+            &DirtyRestore::Unscoped(dirty_marker()),
+            &QueryCoverage::FencedIncrementalDelta {
+                high: BTreeMap::from([(1_u64, 20_u64)]),
+            },
+        )
+        .await;
+    let err = match result {
+        Ok(_) => panic!("the default wrapper must reject a fenced incremental delta"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+    assert!(err.to_string().contains("raw-only"), "{err}");
+    assert_eq!(
+        recorded.calls.load(Ordering::SeqCst),
+        0,
+        "the default wrapper must reject before dispatch"
+    );
+    let state = task.state.read().unwrap();
+    assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 10_u64)]));
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+}
+
 /// A dispatched frontend error is returned to the caller without touching
 /// checkpoints.
 #[tokio::test]
@@ -4837,10 +5180,422 @@ async fn test_fenced_incremental_delta_frontend_error_leaves_checkpoints_unchang
     assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
 }
 
-/// The default execution wrapper rejects a fenced incremental delta before the
-/// raw executor runs, so it can neither dispatch a query nor touch checkpoints.
+/// Records the request of a piece-fenced round: the extensions it carries and
+/// the snapshots it states.
+#[derive(Default)]
+struct PieceFencedHandler {
+    calls: std::sync::atomic::AtomicUsize,
+    mode: std::sync::Mutex<Option<String>>,
+    read_row_sequence: std::sync::Mutex<Option<String>>,
+    after_seqs: std::sync::Mutex<Option<String>>,
+    snapshots: std::sync::Mutex<Option<HashMap<u64, u64>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for PieceFencedHandler {
+    async fn do_query(
+        &self,
+        query: api::v1::greptime_request::Request,
+        ctx: QueryContextRef,
+    ) -> std::result::Result<Output, BoxedError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.mode.lock().unwrap() = ctx.extension(FLOW_INCREMENTAL_MODE).map(str::to_string);
+        *self.read_row_sequence.lock().unwrap() =
+            ctx.extension(FLOW_READ_ROW_SEQUENCE).map(str::to_string);
+        *self.after_seqs.lock().unwrap() = ctx
+            .extension(FLOW_INCREMENTAL_AFTER_SEQS)
+            .map(str::to_string);
+        *self.snapshots.lock().unwrap() = Some(ctx.snapshots());
+        let api::v1::greptime_request::Request::Query(request) = query else {
+            panic!("a piece-fenced round must issue a query request");
+        };
+        assert!(
+            matches!(
+                request.query,
+                Some(api::v1::query_request::Query::InsertIntoPlan(_))
+            ),
+            "the rewritten delta-sink merge must dispatch as an insert plan"
+        );
+        Ok(Output::new_with_affected_rows(0))
+    }
+}
+
+fn piece_fenced_frontend(
+    recorded: &Arc<PieceFencedHandler>,
+) -> (
+    Arc<FrontendClient>,
+    Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError>,
+) {
+    let handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        recorded.clone();
+    let frontend = Arc::new(FrontendClient::from_grpc_handler(
+        Arc::downgrade(&handler),
+        QueryOptions::default(),
+    ));
+    (frontend, handler)
+}
+
+fn fenced_piece(
+    holder: u64,
+    creator: u64,
+    partition_expr: Option<&str>,
+    after: u64,
+    until: u64,
+) -> FencedPiece {
+    FencedPiece {
+        scanned_region: holder,
+        creator,
+        partition_expr: partition_expr.map(str::to_string),
+        after,
+        until,
+    }
+}
+
+/// A fenced round dispatches the rewritten delta-sink merge under the exact sequence-range mode
+/// and the pieces it froze; it states no holder snapshot and never advances the task's
+/// checkpoints, and a round whose holders reported nothing is returned as a failure rather than a
+/// success.
 #[tokio::test]
-async fn test_fenced_incremental_delta_default_wrapper_rejects_before_dispatch() {
+async fn test_piece_fenced_round_dispatches_its_manifest_and_proves_nothing_alone() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let plan_info =
+        seed_fenced_incremental_plan(&task, &query_engine, HashMap::from([(1_u64, 10_u64)])).await;
+    let task = task.with_execution(Some(Arc::new(PlanRecordingExecution::default())));
+    let recorded = Arc::new(PieceFencedHandler::default());
+    let (frontend, _handler) = piece_fenced_frontend(&recorded);
+    let pieces = vec![
+        fenced_piece(1, 1, None, 4, 7),
+        fenced_piece(2, 2, None, 0, 5),
+    ];
+
+    let raw = task
+        .execute_plan_unlocked(
+            &query_engine,
+            &frontend,
+            &plan_info.plan,
+            &plan_info.dirty_restore,
+            &QueryCoverage::PieceFencedIncrementalDelta {
+                pieces: pieces.clone(),
+            },
+        )
+        .await
+        .expect("the raw executor must return the dispatched result");
+
+    assert_eq!(recorded.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        recorded.mode.lock().unwrap().as_deref(),
+        Some(FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE)
+    );
+    assert_eq!(
+        recorded.read_row_sequence.lock().unwrap().as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        recorded.snapshots.lock().unwrap().clone(),
+        Some(HashMap::new()),
+        "a piece-fenced round states no holder snapshot: its fence is the pieces themselves"
+    );
+    let after_seqs: serde_json::Value =
+        serde_json::from_str(recorded.after_seqs.lock().unwrap().as_deref().unwrap()).unwrap();
+    assert_eq!(
+        after_seqs,
+        serde_json::json!({
+            "1": {"version": 3, "pieces": [{"creator": 1, "expr": null, "seq": 4, "until": 7}]},
+            "2": {"version": 3, "pieces": [{"creator": 2, "expr": null, "seq": 0, "until": 5}]},
+        }),
+        "every fenced piece is stated under the holder that reads it, with its own bounds"
+    );
+
+    let (result, _) = raw.expect("a valid manifest must be dispatched");
+    let err = result.expect_err("a round whose pieces reported nothing is not a success");
+    assert!(
+        err.to_string()
+            .contains("did not read every piece it fenced"),
+        "the round must state the pieces it could not account for: {err}"
+    );
+
+    let state = task.state.read().unwrap();
+    assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 10_u64)]));
+    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
+}
+
+/// The manifest a round states files each piece under the holder that reads it, with the range
+/// fenced for it. Two holders of one piece each state their own entry, and an empty piece keeps
+/// `until == after` instead of becoming an open scan.
+#[tokio::test]
+async fn test_piece_fenced_extensions_state_each_holders_pieces() {
+    let TestTaskParts { task, .. } = new_fenced_incremental_test_task().await;
+    let pieces = vec![
+        fenced_piece(1, 9, Some("lo"), 10, 20),
+        fenced_piece(2, 9, Some("lo"), 10, 20),
+        fenced_piece(1, 9, Some("hi"), 20, 45),
+        fenced_piece(3, 8, None, 7, 7),
+    ];
+
+    let extensions = task
+        .build_piece_fenced_extensions(&pieces)
+        .await
+        .unwrap()
+        .expect("a fenced manifest with a capable source must be built");
+
+    let by_key = extensions
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        by_key.get(FLOW_INCREMENTAL_MODE).copied(),
+        Some(FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE)
+    );
+    assert_eq!(by_key.get(FLOW_READ_ROW_SEQUENCE).copied(), Some("true"));
+    assert!(by_key.contains_key(FLOW_INCREMENTAL_AFTER_SEQS));
+    let after_seqs: serde_json::Value =
+        serde_json::from_str(by_key[FLOW_INCREMENTAL_AFTER_SEQS]).unwrap();
+    assert_eq!(
+        after_seqs["1"]["pieces"],
+        serde_json::json!([
+            {"creator": 9, "expr": "lo", "seq": 10, "until": 20},
+            {"creator": 9, "expr": "hi", "seq": 20, "until": 45},
+        ]),
+        "the first holder states the two pieces of creator 9 it is fenced to, once each"
+    );
+    assert_eq!(
+        after_seqs["2"]["pieces"],
+        serde_json::json!([{"creator": 9, "expr": "lo", "seq": 10, "until": 20}]),
+        "the second holder states its own copy of the piece, under its own entry"
+    );
+    assert_eq!(
+        after_seqs["3"]["pieces"],
+        serde_json::json!([{"creator": 8, "expr": null, "seq": 7, "until": 7}]),
+        "an empty piece keeps its empty range"
+    );
+}
+
+/// A piece stated with two different ranges, and a whole-domain piece beside a finer one of the
+/// same creator, cannot be read without dropping rows: both are refused before dispatch.
+#[tokio::test]
+async fn test_piece_fenced_extensions_refuse_conflicting_manifests() {
+    let TestTaskParts { task, .. } = new_fenced_incremental_test_task().await;
+
+    let different_ranges = vec![
+        fenced_piece(1, 9, Some("lo"), 10, 20),
+        fenced_piece(2, 9, Some("lo"), 10, 25),
+    ];
+    let err = task
+        .build_piece_fenced_extensions(&different_ranges)
+        .await
+        .expect_err("two ranges of one piece must be refused");
+    assert!(err.to_string().contains("two different ranges"), "{err}");
+
+    let whole_and_fine = vec![
+        fenced_piece(1, 9, None, 0, 20),
+        fenced_piece(2, 9, Some("lo"), 10, 20),
+    ];
+    let err = task
+        .build_piece_fenced_extensions(&whole_and_fine)
+        .await
+        .expect_err("a whole-domain piece beside a finer one must be refused");
+    assert!(err.to_string().contains("whole domain"), "{err}");
+
+    assert!(
+        task.build_piece_fenced_extensions(&[])
+            .await
+            .unwrap()
+            .is_none(),
+        "an empty manifest states nothing to read"
+    );
+}
+
+/// A fenced round states its own pieces only: neither the checkpoints nor the previous round's
+/// reported deliveries add a piece to it, and no region-level cursor replaces them.
+#[tokio::test]
+async fn test_piece_fenced_extensions_never_supplement_from_watermarks_or_checkpoints() {
+    struct ReportedExecution(Vec<PieceWatermark>);
+
+    #[async_trait::async_trait]
+    impl crate::BatchingExecution for ReportedExecution {
+        async fn execute_once(
+            self: Arc<Self>,
+            _guard: BatchingExecutionGuard,
+            _task: &BatchingTask,
+            _engine: &QueryEngineRef,
+            _frontend: &Arc<FrontendClient>,
+            _max_window_cnt: Option<usize>,
+        ) -> ExecuteOnceOutcome {
+            ExecuteOnceOutcome {
+                new_query: None,
+                result: Ok(None),
+            }
+        }
+
+        fn piece_watermarks(&self, _task: &BatchingTask) -> Option<Vec<PieceWatermark>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let TestTaskParts { task, .. } = new_fenced_incremental_test_task().await;
+    let execution = Arc::new(ReportedExecution(vec![piece(1, 7, None, 99)]));
+    let task = task.with_execution(Some(execution));
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(7_u64, 99_u64)]));
+
+    let pieces = vec![fenced_piece(1, 3, None, 1, 2)];
+    let extensions = task
+        .build_piece_fenced_extensions(&pieces)
+        .await
+        .unwrap()
+        .expect("a capable source must build the fence");
+    let by_key = extensions
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect::<HashMap<_, _>>();
+    let after_seqs: serde_json::Value =
+        serde_json::from_str(by_key[FLOW_INCREMENTAL_AFTER_SEQS]).unwrap();
+    assert_eq!(
+        after_seqs,
+        serde_json::json!({"1": {"version": 3, "pieces": [{"creator": 3, "expr": null, "seq": 1, "until": 2}]}}),
+        "only the fenced piece is stated, under the holder that reads it, with its own bounds"
+    );
+    assert!(
+        !by_key[FLOW_INCREMENTAL_AFTER_SEQS].contains("99"),
+        "a checkpoint of another region must not reach the fenced payload"
+    );
+}
+
+/// A fenced round is a success only when every piece it fenced is reported read to the very bound
+/// it was fenced with, and its terminal metrics are final. What a piece returned does not decide
+/// it: a piece that found no row still states its bound, while a piece reported at another
+/// boundary, under another expression, or by nobody leaves the round unproved however far another
+/// piece went.
+#[tokio::test]
+async fn test_piece_fenced_round_needs_every_piece_at_its_own_bound() {
+    fn ready(pieces: Vec<PieceWatermark>) -> OutputWithMetrics {
+        let output = OutputWithMetrics::from_output(Output::new_with_affected_rows(0));
+        output.metrics.update(Some(RecordBatchMetrics {
+            piece_watermarks: pieces,
+            ..Default::default()
+        }));
+        output.metrics.mark_ready();
+        output
+    }
+    // One piece of the holder's own numbering and one empty piece of a foreign creator.
+    let pieces = vec![
+        fenced_piece(1, 1, None, 1, 4),
+        fenced_piece(2, 2, Some("piece"), 0, 0),
+    ];
+
+    assert_eq!(
+        BatchingTask::piece_round_failure(
+            &ready(vec![piece(1, 1, None, 4), piece(2, 2, Some("piece"), 0)]),
+            &pieces
+        ),
+        None,
+        "a round that read every fenced piece to its bound is complete, even though the empty \
+         piece returned no row"
+    );
+
+    let unproved =
+        |reason: Option<String>| reason.expect("a round that did not prove its fence must fail");
+    let missing = unproved(BatchingTask::piece_round_failure(
+        &ready(vec![piece(1, 1, None, 4)]),
+        &pieces,
+    ));
+    assert!(missing.contains("fenced with"), "{missing}");
+    assert!(missing.contains("scanned_region: 2"), "{missing}");
+
+    // A piece of the holder's own numbering that took part says nothing about its own piece of
+    // another creator, and a piece below its fenced bound did not read the range above it.
+    let below = unproved(BatchingTask::piece_round_failure(
+        &ready(vec![piece(1, 1, None, 2), piece(2, 2, Some("piece"), 0)]),
+        &pieces,
+    ));
+    assert!(below.contains("fenced with"), "{below}");
+
+    // The same holder under another expression is another piece.
+    let other_expression = unproved(BatchingTask::piece_round_failure(
+        &ready(vec![
+            piece(1, 1, Some("piece"), 4),
+            piece(2, 2, Some("piece"), 0),
+        ]),
+        &pieces,
+    ));
+    assert!(
+        other_expression.contains("fenced with"),
+        "{other_expression}"
+    );
+
+    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+        "number",
+        CDT::uint32_datatype(),
+        false,
+    )]));
+    let not_ready = OutputWithMetrics::from_output(Output::new_with_stream(Box::pin(
+        common_recordbatch::EmptyRecordBatchStream::new(schema),
+    )));
+    assert_eq!(
+        BatchingTask::piece_round_failure(&not_ready, &pieces),
+        Some(
+            "the fenced query's terminal metrics are not final, so a snapshot taken while it runs \
+             cannot state that it completed"
+                .to_string()
+        ),
+        "a heartbeat snapshot whose metrics are not final cannot state that the round completed"
+    );
+}
+
+/// A manifest that states nothing, and one whose piece claims an upper bound below its own
+/// cursor, dispatch nothing at all.
+#[tokio::test]
+async fn test_piece_fenced_round_dispatches_nothing_for_an_empty_or_backwards_manifest() {
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_fenced_incremental_test_task().await;
+    let plan_info =
+        seed_fenced_incremental_plan(&task, &query_engine, HashMap::from([(1_u64, 10_u64)])).await;
+    let recorded = Arc::new(PieceFencedHandler::default());
+    let (frontend, _handler) = piece_fenced_frontend(&recorded);
+
+    let empty = task
+        .execute_plan_unlocked(
+            &query_engine,
+            &frontend,
+            &plan_info.plan,
+            &plan_info.dirty_restore,
+            &QueryCoverage::PieceFencedIncrementalDelta { pieces: vec![] },
+        )
+        .await
+        .expect("an empty manifest is not an error");
+    assert!(empty.is_none(), "an empty manifest must execute nothing");
+
+    let backwards = task
+        .execute_plan_unlocked(
+            &query_engine,
+            &frontend,
+            &plan_info.plan,
+            &plan_info.dirty_restore,
+            &QueryCoverage::PieceFencedIncrementalDelta {
+                pieces: vec![fenced_piece(1, 1, None, 7, 6)],
+            },
+        )
+        .await;
+    let err = match backwards {
+        Ok(_) => panic!("a backwards piece must be refused before dispatch"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
+    assert_eq!(
+        recorded.calls.load(Ordering::SeqCst),
+        0,
+        "neither manifest may dispatch"
+    );
+}
+
+/// The default execution wrapper rejects a piece-fenced round before the raw executor runs.
+#[tokio::test]
+async fn test_piece_fenced_round_default_wrapper_rejects_before_dispatch() {
     let TestTaskParts {
         task,
         query_engine,
@@ -4851,32 +5606,42 @@ async fn test_fenced_incremental_delta_default_wrapper_rejects_before_dispatch()
         .write()
         .unwrap()
         .advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+    let recorded = Arc::new(PieceFencedHandler::default());
+    let (frontend, _handler) = piece_fenced_frontend(&recorded);
 
-    let recorded = Arc::new(FencedIncrementalHandler::default());
-    let (frontend, _handler) = fenced_incremental_frontend(&recorded);
-    let result = task
+    let err = task
         .execute_logical_plan_unlocked(
             &query_engine,
             &frontend,
             &plan,
             &DirtyRestore::Unscoped(dirty_marker()),
-            &QueryCoverage::FencedIncrementalDelta {
-                high: BTreeMap::from([(1_u64, 20_u64)]),
+            &QueryCoverage::PieceFencedIncrementalDelta {
+                pieces: vec![fenced_piece(1, 1, None, 4, 7)],
             },
         )
-        .await;
-    let err = match result {
-        Ok(_) => panic!("the default wrapper must reject a fenced incremental delta"),
-        Err(err) => err,
-    };
+        .await
+        .expect_err("the default wrapper must reject a raw-only fenced round");
     assert!(matches!(err, Error::InvalidQuery { .. }), "{err:?}");
     assert!(err.to_string().contains("raw-only"), "{err}");
-    assert_eq!(
-        recorded.calls.load(Ordering::SeqCst),
-        0,
-        "the default wrapper must reject before dispatch"
+    assert_eq!(recorded.calls.load(Ordering::SeqCst), 0);
+}
+
+/// A plan that can stop before draining every source it reads is never dispatched as a fenced
+/// round: the round would otherwise succeed with a holder that was never read.
+#[test]
+fn test_piece_fenced_round_rejects_a_plan_that_can_stop_early() {
+    use datafusion_expr::LogicalPlanBuilder;
+
+    let empty = LogicalPlanBuilder::empty(false).build().unwrap();
+    assert!(!plan_can_stop_early(&empty));
+
+    let plan = LogicalPlanBuilder::from(empty)
+        .limit(0, Some(1))
+        .unwrap()
+        .build()
+        .unwrap();
+    assert!(
+        plan_can_stop_early(&plan),
+        "a limit can end the plan before a source is drained"
     );
-    let state = task.state.read().unwrap();
-    assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 10_u64)]));
-    assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
 }

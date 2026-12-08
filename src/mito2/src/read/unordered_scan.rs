@@ -227,6 +227,7 @@ impl UnorderedScan {
 
         let metrics = self.partition_metrics(ctx.explain_verbose, partition, metrics_set);
         let input = &self.stream_ctx.input;
+        input.register_piece_watermarks(metrics_set);
 
         let batch_stream = self.scan_flat_batch_in_partition(partition, metrics.clone())?;
 
@@ -237,10 +238,13 @@ impl UnorderedScan {
             metrics,
         );
 
-        Ok(Box::pin(RecordBatchStreamWrapper::new(
-            input.mapper.output_schema(),
-            Box::pin(record_batch_stream),
-        )))
+        Ok(self.stream_ctx.state_pieces_on_completion(
+            Box::pin(RecordBatchStreamWrapper::new(
+                input.mapper.output_schema(),
+                Box::pin(record_batch_stream),
+            )),
+            self.properties.partitions.len(),
+        ))
     }
 
     #[tracing::instrument(
@@ -379,6 +383,7 @@ impl RegionScanner for UnorderedScan {
 
     fn reset_state(&mut self) {
         self.stream_ctx.input.predicate.clear_dyn_filters();
+        self.stream_ctx.reset_piece_report();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.metrics_list = PartitionMetricsList::default();
