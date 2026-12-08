@@ -200,6 +200,80 @@ fn stale_sample_in_any_field_suppresses_without_falling_back() {
 }
 
 #[test]
+fn an_all_missing_candidate_falls_back_to_the_newest_sample_in_the_window() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let times = [0, 200_000];
+    let missing_at = || Samples::from_float(Float64Array::from(vec![Some(20.0), None]));
+    let dense = SeriesFields::one(missing_at());
+    let selection = select(&times, &dense, 0..=600_000, 200_000, 300_000, 0).unwrap();
+    // At 200s the candidate is the all-missing row and 0s is still inside `(-100s, 200s]`; at 400s
+    // the same row is elected because 0s has left the window, and at 600s nothing is.
+    assert_eq!(selection, (vec![0, 0, 1], vec![0, 200_000, 400_000]));
+    let wide = SeriesFields::try_from_vec(vec![missing_at(), missing_at()]).unwrap();
+    assert_eq!(
+        select(&times, &wide, 0..=600_000, 200_000, 300_000, 0).unwrap(),
+        selection
+    );
+
+    // Only a row whose every field is missing falls back: this one still holds `f2`.
+    let partial = SeriesFields::try_from_vec(vec![
+        missing_at(),
+        Samples::from_float(Float64Array::from(vec![Some(1.0), Some(2.0)])),
+    ])
+    .unwrap();
+    assert_eq!(
+        select(&times, &partial, 200_000..=200_000, 1, 300_000, 0).unwrap(),
+        (vec![1], vec![200_000])
+    );
+
+    // A histogram is a sample too, so a row holding only one is what the point reads.
+    let histograms = Samples::try_from_histogram(
+        UInt32Array::from(vec![Some(0), None]),
+        histogram_batch(&[10.0]),
+    )
+    .unwrap();
+    let fields = SeriesFields::try_from_vec(vec![
+        Samples::from_float(Float64Array::from(vec![None, None])),
+        histograms,
+    ])
+    .unwrap();
+    assert_eq!(
+        select(&times, &fields, 200_000..=200_000, 1, 300_000, 0).unwrap(),
+        (vec![0], vec![200_000])
+    );
+
+    // A stale marker between the candidate and the older sample ends the window there.
+    let barrier = SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+        Some(20.0),
+        Some(stale),
+        None,
+    ])));
+    assert_eq!(
+        select(
+            &[0, 100_000, 200_000],
+            &barrier,
+            200_000..=200_000,
+            1,
+            300_000,
+            0
+        )
+        .unwrap(),
+        (vec![2], vec![200_000])
+    );
+
+    // The fallback row obeys the left-open lookback edge like any other row.
+    let edge = SeriesFields::one(missing_at());
+    assert_eq!(
+        select(&times, &edge, 200_000..=200_000, 1, 200_000, 0).unwrap(),
+        (vec![1], vec![200_000])
+    );
+    assert_eq!(
+        select(&times, &edge, 200_000..=200_000, 1, 200_001, 0).unwrap(),
+        (vec![0], vec![200_000])
+    );
+}
+
+#[test]
 fn chunked_selection_checks_only_the_latest_eligible_row() {
     let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
     let samples = Samples::try_from_chunks(vec![
@@ -308,11 +382,15 @@ fn regular_dense_selection_matches_scalar_across_stale_rows_and_duplicate_times(
     samples[90] = None;
     let first = Samples::from_float(Float64Array::from(samples));
     let dense = SeriesFields::one(first.clone());
-    let reference = SeriesFields::try_from_vec(vec![
-        first,
-        Samples::from_float(Float64Array::from(vec![0.0; times.len()])),
-    ])
-    .unwrap();
+    // The reference's second field is a constant sample everywhere except at the row the first
+    // field leaves missing: a row counts as a sample when any field holds one, so a constant there
+    // would turn a missing row into a present one and the two selections would describe different
+    // series.
+    let mut second: Vec<Option<f64>> = vec![Some(0.0); times.len()];
+    second[90] = None;
+    let reference =
+        SeriesFields::try_from_vec(vec![first, Samples::from_float(Float64Array::from(second))])
+            .unwrap();
     for (start, step, lookback, offset) in [(73, 30, 90, 12), (62, 30, 12, 0), (58, 60, 10, 0)] {
         let range = start..=4_500;
         let want =
