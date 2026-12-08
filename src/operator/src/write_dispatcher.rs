@@ -630,8 +630,7 @@ impl WriteRetry {
                 ),
             );
         }
-        // TableId invalidation refreshes metadata and routes, but TableCache is keyed by name.
-        // Use the refreshed names in case a table was renamed while the write was pending.
+        // TableCache is keyed by name. Recheck the name-to-ID binding before rebuilding.
         let caches = table_names
             .values()
             .cloned()
@@ -755,7 +754,7 @@ impl WriteRetry {
         table_ids.extend(physical_ids);
         let caches = table_ids
             .into_iter()
-            .map(CacheIdent::TableId)
+            .map(CacheIdent::TableRoute)
             .collect::<Vec<_>>();
         self.cache_invalidator
             .invalidate(&Context::default(), &caches)

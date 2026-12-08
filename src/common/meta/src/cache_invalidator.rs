@@ -113,6 +113,10 @@ where
                         self.invalidate_key(&to_tombstone_key(&key)).await;
                     }
                 }
+                CacheIdent::TableRoute(table_id) => {
+                    self.invalidate_key(&TableRouteKey::new(*table_id).to_bytes())
+                        .await;
+                }
                 CacheIdent::TableName(table_name) => {
                     let key: TableNameKey = table_name.into();
                     self.invalidate_key(&key.to_bytes()).await

@@ -122,7 +122,7 @@ pub fn new_partition_info_cache(
         name,
         cache,
         init_factory(table_route_cache),
-        CacheIdent::table_id_key,
+        CacheIdent::table_route_key,
     )
 }
 

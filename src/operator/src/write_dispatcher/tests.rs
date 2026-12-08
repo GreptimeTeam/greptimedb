@@ -922,7 +922,7 @@ async fn test_write_retry_refreshes_routes_once_per_failed_round() {
     );
     let calls = server.invalidator.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0], vec![CacheIdent::TableId(1)]);
+    assert_eq!(calls[0], vec![CacheIdent::TableRoute(1)]);
     assert_eq!(server.service.requests.lock().unwrap().len(), 2);
 }
 
@@ -984,7 +984,7 @@ async fn test_finish_retries_initial_failures_in_one_round() {
     assert_eq!(
         *invalidator.calls.lock().unwrap(),
         vec![
-            vec![CacheIdent::TableId(1)],
+            vec![CacheIdent::TableRoute(1)],
             vec![CacheIdent::TableName(TableName::new(
                 "greptime", "public", "table_1"
             ))],
@@ -1050,6 +1050,10 @@ async fn test_write_retry_refreshes_stale_route_and_sends_only_failed_region_to_
         }
         let response = dispatcher.dispatch(vec![request]).await.unwrap();
         assert_eq!(response.affected_rows, regions.len());
+        assert!(Arc::ptr_eq(
+            &table_info,
+            &table_info_cache.get(1).await.unwrap().unwrap(),
+        ));
         assert_eq!(
             old_server.attempt_counts(),
             regions
@@ -1064,7 +1068,7 @@ async fn test_write_retry_refreshes_stale_route_and_sends_only_failed_region_to_
         assert_eq!(
             *invalidator.calls.lock().unwrap(),
             vec![
-                vec![CacheIdent::TableId(1)],
+                vec![CacheIdent::TableRoute(1)],
                 vec![CacheIdent::TableName(TableName::new(
                     "greptime", "public", "table_1"
                 ))],
@@ -1347,7 +1351,7 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh() {
         assert_eq!(
             *invalidator.calls.lock().unwrap(),
             vec![
-                vec![CacheIdent::TableId(1)],
+                vec![CacheIdent::TableRoute(1)],
                 vec![CacheIdent::TableName(TableName::new(
                     "greptime", "public", "table_1"
                 ))],
@@ -1482,7 +1486,7 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
         assert_eq!(
             *invalidator.calls.lock().unwrap(),
             vec![
-                vec![CacheIdent::TableId(1)],
+                vec![CacheIdent::TableRoute(1)],
                 vec![CacheIdent::TableName(TableName::new(
                     "greptime", "public", "table_1"
                 ))],
@@ -1653,16 +1657,17 @@ async fn test_write_retry_restores_changed_partition_tags_for_failed_regions() {
     assert_eq!(
         *invalidator.calls.lock().unwrap(),
         vec![
-            vec![CacheIdent::TableId(1)],
+            vec![CacheIdent::TableRoute(1)],
             vec![CacheIdent::TableName(TableName::new(
                 "greptime", "public", "physical"
             ))],
         ]
     );
-    let refreshed_info = table_info_cache.get(1).await.unwrap().unwrap();
-    assert_eq!(refreshed_info.meta.partition_key_indices, vec![1]);
+    // Retry uses the new route expression even while TableInfo retains the old partition key.
+    let cached_info_after_retry = table_info_cache.get(1).await.unwrap().unwrap();
+    assert_eq!(cached_info_after_retry.meta.partition_key_indices, vec![0]);
     let (_, versions) = partition_manager
-        .find_table_partition_rule(&refreshed_info)
+        .find_table_partition_rule(&cached_info_after_retry)
         .await
         .unwrap();
     for request in new_server.service.requests.lock().unwrap().iter() {
@@ -2073,16 +2078,8 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
         create_routing_caches(backend);
     let table_info = table_info_cache.get(1).await.unwrap().unwrap();
     assert_eq!(table_info.meta.partition_key_indices, vec![0]);
-    assert!(
-        table_info_cache
-            .get(42)
-            .await
-            .unwrap()
-            .unwrap()
-            .meta
-            .partition_key_indices
-            .is_empty()
-    );
+    let logical_info = table_info_cache.get(42).await.unwrap().unwrap();
+    assert!(logical_info.meta.partition_key_indices.is_empty());
     let (_, versions) = partition_manager
         .find_table_partition_rule(&table_info)
         .await
@@ -2146,6 +2143,12 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
     }
     let response = dispatcher.dispatch(vec![envelope]).await.unwrap();
     assert_eq!(response.affected_rows, 3, "{kind:?}");
+    for (id, previous) in [(1, &table_info), (42, &logical_info)] {
+        assert!(Arc::ptr_eq(
+            previous,
+            &table_info_cache.get(id).await.unwrap().unwrap(),
+        ));
+    }
     assert_eq!(
         server.attempt_counts(),
         HashMap::from([
@@ -2166,8 +2169,8 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
     let calls = invalidator.calls.lock().unwrap();
     assert_eq!(calls.len(), 2, "{kind:?}");
     assert_eq!(calls[0].len(), 2, "{kind:?}");
-    assert!(calls[0].contains(&CacheIdent::TableId(1)));
-    assert!(calls[0].contains(&CacheIdent::TableId(42)));
+    assert!(calls[0].contains(&CacheIdent::TableRoute(1)));
+    assert!(calls[0].contains(&CacheIdent::TableRoute(42)));
     assert_eq!(
         calls[1],
         vec![CacheIdent::TableName(TableName::new(

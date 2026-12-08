@@ -426,6 +426,8 @@ pub enum CacheIdent {
     FlowNodeAddressChange(u64),
     FlowName(FlowName),
     TableId(TableId),
+    /// Refreshes routing and derived partition information for this table.
+    TableRoute(TableId),
     TableName(TableName),
     SchemaName(SchemaName),
     CreateFlow(CreateFlow),
@@ -454,6 +456,14 @@ impl CacheIdent {
             Some(id)
         } else {
             None
+        }
+    }
+
+    /// Both table-wide and route-only invalidations evict routing metadata.
+    pub fn table_route_key(&self) -> Option<&TableId> {
+        match self {
+            Self::TableId(id) | Self::TableRoute(id) => Some(id),
+            _ => None,
         }
     }
 
