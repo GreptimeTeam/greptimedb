@@ -34,11 +34,12 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::ALTER_PHYSICAL_EXTENSION_KEY;
-use store_api::storage::RegionNumber;
+use store_api::storage::{ColumnId, RegionNumber};
 use strum::AsRefStr;
 use table::metadata::{TableId, TableInfo};
 
 use crate::ddl::DdlContext;
+use crate::ddl::FIRST_COLUMN_ID;
 use crate::ddl::event::table::{TableDdlEvent, TableDdlEventType, TableDdlLocator};
 use crate::ddl::utils::{
     add_peer_context_if_needed, extract_column_metadatas, map_to_procedure_error,
@@ -73,6 +74,7 @@ impl CreateLogicalTablesProcedure {
                 physical_table_id,
                 physical_region_numbers: vec![],
                 physical_columns: vec![],
+                first_column_id: FIRST_COLUMN_ID,
                 physical_partition_columns: vec![],
             },
         }
@@ -325,6 +327,10 @@ pub struct CreateTablesData {
     physical_table_id: TableId,
     physical_region_numbers: Vec<RegionNumber>,
     physical_columns: Vec<ColumnMetadata>,
+    /// Base of the user column ids sent to datanodes. Defaults to `0` for procedures persisted
+    /// before ids became 1-based, so a replay still matches the logical regions it created.
+    #[serde(default)]
+    first_column_id: ColumnId,
     /// Partition column names of the physical table.
     ///
     /// Procedures persisted before engine identity columns were filtered may store them

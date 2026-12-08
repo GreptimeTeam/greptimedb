@@ -383,14 +383,16 @@ pub fn create_logical_region_request_with_ts_type(
     table_dir: &str,
     ts_type: ConcreteDataType,
 ) -> RegionCreateRequest {
+    // Mirrors the meta server: logical column ids start from 1. The engine re-keys them to the
+    // physical region's columns by name, so their exact values do not matter to the engine.
     let mut column_metadatas = vec![
         ColumnMetadata {
-            column_id: 0,
+            column_id: 1,
             semantic_type: SemanticType::Timestamp,
             column_schema: ColumnSchema::new(greptime_timestamp(), ts_type, false),
         },
         ColumnMetadata {
-            column_id: 1,
+            column_id: 2,
             semantic_type: SemanticType::Field,
             column_schema: ColumnSchema::new(
                 greptime_value(),
@@ -401,7 +403,7 @@ pub fn create_logical_region_request_with_ts_type(
     ];
     for (bias, tag) in tags.iter().enumerate() {
         column_metadatas.push(ColumnMetadata {
-            column_id: 2 + bias as ColumnId,
+            column_id: 3 + bias as ColumnId,
             semantic_type: SemanticType::Tag,
             column_schema: ColumnSchema::new(
                 tag.to_string(),

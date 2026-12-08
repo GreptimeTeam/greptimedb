@@ -35,7 +35,9 @@ use crate::cache_invalidator::Context;
 use crate::ddl::utils::{
     add_peer_context_if_needed, convert_region_routes_to_detecting_regions, region_storage_path,
 };
-use crate::ddl::{CreateRequestBuilder, DdlContext, build_template_from_raw_table_info};
+use crate::ddl::{
+    CreateRequestBuilder, DdlContext, FIRST_COLUMN_ID, build_template_from_raw_table_info,
+};
 use crate::error::{self, Result};
 use crate::instruction::CacheIdent;
 #[cfg(feature = "enterprise")]
@@ -400,7 +402,8 @@ impl DropTableExecutor {
         region_routes: &[RegionRoute],
         region_wal_options: &HashMap<RegionNumber, WalOptions>,
     ) -> Result<()> {
-        let template = build_template_from_raw_table_info(table_info)?;
+        // Only engine/path/options are read from this template; column ids are irrelevant.
+        let template = build_template_from_raw_table_info(table_info, FIRST_COLUMN_ID)?;
         let builder = CreateRequestBuilder::new(template, None);
         let storage_path = region_storage_path(&self.table.catalog_name, &self.table.schema_name);
 

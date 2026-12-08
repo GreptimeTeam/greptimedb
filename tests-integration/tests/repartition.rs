@@ -287,7 +287,7 @@ async fn test_repartition_physical_metric_without_logical_table() {
         .unwrap()
         .unwrap();
     let column_ids_before_split = table_info.table_info.meta.column_ids.clone();
-    assert_eq!(column_ids_before_split, vec![0, 1, 2]);
+    assert_eq!(column_ids_before_split, vec![1, 2, 3]);
 
     let sql = r#"
         ALTER TABLE `physical_metric_without_logical` SPLIT PARTITION (

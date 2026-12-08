@@ -18,12 +18,12 @@ use api::v1::CreateTableExpr;
 use api::v1::region::{CreateRequests, RegionRequest, RegionRequestHeader, region_request};
 use common_telemetry::debug;
 use common_telemetry::tracing_context::TracingContext;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::{ColumnId, RegionId, TableId};
 use table::metadata::TableInfo;
 
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::ddl::create_table::template::{
-    CreateRequestBuilder, build_template, build_template_from_raw_table_info,
+    CreateRequestBuilder, FIRST_COLUMN_ID, build_template, build_template_from_raw_table_info,
 };
 use crate::ddl::utils::region_storage_path;
 use crate::error::Result;
@@ -57,6 +57,7 @@ impl CreateLogicalTablesProcedure {
             let request_builder = create_region_request_builder_from_raw_table_info(
                 &task.table_info,
                 physical_table_id,
+                self.data.first_column_id,
             )?;
 
             for region_number in &regions_on_this_peer {
@@ -91,7 +92,7 @@ pub fn create_region_request_builder(
     create_table_expr: &CreateTableExpr,
     physical_table_id: TableId,
 ) -> Result<CreateRequestBuilder> {
-    let template = build_template(create_table_expr)?;
+    let template = build_template(create_table_expr, FIRST_COLUMN_ID)?;
     Ok(CreateRequestBuilder::new(template, Some(physical_table_id)))
 }
 
@@ -101,7 +102,8 @@ pub fn create_region_request_builder(
 pub fn create_region_request_builder_from_raw_table_info(
     raw_table_info: &TableInfo,
     physical_table_id: TableId,
+    first_column_id: ColumnId,
 ) -> Result<CreateRequestBuilder> {
-    let template = build_template_from_raw_table_info(raw_table_info)?;
+    let template = build_template_from_raw_table_info(raw_table_info, first_column_id)?;
     Ok(CreateRequestBuilder::new(template, Some(physical_table_id)))
 }

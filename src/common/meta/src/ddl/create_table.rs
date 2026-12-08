@@ -30,11 +30,15 @@ use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::ColumnMetadata;
+use store_api::storage::ColumnId;
 use strum::AsRefStr;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 use table::table_reference::TableReference;
-pub(crate) use template::{CreateRequestBuilder, build_template_from_raw_table_info};
+pub(crate) use template::{
+    CreateRequestBuilder, FIRST_COLUMN_ID, build_template_from_persisted_table_info,
+    build_template_from_raw_table_info,
+};
 
 use crate::ddl::create_table::executor::CreateTableExecutor;
 use crate::ddl::create_table::template::build_template;
@@ -68,8 +72,9 @@ pub struct CreateTableProcedure {
 
 fn build_executor_from_create_table_data(
     create_table_expr: &CreateTableExpr,
+    first_column_id: ColumnId,
 ) -> Result<CreateTableExecutor> {
-    let template = build_template(create_table_expr)?;
+    let template = build_template(create_table_expr, first_column_id)?;
     let builder = CreateRequestBuilder::new(template, None);
     let table_name = TableName::new(
         create_table_expr.catalog_name.clone(),
@@ -93,7 +98,7 @@ impl CreateTableProcedure {
         query_context: QueryContext,
         context: DdlContext,
     ) -> Result<Self> {
-        let executor = build_executor_from_create_table_data(&task.create_table)?;
+        let executor = build_executor_from_create_table_data(&task.create_table, FIRST_COLUMN_ID)?;
 
         Ok(Self {
             context,
@@ -107,11 +112,12 @@ impl CreateTableProcedure {
     pub fn from_json(json: &str, context: DdlContext) -> ProcedureResult<Self> {
         let data: CreateTableData = serde_json::from_str(json).context(FromJsonSnafu)?;
         let create_table_expr = &data.task.create_table;
-        let executor = build_executor_from_create_table_data(create_table_expr)
-            .map_err(BoxedError::new)
-            .context(ExternalSnafu {
-                clean_poisons: false,
-            })?;
+        let executor =
+            build_executor_from_create_table_data(create_table_expr, data.first_column_id)
+                .map_err(BoxedError::new)
+                .context(ExternalSnafu {
+                    clean_poisons: false,
+                })?;
 
         Ok(CreateTableProcedure {
             context,
@@ -455,6 +461,10 @@ pub struct CreateTableData {
     pub query_context: QueryContext,
     #[serde(default)]
     pub column_metadatas: Vec<ColumnMetadata>,
+    /// Base of the user column ids sent to datanodes. Defaults to `0` for procedures persisted
+    /// before ids became 1-based, so a replayed `Create` still matches the regions it created.
+    #[serde(default)]
+    pub(crate) first_column_id: ColumnId,
     /// None stands for not allocated yet.
     pub(crate) table_route: Option<PhysicalTableRouteValue>,
     /// None stands for not allocated yet.
@@ -468,6 +478,7 @@ impl CreateTableData {
         CreateTableData {
             state: CreateTableState::Prepare,
             column_metadatas: vec![],
+            first_column_id: FIRST_COLUMN_ID,
             task,
             query_context,
             table_route: None,
