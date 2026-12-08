@@ -375,7 +375,7 @@ impl MetadataCache {
         file: RegionFileId,
         generation: FileId,
         table_id: Option<u32>,
-        mut predicates: Vec<(u32, Box<str>)>,
+        mut predicates: Vec<(u32, &str)>,
     ) -> Option<SampleDiscoveryCache> {
         let cache = self.memory.as_ref()?.sst_decoded_meta_cache.as_ref()?;
         if predicates.is_empty() {
@@ -383,11 +383,14 @@ impl MetadataCache {
         }
         predicates.sort_unstable();
         predicates.dedup();
-        let key_bytes = predicates
-            .iter()
-            .map(|(_, value)| size_of::<(u32, Box<str>)>() + value.len())
-            .sum::<usize>()
-            .saturating_add(size_of::<SampleDiscoveryIdentity>() + 4 * size_of::<usize>());
+        let key_bytes = predicates.iter().try_fold(
+            size_of::<SampleDiscoveryIdentity>() + 4 * size_of::<usize>(),
+            |bytes, (_, value)| {
+                let bytes = bytes.checked_add(size_of::<(u32, Box<str>)>())?;
+                let bytes = bytes.checked_add(value.len())?;
+                (bytes <= SAMPLE_DISCOVERY_MAX_BYTES).then_some(bytes)
+            },
+        )?;
         // Avoid spending time populating a key the cache cannot admit.
         if key_bytes > SAMPLE_DISCOVERY_MAX_BYTES {
             return None;
@@ -398,7 +401,10 @@ impl MetadataCache {
                 file,
                 generation,
                 table_id,
-                predicates: predicates.into_boxed_slice(),
+                predicates: predicates
+                    .into_iter()
+                    .map(|(id, value)| (id, value.into()))
+                    .collect(),
             },
         )));
         Some(SampleDiscoveryCache {
@@ -839,7 +845,7 @@ mod tests {
                 .sample_discovery(file, generation, table, predicates)
                 .unwrap()
         };
-        let equalities = || vec![(1, "a".into()), (2, "b".into())];
+        let equalities = || vec![(1, "a"), (2, "b")];
         let initial = lookup(file, generation, Some(1), equalities());
         assert!(matches!(
             initial.get(&reservation).await,
@@ -851,7 +857,7 @@ mod tests {
             file,
             generation,
             Some(1),
-            vec![(2, "b".into()), (1, "a".into()), (1, "a".into())],
+            vec![(2, "b"), (1, "a"), (1, "a")],
         );
         assert!(
             matches!(canonical.get(&reservation).await, SampleDiscoveryLookup::Keys(keys) if keys.is_empty())
@@ -865,18 +871,20 @@ mod tests {
                 Some(1),
                 equalities(),
             ),
-            lookup(
-                file,
-                generation,
-                Some(1),
-                vec![(1, "b".into()), (2, "a".into())],
-            ),
+            lookup(file, generation, Some(1), vec![(1, "b"), (2, "a")]),
         ] {
             assert!(matches!(
                 miss.get(&reservation).await,
                 SampleDiscoveryLookup::Miss
             ));
         }
+
+        let oversized_literal = "x".repeat(SAMPLE_DISCOVERY_MAX_BYTES);
+        assert!(
+            cache
+                .sample_discovery(file, generation, Some(1), vec![(1, &oversized_literal)])
+                .is_none()
+        );
 
         let oversized = || lookup(file, generation, Some(2), equalities());
         let key = ExactSeriesKey::from_ipc_directory(
@@ -919,7 +927,7 @@ mod tests {
         let generation = FileId::random();
         let handle = || {
             cache
-                .sample_discovery(file, generation, Some(1), vec![(1, "a".into())])
+                .sample_discovery(file, generation, Some(1), vec![(1, "a")])
                 .unwrap()
         };
         let keys = (0..256)

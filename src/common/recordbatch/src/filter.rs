@@ -29,7 +29,10 @@ use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::cast::{as_boolean_array, as_null_array};
 use datafusion_common::{DataFusionError, ScalarValue, internal_err};
-use datatypes::arrow::array::{Array, BooleanArray, BooleanBufferBuilder, RecordBatch};
+use datatypes::arrow::array::{
+    Array, BooleanArray, BooleanBufferBuilder, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray,
+};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::DataType;
 use datatypes::data_type::{ConcreteDataType, DataType as _};
@@ -208,6 +211,27 @@ impl SimpleFilterEvaluator {
             return None;
         };
         Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
+    }
+
+    /// Borrows the string literal of a bare comparison without copying its contents.
+    pub fn string_literal(&self) -> Option<&str> {
+        let SimplePredicate::Comparison { literal, .. } = &self.predicate else {
+            return None;
+        };
+        let array = literal.get().0;
+        if array.is_null(0) {
+            return None;
+        }
+        let array = array.as_any();
+        if let Some(strings) = array.downcast_ref::<StringArray>() {
+            Some(strings.value(0))
+        } else if let Some(strings) = array.downcast_ref::<LargeStringArray>() {
+            Some(strings.value(0))
+        } else {
+            array
+                .downcast_ref::<StringViewArray>()
+                .map(|strings| strings.value(0))
+        }
     }
 
     /// Returns equality-OR literals, or None for other predicates or unsupported values.

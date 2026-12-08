@@ -148,7 +148,7 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn sample_discovery_cache(
         &self,
         _table_id: Option<u32>,
-        _predicates: Vec<(u32, Box<str>)>,
+        _predicates: Vec<(u32, &str)>,
     ) -> Option<SampleDiscoveryCache> {
         None
     }

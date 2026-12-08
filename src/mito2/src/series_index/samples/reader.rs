@@ -409,7 +409,7 @@ impl SamplesFormatReader for SamplesReader {
     fn sample_discovery_cache(
         &self,
         table_id: Option<u32>,
-        predicates: Vec<(u32, Box<str>)>,
+        predicates: Vec<(u32, &str)>,
     ) -> Option<SampleDiscoveryCache> {
         self.cache.as_ref()?.sample_discovery(
             self.handle.file_id(),

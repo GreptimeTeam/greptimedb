@@ -240,6 +240,14 @@ struct NarthexSamplesReader {
 }
 
 impl SamplesFormatReader for NarthexSamplesReader {
+    fn sample_discovery_cache(
+        &self,
+        table_id: Option<u32>,
+        predicates: Vec<(u32, &str)>,
+    ) -> Option<SampleDiscoveryCache> {
+        self.reader.sample_discovery_cache(table_id, predicates)
+    }
+
     fn supports_page_batches(&self) -> bool {
         self.reader.supports_page_batches()
     }
@@ -350,10 +358,7 @@ impl NarthexSeriesReader {
                     return None;
                 }
                 self.metadata.primary_key_index(column.column_id)?;
-                let Value::String(value) = filter.literal_value()? else {
-                    return None;
-                };
-                Some((column.column_id, value.as_utf8().into()))
+                Some((column.column_id, filter.string_literal()?))
             })
             .collect::<Option<Vec<_>>>()?;
         self.samples
@@ -376,7 +381,7 @@ impl FormatReader for NarthexSeriesReader {
             .iter()
             .filter(|filter| {
                 filter.is_eq()
-                    && matches!(filter.literal_value(), Some(Value::String(_)))
+                    && filter.string_literal().is_some()
                     && self
                         .metadata
                         .column_by_name(filter.column_name())
