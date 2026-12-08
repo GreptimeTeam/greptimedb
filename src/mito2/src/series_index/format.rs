@@ -28,6 +28,7 @@ use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::consts::ReservedColumnId;
 
+use crate::cache::columnar::SampleDiscoveryCache;
 use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::series_index::MetricSeriesId;
 use crate::series_index::artifact::ArtifactMetadata;
@@ -303,6 +304,15 @@ pub(crate) enum MergeSamples {
 }
 
 pub(crate) trait SamplesFormatReader: Send + Sync {
+    /// Resolves a metadata cache entry when this reader pins an immutable sample file.
+    fn sample_discovery_cache(
+        &self,
+        _table_id: Option<u32>,
+        _predicates: Vec<(u32, Box<str>)>,
+    ) -> Option<SampleDiscoveryCache> {
+        None
+    }
+
     fn supports_page_batches(&self) -> bool {
         false
     }
