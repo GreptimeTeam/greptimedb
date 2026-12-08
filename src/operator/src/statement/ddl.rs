@@ -497,7 +497,7 @@ impl StatementExecutor {
             create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
                 .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = false;
+        create_stmt.if_not_exists = stmt.if_not_exists;
 
         let table_info = table_ref.table_info();
         let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(

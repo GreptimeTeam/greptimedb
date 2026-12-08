@@ -611,13 +611,19 @@ pub struct CreateTableLike {
     pub table_name: ObjectName,
     /// The table that is designated to be imitated by `Like`
     pub source_name: ObjectName,
+    /// Create if not exists
+    pub if_not_exists: bool,
 }
 
 impl Display for CreateTableLike {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let table_name = &self.table_name;
         let source_name = &self.source_name;
-        write!(f, r#"CREATE TABLE {table_name} LIKE {source_name}"#)
+        write!(f, "CREATE TABLE ")?;
+        if self.if_not_exists {
+            write!(f, "IF NOT EXISTS ")?;
+        }
+        write!(f, "{table_name} LIKE {source_name}")
     }
 }
 
@@ -1351,24 +1357,38 @@ WITH(
 
     #[test]
     fn test_display_create_table_like() {
-        let sql = r"create table t2 like t1;";
-        let stmts =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap();
-        assert_eq!(1, stmts.len());
-        assert_matches!(&stmts[0], Statement::CreateTableLike { .. });
+        for (sql, expected) in [
+            ("create table t2 like t1;", "CREATE TABLE t2 LIKE t1"),
+            (
+                "create table if not exists t2 like t1;",
+                "CREATE TABLE IF NOT EXISTS t2 LIKE t1",
+            ),
+        ] {
+            let stmts = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(1, stmts.len());
+            assert_matches!(&stmts[0], Statement::CreateTableLike { .. });
 
-        match &stmts[0] {
-            Statement::CreateTableLike(create) => {
-                let new_sql = format!("\n{}", create);
-                assert_eq!(
-                    r#"
-CREATE TABLE t2 LIKE t1"#,
-                    &new_sql
-                );
-            }
-            _ => {
-                unreachable!();
+            match &stmts[0] {
+                Statement::CreateTableLike(create) => {
+                    let formatted = create.to_string();
+                    assert_eq!(expected, formatted);
+
+                    let reparsed = ParserContext::create_with_dialect(
+                        &formatted,
+                        &GreptimeDbDialect {},
+                        ParseOptions::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(reparsed, stmts);
+                }
+                _ => {
+                    unreachable!();
+                }
             }
         }
     }

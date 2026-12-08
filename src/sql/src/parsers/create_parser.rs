@@ -275,6 +275,7 @@ impl<'a> ParserContext<'a> {
             return Ok(Statement::CreateTableLike(CreateTableLike {
                 table_name,
                 source_name,
+                if_not_exists,
             }));
         }
 
@@ -1382,18 +1383,32 @@ mod tests {
 
     #[test]
     fn test_parse_create_table_like() {
-        let sql = "CREATE TABLE t1 LIKE t2";
-        let stmts =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap();
+        for (sql, expected_table, expected_source, expected_if_not_exists) in [
+            ("CREATE TABLE t1 LIKE t2", "t1", "t2", false),
+            ("CREATE TABLE IF NOT EXISTS t1 LIKE t2", "t1", "t2", true),
+            (
+                "CREATE TABLE IF NOT EXISTS db1.t1 LIKE db2.t2",
+                "db1.t1",
+                "db2.t2",
+                true,
+            ),
+        ] {
+            let stmts = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
 
-        assert_eq!(1, stmts.len());
-        match &stmts[0] {
-            Statement::CreateTableLike(c) => {
-                assert_eq!(c.table_name.to_string(), "t1");
-                assert_eq!(c.source_name.to_string(), "t2");
+            assert_eq!(1, stmts.len());
+            match &stmts[0] {
+                Statement::CreateTableLike(c) => {
+                    assert_eq!(c.table_name.to_string(), expected_table);
+                    assert_eq!(c.source_name.to_string(), expected_source);
+                    assert_eq!(c.if_not_exists, expected_if_not_exists);
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
     }
 
