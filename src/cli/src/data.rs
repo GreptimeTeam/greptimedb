@@ -33,7 +33,7 @@ use crate::data::export::ExportCommand;
 use crate::data::export_v2::ExportV2Command;
 use crate::data::import::ImportCommand;
 use crate::data::import_v2::ImportV2Command;
-use crate::error::Result;
+use crate::error::{Result, SchemaNotFoundSnafu};
 
 pub(crate) const COPY_PATH_PLACEHOLDER: &str = "<PATH/TO/FILES>";
 
@@ -81,4 +81,71 @@ fn collect_schema_job_results(
         result?;
     }
     Ok(())
+}
+
+/// Returns the schema in `available` whose name is exactly `schema`.
+///
+/// Names that differ only by case are reported as candidates instead of being
+/// selected: a stored name identifies one schema, not a case-insensitive label.
+pub(crate) fn select_schema<'a>(
+    catalog: &str,
+    schema: &str,
+    available: &'a [String],
+) -> Result<&'a String> {
+    if let Some(name) = available.iter().find(|name| name.as_str() == schema) {
+        return Ok(name);
+    }
+    let candidates: Vec<String> = available
+        .iter()
+        .filter(|name| name.eq_ignore_ascii_case(schema))
+        .cloned()
+        .collect();
+    SchemaNotFoundSnafu {
+        catalog,
+        schema,
+        candidates,
+    }
+    .fail()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_select_schema_matches_exactly() {
+        let available = vec!["Prod".to_string(), "prod".to_string()];
+
+        assert_eq!(
+            "Prod",
+            select_schema("greptime", "Prod", &available).unwrap()
+        );
+        assert_eq!(
+            "prod",
+            select_schema("greptime", "prod", &available).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_select_schema_reports_case_variant_instead_of_selecting_it() {
+        let available = vec!["Prod".to_string(), "prod".to_string()];
+
+        for missing in ["PROD", "Missing"] {
+            let error = select_schema("greptime", missing, &available)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(missing), "{error}");
+            assert!(error.contains("greptime"), "{error}");
+        }
+
+        let error = select_schema("greptime", "PROD", &available)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Prod, prod"), "{error}");
+
+        let error = select_schema("greptime", "Missing", &available)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("matches"), "{error}");
+    }
 }

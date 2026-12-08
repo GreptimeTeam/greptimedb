@@ -20,6 +20,7 @@ use common_macro::stack_trace_debug;
 use snafu::{Location, Snafu};
 
 use crate::data::export_v2::manifest::ChunkStatus;
+use crate::error::schema_candidates_hint;
 
 #[derive(Snafu)]
 #[snafu(visibility(pub))]
@@ -35,9 +36,13 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Schema '{}' not found in snapshot", schema))]
+    #[snafu(display(
+        "Schema '{schema}' not found in snapshot{}",
+        schema_candidates_hint(candidates)
+    ))]
     SchemaNotInSnapshot {
         schema: String,
+        candidates: Vec<String>,
         #[snafu(implicit)]
         location: Location,
     },

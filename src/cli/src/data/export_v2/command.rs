@@ -817,9 +817,8 @@ fn canonical_schema_selection(schemas: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
 
     for schema in schemas {
-        let normalized = schema.to_ascii_lowercase();
-        if seen.insert(normalized.clone()) {
-            canonicalized.push(normalized);
+        if seen.insert(schema.clone()) {
+            canonicalized.push(schema.clone());
         }
     }
 
@@ -1782,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_resume_config_accepts_schema_selection_with_different_case_and_order() {
+    fn test_validate_resume_config_accepts_schema_selection_with_different_order() {
         let mut manifest = Manifest::new_for_export(
             "greptime".to_string(),
             vec!["public".to_string(), "analytics".to_string()],
@@ -1795,8 +1794,8 @@ mod tests {
         let mut config = ExportConfig {
             catalog: "greptime".to_string(),
             schemas: Some(vec![
-                "ANALYTICS".to_string(),
-                "PUBLIC".to_string(),
+                "analytics".to_string(),
+                "public".to_string(),
                 "public".to_string(),
             ]),
             schema_only: false,
@@ -1813,6 +1812,20 @@ mod tests {
         };
 
         assert!(validate_resume_config(&manifest, &config).is_ok());
+
+        config.schemas = Some(vec!["analytics".to_string(), "PUBLIC".to_string()]);
+        assert!(
+            validate_resume_config(&manifest, &config)
+                .unwrap_err()
+                .to_string()
+                .contains("schemas")
+        );
+        config.schemas = Some(vec![
+            "analytics".to_string(),
+            "public".to_string(),
+            "public".to_string(),
+        ]);
+
         config.packed = true;
         assert!(
             validate_resume_config(&manifest, &config)

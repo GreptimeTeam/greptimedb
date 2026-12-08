@@ -101,10 +101,14 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Cannot find schema {schema} in catalog {catalog}"))]
+    #[snafu(display(
+        "Cannot find schema {schema} in catalog {catalog}{}",
+        schema_candidates_hint(candidates)
+    ))]
     SchemaNotFound {
         catalog: String,
         schema: String,
+        candidates: Vec<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -182,6 +186,15 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Reports names in `candidates` that differ from a requested name only by case.
+pub(crate) fn schema_candidates_hint(candidates: &[String]) -> String {
+    if candidates.is_empty() {
+        String::new()
+    } else {
+        format!("; case-insensitive matches: {}", candidates.join(", "))
+    }
+}
 
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {

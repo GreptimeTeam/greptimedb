@@ -86,7 +86,7 @@ impl<'a> SchemaExtractor<'a> {
     /// Validates that all specified schemas exist.
     async fn validate_schemas(&self, schemas: &[String]) -> Result<Vec<String>> {
         let all_schemas = self.get_all_schemas().await?;
-        dedupe_canonicalized_schemas(schemas, &all_schemas, self.catalog)
+        select_schemas(schemas, &all_schemas, self.catalog)
     }
 
     /// Extracts schema (database) definition.
@@ -103,6 +103,7 @@ impl<'a> SchemaExtractor<'a> {
             return SchemaNotFoundSnafu {
                 catalog: self.catalog,
                 schema,
+                candidates: Vec::new(),
             }
             .fail();
         }
@@ -180,25 +181,35 @@ fn parse_quoted_option_line(line: &str) -> Option<(String, String)> {
     Some((key.to_string(), value.to_string()))
 }
 
-fn dedupe_canonicalized_schemas(
+fn select_schemas(
     requested: &[String],
     available: &[String],
     catalog: &str,
 ) -> Result<Vec<String>> {
-    let mut canonicalized = Vec::new();
+    let mut selected = Vec::new();
     let mut seen = HashSet::new();
 
     for schema in requested {
-        let Some(canonical) = available.iter().find(|s| s.eq_ignore_ascii_case(schema)) else {
-            return SchemaNotFoundSnafu { catalog, schema }.fail();
+        let Some(name) = available.iter().find(|name| *name == schema) else {
+            let candidates: Vec<String> = available
+                .iter()
+                .filter(|name| name.eq_ignore_ascii_case(schema))
+                .cloned()
+                .collect();
+            return SchemaNotFoundSnafu {
+                catalog,
+                schema,
+                candidates,
+            }
+            .fail();
         };
 
-        if seen.insert(canonical.to_ascii_lowercase()) {
-            canonicalized.push(canonical.clone());
+        if seen.insert(name.clone()) {
+            selected.push(name.clone());
         }
     }
 
-    Ok(canonicalized)
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -238,17 +249,34 @@ mod tests {
     }
 
     #[test]
-    fn test_dedupe_canonicalized_schemas() {
-        let available = vec!["public".to_string(), "test_db".to_string()];
-        let requested = vec![
-            "PUBLIC".to_string(),
-            "public".to_string(),
-            "Test_Db".to_string(),
+    fn test_select_schemas_matches_exactly() {
+        let available = vec![
+            "Prod".to_string(),
+            "prod".to_string(),
+            "test_db".to_string(),
         ];
+        let requested = vec!["prod".to_string(), "Prod".to_string(), "prod".to_string()];
 
-        let canonicalized = dedupe_canonicalized_schemas(&requested, &available, "greptime")
-            .expect("schemas should be canonicalized");
+        let selected =
+            select_schemas(&requested, &available, "greptime").expect("schemas should be selected");
 
-        assert_eq!(canonicalized, vec!["public", "test_db"]);
+        assert_eq!(selected, vec!["prod", "Prod"]);
+    }
+
+    #[test]
+    fn test_select_schemas_rejects_case_variant() {
+        let available = vec![
+            "Prod".to_string(),
+            "prod".to_string(),
+            "test_db".to_string(),
+        ];
+        let requested = vec!["Test_DB".to_string()];
+
+        let error = select_schemas(&requested, &available, "greptime")
+            .expect_err("case variant must not be selected")
+            .to_string();
+
+        assert!(error.contains("Test_DB"), "{error}");
+        assert!(error.contains("test_db"), "{error}");
     }
 }

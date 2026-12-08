@@ -348,11 +348,13 @@ impl ParserContext<'_> {
     }
 
     /// Canonicalize the identifier to lowercase if it's not quoted.
+    ///
+    /// Uses [crate::ast::normalize_ident] so DDL and lookup fold names alike.
     pub fn canonicalize_identifier(ident: Ident) -> Ident {
         if ident.quote_style.is_some() {
             ident
         } else {
-            Ident::new(ident.value.to_lowercase())
+            Ident::new(crate::ast::normalize_ident(&ident))
         }
     }
 
@@ -389,6 +391,7 @@ mod tests {
     use sqlparser::dialect::MySqlDialect;
 
     use super::*;
+    use crate::ast::ObjectNamePartExt;
     use crate::dialect::GreptimeDbDialect;
     use crate::statements::create::CreateTable;
     use crate::statements::sql_data_type_to_concrete_data_type;
@@ -445,6 +448,39 @@ mod tests {
             "create table demo (ts timestamp(1) time index, cnt int);",
             ConcreteDataType::timestamp_millisecond_datatype(),
         );
+    }
+
+    #[test]
+    pub fn test_unquoted_non_ascii_identifier_stored_as_queried() {
+        let stmt = ParserContext::create_with_dialect(
+            "CREATE TABLE \u{212A}PI (ts TIMESTAMP TIME INDEX)",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let Statement::CreateTable(CreateTable { name, .. }) = stmt else {
+            unreachable!()
+        };
+        let crate::ast::ObjectNamePart::Identifier(stored) = &name.0[0] else {
+            unreachable!()
+        };
+        assert_eq!("\u{212A}pi", stored.value);
+
+        let stmt = ParserContext::create_with_dialect(
+            "SELECT * FROM \u{212A}PI",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let queried = crate::util::extract_tables_from_statement_checked(&stmt)
+            .unwrap()
+            .next()
+            .unwrap();
+
+        assert_eq!(1, queried.0.len());
+        assert_eq!(stored.value, queried.0[0].to_string_normalized());
     }
 
     #[test]

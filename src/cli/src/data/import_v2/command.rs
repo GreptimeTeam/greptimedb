@@ -564,27 +564,32 @@ fn canonicalize_schema_filter(
     filter: &[String],
     manifest_schemas: &[String],
 ) -> Result<Vec<String>> {
-    let mut canonicalized = Vec::new();
+    let mut selected = Vec::new();
     let mut seen = HashSet::new();
 
     for schema in filter {
-        let canonical = manifest_schemas
+        let Some(name) = manifest_schemas
             .iter()
-            .find(|candidate| candidate.eq_ignore_ascii_case(schema))
-            .cloned()
-            .ok_or_else(|| {
-                SchemaNotInSnapshotSnafu {
-                    schema: schema.clone(),
-                }
-                .build()
-            })?;
+            .find(|candidate| *candidate == schema)
+        else {
+            let candidates: Vec<String> = manifest_schemas
+                .iter()
+                .filter(|candidate| candidate.eq_ignore_ascii_case(schema))
+                .cloned()
+                .collect();
+            return SchemaNotInSnapshotSnafu {
+                schema: schema.clone(),
+                candidates,
+            }
+            .fail();
+        };
 
-        if seen.insert(canonical.to_ascii_lowercase()) {
-            canonicalized.push(canonical);
+        if seen.insert(name.clone()) {
+            selected.push(name.clone());
         }
     }
 
-    Ok(canonicalized)
+    Ok(selected)
 }
 
 fn validate_chunk_statuses(chunks: &[ChunkMeta]) -> Result<()> {
@@ -999,28 +1004,30 @@ CREATE VIEW v AS SELECT 1;
     }
 
     #[test]
-    fn test_canonicalize_schema_filter_uses_manifest_casing() {
-        let filter = vec!["TEST_DB".to_string(), "PUBLIC".to_string()];
-        let manifest_schemas = vec!["test_db".to_string(), "public".to_string()];
+    fn test_canonicalize_schema_filter_selects_exact_names() {
+        let filter = vec!["prod".to_string(), "Prod".to_string(), "prod".to_string()];
+        let manifest_schemas = vec![
+            "Prod".to_string(),
+            "prod".to_string(),
+            "test_db".to_string(),
+        ];
 
         let canonicalized = canonicalize_schema_filter(&filter, &manifest_schemas).unwrap();
 
-        assert_eq!(canonicalized, vec!["test_db", "public"]);
+        assert_eq!(canonicalized, vec!["prod", "Prod"]);
     }
 
     #[test]
-    fn test_canonicalize_schema_filter_dedupes_case_insensitive_matches() {
-        let filter = vec![
-            "TEST_DB".to_string(),
-            "test_db".to_string(),
-            "PUBLIC".to_string(),
-            "public".to_string(),
-        ];
+    fn test_canonicalize_schema_filter_rejects_case_variant() {
+        let filter = vec!["TEST_DB".to_string()];
         let manifest_schemas = vec!["test_db".to_string(), "public".to_string()];
 
-        let canonicalized = canonicalize_schema_filter(&filter, &manifest_schemas).unwrap();
+        let error = canonicalize_schema_filter(&filter, &manifest_schemas)
+            .expect_err("a case variant must not be selected")
+            .to_string();
 
-        assert_eq!(canonicalized, vec!["test_db", "public"]);
+        assert!(error.contains("TEST_DB"), "{error}");
+        assert!(error.contains("test_db"), "{error}");
     }
 
     #[test]

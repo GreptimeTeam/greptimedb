@@ -222,10 +222,7 @@ fn import_state_file_name(
 }
 
 pub(crate) fn canonical_schema_selection(schemas: &[String]) -> Vec<String> {
-    let mut canonicalized = schemas
-        .iter()
-        .map(|schema| schema.to_ascii_lowercase())
-        .collect::<Vec<_>>();
+    let mut canonicalized = schemas.to_vec();
     canonicalized.sort();
     canonicalized.dedup();
     canonicalized
@@ -768,6 +765,34 @@ mod tests {
 
         assert_ne!(first, second);
         assert_ne!(first, third);
+    }
+
+    #[test]
+    fn test_default_state_path_isolated_by_schema_case() {
+        let cwd = tempdir().unwrap();
+        let upper = vec!["Prod".to_string()];
+        let lower = vec!["prod".to_string()];
+
+        let first = default_state_path_with(
+            None,
+            Some(cwd.path()),
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &upper,
+        )
+        .unwrap();
+        let second = default_state_path_with(
+            None,
+            Some(cwd.path()),
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &lower,
+        )
+        .unwrap();
+
+        assert_ne!(first, second);
     }
 
     #[test]
