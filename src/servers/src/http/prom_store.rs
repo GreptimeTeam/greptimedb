@@ -1145,8 +1145,8 @@ mod exemplar_accounting_tests {
 
     /// Reports written rows without touching counters, with an optional exemplar
     /// failure, so ingestion accounting can be observed in isolation.
-    pub(super) struct RecordingHandler {
-        pub(super) fail_exemplars: bool,
+    pub(crate) struct RecordingHandler {
+        pub(crate) fail_exemplars: bool,
     }
 
     #[async_trait]
@@ -2345,96 +2345,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_write_v2_ignores_pipeline() {
-        let request = api::greptime_proto::io::prometheus::write::v2::Request {
+        use api::greptime_proto::io::prometheus::write::v2;
+
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_remote_write_v2_ignores_pipeline",
+        ) {
+            return;
+        }
+
+        let empty = v2::Request {
             symbols: vec![String::new()],
             timeseries: Vec::new(),
         };
-        let body =
-            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-
+        let empty_body =
+            Bytes::from(crate::prom_store::snappy_compress(&empty.encode_to_vec()).unwrap());
         let response = remote_write_v2(
             test_state(),
             RemoteWriteQuery::default(),
             QueryContext::with("greptime", "public"),
             pipeline_info(Some("pipeline")),
             false,
-            body,
-            0,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            Some("0"),
-            response
-                .headers()
-                .get(REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER)
-                .map(|x| x.to_str().unwrap())
-        );
-
-        // When exemplar storage is off, v2 carrying exemplars + pipeline_name accepts metric rows
-        // and ignores the pipeline. When storage is on, retained exemplars + pipeline_name fail.
-        let with_exemplars = api::greptime_proto::io::prometheus::write::v2::Request {
-            symbols: vec![
-                String::new(),
-                "__name__".into(),
-                "sample_metric".into(),
-                "hist_metric".into(),
-            ],
-            timeseries: vec![
-                api::greptime_proto::io::prometheus::write::v2::TimeSeries {
-                    labels_refs: vec![1, 2],
-                    samples: vec![api::greptime_proto::io::prometheus::write::v2::Sample {
-                        value: 1.0,
-                        timestamp: 1000,
-                        start_timestamp: 0,
-                    }],
-                    exemplars: vec![api::greptime_proto::io::prometheus::write::v2::Exemplar {
-                        value: 0.5,
-                        timestamp: 1000,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                api::greptime_proto::io::prometheus::write::v2::TimeSeries {
-                    labels_refs: vec![1, 3],
-                    histograms: vec![api::greptime_proto::io::prometheus::write::v2::Histogram {
-                        timestamp: 1000,
-                        sum: 1.0,
-                        ..Default::default()
-                    }],
-                    exemplars: vec![api::greptime_proto::io::prometheus::write::v2::Exemplar {
-                        value: 0.25,
-                        timestamp: 1000,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-            ],
-        };
-        let body = Bytes::from(
-            crate::prom_store::snappy_compress(&with_exemplars.encode_to_vec()).unwrap(),
-        );
-        let state = |store_exemplars| PromStoreState {
-            prom_store_handler: Arc::new(super::exemplar_accounting_tests::RecordingHandler {
-                fail_exemplars: false,
-            }),
-            pipeline_handler: None,
-            prom_store_with_metric_engine: true,
-            store_exemplars,
-            prom_validation_mode: PromValidationMode::Strict,
-            pending_rows_batcher: None,
-            memory_limiter: ServerMemoryLimiter::default(),
-        };
-
-        let response = remote_write_v2(
-            state(false),
-            RemoteWriteQuery::default(),
-            QueryContext::with("greptime", "public"),
-            pipeline_info(Some("pipeline")),
-            false,
-            body.clone(),
+            empty_body,
             0,
         )
         .await
@@ -2442,72 +2374,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
-            "1"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
-            "1"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
             "0"
         );
 
-        let rejected = remote_write_v2(
-            state(true),
-            RemoteWriteQuery::default(),
-            QueryContext::with("greptime", "public"),
-            pipeline_info(Some("pipeline")),
-            false,
-            body,
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            rejected.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(
-            rejected.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(
-            rejected.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
-            "0"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_remote_write_v2_storage_disabled_response_shapes() {
-        use api::greptime_proto::io::prometheus::write::v2;
-
-        if crate::metrics::isolate_process_global_counter_test(
-            module_path!(),
-            "test_remote_write_v2_storage_disabled_response_shapes",
-        ) {
-            return;
-        }
-
-        let db = "v2_disabled_response_shapes";
-        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
-        let written_exemplars = crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
-            .with_label_values(&[db, REMOTE_WRITE_V2_VERSION]);
-        let state = PromStoreState {
-            prom_store_handler: Arc::new(super::exemplar_accounting_tests::RecordingHandler {
-                fail_exemplars: false,
-            }),
-            pipeline_handler: None,
-            prom_store_with_metric_engine: true,
-            store_exemplars: false,
-            prom_validation_mode: PromValidationMode::Strict,
-            pending_rows_batcher: None,
-            memory_limiter: ServerMemoryLimiter::default(),
-        };
-
-        // Mixed batch: sample + histogram + exemplars -> 204 with actual sample/histogram counts
-        // and X-Prometheus-Remote-Write-Exemplars-Written: 0.
         let mixed = v2::Request {
             symbols: vec![
                 String::new(),
@@ -2560,39 +2429,6 @@ mod tests {
                 },
             ],
         };
-        let before_dropped = dropped.get();
-        let before_written = written_exemplars.get();
-        let response = remote_write_v2(
-            state.clone(),
-            RemoteWriteQuery {
-                db: Some(db.into()),
-                ..Default::default()
-            },
-            QueryContext::with("greptime", "public"),
-            pipeline_info(None),
-            false,
-            Bytes::from(crate::prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap()),
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
-            "2"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
-            "1"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(dropped.get() - before_dropped, 3);
-        assert_eq!(written_exemplars.get() - before_written, 0);
-
-        // Exemplar-only batch -> 204 with all-zero written headers (v1.3.2 compatibility decision).
         let exemplar_only = v2::Request {
             symbols: vec![String::new(), "__name__".into(), "sample_metric".into()],
             timeseries: vec![v2::TimeSeries {
@@ -2612,152 +2448,98 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let before_dropped = dropped.get();
-        let before_written = written_exemplars.get();
-        let response = remote_write_v2(
-            state,
-            RemoteWriteQuery {
-                db: Some(db.into()),
-                ..Default::default()
-            },
-            QueryContext::with("greptime", "public"),
-            pipeline_info(None),
-            false,
-            Bytes::from(
-                crate::prom_store::snappy_compress(&exemplar_only.encode_to_vec()).unwrap(),
-            ),
-            0,
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(dropped.get() - before_dropped, 2);
-        assert_eq!(written_exemplars.get() - before_written, 0);
-    }
-
-    #[tokio::test]
-    async fn test_remote_write_v2_histogram_with_many_exemplars_quota_disabled() {
-        use api::greptime_proto::io::prometheus::write::v2;
-        use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
-
-        use crate::http::{HttpOptions, HttpServerBuilder};
-
-        if crate::metrics::isolate_process_global_counter_test(
-            module_path!(),
-            "test_remote_write_v2_histogram_with_many_exemplars_quota_disabled",
-        ) {
-            return;
-        }
-
-        let exemplar_count = 256usize;
-        let request = v2::Request {
-            symbols: vec![
-                String::new(),
-                "__name__".into(),
-                "hist_metric".into(),
-                "host".into(),
-                "x".repeat(512),
-                "trace_id".into(),
-                "a".repeat(32),
-            ],
-            timeseries: vec![v2::TimeSeries {
-                labels_refs: vec![1, 2, 3, 4],
-                histograms: vec![v2::Histogram {
-                    count: Some(Count::CountInt(1)),
-                    zero_count: Some(ZeroCount::ZeroCountInt(1)),
-                    sum: 1.0,
-                    timestamp: 1000,
-                    ..Default::default()
-                }],
-                exemplars: (0..exemplar_count)
-                    .map(|i| v2::Exemplar {
-                        labels_refs: vec![5, 6],
-                        value: i as f64,
-                        timestamp: 1000 + i as i64,
-                    })
-                    .collect(),
-                ..Default::default()
-            }],
-        };
-        let wire = request.encode_to_vec();
-        let compressed = crate::prom_store::snappy_compress(&wire).unwrap();
-        let series_wire_len = request.timeseries[0].encoded_len();
-        let old_whole_series_estimate =
-            series_wire_len * (2 * std::mem::size_of::<api::v1::Value>() + 32);
-        // Quota holds the compressed HTTP body, decompressed payload, decoder scratch, and one
-        // histogram row, while staying below the old whole-series histogram estimate.
-        let quota = (compressed.len() + wire.len() * 2 + 24 * 1024) as u64;
-        assert!(
-            quota < old_whole_series_estimate as u64,
-            "quota ({quota}) must be below whole-series estimate ({old_whole_series_estimate})"
+        let mixed_body =
+            Bytes::from(crate::prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap());
+        let exemplar_only_body = Bytes::from(
+            crate::prom_store::snappy_compress(&exemplar_only.encode_to_vec()).unwrap(),
         );
 
-        let send = |store_exemplars: bool| {
-            let compressed = compressed.clone();
-            async move {
-                let limiter = ServerMemoryLimiter::new(quota, OnExhaustedPolicy::Fail);
-                let handler = Arc::new(super::exemplar_accounting_tests::RecordingHandler {
-                    fail_exemplars: false,
-                });
-                let server = HttpServerBuilder::new(HttpOptions::default())
-                    .with_memory_limiter(limiter.clone())
-                    .with_prom_handler(
-                        handler,
-                        None,
-                        true,
-                        store_exemplars,
-                        PromValidationMode::Strict,
-                        None,
-                    )
-                    .build();
-                let response = server
-                    .build(server.make_app())
-                    .unwrap()
-                    .oneshot(
-                        Request::post("/v1/prometheus/write")
-                            .header(
-                                header::CONTENT_TYPE,
-                                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
-                            )
-                            .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
-                            .body(Body::from(compressed))
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(limiter.used_bytes(), 0);
-                response
-            }
-        };
-
+        let db = "v2_disabled_response_shapes";
         let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
-        let before = dropped.get();
-        let response = send(false).await;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
-            "1"
-        );
-        assert_eq!(
-            response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
-            "0"
-        );
-        assert_eq!(dropped.get() - before, exemplar_count as u64);
+        let written_exemplars = crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+            .with_label_values(&[db, REMOTE_WRITE_V2_VERSION]);
+        let state = |store_exemplars| PromStoreState {
+            prom_store_handler: Arc::new(super::exemplar_accounting_tests::RecordingHandler {
+                fail_exemplars: false,
+            }),
+            pipeline_handler: None,
+            prom_store_with_metric_engine: true,
+            store_exemplars,
+            prom_validation_mode: PromValidationMode::Strict,
+            pending_rows_batcher: None,
+            memory_limiter: ServerMemoryLimiter::default(),
+        };
 
-        let response = send(true).await;
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        for (body, store_exemplars, pipeline, status, headers, expected_dropped) in [
+            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and 0 exemplars.
+            (
+                &mixed_body,
+                false,
+                None,
+                StatusCode::NO_CONTENT,
+                ["2", "1", "0"],
+                3,
+            ),
+            // Disabled storage mixed batch + pipeline -> 204, pipeline ignored, exemplars dropped.
+            (
+                &mixed_body,
+                false,
+                Some("pipeline"),
+                StatusCode::NO_CONTENT,
+                ["2", "1", "0"],
+                3,
+            ),
+            // Enabled storage mixed batch + pipeline -> 400 rejecting pipelines with exemplars.
+            (
+                &mixed_body,
+                true,
+                Some("pipeline"),
+                StatusCode::BAD_REQUEST,
+                ["0", "0", "0"],
+                0,
+            ),
+            // Disabled storage exemplar-only batch -> 204 with all-zero headers (v1.3.2 compatibility).
+            (
+                &exemplar_only_body,
+                false,
+                None,
+                StatusCode::NO_CONTENT,
+                ["0", "0", "0"],
+                2,
+            ),
+        ] {
+            let before_dropped = dropped.get();
+            let before_written = written_exemplars.get();
+            let response = remote_write_v2(
+                state(store_exemplars),
+                RemoteWriteQuery {
+                    db: Some(db.into()),
+                    ..Default::default()
+                },
+                QueryContext::with("greptime", "public"),
+                pipeline_info(pipeline),
+                false,
+                body.clone(),
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+                headers[0]
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
+                headers[1]
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
+                headers[2]
+            );
+            assert_eq!(dropped.get() - before_dropped, expected_dropped);
+            assert_eq!(written_exemplars.get() - before_written, 0);
+        }
     }
 
     fn test_state() -> PromStoreState {

@@ -194,7 +194,7 @@ mod tests {
         use servers::prom_remote_write::REMOTE_WRITE_V1_VERSION;
         use servers::prom_remote_write::validation::PromValidationMode;
 
-        if crate::test_util::isolate_process_global_counter_test(
+        if servers::metrics::isolate_process_global_counter_test(
             module_path!(),
             "test_exemplar_v1_wide_label_quota_with_storage_toggle",
         ) {
@@ -202,7 +202,6 @@ mod tests {
         }
 
         let exemplar_count = 128usize;
-        let label = "x".repeat(64 * 1024);
         let v1 = WriteRequest {
             timeseries: vec![TimeSeries {
                 labels: vec![
@@ -212,7 +211,7 @@ mod tests {
                     },
                     Label {
                         name: "job".into(),
-                        value: label,
+                        value: "x".repeat(64 * 1024),
                     },
                 ],
                 samples: vec![Sample {
@@ -241,14 +240,14 @@ mod tests {
         let written_exemplars = servers::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
             .with_label_values(&["public", REMOTE_WRITE_V1_VERSION]);
 
+        let standalone = GreptimeDbStandaloneBuilder::new("v1_wide_label_quota")
+            .with_write_memory_limit(limit)
+            .build()
+            .await;
+        let instance = standalone.fe_instance();
+        let memory = instance.server_memory_limiter();
+
         for store_exemplars in [true, false] {
-            let standalone =
-                GreptimeDbStandaloneBuilder::new(&format!("v1_wide_label_quota_{store_exemplars}"))
-                    .with_write_memory_limit(limit)
-                    .build()
-                    .await;
-            let instance = standalone.fe_instance();
-            let memory = instance.server_memory_limiter();
             let server = HttpServerBuilder::new(HttpOptions::default())
                 .with_memory_limiter(memory.clone())
                 .with_prom_handler(
@@ -279,42 +278,24 @@ mod tests {
                     "enabled storage must reject exemplar expansion over quota: {}",
                     response.text().await
                 );
+                assert_eq!(written_exemplars.get() - before_written, 0);
             } else {
                 assert_eq!(response.status(), 204, "{}", response.text().await);
                 assert_eq!(dropped.get() - before_dropped, exemplar_count as u64);
                 assert_eq!(written_exemplars.get() - before_written, 0);
-
-                let output = instance
-                    .do_query(
-                        "SELECT COUNT(*) FROM quota_v1_exemplar_probe",
-                        QueryContext::arc(),
+                crate::test_util::execute_sql_and_expect(
+                    instance,
+                    "SELECT COUNT(*) AS c FROM quota_v1_exemplar_probe",
+                    "+---+\n| c |\n+---+\n| 1 |\n+---+",
+                )
+                .await;
+                assert!(
+                    crate::test_util::try_execute_sql(
+                        instance,
+                        "SELECT COUNT(*) FROM greptime_metrics_exemplars",
                     )
                     .await
-                    .remove(0)
-                    .unwrap();
-                let OutputData::Stream(stream) = output.data else {
-                    unreachable!()
-                };
-                let batches = common_recordbatch::RecordBatches::try_collect(stream)
-                    .await
-                    .unwrap()
-                    .take();
-                assert_eq!(
-                    batches[0]
-                        .column(0)
-                        .as_primitive::<datatypes::arrow::datatypes::Int64Type>()
-                        .value(0),
-                    1
-                );
-                assert!(
-                    instance
-                        .do_query(
-                            "SELECT COUNT(*) FROM greptime_metrics_exemplars",
-                            QueryContext::arc(),
-                        )
-                        .await
-                        .remove(0)
-                        .is_err(),
+                    .is_err(),
                     "exemplar table must not be created when store_exemplars is false"
                 );
             }

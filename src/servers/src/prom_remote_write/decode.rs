@@ -830,36 +830,33 @@ mod tests {
 
         let mut decoder = PromWriteRequest::default();
         let mut processor = PromSeriesProcessor::default_processor();
-        let before = dropped.get();
-        decoder
-            .decode(
-                wire.clone(),
-                PromValidationMode::Strict,
-                false,
-                &mut processor,
-            )
-            .unwrap();
-        assert!(decoder.table_data.exemplars.is_empty());
-        assert_eq!(dropped.get() - before, 2);
-        assert_eq!(
+        for use_pipeline in [false, true] {
+            processor.use_pipeline = use_pipeline;
+            let before = dropped.get();
             decoder
-                .as_row_insert_requests()
-                .all_req()
-                .map(|r| r.rows.unwrap().rows.len())
-                .sum::<usize>(),
-            1
-        );
-
-        // Pipeline mode also skips exemplars without rejecting and retains the sample.
-        processor.use_pipeline = true;
-        let before = dropped.get();
-        decoder
-            .decode(wire, PromValidationMode::Strict, false, &mut processor)
-            .unwrap();
-        assert!(decoder.table_data.exemplars.is_empty());
-        assert_eq!(dropped.get() - before, 2);
-        assert_eq!(processor.table_values.len(), 1);
-        processor.table_values.clear();
+                .decode(
+                    wire.clone(),
+                    PromValidationMode::Strict,
+                    false,
+                    &mut processor,
+                )
+                .unwrap();
+            assert!(decoder.table_data.exemplars.is_empty());
+            assert_eq!(dropped.get() - before, 2);
+            if use_pipeline {
+                assert_eq!(processor.table_values.len(), 1);
+                processor.table_values.clear();
+            } else {
+                assert_eq!(
+                    decoder
+                        .as_row_insert_requests()
+                        .all_req()
+                        .map(|r| r.rows.unwrap().rows.len())
+                        .sum::<usize>(),
+                    1
+                );
+            }
+        }
         processor.use_pipeline = false;
 
         // A failing decode must not emit dropped exemplar counts from an earlier series.

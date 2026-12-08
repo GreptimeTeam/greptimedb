@@ -509,8 +509,8 @@ pub(crate) async fn http_metrics_layer(req: Request, next: Next) -> impl IntoRes
 /// multi-test runner (such as `cargo test` or direct test-binary execution) so
 /// assertions on process-global Prometheus counters cannot race with sibling tests.
 /// Returns `true` in the parent wrapper after verifying the isolated child passed.
-#[cfg(test)]
-pub(crate) fn isolate_process_global_counter_test(module_path: &str, test_name: &str) -> bool {
+#[cfg(any(test, feature = "testing"))]
+pub fn isolate_process_global_counter_test(module_path: &str, test_name: &str) -> bool {
     const ISOLATED_ENV: &str = "GREPTIME_TEST_ISOLATED_COUNTER";
     if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref()
         == Some(std::ffi::OsStr::new("process-per-test"))
