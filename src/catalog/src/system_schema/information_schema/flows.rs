@@ -71,6 +71,16 @@ pub const SOURCE_TABLE_IDS: &str = "source_table_ids";
 pub const SINK_TABLE_NAME: &str = "sink_table_name";
 pub const FLOWNODE_IDS: &str = "flownode_ids";
 pub const OPTIONS: &str = "options";
+
+/// The options a user wrote and may read back: the flow type and the recorded route are left out,
+/// because the user wrote neither.
+fn user_visible_flow_options(
+    options: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut options = options.clone();
+    options.remove(common_meta::ddl::create_flow::NATIVE_PROMQL_OPTION_KEY);
+    options
+}
 pub const CREATED_TIME: &str = "created_time";
 pub const UPDATED_TIME: &str = "updated_time";
 pub const LAST_EXECUTION_TIME: &str = "last_execution_time";
@@ -180,9 +190,15 @@ impl InformationSchemaFlows {
                 .map(|schedule| schedule.anchor_secs)
                 .filter(|anchor_secs| *anchor_secs != 0),
             comment,
+            // The definition echoes the options the user wrote. `flow_type` stays here as it
+            // always was - it is not part of the CREATE statement's WITH clause - while the
+            // recorded route is left out of both, because the user wrote neither.
             flow_options: sql::statements::OptionMap::from_filtered_string_map(
                 flow_info.options(),
-                &[FlowType::FLOW_TYPE_KEY],
+                &[
+                    FlowType::FLOW_TYPE_KEY,
+                    common_meta::ddl::create_flow::NATIVE_PROMQL_OPTION_KEY,
+                ],
             ),
             query,
         };
@@ -394,8 +410,11 @@ impl InformationSchemaFlowsBuilder {
                 }
             })?,
         ));
+        // The `options` column is what the user wrote plus the type the engine chose for the flow;
+        // the route recorded with the flow is not shown, because the user never wrote it.
+        let visible_options = user_visible_flow_options(flow_info.options());
         self.option_groups
-            .push(Some(&serde_json::to_string(flow_info.options()).context(
+            .push(Some(&serde_json::to_string(&visible_options).context(
                 JsonSnafu {
                     input: format!("{:?}", flow_info.options()),
                 },

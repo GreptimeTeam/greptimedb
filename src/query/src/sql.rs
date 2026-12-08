@@ -1378,9 +1378,14 @@ pub fn show_create_flow(flow_val: FlowInfoValue, query_ctx: QueryContextRef) -> 
             .map(|schedule| schedule.anchor_secs)
             .filter(|anchor_secs| *anchor_secs != 0),
         comment,
+        // The route a flow was created with is recorded with it, like its type; neither is
+        // something the user wrote, so neither is echoed back.
         flow_options: OptionMap::from_filtered_string_map(
             flow_val.options(),
-            &[FlowType::FLOW_TYPE_KEY],
+            &[
+                FlowType::FLOW_TYPE_KEY,
+                common_meta::ddl::create_flow::NATIVE_PROMQL_OPTION_KEY,
+            ],
         ),
         query,
     };

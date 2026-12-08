@@ -3346,7 +3346,28 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
         if ["avg", "ratio", "partitioned"].contains(&name) {
             assert!(rows.contains("| 10.0 "), "{name}: {rows}");
         }
-        assert_eq!(sinks[0], sinks[1], "{name}");
+        // The route a flow was created with decides the sink's columns (and is persisted with the
+        // flow), so the two sinks declare different columns while answering the same rows: the
+        // native one names the value from the expression and carries `__name__`, the existing one
+        // keeps the established names. What has to agree are the answers.
+        let (legacy_desc, legacy_rows) = &sinks[0];
+        let (native_desc, native_rows) = &sinks[1];
+        assert!(
+            !legacy_desc.contains("__name__"),
+            "{name}: the existing route's sink declares no name column:\n{legacy_desc}"
+        );
+        assert!(
+            native_desc.contains("__name__"),
+            "{name}: the native route's sink declares the name column:\n{native_desc}"
+        );
+        let mut legacy_values = numeric_cells(legacy_rows);
+        let mut native_values = numeric_cells(native_rows);
+        legacy_values.sort_unstable();
+        native_values.sort_unstable();
+        assert_eq!(
+            legacy_values, native_values,
+            "{name}: the two routes answer the same values\nlegacy:\n{legacy_rows}\nnative:\n{native_rows}"
+        );
     }
     standalone
         .flow_engine
@@ -3355,11 +3376,176 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
         .unwrap();
 }
 
+/// The numeric cells of a rendered result table, in no particular order.
+///
+/// The two routes declare different columns for the same answers - a native sink names its value
+/// from the expression and carries `__name__` - so the values are compared rather than the layout.
+fn numeric_cells(rows: &str) -> Vec<String> {
+    rows.lines()
+        .filter(|line| line.trim_start().starts_with('|'))
+        .flat_map(|line| line.split('|'))
+        .map(str::trim)
+        .filter(|cell| {
+            !cell.is_empty()
+                && cell
+                    .parse::<f64>()
+                    .map(|_| true)
+                    .unwrap_or_else(|_| cell.parse::<i64>().is_ok())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// A native TQL flow keeps writing a sink an earlier build auto-created from the native plan's own
 /// columns: the time index, the value named by the native route, the labels and `__name__`.
 ///
 /// `__name__` is part of the primary key there, so the flow has to write what it wrote before: the
 /// metric name for a selector, and null where PromQL drops the name, as `rate` and an aggregate do.
+/// A TQL flow's sink takes the route the flow was created with, and keeps it.
+///
+/// The route is resolved when the flow is created and persisted with it, so a later session's
+/// query options cannot change the sink's schema. A flow created on the native route gets the
+/// native plan's own columns - the expression-named value and `__name__` - instead of failing over
+/// columns it was never asked to produce; creating the same flow again (`OR REPLACE`) plans the
+/// same way because the sink it finds was created that way.
+#[test]
+fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with() {
+    // Flushing a flow overflows the default test stack in a debug build.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(32 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_tql_flow_sink_route",
+    ))
+    .await;
+    // `ADMIN FLUSH_FLOW` syncs with this task.
+    standalone
+        .flow_engine
+        .start_flow_consistent_check_task()
+        .await
+        .unwrap();
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE route_src (ts TIMESTAMP TIME INDEX, val DOUBLE, code STRING, \
+             PRIMARY KEY (code)); \
+         INSERT INTO route_src VALUES (now() - '30s'::interval, 1.0, '200'), \
+             (now() - '30s'::interval, 1.0, '401')",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let sql_output = |sql: String| {
+        let instance = instance.clone();
+        async move {
+            let output = instance
+                .do_query(&sql, QueryContext::arc())
+                .await
+                .remove(0)
+                .unwrap();
+            native_output_text(output).await
+        }
+    };
+    let create = |flow: &str, sink: &str| {
+        format!(
+            "CREATE FLOW {flow} SINK TO {sink} EVAL INTERVAL '1m' AS \
+             TQL EVAL (now() - '1m'::interval, now(), '5s') count_values(\"code\", route_src)"
+        )
+    };
+
+    // Created on the native route: the sink carries the native plan's columns.
+    execute_all(
+        &instance,
+        &create("route_native", "route_native_sink"),
+        native_query_context(true, 4),
+    )
+    .await;
+    let native_desc = sql_output("DESC TABLE route_native_sink".to_string()).await;
+    assert!(
+        native_desc.contains("count_values(\"code\", route_src)"),
+        "the sink is created from the native plan's columns: {native_desc}"
+    );
+    assert!(
+        native_desc.contains("__name__"),
+        "the native rows layout carries the name column: {native_desc}"
+    );
+
+    // The flow writes it.
+    execute_all(
+        &instance,
+        "ADMIN FLUSH_FLOW('route_native')",
+        QueryContext::arc(),
+    )
+    .await;
+    let rows = sql_output("SELECT * FROM route_native_sink".to_string()).await;
+    // `count_values("code", route_src)` keys a series per distinct sample value and counts them:
+    // both source rows hold 1.0, so each point answers one series, `code="1"`, with a count of 2.
+    // The metric name is dropped, which the empty `__name__` records.
+    assert!(
+        rows.contains("| 2.0 ") && rows.contains("| 1 "),
+        "the native flow writes its count into the sink it created: {rows}"
+    );
+
+    // Re-creating the same flow finds the sink it created and plans the same way.
+    execute_all(
+        &instance,
+        "CREATE OR REPLACE FLOW route_native SINK TO route_native_sink EVAL INTERVAL '1m' AS \
+         TQL EVAL (now() - '1m'::interval, now(), '5s') count_values(\"code\", route_src)",
+        native_query_context(true, 4),
+    )
+    .await;
+    let recreated_desc = sql_output("DESC TABLE route_native_sink".to_string()).await;
+    assert_eq!(
+        native_desc, recreated_desc,
+        "OR REPLACE keeps the sink the flow was created with"
+    );
+
+    // The same flow created on the existing route keeps the established columns, unaffected by a
+    // later session that asks for the native route.
+    execute_all(
+        &instance,
+        &create("route_legacy", "route_legacy_sink"),
+        native_query_context(false, 4),
+    )
+    .await;
+    let legacy_desc = sql_output("DESC TABLE route_legacy_sink".to_string()).await;
+    assert!(
+        !legacy_desc.contains("__name__"),
+        "a flow created on the existing route keeps its sink: {legacy_desc}"
+    );
+    execute_all(
+        &instance,
+        "ADMIN FLUSH_FLOW('route_legacy')",
+        native_query_context(true, 4),
+    )
+    .await;
+    let legacy_desc_after = sql_output("DESC TABLE route_legacy_sink".to_string()).await;
+    assert_eq!(
+        legacy_desc, legacy_desc_after,
+        "a later session's route does not change an existing flow"
+    );
+
+    standalone
+        .flow_engine
+        .stop_flow_consistent_check_task()
+        .await
+        .unwrap();
+}
+
 #[test]
 fn native_promql_tql_flow_keeps_writing_a_sink_with_the_name_column() {
     // Flushing a flow overflows the default test stack in a debug build.
