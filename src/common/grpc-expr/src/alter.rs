@@ -226,7 +226,9 @@ pub fn alter_expr_to_request(
                         cct.target_type(),
                         cct.target_type_extension,
                     ))
-                    .context(error::ColumnDataTypeSnafu)?;
+                    .context(InvalidColumnDefSnafu {
+                        column: &cct.column_name,
+                    })?;
 
                     Ok(ModifyColumnTypeRequest {
                         column_name: cct.column_name,
