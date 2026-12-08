@@ -7,35 +7,23 @@ I hereby agree to the terms of the [GreptimeDB CLA](https://github.com/GreptimeT
 ## What's changed and what's your intention?
 
 <!--
-Write for a reviewer who has not read the diff. Be concise and concrete: state
-facts in plain sentences, skip preamble and marketing language, and do not
-restate the diff file by file. Small PRs can be brief — two accurate sentences
-beat a padded template. Fill the subsections that apply and delete the others;
-never leave empty headings or "N/A".
-
-These rules do not relax when an LLM agent drafts the text. The author is
-accountable for every claim in the description: verify it against the diff or
-the linked issue instead of trusting generated text. Call out assumptions and
-unknowns: when you are unsure how a piece works, say so and name what a
-reviewer should check instead of presenting it as verified.
+Plain facts for a reviewer who will read the diff next. Keep design reasoning
+(why this approach, rejected alternatives) in "Why this approach" only. Delete
+subsections marked "if any" or "if" when they do not apply. Mark claims you could not
+check as "not verified".
 -->
 
-### Purpose
+### Problem
 
-<!-- What problem does this PR solve, why is this approach reasonable, and where
-does the requirement come from (issue, discussion, RFC, incident, customer
-report)? Link it. -->
+<!-- What is wrong or missing, in one to three sentences. -->
 
-### Changes
+### Change
 
-<!-- What the PR does, grouped by module or behavior rather than file by file.
-Keep only what a reviewer needs to follow the change. -->
+<!-- What the PR does, grouped by module or behavior. -->
 
 ### Behavior changes
 
-<!-- Delete this subsection if nothing observable changes. For each behavior
-change give the previous behavior, the new behavior, and the difference a user
-or operator will notice. Describing only the new behavior is not enough. -->
+<!-- If any: what a user or operator observes before and after. -->
 
 | Case | Before | After |
 | --- | --- | --- |
@@ -43,21 +31,16 @@ or operator will notice. Describing only the new behavior is not enough. -->
 
 ### New dependencies
 
-<!-- Delete this subsection if none. For each new crate, tool, or service, give
-its source, why no existing dependency covers the need, and its maintenance
-status. -->
+<!-- If any: one row per new crate, tool, or service. -->
 
-| Dependency | Source (crates.io / git / vendored fork) | Why existing deps don't cover it | Maintenance (last release, recent activity, open issues) | License |
+| Dependency | Source (crates.io / git / vendored fork) | Why existing deps don't cover it | Latest release | License |
 | --- | --- | --- | --- | --- |
 |  |  |  |  |  |
 
 ### Storage format or public API changes
 
-<!-- Delete this subsection if none. Otherwise keep the bold summary line and
-fill every row of the matrix. Cite evidence per row: a test name, a manual
-check, or "not verified", and state any row that does not hold. Example
-summary: "The region manifest gains an optional field. Older readers ignore it
-and newer readers default it, so both directions decode the same manifest." -->
+<!-- If any: a one-line summary, then every row with evidence (a test, a manual
+check, or "not verified"). -->
 
 **Storage/API impact:**
 
@@ -69,11 +52,29 @@ and newer readers default it, so both directions decode the same manifest." -->
 | Wire protocol between old and new components |  |  |
 | Public API: SQL, HTTP, gRPC, or configuration surface |  |  |
 
+### Non-goals
+
+<!-- If any: what this PR leaves out that a reviewer would expect. -->
+
+### Constraints
+
+<!-- If any: contracts and performance requirements the change must hold,
+assumptions it relies on for correctness (verified or not), and known
+limitations. -->
+
+### Verification
+
+<!-- What was run and the result, one line each. -->
+
+### Why this approach
+
+<!-- If the design choice is not obvious from the diff: the key decisions and
+the options dropped, in a few sentences. -->
+
 ## PR Checklist
 Please convert it to a draft if some of the following conditions are not met.
 
-<!-- Check an item only when you can point to the evidence for it. The
-compatibility matrix above is the evidence for the two compatibility items. -->
+<!-- Check an item only when you can point to the evidence for it. -->
 
 - [ ] I have written the necessary rustdoc comments.
 - [ ] I have added the necessary unit tests and integration tests.

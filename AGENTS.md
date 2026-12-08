@@ -125,6 +125,17 @@ portability and validation guidance in
 
 ## Before opening a PR
 
+Create or update every pull request with the `greptimedb-create-pr` skill, not
+a personal skill of the same purpose and not by hand. The skill defines the PR
+title and description. Authors with access to the private review repository
+may also publish their rationale there; after pushing new commits to such a
+PR, for example review fixes, run the skill again to update the description
+and publish a revision.
+
+Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
+followed by a comparison with the rationale when one is published, is optional;
+install it as described in [`.agents/README.md`](.agents/README.md).
+
 1. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license
    header with `hawkeye format` followed by `hawkeye check`. Use the inception
    year from `licenserc.toml`, not the current year.
@@ -143,37 +154,11 @@ portability and validation guidance in
    `licenserc.toml` (`excludes`), and run `make check-enterprise-license`.
 9. Use a conventional-commit title, sign off commits (`git commit -s`), and sign
    the CLA.
-10. When creating or updating a pull request, follow
-   [`.github/pull_request_template.md`](.github/pull_request_template.md): include
-   the CLA statement, fill the change-intention subsections as described in
-   [PR descriptions](#pr-descriptions), and update checklist items accurately.
-   "This PR requires documentation updates" refers to the official docs site
-   repository ([`GreptimeTeam/docs`](https://github.com/GreptimeTeam/docs)), not
-   to rustdoc or comments in this repo. Check it only when that site would be
-   wrong or incomplete without a matching change; a change users cannot observe
-   does not need it.
-11. If the change must also land on release branches, add the matching
+10. If the change must also land on release branches, add the matching
    `backport-<target>` labels (e.g. `backport-v1.3` targets `release/v1.3`). The
    Backport workflow (`.github/workflows/backport.yml`) cherry-picks a merged PR
    onto each target branch and opens a backport PR automatically; on conflicts
    it aborts and files an issue for a manual backport.
-
-## PR descriptions
-
-Follow
-[`.github/pull_request_template.md`](.github/pull_request_template.md) and delete
-the subsections that do not apply. These rules do not relax when an LLM agent
-drafts the text: use plain, concrete sentences, skip preamble and marketing
-language, and verify every claim against the diff. The author, not the agent, is
-accountable for what the description states.
-
-| Subsection | Required content |
-| --- | --- |
-| Purpose | The problem, why this approach fits, and the requirement source (issue, discussion, RFC, incident); link it, or state that none exists. |
-| Changes | What the PR does, grouped by module or behavior rather than file by file. |
-| Behavior changes | Per case: previous behavior, new behavior, and the difference a user or operator sees. Not only the new behavior. |
-| New dependencies | Source (crates.io, git, vendored fork), why existing dependencies do not cover the need, last release, recent activity, open issues, license. |
-| Storage format or public API | A bold summary plus a compatibility matrix covering upgrade, downgrade, mixed-version cluster, wire protocol, and public API, with evidence per row; follow invariant 1 in [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md). |
 
 ## More
 
