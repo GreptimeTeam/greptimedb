@@ -1075,11 +1075,7 @@ fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
 }
 
 /// Bounds-only pruning. Selection itself is exact and decided by [`owns`].
-fn matches(
-    bounds: Bounds,
-    request: &SamplesReadRequest,
-    ids: Option<&[MetricSeriesId]>,
-) -> bool {
+fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSeriesId]>) -> bool {
     if !overlaps_time(bounds.min, bounds.max, request) {
         return false;
     }
@@ -1969,8 +1965,9 @@ async fn prefetch_blocks(
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
         // A boundary block keeps the per-block plan for timestamp pruning.
-        let selected = payload_projection.columns(block, boundary || payload_projection.time)
-        .filter(|column| !boundary || column.role == 1);
+        let selected = payload_projection
+            .columns(block, boundary || payload_projection.time)
+            .filter(|column| !boundary || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
         let first = ranges.len();
