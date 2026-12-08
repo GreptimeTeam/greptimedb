@@ -2827,6 +2827,12 @@ fn piece_domain_sets_equal(stated: &[PieceDomain], actual: &[PieceDomain]) -> bo
 
 /// The domain `domains` cover together, as the simplifier states their disjunction; `None` for the
 /// whole value domain.
+///
+/// The domains are folded into the disjunction in canonical order, so the union a set states does
+/// not depend on the order its domains were listed in: the simplifier keeps a disjunction it cannot
+/// merge as written, and `held_piece_layout` lists a holder's files in hash order while
+/// `discovered_piece_layout` states them sorted — a caller that re-dispatches the exact layout a
+/// refusal reported must be compared against the same union the refusal was computed from.
 fn piece_domain_union(domains: &[PieceDomain]) -> PieceDomain {
     let mut distinct: Vec<PartitionExpr> = Vec::with_capacity(domains.len());
     for domain in domains {
@@ -2838,6 +2844,7 @@ fn piece_domain_union(domains: &[PieceDomain]) -> PieceDomain {
             distinct.push(expr.clone());
         }
     }
+    distinct.sort_by_key(|expr| expr.as_json_str().unwrap_or_default());
     let mut union: Option<PartitionExpr> = None;
     for expr in distinct {
         union = Some(match union {
@@ -5185,5 +5192,41 @@ mod tests {
         // Each task may have read a few batches ahead into its channel before the
         // receiver went away, but must not drain the rest of its source.
         assert!(pulled.load(Ordering::Relaxed) < 100);
+    }
+
+    /// A set of domains states one union whatever order its domains are listed in.
+    ///
+    /// The simplifier keeps a disjunction it cannot merge as written — a bound that is `NULL` is
+    /// one it cannot place — so a union built in file order and one built in the sorted order a
+    /// refusal reports would otherwise be two different expressions of the same domains, and a
+    /// caller re-dispatching the exact layout a refusal stated would be refused again.
+    #[test]
+    fn test_piece_domain_union_is_independent_of_listing_order() {
+        use datatypes::value::Value;
+        use partition::expr::{Operand, RestrictedOp};
+
+        let tag_is_null = || {
+            PartitionExpr::new(
+                Operand::Column("tag".into()),
+                RestrictedOp::Eq,
+                Operand::Value(Value::Null),
+            )
+        };
+        let tag_is_seven = || {
+            PartitionExpr::new(
+                Operand::Column("tag".into()),
+                RestrictedOp::Eq,
+                Operand::Value(Value::Int64(7)),
+            )
+        };
+        let listed = [Some(tag_is_null()), Some(tag_is_seven())];
+        let reported = [Some(tag_is_seven()), Some(tag_is_null())];
+
+        assert!(
+            piece_domain_sets_equal(&listed, &reported),
+            "a refusal reports the held domains sorted; re-dispatching that layout must state \
+             the same union the refusal was computed from"
+        );
+        assert_eq!(piece_domain_union(&listed), piece_domain_union(&reported));
     }
 }
