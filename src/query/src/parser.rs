@@ -21,10 +21,12 @@ use chrono::DateTime;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
 use common_telemetry::tracing;
+use once_cell::sync::Lazy;
 use promql_parser::parser::Expr::Extension;
 use promql_parser::parser::ast::{Extension as NodeExtension, ExtensionExpr};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{EvalStmt, Expr};
+use regex::Regex;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use sql::dialect::GreptimeDbDialect;
@@ -112,6 +114,50 @@ impl Default for PromQuery {
     }
 }
 
+/// Parses a lookback delta: a number of seconds or a duration string.
+///
+/// Zero is accepted: TQL uses it to match only samples at the evaluation
+/// timestamp. Negative and non-finite values are rejected. The HTTP API
+/// replaces a zero or negative lookback with the default before this, as
+/// Prometheus does.
+fn parse_lookback(raw: &str) -> std::result::Result<Duration, String> {
+    let lookback = match raw.parse::<f64>() {
+        Ok(secs) => Duration::try_from_secs_f64(secs)
+            .map_err(|e| format!("invalid lookback '{raw}': {e}"))?,
+        Err(_) => promql_parser::util::parse_duration(raw)?,
+    };
+    // Prometheus keeps the lookback in int64 nanoseconds; a larger one would wrap in the planner.
+    if i64::try_from(lookback.as_nanos()).is_err() {
+        return Err(format!(
+            "cannot parse {raw:?} to a valid duration. It overflows int64"
+        ));
+    }
+    Ok(lookback)
+}
+
+/// A Prometheus duration string whose every part is zero, such as `0s` or `0m0s`.
+/// Units follow Prometheus' order: y, w, d, h, m, s, ms.
+static ZERO_DURATION_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(0+y)?(0+w)?(0+d)?(0+h)?(0+m)?(0+s)?(0+ms)?$").unwrap());
+
+/// Returns the lookback to evaluate with. Like Prometheus, an unset, zero or
+/// negative lookback, including a zero duration string such as `0s`, uses the
+/// default. Other values are kept for [`parse_lookback`] to accept or reject.
+pub fn lookback_or_default(lookback: Option<String>) -> String {
+    let Some(lookback) = lookback else {
+        return DEFAULT_LOOKBACK_STRING.to_string();
+    };
+    let non_positive = match lookback.parse::<f64>() {
+        Ok(secs) => secs.is_finite() && secs <= 0.0,
+        Err(_) => ZERO_DURATION_REGEX.is_match(&lookback),
+    };
+    if non_positive {
+        DEFAULT_LOOKBACK_STRING.to_string()
+    } else {
+        lookback
+    }
+}
+
 /// Query language parser, supports parsing SQL and PromQL
 pub struct QueryLanguageParser {}
 
@@ -171,11 +217,7 @@ impl QueryLanguageParser {
                 query: &query.query,
             })?;
 
-        let lookback_delta = query
-            .lookback
-            .parse::<u64>()
-            .map(Duration::from_secs)
-            .or_else(|_| promql_parser::util::parse_duration(&query.lookback))
+        let lookback_delta = parse_lookback(&query.lookback)
             .map_err(|msg| BoxedError::new(PlainError::new(msg, StatusCode::InvalidArguments)))
             .context(QueryParseSnafu {
                 query: &query.query,
@@ -526,5 +568,84 @@ mod test {
 
         let result = QueryLanguageParser::parse_promql(&promql, &QueryContext::arc()).unwrap();
         assert_eq!(format!("{result:?}"), expected);
+    }
+
+    #[test]
+    fn test_parse_promql_lookback() {
+        let parse = |lookback: &str| {
+            let query = PromQuery {
+                query: "vector(1)".to_string(),
+                start: "0".to_string(),
+                end: "100".to_string(),
+                step: "1".to_string(),
+                lookback: lookback.to_string(),
+                alias: None,
+            };
+            QueryLanguageParser::parse_promql(&query, &QueryContext::arc())
+        };
+
+        // Zero is kept: TQL uses it to match only exact timestamps.
+        for (lookback, expected) in [
+            ("0", Duration::ZERO),
+            ("0.5", Duration::from_millis(500)),
+            ("30", Duration::from_secs(30)),
+            ("1m", Duration::from_secs(60)),
+            ("9223372036", Duration::from_secs(9_223_372_036)),
+        ] {
+            let Ok(QueryStatement::Promql(eval_stmt, _)) = parse(lookback) else {
+                panic!("lookback={lookback} must parse");
+            };
+            assert_eq!(expected, eval_stmt.lookback_delta, "lookback={lookback}");
+        }
+
+        // `0s` is rejected: only the HTTP API maps it to the default.
+        for lookback in [
+            "0s",
+            "-1",
+            "-0.5",
+            "-1s",
+            "NaN",
+            "inf",
+            "-inf",
+            "1e400",
+            "9223372037",
+            "1e16",
+            "293y",
+        ] {
+            assert!(
+                parse(lookback).is_err(),
+                "lookback={lookback} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lookback_or_default() {
+        // Prometheus uses its default lookback for these.
+        for lookback in [
+            None,
+            Some("0"),
+            Some("-1"),
+            Some("-0.5"),
+            Some("0s"),
+            Some("0m0s"),
+            Some("0ms"),
+        ] {
+            assert_eq!(
+                DEFAULT_LOOKBACK_STRING,
+                lookback_or_default(lookback.map(str::to_string)),
+                "lookback={lookback:?}"
+            );
+        }
+        // Kept as given; the parser rejects the invalid ones.
+        for lookback in [
+            "30", "1m", "1h0m", "-1s", "-0s", "0 sec", "NaN", "-inf", "0x", "abc",
+        ] {
+            assert_eq!(
+                lookback,
+                lookback_or_default(Some(lookback.to_string())),
+                "lookback={lookback}"
+            );
+        }
     }
 }
