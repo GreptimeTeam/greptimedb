@@ -43,8 +43,8 @@ use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result}
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
-    FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest,
+    FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SamplesBatch,
+    SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
