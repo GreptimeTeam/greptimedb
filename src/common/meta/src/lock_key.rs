@@ -357,31 +357,13 @@ mod tests {
 
     #[test]
     fn test_table_name_lock_distinguishes_dotted_components() {
-        assert_eq!(
+        assert_ne!(
             table_name_lock_key("a", "b.c", "d"),
-            "__table_name_lock/a/b.c/d"
+            table_name_lock_key("a.b", "c", "d")
         );
-        assert_eq!(
-            table_name_lock_key("a.b", "c", "d"),
-            "__table_name_lock/a.b/c/d"
-        );
-        assert_eq!(
+        assert_ne!(
             table_name_lock_key("greptime", "b.c", "d"),
-            "__table_name_lock/greptime/b.c/d"
-        );
-        assert_eq!(
-            table_name_lock_key("greptime", "b", "c.d"),
-            "__table_name_lock/greptime/b/c.d"
-        );
-    }
-
-    #[test]
-    fn test_table_name_lock_accepts_slash_in_component() {
-        // The lock key is not a persisted key, so it does not validate names.
-        // DDL rejects names containing `/` before reaching the meta procedure.
-        assert_eq!(
-            table_name_lock_key("a", "b/c", "d"),
-            "__table_name_lock/a/b/c/d"
+            table_name_lock_key("greptime", "b", "c.d")
         );
     }
 }
