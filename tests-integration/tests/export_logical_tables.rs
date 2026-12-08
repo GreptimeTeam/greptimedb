@@ -185,6 +185,57 @@ async fn roundtrip(instance: &Arc<Instance>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn copy_table_to_csv_respects_limit() {
+    let standalone = GreptimeDbStandaloneBuilder::new("copy_table_to_csv_limit")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    sql(
+        instance,
+        "CREATE TABLE copy_source (ts TIMESTAMP TIME INDEX)",
+    )
+    .await;
+    sql(
+        instance,
+        "INSERT INTO copy_source VALUES (1000), (2000), (3000)",
+    )
+    .await;
+
+    for (name, filter, limit, expected_rows) in [
+        ("all", "", "", 3),
+        (
+            "limited",
+            ", start_time='1970-01-01T00:00:02Z'",
+            "LIMIT 1",
+            1,
+        ),
+        ("empty", "", "LIMIT 0", 0),
+        ("large", "", "LIMIT 18446744073709551615", 3),
+    ] {
+        let path = destination.path().join(format!("{name}.csv"));
+        let uri = url::Url::from_file_path(&path).unwrap();
+        let output = sql(
+            instance,
+            &format!(
+                "COPY copy_source TO '{uri}' WITH (FORMAT='csv', timestamp_format='%S'{filter}) {limit}"
+            ),
+        )
+        .await;
+        assert!(matches!(output.data, OutputData::AffectedRows(rows) if rows == expected_rows));
+        let csv = std::fs::read_to_string(path).unwrap();
+        let mut lines = csv.lines();
+        if expected_rows > 0 || !csv.is_empty() {
+            assert_eq!(lines.next(), Some("ts"));
+        }
+        if name == "limited" {
+            assert!(matches!(csv.lines().nth(1), Some("02" | "03")));
+        }
+        assert_eq!(lines.count(), expected_rows);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn physical_export_standalone_roundtrip() {
     common_telemetry::init_default_ut_logging();
     let standalone = GreptimeDbStandaloneBuilder::new("physical_export")
@@ -507,11 +558,15 @@ async fn database_export_rejects_invalid_members_before_output() {
             QueryContext::arc(),
         )
         .await;
-    assert!(matches!(result,
-        Err(frontend::error::Error::TableOperation {
-            source: operator::error::Error::InvalidDatabaseExport { reason }, ..
-        }) if reason == "duplicate output name: foo"));
-    assert!(!case_path.exists());
+    if cfg!(any(windows, target_os = "macos")) {
+        assert!(matches!(result,
+            Err(frontend::error::Error::TableOperation {
+                source: operator::error::Error::InvalidDatabaseExport { reason }, ..
+            }) if reason == "duplicate output name: foo conflicts with Foo (foo.parquet)"));
+        assert!(!case_path.exists());
+    } else {
+        assert_eq!(result.unwrap().output_files.len(), 2);
+    }
     case_req.location = "s3://export-bucket/data/".into();
     case_req.connection.extend([
         ("region".into(), "us-east-1".into()),
@@ -610,13 +665,94 @@ async fn database_export_rejects_invalid_members_before_output() {
         .await;
     assert!(matches!(result,
         Err(operator::error::Error::InvalidDatabaseExport { reason })
-            if reason == format!("duplicate output name: {duplicate_name}")));
+            if reason == format!("duplicate output name: {duplicate_name} conflicts with {duplicate_name} ({duplicate_name}.parquet)")));
     assert_eq!(
         std::fs::read_dir(destination.path().join("data"))
             .unwrap()
             .count(),
         0
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(any(windows, target_os = "macos"))]
+async fn database_export_rejects_unsafe_local_names_before_output() {
+    use common_error::ext::ErrorExt;
+    use servers::query_handler::sql::SqlQueryHandler;
+
+    let standalone = GreptimeDbStandaloneBuilder::new("unsafe_export_names")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let overlong_name = "z".repeat(252);
+    let mut cases = vec![vec!["Events", "events"]];
+    if cfg!(windows) {
+        cases.extend(
+            [
+                "job:rate5m",
+                "job:http:rate5m",
+                "a:b",
+                ":leading",
+                "con",
+                "nul.part",
+                "com0",
+                "lpt9",
+            ]
+            .map(|name| vec![name]),
+        );
+        cases.push(vec![&overlong_name]);
+    }
+    for (index, names) in cases.into_iter().enumerate() {
+        let schema = format!("unsafe_names_{index}");
+        sql(instance, &format!("CREATE DATABASE {schema}")).await;
+        for name in std::iter::once("aaa_valid").chain(names.iter().copied()) {
+            sql(
+                instance,
+                &format!("CREATE TABLE {schema}.\"{name}\" (ts TIMESTAMP TIME INDEX)"),
+            )
+            .await;
+            sql(
+                instance,
+                &format!("INSERT INTO {schema}.\"{name}\" VALUES (1)"),
+            )
+            .await;
+        }
+        for (format, experimental) in [
+            ("parquet", false),
+            ("csv", false),
+            ("json", false),
+            ("parquet", true),
+        ] {
+            for existing in [false, true] {
+                let path = destination
+                    .path()
+                    .join(format!("{index}-{format}-{experimental}-{existing}"));
+                let sentinel = path.join(format!("aaa_valid.{format}"));
+                if existing {
+                    std::fs::create_dir(&path).unwrap();
+                    std::fs::write(&sentinel, "preserved").unwrap();
+                }
+                let uri = url::Url::from_directory_path(&path).unwrap();
+                let statement = format!(
+                    "COPY DATABASE {schema} TO '{uri}' WITH (FORMAT='{format}', experimental_metric_export='{experimental}')"
+                );
+                let mut results = instance.do_query(&statement, QueryContext::arc()).await;
+                assert_eq!(results.len(), 1);
+                let error = results.remove(0).unwrap_err().output_msg();
+                assert!(error.contains("Invalid database export"), "{error}");
+                for name in &names {
+                    assert!(error.contains(name), "{error}");
+                }
+                if existing {
+                    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
+                    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+                } else {
+                    assert!(!path.exists());
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -628,8 +764,12 @@ async fn database_export_preserves_valid_table_names() {
     let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
     sql(instance, "CREATE TABLE names_physical (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) ENGINE=metric WITH (physical_metric_table='')").await;
     let mut names = vec!["ordinary#b".to_string(), "metric#b".to_string()];
+    names.push("z".repeat(247));
     if !cfg!(windows) {
         names.extend(["ordinary:b".to_string(), "metric:b".to_string()]);
+    }
+    if !cfg!(any(windows, target_os = "macos")) {
+        names.extend(["Events", "events"].map(String::from));
     }
     for name in &names {
         let engine = if name.starts_with("metric") {
@@ -873,6 +1013,7 @@ async fn packed_copy_standalone_heterogeneous_streams() {
             _: auth::UserInfoRef,
             req: auth::PermissionReq,
             targets: auth::PermissionTableTargets,
+            _current_schema: Option<&str>,
         ) -> auth::error::Result<auth::PermissionResp> {
             let denied = self.0.load(std::sync::atomic::Ordering::SeqCst)
                 && !req.is_readonly()
@@ -941,6 +1082,7 @@ async fn packed_copy_standalone_heterogeneous_streams() {
             &location,
             &connection,
             &common_datasource::object_store::LocalFileAccess::Disabled,
+            &common_datasource::object_store::RemoteStorageAccess::unrestricted(),
         )
         .await
         .unwrap();
@@ -1416,6 +1558,233 @@ async fn export_http(instance: Arc<Instance>) -> (String, tokio::task::JoinHandl
     (addr, task)
 }
 
+struct FailCopyExport {
+    concurrent_jobs: bool,
+}
+
+impl servers::interceptor::SqlQueryInterceptor for FailCopyExport {
+    type Error = frontend::error::Error;
+
+    fn pre_execute(
+        &self,
+        statement: Option<&sql::statements::statement::Statement>,
+        _plan: Option<&datafusion_expr::LogicalPlan>,
+        _ctx: session::context::QueryContextRef,
+    ) -> Result<(), Self::Error> {
+        use sql::statements::copy::{Copy, CopyDatabase};
+        use sql::statements::statement::Statement;
+        let copy_export = matches!(
+            statement,
+            Some(Statement::Copy(Copy::CopyDatabase(CopyDatabase::To(_))))
+        );
+        let other_job = matches!(
+            statement,
+            Some(Statement::ShowCreateTable(_))
+                | Some(Statement::Copy(Copy::CopyDatabase(CopyDatabase::From(_))))
+        );
+        if copy_export || (self.concurrent_jobs && other_job) {
+            return Err(operator::error::InvalidDatabaseExportSnafu {
+                reason: "injected COPY export failure",
+            }
+            .build()
+            .into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_cli_propagates_copy_failures() {
+    use servers::interceptor::SqlQueryInterceptorRef;
+    let plugins = common_base::Plugins::new();
+    plugins.insert::<SqlQueryInterceptorRef<frontend::error::Error>>(Arc::new(FailCopyExport {
+        concurrent_jobs: false,
+    }));
+    let standalone = GreptimeDbStandaloneBuilder::new("cli_copy_failures")
+        .with_plugin(plugins)
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    for name in ["Events", "events", "aaa_valid"] {
+        sql(
+            instance,
+            &format!("CREATE TABLE \"{name}\" (ts TIMESTAMP TIME INDEX)"),
+        )
+        .await;
+        sql(instance, &format!("INSERT INTO \"{name}\" VALUES (1)")).await;
+    }
+    let (addr, server) = export_http(instance.clone()).await;
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    let legacy = destination.path().join("legacy");
+    let error = run_data_cli(&[
+        "export",
+        "--addr",
+        &addr,
+        "--database",
+        "greptime-public",
+        "--target",
+        "data",
+        "--output-dir",
+        legacy.to_str().unwrap(),
+        "--no-proxy",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("SQL request failed"),
+        "{error:?}"
+    );
+    let directory = legacy.join("greptime/public");
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+
+    let uri = url::Url::from_directory_path(destination.path().join("v2")).unwrap();
+    let error = run_data_cli(&[
+        "export-v2",
+        "create",
+        "--addr",
+        &addr,
+        "--schemas",
+        "public",
+        "--to",
+        uri.as_str(),
+        "--no-proxy",
+        "--progress",
+        "never",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("SQL request failed"),
+        "{error:?}"
+    );
+
+    std::fs::write(directory.join("aaa_valid.parquet"), "invalid parquet").unwrap();
+    std::fs::write(
+        directory.join("copy_from.sql"),
+        "COPY DATABASE public FROM '<PATH/TO/FILES>' WITH (FORMAT='parquet');",
+    )
+    .unwrap();
+    let error = run_data_cli(&[
+        "import",
+        "--addr",
+        &addr,
+        "--database",
+        "greptime-public",
+        "--target",
+        "data",
+        "--input-dir",
+        legacy.to_str().unwrap(),
+        "--no-proxy",
+    ])
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("SQL request failed"),
+        "{error:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_cli_logs_failed_concurrent_schema_jobs() {
+    use common_telemetry::tracing::instrument::WithSubscriber;
+    use servers::interceptor::SqlQueryInterceptorRef;
+
+    let plugins = common_base::Plugins::new();
+    plugins.insert::<SqlQueryInterceptorRef<frontend::error::Error>>(Arc::new(FailCopyExport {
+        concurrent_jobs: true,
+    }));
+    let standalone = GreptimeDbStandaloneBuilder::new("cli_failed_schema_jobs")
+        .with_plugin(plugins)
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    let schemas = ["public", "other_schema"];
+    sql(instance, "CREATE DATABASE other_schema").await;
+    for schema in schemas {
+        sql(
+            instance,
+            &format!("CREATE TABLE {schema}.t (ts TIMESTAMP TIME INDEX)"),
+        )
+        .await;
+    }
+    let (addr, server) = export_http(instance.clone()).await;
+    let destination = tempfile::tempdir_in(common_test_util::find_workspace_path(".")).unwrap();
+    for (command, target, path_arg, message) in [
+        (
+            "export",
+            "schema",
+            "--output-dir",
+            "Failed to export database schema",
+        ),
+        (
+            "export",
+            "data",
+            "--output-dir",
+            "Failed to export database data",
+        ),
+        (
+            "import",
+            "data",
+            "--input-dir",
+            "Failed to import copy_from.sql for database",
+        ),
+    ] {
+        let path = destination.path().join(format!("{command}-{target}"));
+        if command == "import" {
+            for schema in schemas {
+                let directory = path.join("greptime").join(schema);
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::write(
+                    directory.join("copy_from.sql"),
+                    format!(
+                        "COPY DATABASE {schema} FROM '<PATH/TO/FILES>' WITH (FORMAT='parquet');"
+                    ),
+                )
+                .unwrap();
+            }
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = common_telemetry::tracing_subscriber::fmt()
+            .with_max_level(common_telemetry::tracing::Level::ERROR)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let result = run_data_cli(&[
+            command,
+            "--addr",
+            &addr,
+            "--database",
+            "greptime-*",
+            "--db-parallelism",
+            "2",
+            "--target",
+            target,
+            path_arg,
+            path.to_str().unwrap(),
+            "--no-proxy",
+        ])
+        .with_subscriber(subscriber)
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:?}").contains("SQL request failed"),
+            "{error:?}"
+        );
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        for schema in schemas {
+            let expected = format!("{message} greptime.{schema}");
+            assert_eq!(
+                logs.lines().filter(|line| line.contains(&expected)).count(),
+                1,
+                "{command} {target}: {error:?}\n{logs}"
+            );
+        }
+    }
+    server.abort();
+}
+
 #[derive(Default)]
 struct ImportRequests {
     batches: std::sync::atomic::AtomicUsize,
@@ -1426,6 +1795,7 @@ struct ImportRequests {
 async fn import_http(
     instance: Arc<Instance>,
     older: bool,
+    packed: bool,
 ) -> (String, tokio::task::JoinHandle<()>, Arc<ImportRequests>) {
     use axum::response::IntoResponse;
     use std::sync::atomic::Ordering;
@@ -1446,6 +1816,12 @@ async fn import_http(
                     if request.uri().path() == "/v1/capabilities" {
                         observed.capabilities.fetch_add(1, Ordering::SeqCst);
                         if older {
+                            if packed {
+                                return axum::Json(serde_json::json!({
+                                    "metric_packed_import": 1
+                                }))
+                                .into_response();
+                            }
                             return axum::http::StatusCode::NOT_FOUND.into_response();
                         }
                     }
@@ -1529,6 +1905,11 @@ async fn packed_export_v2_cli_local_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn packed_import_v2_without_batch_ddl_roundtrip() {
+    metric_export_v2_cli_roundtrip(false, true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn packed_export_v2_cli_s3_roundtrip() {
     if std::env::var("GT_S3_ENDPOINT_URL").is_ok_and(|e| !e.is_empty())
         && std::env::var("GT_S3_BUCKET").is_ok_and(|b| !b.is_empty())
@@ -1575,7 +1956,6 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
     });
     plugins.insert::<SqlQueryInterceptorRef<frontend::error::Error>>(faults.clone());
     let source = GreptimeDbStandaloneBuilder::new("metric_v2_source")
-        .with_experimental_metric_export()
         .with_plugin(plugins)
         .build()
         .await;
@@ -1598,6 +1978,27 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
     )
     .await;
     sql(instance, "INSERT INTO audit VALUES ('a',1,1),('z',NULL,3)").await;
+    if packed {
+        let overlong_name = "z".repeat(252);
+        for (name, engine) in [
+            (overlong_name.as_str(), ""),
+            ("Events", ""),
+            ("events", ""),
+            ("ordinary:record", ""),
+            (
+                "metric:record",
+                "ENGINE=metric WITH (on_physical_table='v2_a')",
+            ),
+        ] {
+            sql(instance, &format!("CREATE TABLE \"{name}\" (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) {engine}")).await;
+            sql(
+                instance,
+                &format!("INSERT INTO \"{name}\" VALUES ('a',1,1),('z',2,3)"),
+            )
+            .await;
+            names.push(name.into());
+        }
+    }
     sql(instance, "CREATE VIEW dashboard AS SELECT * FROM audit").await;
     let special_name = "audit.dashboard";
     let quoted_special = special_name.replace('"', "\"\"");
@@ -1606,7 +2007,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
         &format!("CREATE VIEW \"{quoted_special}\" AS SELECT * FROM audit"),
     )
     .await;
-    if packed && !s3 {
+    if packed && !s3 && !older {
         for id in 0..128 {
             let name = format!("batch_{id:03}");
             sql(instance, &format!("CREATE TABLE {name} (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) ENGINE=metric WITH (on_physical_table='v2_a')")).await;
@@ -1630,7 +2031,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
             "CREATE TABLE bulk (host STRING PRIMARY KEY, payload STRING, ts TIMESTAMP TIME INDEX)",
         )
         .await;
-        for batch in 0..64 {
+        for batch in 0..96 {
             let rows = (0..64)
                 .map(|row| {
                     let payload = (0..128)
@@ -1701,9 +2102,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
                 uri.as_str(),
                 "--schemas",
                 "public",
-                "--experimental-metric-export",
-                "--metric-data-layout",
-                "packed",
+                "--pack-metric-data",
                 "--no-proxy",
                 "--start-time",
                 "1970-01-01T00:00:00Z",
@@ -1780,7 +2179,6 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
         } else {
             "public,z_later"
         },
-        "--experimental-metric-export",
         "--no-proxy",
         "--start-time",
         "1970-01-01T00:00:00Z",
@@ -1793,7 +2191,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
     ];
     args.extend(storage_args.iter().map(String::as_str));
     if packed {
-        args.extend(["--metric-data-layout", "packed"]);
+        args.push("--pack-metric-data");
     }
     assert!(run_data_cli(&args).await.is_err());
     let before: cli::export_v2::manifest::Manifest =
@@ -1813,7 +2211,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
                 .await
                 .unwrap()
                 .content_length()
-                > 5 * 1024 * 1024
+                > common_datasource::packed_writer::WRITE_BYTES as u64
         );
     }
     let mut preserved = Vec::new();
@@ -1826,25 +2224,28 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
             .await
             .unwrap()
     );
-    store
-        .write("data/public/2/unknown.txt", "keep")
-        .await
-        .unwrap();
-    let copies = faults.copies.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(run_data_cli(&args).await.is_err());
-    assert_eq!(
-        faults.copies.load(std::sync::atomic::Ordering::SeqCst),
-        copies
-    );
-    assert_eq!(
+    if packed {
+        args.pop();
         store
-            .read("data/public/2/unknown.txt")
+            .write("data/public/2/unknown.txt", "keep")
             .await
-            .unwrap()
-            .to_vec(),
-        b"keep"
-    );
-    store.delete("data/public/2/unknown.txt").await.unwrap();
+            .unwrap();
+        let copies = faults.copies.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(run_data_cli(&args).await.is_err());
+        assert_eq!(
+            faults.copies.load(std::sync::atomic::Ordering::SeqCst),
+            copies
+        );
+        assert_eq!(
+            store
+                .read("data/public/2/unknown.txt")
+                .await
+                .unwrap()
+                .to_vec(),
+            b"keep"
+        );
+        store.delete("data/public/2/unknown.txt").await.unwrap();
+    }
     run_data_cli(&args).await.unwrap();
     let after: cli::export_v2::manifest::Manifest =
         serde_json::from_slice(&store.read("manifest.json").await.unwrap().to_vec()).unwrap();
@@ -1923,7 +2324,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
         .await;
     }
     let (target_addr, target_server, requests) =
-        import_http(target.fe_instance().clone(), older).await;
+        import_http(target.fe_instance().clone(), older, packed).await;
     let state = destination.path().join("restore-state.json");
     let mut import = vec![
         "import-v2",
@@ -1959,7 +2360,11 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
         requests.capabilities.load(Ordering::SeqCst),
         if older { 1 } else { 2 }
     );
-    assert_eq!(requests.batches.load(Ordering::SeqCst) > 1, !older);
+    if older {
+        assert_eq!(requests.batches.load(Ordering::SeqCst), 0);
+    } else {
+        assert!(requests.batches.load(Ordering::SeqCst) > 1);
+    }
     assert!(!state.exists());
     for name in names {
         let source_table = table(instance, &name).await;
@@ -2003,7 +2408,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
                 .column_schemas()
         );
     }
-    if packed {
+    if packed && !older {
         let schema_uri = format!("{uri}/schema-only");
         let mut schema_args = vec![
             "export-v2",
@@ -2015,9 +2420,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
             "--schemas",
             "public",
             "--schema-only",
-            "--experimental-metric-export",
-            "--metric-data-layout",
-            "packed",
+            "--pack-metric-data",
             "--no-proxy",
             "--progress",
             "never",
@@ -2039,7 +2442,7 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
             .build()
             .await;
         let (schema_addr, schema_server, schema_requests) =
-            import_http(schema_target.fe_instance().clone(), false).await;
+            import_http(schema_target.fe_instance().clone(), false, false).await;
         schema_requests.fail_batch.store(false, Ordering::SeqCst);
         let schema_state = destination.path().join("schema-only-state.json");
         let mut schema_import = vec![
@@ -2080,8 +2483,8 @@ async fn metric_export_v2_cli_roundtrip(s3: bool, packed: bool, older: bool) {
 }
 
 #[tokio::test]
-async fn metric_export_v2_disabled_and_legacy_cli() {
-    let source = GreptimeDbStandaloneBuilder::new("metric_v2_disabled")
+async fn metric_export_v2_requires_parquet_and_keeps_default_layout() {
+    let source = GreptimeDbStandaloneBuilder::new("metric_v2_default")
         .build()
         .await;
     let (addr, server) = export_http(source.fe_instance().clone()).await;
@@ -2099,12 +2502,15 @@ async fn metric_export_v2_disabled_and_legacy_cli() {
         "--to",
         &uri,
         "--force",
-        "--experimental-metric-export",
+        "--format",
+        "csv",
+        "--pack-metric-data",
         "--no-proxy",
         "--progress",
         "never",
     ];
-    assert!(run_data_cli(&args).await.is_err());
+    let error = run_data_cli(&args).await.unwrap_err();
+    assert!(error.to_string().contains("requires Parquet"), "{error}");
     assert_eq!(
         std::fs::read(&manifest).unwrap(),
         b"preserve-before-capability-check"
@@ -2134,80 +2540,30 @@ async fn metric_export_v2_disabled_and_legacy_cli() {
     run_data_cli(&["export-v2", "verify", "--snapshot", &uri])
         .await
         .unwrap();
+    let saved: cli::export_v2::manifest::Manifest =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(saved.version, 1);
+    assert!(!saved.is_packed());
     server.abort();
 }
 
 #[tokio::test]
 async fn metric_export_v2_refuses_missing_or_malformed_capability_before_force() {
     use axum::http::StatusCode;
+    use common_error::ext::ErrorExt;
     use serde_json::json;
-    let column = json!({"name": "EXPERIMENTAL_METRIC_EXPORT", "data_type": "String"});
-    let records = |rows, columns| {
-        json!({"records": {
-            "schema": {"column_schemas": columns},
-            "rows": rows
-        }})
-    };
-    let valid = records(json!([["true"]]), json!([column.clone()]));
-    let mut responses = [
-        (StatusCode::BAD_REQUEST, json!([])),
-        (StatusCode::OK, json!([])),
-        (StatusCode::OK, json!([[true]])),
-        (StatusCode::OK, json!([["true", "extra"]])),
-        (StatusCode::OK, json!([["true"], ["true"]])),
-    ]
-    .map(|(status, rows)| (status, json!([records(rows, json!([column.clone()]))])))
-    .to_vec();
-    responses.extend([
-        (
-            StatusCode::OK,
-            json!([
-                valid.clone(),
-                records(json!([["false"]]), json!([column.clone()]))
-            ]),
-        ),
-        (
-            StatusCode::OK,
-            json!([records(json!([["true"]]), json!([]))]),
-        ),
-        (
-            StatusCode::OK,
-            json!([records(json!([["true"]]), json!([column.clone(), column]))]),
-        ),
-        (
-            StatusCode::OK,
-            json!([records(
-                json!([["true"]]),
-                json!([{"name": "EXPERIMENTAL_METRIC_EXPORT", "data_type": "Boolean"}])
-            )]),
-        ),
-        (
-            StatusCode::OK,
-            json!([records(
-                json!([["true"]]),
-                json!([{"name": "OTHER", "data_type": "String"}])
-            )]),
-        ),
-    ]);
-    for (status, output) in responses {
-        let app =
-            axum::Router::new().route(
-                "/v1/sql",
-                axum::routing::post(
-                    move |axum::Form(form): axum::Form<
-                        std::collections::HashMap<String, String>,
-                    >| async move {
-                        assert_eq!(form["sql"], "SHOW VARIABLES experimental_metric_export");
-                        (
-                            status,
-                            axum::Json(json!({
-                                "execution_time_ms": 0,
-                                "output": output
-                            })),
-                        )
-                    },
-                ),
-            );
+    for (status, capability) in [
+        (StatusCode::NOT_FOUND, json!({})),
+        (StatusCode::OK, json!({})),
+        (StatusCode::OK, json!({"metric_packed_export": 0})),
+        (StatusCode::OK, json!({"metric_packed_export": 2})),
+        (StatusCode::OK, json!({"metric_packed_export": true})),
+        (StatusCode::OK, json!({"metric_packed_export": "1"})),
+    ] {
+        let app = axum::Router::new().route(
+            "/v1/capabilities",
+            axum::routing::get(move || async move { (status, axum::Json(capability)) }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2221,25 +2577,57 @@ async fn metric_export_v2_refuses_missing_or_malformed_capability_before_force()
             &addr,
             "--to",
             &uri,
-            "--experimental-metric-export",
+            "--pack-metric-data",
             "--force",
             "--no-proxy",
             "--progress",
             "never",
         ];
         let error = run_data_cli(&args).await.unwrap_err();
-        if status == StatusCode::OK {
-            assert!(
-                error.to_string().contains("Metric export requires"),
-                "{error}"
-            );
-        }
+        let cause = error.root_cause().unwrap_or(&error).to_string();
+        assert!(
+            cause.contains("metric_packed_export") || cause.contains("invalid capability version"),
+            "{error:?}"
+        );
         assert!(!snapshot.exists());
         std::fs::create_dir(&snapshot).unwrap();
         let manifest = snapshot.join("manifest.json");
         std::fs::write(&manifest, b"preserve").unwrap();
         assert!(run_data_cli(&args).await.is_err());
-        assert_eq!(std::fs::read(manifest).unwrap(), b"preserve");
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"preserve");
+
+        let mut packed = cli::export_v2::manifest::Manifest::new_for_export(
+            "greptime".into(),
+            vec!["public".into()],
+            false,
+            cli::export_v2::manifest::TimeRange::unbounded(),
+            cli::export_v2::manifest::DataFormat::Parquet,
+            None,
+        )
+        .unwrap();
+        packed.version = 2;
+        packed.data_layout = Some(common_datasource::packed_snapshot::PACKED_LAYOUT.into());
+        packed.validate_layout().unwrap();
+        let original = serde_json::to_vec(&packed).unwrap();
+        std::fs::write(&manifest, &original).unwrap();
+        let chunk = snapshot.join("data/public/1");
+        std::fs::create_dir_all(&chunk).unwrap();
+        let part = chunk.join("pack-000000.bin");
+        std::fs::write(&part, b"unfinished").unwrap();
+        let resume = args
+            .into_iter()
+            .filter(|arg| !matches!(*arg, "--force" | "--pack-metric-data"))
+            .collect::<Vec<_>>();
+        let resume_error = run_data_cli(&resume).await.unwrap_err();
+        assert_eq!(
+            resume_error
+                .root_cause()
+                .unwrap_or(&resume_error)
+                .to_string(),
+            cause
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), original);
+        assert_eq!(std::fs::read(&part).unwrap(), b"unfinished");
         server.abort();
     }
 }

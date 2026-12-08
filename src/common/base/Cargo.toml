@@ -14,12 +14,14 @@ async-trait.workspace = true
 bitvec = "1.0"
 bytes.workspace = true
 futures.workspace = true
+icu_properties.workspace = true
 lazy_static.workspace = true
 pin-project.workspace = true
 regex.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 strum.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 zeroize = { version = "1.6", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]

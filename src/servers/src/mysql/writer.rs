@@ -23,7 +23,7 @@ use arrow::datatypes::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_schema::{DataType, IntervalUnit};
-use chrono::{Datelike, NaiveDateTime};
+use chrono::{Datelike, NaiveDateTime, SubsecRound};
 use common_decimal::Decimal128;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -151,10 +151,31 @@ pub async fn write_output<W: AsyncWrite + Send + Sync + Unpin>(
     Ok(())
 }
 
+pub(super) fn is_no_database_selected(error: &impl ErrorExt) -> bool {
+    matches!(
+        error.as_any().downcast_ref::<session::SessionError>(),
+        Some(session::SessionError::NoDatabaseSelected {})
+    ) || std::iter::successors(error.source(), |error| error.source()).any(|error| {
+        let session_error = error.downcast_ref::<session::SessionError>().or_else(|| {
+            error
+                .downcast_ref::<common_error::ext::BoxedError>()
+                .and_then(|error| error.as_any().downcast_ref::<session::SessionError>())
+        });
+        matches!(
+            session_error,
+            Some(session::SessionError::NoDatabaseSelected {})
+        )
+    })
+}
+
 /// Handle GreptimeDB error, convert it to MySQL error
 pub fn handle_err(e: impl ErrorExt, query_ctx: QueryContextRef) -> (ErrorKind, String) {
     let status_code = e.status_code();
-    let kind = mysql_error_kind(&status_code);
+    let kind = if is_no_database_selected(&e) {
+        ErrorKind::ER_NO_DB_ERROR
+    } else {
+        mysql_error_kind(&status_code)
+    };
 
     if status_code.should_log_error() {
         let root_error = e.root_cause().unwrap_or(&e);
@@ -275,7 +296,8 @@ impl MysqlResultWriter {
                     write!(
                         &mut staged_timestamp.formatted,
                         "{}",
-                        datetime.format("%Y-%m-%d %H:%M:%S%.f")
+                        // MySQL temporal types support at most microsecond precision.
+                        datetime.trunc_subsecs(6).format("%Y-%m-%d %H:%M:%S%.f")
                     )
                     .map_err(|_| {
                         InternalSnafu {
@@ -512,7 +534,9 @@ pub fn create_mysql_column_def(schema: &SchemaRef) -> Result<Vec<Column>> {
 fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
     match status_code {
         StatusCode::Success => ErrorKind::ER_YES,
-        StatusCode::Unknown | StatusCode::External => ErrorKind::ER_UNKNOWN_ERROR,
+        StatusCode::PartialFailure | StatusCode::Unknown | StatusCode::External => {
+            ErrorKind::ER_UNKNOWN_ERROR
+        }
         StatusCode::Unsupported => ErrorKind::ER_NOT_SUPPORTED_YET,
         StatusCode::Cancelled | StatusCode::DeadlineExceeded => ErrorKind::ER_QUERY_INTERRUPTED,
         StatusCode::RuntimeResourcesExhausted => ErrorKind::ER_OUT_OF_RESOURCES,

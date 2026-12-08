@@ -14,21 +14,22 @@
 
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Write};
+use std::ops::ControlFlow;
 
-use common_catalog::consts::FILE_ENGINE;
+use common_catalog::consts::{FILE_ENGINE, RELATIONAL_ENGINE};
 use datatypes::json::{JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS, JsonSettings};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{FulltextOptions, SkippingIndexOptions};
+use datatypes::schema::{CompressionOptions, FulltextOptions, SkippingIndexOptions};
 use itertools::Itertools;
 use serde::Serialize;
 use snafu::ResultExt;
-use sqlparser::ast::{ColumnOptionDef, DataType, Expr};
+use sqlparser::ast::{ColumnOptionDef, DataType, Expr, visit_expressions_mut};
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{ColumnDef, Ident, ObjectName};
 use crate::error::{
-    InvalidFlowQuerySnafu, InvalidSqlSnafu, Result, SetFulltextOptionSnafu,
-    SetSkippingIndexOptionSnafu,
+    InvalidFlowQuerySnafu, InvalidSqlSnafu, Result, SetCompressionOptionSnafu,
+    SetFulltextOptionSnafu, SetSkippingIndexOptionSnafu,
 };
 use crate::statements::query::Query as GtQuery;
 use crate::statements::statement::Statement;
@@ -160,6 +161,8 @@ pub struct ColumnExtensions {
     ///
     /// Inverted index doesn't have options at present. There won't be any options in that map.
     pub inverted_index_options: Option<OptionMap>,
+    /// SST compression options.
+    pub compression_options: Option<OptionMap>,
     /// JSON2-specific column options.
     pub json2_options: Option<Json2Options>,
 }
@@ -198,6 +201,33 @@ impl Display for Json2Options {
             }
             f.write_char(' ')?;
             write_data_type(f, &hint.data_type)?;
+            if let Some(options) = &hint.skipping_index {
+                write!(
+                    f,
+                    " SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
+                    options.granularity,
+                    options.false_positive_rate(),
+                    options.index_type
+                )?;
+            }
+            if let Some(options) = &hint.fulltext_index
+                && options.enable
+            {
+                write!(
+                    f,
+                    " FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
+                    options.analyzer, options.case_sensitive, options.backend
+                )?;
+                if options.backend == datatypes::schema::FulltextBackend::Bloom {
+                    write!(
+                        f,
+                        ", granularity = '{}', false_positive_rate = '{}'",
+                        options.granularity,
+                        options.false_positive_rate()
+                    )?;
+                }
+                f.write_char(')')?;
+            }
             if hint.inverted_index {
                 f.write_str(" INVERTED INDEX")?;
             }
@@ -216,6 +246,8 @@ impl Json2Options {
                     path: hint.path.clone(),
                     data_type: sql_data_type_to_concrete_data_type(&hint.data_type)?,
                     inverted_index: hint.inverted_index,
+                    skipping_index: hint.skipping_index.clone(),
+                    fulltext_index: hint.fulltext_index.clone(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -231,6 +263,10 @@ pub struct JsonTypeHint {
     pub path: Vec<String>,
     pub data_type: DataType,
     pub inverted_index: bool,
+    /// Skipping index options for this hinted path.
+    pub skipping_index: Option<SkippingIndexOptions>,
+    /// Fulltext index options for a string hinted path.
+    pub fulltext_index: Option<FulltextOptions>,
 }
 
 impl Column {
@@ -294,6 +330,11 @@ impl Column {
             }
         }
 
+        if let Some(compression_options) = &self.extensions.compression_options {
+            let options = compression_options.kv_pairs();
+            write!(f, " COMPRESSION WITH({})", format_list_comma!(options))?;
+        }
+
         Ok(())
     }
 }
@@ -319,6 +360,15 @@ impl ColumnExtensions {
         ))
     }
 
+    pub fn build_compression_options(&self) -> Result<Option<CompressionOptions>> {
+        let Some(options) = self.compression_options.as_ref() else {
+            return Ok(None);
+        };
+
+        let options: HashMap<String, String> = options.clone().into_map();
+        Ok(Some(options.try_into().context(SetCompressionOptionSnafu)?))
+    }
+
     pub fn build_json_settings(&self) -> Result<Option<JsonSettings>> {
         let Some(options) = &self.json2_options else {
             return Ok(None);
@@ -337,6 +387,8 @@ impl ColumnExtensions {
                     path: hint.path,
                     data_type,
                     inverted_index: hint.inverted_index,
+                    skipping_index: hint.skipping_index,
+                    fulltext_index: hint.fulltext_index,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -379,11 +431,17 @@ pub struct Partitions {
 }
 
 impl Partitions {
-    /// set quotes to all [Ident]s from column list
+    /// Sets quotes to all column [Ident]s, in the column list and in the expressions.
     pub fn set_quote(&mut self, quote_style: char) {
         self.column_list
             .iter_mut()
             .for_each(|c| c.quote_style = Some(quote_style));
+        let _ = visit_expressions_mut(&mut self.exprs, |expr| {
+            if let Expr::Identifier(ident) = expr {
+                ident.quote_style = Some(quote_style);
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 }
 
@@ -450,7 +508,7 @@ impl CreateTable {
 
     fn write_sql(&self, f: &mut dyn Write, complete: bool) -> std::fmt::Result {
         write!(f, "CREATE ")?;
-        if self.engine == FILE_ENGINE {
+        if self.engine == FILE_ENGINE || self.engine == RELATIONAL_ENGINE {
             write!(f, "EXTERNAL ")?;
         }
         write!(f, "TABLE ")?;
@@ -795,6 +853,8 @@ mod tests {
                 path: vec!["x".repeat(8192)],
                 data_type: DataType::Text,
                 inverted_index: true,
+                skipping_index: None,
+                fulltext_index: None,
             }],
         });
         assert!(!create.consume_sql_size_budget(&mut 4096));
@@ -815,6 +875,8 @@ mod tests {
                 path: vec![path.into()],
                 data_type: DataType::Text,
                 inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
             }],
         };
         assert_eq!(
@@ -1140,26 +1202,36 @@ ENGINE=mito
                     path: vec!["i".to_string()],
                     data_type: ConcreteDataType::int64_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
                 DatatypeJsonTypeHint {
                     path: vec!["f".to_string()],
                     data_type: ConcreteDataType::float64_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
                 DatatypeJsonTypeHint {
                     path: vec!["u".to_string()],
                     data_type: ConcreteDataType::uint64_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
                 DatatypeJsonTypeHint {
                     path: vec!["s".to_string()],
                     data_type: ConcreteDataType::string_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
                 DatatypeJsonTypeHint {
                     path: vec!["b".to_string()],
                     data_type: ConcreteDataType::boolean_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
             ],
             None,
@@ -1186,6 +1258,8 @@ ENGINE=mito
                 path: vec!["u".to_string()],
                 data_type: ConcreteDataType::date_datatype(),
                 inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
             }],
             None,
         )

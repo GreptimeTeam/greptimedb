@@ -27,7 +27,7 @@ The architecture is documented at the top of `src/metric-engine/src/lib.rs`.
 | `data_region` | `src/metric-engine/src/data_region.rs` | Wraps the Mito2 data region; forwards writes and manages physical columns |
 | `row_modifier` | `src/metric-engine/src/row_modifier.rs` | Rewrites incoming rows for dense or sparse primary-key encoding |
 | `batch_modifier` | `src/metric-engine/src/batch_modifier.rs` | RecordBatch-level TSID computation and sparse primary-key encoding |
-| `state` | `src/metric-engine/src/engine/state.rs` | In-memory cache of physical columns and logical column metadata |
+| `state` | `src/metric-engine/src/engine/state.rs` | Physical columns and immutable, name-ordered logical column snapshots |
 | `repeated_task` | `src/metric-engine/src/repeated_task.rs` | Periodic metadata-region flush task |
 | `utils` | `src/metric-engine/src/utils.rs` | `RegionId` conversions (data vs metadata group), manifest encoding |
 | `config` | `src/metric-engine/src/config.rs` | `EngineConfig` (metadata flush interval) |
@@ -51,6 +51,8 @@ Mito2 data region. Queries against a physical region pass straight through.
 ## Public surface
 
 - Entry: `MetricEngine` in `src/metric-engine/src/engine.rs`, built via `try_new(mito, config)`.
+- `MetricEngine::put_regions_batch` returns each physical group's outcome with its input indices; a failed group does not stop other groups.
+- `MetricEngine::index_snapshot` reads the physical data region. Logical regions return `Unsupported`.
 - Trait: `impl RegionEngine for MetricEngine` (name = `"metric"`).
 - Depends on `mito2`, `store-api`, and `mito-codec` (sparse primary key codec).
 
@@ -63,6 +65,11 @@ Mito2 data region. Queries against a physical region pass straight through.
 - **Physical column rules** (`engine/alter/`): ordinary metric fields stay on
   logical tables; shared physical field adds are only for the native histogram
   Struct field.
+- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names the source;
+  where the manifest is published conditionally (object store WAL with write leases), a
+  metadata-path region replays the source's tail before it is writable (see mito2), and a source WAL
+  range that cannot be read blocks that catchup. `flush_region` (`engine/flush.rs`) flushes the
+  metadata region in full on a downgrade. Change the two together.
 
 ## Testing
 
@@ -74,6 +81,8 @@ cargo nextest run -p metric-engine
 
 ## Gotchas
 
+- Logical regions on the same physical table share identical column definitions.
+  Readers retain their original snapshot across cache invalidation.
 - Physical vs logical region confusion: physical regions reject direct user
   writes; operate on logical region ids.
 - TSID must be stable for the same tag set — it is a hash over sorted tag names
@@ -81,7 +90,12 @@ cargo nextest run -p metric-engine
 - Metadata reads use an LRU cache. Metadata writes take the per-region cache
   write lock and invalidate the cache after the Mito2 write succeeds; preserve
   that ordering when adding a metadata mutation path.
+- Repartition writes all remapped columns before publishing target region markers.
+  A retry can replay completed column batches.
 - Always convert ids via `utils::to_data_region_id` / `to_metadata_region_id`.
+- `MetricEngine::loaded_logical_regions` exposes physical regions' loaded logical
+  children. RegionServer captures them before drop/close and unregisters them
+  after success; physical removal must also clear logical column caches.
 
 ## Maintenance contract
 

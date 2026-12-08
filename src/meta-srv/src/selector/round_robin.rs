@@ -14,14 +14,13 @@
 
 use std::sync::atomic::AtomicUsize;
 
+use common_meta::affinity::AffinityFallback;
 use common_meta::peer::Peer;
 use snafu::{ResultExt, ensure};
 
-use crate::error::{
-    ListActiveDatanodesSnafu, ListActiveFlownodesSnafu, NoEnoughAvailableNodeSnafu, Result,
-};
+use crate::error::{self, ListActiveFlownodesSnafu, NoEnoughAvailableNodeSnafu, Result};
 use crate::metasrv::{SelectTarget, SelectorContext};
-use crate::selector::{Selector, SelectorOptions};
+use crate::selector::{Selector, SelectorOptions, common};
 
 /// Round-robin selector that returns the next peer in the list in sequence.
 /// Datanodes are ordered by their node_id.
@@ -52,37 +51,48 @@ impl RoundRobinSelector {
         }
     }
 
-    async fn get_peers(&self, opts: &SelectorOptions, ctx: &SelectorContext) -> Result<Vec<Peer>> {
+    async fn get_peers(
+        &self,
+        opts: &SelectorOptions<'_>,
+        ctx: &SelectorContext,
+    ) -> Result<Vec<Peer>> {
         let mut peers = match self.select_target {
             SelectTarget::Datanode => {
-                // 1. get alive datanodes.
-                let alive_datanodes = ctx
-                    .peer_discovery
-                    .active_datanodes(opts.workload_filter)
-                    .await
-                    .context(ListActiveDatanodesSnafu)?;
+                // 1. get alive, schedulable datanodes.
+                let alive_datanodes =
+                    common::active_schedulable_datanodes(ctx, opts.workload_filter()).await?;
 
-                // 2. filter out excluded datanodes.
+                // 2. filter by affinity, then drop the excluded datanodes.
                 alive_datanodes
                     .into_iter()
+                    .filter(|node| {
+                        opts.affinity()
+                            .is_none_or(|requirements| ctx.affinity.matches(requirements, node))
+                    })
                     .map(|node| node.peer)
-                    .filter(|p| !opts.exclude_peer_ids.contains(&p.id))
+                    .filter(|peer| !opts.exclude_peer_ids().contains(&peer.id))
                     .collect::<Vec<_>>()
             }
             SelectTarget::Flownode => ctx
                 .peer_discovery
-                .active_flownodes(opts.workload_filter)
+                .active_flownodes(opts.workload_filter())
                 .await
                 .context(ListActiveFlownodesSnafu)?
                 .into_iter()
+                .filter(|node| {
+                    opts.affinity()
+                        .is_none_or(|requirements| ctx.affinity.matches(requirements, node))
+                })
                 .map(|node| node.peer)
+                .filter(|peer| !opts.exclude_peer_ids().contains(&peer.id))
                 .collect::<Vec<_>>(),
         };
 
         ensure!(
-            !peers.is_empty(),
+            !peers.is_empty()
+                && (opts.allow_duplication() || peers.len() >= opts.min_required_items()),
             NoEnoughAvailableNodeSnafu {
-                required: opts.min_required_items,
+                required: opts.min_required_items(),
                 available: peers.len(),
                 select_target: self.select_target
             }
@@ -93,18 +103,16 @@ impl RoundRobinSelector {
 
         Ok(peers)
     }
-}
 
-#[async_trait::async_trait]
-impl Selector for RoundRobinSelector {
-    type Context = SelectorContext;
-    type Output = Vec<Peer>;
-
-    async fn select(&self, ctx: &Self::Context, opts: SelectorOptions) -> Result<Vec<Peer>> {
-        let peers = self.get_peers(&opts, ctx).await?;
+    async fn select_once(
+        &self,
+        ctx: &SelectorContext,
+        opts: &SelectorOptions<'_>,
+    ) -> Result<Vec<Peer>> {
+        let peers = self.get_peers(opts, ctx).await?;
         // choose peers
-        let mut selected = Vec::with_capacity(opts.min_required_items);
-        for _ in 0..opts.min_required_items {
+        let mut selected = Vec::with_capacity(opts.min_required_items());
+        for _ in 0..opts.min_required_items() {
             let idx = self
                 .counter
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -116,19 +124,47 @@ impl Selector for RoundRobinSelector {
     }
 }
 
+#[async_trait::async_trait]
+impl Selector for RoundRobinSelector {
+    type Context = SelectorContext;
+    type Output = Vec<Peer>;
+
+    async fn select(&self, ctx: &Self::Context, opts: SelectorOptions<'_>) -> Result<Self::Output> {
+        match self.select_once(ctx, &opts).await {
+            Err(error::Error::NoEnoughAvailableNode {
+                required,
+                available,
+                ..
+            }) if opts.affinity().is_some()
+                && ctx.affinity_fallback == AffinityFallback::Unconstrained
+                && available < required =>
+            {
+                self.select_once(ctx, &opts.without_affinity()).await
+            }
+            result => result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use common_meta::affinity::NoopAffinity;
 
     use super::*;
-    use crate::test_util::{create_meta_peer_client, put_datanodes};
+    use crate::selector::{SelectionAffinity, SelectorOptionsBuilder};
+    use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
 
     #[tokio::test]
     async fn test_round_robin_selector() {
         let selector = RoundRobinSelector::default();
         let meta_peer_client = create_meta_peer_client();
         let ctx = SelectorContext {
-            peer_discovery: meta_peer_client.clone(),
+            affinity_fallback: Default::default(),
+            affinity: Arc::new(NoopAffinity),
+            peer_discovery: Arc::new(new_node_scheduling_discovery(&meta_peer_client).1),
         };
         // add three nodes
         let peer1 = Peer {
@@ -149,13 +185,10 @@ mod test {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptions {
-                    min_required_items: 4,
-                    allow_duplication: true,
-                    exclude_peer_ids: HashSet::new(),
-                    workload_filter: None,
-                    extensions: Default::default(),
-                },
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
+                    .min_required_items(4)
+                    .allow_duplication(true)
+                    .build(),
             )
             .await
             .unwrap();
@@ -168,13 +201,10 @@ mod test {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptions {
-                    min_required_items: 2,
-                    allow_duplication: true,
-                    exclude_peer_ids: HashSet::new(),
-                    workload_filter: None,
-                    extensions: Default::default(),
-                },
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
+                    .min_required_items(2)
+                    .allow_duplication(true)
+                    .build(),
             )
             .await
             .unwrap();
@@ -187,7 +217,9 @@ mod test {
         let selector = RoundRobinSelector::new(SelectTarget::Datanode);
         let meta_peer_client = create_meta_peer_client();
         let ctx = SelectorContext {
-            peer_discovery: meta_peer_client.clone(),
+            affinity_fallback: Default::default(),
+            affinity: Arc::new(NoopAffinity),
+            peer_discovery: Arc::new(new_node_scheduling_discovery(&meta_peer_client).1),
         };
         // add three nodes
         let peer1 = Peer {
@@ -211,13 +243,10 @@ mod test {
         let peers = selector
             .select(
                 &ctx,
-                SelectorOptions {
-                    min_required_items: 1,
-                    allow_duplication: true,
-                    exclude_peer_ids: HashSet::from([2, 5]),
-                    workload_filter: None,
-                    extensions: Default::default(),
-                },
+                SelectorOptionsBuilder::new(SelectionAffinity::WithoutRequirements)
+                    .allow_duplication(true)
+                    .exclude_peer_ids(HashSet::from([2, 5]))
+                    .build(),
             )
             .await
             .unwrap();

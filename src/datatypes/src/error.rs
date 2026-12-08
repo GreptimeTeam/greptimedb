@@ -278,8 +278,23 @@ pub enum Error {
         location: Location,
     },
 
+    #[cfg(feature = "enterprise")]
+    #[snafu(display("Invalid sketch option: {}", msg))]
+    InvalidSketchOption {
+        msg: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid skipping index option: {}", msg))]
     InvalidSkippingIndexOption {
+        msg: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Invalid compression option: {}", msg))]
+    InvalidCompressionOption {
         msg: String,
         #[snafu(implicit)]
         location: Location,
@@ -328,6 +343,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid series: {reason}"))]
+    InvalidSeries {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("unexpected: {reason}"))]
     Unexpected {
         reason: String,
@@ -360,7 +382,12 @@ impl ErrorExt for Error {
             | InvalidJsonb { .. }
             | InvalidVector { .. }
             | InvalidFulltextOption { .. }
-            | InvalidSkippingIndexOption { .. } => StatusCode::InvalidArguments,
+            | InvalidSkippingIndexOption { .. }
+            | InvalidCompressionOption { .. }
+            | InvalidSeries { .. } => StatusCode::InvalidArguments,
+
+            #[cfg(feature = "enterprise")]
+            InvalidSketchOption { .. } => StatusCode::InvalidArguments,
 
             ValueExceedsPrecision { .. }
             | CastType { .. }

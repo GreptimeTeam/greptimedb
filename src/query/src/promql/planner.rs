@@ -16,18 +16,25 @@ mod at_modifier;
 mod function_plans;
 mod island;
 mod matching_filters;
+pub(crate) mod native;
+pub use native::{
+    NATIVE_PROMQL_EXTENSION_KEY, discovers_metric_name, native_promql_resolved, plan_is_native,
+};
 
 mod set_operator;
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::task::{Context, Poll};
 
 use arrow::datatypes::IntervalDayTime;
 use async_recursion::async_recursion;
 use catalog::table_source::DfTableSourceProvider;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
+use common_function::aggrs::extremum::Extremum;
 use common_function::function::FunctionContext;
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::prelude::{
@@ -60,7 +67,7 @@ use datafusion_expr::expr_fn::when;
 use datafusion_expr::utils::{conjunction, disjunction};
 use datafusion_expr::{ExprSchemable, Literal, SortExpr, TableSource, ident, lit};
 use datafusion_functions::core::coalesce;
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
 use datatypes::data_type::{ConcreteDataType, DataType as GreptimeDataType};
 use itertools::Itertools;
 use once_cell::sync::Lazy;
@@ -70,18 +77,18 @@ use promql::extension_plan::{
 };
 use promql::functions::{
     AbsentOverTime, AvgOverTime, Changes, CountOverTime, Delta, Deriv, DoubleExponentialSmoothing,
-    IDelta, Increase, LastOverTime, MatchGroupViolation, MaxOverTime, MinOverTime, MixedRange,
-    NativeHistogramAbsentOverTime, NativeHistogramAdd, NativeHistogramAggAvg,
-    NativeHistogramAggSum, NativeHistogramAvg, NativeHistogramAvgOverTime, NativeHistogramChanges,
-    NativeHistogramCount, NativeHistogramCountOverTime, NativeHistogramDelta,
-    NativeHistogramDivScalar, NativeHistogramDrop, NativeHistogramEq, NativeHistogramIDelta,
-    NativeHistogramIRate, NativeHistogramIncrease, NativeHistogramLastOverTime,
-    NativeHistogramMulScalar, NativeHistogramNeg, NativeHistogramNotEq,
-    NativeHistogramPresentOverTime, NativeHistogramRate, NativeHistogramResets,
-    NativeHistogramScalarMul, NativeHistogramStddev, NativeHistogramStdvar, NativeHistogramSub,
-    NativeHistogramSum, NativeHistogramSumOverTime, NativeHistogramToString, PredictLinear,
-    PresentOverTime, PromqlFloatToString, QuantileOverTime, Rate, Resets, Round, StddevOverTime,
-    StdvarOverTime, SumOverTime, UniqueMatchGroup, quantile_udaf,
+    IDelta, IeeeComparison, IeeeSqrt, Increase, LastOverTime, MatchGroupViolation, MaxOverTime,
+    MinOverTime, MixedRange, NativeHistogramAbsentOverTime, NativeHistogramAdd,
+    NativeHistogramAggAvg, NativeHistogramAggSum, NativeHistogramAvg, NativeHistogramAvgOverTime,
+    NativeHistogramChanges, NativeHistogramCount, NativeHistogramCountOverTime,
+    NativeHistogramDelta, NativeHistogramDivScalar, NativeHistogramDrop, NativeHistogramEq,
+    NativeHistogramIDelta, NativeHistogramIRate, NativeHistogramIncrease,
+    NativeHistogramLastOverTime, NativeHistogramMulScalar, NativeHistogramNeg,
+    NativeHistogramNotEq, NativeHistogramPresentOverTime, NativeHistogramRate,
+    NativeHistogramResets, NativeHistogramScalarMul, NativeHistogramStddev, NativeHistogramStdvar,
+    NativeHistogramSub, NativeHistogramSum, NativeHistogramSumOverTime, NativeHistogramToString,
+    PredictLinear, PresentOverTime, PromqlFloatToString, QuantileOverTime, Rate, Resets, Round,
+    StddevOverTime, StdvarOverTime, SumOverTime, UniqueMatchGroup, quantile_udaf,
 };
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::token::TokenType;
@@ -105,15 +112,20 @@ use crate::parser::{
 };
 use crate::promql::error::{
     CatalogSnafu, ColumnNotFoundSnafu, DataFusionPlanningSnafu, ExpectRangeSelectorSnafu,
-    FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidRegularExpressionSnafu,
-    InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu, MultipleMetricMatchersSnafu,
-    MultipleVectorSnafu, NoMetricMatcherSnafu, Result, SubqueryTimestampOutOfRangeSnafu,
-    TableNameNotFoundSnafu, TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
-    UnknownTableSnafu, UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu,
-    ZeroRangeSelectorSnafu,
+    FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
+    InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
+    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
+    RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
+    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu,
+    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu,
+    ZeroSubqueryStepSnafu,
 };
+use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
 
+/// Step of a subquery without an explicit one (`x[5m:]`). Prometheus uses the global
+/// evaluation interval, whose default is one minute, rather than the query step.
+const DEFAULT_SUBQUERY_STEP_MS: Millisecond = 60_000;
 /// `time()` function in PromQL.
 const SPECIAL_TIME_FUNCTION: &str = "time";
 /// `scalar()` function in PromQL.
@@ -211,6 +223,45 @@ struct PromPlannerContext {
     range_fold_offset: Option<Millisecond>,
 }
 
+/// Stack one planning descent level needs below it before the recursion grows its stack.
+///
+/// The planner recurses once per operator and the descent is a chain of nested `poll`s on boxed
+/// futures, so each level's frame is charged to the stack of the level above it. A debug build's
+/// frame is large: a chain of eight constant multiplications under a propagated matcher needs more
+/// than the 2 MiB a worker thread has, and there is no depth limit on the expressions this route
+/// accepts. The recursion grows its stack instead, at the same reserve the native runtime's own
+/// walks use.
+const PLANNER_STACK_RED_ZONE: usize = 512 * 1024;
+
+/// Stack a growth adds when the reserve above is spent. It holds several levels of the descent.
+const PLANNER_STACK_GROWTH: usize = 4 * 1024 * 1024;
+
+/// Polls one planning descent on a stack that grows on demand.
+///
+/// `stacker::maybe_grow` needs a synchronous callee to run on the segment it switches to, which an
+/// `async` body cannot be, so the growth wraps a `poll` instead: the segment stays live for that
+/// whole poll, every nested level the poll reaches included, and each nested level wraps its own
+/// poll in turn. This is the same reserve-and-grow rule `promql::native::execute` applies to the
+/// runtime node walks, which recurse synchronously.
+struct GrownStack<F>(Pin<Box<F>>);
+
+impl<F: Future> GrownStack<F> {
+    fn new(future: F) -> Self {
+        Self(Box::pin(future))
+    }
+}
+
+impl<F: Future> Future for GrownStack<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut inner = self.get_mut().0.as_mut();
+        stacker::maybe_grow(PLANNER_STACK_RED_ZONE, PLANNER_STACK_GROWTH, || {
+            inner.as_mut().poll(cx)
+        })
+    }
+}
+
 /// Result labels a vector-vector binary operation derives from its matching modifier, projected
 /// from the operand each label belongs to.
 #[derive(Debug)]
@@ -241,10 +292,11 @@ impl BinaryResultLabels {
 }
 
 impl PromPlannerContext {
-    fn from_eval_stmt(stmt: &EvalStmt) -> Self {
-        let start = stmt.start.duration_since(UNIX_EPOCH).unwrap().as_millis() as Millisecond;
-        let end = stmt.end.duration_since(UNIX_EPOCH).unwrap().as_millis() as Millisecond;
-        Self {
+    fn from_eval_stmt(stmt: &EvalStmt) -> Result<Self> {
+        // Evaluation times before the Unix epoch are valid in Prometheus.
+        let start = signed_millis_since_epoch(stmt.start)?;
+        let end = signed_millis_since_epoch(stmt.end)?;
+        Ok(Self {
             start,
             end,
             interval: stmt.interval.as_millis() as _,
@@ -252,7 +304,7 @@ impl PromPlannerContext {
             stmt_start: start,
             stmt_end: end,
             ..Default::default()
-        }
+        })
     }
 
     /// Reset all planner states
@@ -287,6 +339,24 @@ pub struct PromPlanner {
     ctx: PromPlannerContext,
     /// Optional collector passed to native histogram UDFs.
     promql_annotations: Option<PromqlAnnotationCollector>,
+    /// Whether a statement is first offered to the native fused-series compiler.
+    ///
+    /// Read per query from the context extension
+    /// [`NATIVE_PROMQL_EXTENSION_KEY`](super::planner::native::NATIVE_PROMQL_EXTENSION_KEY), and
+    /// `false` when the query says nothing: with it off, planning takes the existing path unchanged
+    /// and nothing below is reached.
+    ///
+    /// The engine-wide `QueryOptions::experimental_native_promql` is applied while `QueryEngineState`
+    /// is built; this planner reads the per-query request extension instead.
+    native_fused: bool,
+    /// Whether the binary node being planned may still offer its own subtree to the native route.
+    ///
+    /// An offer compiles a whole tree, so it is made where it covers the most: the statement root,
+    /// and the topmost binary below a node this route does not answer. Once a binary node has spent
+    /// the offer, the operands below it are planned by the existing path without offering
+    /// themselves again - re-offering each operand of a refused chain of n operators compiles its
+    /// subtrees again and costs O(n^2) passes instead of O(n).
+    native_binary_offer: bool,
 }
 
 type BinaryFieldPair<'a> = (&'a String, &'a String);
@@ -297,24 +367,46 @@ impl PromPlanner {
         stmt: &EvalStmt,
         query_engine_state: &QueryEngineState,
     ) -> Result<LogicalPlan> {
-        Self::stmt_to_plan_with_annotations(table_provider, stmt, query_engine_state, None).await
+        Self::stmt_to_plan_with_annotations(table_provider, stmt, query_engine_state, None, false)
+            .await
     }
 
     /// Plans a PromQL statement and passes the optional collector to histogram UDFs.
+    ///
+    /// `native_fused` enables the native fused-series route: the statement is offered to
+    /// [`compile`](crate::promql::native_compile::compile) first, and a statement that compiler
+    /// declines fails with the cause it recorded instead of being planned another way. See
+    /// [`Self::try_plan_native_fused`].
     pub async fn stmt_to_plan_with_annotations(
         table_provider: DfTableSourceProvider,
         stmt: &EvalStmt,
         query_engine_state: &QueryEngineState,
         promql_annotations: Option<PromqlAnnotationCollector>,
+        native_fused: bool,
     ) -> Result<LogicalPlan> {
         let mut planner = Self {
             table_provider,
-            ctx: PromPlannerContext::from_eval_stmt(stmt),
+            ctx: PromPlannerContext::from_eval_stmt(stmt)?,
             promql_annotations,
+            native_fused,
+            // The statement's own expression is offered below before anything else is planned, so
+            // the first binary node reached still holds the offer a wrapper would have spent.
+            native_binary_offer: true,
         };
 
+        // The whole statement is offered to the native compiler first, because that compiler folds
+        // a range function and the math functions over it into one tree: offered any later, the
+        // expression has already been split into the nodes those functions would have shared. A
+        // statement the route does not accept fails with the cause it recorded.
+        if let Some(plan) = planner
+            .try_plan_native_statement(&stmt.expr, query_engine_state)
+            .await?
+        {
+            return planner.strip_tsid_column(plan);
+        }
+        // Reached only when the route was never requested, or for a wrapper.
         let plan = planner
-            .prom_expr_to_plan(&stmt.expr, query_engine_state)
+            .prom_root_expr_to_plan(&stmt.expr, query_engine_state)
             .await?;
 
         // Never leak internal series identifier to output.
@@ -346,6 +438,32 @@ impl PromPlanner {
         timestamp_fn: bool,
         query_engine_state: &QueryEngineState,
     ) -> Result<LogicalPlan> {
+        // Every operator of the existing expression planning descends through here, so this is
+        // where that recursion grows its stack instead of spending the caller's, below the reserve
+        // [`PLANNER_STACK_RED_ZONE`] names. Two limits come with it:
+        //
+        // - The native fused-series route is no part of this recursion. Its own composition
+        //   recursion grows at its own boundary (`PromPlanner::try_plan_native` in `native.rs`),
+        //   not here.
+        // - The synchronous walks around it are not covered at all: the literal construction
+        //   (`try_build_literal_expr`) and the logical row-key walk
+        //   (`collect_row_key_tag_columns_from_plan`) in this file, and the topology walk
+        //   (`native_raw_plan_bounds_region_reads`), the root-parenthesis traversal
+        //   (`root_subquery`), the input-order dependency walk (`depends_on_input_order`), the
+        //   selector collection (`collect_selectors_with_set_operations`) and the native root
+        //   subquery compilation in `native.rs`, recurse synchronously on the stack their caller
+        //   has. A deep enough expression or plan still costs them that stack.
+        let step = self.prom_expr_to_plan_step(prom_expr, timestamp_fn, query_engine_state);
+        GrownStack::new(step).await
+    }
+
+    #[async_recursion]
+    async fn prom_expr_to_plan_step(
+        &mut self,
+        prom_expr: &PromExpr,
+        timestamp_fn: bool,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<LogicalPlan> {
         // An anchored range call is step-invariant: evaluate it once, at the start of the
         // evaluation, and report its result at every step; see
         // [`Self::promote_anchored_range_call`].
@@ -366,8 +484,18 @@ impl PromPlanner {
                     .await?
             }
             PromExpr::Binary(expr) => {
-                self.prom_binary_expr_to_plan(query_engine_state, expr)
-                    .await?
+                // One native offer per binary subtree: the offer at a node covers every node below
+                // it, because the compiler reads the whole tree at once. It is spent here, by the
+                // node that makes it, and handed back once the subtree is planned, so a refused
+                // chain of n operators makes one offer per position instead of one per operator
+                // and per subtree below it - O(n) instead of O(n^2). A wrapper this route cannot
+                // answer leaves the offer to the binary that sits under it.
+                let offer = std::mem::take(&mut self.native_binary_offer);
+                let plan = self
+                    .prom_binary_expr_to_plan(query_engine_state, expr, offer)
+                    .await;
+                self.native_binary_offer = offer;
+                plan?
             }
             PromExpr::Paren(ParenExpr { expr }) => {
                 self.prom_expr_to_plan_inner(expr, timestamp_fn, query_engine_state)
@@ -398,6 +526,178 @@ impl PromPlanner {
         Ok(res)
     }
 
+    /// Plans the root expression of a statement, or the expression wrapped by a root extension
+    /// such as `EXPLAIN` or an alias.
+    ///
+    /// Prometheus only accepts a range-vector expression in an instant query, whose result is
+    /// the matrix of samples the expression selects.
+    async fn prom_root_expr_to_plan(
+        &mut self,
+        prom_expr: &PromExpr,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<LogicalPlan> {
+        if matches!(prom_expr, PromExpr::Extension(_))
+            || prom_expr.value_type() != ValueType::Matrix
+        {
+            return self.prom_expr_to_plan(prom_expr, query_engine_state).await;
+        }
+        ensure!(self.ctx.start == self.ctx.end, RangeVectorInRangeQuerySnafu);
+        self.prom_range_vector_result_to_plan(prom_expr, query_engine_state)
+            .await
+    }
+
+    /// Plans the result of a range-vector expression in an instant query: the raw samples of a
+    /// range selector, or the evaluation points of a subquery, with their own timestamps.
+    ///
+    /// Range functions consume the same expressions through [`RangeManipulate`], whose range
+    /// arrays are an internal representation that must not reach the query output.
+    async fn prom_range_vector_result_to_plan(
+        &mut self,
+        prom_expr: &PromExpr,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<LogicalPlan> {
+        let mut expr = prom_expr;
+        while let PromExpr::Paren(ParenExpr { expr: inner }) = expr {
+            expr = inner;
+        }
+        match expr {
+            PromExpr::MatrixSelector(selector) => {
+                self.prom_range_selector_samples_to_plan(selector).await
+            }
+            PromExpr::Subquery(subquery) => {
+                self.prom_subquery_samples_to_plan(subquery, query_engine_state)
+                    .await
+            }
+            _ => UnsupportedExprSnafu {
+                name: format!("range vector result of {expr:?}"),
+            }
+            .fail(),
+        }
+    }
+
+    /// Selects the samples of `selector` in `(t - offset - range, t - offset]`, where `t` is the
+    /// evaluation time or the `@` anchor. Stale markers are dropped and timestamps are kept.
+    async fn prom_range_selector_samples_to_plan(
+        &mut self,
+        selector: &MatrixSelector,
+    ) -> Result<LogicalPlan> {
+        let MatrixSelector { vs, range } = selector;
+        let VectorSelector {
+            name,
+            offset,
+            matchers,
+            at,
+        } = vs;
+        let matchers = self.preprocess_label_matchers(matchers, name)?;
+        ensure!(!range.is_zero(), ZeroRangeSelectorSnafu);
+        self.ctx.range = Some(range.as_millis() as _);
+        let offset_ms = match self.at_modifier_offset(at, offset)? {
+            Some(at_offset) => at_offset,
+            None => Self::offset_millis(offset),
+        };
+        if let Some(empty_plan) = self.setup_context().await? {
+            return Ok(empty_plan);
+        }
+        let plan = self
+            .selector_to_series_normalize_plan(offset_ms, matchers, true)
+            .await?;
+        self.millisecond_time_index_plan(plan)
+    }
+
+    /// Casts a microsecond or nanosecond time index to milliseconds, the precision of every
+    /// other PromQL result and the only one the Prometheus HTTP API encodes.
+    fn millisecond_time_index_plan(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        let time_index =
+            self.ctx
+                .time_index_column
+                .as_deref()
+                .with_context(|| TimeIndexNotFoundSnafu {
+                    table: self.ctx.table_name.clone().unwrap_or_default(),
+                })?;
+        let (_, field) = plan
+            .schema()
+            .qualified_field_with_unqualified_name(time_index)
+            .context(DataFusionPlanningSnafu)?;
+        let millis = match field.data_type() {
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, _) => return Ok(plan),
+            ArrowDataType::Timestamp(_, timezone) => {
+                ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, timezone.clone())
+            }
+            other => unreachable!("time index is a timestamp, got {other}"),
+        };
+        let exprs = plan
+            .schema()
+            .iter()
+            .map(|(qualifier, field)| {
+                let column = DfExpr::Column(Column::new(qualifier.cloned(), field.name()));
+                if field.name() == time_index {
+                    column
+                        .cast_to(&millis, plan.schema())
+                        .map(|cast| cast.alias_qualified(qualifier.cloned(), field.name().clone()))
+                } else {
+                    Ok(column)
+                }
+            })
+            .collect::<datafusion::error::Result<Vec<_>>>()
+            .context(DataFusionPlanningSnafu)?;
+        LogicalPlanBuilder::from(plan)
+            .project(exprs)
+            .context(DataFusionPlanningSnafu)?
+            .build()
+            .context(DataFusionPlanningSnafu)
+    }
+
+    /// Evaluates the inner expression of `subquery` at the multiples of its step in
+    /// `(t - offset - range, t - offset]`, where `t` is the evaluation time or the `@` anchor.
+    async fn prom_subquery_samples_to_plan(
+        &mut self,
+        subquery: &SubqueryExpr,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<LogicalPlan> {
+        let SubqueryExpr {
+            expr,
+            range,
+            step,
+            offset,
+            at,
+            ..
+        } = subquery;
+        ensure!(!range.is_zero(), ZeroRangeSelectorSnafu);
+        let end = match self.at_ref_time(at, offset)? {
+            Some(anchor) => anchor,
+            None => Self::anchor_sub(self.ctx.end, Self::offset_millis(offset))?,
+        };
+        self.ctx.interval = match step {
+            Some(step) => step.as_millis() as _,
+            None => DEFAULT_SUBQUERY_STEP_MS,
+        };
+        let interval = self.ctx.interval;
+        ensure!(interval > 0, ZeroSubqueryStepSnafu);
+        let window = Self::subquery_child_window(end, end, 0, 0, range.as_millis() as _, interval)?;
+        let Some((start, end)) = window else {
+            // No step multiple falls in the window; plan the inner expression only for its
+            // schema.
+            self.ctx.start = end;
+            self.ctx.end = end;
+            let native_fused = self.native_fused;
+            self.native_fused = false;
+            let plan_result = self.prom_expr_to_plan(expr, query_engine_state).await;
+            self.native_fused = native_fused;
+            let plan = plan_result?;
+            return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: plan.schema().clone(),
+            }));
+        };
+        self.ctx.start = start;
+        self.ctx.end = end;
+        let native_fused = self.native_fused;
+        self.native_fused = false;
+        let plan_result = self.prom_expr_to_plan(expr, query_engine_state).await;
+        self.native_fused = native_fused;
+        plan_result
+    }
+
     async fn prom_subquery_expr_to_plan(
         &mut self,
         query_engine_state: &QueryEngineState,
@@ -408,7 +708,7 @@ impl PromPlanner {
             range,
             step,
             offset,
-            ..
+            at,
         } = subquery_expr;
 
         // Shift the child window back; `RangeManipulate` restores the outer timeline.
@@ -419,10 +719,11 @@ impl PromPlanner {
         };
 
         let current_interval = self.ctx.interval;
-        if let Some(step) = step {
-            self.ctx.interval = step.as_millis() as _;
-        }
-        ensure!(self.ctx.interval > 0, ZeroRangeSelectorSnafu);
+        self.ctx.interval = match step {
+            Some(step) => step.as_millis() as _,
+            None => DEFAULT_SUBQUERY_STEP_MS,
+        };
+        ensure!(self.ctx.interval > 0, ZeroSubqueryStepSnafu);
         let current_start = self.ctx.start;
         let current_end = self.ctx.end;
         // Reject an invalid parent window rather than treating it as empty.
@@ -433,10 +734,18 @@ impl PromPlanner {
                 end: current_end,
             }
         );
+        // `@` makes the subquery step-invariant: like Prometheus (`setOffsetForAtModifier`), fold
+        // the anchor into the offset and evaluate once at `current_start`, then replay the result
+        // over the outer grid. See [`Self::at_modifier_offset`].
+        let at_offset = self.at_modifier_offset(at, offset)?;
+        let (eval_end, offset_ms) = match at_offset {
+            Some(at_offset) => (current_start, at_offset),
+            None => (current_end, offset_ms),
+        };
         // An empty child needs only its schema; plan it over the valid caller window.
         let child_window = Self::subquery_child_window(
             current_start,
-            current_end,
+            eval_end,
             current_interval,
             offset_ms,
             range.as_millis() as Millisecond,
@@ -446,10 +755,14 @@ impl PromPlanner {
             self.ctx.start = child_start;
             self.ctx.end = child_end;
         }
-        let input = self.prom_expr_to_plan(expr, query_engine_state).await?;
+        let native_fused = self.native_fused;
+        self.native_fused = false;
+        let input_result = self.prom_expr_to_plan(expr, query_engine_state).await;
+        self.native_fused = native_fused;
         self.ctx.interval = current_interval;
         self.ctx.start = current_start;
         self.ctx.end = current_end;
+        let input = input_result?;
         // Return no rows with the child schema so enclosing fallbacks still work.
         let input = match child_window {
             Some(_) => input,
@@ -537,23 +850,31 @@ impl PromPlanner {
         };
 
         let manipulate = RangeManipulate::new(
-            self.ctx.start,
-            self.ctx.end,
+            current_start,
+            eval_end,
             self.ctx.interval,
             offset_ms,
             range_ms,
-            time_index_column,
+            time_index_column.clone(),
             self.ctx.field_columns.clone(),
             divide_plan,
         )
         .context(DataFusionPlanningSnafu)?;
-        // The payload timestamps are shifted by the subquery offset; see
-        // [`Self::create_range_eval_ts_expr`].
+        // The payload timestamps are shifted by the subquery offset (the rewritten one under `@`);
+        // see [`Self::create_range_eval_ts_expr`].
         self.ctx.range_fold_offset = Some(offset_ms);
-
-        Ok(LogicalPlan::Extension(Extension {
+        let manipulate = LogicalPlan::Extension(Extension {
             node: Arc::new(manipulate),
-        }))
+        });
+
+        // An anchored subquery was folded once, at `current_start`; report that window at every
+        // step of the outer grid, like an anchored range selector.
+        Ok(match at_offset {
+            Some(_) => {
+                self.replay_over_grid(manipulate, current_start, current_end, time_index_column)
+            }
+            None => manipulate,
+        })
     }
 
     async fn prom_aggr_expr_to_plan(
@@ -628,6 +949,10 @@ impl PromPlanner {
                 let builder = LogicalPlanBuilder::from(input);
                 let builder = if op.id() == token::T_COUNT_VALUES {
                     let label = Self::get_param_value_as_str(*op, param)?;
+                    ensure!(
+                        !label.is_empty(),
+                        InvalidLabelNameSnafu { label_name: label }
+                    );
                     // `count_values` must be grouped by fields,
                     // and project the fields to the new label.
                     //
@@ -958,10 +1283,13 @@ impl PromPlanner {
         })
     }
 
+    /// Plans `binary_expr`; `offer` says whether this node may still offer its subtree to the
+    /// native route, which the caller spends for the subtree it is about to plan.
     async fn prom_binary_expr_to_plan(
         &mut self,
         query_engine_state: &QueryEngineState,
         binary_expr: &PromBinaryExpr,
+        offer: bool,
     ) -> Result<LogicalPlan> {
         // promql-parser accepts fill modifiers, but Greptime does not implement the
         // required outer joins and missing-value substitution. Reject them before the
@@ -973,6 +1301,41 @@ impl PromPlanner {
                     name: "PromQL fill modifiers"
                 }
             );
+        }
+
+        // The same whole native binary the statement root was offered can sit below a
+        // legacy-only wrapper. A nested retry is valid only on the statement's own grid.
+        if self.native_fused
+            && offer
+            && self.ctx.start == self.ctx.stmt_start
+            && self.ctx.end == self.ctx.stmt_end
+        {
+            let saved = self.ctx.clone();
+            let native = self
+                .try_plan_native_fused(&PromExpr::Binary(binary_expr.clone()), query_engine_state)
+                .await;
+            self.ctx = saved;
+            if let Some(plan) = native? {
+                let mut fields = plan.schema().fields().iter();
+                if let Some(time) = fields.next().map(|field| field.name().clone()) {
+                    let values = fields
+                        .clone()
+                        .filter(|field| field.data_type() != &ArrowDataType::Utf8)
+                        .map(|field| field.name().clone())
+                        .collect();
+                    let tags = fields
+                        .filter(|field| field.data_type() == &ArrowDataType::Utf8)
+                        .map(|field| field.name().clone())
+                        .collect();
+                    self.ctx.reset();
+                    self.ctx.reset_table_name_and_schema();
+                    self.ctx.aggregation_field_labels.clear();
+                    self.ctx.time_index_column = Some(time);
+                    self.ctx.field_columns = values;
+                    self.ctx.tag_columns = tags;
+                    return Ok(plan);
+                }
+            }
         }
 
         if let Some(plan) = self.try_plan_binary_island(binary_expr).await? {
@@ -1165,48 +1528,71 @@ impl PromPlanner {
             }
             // both are columns. join them on time index
             (None, None) => {
-                let mut left_input = self.prom_expr_to_plan(lhs, query_engine_state).await?;
-                let left_field_columns = self.ctx.field_columns.clone();
-                let left_time_index_column = self.ctx.time_index_column.clone();
+                // A declined binary uses the existing planner for its operands.
+                let (mut left_input, mut left_context, mut right_input, mut right_context) = {
+                    let left = self.prom_expr_to_plan(lhs, query_engine_state).await?;
+                    let left_ctx = self.ctx.clone();
+                    let right = self.prom_expr_to_plan(rhs, query_engine_state).await?;
+                    let right_ctx = self.ctx.clone();
+                    (left, left_ctx, right, right_ctx)
+                };
+                let left_time_index_column = left_context.time_index_column.clone();
+                self.ctx = left_context.clone();
                 let mut left_table_ref = self
                     .table_ref()
                     .unwrap_or_else(|_| TableReference::bare(""));
-                let mut left_context = self.ctx.clone();
-
-                let mut right_input = self.prom_expr_to_plan(rhs, query_engine_state).await?;
-                let right_field_columns = self.ctx.field_columns.clone();
-                let right_time_index_column = self.ctx.time_index_column.clone();
+                let right_time_index_column = right_context.time_index_column.clone();
+                self.ctx = right_context.clone();
                 let mut right_table_ref = self
                     .table_ref()
                     .unwrap_or_else(|_| TableReference::bare(""));
-                let mut right_context = self.ctx.clone();
 
                 // Both operands are planned first because only the planned contexts tell a tag
                 // from a value field. The rewrite merely adds matchers to a selector, so the
-                // table reference, time index and field columns captured above stay valid.
+                // table reference and time index captured above stay valid. The field columns are
+                // read after this rewrite, because an operand it re-plans brings its own.
                 if let Some(rewritten) = matching_filters::propagate(
                     binary_expr,
                     &left_context.tag_columns,
                     &right_context.tag_columns,
                     &left_context.aggregation_field_labels,
                     &right_context.aggregation_field_labels,
+                    |label| {
+                        [&left_input, &right_input].into_iter().all(|plan| {
+                            Self::matcher_scan_schema(plan)
+                                .is_some_and(|schema| Self::scan_label_is_string(schema, label))
+                        })
+                    },
                 ) {
                     // A copied matcher belongs to the scan, not to the operand's identity:
                     // `absent()` turns `selector_matcher` into the labels it reports, so the
                     // re-planned context keeps the matchers the operand was written with.
+                    //
+                    // A rewritten operand is an expression this node's offer never compiled: that
+                    // offer read the statement as it was written, and the matcher reached the scan
+                    // afterwards. The re-plan is therefore handed the offer, which the rewritten
+                    // operand then spends on its own subtree exactly as this node spent it - so a
+                    // chain below the rewrite still costs one offer, not one per operator and not
+                    // one per operator and subtree below it.
                     if rewritten.lhs.as_ref() != lhs.as_ref() {
                         let selectors = std::mem::take(&mut left_context.selector_matcher);
-                        left_input = self
+                        let offer = std::mem::replace(&mut self.native_binary_offer, true);
+                        let replanned = self
                             .prom_expr_to_plan(&rewritten.lhs, query_engine_state)
-                            .await?;
+                            .await;
+                        self.native_binary_offer = offer;
+                        left_input = replanned?;
                         left_context = self.ctx.clone();
                         left_context.selector_matcher = selectors;
                     }
                     if rewritten.rhs.as_ref() != rhs.as_ref() {
                         let selectors = std::mem::take(&mut right_context.selector_matcher);
-                        right_input = self
+                        let offer = std::mem::replace(&mut self.native_binary_offer, true);
+                        let replanned = self
                             .prom_expr_to_plan(&rewritten.rhs, query_engine_state)
-                            .await?;
+                            .await;
+                        self.native_binary_offer = offer;
+                        right_input = replanned?;
                         right_context = self.ctx.clone();
                         right_context.selector_matcher = selectors;
                     }
@@ -1214,6 +1600,8 @@ impl PromPlanner {
                     self.ctx = right_context.clone();
                 }
 
+                let left_field_columns = left_context.field_columns.clone();
+                let right_field_columns = right_context.field_columns.clone();
                 let left_is_empty_metric = Self::is_empty_metric(&left_input);
                 let right_is_empty_metric = Self::is_empty_metric(&right_input);
 
@@ -1257,6 +1645,18 @@ impl PromPlanner {
                     }
                 } else if right_is_empty_metric && !left_is_empty_metric {
                     self.ctx = left_context.clone();
+                } else if rhs.value_type() == ValueType::Scalar
+                    && lhs.value_type() == ValueType::Vector
+                {
+                    // A computed scalar on the right (`time()`, `scalar(...)`) has no labels;
+                    // the result keeps the labels of the vector on the left.
+                    self.ctx = left_context.clone();
+                }
+                // An operand without a table name, such as a comparison filter's projection, is
+                // joined under the `""` qualifier; resolve the projected columns against it.
+                // Otherwise a time index present on both sides is ambiguous.
+                if self.ctx.table_name.is_none() {
+                    self.ctx.table_name = Some(String::new());
                 }
                 // Computed scalars reach this join path instead of the literal projection paths.
                 // Broadcast them for arithmetic in the same way as literal scalars.
@@ -2212,9 +2612,38 @@ impl PromPlanner {
         // let promql_parser::parser::ast::Extension { expr } = ext_expr;
         let expr = &ext_expr.expr;
         let children = expr.children();
-        let plan = self
-            .prom_expr_to_plan(&children[0], query_engine_state)
-            .await?;
+        if self.native_fused
+            && !matches!(
+                expr.name(),
+                ANALYZE_NODE_NAME
+                    | ANALYZE_VERBOSE_NODE_NAME
+                    | EXPLAIN_NODE_NAME
+                    | EXPLAIN_VERBOSE_NODE_NAME
+                    | ALIAS_NODE_NAME
+            )
+        {
+            return Err(native::declined_statement(
+                "unsupported_statement_extension",
+            ));
+        }
+        let native_plan = match expr.name() {
+            ANALYZE_NODE_NAME
+            | ANALYZE_VERBOSE_NODE_NAME
+            | EXPLAIN_NODE_NAME
+            | EXPLAIN_VERBOSE_NODE_NAME => {
+                self.try_plan_native_fused(&children[0], query_engine_state)
+                    .await?
+            }
+            _ => None,
+        };
+        let plan = match native_plan {
+            Some(plan) => plan,
+            // Only a route that was never requested answers `None` here; a refusal raised above.
+            None => {
+                self.prom_root_expr_to_plan(&children[0], query_engine_state)
+                    .await?
+            }
+        };
         // Wrapper for the explanation/analyze of the existing plan
         // https://docs.rs/datafusion-expr/latest/datafusion_expr/logical_plan/builder/struct.LogicalPlanBuilder.html#method.explain
         // if `analyze` is true, runs the actual plan and produces
@@ -2328,6 +2757,73 @@ impl PromPlanner {
         Ok(Matchers::new(matchers))
     }
 
+    /// The field columns `field_matchers` select from `field_columns`, in the order `field_columns`
+    /// lists them, for both planner paths.
+    ///
+    /// `=` and `!=` must name a column the table carries, while `=~` and `!~` keep or drop what they
+    /// match; a selection without an `=` or `=~` starts from every column, so `!=` and `!~` only drop.
+    fn field_columns_selected_by(
+        field_matchers: &[Matcher],
+        field_columns: &[String],
+    ) -> Result<Vec<String>> {
+        let col_set = field_columns.iter().collect::<HashSet<_>>();
+        // opt-in set
+        let mut result_set = HashSet::new();
+        // opt-out set
+        let mut reverse_set = HashSet::new();
+        for matcher in field_matchers {
+            match &matcher.op {
+                MatchOp::Equal => {
+                    if col_set.contains(&matcher.value) {
+                        let _ = result_set.insert(matcher.value.clone());
+                    } else {
+                        return Err(ColumnNotFoundSnafu {
+                            col: matcher.value.clone(),
+                        }
+                        .build());
+                    }
+                }
+                MatchOp::NotEqual => {
+                    if col_set.contains(&matcher.value) {
+                        let _ = reverse_set.insert(matcher.value.clone());
+                    } else {
+                        return Err(ColumnNotFoundSnafu {
+                            col: matcher.value.clone(),
+                        }
+                        .build());
+                    }
+                }
+                MatchOp::Re(regex) => {
+                    for col in field_columns {
+                        if regex.is_match(col) {
+                            let _ = result_set.insert(col.clone());
+                        }
+                    }
+                }
+                MatchOp::NotRe(regex) => {
+                    for col in field_columns {
+                        if regex.is_match(col) {
+                            let _ = reverse_set.insert(col.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // merge two set
+        if result_set.is_empty() {
+            result_set = col_set.into_iter().cloned().collect();
+        }
+        for col in reverse_set {
+            let _ = result_set.remove(&col);
+        }
+
+        Ok(field_columns
+            .iter()
+            .filter(|col| result_set.contains(*col))
+            .cloned()
+            .collect())
+    }
+
     async fn selector_to_series_normalize_plan(
         &mut self,
         offset_duration: Millisecond,
@@ -2356,68 +2852,12 @@ impl PromPlanner {
 
         // make a projection plan if there is any `__field__` matcher
         if let Some(field_matchers) = &self.ctx.field_column_matcher {
-            let col_set = self.ctx.field_columns.iter().collect::<HashSet<_>>();
-            // opt-in set
-            let mut result_set = HashSet::new();
-            // opt-out set
-            let mut reverse_set = HashSet::new();
-            for matcher in field_matchers {
-                match &matcher.op {
-                    MatchOp::Equal => {
-                        if col_set.contains(&matcher.value) {
-                            let _ = result_set.insert(matcher.value.clone());
-                        } else {
-                            return Err(ColumnNotFoundSnafu {
-                                col: matcher.value.clone(),
-                            }
-                            .build());
-                        }
-                    }
-                    MatchOp::NotEqual => {
-                        if col_set.contains(&matcher.value) {
-                            let _ = reverse_set.insert(matcher.value.clone());
-                        } else {
-                            return Err(ColumnNotFoundSnafu {
-                                col: matcher.value.clone(),
-                            }
-                            .build());
-                        }
-                    }
-                    MatchOp::Re(regex) => {
-                        for col in &self.ctx.field_columns {
-                            if regex.is_match(col) {
-                                let _ = result_set.insert(col.clone());
-                            }
-                        }
-                    }
-                    MatchOp::NotRe(regex) => {
-                        for col in &self.ctx.field_columns {
-                            if regex.is_match(col) {
-                                let _ = reverse_set.insert(col.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            // merge two set
-            if result_set.is_empty() {
-                result_set = col_set.into_iter().cloned().collect();
-            }
-            for col in reverse_set {
-                let _ = result_set.remove(&col);
-            }
+            let field_columns =
+                Self::field_columns_selected_by(field_matchers, &self.ctx.field_columns)?;
 
-            // mask the field columns in context using computed result set
-            self.ctx.field_columns = self
-                .ctx
-                .field_columns
-                .drain(..)
-                .filter(|col| result_set.contains(col))
-                .collect();
-
-            let exprs = result_set
-                .into_iter()
-                .map(|col| DfExpr::Column(Column::new_unqualified(col)))
+            let exprs = field_columns
+                .iter()
+                .map(|col| DfExpr::Column(Column::new_unqualified(col.as_str())))
                 .chain(self.create_tag_column_exprs()?)
                 .chain(
                     self.ctx
@@ -2435,6 +2875,9 @@ impl PromPlanner {
                 .context(DataFusionPlanningSnafu)?
                 .build()
                 .context(DataFusionPlanningSnafu)?;
+
+            // mask the field columns in context using the computed selection
+            self.ctx.field_columns = field_columns;
         }
 
         // make sort plan
@@ -2823,6 +3266,14 @@ impl PromPlanner {
             let (_, upper) = bounds(end);
             return Ok(filter(lower, upper));
         }
+        // Overlapping or touching windows form one continuous range. Use the last
+        // evaluation point, since the requested end need not lie on the step grid.
+        if window >= self.ctx.interval {
+            let (lower, _) = bounds(start);
+            let last = i128::from(start) + num_points * i128::from(self.ctx.interval);
+            let upper = last - i128::from(offset_duration);
+            return Ok(filter(lower, upper));
+        }
         let mut filters = Vec::new();
         for timestamp in (start..=end).step_by(self.ctx.interval as usize) {
             let (lower, upper) = bounds(timestamp);
@@ -2833,7 +3284,20 @@ impl PromPlanner {
             };
             filters.push(filter);
         }
-        Ok(filters.into_iter().reduce(DfExpr::or))
+        // Pair adjacent windows to keep generated expression depth logarithmic.
+        // A left fold can exceed the expression-depth guard for ordinary queries.
+        while filters.len() > 1 {
+            let mut next = Vec::with_capacity(filters.len().div_ceil(2));
+            let mut iter = filters.into_iter();
+            while let Some(left) = iter.next() {
+                next.push(match iter.next() {
+                    Some(right) => left.or(right),
+                    None => left,
+                });
+            }
+            filters = next;
+        }
+        Ok(filters.pop())
     }
 
     /// Create a table scan plan and a filter plan with given filter.
@@ -3705,12 +4169,28 @@ impl PromPlanner {
                     query_engine_state,
                 )?;
 
-                // Reserve the current field columns except the `dst_label`.
-                for value in &self.ctx.field_columns {
-                    if *value != dst_label {
-                        let expr = DfExpr::Column(Column::from_name(value));
-                        exprs.push(expr);
+                // A destination label is a tag, and a tag is published under its own name. A
+                // value field of that name would have to be dropped or renamed to make room, and
+                // neither is what the statement says, so the collision is the statement's error
+                // rather than a value quietly going missing.
+                if self
+                    .ctx
+                    .field_columns
+                    .iter()
+                    .any(|field| field == &dst_label)
+                {
+                    return UnsupportedExprSnafu {
+                        name: format!(
+                            "label_join destination label {dst_label:?} collides with a value field"
+                        ),
                     }
+                    .fail();
+                }
+
+                // Reserve the current field columns.
+                for value in &self.ctx.field_columns {
+                    let expr = DfExpr::Column(Column::from_name(value));
+                    exprs.push(expr);
                 }
 
                 // Remove it from tag columns if exists to avoid duplicated column names
@@ -3726,12 +4206,10 @@ impl PromPlanner {
                 if let Some((replace_expr, dst_label)) =
                     self.build_regexp_replace_label_expr(&mut other_input_exprs, input_schema)?
                 {
-                    // Reserve the current field columns except the `dst_label`.
+                    // Reserve the current field columns.
                     for value in &self.ctx.field_columns {
-                        if *value != dst_label {
-                            let expr = DfExpr::Column(Column::from_name(value));
-                            exprs.push(expr);
-                        }
+                        let expr = DfExpr::Column(Column::from_name(value));
+                        exprs.push(expr);
                     }
 
                     // Remove it from tag columns if exists to avoid duplicated column names
@@ -3782,9 +4260,13 @@ impl PromPlanner {
             }
             "round" => {
                 if other_input_exprs.is_empty() {
-                    other_input_exprs.push_front(0.0f64.lit());
+                    other_input_exprs.push_front(1.0f64.lit());
                 }
                 ScalarFunc::DataFusionUdf(Arc::new(Round::scalar_udf()))
+            }
+            // DataFusion's `sqrt` rejects negative input; PromQL returns NaN for it.
+            "sqrt" if !self.all_field_columns_are_native_histograms(input_schema) => {
+                ScalarFunc::DataFusionUdf(Arc::new(IeeeSqrt::scalar_udf()))
             }
             "rad" | "deg" | "sgn" if self.all_field_columns_are_native_histograms(input_schema) => {
                 ScalarFunc::DataFusionUdf(native_histogram_drop_udf(func.name))
@@ -4057,6 +4539,22 @@ impl PromPlanner {
 
         // Validate the destination label name
         Self::validate_label_name(&dst_label)?;
+        // A destination label is a tag, and a tag is published under its own name. A value field
+        // of that name would have to be dropped or renamed to make room, so report the collision
+        // before any no-op path below can silently decline the rewrite.
+        if self
+            .ctx
+            .field_columns
+            .iter()
+            .any(|field| field == &dst_label)
+        {
+            return UnsupportedExprSnafu {
+                name: format!(
+                    "label_replace destination label {dst_label:?} collides with a value field"
+                ),
+            }
+            .fail();
+        }
         let replacement = match other_input_exprs.pop_front() {
             Some(DfExpr::Literal(ScalarValue::Utf8(Some(r)), _)) => r,
             other => UnexpectedPlanExprSnafu {
@@ -4493,17 +4991,39 @@ impl PromPlanner {
             vec![]
         };
 
-        // update value column name according to the aggregators,
-        let mut new_field_columns = Vec::with_capacity(self.ctx.field_columns.len());
+        // The alias is built from normalized columns so it matches the builtin's
+        // qualified name.
+        let exprs = normalize_cols(exprs, input_plan)
+            .context(DataFusionPlanningSnafu)?
+            .into_iter()
+            .map(Self::alias_extremum_as_builtin)
+            .collect::<Vec<_>>();
 
-        let normalized_exprs =
-            normalize_cols(exprs.iter().cloned(), input_plan).context(DataFusionPlanningSnafu)?;
-        for expr in normalized_exprs {
-            new_field_columns.push(expr.schema_name().to_string());
-        }
-        self.ctx.field_columns = new_field_columns;
+        // update value column name according to the aggregators,
+        self.ctx.field_columns = exprs
+            .iter()
+            .map(|expr| expr.schema_name().to_string())
+            .collect();
 
         Ok((exprs, prev_field_exprs))
+    }
+
+    /// `prom_min`/`prom_max` keep their own names so SQL can use them next to `min`/`max`
+    /// in one aggregate. PromQL output columns keep the builtin names.
+    fn alias_extremum_as_builtin(expr: DfExpr) -> DfExpr {
+        let DfExpr::AggregateFunction(aggr) = &expr else {
+            return expr;
+        };
+        let builtin = match aggr.func.name() {
+            Extremum::MIN_NAME => min_udaf(),
+            Extremum::MAX_NAME => max_udaf(),
+            _ => return expr,
+        };
+        let name = builtin
+            .call(aggr.params.args.clone())
+            .schema_name()
+            .to_string();
+        expr.alias(name)
     }
 
     fn create_numeric_aggregate_expr(
@@ -4523,8 +5043,8 @@ impl PromPlanner {
             }
             token::T_AVG => avg_udaf().call(vec![input]),
             token::T_COUNT_VALUES | token::T_COUNT => count_udaf().call(vec![input]),
-            token::T_MIN => min_udaf().call(vec![input]),
-            token::T_MAX => max_udaf().call(vec![input]),
+            token::T_MIN => Extremum::min_udaf().call(vec![input]),
+            token::T_MAX => Extremum::max_udaf().call(vec![input]),
             // PromQL's `group()` aggregator produces 1 for each group.
             // Use `max(1.0)` (per-group) to match semantics and output type (Float64).
             token::T_GROUP => max_udaf().call(vec![lit(1_f64)]),
@@ -4868,7 +5388,15 @@ impl PromPlanner {
             .field_columns
             .iter()
             .map(|col| {
-                let mut sort_exprs = Vec::with_capacity(self.ctx.tag_columns.len() + 1);
+                let mut sort_exprs = Vec::with_capacity(self.ctx.tag_columns.len() + 2);
+                // PromQL ranks NaN last for both `topk` and `bottomk`, while DataFusion
+                // orders NaN above every number.
+                sort_exprs.push(
+                    datafusion_functions::math::expr_fn::isnan(DfExpr::Column(Column::from_name(
+                        col,
+                    )))
+                    .sort(true, true),
+                );
                 // Order by value in the specific order
                 sort_exprs.push(DfExpr::Column(Column::from_name(col)).sort(asc, true));
                 // Then tags if the values are equal,
@@ -5059,12 +5587,24 @@ impl PromPlanner {
             token::T_MOD => Ok(Box::new(move |lhs: DfExpr, rhs| {
                 Ok(cast_float(lhs) % cast_float(rhs))
             })),
-            token::T_EQLC => Ok(Box::new(|lhs, rhs| Ok(lhs.eq(rhs)))),
-            token::T_NEQ => Ok(Box::new(|lhs, rhs| Ok(lhs.not_eq(rhs)))),
-            token::T_GTR => Ok(Box::new(|lhs, rhs| Ok(lhs.gt(rhs)))),
-            token::T_LSS => Ok(Box::new(|lhs, rhs| Ok(lhs.lt(rhs)))),
-            token::T_GTE => Ok(Box::new(|lhs, rhs| Ok(lhs.gt_eq(rhs)))),
-            token::T_LTE => Ok(Box::new(|lhs, rhs| Ok(lhs.lt_eq(rhs)))),
+            token::T_EQLC => Ok(Box::new(|lhs, rhs| {
+                Ok(Self::ieee_comparison(lhs, Operator::Eq, rhs))
+            })),
+            token::T_NEQ => Ok(Box::new(|lhs, rhs| {
+                Ok(Self::ieee_comparison(lhs, Operator::NotEq, rhs))
+            })),
+            token::T_GTR => Ok(Box::new(|lhs, rhs| {
+                Ok(Self::ieee_comparison(lhs, Operator::Gt, rhs))
+            })),
+            token::T_LSS => Ok(Box::new(|lhs, rhs| {
+                Ok(Self::ieee_comparison(lhs, Operator::Lt, rhs))
+            })),
+            token::T_GTE => Ok(Box::new(|lhs, rhs| {
+                Ok(Self::ieee_comparison(lhs, Operator::GtEq, rhs))
+            })),
+            token::T_LTE => Ok(Box::new(|lhs, rhs| {
+                Ok(Self::ieee_comparison(lhs, Operator::LtEq, rhs))
+            })),
             token::T_POW => Ok(Box::new(move |lhs, rhs| {
                 Ok(DfExpr::ScalarFunction(ScalarFunction {
                     func: datafusion_functions::math::power(),
@@ -5079,6 +5619,14 @@ impl PromPlanner {
             })),
             _ => UnexpectedTokenSnafu { token }.fail(),
         }
+    }
+
+    /// Compares two expressions with IEEE 754 semantics, as PromQL does; see [`IeeeComparison`].
+    fn ieee_comparison(lhs: DfExpr, op: Operator, rhs: DfExpr) -> DfExpr {
+        DfExpr::ScalarFunction(ScalarFunction {
+            func: Arc::new(IeeeComparison::scalar_udf(op)),
+            args: vec![lhs, rhs],
+        })
     }
 
     /// Check if the given op is a [comparison operator](https://prometheus.io/docs/prometheus/latest/querying/operators/#comparison-binary-operators).
@@ -5231,6 +5779,23 @@ impl PromPlanner {
 
     fn native_histogram_arrow_type() -> ArrowDataType {
         native_histogram_value_type().as_arrow_type()
+    }
+
+    /// Matcher rewrites cover selectors beneath unary plans with one scan.
+    fn matcher_scan_schema(plan: &LogicalPlan) -> Option<&DFSchemaRef> {
+        match plan {
+            LogicalPlan::TableScan(_) => Some(plan.schema()),
+            _ => match plan.inputs().as_slice() {
+                [input] => Self::matcher_scan_schema(input),
+                _ => None,
+            },
+        }
+    }
+
+    fn scan_label_is_string(schema: &DFSchemaRef, name: &str) -> bool {
+        Self::field_column_type(schema, name)
+            .and_then(Self::string_value_data_type)
+            .is_some()
     }
 
     fn field_column_type<'a>(
@@ -6300,11 +6865,18 @@ impl PromPlanner {
 
     fn strip_tsid_column(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
         let schema = plan.schema();
-        if !schema
-            .fields()
-            .iter()
-            .any(|field| field.name() == DATA_SCHEMA_TSID_COLUMN_NAME)
-        {
+        // A series identifier is the internal `UInt64` key or the `Utf8` label synthesized from
+        // it, and only those two representations are stripped. The same name on any other column
+        // is the statement's own answer - `count(m)` aliased to `__tsid` answers an `Int64`, and a
+        // value is `Float64` or the canonical native histogram struct - so a name is not a role.
+        fn is_internal_tsid(field: &Field) -> bool {
+            field.name() == DATA_SCHEMA_TSID_COLUMN_NAME
+                && matches!(
+                    field.data_type(),
+                    ArrowDataType::UInt64 | ArrowDataType::Utf8
+                )
+        }
+        if !schema.fields().iter().any(|field| is_internal_tsid(field)) {
             return Ok(plan);
         }
 
@@ -6312,7 +6884,7 @@ impl PromPlanner {
         // the columns by their original qualified names.
         let project_exprs = schema
             .iter()
-            .filter(|(_, field)| field.name() != DATA_SCHEMA_TSID_COLUMN_NAME)
+            .filter(|(_, field)| !is_internal_tsid(field))
             .map(|(qualifier, field)| {
                 DfExpr::Column(Column::new(qualifier.cloned(), field.name().clone()))
             })

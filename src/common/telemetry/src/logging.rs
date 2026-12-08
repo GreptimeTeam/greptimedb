@@ -15,6 +15,7 @@
 //! logging stuffs, inspired by databend
 mod file_retention;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::env;
 use std::io::IsTerminal;
@@ -24,6 +25,9 @@ use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
 use common_base::serde::empty_string_as_default;
+use common_error::ext::ErrorExt;
+use common_error::status_code::StatusCode;
+use common_macro::stack_trace_debug;
 use file_retention::{DirectoryRetention, LogFileKind, build_file_appender};
 use once_cell::sync::{Lazy, OnceCell};
 use opentelemetry::trace::TracerProvider;
@@ -33,9 +37,10 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{Sampler, Tracer};
 use opentelemetry_semantic_conventions::resource;
 use serde::{Deserialize, Serialize};
+use snafu::{Location, Snafu};
 use tracing::callsite;
 use tracing::metadata::LevelFilter;
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_log::LogTracer;
 use tracing_subscriber::filter::{FilterFn, Targets};
 use tracing_subscriber::fmt::Layer;
@@ -44,6 +49,31 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, Registry, filter};
 
 use crate::tracing_sampler::{TracingSampleOptions, create_sampler};
+
+/// Failure to initialize a file appender.
+#[derive(Snafu)]
+#[stack_trace_debug]
+pub enum InitLoggingError {
+    #[snafu(display("Failed to initialize file logging in {directory}: {error}.{hint}"))]
+    FileAppender {
+        directory: String,
+        #[snafu(source)]
+        error: tracing_appender::rolling::InitError,
+        hint: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+impl ErrorExt for InitLoggingError {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::InvalidArguments
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 /// The default endpoint when use gRPC exporter protocol.
 pub const DEFAULT_OTLP_GRPC_ENDPOINT: &str = "http://localhost:4317";
@@ -57,6 +87,10 @@ pub const DEFAULT_LOGGING_DIR: &str = "logs";
 /// Handle for reloading log level
 pub static LOG_RELOAD_HANDLE: OnceCell<tracing_subscriber::reload::Handle<Targets, Registry>> =
     OnceCell::new();
+
+/// The independent dispatcher used by the `slow!` macro.
+#[doc(hidden)]
+pub static SLOW_QUERY_LOGGER: OnceCell<tracing::Dispatch> = OnceCell::new();
 
 type DynSubscriber = Layered<tracing_subscriber::reload::Layer<Targets, Registry>, Registry>;
 type OtelTraceLayer = tracing_opentelemetry::OpenTelemetryLayer<DynSubscriber, Tracer>;
@@ -261,7 +295,7 @@ enum TraceState {
 }
 
 /// The logging options that used to initialize the logger.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingOptions {
     /// The directory to store log files. If not set, logs will be written to stdout.
@@ -299,11 +333,51 @@ pub struct LoggingOptions {
     pub otlp_export_protocol: Option<OtlpExportProtocol>,
 
     /// Additional HTTP headers for OTLP exporter.
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "serialize_otlp_headers"
+    )]
     pub otlp_headers: HashMap<String, String>,
 
     /// Whether to enable per-region metrics.
     pub enable_per_region_metrics: bool,
+}
+
+impl std::fmt::Debug for LoggingOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoggingOptions")
+            .field("dir", &self.dir)
+            .field("level", &self.level)
+            .field("log_format", &self.log_format)
+            .field("max_log_files", &self.max_log_files)
+            .field("max_log_dir_size", &self.max_log_dir_size)
+            .field("append_stdout", &self.append_stdout)
+            .field("enable_file_logging", &self.enable_file_logging)
+            .field("enable_otlp_tracing", &self.enable_otlp_tracing)
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("tracing_sample_ratio", &self.tracing_sample_ratio)
+            .field("otlp_export_protocol", &self.otlp_export_protocol)
+            .field("enable_per_region_metrics", &self.enable_per_region_metrics)
+            .field("otlp_headers", &redacted_otlp_headers(&self.otlp_headers))
+            .finish()
+    }
+}
+
+fn redacted_otlp_headers(headers: &HashMap<String, String>) -> HashMap<&str, &str> {
+    headers
+        .keys()
+        .map(|key| (key.as_str(), "[REDACTED]"))
+        .collect()
+}
+
+fn serialize_otlp_headers<S>(
+    headers: &HashMap<String, String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    redacted_otlp_headers(headers).serialize(serializer)
 }
 
 /// The protocol of OTLP export.
@@ -324,7 +398,8 @@ pub struct SlowQueryOptions {
     /// Whether to enable slow query log.
     pub enable: bool,
 
-    /// The record type of slow queries.
+    /// The record type of slow queries. Log records ignore the global log level and use
+    /// the configured stdout and file destinations, format, and retention settings.
     #[serde(deserialize_with = "empty_string_as_default")]
     pub record_type: SlowQueriesRecordType,
 
@@ -359,7 +434,7 @@ pub enum SlowQueriesRecordType {
     /// Record the slow query in the system table.
     #[default]
     SystemTable,
-    /// Record the slow query in a specific logs file.
+    /// Record the slow query to the configured stdout and file destinations.
     Log,
 }
 
@@ -429,13 +504,16 @@ pub fn init_default_ut_logging() {
             level: Some(level),
             ..Default::default()
         };
-        *g = Some(init_global_logging(
-            "unittest",
-            &opts,
-            &TracingOptions::default(),
-            None,
-            None,
-        ));
+        *g = Some(
+            init_global_logging(
+                "unittest",
+                &opts,
+                &TracingOptions::default(),
+                None,
+                None,
+            )
+            .expect("failed to initialize test logging"),
+        );
 
         crate::info!("logs dir = {}", dir);
     });
@@ -453,41 +531,26 @@ pub fn init_global_logging(
     tracing_opts: &TracingOptions,
     node_id: Option<String>,
     slow_query_opts: Option<&SlowQueryOptions>,
-) -> Vec<WorkerGuard> {
-    static START: Once = Once::new();
+) -> Result<Vec<WorkerGuard>, InitLoggingError> {
+    static START: OnceCell<()> = OnceCell::new();
     let mut guards = vec![];
     let node_id = node_id.unwrap_or_else(|| "none".to_string());
 
-    START.call_once(|| {
-        // Enable log compatible layer to convert log record to tracing span.
-        LogTracer::init().expect("log tracer must be valid");
-
-        // Configure the stdout logging layer.
-        let stdout_logging_layer = if opts.append_stdout {
+    START.get_or_try_init(|| -> Result<(), InitLoggingError> {
+        let stdout_writer = if opts.append_stdout {
             let (writer, guard) = tracing_appender::non_blocking(std::io::stdout());
             guards.push(guard);
-
-            if opts.log_format == LogFormat::Json {
-                Some(
-                    Layer::new()
-                        .json()
-                        .with_writer(writer)
-                        .with_ansi(std::io::stdout().is_terminal())
-                        .boxed(),
-                )
-            } else {
-                Some(
-                    Layer::new()
-                        .with_writer(writer)
-                        .with_ansi(std::io::stdout().is_terminal())
-                        .boxed(),
-                )
-            }
+            Some(writer)
         } else {
             None
         };
+        let stdout_logging_layer = stdout_writer.clone().map(|writer| {
+            build_logging_layer(writer, opts.log_format, std::io::stdout().is_terminal())
+        });
 
         let file_logging_enabled = opts.enable_file_logging && !opts.dir.is_empty();
+        let slow_query_logging_enabled = slow_query_opts
+            .is_some_and(|opts| opts.enable && opts.record_type == SlowQueriesRecordType::Log);
 
         let retention = file_logging_enabled
             .then(|| {
@@ -498,21 +561,11 @@ pub fn init_global_logging(
         // Configure the file logging layer with rolling policy.
         let file_logging_layer = if file_logging_enabled {
             let rolling_appender =
-                build_file_appender(opts, LogFileKind::Default, retention.as_ref());
+                build_file_appender(opts, LogFileKind::Default, retention.as_ref())?;
             let (writer, guard) = tracing_appender::non_blocking(rolling_appender);
             guards.push(guard);
 
-            if opts.log_format == LogFormat::Json {
-                Some(
-                    Layer::new()
-                        .json()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .boxed(),
-                )
-            } else {
-                Some(Layer::new().with_writer(writer).with_ansi(false).boxed())
-            }
+            Some(build_logging_layer(writer, opts.log_format, false))
         } else {
             None
         };
@@ -520,34 +573,37 @@ pub fn init_global_logging(
         // Configure the error file logging layer with rolling policy.
         let err_file_logging_layer = if file_logging_enabled {
             let rolling_appender =
-                build_file_appender(opts, LogFileKind::Error, retention.as_ref());
+                build_file_appender(opts, LogFileKind::Error, retention.as_ref())?;
             let (writer, guard) = tracing_appender::non_blocking(rolling_appender);
             guards.push(guard);
 
-            if opts.log_format == LogFormat::Json {
-                Some(
-                    Layer::new()
-                        .json()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_filter(filter::LevelFilter::ERROR)
-                        .boxed(),
-                )
-            } else {
-                Some(
-                    Layer::new()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_filter(filter::LevelFilter::ERROR)
-                        .boxed(),
-                )
-            }
+            Some(
+                build_logging_layer(writer, opts.log_format, false)
+                    .with_filter(filter::LevelFilter::ERROR),
+            )
         } else {
             None
         };
 
-        let slow_query_logging_layer =
-            build_slow_query_logger(opts, slow_query_opts, retention.as_ref(), &mut guards);
+        let slow_query_logger = if slow_query_logging_enabled {
+            Some(build_slow_query_logger(
+                opts,
+                stdout_writer,
+                retention.as_ref(),
+                &mut guards,
+            )?)
+        } else {
+            None
+        };
+
+        // Build all file appenders before installing any global logging state.
+        // A filesystem failure can then be returned without poisoning initialization.
+        LogTracer::init().expect("log tracer must be valid");
+        if let Some(logger) = slow_query_logger {
+            SLOW_QUERY_LOGGER
+                .set(logger)
+                .expect("slow query logger already initialized");
+        }
 
         if let Some(retention) = &retention {
             retention.initialize();
@@ -625,7 +681,6 @@ pub fn init_global_logging(
                 .with(stdout_logging_layer)
                 .with(file_logging_layer)
                 .with(err_file_logging_layer)
-                .with(slow_query_logging_layer)
         };
 
         // consume the `tracing_opts` to avoid "unused" warnings.
@@ -637,16 +692,16 @@ pub fn init_global_logging(
             .with(dyn_trace_layer)
             .with(stdout_logging_layer)
             .with(file_logging_layer)
-            .with(err_file_logging_layer)
-            .with(slow_query_logging_layer);
+            .with(err_file_logging_layer);
 
         global::set_text_map_propagator(TraceContextPropagator::new());
 
         tracing::subscriber::set_global_default(subscriber)
             .expect("error setting global tracing subscriber");
-    });
+        Ok(())
+    })?;
 
-    guards
+    Ok(guards)
 }
 
 fn create_tracer(app_name: &str, node_id: &str, opts: &LoggingOptions) -> Tracer {
@@ -727,59 +782,52 @@ fn build_otlp_exporter(opts: &LoggingOptions) -> SpanExporter {
     }
 }
 
-fn build_slow_query_logger<S>(
+fn build_slow_query_logger(
     opts: &LoggingOptions,
-    slow_query_opts: Option<&SlowQueryOptions>,
+    stdout_writer: Option<NonBlocking>,
     retention: Option<&DirectoryRetention>,
     guards: &mut Vec<WorkerGuard>,
-) -> Option<Box<dyn tracing_subscriber::Layer<S> + Send + Sync + 'static>>
-where
-    S: tracing::Subscriber
-        + Send
-        + 'static
-        + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
-{
-    if let Some(slow_query_opts) = slow_query_opts {
-        if opts.enable_file_logging
-            && !opts.dir.is_empty()
-            && slow_query_opts.enable
-            && slow_query_opts.record_type == SlowQueriesRecordType::Log
-        {
-            let rolling_appender = build_file_appender(opts, LogFileKind::SlowQuery, retention);
-            let (writer, guard) = tracing_appender::non_blocking(rolling_appender);
-            guards.push(guard);
-
-            // Only logs if the field contains "slow".
-            let slow_query_filter = FilterFn::new(|metadata| {
-                metadata
-                    .fields()
-                    .iter()
-                    .any(|field| field.name().contains("slow"))
-            });
-
-            if opts.log_format == LogFormat::Json {
-                Some(
-                    Layer::new()
-                        .json()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_filter(slow_query_filter)
-                        .boxed(),
-                )
-            } else {
-                Some(
-                    Layer::new()
-                        .with_writer(writer)
-                        .with_ansi(false)
-                        .with_filter(slow_query_filter)
-                        .boxed(),
-                )
-            }
-        } else {
-            None
-        }
+) -> Result<tracing::Dispatch, InitLoggingError> {
+    let stdout_layer = stdout_writer.map(|writer| {
+        build_logging_layer(writer, opts.log_format, std::io::stdout().is_terminal())
+    });
+    let file_layer = if opts.enable_file_logging && !opts.dir.is_empty() {
+        let rolling_appender = build_file_appender(opts, LogFileKind::SlowQuery, retention)?;
+        let (writer, guard) = tracing_appender::non_blocking(rolling_appender);
+        guards.push(guard);
+        Some(build_logging_layer(writer, opts.log_format, false))
     } else {
         None
+    };
+    // Avoid enabling unrelated callsites through this independently registered dispatcher.
+    let filter = FilterFn::new(|metadata| {
+        *metadata.level() == tracing::Level::INFO && metadata.fields().field("slow").is_some()
+    })
+    .with_max_level_hint(LevelFilter::INFO);
+    Ok(tracing::Dispatch::new(
+        Registry::default()
+            .with(filter)
+            .with(stdout_layer)
+            .with(file_layer),
+    ))
+}
+
+fn build_logging_layer<S>(
+    writer: NonBlocking,
+    log_format: LogFormat,
+    ansi: bool,
+) -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+{
+    if log_format == LogFormat::Json {
+        Layer::new()
+            .json()
+            .with_writer(writer)
+            .with_ansi(ansi)
+            .boxed()
+    } else {
+        Layer::new().with_writer(writer).with_ansi(ansi).boxed()
     }
 }
 
@@ -793,6 +841,271 @@ mod tests {
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
     use super::*;
+
+    #[test]
+    fn test_file_logging_initialization_failure() {
+        const CHILD_ENV: &str = "GREPTIME_TEST_LOGGING_INIT_FAILURE";
+        if env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging::tests::test_file_logging_initialization_failure",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = LoggingOptions {
+            dir: dir.path().to_str().unwrap().to_string(),
+            max_log_dir_size: ReadableSize::mb(1),
+            append_stdout: false,
+            ..Default::default()
+        };
+        let slow_opts = SlowQueryOptions {
+            enable: true,
+            record_type: SlowQueriesRecordType::Log,
+            ..Default::default()
+        };
+        for link in [
+            ".greptimedb.current",
+            ".greptimedb-err.current",
+            ".greptimedb-slow-queries.current",
+        ] {
+            let path = dir.path().join(link);
+            // A directory collision fails even on runners allowed to create symlinks.
+            std::fs::create_dir(&path).unwrap();
+            let error = init_global_logging(
+                "test",
+                &opts,
+                &TracingOptions::default(),
+                None,
+                Some(&slow_opts),
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("logging.max_log_dir_size"), "{message}");
+            assert!(message.contains(&opts.dir), "{message}");
+            assert!(message.contains("Developer Mode"), "{message}");
+            assert!(LOG_RELOAD_HANDLE.get().is_none());
+            assert!(SLOW_QUERY_LOGGER.get().is_none());
+            std::fs::remove_dir(path).unwrap();
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_symlink() {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+
+        // Disabling retention succeeds with the same collision and after failed attempts.
+        std::fs::create_dir(dir.path().join(".greptimedb.current")).unwrap();
+        opts.max_log_dir_size = ReadableSize::default();
+        let guards = init_global_logging(
+            "test",
+            &opts,
+            &TracingOptions::default(),
+            None,
+            Some(&slow_opts),
+        )
+        .unwrap();
+        crate::error!("logging works after initialization failures");
+        drop(guards);
+        let error_log = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("greptimedb-err.")
+            })
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(error_log)
+                .unwrap()
+                .contains("logging works after initialization failures")
+        );
+    }
+
+    #[test]
+    fn test_slow_query_logging() {
+        const CASE_ENV: &str = "GREPTIME_TEST_SLOW_QUERY_LOGGING";
+        let Ok(case) = env::var(CASE_ENV) else {
+            // Each configuration needs a fresh process because logging initializes only once.
+            for case in [
+                "text",
+                "json",
+                "disabled",
+                "system_table",
+                "file_disabled",
+                "stdout_only_json",
+                "stdout_disabled",
+                "no_directory",
+                "no_options",
+            ] {
+                let output = std::process::Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "logging::tests::test_slow_query_logging",
+                        "--nocapture",
+                    ])
+                    .env(CASE_ENV, case)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "case {case} failed:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                let expected_slow_queries = if matches!(
+                    case,
+                    "text" | "json" | "file_disabled" | "stdout_only_json" | "no_directory"
+                ) {
+                    4
+                } else {
+                    0
+                };
+                assert_eq!(
+                    stdout.matches("SELECT 1").count(),
+                    expected_slow_queries,
+                    "{case}: {stdout}"
+                );
+                assert_eq!(
+                    stdout.matches("SELECT 2").count(),
+                    expected_slow_queries,
+                    "{case}: {stdout}"
+                );
+                assert_eq!(
+                    stdout.matches("custom_slow_target").count(),
+                    expected_slow_queries,
+                    "{case}: {stdout}"
+                );
+                if case != "stdout_disabled" {
+                    assert_eq!(
+                        stdout.matches("ordinary-info").count(),
+                        1,
+                        "{case}: {stdout}"
+                    );
+                    assert_eq!(
+                        stdout.matches("ordinary-warning").count(),
+                        2,
+                        "{case}: {stdout}"
+                    );
+                } else {
+                    assert!(!stdout.contains("ordinary-"), "{stdout}");
+                }
+                if matches!(case, "json" | "stdout_only_json") {
+                    for line in stdout.lines().filter(|line| line.contains("SELECT")) {
+                        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                        assert_eq!(event["fields"]["slow"], true);
+                        assert_eq!(event["level"], "INFO");
+                    }
+                }
+            }
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = LoggingOptions {
+            dir: if case == "no_directory" {
+                String::new()
+            } else {
+                dir.path().to_str().unwrap().to_string()
+            },
+            level: Some("warn".to_string()),
+            log_format: if matches!(case.as_str(), "json" | "stdout_only_json") {
+                LogFormat::Json
+            } else {
+                LogFormat::Text
+            },
+            append_stdout: case != "stdout_disabled",
+            enable_file_logging: !matches!(case.as_str(), "file_disabled" | "stdout_only_json"),
+            max_log_dir_size: ReadableSize::mb(1),
+            ..Default::default()
+        };
+        let slow_opts = SlowQueryOptions {
+            enable: case != "disabled",
+            record_type: if case == "system_table" {
+                SlowQueriesRecordType::SystemTable
+            } else {
+                SlowQueriesRecordType::Log
+            },
+            ..Default::default()
+        };
+        let guards = init_global_logging(
+            "slow-query-test",
+            &opts,
+            &TracingOptions::default(),
+            None,
+            (case != "no_options").then_some(&slow_opts),
+        )
+        .unwrap();
+
+        for level in ["warn", "error", "off", "info"] {
+            LOG_RELOAD_HANDLE
+                .get()
+                .unwrap()
+                .reload(level.parse::<Targets>().unwrap())
+                .unwrap();
+            crate::info!(slow_operation = true, "ordinary-info");
+            crate::warn!("ordinary-warning");
+            crate::slow!(query = "SELECT 1", cost = 31, threshold = 30);
+            crate::slow!(target: "custom_slow_target", query = "SELECT 2");
+        }
+        // Dropping the guards flushes the asynchronous writers before reading the files.
+        drop(guards);
+
+        let mut slow_logs = String::new();
+        let mut regular_logs = String::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_str().unwrap();
+            if name.starts_with("greptimedb-slow-queries.") {
+                slow_logs.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+            } else if name.starts_with("greptimedb.") {
+                regular_logs.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+
+        if matches!(case.as_str(), "text" | "json" | "stdout_disabled") {
+            assert_eq!(slow_logs.lines().count(), 8, "{slow_logs}");
+            assert_eq!(slow_logs.matches("SELECT 1").count(), 4);
+            assert_eq!(slow_logs.matches("SELECT 2").count(), 4);
+            assert_eq!(slow_logs.matches("custom_slow_target").count(), 4);
+            assert!(!slow_logs.contains("ordinary-"));
+            if case == "json" {
+                for line in slow_logs.lines() {
+                    let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(event["fields"]["slow"], true);
+                    assert_eq!(event["level"], "INFO");
+                }
+            }
+        } else {
+            assert!(slow_logs.is_empty(), "{slow_logs}");
+        }
+        if matches!(
+            case.as_str(),
+            "file_disabled" | "stdout_only_json" | "no_directory"
+        ) {
+            assert!(regular_logs.is_empty(), "{regular_logs}");
+        } else {
+            assert_eq!(regular_logs.matches("ordinary-info").count(), 1);
+            assert_eq!(regular_logs.matches("ordinary-warning").count(), 2);
+            assert!(!regular_logs.contains("SELECT"), "{regular_logs}");
+        }
+    }
 
     #[test]
     fn test_trace_switch_preserves_active_spans() {
@@ -1121,6 +1434,26 @@ mod tests {
         let http_json = r#""http""#;
         let protocol: OtlpExportProtocol = serde_json::from_str(http_json).unwrap();
         assert_eq!(protocol, OtlpExportProtocol::Http);
+    }
+
+    #[test]
+    fn test_otlp_headers_are_redacted() {
+        let options: LoggingOptions = serde_json::from_value(serde_json::json!({
+            "otlp_headers": {"authorization": "Bearer otlp-secret", "x-api-key": "api-secret"}
+        }))
+        .unwrap();
+        assert_eq!(options.otlp_headers["authorization"], "Bearer otlp-secret");
+        assert_eq!(options.otlp_headers["x-api-key"], "api-secret");
+        for output in [
+            serde_json::to_string(&options).unwrap(),
+            format!("{options:#?}"),
+        ] {
+            assert!(!output.contains("otlp-secret"));
+            assert!(!output.contains("api-secret"));
+            assert!(output.contains("authorization"));
+            assert!(output.contains("x-api-key"));
+            assert!(output.contains("[REDACTED]"));
+        }
     }
 
     #[test]

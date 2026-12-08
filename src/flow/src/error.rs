@@ -36,19 +36,6 @@ use crate::FlowId;
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
-    #[snafu(display(
-        "Failed to insert into flow: region_id={}, flow_ids={:?}",
-        region_id,
-        flow_ids
-    ))]
-    InsertIntoFlow {
-        region_id: u64,
-        flow_ids: Vec<u64>,
-        source: BoxedError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Flow engine is still recovering"))]
     FlowNotRecovered {
         #[snafu(implicit)]
@@ -166,6 +153,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Permission denied: {reason}"))]
+    PermissionDenied {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Datatypes error: {source} with extra message: {extra}"))]
     Datatypes {
         source: datatypes::Error,
@@ -232,25 +226,11 @@ pub enum Error {
         source: servers::error::Error,
     },
 
-    #[snafu(display("Failed to initialize meta client"))]
-    MetaClientInit {
-        #[snafu(implicit)]
-        location: Location,
-        source: meta_client::error::Error,
-    },
-
     #[snafu(display("Failed to parse address {}", addr))]
     ParseAddr {
         addr: String,
         #[snafu(source)]
         error: std::net::AddrParseError,
-    },
-
-    #[snafu(display("Failed to get cache from cache registry: {}", name))]
-    CacheRequired {
-        #[snafu(implicit)]
-        location: Location,
-        name: String,
     },
 
     #[snafu(display("Invalid request: {context}"))]
@@ -309,7 +289,6 @@ impl ErrorExt for Error {
         match self {
             Self::JoinTask { .. }
             | Self::Datafusion { .. }
-            | Self::InsertIntoFlow { .. }
             | Self::NoAvailableFrontend { .. }
             | Self::FlowNotRecovered { .. } => StatusCode::Internal,
             Self::FlowAlreadyExist { .. } => StatusCode::TableAlreadyExists,
@@ -318,20 +297,26 @@ impl ErrorExt for Error {
             | Self::ListFlows { .. } => StatusCode::TableNotFound,
             Self::FlowNotFound { .. } => StatusCode::FlowNotFound,
             Self::Plan { .. } | Self::Datatypes { .. } => StatusCode::PlanQuery,
-            Self::CreateFlow { .. }
-            | Self::CreateSinkTable { .. }
-            | Self::Arrow { .. }
-            | Self::Time { .. } => StatusCode::EngineExecuteQuery,
+            Self::PermissionDenied { .. } => StatusCode::PermissionDenied,
+            Self::CreateFlow { source, .. } => {
+                if source.status_code() == StatusCode::PermissionDenied {
+                    StatusCode::PermissionDenied
+                } else {
+                    StatusCode::EngineExecuteQuery
+                }
+            }
+            Self::CreateSinkTable { .. } | Self::Arrow { .. } | Self::Time { .. } => {
+                StatusCode::EngineExecuteQuery
+            }
             Self::Unexpected { .. }
             | Self::SyncCheckTask { .. }
             | Self::IllegalCheckTaskState { .. } => StatusCode::Unexpected,
             Self::Unsupported { .. } => StatusCode::Unsupported,
             Self::External { source, .. } => source.status_code(),
-            Self::Internal { .. } | Self::CacheRequired { .. } => StatusCode::Internal,
+            Self::Internal { .. } => StatusCode::Internal,
             Self::StartServer { source, .. } | Self::ShutdownServer { source, .. } => {
                 source.status_code()
             }
-            Self::MetaClientInit { source, .. } => source.status_code(),
 
             Self::InvalidQuery { .. }
             | Self::InvalidRequest { .. }
@@ -354,8 +339,7 @@ impl ErrorExt for Error {
                 RetryHint::Retryable
             }
 
-            Self::InsertIntoFlow { source, .. }
-            | Self::CreateFlow { source, .. }
+            Self::CreateFlow { source, .. }
             | Self::CreateSinkTable { source, .. }
             | Self::External { source, .. } => source.retry_hint(),
 
@@ -367,7 +351,6 @@ impl ErrorExt for Error {
             Self::StartServer { source, .. } | Self::ShutdownServer { source, .. } => {
                 source.retry_hint()
             }
-            Self::MetaClientInit { source, .. } => source.retry_hint(),
             Self::InvalidRequest { source, .. } => source.retry_hint(),
             Self::SubstraitEncodeLogicalPlan { source, .. } => source.retry_hint(),
             Self::ConvertColumnSchema { source, .. } => source.retry_hint(),

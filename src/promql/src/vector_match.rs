@@ -1,0 +1,2228 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Vector–vector binary and set operations over evaluated series on one grid.
+//!
+//! Semantics follow Prometheus `VectorBinop`, `VectorAnd`, `VectorOr` and `VectorUnless` at every
+//! grid point. Cardinality rules are checked per point: series sharing a match group conflict only
+//! where both are present. Each field is matched on its own; the results of all fields with one
+//! label set form one series.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use common_query::promql_annotations::PromqlAnnotationCollector;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datatypes::series::histogram::{CounterResetHint, HistogramBatchBuilder, HistogramView};
+use datatypes::series::samples::{
+    DenseSamplesRef, FieldSpec, RowCursor, SampleRef, Series, SeriesSchema,
+};
+use datatypes::series::time::{EvalGrid, GridRunPair, GridSpan, TimeAxis};
+use datatypes::series::{Label, SeriesLabels};
+
+use crate::functions::{NativeHistogramAdd, NativeHistogramSub};
+use crate::grid_series::{GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned};
+use crate::histogram_eval::float_histogram::FloatHistogram;
+use crate::map::{ArithmeticOp, ComparisonOp};
+
+#[cfg(test)]
+mod tests;
+
+// Candidate pairs the binary kernel visited on this thread, so tests can check work that is not
+// visible in the result. Per thread to isolate concurrent tests.
+#[cfg(test)]
+thread_local! {
+    static VISITED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_visited_pairs() {
+    VISITED_PAIRS.with(|visited| visited.set(0));
+}
+
+/// Candidate pairs visited on this thread since [`reset_visited_pairs`]: one per one-side candidate
+/// looked up for a many-side series.
+#[cfg(test)]
+pub(crate) fn visited_pairs() -> usize {
+    VISITED_PAIRS.with(std::cell::Cell::get)
+}
+
+/// A PromQL binary operator between two instant vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Atan2,
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+}
+
+/// What a [`BinaryOp`] computes: arithmetic over two values or a comparison of them.
+#[derive(Clone, Copy, Debug)]
+pub enum BinaryKind {
+    Arithmetic(ArithmeticOp),
+    Comparison(ComparisonOp),
+}
+
+impl BinaryOp {
+    /// The kernel operation this operator names. Every float evaluation path, broadcast and
+    /// constant folding included, must go through this.
+    #[inline]
+    pub fn kind(self) -> BinaryKind {
+        match self {
+            Self::Add => BinaryKind::Arithmetic(ArithmeticOp::Add),
+            Self::Sub => BinaryKind::Arithmetic(ArithmeticOp::Subtract),
+            Self::Mul => BinaryKind::Arithmetic(ArithmeticOp::Multiply),
+            Self::Div => BinaryKind::Arithmetic(ArithmeticOp::Divide),
+            Self::Mod => BinaryKind::Arithmetic(ArithmeticOp::Modulo),
+            Self::Pow => BinaryKind::Arithmetic(ArithmeticOp::Power),
+            Self::Atan2 => BinaryKind::Arithmetic(ArithmeticOp::Atan2),
+            Self::Eq => BinaryKind::Comparison(ComparisonOp::Equal),
+            Self::Ne => BinaryKind::Comparison(ComparisonOp::NotEqual),
+            Self::Gt => BinaryKind::Comparison(ComparisonOp::Greater),
+            Self::Lt => BinaryKind::Comparison(ComparisonOp::Less),
+            Self::Ge => BinaryKind::Comparison(ComparisonOp::GreaterEqual),
+            Self::Le => BinaryKind::Comparison(ComparisonOp::LessEqual),
+        }
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(self.kind(), BinaryKind::Comparison(_))
+    }
+
+    /// The value and whether a comparison holds, as Prometheus `vectorElemBinop` computes them.
+    #[inline]
+    fn apply(self, lhs: f64, rhs: f64) -> (f64, bool) {
+        match self.kind() {
+            BinaryKind::Arithmetic(op) => (op.calculate(lhs, rhs), true),
+            BinaryKind::Comparison(op) => (lhs, op.apply(lhs, rhs)),
+        }
+    }
+}
+
+/// The labels two series are matched by.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
+pub enum MatchingLabels {
+    /// `on(...)`: only these labels, `__name__` included when listed.
+    On(Vec<Arc<str>>),
+    /// `ignoring(...)`, and the default with no labels: every label except these and
+    /// `__name__`.
+    Ignoring(Vec<Arc<str>>),
+}
+
+/// How many series of each side may share a match group.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
+pub enum Cardinality {
+    OneToOne,
+    /// `group_left(...)`: the right side is the "one" side; the listed labels are copied from it.
+    ManyToOne(Vec<Arc<str>>),
+    /// `group_right(...)`: the left side is the "one" side; the listed labels are copied from it.
+    OneToMany(Vec<Arc<str>>),
+}
+
+/// A vector–vector binary operation with its modifiers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
+pub struct BinaryMatching {
+    pub op: BinaryOp,
+    /// `bool`: comparisons return 1 or 0 instead of filtering.
+    pub return_bool: bool,
+    pub labels: MatchingLabels,
+    pub cardinality: Cardinality,
+    pub fill: FillValues,
+}
+
+/// The values of `fill`, `fill_left` and `fill_right`, which stand in for a sample that has no
+/// match on the other side: `lhs` for a missing left-hand sample and `rhs` for a missing
+/// right-hand one, as the query writes them, `group_right` included (prometheus/prometheus#19939).
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FillValues {
+    pub lhs: Option<f64>,
+    pub rhs: Option<f64>,
+}
+
+// Compared by bits: a NaN fill equals itself, and `fill(-0)` differs from `fill(0)` (`1 / fill`).
+impl PartialEq for FillValues {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |value: Option<f64>| value.map(f64::to_bits);
+        bits(self.lhs) == bits(other.lhs) && bits(self.rhs) == bits(other.rhs)
+    }
+}
+
+impl Eq for FillValues {}
+impl std::hash::Hash for FillValues {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        std::hash::Hash::hash(&self.lhs.map(f64::to_bits), h);
+        std::hash::Hash::hash(&self.rhs.map(f64::to_bits), h);
+    }
+}
+
+/// A PromQL set operator between two instant vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Hash)]
+pub enum SetOp {
+    And,
+    Or,
+    Unless,
+}
+
+/// The schema of `binary_vectors` output: fields paired by position, named after the left side.
+pub fn binary_output_schema(lhs: &SeriesSchema, rhs: &SeriesSchema) -> Result<Arc<SeriesSchema>> {
+    let grid = same_grid(lhs, rhs)?;
+    let fields = lhs.fields.len().min(rhs.fields.len());
+    Ok(Arc::new(SeriesSchema {
+        fields: lhs.fields[..fields].to_vec().into(),
+        eval_grid: Some(grid),
+    }))
+}
+
+/// Applies `matching` to every pair of matched series at every grid point.
+///
+/// Fields are paired by position. Arithmetic and `bool` comparisons drop `__name__`, `__type__`
+/// and `__unit__`; comparisons without `bool` keep the left value where they hold. Native
+/// histograms support `+`, `-`, `==` and `!=` with each other, `*` with a float on either side
+/// and `/` by a float; Prometheus skips any other pairing of a histogram. A fill value pairs a
+/// sample that has no match with a float sample labelled with its match group.
+pub fn binary_vectors(
+    matching: &BinaryMatching,
+    lhs_schema: &SeriesSchema,
+    lhs: &[Series],
+    rhs_schema: &SeriesSchema,
+    rhs: &[Series],
+) -> Result<Vec<Series>> {
+    binary_vectors_with_reservation(
+        matching,
+        lhs_schema,
+        lhs,
+        rhs_schema,
+        rhs,
+        None,
+        None,
+        &mut |_| Ok(()),
+    )
+}
+
+/// The plan node and its shared duplicate-match evidence, for a binary operator that reports it.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeEvidence<'a> {
+    pub(crate) node: usize,
+    pub(crate) evidence: &'a DuplicateEvidence,
+}
+
+struct FieldEvidence<'a> {
+    node: usize,
+    field: usize,
+    evidence: &'a DuplicateEvidence,
+}
+
+/// [`binary_vectors`], reporting its total live workspace to `reserve` at the granularities
+/// [`Budget`] describes, never per point or row. A refusal fails the operation with that error;
+/// releasing what was admitted is the caller's job.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn binary_vectors_with_reservation(
+    matching: &BinaryMatching,
+    lhs_schema: &SeriesSchema,
+    lhs: &[Series],
+    rhs_schema: &SeriesSchema,
+    rhs: &[Series],
+    evidence: Option<NodeEvidence<'_>>,
+    annotations: Option<&PromqlAnnotationCollector>,
+    reserve: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Vec<Series>> {
+    let budget = &mut Budget::new(reserve);
+    let grid = same_grid(lhs_schema, rhs_schema)?;
+    let width = lhs_schema.fields.len().min(rhs_schema.fields.len());
+    budget.hold(output_bytes(width))?;
+    let output = binary_output_schema(lhs_schema, rhs_schema)?;
+    let mut errors = Vec::new();
+    let mut fields = Vec::with_capacity(width);
+    for field in 0..width {
+        let lhs = Operand::try_new(lhs_schema, lhs, field)?;
+        let rhs = Operand::try_new(rhs_schema, rhs, field)?;
+        let field_evidence = evidence.map(|evidence| FieldEvidence {
+            node: evidence.node,
+            field,
+            evidence: evidence.evidence,
+        });
+        let results = binary_field(
+            matching,
+            &grid,
+            &lhs,
+            &rhs,
+            &mut errors,
+            field_evidence,
+            annotations,
+            budget,
+        )?;
+        // The field's working tables are dropped here; only its filed results stay live.
+        budget.phase(0)?;
+        fields.push(results);
+    }
+    earliest_error(errors)?;
+    merge_fields(fields, output, budget)
+}
+
+/// The smallest non-zero capacity assumed when estimating the next growth of a `Vec`, or of the
+/// one-to-one `HashSet` whose growth this approximates.
+const VEC_MIN_CAPACITY: usize = 4;
+
+/// One label of a match key, doubled for `Vec` growth slack.
+const KEY_LABEL_BYTES: usize = 2 * std::mem::size_of::<(Arc<str>, Arc<str>)>();
+
+/// One name of [`MatchingLabels`] in the exact-size reference vector `result_metric` collects.
+const MATCHING_NAME_BYTES: usize = std::mem::size_of::<&str>();
+
+/// One entry of a match-group table, doubled for control bytes and spare capacity.
+const GROUP_SLOT_BYTES: usize = 2 * std::mem::size_of::<(GroupKey, Vec<usize>)>();
+
+/// One entry of the one-to-one match set, doubled likewise.
+const MATCH_SLOT_BYTES: usize = 2 * std::mem::size_of::<(usize, usize)>();
+
+/// One entry of a field's result table, doubled likewise.
+const RESULT_SLOT_BYTES: usize = 2 * std::mem::size_of::<(GroupKey, ResultRows)>();
+
+/// One row of a field's results: one slot each of the point, group and value vectors, which grow
+/// together.
+const RESULT_ROW_BYTES: usize =
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<Option<GridSample>>();
+
+/// One row while an unsorted label set is sorted: old and new copies of its point, group and value
+/// slots, plus the order vector.
+const SORT_ROW_BYTES: usize =
+    4 * std::mem::size_of::<usize>() + 2 * std::mem::size_of::<Option<GridSample>>();
+
+/// One row of the merge's table, doubled for spare capacity.
+const MERGE_SLOT_BYTES: usize =
+    2 * std::mem::size_of::<(GroupKey, (SeriesLabels, Vec<(usize, usize, GridSample)>))>();
+
+/// One row of the builder's histogram table: the scalar columns and the seven list offsets.
+pub(crate) const HISTOGRAM_ROW_BYTES: usize = 4 * std::mem::size_of::<f64>()
+    + 2 * std::mem::size_of::<i32>()
+    + std::mem::size_of::<i64>()
+    + 7 * std::mem::size_of::<i32>();
+
+/// The fixed text of one error message, around the label set it renders.
+const ERROR_TEXT_BYTES: usize = 256;
+
+/// Bytes of the per-field result tables and the output schema.
+fn output_bytes(fields: usize) -> usize {
+    fields
+        .saturating_mul(std::mem::size_of::<Results>() + 2 * std::mem::size_of::<FieldSpec>())
+        .saturating_add(std::mem::size_of::<SeriesSchema>())
+}
+
+/// Turns the allocations of a binary, set or `info` operation into the total live workspace the
+/// caller's `reserve` admits, charged at allocation boundaries rather than per value:
+///
+/// - [`Budget::hold`]: results kept until the operation returns.
+/// - [`Budget::phase`]: the workspace of one walk, estimated up front and replacing the previous
+///   phase.
+/// - [`Budget::grow`]: a block a container of the current phase took when it outgrew its capacity.
+pub(crate) struct Budget<'a> {
+    reserve: &'a mut dyn FnMut(usize) -> Result<()>,
+    held: usize,
+    phase: usize,
+    /// The last total passed to `reserve`, to skip asking again for the same figure.
+    requested: Option<usize>,
+}
+
+impl<'a> Budget<'a> {
+    pub(crate) fn new(reserve: &'a mut dyn FnMut(usize) -> Result<()>) -> Self {
+        Self {
+            reserve,
+            held: 0,
+            phase: 0,
+            requested: None,
+        }
+    }
+
+    /// Retains `bytes` of results, which stay live until the operation returns.
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<()> {
+        self.held = self.held.saturating_add(bytes);
+        self.admit()
+    }
+
+    /// Sets the current phase's workspace to `bytes`, replacing the previous phase.
+    pub(crate) fn phase(&mut self, bytes: usize) -> Result<()> {
+        self.phase = bytes;
+        self.admit()
+    }
+
+    /// Adds `bytes` to the current phase.
+    pub(crate) fn grow(&mut self, bytes: usize) -> Result<()> {
+        self.phase = self.phase.saturating_add(bytes);
+        self.admit()
+    }
+
+    /// Passes the live total, which may fall as well as rise, to `reserve` unless it is unchanged.
+    fn admit(&mut self) -> Result<()> {
+        let total = self.held.saturating_add(self.phase);
+        if self.requested != Some(total) {
+            self.requested = Some(total);
+            (self.reserve)(total)?;
+        }
+        Ok(())
+    }
+}
+
+/// The byte figures one field's phases are charged from, read once from its operands.
+struct FieldMetadata {
+    /// Three presence flags per grid point and the one side's match groups.
+    tables: usize,
+    /// An allowance for the at most three messages the field can report.
+    errors: usize,
+    /// The largest key a row of the field is filed under.
+    largest_key: usize,
+    /// The widest pairing's label set and one row's histogram workspace.
+    pairing: usize,
+}
+
+/// Computes [`FieldMetadata`]. The duplicate scan's list is charged separately by [`overlap`]. The
+/// pairing figure comes from the widest series of each side, since each pairing's scratch replaces
+/// the previous one.
+fn field_metadata_bytes(
+    matching: &BinaryMatching,
+    include: &[Arc<str>],
+    points: usize,
+    many: &Operand<'_>,
+    one: &Operand<'_>,
+) -> FieldMetadata {
+    let mut bytes = points.saturating_mul(3);
+    let mut largest_key = 0usize;
+    for series in one.series {
+        bytes = bytes
+            .saturating_add(match_key_bytes(&series.metric, &matching.labels))
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(GROUP_SLOT_BYTES)
+            .saturating_add(2 * std::mem::size_of::<&GroupKey>())
+            .saturating_add(2 * std::mem::size_of::<(&GroupKey, usize)>());
+        largest_key = largest_key.max(result_key_bytes(&series.metric));
+    }
+    let mut lookup = 0usize;
+    for series in many.series {
+        lookup = lookup.max(match_key_bytes(&series.metric, &matching.labels));
+        largest_key = largest_key.max(result_key_bytes(&series.metric));
+    }
+    // The widest rendering over both operands, plus the `group_*` labels, bounds an error's text.
+    let include_text = include.iter().fold(0usize, |bytes, name| {
+        bytes.saturating_add(name.len()).saturating_add(6)
+    });
+    let text = many
+        .series
+        .iter()
+        .chain(one.series)
+        .fold(include_text, |bytes, series| {
+            bytes.max(label_text_bytes(&series.metric).saturating_add(include_text))
+        });
+    let pairing = widest_metric(many)
+        .zip(widest_metric(one))
+        .map_or(0, |(many, one)| pair_bytes(many, one, matching, include));
+    FieldMetadata {
+        tables: bytes.saturating_add(lookup),
+        errors: 3usize.saturating_mul(ERROR_TEXT_BYTES.saturating_add(text)),
+        largest_key: largest_key.saturating_add(include.len().saturating_mul(KEY_LABEL_BYTES)),
+        pairing: pairing.saturating_add(histogram_phase_bytes(many, one)),
+    }
+}
+
+/// The series of `operand` with the most labels.
+fn widest_metric<'a>(operand: &'a Operand<'_>) -> Option<&'a SeriesLabels> {
+    operand
+        .series
+        .iter()
+        .map(|series| &series.metric)
+        .max_by_key(|metric| metric.tags().len())
+}
+
+/// The scratch one pairing allocates before it files a row: the result label set `result_metric`
+/// builds (the old list alive beside two copies of the new one), the copied `group_*` labels, the
+/// matching-name vector, and the row key. Paid even when the axes share no position, because the
+/// label set is built before the axes are intersected.
+fn pair_bytes(
+    many: &SeriesLabels,
+    one: &SeriesLabels,
+    matching: &BinaryMatching,
+    include: &[Arc<str>],
+) -> usize {
+    let labels = 3usize
+        .saturating_mul(many.tags().len().saturating_add(include.len()))
+        .saturating_mul(std::mem::size_of::<Label>());
+    let key = many
+        .tags()
+        .len()
+        .saturating_add(include.len())
+        .saturating_add(1)
+        .saturating_mul(KEY_LABEL_BYTES)
+        .saturating_add(many.name().map_or(0, str::len));
+    // Only one-to-one collects the matching names; `group_*` copies the included labels instead.
+    let names = match (&matching.cardinality, &matching.labels) {
+        (Cardinality::OneToOne, MatchingLabels::On(names))
+        | (Cardinality::OneToOne, MatchingLabels::Ignoring(names)) => {
+            names.len().saturating_mul(MATCHING_NAME_BYTES)
+        }
+        _ => 0,
+    };
+    labels
+        .saturating_add(copied_bytes(one, include))
+        .saturating_add(key)
+        .saturating_add(names)
+}
+
+/// The label text `result_metric` copies from the one side: name and value of each included label.
+fn copied_bytes(one: &SeriesLabels, include: &[Arc<str>]) -> usize {
+    include
+        .iter()
+        .fold(0usize, |bytes, name| match one.get(name) {
+            Some(value) if !value.is_empty() => {
+                bytes.saturating_add(value.len()).saturating_add(name.len())
+            }
+            _ => bytes,
+        })
+}
+
+/// The key `key_of` files a result label set under, including the copied name string.
+fn result_key_bytes(metric: &SeriesLabels) -> usize {
+    metric
+        .tags()
+        .len()
+        .saturating_add(1)
+        .saturating_mul(KEY_LABEL_BYTES)
+        .saturating_add(metric.name().map_or(0, str::len))
+}
+
+/// The bytes one result label set keeps once a row is filed under it: labels, copied strings, key
+/// and result-table entry.
+fn result_set_bytes(metric: &SeriesLabels, one: &SeriesLabels, include: &[Arc<str>]) -> usize {
+    metric
+        .tags()
+        .len()
+        .saturating_mul(std::mem::size_of::<Label>())
+        .saturating_add(copied_bytes(one, include))
+        .saturating_add(result_key_bytes(metric))
+        .saturating_add(RESULT_SLOT_BYTES)
+}
+
+/// The bytes the merge of every field's results allocates, apart from the builder's columns, which
+/// [`merge_fields`] reserves in blocks. Counts kept values and filed label sets only; a filtered
+/// pair costs its label set but no row.
+fn merge_bytes(
+    kept: usize,
+    sets: usize,
+    fields: usize,
+    histograms: usize,
+    histogram_heap: usize,
+) -> usize {
+    // A kept triple (doubled for capacity), its builder slot and the span it may start.
+    let row = (2 * std::mem::size_of::<(usize, usize, GridSample)>())
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .saturating_add(2 * std::mem::size_of::<GridSpan>());
+    kept.saturating_mul(row)
+        .saturating_add(
+            sets.saturating_mul(MERGE_SLOT_BYTES.saturating_add(2 * std::mem::size_of::<Series>())),
+        )
+        .saturating_add(2 * fields.saturating_mul(std::mem::size_of::<Option<GridSample>>()))
+        // Histogram builders, rows, and bucket copies beside the values the results still hold.
+        .saturating_add(fields.saturating_mul(std::mem::size_of::<HistogramBatchBuilder>()))
+        .saturating_add(histograms.saturating_mul(2 * HISTOGRAM_ROW_BYTES))
+        .saturating_add(2 * histogram_heap)
+}
+
+/// The bytes one match key holds: its label pairs and, for `on(...)`, a copy of each value;
+/// `ignoring(...)` keys share the label's `Arc`.
+fn match_key_bytes(metric: &SeriesLabels, labels: &MatchingLabels) -> usize {
+    match labels {
+        MatchingLabels::On(names) => {
+            names
+                .iter()
+                .fold(0usize, |bytes, name| match metric.get(name) {
+                    Some(value) if !value.is_empty() => bytes
+                        .saturating_add(KEY_LABEL_BYTES)
+                        .saturating_add(value.len()),
+                    _ => bytes,
+                })
+        }
+        MatchingLabels::Ignoring(names) => metric
+            .tags()
+            .iter()
+            .filter(|tag| !tag.value.is_empty() && !names.contains(&tag.name))
+            .count()
+            .saturating_mul(KEY_LABEL_BYTES),
+    }
+}
+
+/// The bytes `render` writes for a label set built from `metric`.
+fn label_text_bytes(metric: &SeriesLabels) -> usize {
+    let named = metric
+        .name()
+        .map_or(0, |name| name.len().saturating_add(10));
+    metric.tags().iter().fold(named, |bytes, tag| {
+        bytes
+            .saturating_add(tag.name.len())
+            .saturating_add(tag.value.len())
+            .saturating_add(6)
+    })
+}
+
+/// The bytes one owned copy of a histogram view holds, inline and on the heap.
+pub(crate) fn owned_histogram_bytes(view: &HistogramView<'_>) -> usize {
+    let sides = [view.positive, view.negative];
+    let buckets = sides
+        .iter()
+        .map(|side| {
+            side.buckets
+                .len()
+                .saturating_mul(std::mem::size_of::<(i32, f64)>())
+        })
+        .fold(0usize, usize::saturating_add);
+    let spans = sides
+        .iter()
+        .map(|side| {
+            side.span_offsets
+                .len()
+                .saturating_mul(std::mem::size_of::<(i32, i32)>())
+        })
+        .fold(0usize, usize::saturating_add);
+    std::mem::size_of::<FloatHistogram>()
+        .saturating_add(buckets)
+        .saturating_add(spans)
+        .saturating_add(
+            view.custom_values
+                .len()
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+}
+
+/// The bytes one boxed histogram value holds, inline and on the heap.
+fn result_histogram_bytes(histogram: &FloatHistogram) -> usize {
+    std::mem::size_of::<FloatHistogram>().saturating_add(histogram.heap_bytes())
+}
+
+/// The peak bytes of one histogram row, bounded by the widest histogram of each side: an owned
+/// copy of each operand, the bucket union `+`/`-` grow (doubled for reallocation), the custom
+/// bounds, and the boxed result.
+fn histogram_phase_bytes(many: &Operand<'_>, one: &Operand<'_>) -> usize {
+    let operand = |operand: &Operand<'_>| match operand.widest_histogram() {
+        Some(view) => (
+            owned_histogram_bytes(&view),
+            view.positive
+                .buckets
+                .len()
+                .saturating_add(view.negative.buckets.len()),
+            view.custom_values.len(),
+        ),
+        None => (0, 0, 0),
+    };
+    let (lhs_owned, lhs_buckets, lhs_bounds) = operand(many);
+    let (rhs_owned, rhs_buckets, rhs_bounds) = operand(one);
+    if lhs_owned == 0 && rhs_owned == 0 {
+        return 0;
+    }
+    lhs_owned
+        .saturating_add(rhs_owned)
+        .saturating_add(
+            lhs_buckets
+                .saturating_add(rhs_buckets)
+                .saturating_mul(2 * std::mem::size_of::<(i32, f64)>()),
+        )
+        .saturating_add(
+            lhs_bounds
+                .max(rhs_bounds)
+                .saturating_mul(2 * std::mem::size_of::<f64>()),
+        )
+        .saturating_add(2 * std::mem::size_of::<FloatHistogram>())
+}
+
+/// Matches one field of each side, collecting the first failure of each kind as
+/// `(point, rank, message)`. Its tables are a phase the caller ends after the call; only the
+/// appended messages and filed rows stay live.
+#[allow(clippy::too_many_arguments)]
+fn binary_field(
+    matching: &BinaryMatching,
+    grid: &EvalGrid,
+    lhs: &Operand<'_>,
+    rhs: &Operand<'_>,
+    errors: &mut Vec<(usize, u8, String)>,
+    evidence: Option<FieldEvidence<'_>>,
+    annotations: Option<&PromqlAnnotationCollector>,
+    budget: &mut Budget<'_>,
+) -> Result<Results> {
+    let (many, one, include, one_is_left) = match &matching.cardinality {
+        Cardinality::OneToOne => (lhs, rhs, &[][..], false),
+        Cardinality::ManyToOne(include) => (lhs, rhs, &include[..], false),
+        Cardinality::OneToMany(include) => (rhs, lhs, &include[..], true),
+    };
+    let points = grid.spec().len as usize;
+    let timestamp_at = |point: usize| {
+        (grid.spec().start_ms as i128 + point as i128 * grid.spec().step_ms as i128) as i64
+    };
+    let errors_before = errors.len();
+    // Entered once, before the field allocates anything.
+    let metadata = field_metadata_bytes(matching, include, points, many, one);
+    budget.phase(metadata.tables.saturating_add(metadata.pairing))?;
+    // The walk fills `rhs` for a missing one-side sample and `lhs` for a missing many-side one, so
+    // they swap under `group_right`.
+    let fill = if one_is_left {
+        FillValues {
+            lhs: matching.fill.rhs,
+            rhs: matching.fill.lhs,
+        }
+    } else {
+        matching.fill
+    };
+    // Prometheus short-circuits a point where either side is empty, before any check; with a fill
+    // value only a point where both are empty.
+    let filling = fill.lhs.is_some() || fill.rhs.is_some();
+    let lhs_present = lhs.presence(points);
+    let rhs_present = rhs.presence(points);
+    if let Some(evidence) = &evidence {
+        evidence.evidence.publish(
+            evidence.node,
+            evidence.field,
+            &lhs_present,
+            &rhs_present,
+            filling,
+        )?;
+    }
+    let evaluated: Vec<bool> = lhs_present
+        .iter()
+        .copied()
+        .zip(rhs_present.iter().copied())
+        .map(|(lhs, rhs)| if filling { lhs || rhs } else { lhs && rhs })
+        .collect();
+
+    let one_groups = group(one, &matching.labels);
+    let mut one_duplicate: Option<(usize, &GroupKey)> = None;
+    for (key, members) in &one_groups {
+        let mut duplicate_at: Option<usize> = None;
+        let mut group_key: Option<Arc<GroupKey>> = None;
+        overlap(
+            one,
+            members,
+            |point| {
+                if evaluated[point] {
+                    // Decided locally and fails the execution; no need to record it as evidence.
+                    if duplicate_at.is_none_or(|first| point < first) {
+                        duplicate_at = Some(point);
+                    }
+                } else if let Some(evidence) = &evidence {
+                    // Not evaluated here may still be evaluated globally: another partition may
+                    // hold the other side. Record it and judge once every partition has reported.
+                    let side = if one_is_left { "left" } else { "right" };
+                    evidence.evidence.record_candidate(
+                        evidence.node,
+                        evidence.field,
+                        point,
+                        Arc::clone(group_key.get_or_insert_with(|| Arc::new(key.clone()))),
+                        side,
+                        timestamp_at(point),
+                    )?;
+                }
+                Ok(())
+            },
+            metadata.tables.saturating_add(metadata.pairing),
+            budget,
+        )?;
+        if let Some(point) = duplicate_at
+            && one_duplicate.is_none_or(|(first, _)| point < first)
+        {
+            one_duplicate = Some((point, key));
+        }
+    }
+
+    let drop_name = !matching.op.is_comparison() || matching.return_bool;
+    let mut results = Results::default();
+    let mut pairs = Pairs {
+        matching,
+        one_is_left,
+        annotations,
+        group_keys: Vec::new(),
+        group_ids: HashMap::new(),
+        matched: (matching.cardinality == Cardinality::OneToOne || fill.lhs.is_some())
+            .then(HashSet::new),
+        implicit_many_to_one: None,
+    };
+    for (many_index, many_series) in many.series.iter().enumerate() {
+        let key = group_key(&many_series.metric, &matching.labels);
+        let candidates = one_groups.get(&key).map_or(&[][..], Vec::as_slice);
+        if candidates.is_empty() && fill.rhs.is_none() {
+            continue;
+        }
+        let group = pairs.group_id(&key);
+        for &one_index in candidates {
+            #[cfg(test)]
+            VISITED_PAIRS.with(|visited| visited.set(visited.get() + 1));
+            // Charged in the phase above (`pair_bytes`), not per pair.
+            let metric = result_metric(
+                &many_series.metric,
+                &one.series[one_index].metric,
+                matching,
+                include,
+                drop_name,
+            )?;
+            let label_set = result_set_bytes(&metric, &one.series[one_index].metric, include);
+            // Shared runs ascend, so one forward `RowCursor` per side serves the whole pairing.
+            let (mut many_cursor, mut one_cursor) =
+                (many.cursor(many_index), one.cursor(one_index));
+            // Opened by the first filed point, so a pairing that files nothing builds no key.
+            let mut slot = RowSlot::Unfiled(&mut results.series);
+            for pair in many.shared_runs(many_index, one, one_index) {
+                for offset in 0..pair.len {
+                    let point = pair.position + offset;
+                    let (many_value, one_value) = (
+                        many_cursor.at(pair.row + offset),
+                        one_cursor.at(pair.other_row + offset),
+                    );
+                    slot = pairs.apply(
+                        slot,
+                        &mut results.totals,
+                        &metric,
+                        label_set,
+                        group,
+                        point,
+                        many_value,
+                        one_value,
+                        true,
+                        budget,
+                    )?;
+                }
+            }
+        }
+        // Fill the missing one-side sample of a many-side series nothing matched.
+        if let Some(value) = fill.rhs {
+            let metric = result_metric(
+                &many_series.metric,
+                &metric_of(&key)?,
+                matching,
+                include,
+                drop_name,
+            )?;
+            let label_set = result_set_bytes(&metric, &many_series.metric, include);
+            let mut cursor = many.cursor(many_index);
+            let mut candidate_cursors: Vec<RowCursor<'_>> =
+                candidates.iter().map(|&index| one.cursor(index)).collect();
+            let mut slot = RowSlot::Unfiled(&mut results.series);
+            for (point, row) in many.positions(many_index) {
+                let sample = cursor.at(row);
+                let matched = candidates
+                    .iter()
+                    .zip(&mut candidate_cursors)
+                    .any(|(&index, cursor)| one.present(index, point, cursor));
+                if !matched {
+                    slot = pairs.apply(
+                        slot,
+                        &mut results.totals,
+                        &metric,
+                        label_set,
+                        group,
+                        point,
+                        sample,
+                        SampleRef::Float(value),
+                        false,
+                        budget,
+                    )?;
+                }
+            }
+        }
+    }
+    // Fill the missing many-side sample of a one-side series nothing matched. Prometheus does this
+    // after every match of the step.
+    if let Some(value) = fill.lhs {
+        for (one_index, one_series) in one.series.iter().enumerate() {
+            let key = group_key(&one_series.metric, &matching.labels);
+            let group = pairs.group_id(&key);
+            let metric = result_metric(
+                &metric_of(&key)?,
+                &one_series.metric,
+                matching,
+                include,
+                drop_name,
+            )?;
+            let label_set = result_set_bytes(&metric, &one_series.metric, include);
+            let mut cursor = one.cursor(one_index);
+            let mut slot = RowSlot::Unfiled(&mut results.series);
+            for (point, row) in one.positions(one_index) {
+                if !pairs
+                    .matched
+                    .as_ref()
+                    .is_some_and(|matched| matched.contains(&(group, point)))
+                {
+                    let sample = cursor.at(row);
+                    slot = pairs.apply(
+                        slot,
+                        &mut results.totals,
+                        &metric,
+                        label_set,
+                        group,
+                        point,
+                        SampleRef::Float(value),
+                        sample,
+                        false,
+                        budget,
+                    )?;
+                }
+            }
+        }
+    }
+    // Drops the match set and pairing state before the sort phase.
+    let Pairs {
+        group_keys,
+        implicit_many_to_one,
+        ..
+    } = pairs;
+    // The sort phase, admitted before it allocates.
+    budget.phase(
+        metadata
+            .tables
+            .saturating_add(metadata.errors)
+            .saturating_add(metadata.largest_key)
+            .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
+    )?;
+    // Prometheus fails at the first failing step. Within a step it checks the one side, then
+    // matches, and only after the operator checks that result label sets are unique.
+    if let Some((point, key)) = one_duplicate {
+        let side = if one_is_left { "left" } else { "right" };
+        errors.push((point, 0, duplicate_message(key, side, timestamp_at(point))));
+    }
+    if let Some((point, group)) = implicit_many_to_one {
+        let key = &group_keys[group];
+        errors.push((
+            point,
+            1,
+            format!(
+                "multiple matches for labels {} at {} ms: many-to-one matching must be explicit \
+                 (group_left/group_right)",
+                render(key),
+                timestamp_at(point)
+            ),
+        ));
+    }
+    if let Some(duplicate) = results.sort_rows() {
+        let grouping = duplicate.within_group && matching.cardinality != Cardinality::OneToOne;
+        errors.push(if grouping {
+            (
+                duplicate.point,
+                1,
+                format!(
+                    "multiple matches for labels {} at {} ms: grouping labels must ensure \
+                     unique matches",
+                    render(&duplicate.key),
+                    timestamp_at(duplicate.point)
+                ),
+            )
+        } else {
+            (
+                duplicate.point,
+                2,
+                same_labelset(&duplicate.key, timestamp_at(duplicate.point)),
+            )
+        });
+    }
+    // The appended messages stay live until the earliest one is reported.
+    let appended = errors[errors_before..]
+        .iter()
+        .fold(0usize, |bytes, (_, _, text)| {
+            bytes
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(text.capacity())
+        });
+    budget.hold(appended)?;
+    Ok(results)
+}
+
+/// The match state of one field. Results live outside it, so an open [`RowSlot`] can borrow them
+/// while this is mutated.
+struct Pairs<'a> {
+    matching: &'a BinaryMatching,
+    one_is_left: bool,
+    annotations: Option<&'a PromqlAnnotationCollector>,
+    group_keys: Vec<GroupKey>,
+    group_ids: HashMap<GroupKey, usize>,
+    /// `(group, point)` pairs matched so far, kept for one-to-one matching and for filling the
+    /// many side. As in Prometheus, a filtered comparison counts as a match; a failed operation does
+    /// not.
+    matched: Option<HashSet<(usize, usize)>>,
+    implicit_many_to_one: Option<(usize, usize)>,
+}
+
+impl Pairs<'_> {
+    /// The id of the match group `key`, allocating one on first sight.
+    fn group_id(&mut self, key: &GroupKey) -> usize {
+        if let Some(&id) = self.group_ids.get(key) {
+            return id;
+        }
+        let id = self.group_keys.len();
+        self.group_keys.push(key.clone());
+        self.group_ids.insert(key.clone(), id);
+        id
+    }
+
+    /// Applies the operator to a sample of each side at `point`; a missing sample is no pair.
+    /// Returns the slot for the pairing's next point. `label_set` is charged only when this row is
+    /// the first filed under it; nothing is charged per point except match-set growth.
+    #[allow(clippy::too_many_arguments)]
+    fn apply<'s>(
+        &mut self,
+        slot: RowSlot<'s>,
+        totals: &mut ResultTotals,
+        metric: &SeriesLabels,
+        label_set: usize,
+        group: usize,
+        point: usize,
+        many_value: SampleRef<'_>,
+        one_value: SampleRef<'_>,
+        actual_pair: bool,
+        budget: &mut Budget<'_>,
+    ) -> Result<RowSlot<'s>> {
+        if matches!(many_value, SampleRef::Missing) || matches!(one_value, SampleRef::Missing) {
+            return Ok(slot);
+        }
+        let (lhs_value, rhs_value) = if self.one_is_left {
+            (one_value, many_value)
+        } else {
+            (many_value, one_value)
+        };
+        // A filled pair reports the dropped-sample info too: Prometheus runs the operation on the
+        // fill value.
+        let dropped_op = if self.annotations.is_some() {
+            unsupported_histogram_arithmetic(self.matching.op, &lhs_value, &rhs_value)
+        } else {
+            None
+        };
+        // A fill value is a float, so histogram-pair diagnostics do not apply.
+        let pair_annotations = if actual_pair { self.annotations } else { None };
+        let Some((result, keep)) =
+            elem_binop(self.matching.op, lhs_value, rhs_value, pair_annotations)?
+        else {
+            if let (Some(collector), Some(op)) = (self.annotations, dropped_op) {
+                collector.record_info(format!(
+                    "{op}: dropped native histogram samples because this binary operation is not supported for native histograms"
+                ));
+            }
+            return Ok(slot);
+        };
+        if let Some(matched) = &mut self.matched {
+            // Charge the set's growth before the insert allocates it. The doubling estimate only
+            // approximates `HashSet` growth.
+            if matched.len() + 1 > matched.capacity() {
+                let grown = (2 * matched.capacity()).max(VEC_MIN_CAPACITY);
+                budget.grow(
+                    grown
+                        .saturating_sub(matched.capacity())
+                        .saturating_mul(MATCH_SLOT_BYTES),
+                )?;
+            }
+            if !matched.insert((group, point))
+                && self.matching.cardinality == Cardinality::OneToOne
+                && self
+                    .implicit_many_to_one
+                    .is_none_or(|(first, _)| point < first)
+            {
+                self.implicit_many_to_one = Some((point, group));
+            }
+        }
+        let value = if self.matching.return_bool {
+            drop(result);
+            Some(GridSample::Float(if keep { 1.0 } else { 0.0 }))
+        } else if keep {
+            Some(result)
+        } else {
+            drop(result);
+            None
+        };
+        slot.file(totals, metric, label_set, group, point, value, budget)
+    }
+}
+
+/// The labels Prometheus gives a fill sample: the match group of the sample it pairs with.
+fn metric_of(key: &GroupKey) -> Result<SeriesLabels> {
+    let mut name = None;
+    let mut labels = Vec::with_capacity(key.len());
+    for (label, value) in key {
+        if &**label == "__name__" {
+            name = Some(value.clone());
+        } else {
+            labels.push(Label {
+                name: label.clone(),
+                value: value.clone(),
+            });
+        }
+    }
+    SeriesLabels::try_new(name, labels).map_err(external)
+}
+
+fn earliest_error(errors: Vec<(usize, u8, String)>) -> Result<()> {
+    match errors
+        .into_iter()
+        .min_by_key(|(point, rank, _)| (*point, *rank))
+    {
+        Some((_, _, error)) => Err(DataFusionError::Execution(error)),
+        None => Ok(()),
+    }
+}
+
+/// Applies a set operator at every grid point. Series keep their labels and values; fields are
+/// paired by position.
+#[cfg(test)]
+pub(crate) fn set_vectors(
+    op: SetOp,
+    labels: &MatchingLabels,
+    lhs_schema: &SeriesSchema,
+    lhs: &[Series],
+    rhs_schema: &SeriesSchema,
+    rhs: &[Series],
+) -> Result<Vec<Series>> {
+    set_vectors_with_reservation(
+        op,
+        labels,
+        lhs_schema,
+        lhs,
+        rhs_schema,
+        rhs,
+        &mut |_| Ok(()),
+    )
+}
+
+/// Applies a set operator at every grid point, reporting its live workspace to `reserve` as
+/// [`binary_vectors_with_reservation`] does. Series keep their labels and values; fields are
+/// paired by position.
+pub(crate) fn set_vectors_with_reservation(
+    op: SetOp,
+    labels: &MatchingLabels,
+    lhs_schema: &SeriesSchema,
+    lhs: &[Series],
+    rhs_schema: &SeriesSchema,
+    rhs: &[Series],
+    reserve: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Vec<Series>> {
+    let budget = &mut Budget::new(reserve);
+    let grid = same_grid(lhs_schema, rhs_schema)?;
+    if lhs_schema.fields.len() != rhs_schema.fields.len() {
+        return Err(DataFusionError::NotImplemented(
+            "set operators between vectors with different field counts".into(),
+        ));
+    }
+    let width = lhs_schema.fields.len();
+    budget.hold(output_bytes(width))?;
+    let output = Arc::new(SeriesSchema {
+        fields: lhs_schema.fields.clone(),
+        eval_grid: Some(grid.clone()),
+    });
+    let mut errors = Vec::new();
+    let mut fields = Vec::with_capacity(width);
+    for field in 0..width {
+        let lhs = Operand::try_new(lhs_schema, lhs, field)?;
+        let rhs = Operand::try_new(rhs_schema, rhs, field)?;
+        let results = set_field(op, labels, &grid, &lhs, &rhs, &mut errors, budget)?;
+        // The field's working tables are dropped here; only its filed results stay live.
+        budget.phase(0)?;
+        fields.push(results);
+    }
+    earliest_error(errors)?;
+    merge_fields(fields, output, budget)
+}
+
+/// The byte figures one set field's phases are charged from, read once from its operands.
+struct SetFieldMetadata {
+    /// The filter side's match-group table, without its presence bitmaps.
+    tables: usize,
+    /// The widest match or result key one row builds.
+    scratch: usize,
+    /// The one message the field can report.
+    error: usize,
+}
+
+fn set_field_metadata(
+    labels: &MatchingLabels,
+    kept: &Operand<'_>,
+    filter: &Operand<'_>,
+) -> SetFieldMetadata {
+    let mut tables = 0usize;
+    for series in filter.series {
+        tables = tables
+            .saturating_add(match_key_bytes(&series.metric, labels))
+            .saturating_add(GROUP_SLOT_BYTES);
+    }
+    // `or` files the filter side's rows too, so both sides bound the keys and the message.
+    let (mut scratch, mut text) = (0usize, 0usize);
+    for series in kept.series.iter().chain(filter.series) {
+        scratch = scratch
+            .max(match_key_bytes(&series.metric, labels))
+            .max(result_key_bytes(&series.metric));
+        text = text.max(label_text_bytes(&series.metric));
+    }
+    SetFieldMetadata {
+        tables,
+        scratch,
+        error: ERROR_TEXT_BYTES.saturating_add(text),
+    }
+}
+
+/// Filters one field of the kept side by the presence of its match group on the filter side, and
+/// appends the first point where two kept rows share a label set as `(point, rank, message)`.
+fn set_field(
+    op: SetOp,
+    labels: &MatchingLabels,
+    grid: &EvalGrid,
+    lhs: &Operand<'_>,
+    rhs: &Operand<'_>,
+    errors: &mut Vec<(usize, u8, String)>,
+    budget: &mut Budget<'_>,
+) -> Result<Results> {
+    let (kept, filter, keep_matched) = match op {
+        SetOp::And => (lhs, rhs, true),
+        SetOp::Unless => (lhs, rhs, false),
+        SetOp::Or => (rhs, lhs, false),
+    };
+    // Each group's bitmap grows this phase as the group is first met.
+    let metadata = set_field_metadata(labels, kept, filter);
+    budget.phase(metadata.tables.saturating_add(metadata.scratch))?;
+    let presence = group_presence(filter, labels, grid.spec().len as usize, budget)?;
+    let label_set = |metric: &SeriesLabels| result_set_bytes(metric, metric, &[]);
+    let mut results = Results::default();
+    if op == SetOp::Or {
+        for index in 0..lhs.series.len() {
+            let metric = &lhs.series[index].metric;
+            let label_set = label_set(metric);
+            let mut cursor = lhs.cursor(index);
+            let mut slot = RowSlot::Unfiled(&mut results.series);
+            for (point, row) in lhs.positions(index) {
+                if let Some(value) = owned(cursor.at(row))? {
+                    slot = slot.file(
+                        &mut results.totals,
+                        metric,
+                        label_set,
+                        0,
+                        point,
+                        Some(value),
+                        budget,
+                    )?;
+                }
+            }
+        }
+    }
+    for (index, series) in kept.series.iter().enumerate() {
+        let label_set = label_set(&series.metric);
+        let bits = presence.get(&group_key(&series.metric, labels));
+        let mut cursor = kept.cursor(index);
+        let mut slot = RowSlot::Unfiled(&mut results.series);
+        for (point, row) in kept.positions(index) {
+            let sample = cursor.at(row);
+            if matches!(sample, SampleRef::Missing) {
+                continue;
+            }
+            let matched = bits.is_some_and(|bits| bits[point / 64] & (1 << (point % 64)) != 0);
+            if matched == keep_matched {
+                let value = owned(sample)?;
+                slot = slot.file(
+                    &mut results.totals,
+                    &series.metric,
+                    label_set,
+                    0,
+                    point,
+                    value,
+                    budget,
+                )?;
+            }
+        }
+    }
+    // The sort phase is charged without the group table, so drop it first.
+    drop(presence);
+    budget.phase(
+        metadata
+            .error
+            .saturating_add(metadata.scratch)
+            .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
+    )?;
+    if let Some(duplicate) = results.sort_rows() {
+        let timestamp = (grid.spec().start_ms as i128
+            + duplicate.point as i128 * grid.spec().step_ms as i128) as i64;
+        let message = same_labelset(&duplicate.key, timestamp);
+        // The message stays live until the earliest one is reported.
+        budget.hold(std::mem::size_of::<String>().saturating_add(message.capacity()))?;
+        errors.push((duplicate.point, 0, message));
+    }
+    Ok(results)
+}
+
+/// The points at which each match group of `operand` holds a sample, one bit per grid point, so a
+/// kept sample needs one lookup however many filter series share its group.
+fn group_presence(
+    operand: &Operand<'_>,
+    labels: &MatchingLabels,
+    points: usize,
+    budget: &mut Budget<'_>,
+) -> Result<HashMap<GroupKey, Vec<u64>>> {
+    let words = points.div_ceil(64);
+    let mut presence: HashMap<GroupKey, Vec<u64>> = HashMap::new();
+    for (index, series) in operand.series.iter().enumerate() {
+        let bits = match presence.entry(group_key(&series.metric, labels)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                budget.grow(words.saturating_mul(std::mem::size_of::<u64>()))?;
+                entry.insert(vec![0; words])
+            }
+        };
+        let mut cursor = operand.cursor(index);
+        for (point, row) in operand.positions(index) {
+            if !matches!(cursor.at(row), SampleRef::Missing) {
+                bits[point / 64] |= 1 << (point % 64);
+            }
+        }
+    }
+    Ok(presence)
+}
+
+/// Joins the per-field results into series with all fields, by label set. The merge phase is
+/// admitted here, before either merge path allocates; columns are then reserved once per series.
+fn merge_fields(
+    fields: Vec<Results>,
+    schema: Arc<SeriesSchema>,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<Series>> {
+    let width = schema.fields.len();
+    let mut sets = 0usize;
+    let mut merge = (0usize, 0usize, 0usize);
+    for results in &fields {
+        sets = sets.saturating_add(results.series.len());
+        merge = (
+            merge.0.saturating_add(results.totals.kept),
+            merge.1.saturating_add(results.totals.histograms),
+            merge.2.saturating_add(results.totals.histogram_heap),
+        );
+    }
+    budget.phase(merge_bytes(merge.0, sets, width, merge.1, merge.2))?;
+    if width == 1 && fields.len() == 1 {
+        return merge_single_field(fields, schema, budget);
+    }
+    merge_multi_field(fields, schema, budget)
+}
+
+/// Groups `(point, field, value)` triples by label set, sorts them, and writes one row per point.
+fn merge_multi_field(
+    fields: Vec<Results>,
+    schema: Arc<SeriesSchema>,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<Series>> {
+    let width = schema.fields.len();
+    type Merged = (SeriesLabels, Vec<(usize, usize, GridSample)>);
+    let mut merged: HashMap<GroupKey, Merged> = HashMap::new();
+    for (field, results) in fields.into_iter().enumerate() {
+        for (key, rows) in results.series {
+            let (_, samples) = merged
+                .entry(key)
+                .or_insert_with(|| (rows.metric.clone(), Vec::new()));
+            for (&point, value) in rows.points.iter().zip(rows.values) {
+                if let Some(value) = value {
+                    samples.push((point, field, value));
+                }
+            }
+        }
+    }
+    let mut builder = GridSeriesBuilder::try_new(schema)?;
+    let mut row: Vec<Option<GridSample>> = Vec::with_capacity(width);
+    let mut output = Vec::with_capacity(merged.len());
+    for (metric, mut samples) in merged.into_values() {
+        builder.begin_series();
+        samples.sort_unstable_by_key(|(point, field, _)| (*point, *field));
+        // The columns stay live in the finished series, so they grow the phase.
+        budget.grow(merge_series_columns(&samples, width))?;
+        let mut samples = samples.into_iter().peekable();
+        while let Some((point, field, value)) = samples.next() {
+            row.clear();
+            row.resize_with(width, || None);
+            row[field] = Some(value);
+            while let Some((_, field, value)) = samples.next_if(|next| next.0 == point) {
+                row[field] = Some(value);
+            }
+            builder.push_samples(point, &row)?;
+        }
+        output.extend(builder.finish(metric)?);
+    }
+    Ok(output)
+}
+
+/// The single-field merge: each label set's rows are already sorted and unique per point (the
+/// field's sort errors otherwise), so they are written out directly. Filtered samples write no row,
+/// and charges match [`merge_multi_field`]. Series order is unspecified in both.
+fn merge_single_field(
+    fields: Vec<Results>,
+    schema: Arc<SeriesSchema>,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<Series>> {
+    let mut builder = GridSeriesBuilder::try_new(schema)?;
+    let series = fields.iter().map(|results| results.series.len()).sum();
+    let mut output = Vec::with_capacity(series);
+    for results in fields {
+        for (_, rows) in results.series {
+            builder.begin_series();
+            budget.grow(merge_series_columns_of(
+                rows.points
+                    .iter()
+                    .zip(&rows.values)
+                    .filter(|(_, value)| value.is_some())
+                    .map(|(point, _)| *point),
+                1,
+            ))?;
+            for (&point, value) in rows.points.iter().zip(&rows.values) {
+                if value.is_some() {
+                    builder.push_samples(point, std::slice::from_ref(value))?;
+                }
+            }
+            output.extend(builder.finish(rows.metric)?);
+        }
+    }
+    Ok(output)
+}
+
+/// [`merge_series_columns_of`] over sorted triples.
+fn merge_series_columns(samples: &[(usize, usize, GridSample)], fields: usize) -> usize {
+    merge_series_columns_of(samples.iter().map(|(point, ..)| *point), fields)
+}
+
+/// The bytes one result series' columns take, for sorted `points`: per distinct point, every
+/// field's value and validity (doubled for capacity) and histogram index column. Counting index
+/// columns for every field over-reserves rather than missing one.
+fn merge_series_columns_of(points: impl Iterator<Item = usize>, fields: usize) -> usize {
+    let row = 2 * fields.saturating_mul(std::mem::size_of::<f64>() + 1)
+        + fields.saturating_mul(std::mem::size_of::<Option<u32>>());
+    let mut rows = 0usize;
+    let mut consumed: Option<usize> = None;
+    for point in points {
+        if consumed != Some(point) {
+            rows = rows.saturating_add(1);
+            consumed = Some(point);
+        }
+    }
+    rows.saturating_mul(row)
+}
+
+fn same_grid(lhs: &SeriesSchema, rhs: &SeriesSchema) -> Result<Arc<EvalGrid>> {
+    match (&lhs.eval_grid, &rhs.eval_grid) {
+        (Some(lhs), Some(rhs)) if lhs.spec() == rhs.spec() => Ok(lhs.clone()),
+        _ => Err(DataFusionError::Execution(
+            "vector operands must be evaluated on the same grid".into(),
+        )),
+    }
+}
+
+fn duplicate_message(key: &GroupKey, side: &str, timestamp: i64) -> String {
+    format!(
+        "found duplicate series for the match group {} on the {side} hand-side of the \
+         operation at {timestamp} ms; many-to-many matching not allowed: matching labels must be \
+         unique on one side",
+        render(key),
+    )
+}
+
+/// Label pairs identifying a match group or a result; empty values are absent, as in
+/// Prometheus.
+pub type GroupKey = Vec<(Arc<str>, Arc<str>)>;
+
+/// A per-node, per-field reduction of duplicate evidence across output partitions.
+pub struct DuplicateEvidence {
+    slots: std::sync::Mutex<HashMap<(usize, usize), DuplicateSlot>>,
+    reservation: std::sync::Mutex<MemoryReservation>,
+    remaining: std::sync::atomic::AtomicUsize,
+    aborted: std::sync::atomic::AtomicBool,
+    final_verdict: std::sync::Mutex<Option<DuplicateCandidate>>,
+}
+
+#[derive(Default)]
+struct DuplicateSlot {
+    grid_len: Option<usize>,
+    lhs_present: Vec<bool>,
+    rhs_present: Vec<bool>,
+    candidates: HashMap<usize, DuplicateCandidate>,
+    filling: Option<bool>,
+}
+
+/// The best duplicate candidate retained for one grid point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateCandidate {
+    pub point: usize,
+    pub group: Arc<GroupKey>,
+    /// `"left"` or `"right"`: the side that carried the duplicate.
+    pub side: &'static str,
+    pub timestamp: i64,
+}
+
+impl DuplicateCandidate {
+    /// The error text, built only when the verdict is reported.
+    pub fn message(&self) -> String {
+        duplicate_message(&self.group, self.side, self.timestamp)
+    }
+}
+
+fn candidate_owned_bytes(group: &GroupKey) -> usize {
+    // Charge label bytes for every retained candidate, conservatively over-counting shared groups.
+    group
+        .iter()
+        .map(|(name, value)| name.len().saturating_add(value.len()))
+        .sum::<usize>()
+        .saturating_add(
+            group
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>()),
+        )
+        .saturating_add(std::mem::size_of::<DuplicateCandidate>())
+}
+
+impl DuplicateEvidence {
+    /// Creates evidence storage for each output partition; slots grow to their binary's grid.
+    pub fn new(pool: &Arc<dyn MemoryPool>, partitions: usize) -> Self {
+        Self {
+            slots: std::sync::Mutex::new(HashMap::new()),
+            reservation: std::sync::Mutex::new(
+                MemoryConsumer::new("DuplicateEvidence").register(pool),
+            ),
+            remaining: std::sync::atomic::AtomicUsize::new(partitions),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            final_verdict: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Marks one partition as completed. Returns whether it was the last and nothing aborted;
+    /// the last one also computes the final verdict.
+    pub fn complete(&self) -> bool {
+        self.exit_claim(false)
+    }
+
+    /// Whether every output partition has completed or aborted.
+    pub fn finished(&self) -> bool {
+        self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    /// Whether any partition aborted.
+    pub fn aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+
+    pub fn abort(&self) {
+        self.exit_claim(true);
+    }
+
+    fn clear_slots(&self) {
+        let mut final_verdict = self.final_verdict.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap();
+        final_verdict.take();
+        slots.clear();
+        let reservation = self.reservation.lock().unwrap();
+        let size = reservation.size();
+        reservation.shrink(size);
+    }
+
+    fn exit_claim(&self, aborted: bool) -> bool {
+        if aborted {
+            self.aborted
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.clear_slots();
+        }
+        let last = loop {
+            let current = self.remaining.load(std::sync::atomic::Ordering::Acquire);
+            if current == 0 {
+                return false;
+            }
+            if self
+                .remaining
+                .compare_exchange(
+                    current,
+                    current - 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break current == 1;
+            }
+        };
+        if last {
+            let mut final_verdict = self.final_verdict.lock().unwrap();
+            if !self.aborted.load(std::sync::atomic::Ordering::Acquire) {
+                *final_verdict = self.current_verdict();
+            }
+            let retained_bytes = final_verdict
+                .as_ref()
+                .map(|candidate| candidate_owned_bytes(&candidate.group))
+                .unwrap_or(0);
+            self.slots.lock().unwrap().clear();
+            let reservation = self.reservation.lock().unwrap();
+            let release = reservation.size().saturating_sub(retained_bytes);
+            reservation.shrink(release);
+        }
+        last && !self.aborted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn verdict(&self) -> Option<DuplicateCandidate> {
+        if self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return self.final_verdict.lock().unwrap().clone();
+        }
+        self.current_verdict()
+    }
+
+    /// Takes the completed verdict and releases the memory retained for its candidate.
+    pub fn take_verdict(&self) -> Option<DuplicateCandidate> {
+        if self.remaining.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            return None;
+        }
+        let mut final_verdict = self.final_verdict.lock().unwrap();
+        let candidate = final_verdict.take()?;
+        let reservation = self.reservation.lock().unwrap();
+        let size = reservation.size();
+        reservation.shrink(size);
+        Some(candidate)
+    }
+
+    fn current_verdict(&self) -> Option<DuplicateCandidate> {
+        if self.aborted.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let slots = self.slots.lock().unwrap();
+        slots
+            .iter()
+            .filter_map(|(&(node, field), slot)| {
+                let filling = slot.filling?;
+                slot.candidates
+                    .iter()
+                    .filter_map(|(&point, candidate)| {
+                        let lhs = slot.lhs_present.get(point).copied().unwrap_or(false);
+                        let rhs = slot.rhs_present.get(point).copied().unwrap_or(false);
+                        (if filling { lhs || rhs } else { lhs && rhs }).then(|| candidate.clone())
+                    })
+                    .min_by_key(|candidate| candidate.point)
+                    .map(|candidate| ((candidate.point, node, field), candidate))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, candidate)| candidate)
+    }
+
+    pub fn publish(
+        &self,
+        node_index: usize,
+        field: usize,
+        lhs_present: &[bool],
+        rhs_present: &[bool],
+        filling: bool,
+    ) -> Result<()> {
+        let mut slots = self.slots.lock().unwrap();
+        if self.aborted.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let slot = slots.entry((node_index, field)).or_default();
+        if let Some(existing_len) = slot.grid_len {
+            if existing_len != lhs_present.len() || existing_len != rhs_present.len() {
+                return Err(DataFusionError::Internal(
+                    "binary match grid length differs across partitions".into(),
+                ));
+            }
+        } else {
+            if lhs_present.len() != rhs_present.len() {
+                return Err(DataFusionError::Internal(
+                    "binary match operand grid lengths differ".into(),
+                ));
+            }
+            if slot
+                .candidates
+                .keys()
+                .any(|point| *point >= lhs_present.len())
+            {
+                return Err(DataFusionError::Internal(
+                    "duplicate candidate is outside its binary grid".into(),
+                ));
+            }
+            slot.grid_len = Some(lhs_present.len());
+        }
+        if let Some(existing) = slot.filling {
+            if existing != filling {
+                return Err(DataFusionError::Internal(
+                    "binary match filling differs across partitions".into(),
+                ));
+            }
+        } else {
+            slot.filling = Some(filling);
+        }
+        let len = lhs_present.len();
+        if len > slot.lhs_present.len() {
+            let additional = (len - slot.lhs_present.len())
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<bool>());
+            self.reservation.lock().unwrap().try_grow(additional)?;
+            slot.lhs_present.resize(len, false);
+            slot.rhs_present.resize(len, false);
+        }
+        for (dst, src) in slot.lhs_present.iter_mut().zip(lhs_present) {
+            *dst |= *src;
+        }
+        for (dst, src) in slot.rhs_present.iter_mut().zip(rhs_present) {
+            *dst |= *src;
+        }
+        Ok(())
+    }
+
+    /// Retains the first candidate for this point; presence decides whether it is reportable.
+    pub fn record_candidate(
+        &self,
+        node_index: usize,
+        field: usize,
+        point: usize,
+        group: Arc<GroupKey>,
+        side: &'static str,
+        timestamp: i64,
+    ) -> Result<()> {
+        let mut slots = self.slots.lock().unwrap();
+        if self.aborted.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let slot = slots.entry((node_index, field)).or_default();
+        if slot.grid_len.is_some_and(|len| point >= len) {
+            return Err(DataFusionError::Internal(
+                "duplicate candidate is outside its binary grid".into(),
+            ));
+        }
+        if slot.candidates.contains_key(&point) {
+            return Ok(());
+        }
+        let entry_bytes = candidate_owned_bytes(&group)
+            .saturating_add(std::mem::size_of::<(usize, DuplicateCandidate)>());
+        self.reservation.lock().unwrap().try_grow(entry_bytes)?;
+        if let Err(error) = slot.candidates.try_reserve(1) {
+            self.reservation.lock().unwrap().shrink(entry_bytes);
+            return Err(DataFusionError::Execution(error.to_string()));
+        }
+        slot.candidates.insert(
+            point,
+            DuplicateCandidate {
+                point,
+                group,
+                side,
+                timestamp,
+            },
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn group_key(metric: &SeriesLabels, labels: &MatchingLabels) -> GroupKey {
+    let mut key: GroupKey = match labels {
+        MatchingLabels::On(names) => names
+            .iter()
+            .filter_map(|name| {
+                let value = metric.get(name)?;
+                (!value.is_empty()).then(|| (name.clone(), Arc::from(value)))
+            })
+            .collect(),
+        MatchingLabels::Ignoring(names) => metric
+            .tags()
+            .iter()
+            .filter(|tag| !tag.value.is_empty() && !names.contains(&tag.name))
+            .map(|tag| (tag.name.clone(), tag.value.clone()))
+            .collect(),
+    };
+    key.sort();
+    key.dedup();
+    key
+}
+
+fn key_of(metric: &SeriesLabels) -> GroupKey {
+    let mut key = group_key(metric, &MatchingLabels::Ignoring(Vec::new()));
+    if let Some(name) = metric.name() {
+        key.insert(0, (Arc::from("__name__"), Arc::from(name)));
+    }
+    key
+}
+
+fn render(key: &GroupKey) -> String {
+    let labels: Vec<_> = key
+        .iter()
+        .map(|(name, value)| format!("{name}=\"{value}\""))
+        .collect();
+    format!("{{{}}}", labels.join(", "))
+}
+
+/// Groups the series of `operand` by their match group.
+fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> HashMap<GroupKey, Vec<usize>> {
+    let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
+    for (index, series) in operand.series.iter().enumerate() {
+        groups
+            .entry(group_key(&series.metric, labels))
+            .or_default()
+            .push(index);
+    }
+    groups
+}
+
+/// Reports every point where two or more `members` are present. Its point list is a phase on top
+/// of `base`, reset to `base` when the scan ends.
+fn overlap(
+    operand: &Operand<'_>,
+    members: &[usize],
+    mut on_duplicate: impl FnMut(usize) -> Result<()>,
+    base: usize,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
+    if members.len() < 2 {
+        return Ok(());
+    }
+    // Sorting the present points keeps the cost proportional to them, not to the span.
+    let mut points = Vec::new();
+    for &member in members {
+        let mut cursor = operand.cursor(member);
+        for (point, row) in operand.positions(member) {
+            if !matches!(cursor.at(row), SampleRef::Missing) {
+                if points.len() == points.capacity() {
+                    let capacity = points.capacity().saturating_mul(2).max(VEC_MIN_CAPACITY);
+                    let list = capacity.saturating_mul(std::mem::size_of::<usize>());
+                    budget.phase(base.saturating_add(list))?;
+                }
+                points.push(point);
+            }
+        }
+    }
+    points.sort_unstable();
+    for (index, pair) in points.windows(2).enumerate() {
+        if pair[0] == pair[1] && (index == 0 || points[index - 1] != pair[0]) {
+            on_duplicate(pair[0])?;
+        }
+    }
+    budget.phase(base)?;
+    Ok(())
+}
+
+fn result_metric(
+    many: &SeriesLabels,
+    one: &SeriesLabels,
+    matching: &BinaryMatching,
+    include: &[Arc<str>],
+    drop_name: bool,
+) -> Result<SeriesLabels> {
+    let mut metric = many.clone();
+    if drop_name {
+        metric.remove_all(&METADATA_LABELS);
+    }
+    if matching.cardinality == Cardinality::OneToOne {
+        match &matching.labels {
+            MatchingLabels::On(names) => {
+                metric.keep_only(&names.iter().map(|name| &**name).collect::<Vec<_>>())
+            }
+            MatchingLabels::Ignoring(names) => {
+                metric.remove_all(&names.iter().map(|name| &**name).collect::<Vec<_>>())
+            }
+        }
+    }
+    for name in include {
+        match one.get(name) {
+            Some(value) if !value.is_empty() => metric
+                .set(name, Arc::from(value))
+                .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            _ => metric.remove(name),
+        }
+    }
+    Ok(metric)
+}
+
+/// Validates one operand of [`binary_vectors`]: every series must sit on the schema's grid, carry
+/// the schema's fields, and hold one sample per axis row. [`Series`] fields are public, so a series
+/// can disagree with its schema.
+pub(crate) fn validate_binary_operand(schema: &SeriesSchema, series: &[Series]) -> Result<()> {
+    let grid = schema.eval_grid.as_ref().map(|grid| grid.spec());
+    for item in series {
+        let Some(item_grid) = item.time.grid() else {
+            return Err(DataFusionError::Execution(
+                "vector operand series must be on the evaluation grid".into(),
+            ));
+        };
+        if Some(item_grid.spec()) != grid
+            || item.fields.len() != schema.fields.len()
+            || item
+                .fields
+                .iter()
+                .any(|field| field.len() != item.time.len())
+        {
+            return Err(DataFusionError::Execution(
+                "vector operand series does not match its schema".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One field of one side's series, with verified grid axes. Axes may skip positions, so every
+/// accessor goes through the axis rather than assuming a contiguous range.
+struct Operand<'a> {
+    series: &'a [Series],
+    field: usize,
+}
+
+impl<'a> Operand<'a> {
+    fn try_new(schema: &SeriesSchema, series: &'a [Series], field: usize) -> Result<Self> {
+        validate_binary_operand(schema, series)?;
+        Ok(Self { series, field })
+    }
+
+    fn axis(&self, index: usize) -> &'a TimeAxis {
+        &self.series[index].time
+    }
+
+    /// The widest histogram this operand's field holds. Float-only fields are skipped by their
+    /// segment type without reading samples.
+    fn widest_histogram(&self) -> Option<HistogramView<'a>> {
+        let mut widest: Option<(HistogramView<'a>, usize)> = None;
+        for series in self.series {
+            let field = &series.fields.as_slice()[self.field];
+            let holds_histograms = field.segments().iter().any(|segment| {
+                matches!(
+                    segment.dense(),
+                    Some(DenseSamplesRef::Histogram(_) | DenseSamplesRef::Mixed(_))
+                )
+            });
+            if !holds_histograms {
+                continue;
+            }
+            for sample in field.iter() {
+                let SampleRef::Histogram(view) = sample else {
+                    continue;
+                };
+                if widest.is_none_or(|(_, widest)| owned_histogram_bytes(&view) > widest) {
+                    widest = Some((view, owned_histogram_bytes(&view)));
+                }
+            }
+        }
+        widest.map(|(view, _)| view)
+    }
+
+    /// Every absolute position `series[index]` carries, with its row, in order.
+    fn positions(&self, index: usize) -> datatypes::series::time::Positions<'a> {
+        self.series[index].time.positions()
+    }
+
+    /// A forward reader of `series[index]`'s field. Use it instead of
+    /// [`Samples::sample`](datatypes::series::samples::Samples::sample), which rescans the chunk
+    /// descriptors per call.
+    fn cursor(&self, index: usize) -> RowCursor<'a> {
+        self.series[index].fields.as_slice()[self.field].cursor()
+    }
+
+    /// Whether `series[index]` holds a value at absolute grid `point`. Points must increase
+    /// across calls with the same `cursor`.
+    fn present(&self, index: usize, point: usize, cursor: &mut RowCursor<'a>) -> bool {
+        self.axis(index)
+            .row_of(point)
+            .is_some_and(|row| !matches!(cursor.at(row), SampleRef::Missing))
+    }
+
+    /// The positions both series carry, as shared runs with each side's row.
+    fn shared_runs(
+        &self,
+        own: usize,
+        other: &Operand<'a>,
+        theirs: usize,
+    ) -> impl Iterator<Item = GridRunPair> + 'a {
+        self.axis(own).intersect_runs(other.axis(theirs))
+    }
+
+    /// Whether any series is present at each grid point.
+    fn presence(&self, points: usize) -> Vec<bool> {
+        let mut presence = vec![false; points];
+        for index in 0..self.series.len() {
+            let mut cursor = self.cursor(index);
+            for (point, row) in self.positions(index) {
+                if !presence[point] && !matches!(cursor.at(row), SampleRef::Missing) {
+                    presence[point] = true;
+                }
+            }
+        }
+        presence
+    }
+}
+
+/// The operator symbol when `op` has no histogram form for these operand types, for the legacy
+/// dropped-sample info. Supported operations declined for other reasons (incompatible bucket
+/// layouts) return `None`.
+fn unsupported_histogram_arithmetic(
+    op: BinaryOp,
+    lhs: &SampleRef<'_>,
+    rhs: &SampleRef<'_>,
+) -> Option<&'static str> {
+    let symbol = match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Pow => "^",
+        BinaryOp::Atan2 => "atan2",
+        _ => return None,
+    };
+    let unsupported = match (lhs, rhs) {
+        (SampleRef::Histogram(_), SampleRef::Histogram(_)) => {
+            !matches!(op, BinaryOp::Add | BinaryOp::Sub)
+        }
+        (SampleRef::Histogram(_), SampleRef::Float(_)) => {
+            !matches!(op, BinaryOp::Mul | BinaryOp::Div)
+        }
+        (SampleRef::Float(_), SampleRef::Histogram(_)) => op != BinaryOp::Mul,
+        _ => false,
+    };
+    unsupported.then_some(symbol)
+}
+
+/// Prometheus `vectorElemBinop` over present samples: the value and whether to keep it, or
+/// `None` when Prometheus reports the pair as an annotation and skips it without counting the
+/// match: an operator the sample types do not support, or an addition or subtraction of
+/// histograms that mix exponential and custom buckets or whose counter reset hints contradict.
+fn elem_binop(
+    op: BinaryOp,
+    lhs: SampleRef<'_>,
+    rhs: SampleRef<'_>,
+    annotations: Option<&PromqlAnnotationCollector>,
+) -> Result<Option<(GridSample, bool)>> {
+    let histogram = |view: &HistogramView<'_>| FloatHistogram::try_from_view(view);
+    let mut result = match (lhs, rhs) {
+        (SampleRef::Float(lhs), SampleRef::Float(rhs)) => {
+            let (value, keep) = op.apply(lhs, rhs);
+            return Ok(Some((GridSample::Float(value), keep)));
+        }
+        (SampleRef::Float(factor), SampleRef::Histogram(h))
+        | (SampleRef::Histogram(h), SampleRef::Float(factor))
+            if op == BinaryOp::Mul =>
+        {
+            let mut h = histogram(&h)?;
+            h.mul(factor);
+            h
+        }
+        (SampleRef::Histogram(h), SampleRef::Float(divisor)) if op == BinaryOp::Div => {
+            let mut h = histogram(&h)?;
+            h.div(divisor);
+            h
+        }
+        (SampleRef::Histogram(lhs), SampleRef::Histogram(rhs)) => {
+            let (mut lhs, rhs) = (histogram(&lhs)?, histogram(&rhs)?);
+            match op {
+                BinaryOp::Eq | BinaryOp::Ne => {
+                    let keep = lhs.equals(&rhs) == (op == BinaryOp::Eq);
+                    return Ok(Some((GridSample::Histogram(Box::new(lhs)), keep)));
+                }
+                BinaryOp::Add | BinaryOp::Sub => {
+                    let name = if op == BinaryOp::Add {
+                        NativeHistogramAdd::name()
+                    } else {
+                        NativeHistogramSub::name()
+                    };
+                    // Prometheus checks layouts before reset hints, so a pair failing both gets
+                    // only the schema warning.
+                    if lhs.uses_custom_buckets() != rhs.uses_custom_buckets() {
+                        if let Some(collector) = annotations {
+                            collector.record_warning(format!(
+                                "{name}: dropped native histogram sample with incompatible schemas"
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    // Skipped before the match is counted, as in Prometheus.
+                    if matches!(
+                        (lhs.reset_hint, rhs.reset_hint),
+                        (
+                            CounterResetHint::CounterReset,
+                            CounterResetHint::NotCounterReset
+                        ) | (
+                            CounterResetHint::NotCounterReset,
+                            CounterResetHint::CounterReset
+                        )
+                    ) {
+                        if let Some(collector) = annotations {
+                            collector.record_warning(format!(
+                                "{name}: native histogram counter reset hints contradict"
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    let outcome = if op == BinaryOp::Add {
+                        lhs.add(&rhs)?
+                    } else {
+                        lhs.sub(&rhs)?
+                    };
+                    if outcome.custom_bounds_reconciled
+                        && let Some(collector) = annotations
+                    {
+                        collector.record_info(format!(
+                            "{name}: reconciled native histograms with different custom buckets"
+                        ));
+                    }
+                    if op == BinaryOp::Sub {
+                        lhs.reset_hint = CounterResetHint::Gauge;
+                    }
+                    lhs
+                }
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    result.compact();
+    Ok(Some((GridSample::Histogram(Box::new(result)), true)))
+}
+
+/// The result rows of one field by result label set.
+#[derive(Default)]
+struct Results {
+    series: HashMap<GroupKey, ResultRows>,
+    totals: ResultTotals,
+}
+
+/// Counts of filed rows, kept values, histograms and their heap bytes, updated as rows are filed so
+/// the sort and merge phases can be charged without walking them.
+#[derive(Default)]
+struct ResultTotals {
+    rows: usize,
+    kept: usize,
+    histograms: usize,
+    histogram_heap: usize,
+}
+
+/// Rows in arrival order: their points, the match group each came from, and their values;
+/// `None` is a match the operator filtered.
+struct ResultRows {
+    metric: SeriesLabels,
+    points: Vec<usize>,
+    groups: Vec<usize>,
+    values: Vec<Option<GridSample>>,
+}
+
+/// Two rows of one result label set at one point.
+struct Duplicate {
+    point: usize,
+    key: GroupKey,
+    /// Whether two of the rows came from the same match group.
+    within_group: bool,
+}
+
+fn same_labelset(key: &GroupKey, timestamp: i64) -> String {
+    format!(
+        "vector cannot contain metrics with the same labelset {} at {timestamp} ms",
+        render(key)
+    )
+}
+
+/// One pairing's result rows, looked up (and charged, if new) on the first filed point only, so
+/// later points build no key and a pairing that files nothing costs nothing.
+enum RowSlot<'a> {
+    /// No point filed yet, and the table the first one is filed in.
+    Unfiled(&'a mut HashMap<GroupKey, ResultRows>),
+    /// The row every point of this pairing files under.
+    Row(&'a mut ResultRows),
+}
+
+impl<'a> RowSlot<'a> {
+    /// Files one row and returns the slot for the pairing's next point. A filtered (`None`) value
+    /// is still a row, so its label set reaches the merge.
+    #[allow(clippy::too_many_arguments)]
+    fn file(
+        self,
+        totals: &mut ResultTotals,
+        metric: &SeriesLabels,
+        label_set: usize,
+        group: usize,
+        point: usize,
+        value: Option<GridSample>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Self> {
+        let rows = match self {
+            Self::Row(rows) => rows,
+            Self::Unfiled(series) => match series.entry(key_of(metric)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    budget.hold(label_set)?;
+                    entry.insert(ResultRows {
+                        metric: metric.clone(),
+                        points: Vec::new(),
+                        groups: Vec::new(),
+                        values: Vec::new(),
+                    })
+                }
+            },
+        };
+        // The three row vectors grow together; charge their next block before the push.
+        if rows.points.len() == rows.points.capacity() {
+            let grown = (2 * rows.points.capacity()).max(VEC_MIN_CAPACITY);
+            budget.hold(
+                grown
+                    .saturating_sub(rows.points.capacity())
+                    .saturating_mul(RESULT_ROW_BYTES),
+            )?;
+        }
+        totals.rows = totals.rows.saturating_add(1);
+        if let Some(value) = &value {
+            totals.kept = totals.kept.saturating_add(1);
+            if let GridSample::Histogram(histogram) = value {
+                totals.histograms = totals.histograms.saturating_add(1);
+                totals.histogram_heap =
+                    totals.histogram_heap.saturating_add(histogram.heap_bytes());
+                budget.hold(result_histogram_bytes(histogram))?;
+            }
+        }
+        rows.points.push(point);
+        rows.groups.push(group);
+        rows.values.push(value);
+        Ok(Self::Row(rows))
+    }
+}
+
+impl Results {
+    /// Sorts the rows of each label set by point and returns the earliest point where a label
+    /// set has two rows, preferring one within a match group at that point. Prometheus
+    /// evaluates step by step and fails at the first such step.
+    fn sort_rows(&mut self) -> Option<Duplicate> {
+        let mut first: Option<(usize, bool, &GroupKey)> = None;
+        for (key, rows) in &mut self.series {
+            if !rows.points.is_sorted() {
+                let mut order: Vec<usize> = (0..rows.points.len()).collect();
+                order.sort_by_key(|&row| rows.points[row]);
+                rows.points = order.iter().map(|&row| rows.points[row]).collect();
+                rows.groups = order.iter().map(|&row| rows.groups[row]).collect();
+                let mut values = std::mem::take(&mut rows.values);
+                rows.values = order.iter().map(|&row| values[row].take()).collect();
+            }
+            let Some(start) = rows.points.windows(2).position(|pair| pair[0] == pair[1]) else {
+                continue;
+            };
+            let point = rows.points[start];
+            let end = start + rows.points[start..].partition_point(|&p| p == point);
+            let mut groups = rows.groups[start..end].to_vec();
+            groups.sort_unstable();
+            let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
+            if first.is_none_or(|(first_point, first_within, _)| {
+                (point, !within_group) < (first_point, !first_within)
+            }) {
+                first = Some((point, within_group, key));
+            }
+        }
+        first.map(|(point, within_group, key)| Duplicate {
+            point,
+            key: key.clone(),
+            within_group,
+        })
+    }
+}

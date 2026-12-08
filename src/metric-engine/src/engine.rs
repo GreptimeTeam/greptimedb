@@ -25,22 +25,25 @@ mod put;
 mod read;
 mod region_metadata;
 mod staging;
-mod state;
+pub(crate) mod state;
 mod sync;
 
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
 use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
+use store_api::index_snapshot::RegionIndexSnapshot;
+use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use store_api::region_engine::{
@@ -57,9 +60,10 @@ use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
 
 use crate::config::EngineConfig;
 use crate::data_region::DataRegion;
+use crate::engine::region_metadata::ColumnMetadataInterner;
 use crate::error::{
-    self, Error, Result, StartRepeatedTaskSnafu, UnsupportedRegionRequestSnafu,
-    UnsupportedRemapManifestsRequestSnafu,
+    self, Error, PhysicalRegionNotFoundSnafu, Result, StartRepeatedTaskSnafu,
+    UnsupportedRegionRequestSnafu, UnsupportedRemapManifestsRequestSnafu,
 };
 use crate::metadata_region::MetadataRegion;
 use crate::repeated_task::FlushMetadataRegionTask;
@@ -135,6 +139,21 @@ pub struct MetricEngine {
 
 #[async_trait]
 impl RegionEngine for MetricEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
+        if !self.inner.is_physical_region(region_id) {
+            return Err(BoxedError::new(PlainError::new(
+                format!("Index snapshots require a physical metric region: {region_id}"),
+                StatusCode::Unsupported,
+            )));
+        }
+        self.inner
+            .mito
+            .index_snapshot(utils::to_data_region_id(region_id))
+    }
+
     /// Name of this engine
     fn name(&self) -> &str {
         METRIC_ENGINE_NAME
@@ -246,7 +265,7 @@ impl RegionEngine for MetricEngine {
                     .alter_regions(vec![(region_id, alter)], &mut extension_return_value)
                     .await
             }
-            RegionRequest::Compact(_) => {
+            RegionRequest::Compact(_) | RegionRequest::CancelCompaction(_) => {
                 if self.inner.is_physical_region(region_id) {
                     self.inner
                         .mito
@@ -293,6 +312,19 @@ impl RegionEngine for MetricEngine {
                 request: RegionRequest::Truncate(request),
             }
             .fail(),
+            // Only the data region's pending tails are discarded; the metadata region's are not.
+            RegionRequest::DiscardPendingTails(_) => {
+                if self.inner.is_physical_region(region_id) {
+                    self.inner
+                        .mito
+                        .handle_request(utils::to_data_region_id(region_id), request)
+                        .await
+                        .context(error::MitoDiscardPendingTailsOperationSnafu)
+                        .map(|response| response.affected_rows)
+                } else {
+                    UnsupportedRegionRequestSnafu { request }.fail()
+                }
+            }
             RegionRequest::Delete(delete) => self.inner.delete_region(region_id, delete).await,
             RegionRequest::Catchup(_) => {
                 let mut response = self
@@ -383,6 +415,45 @@ impl RegionEngine for MetricEngine {
         Ok(())
     }
 
+    fn set_region_role_with_lease(
+        &self,
+        region_id: RegionId,
+        role: RegionRole,
+        sent_at: Instant,
+        deadline: Instant,
+        candidate_lease_id: Option<u64>,
+    ) -> Result<bool, BoxedError> {
+        // The metadata region goes first. If it ignores the grant, the data region, whose role the
+        // engine reports, must not take it either. A region that is not found is ignored.
+        let metadata_region_id = utils::to_metadata_region_id(region_id);
+        let data_region_id = utils::to_data_region_id(region_id);
+        for x in [metadata_region_id, data_region_id] {
+            match self.inner.mito.set_region_role_with_lease(
+                x,
+                role,
+                sent_at,
+                deadline,
+                candidate_lease_id,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // If the metadata region ignored the grant, the data region is not handed it, so
+                    // record it and extend the deadline for the data region, as an ignored Leader
+                    // lease does. If the data region ignored it, the data region has done both.
+                    if x == metadata_region_id {
+                        let mito = &self.inner.mito;
+                        mito.record_granted_lease(data_region_id, sent_at, candidate_lease_id);
+                        mito.extend_leader_deadline(data_region_id, deadline);
+                    }
+                    return Ok(false);
+                }
+                Err(e) if e.status_code() != StatusCode::RegionNotFound => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(true)
+    }
+
     async fn sync_region(
         &self,
         region_id: RegionId,
@@ -424,6 +495,18 @@ impl RegionEngine for MetricEngine {
                 UnsupportedRemapManifestsRequestSnafu { region_id }.build(),
             ))
         }
+    }
+
+    async fn wal_release_bound(
+        &self,
+        region_id: RegionId,
+        request: RegionOpenRequest,
+        entry_id: EntryId,
+    ) -> Result<Option<EntryId>, BoxedError> {
+        self.inner
+            .wal_release_bound(region_id, request, entry_id)
+            .await
+            .map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(
@@ -483,12 +566,53 @@ impl RegionEngine for MetricEngine {
         }
     }
 
+    /// A physical region is a confirmed leader only if both regions of the pair are, since one
+    /// may have been promoted without the other.
+    fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
+        if !self.inner.is_physical_region(region_id) {
+            return None;
+        }
+        let mito = &self.inner.mito;
+        let metadata = mito.is_confirmed_leader(utils::to_metadata_region_id(region_id))?;
+        let data = mito.is_confirmed_leader(utils::to_data_region_id(region_id))?;
+        Some(metadata && data)
+    }
+
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        let mito = &self.inner.mito;
+        self.inner.is_physical_region(region_id)
+            && (mito.has_skip_wal_writes(utils::to_metadata_region_id(region_id))
+                || mito.has_skip_wal_writes(utils::to_data_region_id(region_id)))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
+/// Outcome of a group of input requests.
+///
+/// Requests rejected before physical-region grouping produce singleton failures.
+#[derive(Debug)]
+pub struct PutGroupResult {
+    /// Positions in the input batch, including separate entries for the same region.
+    pub request_indices: Vec<usize>,
+    /// Aggregate rows on success; no other physical group's outcome is implied.
+    pub result: Result<AffectedRows>,
+}
+
 impl MetricEngine {
+    /// Pauses compaction on the metadata half of a physical metric region.
+    pub async fn pause_metadata_compaction(
+        &self,
+        physical_region: RegionId,
+    ) -> mito2::error::Result<mito2::compaction::CompactionGuard> {
+        self.inner
+            .mito
+            .pause_compaction(crate::utils::to_metadata_region_id(physical_region))
+            .await
+    }
+
     pub fn try_new(mito: MitoEngine, mut config: EngineConfig) -> Result<Self> {
         let metadata_region = MetadataRegion::new(mito.clone());
         let data_region = DataRegion::new(mito.clone());
@@ -499,6 +623,7 @@ impl MetricEngine {
             mito: mito.clone(),
             metadata_region,
             data_region,
+            column_metadata_interner: ColumnMetadataInterner::default(),
             state: state.clone(),
             row_modifier: RowModifier::default(),
             flush_task: RepeatedTask::new(
@@ -520,14 +645,26 @@ impl MetricEngine {
         self.inner.mito.clone()
     }
 
-    /// Batch put operation for multiple logical regions.
-    /// Requests are grouped by physical region; a failure can leave earlier
-    /// physical-region groups committed.
+    /// Writes all physical-region groups and retains each group's outcome.
     pub async fn put_regions_batch(
         &self,
         requests: impl ExactSizeIterator<Item = (RegionId, RegionPutRequest)>,
-    ) -> Result<AffectedRows> {
+    ) -> Vec<PutGroupResult> {
         self.inner.put_regions_batch(requests).await
+    }
+
+    /// Returns the physical region's logical regions from the loaded engine state.
+    /// Unlike `logical_regions`, this does not read the metadata region and remains usable
+    /// while a partially completed drop or close is being retried.
+    pub fn loaded_logical_regions(&self, physical_region_id: RegionId) -> Vec<RegionId> {
+        self.inner
+            .state
+            .read()
+            .unwrap()
+            .physical_region_states()
+            .get(&utils::to_data_region_id(physical_region_id))
+            .map(|state| state.logical_regions().iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Returns all logical regions associated with the physical region.
@@ -570,6 +707,26 @@ impl MetricEngine {
     }
 }
 
+/// Shared definitions must agree before CREATE/ALTER mutates either region.
+pub(crate) fn validate_shared_column(
+    region_id: store_api::storage::RegionId,
+    existing: &store_api::metadata::ColumnMetadata,
+    proposed: &store_api::metadata::ColumnMetadata,
+) -> crate::error::Result<()> {
+    snafu::ensure!(
+        existing.column_schema.data_type == proposed.column_schema.data_type
+            && existing.semantic_type == proposed.semantic_type,
+        crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: format!(
+                "incompatible shared physical column `{}`",
+                proposed.column_schema.name
+            ),
+        }
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 impl MetricEngine {
     pub async fn scan_to_stream(
@@ -585,9 +742,46 @@ struct MetricEngineInner {
     mito: MitoEngine,
     metadata_region: MetadataRegion,
     data_region: DataRegion,
+    column_metadata_interner: ColumnMetadataInterner,
     state: Arc<RwLock<MetricEngineState>>,
     row_modifier: RowModifier,
     flush_task: RepeatedTask<Error>,
+}
+
+impl MetricEngineInner {
+    /// Adds columns to the physical region while holding its column-add lock.
+    ///
+    /// Column ids are derived from the metadata of the physical region, so requests
+    /// on logical regions that share one physical region must not allocate ids at
+    /// the same time, otherwise two different columns could get one id.
+    async fn add_physical_columns(
+        &self,
+        physical_region_id: RegionId,
+        columns: Vec<store_api::metadata::ColumnMetadata>,
+        index_options: IndexOptions,
+    ) -> Result<()> {
+        if columns.is_empty() {
+            return Ok(());
+        }
+
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        let column_add_lock = {
+            let state = self.state.read().unwrap();
+            state
+                .physical_region_states()
+                .get(&data_region_id)
+                .with_context(|| PhysicalRegionNotFoundSnafu {
+                    region_id: data_region_id,
+                })?
+                .column_add_lock()
+                .clone()
+        };
+
+        let _guard = column_add_lock.lock().await;
+        self.data_region
+            .add_columns(physical_region_id, columns, index_options)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -601,11 +795,13 @@ mod test {
     use common_wal::options::{KafkaWalOptions, WalOptions};
     use mito2::sst::location::region_dir_from_table_dir;
     use mito2::test_util::{kafka_log_store_factory, prepare_test_for_kafka_log_store};
+    use rstest::rstest;
     use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
     use store_api::mito_engine_options::WAL_OPTIONS_KEY;
     use store_api::region_request::{
-        PathType, RegionCleanUpRequest, RegionCloseRequest, RegionDropRequest, RegionFlushRequest,
-        RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
+        PathType, RegionCancelCompactionRequest, RegionCleanUpRequest, RegionCloseRequest,
+        RegionDiscardPendingTailsRequest, RegionDropRequest, RegionFlushRequest, RegionOpenRequest,
+        RegionPutRequest, RegionRequest, RegionTruncateRequest,
     };
 
     use super::*;
@@ -613,6 +809,21 @@ mod test {
     use crate::test_util::{
         TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
     };
+
+    #[tokio::test]
+    async fn test_index_snapshot_forwarding() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let physical = env.default_physical_region_id();
+        let snapshot = env.metric().index_snapshot(physical).unwrap();
+        assert_eq!(
+            snapshot.metadata().region_id,
+            utils::to_data_region_id(physical)
+        );
+
+        let result = env.metric().index_snapshot(env.default_logical_region_id());
+        assert_eq!(result.err().unwrap().status_code(), StatusCode::Unsupported);
+    }
 
     #[tokio::test]
     async fn test_build_series_index_forwarding() {
@@ -626,14 +837,84 @@ mod test {
                 options: Some(build_index_request::Options::SeriesIndex(Default::default())),
             })
         };
-        // Default Mito config disables series indexes: reaching that error proves forwarding.
+        // The physical region uses Parquet. Its Narthex-only error comes from Mito.
         let error = env
             .metric()
             .handle_request(env.default_physical_region_id(), request())
             .await
             .unwrap_err();
         let error = format!("{error:?}");
-        assert!(error.contains("series index is disabled"), "{error}");
+        assert!(
+            error.contains("series indexes require Narthex storage"),
+            "{error}"
+        );
+        let error = env
+            .metric()
+            .handle_request(env.default_logical_region_id(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            common_error::status_code::StatusCode::Unsupported,
+            error.status_code()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_compaction_physical_and_logical_regions() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let request = || {
+            RegionRequest::CancelCompaction(RegionCancelCompactionRequest {
+                task_id: "stale-task-id".to_string(),
+            })
+        };
+        // Mito returns zero for an absent task; reaching that result proves forwarding.
+        let response = env
+            .metric()
+            .handle_request(env.default_physical_region_id(), request())
+            .await
+            .unwrap();
+        assert_eq!(response.affected_rows, 0);
+
+        let error = env
+            .metric()
+            .handle_request(env.default_logical_region_id(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            common_error::status_code::StatusCode::Unsupported,
+            error.status_code()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_discard_pending_tails_physical_and_logical_regions() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let request =
+            || RegionRequest::DiscardPendingTails(RegionDiscardPendingTailsRequest { node_id: 1 });
+        let data_region_id = utils::to_data_region_id(env.default_physical_region_id());
+        // A physical region accepts the request; neither of its Mito regions has pending tails.
+        let response = env
+            .metric()
+            .handle_request(env.default_physical_region_id(), request())
+            .await
+            .unwrap();
+        assert_eq!(response.affected_rows, 0);
+        // The request reaches the data region, which refuses it as a follower.
+        env.mito()
+            .set_region_role(data_region_id, RegionRole::Follower)
+            .unwrap();
+        let error = env
+            .metric()
+            .handle_request(env.default_physical_region_id(), request())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            common_error::status_code::StatusCode::RegionNotReady,
+            error.status_code()
+        );
+
         let error = env
             .metric()
             .handle_request(env.default_logical_region_id(), request())
@@ -782,6 +1063,83 @@ mod test {
             .unwrap();
     }
 
+    #[rstest]
+    #[case::follower_at_retry(false)]
+    #[case::leader_at_retry(true)]
+    #[tokio::test]
+    async fn test_close_with_flush_closes_follower_metadata_region_once_data_region_is_closed(
+        #[case] leads_at_retry: bool,
+    ) {
+        let env = TestEnv::new().await;
+        // The periodic metadata flush must not persist the logical region before the test does.
+        env.metric().inner.flush_task.stop().await.unwrap();
+        env.init_metric_region().await;
+        let engine = env.metric();
+        let mito = env.mito();
+        let physical_region_id = env.default_physical_region_id();
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        // The metadata region holds the logical region in its memtable and cannot flush it.
+        mito.set_region_role(metadata_region_id, RegionRole::Follower)
+            .unwrap();
+        let close = || {
+            RegionRequest::Close(RegionCloseRequest {
+                flush_on_close: true,
+            })
+        };
+
+        let error = engine
+            .handle_request(physical_region_id, close())
+            .await
+            .unwrap_err();
+        assert_eq!(common_error::ext::RetryHint::Retryable, error.retry_hint());
+        assert!(!mito.is_region_exists(data_region_id));
+        assert!(mito.is_region_exists(metadata_region_id));
+        assert!(engine.inner.is_physical_region(physical_region_id));
+
+        // The retry finds the data region closed. It flushes a metadata region that leads and
+        // closes a follower without the flush.
+        if leads_at_retry {
+            mito.set_region_role(metadata_region_id, RegionRole::Leader)
+                .unwrap();
+        }
+        engine
+            .handle_request(physical_region_id, close())
+            .await
+            .unwrap();
+        assert!(!mito.is_region_exists(metadata_region_id));
+        assert!(!engine.inner.is_physical_region(physical_region_id));
+
+        // Without WAL replay, only a flushed metadata region still holds the logical region.
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Open(RegionOpenRequest {
+                    engine: METRIC_ENGINE_NAME.to_string(),
+                    table_dir: TestEnv::default_table_dir(),
+                    path_type: PathType::Bare,
+                    options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                        .into_iter()
+                        .collect(),
+                    skip_wal_replay: true,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            leads_at_retry,
+            engine
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .logical_regions()
+                .contains_key(&env.default_logical_region_id())
+        );
+    }
+
     #[tokio::test]
     async fn test_offline_cleanup_physical_region() {
         let env = TestEnv::new().await;
@@ -832,6 +1190,255 @@ mod test {
         assert!(!mito.is_region_exists(data_region_id));
         assert!(!object_store.exists(&metadata_region_dir).await.unwrap());
         assert!(!object_store.exists(&data_region_dir).await.unwrap());
+    }
+
+    const LEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Asserts that both the metadata and the data region of `physical_region_id` recorded
+    /// `expected` as the candidate lease id of their latest lease.
+    fn assert_candidate_lease_id_recorded(
+        mito: &MitoEngine,
+        physical_region_id: RegionId,
+        expected: Option<u64>,
+    ) {
+        for region_id in [
+            utils::to_metadata_region_id(physical_region_id),
+            utils::to_data_region_id(physical_region_id),
+        ] {
+            assert_eq!(mito.granted_candidate_lease_id(region_id), expected);
+        }
+    }
+
+    /// The region that ignores a Leader grant is the one downgraded after the heartbeat is sent;
+    /// the other one is downgraded before it.
+    #[rstest]
+    #[case::metadata_region_ignores(
+        utils::to_data_region_id,
+        utils::to_metadata_region_id,
+        RegionRole::Follower
+    )]
+    #[case::data_region_ignores(
+        utils::to_metadata_region_id,
+        utils::to_data_region_id,
+        RegionRole::Leader
+    )]
+    #[tokio::test]
+    async fn test_leader_grant_ignored_by_one_region(
+        #[case] downgraded_before_sent: fn(RegionId) -> RegionId,
+        #[case] downgraded_after_sent: fn(RegionId) -> RegionId,
+        #[case] metadata_role: RegionRole,
+    ) {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        let physical_region_id = env.default_physical_region_id();
+        let downgrade = |region_id| {
+            mito.set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+        };
+        downgrade(downgraded_before_sent(physical_region_id))
+            .await
+            .unwrap();
+        let sent_at = Instant::now();
+        downgrade(downgraded_after_sent(physical_region_id))
+            .await
+            .unwrap();
+
+        let grant = |sent_at: Instant| {
+            engine
+                .set_region_role_with_lease(
+                    physical_region_id,
+                    RegionRole::Leader,
+                    sent_at,
+                    sent_at + LEASE,
+                    Some(7),
+                )
+                .unwrap()
+        };
+        assert!(!grant(sent_at));
+        assert_eq!(engine.role(physical_region_id), Some(RegionRole::Follower));
+        assert_eq!(
+            mito.role(utils::to_metadata_region_id(physical_region_id)),
+            Some(metadata_role)
+        );
+        // Both regions record the grant, including the one that is not handed it.
+        assert_candidate_lease_id_recorded(&mito, physical_region_id, Some(7));
+
+        assert!(grant(Instant::now()));
+        assert_eq!(engine.role(physical_region_id), Some(RegionRole::Leader));
+    }
+
+    #[tokio::test]
+    async fn test_physical_region_is_confirmed_leader_only_after_both_leader_leases() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        mito.require_write_lease();
+        mito.renew_node_lease(Instant::now() + LEASE);
+        let physical_region_id = env.default_physical_region_id();
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        // A logical region has no role of its own.
+        assert_eq!(
+            engine.is_confirmed_leader(env.default_logical_region_id()),
+            None
+        );
+        for region_id in [
+            metadata_region_id,
+            utils::to_data_region_id(physical_region_id),
+        ] {
+            mito.set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+                .unwrap();
+        }
+        let catchup = RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(7),
+            ..Default::default()
+        };
+        engine
+            .handle_batch_catchup_requests(1, vec![(physical_region_id, catchup)])
+            .await
+            .unwrap()
+            .into_iter()
+            .for_each(|(_, result)| {
+                result.unwrap();
+            });
+        assert_eq!(engine.role(physical_region_id), Some(RegionRole::Leader));
+        assert_eq!(engine.is_confirmed_leader(physical_region_id), Some(false));
+
+        // A candidate lease leaves both waiting regions writable, and the physical region
+        // unconfirmed, so an upgrade still catches it up.
+        let sent_at = Instant::now();
+        assert!(
+            engine
+                .set_region_role_with_lease(
+                    physical_region_id,
+                    RegionRole::Follower,
+                    sent_at,
+                    sent_at + LEASE,
+                    Some(7),
+                )
+                .unwrap()
+        );
+        for region_id in [
+            metadata_region_id,
+            utils::to_data_region_id(physical_region_id),
+        ] {
+            assert_eq!(mito.role(region_id), Some(RegionRole::Leader));
+        }
+        assert_eq!(engine.role(physical_region_id), Some(RegionRole::Leader));
+        assert_eq!(engine.is_confirmed_leader(physical_region_id), Some(false));
+
+        // The data region still waits after the metadata region received its lease.
+        mito.set_region_role_with_lease(
+            metadata_region_id,
+            RegionRole::Leader,
+            sent_at,
+            sent_at + LEASE,
+            None,
+        )
+        .unwrap();
+        assert_eq!(engine.is_confirmed_leader(physical_region_id), Some(false));
+
+        engine
+            .set_region_role_with_lease(
+                physical_region_id,
+                RegionRole::Leader,
+                sent_at,
+                sent_at + LEASE,
+                None,
+            )
+            .unwrap();
+        assert_eq!(engine.is_confirmed_leader(physical_region_id), Some(true));
+
+        // A confirmed data region alone does not make the physical region confirmed.
+        mito.set_region_role(metadata_region_id, RegionRole::Follower)
+            .unwrap();
+        assert_eq!(engine.is_confirmed_leader(physical_region_id), Some(false));
+    }
+
+    /// A physical Leader lease that the metadata region ignores is still recorded for the data
+    /// region and extends its deadline.
+    #[tokio::test]
+    async fn test_lease_ignored_by_metadata_region_extends_data_deadline() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        let physical_region_id = env.default_physical_region_id();
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        let start = Instant::now();
+        mito.require_write_lease();
+        mito.renew_node_lease(start + LEASE);
+        mito.set_region_role_state_gracefully(data_region_id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        // The data region's catchup sets its deadline to the node lease's.
+        let catchup = RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(7),
+            ..Default::default()
+        };
+        mito.handle_request(data_region_id, RegionRequest::Catchup(catchup))
+            .await
+            .unwrap();
+        mito.renew_node_lease(start + 10 * LEASE);
+        let sent_at = Instant::now();
+        mito.set_region_role_state_gracefully(
+            metadata_region_id,
+            SettableRegionRoleState::Follower,
+        )
+        .await
+        .unwrap();
+        // The metadata region was downgraded after `sent_at`, so it ignores the lease.
+        let promoted = engine
+            .set_region_role_with_lease(
+                physical_region_id,
+                RegionRole::Leader,
+                sent_at,
+                start + 5 * LEASE,
+                None,
+            )
+            .unwrap();
+        assert!(!promoted);
+
+        // Past the deadline the data region's catchup set, before the lease's.
+        mito.freeze_lease_clock(start + 2 * LEASE);
+        engine
+            .handle_request(
+                env.default_logical_region_id(),
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["job"]),
+                        rows: build_rows(1, 5),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_candidate_lease_id_reaches_metadata_and_data_regions() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let (engine, mito) = (env.metric(), env.mito());
+        let physical_region_id = env.default_physical_region_id();
+        let sent_at = Instant::now();
+
+        engine
+            .set_region_role_with_lease(
+                physical_region_id,
+                RegionRole::Follower,
+                sent_at,
+                sent_at + LEASE,
+                Some(7),
+            )
+            .unwrap();
+
+        assert_candidate_lease_id_recorded(&mito, physical_region_id, Some(7));
     }
 
     #[tokio::test]
@@ -1060,6 +1667,7 @@ mod test {
                     *region_id,
                     RegionCatchupRequest {
                         set_writable: true,
+                        candidate_lease_id: Some(7),
                         ..Default::default()
                     },
                 )

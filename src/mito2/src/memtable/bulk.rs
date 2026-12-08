@@ -21,7 +21,7 @@ pub mod part_reader;
 mod row_group_reader;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Instant;
 
@@ -35,6 +35,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 use common_time::Timestamp;
 use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::key_values::KeyValue;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ use store_api::mito_engine_options::FloatFieldEncoding;
 use store_api::storage::{ColumnId, FileId, RegionId, SequenceNumber, SequenceRange};
 use tokio::sync::Semaphore;
 
+use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
 use crate::compaction::{
     Json2RewritePlans, collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema,
 };
@@ -58,14 +60,15 @@ use crate::memtable::bulk::part_reader::BulkPartBatchIter;
 use crate::memtable::stats::WriteMetrics;
 use crate::memtable::{
     AllocTracker, BoxedBatchIterator, BoxedRecordBatchIterator, EncodedBulkPart, EncodedRange,
-    IterBuilder, KeyValues, MemScanMetrics, Memtable, MemtableBuilder, MemtableId, MemtableRange,
-    MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, RangesOptions,
+    IterBuilder, KeyValues, MemScanMetrics, MemoryCharge, Memtable, MemtableBuilder, MemtableId,
+    MemtableRange, MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, RangesOptions,
+    group_by_sequence,
 };
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::MergeMode;
-use crate::sst::parquet::DEFAULT_ROW_GROUP_SIZE;
 use crate::sst::parquet::flat_format::field_column_start;
+use crate::sst::parquet::{DEFAULT_ROW_GROUP_SIZE, row_group_size_for};
 
 /// Default merge threshold for triggering compaction.
 const DEFAULT_MERGE_THRESHOLD: usize = 16;
@@ -177,7 +180,7 @@ enum MergedPart {
 
 /// Result of collecting parts to merge
 struct CollectedParts {
-    /// Groups of parts ready for merging (each group has up to 16 parts)
+    /// Consecutive groups of parts ready for merging.
     groups: Vec<Vec<PartToMerge>>,
 }
 
@@ -186,6 +189,8 @@ struct CollectedParts {
 struct BulkParts {
     /// Unordered small parts.
     unordered_part: UnorderedPart,
+    /// Write buffer charges of the parts in `unordered_part`.
+    unordered_charges: Vec<Arc<MemoryCharge>>,
     /// All parts (raw and encoded).
     parts: Vec<BulkPartWrapper>,
 }
@@ -197,43 +202,30 @@ impl BulkParts {
         self.parts.len() + unordered_count
     }
 
+    /// Returns the charged bytes of the parts this memtable holds.
+    fn held_bytes(&self) -> usize {
+        let unordered: usize = self.unordered_charges.iter().map(|c| c.bytes()).sum();
+        let parts: usize = self.parts.iter().map(|w| w.charge.bytes()).sum();
+        unordered + parts
+    }
+
     /// Returns true if there is no part.
     fn is_empty(&self) -> bool {
         self.unordered_part.is_empty() && self.parts.is_empty()
     }
 
-    /// Returns true if enough parts of the same type are available to merge.
-    fn should_merge_parts(&self, merge_threshold: usize, encode_bytes_threshold: usize) -> bool {
-        let mut bulk_count = 0;
-        let mut encoded_count = 0;
-
-        for wrapper in &self.parts {
-            if !Self::is_merge_candidate(wrapper, encode_bytes_threshold) {
-                continue;
-            }
-
-            if wrapper.part.is_encoded() {
-                encoded_count += 1;
-            } else {
-                bulk_count += 1;
-            }
-
-            if bulk_count >= merge_threshold || encoded_count >= merge_threshold {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    /// Returns whether a part is small enough to benefit from merging.
-    fn is_merge_candidate(wrapper: &BulkPartWrapper, encode_bytes_threshold: usize) -> bool {
-        !wrapper.merging
-            && Self::is_merge_candidate_by_size(
-                wrapper.part.is_encoded(),
-                wrapper.part.estimated_size(),
-                encode_bytes_threshold,
-            )
+    /// Returns a conservative scheduling hint without sorting or allocating.
+    /// The picker checks sequence barriers and sizes when compaction runs.
+    fn may_merge_parts(&self, merge_threshold: usize) -> bool {
+        let merge_threshold = merge_threshold.max(2);
+        self.parts.len() >= merge_threshold
+            && self
+                .parts
+                .iter()
+                .filter(|wrapper| !wrapper.merging)
+                .take(merge_threshold)
+                .count()
+                == merge_threshold
     }
 
     fn is_merge_candidate_by_size(
@@ -250,87 +242,121 @@ impl BulkParts {
             || self.unordered_part.estimated_bytes() > encode_bytes_threshold
     }
 
-    /// Collects unmerged parts and marks them as being merged.
-    /// Only collects parts of types that meet the threshold.
-    /// Parts are grouped by row count for parallel processing.
+    /// Converts buffered small writes into a sorted part once a threshold is reached.
+    fn seal_unordered(
+        &mut self,
+        metadata: &RegionMetadataRef,
+        alloc_tracker: &Arc<AllocTracker>,
+    ) -> Result<()> {
+        if let Some(part) = self.unordered_part.to_bulk_part(metadata)? {
+            let charge = Arc::new(alloc_tracker.charge(part.estimated_size()));
+            self.parts.push(BulkPartWrapper {
+                part: PartToMerge::Bulk {
+                    part,
+                    file_id: FileId::random(),
+                },
+                merging: false,
+                charge,
+            });
+            self.unordered_part.clear();
+            self.unordered_charges.clear();
+        }
+        Ok(())
+    }
+
+    /// Selects consecutive sequence components without crossing unordered, busy,
+    /// or oversized parts. Overlapping components are indivisible, even above the size limit.
+    fn pick_merge_groups(
+        &self,
+        merge_threshold: usize,
+        max_merge_groups: usize,
+        encode_bytes_threshold: usize,
+    ) -> Vec<Vec<usize>> {
+        if self.parts.len() < merge_threshold.max(2) || max_merge_groups == 0 {
+            return Vec::new();
+        }
+        // The unordered interval participates in overlap grouping as a barrier,
+        // so neither overlapping parts nor parts on opposite sides can be merged.
+        let intervals = self
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(index, wrapper)| {
+                let part = &wrapper.part;
+                (Some(index), (part.min_sequence(), part.max_sequence()))
+            })
+            .chain(
+                self.unordered_part
+                    .sequence_bounds()
+                    .map(|bounds| (None, bounds)),
+            )
+            .collect();
+        let components = group_by_sequence(intervals, |(_, bounds)| *bounds);
+        let mut groups = Vec::new();
+        let mut pending = Vec::new();
+        for component in components {
+            if groups.len() >= max_merge_groups {
+                break;
+            }
+            let Some(component) = component
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect::<Option<Vec<_>>>()
+            else {
+                pending.clear();
+                continue;
+            };
+            let busy = component.iter().any(|&i| self.parts[i].merging);
+            let oversized = component.len() == 1 && {
+                let part = &self.parts[component[0]].part;
+                !Self::is_merge_candidate_by_size(
+                    part.is_encoded(),
+                    part.estimated_size(),
+                    encode_bytes_threshold,
+                )
+            };
+            if busy || oversized {
+                pending.clear();
+                continue;
+            }
+            pending.extend(component);
+            if pending.len() >= merge_threshold.max(2) {
+                groups.push(std::mem::take(&mut pending));
+            }
+        }
+        groups
+    }
+
     fn collect_parts_to_merge(
         &mut self,
         merge_threshold: usize,
         max_merge_groups: usize,
         encode_bytes_threshold: usize,
     ) -> CollectedParts {
-        let mut bulk_indices = Vec::new();
-        let mut encoded_indices = Vec::new();
-
-        for (idx, wrapper) in self.parts.iter().enumerate() {
-            if !Self::is_merge_candidate(wrapper, encode_bytes_threshold) {
-                continue;
-            }
-            let num_rows = wrapper.part.num_rows();
-            if wrapper.part.is_encoded() {
-                encoded_indices.push((idx, num_rows));
-            } else {
-                bulk_indices.push((idx, num_rows));
-            }
-        }
-
-        let mut groups = Vec::new();
-
-        // Process bulk parts if threshold met
-        if bulk_indices.len() >= merge_threshold {
-            groups.extend(self.collect_and_group_parts(
-                bulk_indices,
-                merge_threshold,
-                max_merge_groups,
-            ));
-        }
-
-        // Process encoded parts if threshold met
-        if encoded_indices.len() >= merge_threshold {
-            groups.extend(self.collect_and_group_parts(
-                encoded_indices,
-                merge_threshold,
-                max_merge_groups,
-            ));
-        }
-
-        CollectedParts { groups }
-    }
-
-    /// Sorts indices by row count, groups into chunks, marks as merging, and returns groups.
-    fn collect_and_group_parts(
-        &mut self,
-        mut indices: Vec<(usize, usize)>,
-        merge_threshold: usize,
-        max_merge_groups: usize,
-    ) -> Vec<Vec<PartToMerge>> {
-        if indices.is_empty() {
-            return Vec::new();
-        }
-
-        indices.sort_unstable_by_key(|(_, num_rows)| *num_rows);
-        indices
-            .chunks(merge_threshold)
-            .take(max_merge_groups)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|(idx, _)| {
-                        let wrapper = &mut self.parts[*idx];
+        let groups = self
+            .pick_merge_groups(merge_threshold, max_merge_groups, encode_bytes_threshold)
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|i| {
+                        let wrapper = &mut self.parts[i];
                         wrapper.merging = true;
                         wrapper.part.clone()
                     })
                     .collect()
             })
-            .collect()
+            .collect();
+        CollectedParts { groups }
     }
 
-    /// Installs merged parts and removes the original parts by file ids.
+    /// Replaces the parts in `merged_file_ids` with `merged_parts`, charging the merged parts.
     /// Returns the total number of rows in the merged parts.
     fn install_merged_parts<I>(
         &mut self,
         merged_parts: I,
         merged_file_ids: &HashSet<FileId>,
+        alloc_tracker: &Arc<AllocTracker>,
     ) -> usize
     where
         I: IntoIterator<Item = MergedPart>,
@@ -338,30 +364,32 @@ impl BulkParts {
         let mut total_output_rows = 0;
 
         for merged_part in merged_parts {
-            match merged_part {
+            let part = match merged_part {
                 MergedPart::Encoded(encoded_part) => {
                     total_output_rows += encoded_part.metadata().num_rows;
-                    self.parts.push(BulkPartWrapper {
-                        part: PartToMerge::Encoded {
-                            part: encoded_part,
-                            file_id: FileId::random(),
-                        },
-                        merging: false,
-                    });
+                    PartToMerge::Encoded {
+                        part: encoded_part,
+                        file_id: FileId::random(),
+                    }
                 }
                 MergedPart::Multi(multi_part) => {
                     total_output_rows += multi_part.num_rows();
-                    self.parts.push(BulkPartWrapper {
-                        part: PartToMerge::Multi {
-                            part: multi_part,
-                            file_id: FileId::random(),
-                        },
-                        merging: false,
-                    });
+                    PartToMerge::Multi {
+                        part: multi_part,
+                        file_id: FileId::random(),
+                    }
                 }
-            }
+            };
+            let charge = Arc::new(alloc_tracker.charge(part.held_bytes()));
+            self.parts.push(BulkPartWrapper {
+                part,
+                merging: false,
+                charge,
+            });
         }
 
+        // Readers may still hold the removed parts; their charges release when the last
+        // holder drops them.
         self.parts
             .retain(|wrapper| !merged_file_ids.contains(&wrapper.file_id()));
 
@@ -421,16 +449,21 @@ pub struct BulkMemtable {
     config: BulkMemtableConfig,
     parts: Arc<RwLock<BulkParts>>,
     metadata: RegionMetadataRef,
-    alloc_tracker: AllocTracker,
+    alloc_tracker: Arc<AllocTracker>,
     max_timestamp: AtomicI64,
     min_timestamp: AtomicI64,
     max_sequence: AtomicU64,
     min_sequence: AtomicU64,
     num_rows: AtomicUsize,
+    /// Bytes written into this memtable before encoding. Unlike the write buffer charges, it
+    /// does not shrink when parts are encoded, so it sizes flush reads and counts written data.
+    written_bytes: AtomicUsize,
     /// Compactor for merging bulk parts
     compactor: Arc<Mutex<MemtableCompactor>>,
     /// Dispatcher for scheduling compaction tasks
     compact_dispatcher: Option<Arc<CompactDispatcher>>,
+    /// Whether a write-triggered compaction is queued or running.
+    compacting: Arc<AtomicBool>,
     /// Whether the append mode is enabled
     append_mode: bool,
     /// Mode to handle duplicate rows while merging
@@ -486,25 +519,17 @@ impl Memtable for BulkMemtable {
             let mut bulk_parts = self.parts.write().unwrap();
 
             let fragment_size = fragment.estimated_size();
+            let charge = Arc::new(self.alloc_tracker.charge(fragment_size));
             // Routes small parts to unordered_part based on row and byte thresholds.
             if bulk_parts.unordered_part.should_accept(fragment.num_rows())
                 && fragment_size <= self.config.encode_bytes_threshold
             {
                 bulk_parts.unordered_part.push(fragment);
+                bulk_parts.unordered_charges.push(charge);
 
                 // Compacts unordered_part if the row or byte threshold is exceeded.
-                if bulk_parts.should_compact_unordered_part(self.config.encode_bytes_threshold)
-                    && let Some(bulk_part) =
-                        bulk_parts.unordered_part.to_bulk_part(&self.metadata)?
-                {
-                    bulk_parts.parts.push(BulkPartWrapper {
-                        part: PartToMerge::Bulk {
-                            part: bulk_part,
-                            file_id: FileId::random(),
-                        },
-                        merging: false,
-                    });
-                    bulk_parts.unordered_part.clear();
+                if bulk_parts.should_compact_unordered_part(self.config.encode_bytes_threshold) {
+                    bulk_parts.seal_unordered(&self.metadata, &self.alloc_tracker)?;
                 }
             } else {
                 bulk_parts.parts.push(BulkPartWrapper {
@@ -513,6 +538,7 @@ impl Memtable for BulkMemtable {
                         file_id: FileId::random(),
                     },
                     merging: false,
+                    charge,
                 });
             }
 
@@ -523,9 +549,7 @@ impl Memtable for BulkMemtable {
             self.update_stats(local_metrics);
         }
 
-        if self.should_compact() {
-            self.schedule_compact();
-        }
+        self.schedule_compact();
 
         Ok(())
     }
@@ -560,6 +584,7 @@ impl Memtable for BulkMemtable {
                     bulk_parts.unordered_part.to_bulk_part(&self.metadata)?
             {
                 let part_stats = unordered_bulk_part.to_memtable_stats(&self.metadata);
+                let captured = part_stats.time_range;
                 let range = MemtableRange::new(
                     Arc::new(MemtableRangeContext::new(
                         self.id,
@@ -567,11 +592,18 @@ impl Memtable for BulkMemtable {
                             part: unordered_bulk_part,
                             context: context.clone(),
                             sequence,
+                            // The sorted part may share buffers with the buffered writes.
+                            charges: bulk_parts.unordered_charges.clone(),
                         }),
                         predicate.clone(),
                     )),
                     part_stats,
                 );
+                // The range reads a snapshot of the unordered part.
+                let range = match captured {
+                    Some(time_range) => range.with_captured_time_range(time_range),
+                    None => range,
+                };
                 ranges.insert(range_id, range);
                 range_id += 1;
             }
@@ -584,16 +616,20 @@ impl Memtable for BulkMemtable {
                 }
 
                 let part_stats = part_wrapper.part.to_memtable_stats(&self.metadata);
+                let charges = vec![part_wrapper.charge.clone()];
+                let captured = part_stats.time_range;
                 let iter_builder: Box<dyn IterBuilder> = match &part_wrapper.part {
                     PartToMerge::Bulk { part, .. } => Box::new(BulkRangeIterBuilder {
                         part: part.clone(),
                         context: context.clone(),
                         sequence,
+                        charges,
                     }),
                     PartToMerge::Multi { part, .. } => Box::new(MultiBulkRangeIterBuilder {
                         part: part.clone(),
                         context: context.clone(),
                         sequence,
+                        charges,
                     }),
                     PartToMerge::Encoded { part, file_id } => {
                         Box::new(EncodedBulkRangeIterBuilder {
@@ -601,6 +637,7 @@ impl Memtable for BulkMemtable {
                             part: part.clone(),
                             context: context.clone(),
                             sequence,
+                            charges,
                         })
                     }
                 };
@@ -613,6 +650,11 @@ impl Memtable for BulkMemtable {
                     )),
                     part_stats,
                 );
+                // Parts are immutable once added, and the range holds this one.
+                let range = match captured {
+                    Some(time_range) => range.with_captured_time_range(time_range),
+                    None => range,
+                };
                 ranges.insert(range_id, range);
                 range_id += 1;
             }
@@ -632,11 +674,17 @@ impl Memtable for BulkMemtable {
     }
 
     fn stats(&self) -> MemtableStats {
-        let estimated_bytes = self.alloc_tracker.bytes_allocated();
+        // Only the parts this memtable holds: flushing it cannot free the parts readers hold.
+        let (estimated_bytes, num_ranges) = {
+            let bulk_parts = self.parts.read().unwrap();
+            (bulk_parts.held_bytes(), bulk_parts.num_parts())
+        };
 
+        let decoded_bytes = Some(self.written_bytes.load(Ordering::Relaxed));
         if estimated_bytes == 0 || self.num_rows.load(Ordering::Relaxed) == 0 {
             return MemtableStats {
                 estimated_bytes,
+                decoded_bytes,
                 time_range: None,
                 num_rows: 0,
                 num_ranges: 0,
@@ -657,10 +705,9 @@ impl Memtable for BulkMemtable {
         let max_timestamp = ts_type.create_timestamp(self.max_timestamp.load(Ordering::Relaxed));
         let min_timestamp = ts_type.create_timestamp(self.min_timestamp.load(Ordering::Relaxed));
 
-        let num_ranges = self.parts.read().unwrap().num_parts();
-
         MemtableStats {
             estimated_bytes,
+            decoded_bytes,
             time_range: Some((min_timestamp, max_timestamp)),
             num_rows: self.num_rows.load(Ordering::Relaxed),
             num_ranges,
@@ -671,7 +718,7 @@ impl Memtable for BulkMemtable {
     }
 
     fn min_sequence(&self) -> SequenceNumber {
-        if self.alloc_tracker.bytes_allocated() == 0 || self.num_rows.load(Ordering::Relaxed) == 0 {
+        if self.num_rows.load(Ordering::Relaxed) == 0 {
             return 0;
         }
         self.min_sequence.load(Ordering::Relaxed)
@@ -688,21 +735,13 @@ impl Memtable for BulkMemtable {
             return Ok(());
         }
 
-        // Unified merge for all parts
-        let should_merge = self.parts.read().unwrap().should_merge_parts(
-            self.config.merge_threshold,
-            self.config.encode_bytes_threshold,
-        );
-        if should_merge {
-            compactor.merge_parts(
-                &self.parts,
-                &self.metadata,
-                !self.append_mode,
-                self.merge_mode,
-            )?;
-        }
-
-        Ok(())
+        compactor.merge_parts(
+            &self.parts,
+            &self.metadata,
+            !self.append_mode,
+            self.merge_mode,
+            &self.alloc_tracker,
+        )
     }
 }
 
@@ -713,20 +752,25 @@ impl BulkMemtable {
             config: self.config.clone(),
             parts: Arc::new(RwLock::new(BulkParts::default())),
             metadata: metadata.clone(),
-            alloc_tracker: AllocTracker::new(self.alloc_tracker.write_buffer_manager()),
+            alloc_tracker: Arc::new(AllocTracker::new(self.alloc_tracker.write_buffer_manager())),
             max_timestamp: AtomicI64::new(i64::MIN),
             min_timestamp: AtomicI64::new(i64::MAX),
             max_sequence: AtomicU64::new(0),
             min_sequence: AtomicU64::new(u64::MAX),
             num_rows: AtomicUsize::new(0),
-            compactor: Arc::new(Mutex::new(MemtableCompactor::new(
-                metadata.region_id,
-                id,
-                self.config.clone(),
-                self.row_group_size,
-                self.float_field_encoding,
-            ))),
+            written_bytes: AtomicUsize::new(0),
+            compactor: Arc::new(Mutex::new(
+                MemtableCompactor::new(
+                    metadata.region_id,
+                    id,
+                    self.config.clone(),
+                    self.row_group_size,
+                    self.float_field_encoding,
+                )
+                .with_narthex_format(self.compactor.lock().unwrap().narthex_format),
+            )),
             compact_dispatcher: self.compact_dispatcher.clone(),
+            compacting: Arc::new(AtomicBool::new(false)),
             append_mode: self.append_mode,
             merge_mode: self.merge_mode,
             row_group_size: self.row_group_size,
@@ -801,12 +845,13 @@ impl BulkMemtable {
             config: config.clone(),
             parts: Arc::new(RwLock::new(BulkParts::default())),
             metadata,
-            alloc_tracker: AllocTracker::new(write_buffer_manager),
+            alloc_tracker: Arc::new(AllocTracker::new(write_buffer_manager)),
             max_timestamp: AtomicI64::new(i64::MIN),
             min_timestamp: AtomicI64::new(i64::MAX),
             max_sequence: AtomicU64::new(0),
             min_sequence: AtomicU64::new(u64::MAX),
             num_rows: AtomicUsize::new(0),
+            written_bytes: AtomicUsize::new(0),
             compactor: Arc::new(Mutex::new(MemtableCompactor::new(
                 region_id,
                 id,
@@ -815,6 +860,7 @@ impl BulkMemtable {
                 float_field_encoding,
             ))),
             compact_dispatcher,
+            compacting: Arc::new(AtomicBool::new(false)),
             append_mode,
             merge_mode,
             row_group_size,
@@ -846,9 +892,6 @@ impl BulkMemtable {
     ///
     /// Please update this inside the write lock scope.
     fn update_stats(&self, stats: WriteMetrics) {
-        self.alloc_tracker
-            .on_allocation(stats.key_bytes + stats.value_bytes);
-
         self.max_timestamp
             .fetch_max(stats.max_ts, Ordering::Relaxed);
         self.min_timestamp
@@ -858,6 +901,8 @@ impl BulkMemtable {
         self.min_sequence
             .fetch_min(stats.min_sequence, Ordering::Relaxed);
         self.num_rows.fetch_add(stats.num_rows, Ordering::Relaxed);
+        self.written_bytes
+            .fetch_add(stats.key_bytes + stats.value_bytes, Ordering::Relaxed);
     }
 
     /// Returns the estimated time series count.
@@ -870,23 +915,29 @@ impl BulkMemtable {
             .sum()
     }
 
-    /// Returns whether the memtable should be compacted.
-    fn should_compact(&self) -> bool {
-        let parts = self.parts.read().unwrap();
-        parts.should_merge_parts(
-            self.config.merge_threshold,
-            self.config.encode_bytes_threshold,
-        )
-    }
-
-    /// Schedules a compaction task using the CompactDispatcher.
+    /// Schedules at most one write-triggered compaction at a time.
     fn schedule_compact(&self) {
+        if self.config.max_merge_groups == 0 || self.compacting.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self
+            .parts
+            .read()
+            .unwrap()
+            .may_merge_parts(self.config.merge_threshold)
+        {
+            return;
+        }
+        let Some(guard) = CompactTaskGuard::try_new(self.compacting.clone()) else {
+            return;
+        };
         if let Some(dispatcher) = &self.compact_dispatcher {
             let task = MemCompactTask {
                 metadata: self.metadata.clone(),
                 parts: self.parts.clone(),
-                config: self.config.clone(),
+                _guard: guard,
                 compactor: self.compactor.clone(),
+                alloc_tracker: self.alloc_tracker.clone(),
                 append_mode: self.append_mode,
                 merge_mode: self.merge_mode,
             };
@@ -906,6 +957,8 @@ pub struct BulkRangeIterBuilder {
     pub part: BulkPart,
     pub context: Arc<BulkIterContext>,
     pub sequence: Option<SequenceRange>,
+    /// Keeps the write buffer charged for the part while the range or its iterators are alive.
+    charges: Vec<Arc<MemoryCharge>>,
 }
 
 /// Iterator builder for multi bulk range
@@ -913,9 +966,15 @@ struct MultiBulkRangeIterBuilder {
     part: MultiBulkPart,
     context: Arc<BulkIterContext>,
     sequence: Option<SequenceRange>,
+    /// Keeps the write buffer charged for the part while the range or its iterators are alive.
+    charges: Vec<Arc<MemoryCharge>>,
 }
 
 impl IterBuilder for BulkRangeIterBuilder {
+    fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+        part::bulk_primary_keys(&self.part.batch)
+    }
+
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
         UnsupportedOperationSnafu {
             err_msg: "BatchIterator is not supported for bulk memtable",
@@ -946,7 +1005,7 @@ impl IterBuilder for BulkRangeIterBuilder {
             metrics,
         );
 
-        Ok(Box::new(iter))
+        Ok(charged(Box::new(iter), &self.charges))
     }
 
     fn record_batch_schema_hint(&self) -> Option<SchemaRef> {
@@ -959,6 +1018,10 @@ impl IterBuilder for BulkRangeIterBuilder {
 }
 
 impl IterBuilder for MultiBulkRangeIterBuilder {
+    fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+        self.part.primary_keys()
+    }
+
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
         UnsupportedOperationSnafu {
             err_msg: "BatchIterator is not supported for multi bulk memtable",
@@ -979,7 +1042,7 @@ impl IterBuilder for MultiBulkRangeIterBuilder {
             .part
             .read(self.context.clone(), self.sequence, metrics)?
         {
-            Some(iter) => Ok(iter),
+            Some(iter) => Ok(charged(iter, &self.charges)),
             // All batches were pruned by the predicate. Return an empty iterator.
             None => Ok(Box::new(std::iter::empty())),
         }
@@ -1000,9 +1063,15 @@ struct EncodedBulkRangeIterBuilder {
     part: EncodedBulkPart,
     context: Arc<BulkIterContext>,
     sequence: Option<SequenceRange>,
+    /// Keeps the write buffer charged for the part while the range or its iterators are alive.
+    charges: Vec<Arc<MemoryCharge>>,
 }
 
 impl IterBuilder for EncodedBulkRangeIterBuilder {
+    fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+        self.part.primary_keys()
+    }
+
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
         UnsupportedOperationSnafu {
             err_msg: "BatchIterator is not supported for encoded bulk memtable",
@@ -1023,7 +1092,7 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
             .part
             .read(self.context.clone(), self.sequence, metrics)?
         {
-            Ok(iter)
+            Ok(charged(iter, &self.charges))
         } else {
             // Return an empty iterator if no data to read
             Ok(Box::new(std::iter::empty()))
@@ -1036,10 +1105,35 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
 
     fn encoded_range(&self) -> Option<EncodedRange> {
         Some(EncodedRange {
-            data: self.part.data().clone(),
-            sst_info: self.part.to_sst_info(self.file_id),
+            data: self.part.encoded_data(),
+            sst_info: self.part.to_sst_info(self.file_id)?,
+            _charges: self.charges.clone(),
         })
     }
+}
+
+/// Iterator that keeps the write buffer charges of the parts it reads.
+struct ChargedIter {
+    iter: BoxedRecordBatchIterator,
+    _charges: Vec<Arc<MemoryCharge>>,
+}
+
+impl Iterator for ChargedIter {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter.next()
+    }
+}
+
+fn charged(
+    iter: BoxedRecordBatchIterator,
+    charges: &[Arc<MemoryCharge>],
+) -> BoxedRecordBatchIterator {
+    Box::new(ChargedIter {
+        iter,
+        _charges: charges.to_vec(),
+    })
 }
 
 struct BulkPartWrapper {
@@ -1047,6 +1141,8 @@ struct BulkPartWrapper {
     part: PartToMerge,
     /// Whether this part is currently being merged.
     merging: bool,
+    /// Write buffer charge of the part, shared with the ranges that read it.
+    charge: Arc<MemoryCharge>,
 }
 
 impl BulkPartWrapper {
@@ -1110,6 +1206,15 @@ impl PartToMerge {
         }
     }
 
+    /// Returns the lower bound of input sequences.
+    fn min_sequence(&self) -> SequenceNumber {
+        match self {
+            PartToMerge::Bulk { part, .. } => part.min_sequence,
+            PartToMerge::Multi { part, .. } => part.min_sequence(),
+            PartToMerge::Encoded { part, .. } => part.metadata().min_sequence,
+        }
+    }
+
     /// Gets the maximum sequence number of this part.
     fn max_sequence(&self) -> u64 {
         match self {
@@ -1142,6 +1247,27 @@ impl PartToMerge {
         }
     }
 
+    /// Returns the bytes this part holds in memory, charged to the write buffer. An encoded
+    /// Parquet part also keeps its parsed metadata, which grows with the schema and row groups.
+    fn held_bytes(&self) -> usize {
+        match self {
+            PartToMerge::Encoded { part, .. } => part.size_bytes().saturating_add(
+                part.parquet_metadata()
+                    .map_or(0, |metadata| metadata.memory_size()),
+            ),
+            _ => self.estimated_size(),
+        }
+    }
+
+    /// Returns the estimated decoded size of all rows.
+    fn uncompressed_size(&self) -> u64 {
+        match self {
+            PartToMerge::Bulk { part, .. } => part.estimated_size() as u64,
+            PartToMerge::Multi { part, .. } => part.estimated_size() as u64,
+            PartToMerge::Encoded { part, .. } => part.decoded_size(),
+        }
+    }
+
     /// Returns `(num_rows, estimated_decoded_bytes)` for batch sizing.
     fn batch_size_statistic(&self) -> Option<(u64, u64)> {
         match self {
@@ -1152,19 +1278,8 @@ impl PartToMerge {
                 Some((part.num_rows() as u64, part.estimated_size() as u64))
             }
             PartToMerge::Encoded { part, .. } => part
-                .metadata()
-                .parquet_metadata
-                .row_groups()
-                .iter()
-                .map(|row_group| {
-                    let uncompressed_bytes = row_group
-                        .columns()
-                        .iter()
-                        .map(|column| column.uncompressed_size() as u64)
-                        .sum();
-                    (row_group.num_rows() as u64, uncompressed_bytes)
-                })
-                .max_by_key(|(_, uncompressed_bytes)| *uncompressed_bytes),
+                .parquet_metadata()
+                .and_then(|metadata| widest_row_group_statistic(metadata)),
         }
     }
 
@@ -1231,9 +1346,15 @@ struct MemtableCompactor {
     /// Max number of rows in a parquet row group for encoded parts.
     row_group_size: usize,
     float_field_encoding: FloatFieldEncoding,
+    narthex_format: bool,
 }
 
 impl MemtableCompactor {
+    fn with_narthex_format(mut self, narthex_format: bool) -> Self {
+        self.narthex_format = narthex_format;
+        self
+    }
+
     /// Creates a new MemtableCompactor.
     fn new(
         region_id: RegionId,
@@ -1248,6 +1369,7 @@ impl MemtableCompactor {
             config,
             row_group_size,
             float_field_encoding,
+            narthex_format: false,
         }
     }
 
@@ -1258,15 +1380,18 @@ impl MemtableCompactor {
         metadata: &RegionMetadataRef,
         dedup: bool,
         merge_mode: MergeMode,
+        alloc_tracker: &Arc<AllocTracker>,
     ) -> Result<()> {
         let start = Instant::now();
 
-        // Collect pre-grouped parts
-        let collected = bulk_parts.write().unwrap().collect_parts_to_merge(
-            self.config.merge_threshold,
-            self.config.max_merge_groups,
-            self.config.encode_bytes_threshold,
-        );
+        let collected = {
+            let mut parts = bulk_parts.write().unwrap();
+            parts.collect_parts_to_merge(
+                self.config.merge_threshold,
+                self.config.max_merge_groups,
+                self.config.encode_bytes_threshold,
+            )
+        };
 
         if collected.groups.is_empty() {
             return Ok(());
@@ -1303,6 +1428,7 @@ impl MemtableCompactor {
                     encode_bytes_threshold,
                     row_group_size,
                     float_field_encoding,
+                    self.narthex_format,
                 )
             })
             .collect::<Result<Vec<Option<MergedPart>>>>()?;
@@ -1310,7 +1436,11 @@ impl MemtableCompactor {
         // Install all merged parts
         let total_output_rows = {
             let mut parts = bulk_parts.write().unwrap();
-            parts.install_merged_parts(merged_parts.into_iter().flatten(), &merged_file_ids)
+            parts.install_merged_parts(
+                merged_parts.into_iter().flatten(),
+                &merged_file_ids,
+                alloc_tracker,
+            )
         };
 
         guard.mark_success();
@@ -1339,6 +1469,7 @@ impl MemtableCompactor {
         encode_bytes_threshold: usize,
         row_group_size: usize,
         float_field_encoding: FloatFieldEncoding,
+        narthex_format: bool,
     ) -> Result<Option<MergedPart>> {
         if parts_to_merge.is_empty() {
             return Ok(None);
@@ -1355,6 +1486,11 @@ impl MemtableCompactor {
             .map(|p| p.max_timestamp())
             .max()
             .unwrap_or(i64::MIN);
+        let min_sequence = parts_to_merge
+            .iter()
+            .map(PartToMerge::min_sequence)
+            .min()
+            .unwrap_or(0);
         let max_sequence = parts_to_merge
             .iter()
             .map(|p| p.max_sequence())
@@ -1364,13 +1500,18 @@ impl MemtableCompactor {
         // Collects statistics from parts before creating iterators
         let estimated_total_rows: usize = parts_to_merge.iter().map(|p| p.num_rows()).sum();
         let estimated_total_bytes: usize = parts_to_merge.iter().map(|p| p.estimated_size()).sum();
+        // Encoded parts report compressed sizes; row group sizing needs uncompressed bytes.
+        let uncompressed_total_bytes: u64 = parts_to_merge
+            .iter()
+            .map(PartToMerge::uncompressed_size)
+            .sum();
         let estimated_series_count = parts_to_merge
             .iter()
             .map(|p| p.series_count())
             .max()
             .unwrap_or(0);
 
-        let batch_size = crate::batch_size::estimate_batch_size(
+        let batch_size = estimate_batch_size(
             parts_to_merge
                 .iter()
                 .filter_map(PartToMerge::batch_size_statistic),
@@ -1441,16 +1582,22 @@ impl MemtableCompactor {
         {
             let encoder = BulkPartEncoder::new_with_float_field_encoding(
                 metadata.clone(),
-                row_group_size,
+                row_group_size_for(
+                    estimated_total_rows as u64,
+                    uncompressed_total_bytes,
+                    row_group_size,
+                ),
                 float_field_encoding,
-            )?;
+            )?
+            .with_narthex_format(narthex_format)
+            .with_dedup_mode(dedup.then_some(merge_mode));
             let mut metrics = BulkPartEncodeMetrics::default();
             let encoded_part = encoder.encode_record_batch_iter(
                 boxed_iter,
                 schema,
                 min_timestamp,
                 max_timestamp,
-                max_sequence,
+                min_sequence..=max_sequence,
                 &mut metrics,
             )?;
 
@@ -1476,6 +1623,7 @@ impl MemtableCompactor {
                 batches,
                 min_timestamp,
                 max_timestamp,
+                min_sequence,
                 max_sequence,
                 estimated_series_count,
                 metadata,
@@ -1492,14 +1640,35 @@ impl MemtableCompactor {
     }
 }
 
+/// Keeps the compaction flag set while queued or running and clears it on drop,
+/// including failures and cancellation while waiting for a dispatcher permit.
+struct CompactTaskGuard(Arc<AtomicBool>);
+
+impl CompactTaskGuard {
+    fn try_new(compacting: Arc<AtomicBool>) -> Option<Self> {
+        // The compactor mutex protects merging; this flag only avoids duplicate tasks.
+        compacting
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(compacting))
+    }
+}
+
+impl Drop for CompactTaskGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// A memtable compact task to run in background.
 struct MemCompactTask {
     metadata: RegionMetadataRef,
     parts: Arc<RwLock<BulkParts>>,
-    /// Configuration for the bulk memtable.
-    config: BulkMemtableConfig,
+    _guard: CompactTaskGuard,
     /// Compactor for merging bulk parts
     compactor: Arc<Mutex<MemtableCompactor>>,
+    /// Memory accounting of the memtable, which charges the merged parts.
+    alloc_tracker: Arc<AllocTracker>,
     /// Whether the append mode is enabled
     append_mode: bool,
     /// Mode to handle duplicate rows while merging
@@ -1508,22 +1677,13 @@ struct MemCompactTask {
 
 impl MemCompactTask {
     fn compact(&self) -> Result<()> {
-        let mut compactor = self.compactor.lock().unwrap();
-
-        let should_merge = self.parts.read().unwrap().should_merge_parts(
-            self.config.merge_threshold,
-            self.config.encode_bytes_threshold,
-        );
-        if should_merge {
-            compactor.merge_parts(
-                &self.parts,
-                &self.metadata,
-                !self.append_mode,
-                self.merge_mode,
-            )?;
-        }
-
-        Ok(())
+        self.compactor.lock().unwrap().merge_parts(
+            &self.parts,
+            &self.metadata,
+            !self.append_mode,
+            self.merge_mode,
+            &self.alloc_tracker,
+        )
     }
 }
 
@@ -1574,6 +1734,7 @@ pub struct BulkMemtableBuilder {
     /// Max number of rows in a parquet row group for encoded parts.
     row_group_size: usize,
     float_field_encoding: FloatFieldEncoding,
+    narthex_format: bool,
 }
 
 impl Default for BulkMemtableBuilder {
@@ -1586,11 +1747,17 @@ impl Default for BulkMemtableBuilder {
             merge_mode: MergeMode::default(),
             row_group_size: DEFAULT_ROW_GROUP_SIZE,
             float_field_encoding: FloatFieldEncoding::default(),
+            narthex_format: false,
         }
     }
 }
 
 impl BulkMemtableBuilder {
+    pub(crate) fn with_narthex_format(mut self, narthex_format: bool) -> Self {
+        self.narthex_format = narthex_format;
+        self
+    }
+
     /// Creates a new builder with specific `write_buffer_manager`.
     pub fn new(
         write_buffer_manager: Option<WriteBufferManagerRef>,
@@ -1636,7 +1803,7 @@ impl BulkMemtableBuilder {
 
 impl MemtableBuilder for BulkMemtableBuilder {
     fn build(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
-        Arc::new(BulkMemtable::new_with_row_group_size_and_encoding(
+        let memtable = BulkMemtable::new_with_row_group_size_and_encoding(
             id,
             self.config.clone(),
             metadata.clone(),
@@ -1646,7 +1813,9 @@ impl MemtableBuilder for BulkMemtableBuilder {
             self.merge_mode,
             self.row_group_size,
             self.float_field_encoding,
-        ))
+        );
+        memtable.compactor.lock().unwrap().narthex_format = self.narthex_format;
+        Arc::new(memtable)
     }
 
     fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {
@@ -1671,9 +1840,10 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
     use mito_codec::row_converter::build_primary_key_codec;
-    use parquet::basic::{Encoding, Type as PhysicalType};
+    use parquet::basic::{Compression, Encoding, Type as PhysicalType};
     use serde_json::json;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
+    use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, SEQUENCE_COLUMN_NAME};
 
     use super::*;
     use crate::memtable::bulk::part::BulkPartConverter;
@@ -1682,6 +1852,9 @@ mod tests {
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{
         build_key_values_with_ts_seq_values, metadata_for_test, region_metadata_to_row_schema,
+    };
+    use crate::test_util::sst_util::{
+        build_test_binary_test_region_metadata, new_record_batch_with_binary_values,
     };
 
     fn create_bulk_part_with_converter(
@@ -1794,11 +1967,16 @@ mod tests {
             assert_eq!(expected_min, memtable.stats().min_sequence);
             assert_eq!(expected_min, memtable.min_sequence());
             assert_eq!(expected_ranges, memtable.stats().num_ranges);
+            assert!(!memtable.compacting.load(Ordering::Relaxed));
         }
         // The third write synchronously merges all parts without a dispatcher.
         // Dedup can remove the oldest rows, but their lower bound remains safe.
         assert_eq!(10, memtable.stats().min_sequence);
         assert_eq!(201, memtable.stats().max_sequence);
+        let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+        let merged = ranges.ranges.values().next().unwrap();
+        assert!(merged.encoded().is_some());
+        assert_eq!(10, merged.stats().min_sequence);
         let fork = memtable.fork(2, &metadata);
         assert!(fork.is_empty());
         assert_eq!(0, fork.min_sequence());
@@ -1965,6 +2143,7 @@ mod tests {
             usize::MAX,
             DEFAULT_ROW_GROUP_SIZE,
             FloatFieldEncoding::default(),
+            false,
         )?
         .unwrap();
         let MergedPart::Multi(part) = merged else {
@@ -1979,6 +2158,151 @@ mod tests {
             fields.iter().map(|x| x.name().as_str()).collect::<Vec<_>>()
         );
         Ok(())
+    }
+
+    #[rstest::rstest]
+    fn test_merge_encodes_wide_rows_into_small_row_groups(
+        // Encoded inputs report compressed sizes; these values compress well.
+        #[values(false, true)] encoded_inputs: bool,
+    ) {
+        let metadata = build_test_binary_test_region_metadata();
+        let part = |seed: usize| {
+            let values: Vec<Vec<u8>> = (0..20)
+                .map(|i| {
+                    format!("{:08}", seed * 100 + i)
+                        .into_bytes()
+                        .repeat(512 * 1024)
+                })
+                .collect();
+            let batch = new_record_batch_with_binary_values("a", &values);
+            let part = BulkPart {
+                max_timestamp: batch.num_rows() as i64 - 1,
+                min_timestamp: 0,
+                sequence: 1000,
+                min_sequence: 1000,
+                timestamp_index: 2,
+                raw_data: None,
+                batch,
+            };
+            if encoded_inputs {
+                PartToMerge::Encoded {
+                    part: BulkPartEncoder::new(metadata.clone(), DEFAULT_ROW_GROUP_SIZE)
+                        .unwrap()
+                        .encode_part(&part)
+                        .unwrap()
+                        .unwrap(),
+                    file_id: FileId::random(),
+                }
+            } else {
+                PartToMerge::Bulk {
+                    part,
+                    file_id: FileId::random(),
+                }
+            }
+        };
+
+        // 40 rows of 4 MiB: a 128 MiB row group holds at most 32 of them, and their min/max
+        // statistics are skipped.
+        let merged = MemtableCompactor::merge_parts_group(
+            vec![part(0), part(1)],
+            &metadata,
+            false,
+            MergeMode::LastRow,
+            1,
+            1,
+            DEFAULT_ROW_GROUP_SIZE,
+            FloatFieldEncoding::default(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let MergedPart::Encoded(part) = merged else {
+            unreachable!()
+        };
+        let row_counts: Vec<_> = part
+            .parquet_metadata()
+            .unwrap()
+            .row_groups()
+            .iter()
+            .map(|rg| rg.num_rows())
+            .collect();
+        assert!(row_counts.len() > 1, "{row_counts:?}");
+        assert!(row_counts.iter().all(|rows| *rows <= 32), "{row_counts:?}");
+        let field_index = part
+            .parquet_metadata()
+            .unwrap()
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|column| column.name() == "field_0")
+            .unwrap();
+        for row_group in part.parquet_metadata().unwrap().row_groups() {
+            assert!(row_group.column(field_index).statistics().is_none());
+        }
+    }
+
+    #[test]
+    fn test_merge_sizes_row_groups_of_repeated_values() {
+        let metadata = build_test_binary_test_region_metadata();
+        // Each part holds 2048 copies of one 64 KiB value: 128 MiB decoded, one value encoded.
+        let part = || {
+            let values = vec![vec![7u8; 64 * 1024]; 2048];
+            let batch = new_record_batch_with_binary_values("a", &values);
+            let part = BulkPart {
+                max_timestamp: batch.num_rows() as i64 - 1,
+                min_timestamp: 0,
+                sequence: 1000,
+                min_sequence: 1000,
+                timestamp_index: 2,
+                raw_data: None,
+                batch,
+            };
+            PartToMerge::Encoded {
+                part: BulkPartEncoder::new(metadata.clone(), DEFAULT_ROW_GROUP_SIZE)
+                    .unwrap()
+                    .encode_part(&part)
+                    .unwrap()
+                    .unwrap(),
+                file_id: FileId::random(),
+            }
+        };
+
+        let merged = MemtableCompactor::merge_parts_group(
+            vec![part(), part()],
+            &metadata,
+            false,
+            MergeMode::LastRow,
+            1,
+            1,
+            DEFAULT_ROW_GROUP_SIZE,
+            FloatFieldEncoding::default(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let MergedPart::Encoded(part) = merged else {
+            unreachable!()
+        };
+        let row_counts: Vec<_> = part
+            .parquet_metadata()
+            .unwrap()
+            .row_groups()
+            .iter()
+            .map(|rg| rg.num_rows())
+            .collect();
+        // A 128 MiB row group holds at most 2048 rows of 64 KiB.
+        assert!(
+            row_counts.iter().all(|rows| *rows <= 2048),
+            "{row_counts:?}"
+        );
+        // The part flushes as an SST that records the decoded size for compaction admission.
+        let info = part.to_sst_info(FileId::random()).unwrap();
+        assert!(info.max_row_group_uncompressed_size < 1 << 20, "{info:?}");
+        assert!(
+            info.max_row_group_decoded_size >= 1024 * 64 * 1024,
+            "{info:?}"
+        );
     }
 
     #[test]
@@ -2037,6 +2361,8 @@ mod tests {
                 path: vec!["id".to_string()],
                 data_type: ConcreteDataType::int64_datatype(),
                 inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
             }],
             Some(0),
         )?;
@@ -2272,6 +2598,163 @@ mod tests {
 
         let stats_after_freeze = memtable.stats();
         assert_eq!(1, stats_after_freeze.num_rows);
+    }
+
+    #[test]
+    fn test_encoding_parts_releases_their_written_bytes() {
+        let metadata = metadata_for_test();
+        let config = BulkMemtableConfig {
+            merge_threshold: 2,
+            encode_row_threshold: 1,
+            ..Default::default()
+        };
+        let memtable =
+            BulkMemtable::new(999, config, metadata, None, None, false, MergeMode::LastRow);
+        let mut written = 0;
+        for i in 0..32u32 {
+            let ts: Vec<i64> = (0..4096).map(|t| i as i64 * 10_000 + t).collect();
+            let values: Vec<Option<f64>> = (0..4096).map(|v| Some((v % 7) as f64)).collect();
+            let part =
+                create_bulk_part_with_converter("host", i, ts, values, 100 + i as u64).unwrap();
+            written += part.estimated_size();
+            memtable.write_bulk(part).unwrap();
+        }
+        for _ in 0..8 {
+            memtable.compact(false).unwrap();
+        }
+        let held: usize = memtable
+            .parts
+            .read()
+            .unwrap()
+            .parts
+            .iter()
+            .map(|wrapper| expected_held_bytes(&wrapper.part))
+            .sum();
+        // Encoded parts hold far fewer bytes than the batches written into them, including their
+        // parsed metadata.
+        assert!(held * 4 < written, "held {held}, written {written}");
+        let stats = memtable.stats();
+        assert_eq!(held, stats.estimated_bytes);
+        // Flush sizes reads and region statistics count written data by the decoded size.
+        assert_eq!(written, stats.decoded_bytes());
+        let ranges = memtable
+            .ranges(None, RangesOptions::for_flush())
+            .unwrap()
+            .ranges;
+        assert!(ranges.values().all(|range| range.encoded().is_some()));
+        for range in ranges.values() {
+            let stats = range.stats();
+            assert!(stats.decoded_bytes() > stats.estimated_bytes, "{stats:?}");
+        }
+    }
+
+    #[test]
+    fn test_small_writes_track_sealed_and_encoded_parts() {
+        let metadata = metadata_for_test();
+        let config = BulkMemtableConfig {
+            merge_threshold: 2,
+            encode_row_threshold: 1,
+            ..Default::default()
+        };
+        let memtable =
+            BulkMemtable::new(999, config, metadata, None, None, false, MergeMode::LastRow);
+        let held_bytes = |memtable: &BulkMemtable| {
+            let parts = memtable.parts.read().unwrap();
+            parts.unordered_part.estimated_bytes()
+                + parts
+                    .parts
+                    .iter()
+                    .map(|wrapper| expected_held_bytes(&wrapper.part))
+                    .sum::<usize>()
+        };
+        // Fragments below the unordered threshold are buffered and sealed into sorted parts.
+        for i in 0..200u32 {
+            let ts: Vec<i64> = (0..100).map(|t| i as i64 * 1_000 + t).collect();
+            let values: Vec<Option<f64>> = (0..100).map(|v| Some(v as f64)).collect();
+            let part = create_bulk_part_with_converter(
+                &format!("host{}", i % 13),
+                i,
+                ts,
+                values,
+                100 + i as u64,
+            )
+            .unwrap();
+            memtable.write_bulk(part).unwrap();
+        }
+        assert!(!memtable.parts.read().unwrap().parts.is_empty());
+        assert_eq!(held_bytes(&memtable), memtable.stats().estimated_bytes);
+
+        for _ in 0..4 {
+            memtable.compact(false).unwrap();
+        }
+        assert_eq!(held_bytes(&memtable), memtable.stats().estimated_bytes);
+    }
+
+    #[test]
+    fn test_ranges_keep_replaced_parts_charged() {
+        use crate::flush::{WriteBufferManager, WriteBufferManagerImpl, WriteBufferManagerRef};
+
+        let manager = Arc::new(WriteBufferManagerImpl::new(1 << 30));
+        let config = BulkMemtableConfig {
+            merge_threshold: 2,
+            encode_row_threshold: 1,
+            ..Default::default()
+        };
+        let memtable = BulkMemtable::new(
+            999,
+            config,
+            metadata_for_test(),
+            Some(manager.clone() as WriteBufferManagerRef),
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        let part = |i: u32| {
+            let ts: Vec<i64> = (0..4096).map(|t| i as i64 * 10_000 + t).collect();
+            let values: Vec<Option<f64>> = (0..4096).map(|v| Some((v % 7) as f64)).collect();
+            create_bulk_part_with_converter("host", i, ts, values, 100 + i as u64).unwrap()
+        };
+        let first = part(0);
+        let first_bytes = first.estimated_size();
+        memtable.write_bulk(first).unwrap();
+        // A scan opened before the parts are merged keeps reading the first part.
+        let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+        // The second part reaches the merge threshold and both are encoded into a smaller part.
+        let second = part(1);
+        let written = first_bytes + second.estimated_size();
+        memtable.write_bulk(second).unwrap();
+        let held = memtable.stats().estimated_bytes;
+        assert_eq!(1, memtable.parts.read().unwrap().parts.len());
+        assert!(held * 2 < written, "held {held}, written {written}");
+        assert_eq!(first_bytes + held, manager.memory_usage());
+        drop(ranges);
+        assert_eq!(held, manager.memory_usage());
+        assert_eq!(held, manager.mutable_usage());
+
+        // Iterators and encoded data built from a range keep the charge after the range drops,
+        // as flush does with its sources.
+        let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+        let range = ranges.ranges.values().next().unwrap();
+        let encoded = range.encoded().unwrap();
+        let iter = range.build_record_batch_iter(None, None).unwrap();
+        drop(ranges);
+        memtable.write_bulk(part(2)).unwrap();
+        let merged = memtable.stats().estimated_bytes;
+        assert_eq!(held + merged, manager.memory_usage());
+        drop(encoded);
+        assert_eq!(held + merged, manager.memory_usage());
+        assert!(iter.count() > 0);
+        assert_eq!(merged, manager.memory_usage());
+        let held = merged;
+
+        // A scan also keeps the parts of a flushed memtable charged after the memtable drops.
+        let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+        memtable.freeze().unwrap();
+        drop(memtable);
+        assert_eq!(held, manager.memory_usage());
+        assert_eq!(0, manager.mutable_usage());
+        drop(ranges);
+        assert_eq!(0, manager.memory_usage());
     }
 
     #[test]
@@ -2615,7 +3098,7 @@ mod tests {
         assert_eq!(5, large_part.num_rows());
         memtable.write_bulk(large_part).unwrap();
 
-        // Write another small part (2 rows) - should trigger compaction of unordered_part
+        // A later small write fills the unordered part to its compact threshold.
         let part = create_bulk_part_with_converter(
             "small_2",
             2,
@@ -2776,14 +3259,29 @@ mod tests {
                 file_id: FileId::random(),
             },
             merging: false,
+            charge: untracked_charge(),
         }
     }
 
+    /// Bytes a part keeps in memory: an encoded Parquet part holds its data and parsed metadata.
+    fn expected_held_bytes(part: &PartToMerge) -> usize {
+        match part {
+            PartToMerge::Encoded { part, .. } => {
+                part.data().unwrap().len() + part.parquet_metadata().unwrap().memory_size()
+            }
+            part => part.estimated_size(),
+        }
+    }
+
+    fn untracked_charge() -> Arc<MemoryCharge> {
+        Arc::new(Arc::new(AllocTracker::new(None)).charge(0))
+    }
+
     #[test]
-    fn test_should_merge_parts_below_threshold() {
+    fn test_may_merge_parts_below_threshold() {
         let mut bulk_parts = BulkParts::default();
 
-        // Add 7 bulk parts (below DEFAULT_MERGE_THRESHOLD of 8)
+        // Add one fewer part than the merge threshold.
         for i in 0..DEFAULT_MERGE_THRESHOLD - 1 {
             let part = create_bulk_part_with_converter(
                 &format!("key_{}", i),
@@ -2794,14 +3292,18 @@ mod tests {
             )
             .unwrap();
             bulk_parts.parts.push(create_bulk_part_wrapper(part));
+            if i == 0 {
+                assert!(!bulk_parts.may_merge_parts(0));
+                assert!(!bulk_parts.may_merge_parts(1));
+            }
         }
 
-        // Should not trigger merge since we have only 7 parts
-        assert!(!bulk_parts.should_merge_parts(DEFAULT_MERGE_THRESHOLD, usize::MAX));
+        // There are not enough parts to merge.
+        assert!(!bulk_parts.may_merge_parts(DEFAULT_MERGE_THRESHOLD));
     }
 
     #[test]
-    fn test_should_merge_parts_at_threshold() {
+    fn test_may_merge_parts_at_threshold() {
         let mut bulk_parts = BulkParts::default();
         let merge_threshold = 8;
 
@@ -2819,7 +3321,7 @@ mod tests {
         }
 
         // Should trigger merge since we have 8 parts
-        assert!(bulk_parts.should_merge_parts(merge_threshold, usize::MAX));
+        assert!(bulk_parts.may_merge_parts(merge_threshold));
     }
 
     #[test]
@@ -2839,7 +3341,7 @@ mod tests {
         }
 
         let max_size = bulk_parts.parts[0].part.estimated_size();
-        assert!(bulk_parts.should_merge_parts(merge_threshold, max_size));
+        assert!(bulk_parts.may_merge_parts(merge_threshold));
         assert_eq!(
             1,
             bulk_parts
@@ -2850,7 +3352,7 @@ mod tests {
     }
 
     #[test]
-    fn test_should_merge_parts_with_merging_flag() {
+    fn test_may_merge_parts_with_merging_flag() {
         let mut bulk_parts = BulkParts::default();
         let merge_threshold = 8;
 
@@ -2868,7 +3370,7 @@ mod tests {
         }
 
         // Should trigger merge since we have 10 parts
-        assert!(bulk_parts.should_merge_parts(merge_threshold, usize::MAX));
+        assert!(bulk_parts.may_merge_parts(merge_threshold));
 
         // Mark first 3 parts as merging
         for wrapper in bulk_parts.parts.iter_mut().take(3) {
@@ -2876,53 +3378,117 @@ mod tests {
         }
 
         // Now only 7 parts are available for merging, should not trigger
-        assert!(!bulk_parts.should_merge_parts(merge_threshold, usize::MAX));
+        assert!(!bulk_parts.may_merge_parts(merge_threshold));
     }
 
     #[test]
-    fn test_collect_parts_to_merge_grouping() {
-        let mut bulk_parts = BulkParts::default();
+    fn test_compact_task_guard() {
+        let compacting = Arc::new(AtomicBool::new(false));
+        let guard = CompactTaskGuard::try_new(compacting.clone()).unwrap();
+        assert!(compacting.load(Ordering::Relaxed));
+        assert!(CompactTaskGuard::try_new(compacting.clone()).is_none());
+        drop(guard);
+        assert!(!compacting.load(Ordering::Relaxed));
+        assert!(CompactTaskGuard::try_new(compacting.clone()).is_some());
+        assert!(!compacting.load(Ordering::Relaxed));
+    }
 
-        // Add 16 bulk parts with different row counts
-        for i in 0..16 {
-            let num_rows = (i % 4) + 1; // 1 to 4 rows
-            let timestamps: Vec<i64> = (0..num_rows)
-                .map(|j| 1000 + i as i64 * 100 + j as i64)
-                .collect();
-            let values: Vec<Option<f64>> =
-                (0..num_rows).map(|j| Some((i * 10 + j) as f64)).collect();
-            let part = create_bulk_part_with_converter(
-                &format!("key_{}", i),
-                i as u32,
-                timestamps,
-                values,
-                100 + i as u64,
-            )
-            .unwrap();
-            bulk_parts.parts.push(create_bulk_part_wrapper(part));
-        }
-
-        // Should trigger merge since we have 16 parts
-        assert!(bulk_parts.should_merge_parts(DEFAULT_MERGE_THRESHOLD, usize::MAX));
-
-        // Collect parts to merge
-        let collected = bulk_parts.collect_parts_to_merge(
-            DEFAULT_MERGE_THRESHOLD,
-            DEFAULT_MAX_MERGE_GROUPS,
-            usize::MAX,
+    #[test]
+    fn test_compact_scheduling_disabled() {
+        let memtable = BulkMemtable::new(
+            0,
+            BulkMemtableConfig {
+                merge_threshold: 2,
+                max_merge_groups: 0,
+                ..Default::default()
+            },
+            metadata_for_test(),
+            None,
+            Some(Arc::new(CompactDispatcher::new(0))),
+            false,
+            MergeMode::LastRow,
         );
+        let part =
+            create_bulk_part_with_converter("key", 0, vec![1000], vec![Some(1.0)], 0).unwrap();
+        memtable.parts.write().unwrap().parts = vec![
+            create_bulk_part_wrapper(part.clone()),
+            create_bulk_part_wrapper(part),
+        ];
+        memtable.schedule_compact();
+        assert!(!memtable.compacting.load(Ordering::Relaxed));
+    }
 
-        // Should have groups
-        assert!(!collected.groups.is_empty());
+    #[test]
+    fn test_collect_parts_to_merge_sequence_components() {
+        let make_part = |min, max| {
+            let mut part =
+                create_bulk_part_with_converter("key", 0, vec![1000], vec![Some(1.0)], max)
+                    .unwrap();
+            part.min_sequence = min;
+            part
+        };
+        let metadata = metadata_for_test();
+        let encoder = BulkPartEncoder::new(metadata.clone(), DEFAULT_ROW_GROUP_SIZE).unwrap();
+        // Deliberately use installation order rather than sequence order.
+        let mut parts = BulkParts {
+            parts: vec![
+                create_bulk_part_wrapper(make_part(70, 70)),
+                create_bulk_part_wrapper(make_part(10, 30)),
+                BulkPartWrapper {
+                    part: PartToMerge::Multi {
+                        part: MultiBulkPart::from_bulk_part(make_part(35, 50), &metadata),
+                        file_id: FileId::random(),
+                    },
+                    merging: false,
+                    charge: untracked_charge(),
+                },
+                create_bulk_part_wrapper(make_part(60, 60)),
+                BulkPartWrapper {
+                    part: PartToMerge::Encoded {
+                        part: encoder.encode_part(&make_part(20, 40)).unwrap().unwrap(),
+                        file_id: FileId::random(),
+                    },
+                    merging: false,
+                    charge: untracked_charge(),
+                },
+            ],
+            ..Default::default()
+        };
+        // The oversized encoded part connects three intervals transitively;
+        // neither the merge threshold nor its size may split that component.
+        assert!(parts.may_merge_parts(parts.parts.len()));
+        assert_eq!(
+            vec![vec![1, 4, 2], vec![3, 0]],
+            parts.pick_merge_groups(2, 2, 1)
+        );
+        // The hint may schedule a merge even when unordered writes block all parts.
+        parts.unordered_part.push(make_part(0, 100));
+        assert!(parts.may_merge_parts(2));
+        assert!(parts.pick_merge_groups(2, 2, 1).is_empty());
+        parts.unordered_part.clear();
 
-        // All groups should have parts
-        for group in &collected.groups {
-            assert!(!group.is_empty());
-        }
+        // Touching the unordered interval blocks the entire transitive component.
+        parts.unordered_part.push(make_part(50, 55));
+        assert_eq!(vec![vec![3, 0]], parts.pick_merge_groups(2, 2, 1));
+        parts.unordered_part.clear();
 
-        // Total parts collected should be 16
-        let total_parts: usize = collected.groups.iter().map(|g| g.len()).sum();
-        assert_eq!(16, total_parts);
+        // Even without overlap, a group cannot straddle pending small writes.
+        parts.unordered_part.push(make_part(65, 65));
+        assert_eq!(vec![vec![1, 4, 2]], parts.pick_merge_groups(2, 2, 1));
+        parts.unordered_part.clear();
+
+        parts.parts[4].merging = true;
+        let selected = parts.collect_parts_to_merge(2, 2, 1);
+        assert_eq!(1, selected.groups.len());
+        assert_eq!(
+            vec![60, 70],
+            selected.groups[0]
+                .iter()
+                .map(PartToMerge::max_sequence)
+                .collect::<Vec<_>>()
+        );
+        assert!(!parts.parts[1].merging);
+        assert!(!parts.parts[2].merging);
     }
 
     #[test]
@@ -2949,8 +3515,8 @@ mod tests {
         )?;
         let encoded_part = encoder.encode_part(&bulk_part)?.unwrap();
         let field_column = encoded_part
-            .metadata()
-            .parquet_metadata
+            .parquet_metadata()
+            .unwrap()
             .row_groups()
             .iter()
             .flat_map(|row_group| row_group.columns())
@@ -2969,7 +3535,46 @@ mod tests {
     }
 
     #[test]
-    fn test_encoded_part_batch_size_uses_largest_uncompressed_row_group() {
+    fn test_bulk_part_encoder_matches_sst_writer_internal_encodings() -> WhateverResult<()> {
+        let metadata = metadata_for_test();
+        let bulk_part = create_bulk_part_with_converter(
+            "key",
+            0,
+            vec![1000, 2000, 3000],
+            vec![Some(1.0), Some(2.0), Some(3.0)],
+            100,
+        )?;
+        let encoder = BulkPartEncoder::new(metadata, DEFAULT_ROW_GROUP_SIZE)?;
+        let encoded_part = encoder.encode_part(&bulk_part)?.unwrap();
+        let columns = encoded_part
+            .parquet_metadata()
+            .unwrap()
+            .row_group(0)
+            .columns();
+
+        for name in ["ts", SEQUENCE_COLUMN_NAME] {
+            let column = columns
+                .iter()
+                .find(|column| column.column_path().string() == name)
+                .unwrap();
+            assert!(
+                column
+                    .encodings()
+                    .any(|encoding| encoding == Encoding::DELTA_BINARY_PACKED),
+                "{name}"
+            );
+            assert!(column.dictionary_page_offset().is_none(), "{name}");
+        }
+        let op_type = columns
+            .iter()
+            .find(|column| column.column_path().string() == OP_TYPE_COLUMN_NAME)
+            .unwrap();
+        assert_eq!(Compression::UNCOMPRESSED, op_type.compression());
+        Ok(())
+    }
+
+    #[test]
+    fn test_encoded_part_batch_size_uses_widest_row_group() {
         const NUM_ROWS: usize = 14;
         const ROW_GROUP_SIZE: usize = 4;
 
@@ -2982,25 +3587,21 @@ mod tests {
             create_bulk_part_with_converter("key", 0, timestamps, field_values, 0).unwrap();
         let encoder = BulkPartEncoder::new(metadata, ROW_GROUP_SIZE).unwrap();
         let encoded_part = encoder.encode_part(&bulk_part).unwrap().unwrap();
-        let max_row_group = encoded_part
-            .metadata()
-            .parquet_metadata
+        let expected = encoded_part
+            .parquet_metadata()
+            .unwrap()
             .row_groups()
             .iter()
-            .max_by_key(|row_group| {
-                row_group
+            .map(|row_group| {
+                let bytes: u64 = row_group
                     .columns()
                     .iter()
                     .map(|column| column.uncompressed_size() as u64)
-                    .sum::<u64>()
+                    .sum();
+                (row_group.num_rows() as u64, bytes)
             })
+            .max_by_key(|(rows, bytes)| bytes.div_ceil(*rows))
             .unwrap();
-        let max_uncompressed_size = max_row_group
-            .columns()
-            .iter()
-            .map(|column| column.uncompressed_size() as u64)
-            .sum();
-        let expected = (max_row_group.num_rows() as u64, max_uncompressed_size);
         let part = PartToMerge::Encoded {
             part: encoded_part,
             file_id: FileId::random(),

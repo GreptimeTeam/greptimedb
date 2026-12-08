@@ -25,6 +25,7 @@ use crate::admin::AdminFunction;
 use crate::aggrs::aggr_wrapper::StateMergeHelper;
 use crate::aggrs::approximate::ApproximateFunction;
 use crate::aggrs::count_hash::CountHash;
+use crate::aggrs::extremum::Extremum;
 use crate::aggrs::vector::VectorFunction as VectorAggrFunction;
 use crate::function::{Function, FunctionRef};
 use crate::function_factory::ScalarFunctionFactory;
@@ -35,6 +36,10 @@ use crate::scalars::avg_calc::AvgCalcFunction;
 use crate::scalars::date::DateFunction;
 use crate::scalars::expression::ExpressionFunction;
 use crate::scalars::hll_count::HllCalcFunction;
+use crate::scalars::iceberg_hash::{
+    IcebergHashBoundsFunction, IcebergHashBreakpointsFunction, IcebergHashFunction,
+    IcebergHashRangesSqlFunction,
+};
 use crate::scalars::ip::IpFunctions;
 use crate::scalars::json::JsonFunction;
 use crate::scalars::matches::MatchesFunction;
@@ -225,6 +230,12 @@ pub static FUNCTION_REGISTRY: LazyLock<Arc<FunctionRegistry>> = LazyLock::new(||
     WelfordStddevFunction::register(&function_registry);
     DecodePrimaryKeyFunction::register(&function_registry);
 
+    // Hash used by `iceberg_hash` partition rules, plus its breakpoint helpers.
+    IcebergHashFunction::register(&function_registry);
+    IcebergHashBoundsFunction::register(&function_registry);
+    IcebergHashBreakpointsFunction::register(&function_registry);
+    IcebergHashRangesSqlFunction::register(&function_registry);
+
     // Full text search function
     MatchesFunction::register(&function_registry);
     MatchesTermFunction::register(&function_registry);
@@ -259,6 +270,9 @@ pub static FUNCTION_REGISTRY: LazyLock<Arc<FunctionRegistry>> = LazyLock::new(||
 
     // CountHash function
     CountHash::register(&function_registry);
+
+    // PromQL min/max; registered before the state functions are derived.
+    Extremum::register(&function_registry);
 
     // state function of supported aggregate functions
     StateMergeHelper::register(&function_registry);

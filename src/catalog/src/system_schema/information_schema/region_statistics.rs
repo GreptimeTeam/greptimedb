@@ -38,7 +38,10 @@ use store_api::storage::{ScanRequest, TableId};
 use crate::CatalogManager;
 use crate::error::{CreateRecordBatchSnafu, InternalSnafu, Result};
 use crate::information_schema::Predicates;
-use crate::system_schema::information_schema::{InformationTable, REGION_STATISTICS};
+use crate::system_schema::SystemTable;
+use crate::system_schema::information_schema::{
+    InformationSchemaTableScope, InformationTable, REGION_STATISTICS,
+};
 use crate::system_schema::utils;
 
 const REGION_ID: &str = "region_id";
@@ -72,7 +75,12 @@ const INIT_CAPACITY: usize = 42;
 /// - `query_scanned_bytes`: The total bytes scanned by queries since region opened.
 /// - `memtable_size`: The memtable size in bytes.
 /// - `disk_size`: The approximate disk size in bytes.
-/// - `manifest_size`: The manifest size in bytes.
+/// - `manifest_size`: Stored bytes of the latest observed checkpoint and subsequent
+///   deltas (compressed when enabled), excluding staging and `_last_checkpoint`.
+///   Older files retained on disk, including failed deletions, are not counted.
+///   Followers update this estimate on sync; metadata read failures can leave it stale.
+///   Promotion does not refresh it, so an incomplete estimate can persist without
+///   further syncs or checkpoints.
 /// - `sst_size`: The sst data files size in bytes.
 /// - `index_size`: The sst index files size in bytes.
 /// - `engine`: The engine type.
@@ -138,6 +146,12 @@ impl InformationSchemaRegionStatistics {
 }
 
 impl InformationTable for InformationSchemaRegionStatistics {
+    fn scope(&self) -> InformationSchemaTableScope {
+        InformationSchemaTableScope::Global
+    }
+}
+
+impl SystemTable for InformationSchemaRegionStatistics {
     fn table_id(&self) -> TableId {
         INFORMATION_SCHEMA_REGION_STATISTICS_TABLE_ID
     }

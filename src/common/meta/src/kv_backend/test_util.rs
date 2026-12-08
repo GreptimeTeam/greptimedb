@@ -16,22 +16,32 @@ use std::any::Any;
 use std::sync::Arc;
 
 use derive_builder::Builder;
+use futures::future::BoxFuture;
 
 use crate::error::Result;
 use crate::kv_backend::txn::{Txn, TxnResponse};
 use crate::kv_backend::{
     BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse, BatchPutRequest,
-    BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, KvBackend, PutRequest, PutResponse,
-    RangeRequest, RangeResponse, TxnService,
+    BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, KvBackend, KvBackendCapabilities,
+    KvBackendRef, PutRequest, PutResponse, RangeRequest, RangeResponse, TxnCapability, TxnService,
 };
 
 pub type MockFn<Req, Resp> = Arc<dyn Fn(Req) -> Result<Resp> + Send + Sync>;
 
+/// An asynchronous callback for mock backend operations.
+pub type AsyncMockFn<Req, Resp> =
+    Arc<dyn Fn(Req) -> BoxFuture<'static, Result<Resp>> + Send + Sync>;
+
 /// A mock kv backend for testing.
 #[derive(Builder)]
 pub struct MockKvBackend {
+    #[builder(default)]
+    pub capabilities: KvBackendCapabilities,
     #[builder(setter(strip_option), default)]
     pub range_fn: Option<MockFn<RangeRequest, RangeResponse>>,
+    /// Takes precedence over the synchronous range callback when set.
+    #[builder(setter(strip_option), default)]
+    pub range_async_fn: Option<AsyncMockFn<RangeRequest, RangeResponse>>,
     #[builder(setter(strip_option), default)]
     pub put_fn: Option<MockFn<PutRequest, PutResponse>>,
     #[builder(setter(strip_option), default)]
@@ -60,13 +70,19 @@ impl TxnService for MockKvBackend {
         }
     }
 
-    fn max_txn_ops(&self) -> usize {
-        self.max_txn_ops.unwrap()
+    fn txn_capability(&self) -> Option<TxnCapability> {
+        self.max_txn_ops
+            .or_else(|| self.txn.as_ref().map(|_| usize::MAX))
+            .map(|max_ops| TxnCapability { max_ops })
     }
 }
 
 #[async_trait::async_trait]
 impl KvBackend for MockKvBackend {
+    fn capabilities(&self) -> KvBackendCapabilities {
+        self.capabilities
+    }
+
     fn name(&self) -> &str {
         "mock_kv_backend"
     }
@@ -76,7 +92,9 @@ impl KvBackend for MockKvBackend {
     }
 
     async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
-        if let Some(f) = &self.range_fn {
+        if let Some(f) = &self.range_async_fn {
+            f(req).await
+        } else if let Some(f) = &self.range_fn {
             f(req)
         } else {
             unimplemented!()
@@ -121,5 +139,66 @@ impl KvBackend for MockKvBackend {
         } else {
             unimplemented!()
         }
+    }
+}
+
+/// A [KvBackend] that runs `before_txn` before each transaction of `inner`.
+pub struct TxnObservingKvBackend {
+    /// The kv backend every request is forwarded to.
+    pub inner: KvBackendRef,
+    /// Runs before each transaction is forwarded to `inner`.
+    pub before_txn: Box<dyn Fn() + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl TxnService for TxnObservingKvBackend {
+    type Error = crate::error::Error;
+
+    async fn txn(&self, txn: Txn) -> Result<TxnResponse> {
+        (self.before_txn)();
+        self.inner.txn(txn).await
+    }
+
+    fn txn_capability(&self) -> Option<TxnCapability> {
+        self.inner.txn_capability()
+    }
+}
+
+#[async_trait::async_trait]
+impl KvBackend for TxnObservingKvBackend {
+    fn capabilities(&self) -> KvBackendCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
+        self.inner.range(req).await
+    }
+
+    async fn put(&self, req: PutRequest) -> Result<PutResponse> {
+        self.inner.put(req).await
+    }
+
+    async fn batch_put(&self, req: BatchPutRequest) -> Result<BatchPutResponse> {
+        self.inner.batch_put(req).await
+    }
+
+    async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
+        self.inner.batch_get(req).await
+    }
+
+    async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
+        self.inner.delete_range(req).await
+    }
+
+    async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
+        self.inner.batch_delete(req).await
     }
 }

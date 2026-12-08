@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common_base::cancellation::CancellationHandle;
+use tokio_util::sync::CancellationToken;
 
 pub mod remote_job_scheduler;
 pub mod scheduler;
@@ -22,24 +23,55 @@ pub mod scheduler;
 /// Shared state for cooperatively cancelling a task until it starts committing.
 #[derive(Debug, Clone)]
 pub(crate) struct CancellableTaskState {
-    cancel_handle: Arc<CancellationHandle>,
+    cancel_token: CancellationToken,
     commit_started: Arc<Mutex<bool>>,
+    started: Arc<AtomicBool>,
 }
 
 impl CancellableTaskState {
     pub(crate) fn new() -> Self {
+        Self::with_token(CancellationToken::new())
+    }
+
+    /// Creates the state of a task that is also cancelled once `parent` is.
+    pub(crate) fn child_of(parent: &CancellationToken) -> Self {
+        Self::with_token(parent.child_token())
+    }
+
+    fn with_token(cancel_token: CancellationToken) -> Self {
         Self {
-            cancel_handle: Arc::new(CancellationHandle::default()),
+            cancel_token,
             commit_started: Arc::new(Mutex::new(false)),
+            started: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub(crate) fn cancel_handle(&self) -> Arc<CancellationHandle> {
-        self.cancel_handle.clone()
+    /// Records that the executor has started this task.
+    pub(crate) fn mark_started(&self) {
+        self.started.store(true, Ordering::Relaxed);
+    }
+
+    /// A rejected remote submission is waiting for a local slot again.
+    pub(crate) fn mark_requeued(&self) {
+        self.started.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns whether the executor has started this task.
+    pub(crate) fn started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.cancel_token.clone()
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel_handle.is_cancelled()
+        self.cancel_token.is_cancelled()
+    }
+
+    /// Returns whether the task has crossed the non-cancellable publication boundary.
+    pub(crate) fn commit_started(&self) -> bool {
+        *self.commit_started.lock().unwrap()
     }
 
     /// Starts the non-cancellable commit phase.
@@ -47,7 +79,7 @@ impl CancellableTaskState {
     /// Returns false if cancellation was requested first.
     pub(crate) fn mark_commit_started(&self) -> bool {
         let mut commit_started = self.commit_started.lock().unwrap();
-        if self.cancel_handle.is_cancelled() {
+        if self.cancel_token.is_cancelled() {
             return false;
         }
         *commit_started = true;
@@ -60,11 +92,11 @@ impl CancellableTaskState {
         if *commit_started {
             return RequestCancelResult::TooLateToCancel;
         }
-        if self.cancel_handle.is_cancelled() {
+        if self.cancel_token.is_cancelled() {
             return RequestCancelResult::AlreadyCancelling;
         }
 
-        self.cancel_handle.cancel();
+        self.cancel_token.cancel();
         RequestCancelResult::CancelIssued
     }
 }

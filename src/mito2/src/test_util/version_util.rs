@@ -121,7 +121,8 @@ impl VersionControlBuilder {
                 sequence: NonZeroU64::new(start_ms as u64),
                 partition_expr: match &self.metadata.partition_expr {
                     Some(json_str) => partition::expr::PartitionExpr::from_json_str(json_str)
-                        .expect("partition expression should be valid JSON"),
+                        .expect("partition expression should be valid JSON")
+                        .map(Into::into),
                     None => None,
                 },
                 ..Default::default()
@@ -132,12 +133,7 @@ impl VersionControlBuilder {
 
     pub(crate) fn build_version(&self) -> Version {
         let metadata = Arc::new(self.metadata.clone());
-        let mutable = Arc::new(TimePartitions::new(
-            metadata.clone(),
-            self.memtable_builder.clone(),
-            0,
-            None,
-        ));
+        let mutable = TimePartitions::new(metadata.clone(), self.memtable_builder.clone(), 0, None);
         VersionBuilder::new(metadata, mutable)
             .add_files(self.file_purger.clone(), self.files.values().cloned())
             .build()
@@ -214,7 +210,8 @@ pub(crate) fn apply_edit(
                 sequence: NonZeroU64::new(*start_ms as u64),
                 partition_expr: match &version_control.current().version.metadata.partition_expr {
                     Some(json_str) => partition::expr::PartitionExpr::from_json_str(json_str)
-                        .expect("partition expression should be valid JSON"),
+                        .expect("partition expression should be valid JSON")
+                        .map(Into::into),
                     None => None,
                 },
                 ..Default::default()
@@ -231,6 +228,7 @@ pub(crate) fn apply_edit(
             flushed_entry_id: None,
             flushed_sequence: None,
             committed_sequence: None,
+            ..Default::default()
         }),
         &[],
         purger,

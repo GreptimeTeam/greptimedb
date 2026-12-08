@@ -106,33 +106,60 @@ where
             .inspect_err(|e| {
                 error!(e; "Failed to write the drop marker file for region {}", region_id);
 
-                // Sets the state back to writable. It's possible that the marker file has been written.
-                // We set the state back to writable so we can retry the drop operation.
-                region.switch_state_to_writable(RegionLeaderState::Dropping);
+                // Returns to the state the drop started from, so a retry can drop it again and a
+                // failed drop inside a staging session keeps the session. The marker file may
+                // have been written.
+                if is_staging {
+                    region.switch_state_to_staging(RegionLeaderState::Dropping);
+                } else {
+                    region.switch_state_to_writable(RegionLeaderState::Dropping);
+                }
             })?;
 
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        if let Some(state) = &self.series_index_task_state {
+            state.forget_wake(region_id);
+        }
+        self.granted_leases.remove(region_id);
+        self.deferred_lease_work.remove(&region_id);
+        region.deactivate_region_manifest_size_metric();
+        self.cancel_tail_replay(region_id);
         self.dropping_regions.insert_region(region.clone());
+        // The region is no longer served once it leaves the map, so unregister its
+        // runtime state before the fallible WAL cleanup below. Otherwise a WAL
+        // failure would leak the resident compaction/flush/index entries that only
+        // this cleanup and close/drop remove.
+        self.cleanup_dropped_region_runtime_state(region_id).await;
 
-        // Delete region data in WAL.
-        self.wal
+        // Deletes region data in WAL, and releases it so that this outlives a restart, which
+        // never opens the region again. A failure of the object store WAL does not fail the
+        // drop: the region has left the map, a drop request for it is not sent again, and a
+        // caller that drops several regions on one store, such as the metric engine, would
+        // leave the others undone, for instance once the release of one poisoned the store.
+        // The store keeps a failed release and writes it with its next object unless it is
+        // stopped or poisoned.
+        if let Err(e) = self
+            .wal
             .obsolete(
                 region_id,
                 region.version_control.current().last_entry_id,
                 &region.provider,
             )
-            .await?;
-        self.cleanup_dropped_region_runtime_state(region_id).await;
-
-        if let Some(store) = &self.series_index_store {
-            crate::series_index::delete_catalogs(store, region_id).await;
+            .await
+        {
+            if region.provider.as_object_store_provider().is_none() {
+                return Err(e);
+            }
+            error!(e; "Failed to obsolete the WAL of dropped region {}", region_id);
+        }
+        if let Err(e) = self.wal.release_region(region_id, &region.provider).await {
+            error!(e; "Failed to release the WAL of dropped region {}", region_id);
         }
 
         // Marks region version as dropped
         region.version_control.mark_dropped();
-        region.series_index_version_control.mark_dropped();
         info!(
             "Region {} is dropped logically, but some files are not deleted yet",
             region_id
@@ -202,6 +229,9 @@ where
 
     /// Cleans runtime state for a region that is no longer available to serve requests.
     pub(crate) async fn cleanup_dropped_region_runtime_state(&mut self, region_id: RegionId) {
+        // A successful flush may hand off DROP before queued ALTERs and edits resume.
+        // Reject their waiters here because the removed region has no next turn.
+        self.reject_region_requests_as_not_found(region_id);
         // Notifies flush scheduler.
         self.flush_scheduler.on_region_dropped(region_id);
         // Notifies compaction scheduler.
@@ -372,25 +402,29 @@ fn should_force_remove_region_dir(path_type: PathType, partial_drop: bool) -> bo
 }
 
 // TODO(ruihang): place the marker in a separate dir
-/// Removes region dir if there is no parquet files, returns whether the directory is removed.
+/// Removes a region directory once no authoritative SST objects remain.
 /// If `force = true`, always removes the dir.
 pub(crate) async fn remove_region_dir_once(
     region_path: &str,
     object_store: &ObjectStore,
     force: bool,
 ) -> Result<bool> {
-    // list all files under the given region path to check if there are un-deleted parquet files
-    let mut has_parquet_file = false;
-    // record all paths that neither ends with .parquet nor the marker file
+    // Narthex SSTs have objects below their file-ID directories.
+    let mut has_sst_file = false;
+    // Record non-SST files to remove before the dropping marker.
     let mut files_to_remove_first = vec![];
     let mut files = object_store
         .lister_with(region_path)
+        .recursive(true)
         .await
         .context(OpenDalSnafu)?;
     while let Some(file) = files.try_next().await.context(OpenDalSnafu)? {
-        if !force && file.path().ends_with(".parquet") {
-            // If not in force mode, we only remove the region dir if there is no parquet file
-            has_parquet_file = true;
+        if !force
+            && (file.path().ends_with(".parquet")
+                || crate::sst::location::parse_narthex_file_id(file.path()).is_some())
+        {
+            // Readers may still pin either narthex samples or series indexes.
+            has_sst_file = true;
             break;
         } else if !file.path().ends_with(DROPPING_MARKER_FILE) {
             let meta = file.metadata();
@@ -400,8 +434,8 @@ pub(crate) async fn remove_region_dir_once(
         }
     }
 
-    if !has_parquet_file {
-        // no parquet file found, delete the region path
+    if !has_sst_file {
+        // No authoritative SST objects remain; delete the region path.
         // first delete all files other than the marker
         object_store
             .delete_iter(files_to_remove_first)
@@ -416,5 +450,41 @@ pub(crate) async fn remove_region_dir_once(
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_narthex_objects_prevent_region_directory_removal() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let region = "test/region/";
+        let id = store_api::storage::FileId::random();
+        let marker = format!("{region}{DROPPING_MARKER_FILE}");
+        let samples = format!(
+            "{}part-0.samples",
+            crate::sst::location::narthex_file_dir(region, id)
+        );
+        let series = format!(
+            "{}part-0.series",
+            crate::sst::location::narthex_file_dir(region, id)
+        );
+        store.write(&marker, Bytes::new()).await.unwrap();
+        for path in [&samples, &series] {
+            store
+                .write(path, Bytes::from_static(b"test"))
+                .await
+                .unwrap();
+        }
+        assert!(!remove_region_dir_once(region, &store, false).await.unwrap());
+        store.delete(&samples).await.unwrap();
+        assert!(!remove_region_dir_once(region, &store, false).await.unwrap());
+        assert!(store.exists(&series).await.unwrap());
+        assert!(store.exists(&marker).await.unwrap());
+        store.delete(&series).await.unwrap();
+        assert!(remove_region_dir_once(region, &store, false).await.unwrap());
+        assert!(!store.exists(&marker).await.unwrap());
     }
 }

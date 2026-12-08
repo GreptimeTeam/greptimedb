@@ -12,46 +12,118 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod coordinator;
+pub(crate) mod history;
+mod local;
 mod planning;
+mod remote;
 mod state;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use api::v1::region::compact_request;
 use common_base::Plugins;
 use common_memory_manager::OnExhaustedPolicy;
 use common_meta::key::SchemaMetadataManagerRef;
-use common_telemetry::{debug, error, info};
+#[cfg(test)]
+use common_recordbatch::filter::MetadataFilter;
+use common_telemetry::{debug, error, info, warn};
 use common_time::range::TimestampRange;
+pub(crate) use coordinator::{CompactionCoordinator, ReadyUnit};
+#[cfg(test)]
+use datafusion_common::ScalarValue;
 pub(crate) use planning::CompactionPickFinished;
 pub use planning::CompactionRequest;
-pub(crate) use state::CompactionExecution;
-use state::{CompactionStatus, CompactionTrigger, PendingCompaction};
+#[cfg(test)]
+pub(crate) use planning::pick_automatic_for_test;
+pub use state::CompactionGuard;
+pub(crate) use state::{CompactionExecution, CompactionState, CompactionStateRef};
+use state::{CompactionStatus, CompactionTrigger, DdlExecution, PendingCompaction};
+#[cfg(test)]
+use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::Sender;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::compaction::memory_manager::CompactionMemoryManager;
-use crate::compaction::task::MAX_PARALLEL_COMPACTION;
 use crate::config::MitoConfig;
 use crate::error::{
     CompactionCancelledSnafu, Error, ManualCompactionAlreadyRunningSnafu, RegionClosedSnafu,
-    RegionDroppedSnafu, RegionTruncatedSnafu, Result,
+    RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnsupportedOperationSnafu,
 };
+use crate::region::ManifestContextRef;
 use crate::region::version::VersionControlRef;
-use crate::region::{ManifestContextRef, RegionLeaderState, RegionRoleState};
-use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest, WorkerRequestWithTime};
-#[cfg(test)]
+use crate::request::{
+    DdlRequest, OptionOutputTx, PauseCompactionResponse, SenderDdlRequest, WorkerRequestWithTime,
+};
 use crate::schedule::RequestCancelResult;
-use crate::schedule::scheduler::SchedulerRef;
 use crate::worker::WorkerListener;
+
+/// Outcome of cancelling one live compaction task by its exact task identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelCompactionResult {
+    /// Cancellation was requested; completion is asynchronous.
+    CancelIssued,
+    /// The task is already cancelling.
+    AlreadyCancelling,
+    /// The task has crossed its non-cancellable commit boundary.
+    TooLateToCancel,
+    /// The task is no longer present on this region.
+    NotFound,
+    /// This engine or execution mode does not support cancellation.
+    Unsupported,
+}
+
+impl From<RequestCancelResult> for CancelCompactionResult {
+    fn from(result: RequestCancelResult) -> Self {
+        match result {
+            RequestCancelResult::CancelIssued => Self::CancelIssued,
+            RequestCancelResult::AlreadyCancelling => Self::AlreadyCancelling,
+            RequestCancelResult::TooLateToCancel => Self::TooLateToCancel,
+        }
+    }
+}
+
+/// Internal testing switch to prevent SST compaction from changing file layouts
+/// during query regression tests. This is not a public configuration option.
+const DISABLE_COMPACTION_ENV: &str = "GREPTIME_DISABLE_COMPACTION";
+
+/// Internal query-regression switch, read once when the first scheduler starts.
+/// Applies to SST compaction only; ingestion and flushing remain enabled.
+static DISABLE_COMPACTION: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(DISABLE_COMPACTION_ENV).ok();
+    let disabled = parse_disable_compaction(value.as_deref());
+    if disabled {
+        warn!(
+            "SST compaction is disabled by {DISABLE_COMPACTION_ENV}; restart without it to resume"
+        );
+    }
+    disabled
+});
+
+fn parse_disable_compaction(value: Option<&str>) -> bool {
+    match value {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            warn!(
+                "Invalid {DISABLE_COMPACTION_ENV}: expected true or false; compaction remains enabled"
+            );
+            false
+        }
+    }
+}
 
 /// Compaction scheduler tracks and manages compaction tasks.
 pub(crate) struct CompactionScheduler {
-    scheduler: SchedulerRef,
-    /// Compacting regions.
+    /// Disables SST compaction for internal query regression tests.
+    /// Initialized from [`DISABLE_COMPACTION`] and fixed for the scheduler's lifetime
+    /// in production; unit tests can override it without changing the process environment.
+    disable_compaction: bool,
+    coordinator: Arc<CompactionCoordinator>,
+    /// All loaded regions, including idle regions and regions executing DDLs.
     region_status: HashMap<RegionId, CompactionStatus>,
     /// Request sender of the worker that this scheduler belongs to.
     request_sender: Sender<WorkerRequestWithTime>,
@@ -116,7 +188,7 @@ impl CompactionScheduler {
     /// same worker so region state transitions remain serialized.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        scheduler: SchedulerRef,
+        coordinator: Arc<CompactionCoordinator>,
         request_sender: Sender<WorkerRequestWithTime>,
         cache_manager: CacheManagerRef,
         engine_config: Arc<MitoConfig>,
@@ -126,7 +198,8 @@ impl CompactionScheduler {
         memory_policy: OnExhaustedPolicy,
     ) -> Self {
         Self {
-            scheduler,
+            disable_compaction: *DISABLE_COMPACTION,
+            coordinator,
             region_status: HashMap::new(),
             request_sender,
             cache_manager,
@@ -139,11 +212,63 @@ impl CompactionScheduler {
         }
     }
 
+    /// Registers a loaded region; replacing its VersionControl invalidates the old incarnation.
+    pub(crate) fn register_region(
+        &mut self,
+        version_control: &VersionControlRef,
+        access_layer: &AccessLayerRef,
+        shared_state: &CompactionStateRef,
+    ) {
+        let region_id = version_control.region_id();
+        if let Some(status) = self.region_status.get_mut(&region_id) {
+            if Arc::ptr_eq(&status.version_control, version_control) {
+                return;
+            }
+            status.on_failure(Arc::new(RegionClosedSnafu { region_id }.build()));
+        }
+        let mut status =
+            CompactionStatus::new(region_id, version_control.clone(), access_layer.clone());
+        status.shared_state = shared_state.clone();
+        self.region_status.insert(region_id, status);
+    }
+
+    pub(crate) fn pause_compaction(
+        &mut self,
+        region_id: RegionId,
+        sender: tokio::sync::oneshot::Sender<Result<PauseCompactionResponse>>,
+    ) {
+        if let Some(status) = self.region_status.get_mut(&region_id) {
+            status.pause(sender);
+        } else {
+            let _ = sender.send(crate::error::RegionNotFoundSnafu { region_id }.fail());
+        }
+    }
+
+    /// Cancels an exact live identity, checking the pending slot before the active cycle.
+    pub(crate) fn cancel_task(
+        &mut self,
+        region_id: RegionId,
+        task_id: &str,
+    ) -> CancelCompactionResult {
+        let Some(status) = self.region_status.get_mut(&region_id) else {
+            return CancelCompactionResult::NotFound;
+        };
+        status.cancel_task(task_id)
+    }
+
+    /// Reports active work rather than the existence of a resident region record.
+    #[cfg(test)]
+    fn is_compacting(&self, region_id: RegionId) -> bool {
+        self.region_status
+            .get(&region_id)
+            .is_some_and(CompactionStatus::is_compacting)
+    }
+
     /// Accepts an automatic compaction trigger for a region.
     ///
     /// # Effects
     ///
-    /// Starts planning when no scheduler status exists for the region.
+    /// Starts planning when the registered region is idle.
     /// Otherwise, an active status coalesces the trigger into one unrestricted
     /// follow-up cycle. Returns `true` only when this call dispatches planning.
     ///
@@ -169,7 +294,7 @@ impl CompactionScheduler {
             OptionOutputTx::none(),
             manifest_ctx,
             schema_metadata_manager,
-            1, // Default for automatic compaction
+            self.engine_config.max_background_compactions,
             None,
         )
     }
@@ -178,7 +303,7 @@ impl CompactionScheduler {
     ///
     /// # Effects
     ///
-    /// Starts planning when no scheduler status exists for the region. During
+    /// Starts planning when the registered region is idle. During
     /// an automatic compaction, queues the request and replaces any older
     /// pending manual request; during a manual compaction, rejects the new
     /// request through `waiter`. Returns `true` only when this call dispatches
@@ -265,7 +390,7 @@ impl CompactionScheduler {
     /// # Effects
     ///
     /// Notifies waiters, schedules a pending manual or automatic follow-up, or
-    /// removes the region status. A follow-up is scheduled whenever the cycle
+    /// returns the region to idle. A follow-up is scheduled whenever the cycle
     /// latched an automatic trigger, or when `made_progress` is true (the
     /// execution produced output or reduced the file count): successful compaction
     /// keeps draining the region until the picker returns no plan. The returned
@@ -297,33 +422,11 @@ impl CompactionScheduler {
         .await
     }
 
-    /// Completes a cooperatively canceled execution.
-    ///
-    /// # Effects
-    ///
-    /// Removes the matching region status, notifies compaction waiters, and
-    /// returns DDLs that were waiting for cancellation.
-    ///
-    /// # Constraints
-    ///
-    /// The owning worker must execute every returned DDL request. A stale
-    /// cancellation is ignored.
-    pub(crate) async fn on_execution_cancelled(
-        &mut self,
-        region_id: RegionId,
-        execution: &CompactionExecution,
-    ) -> Vec<SenderDdlRequest> {
-        if !self.is_current_execution(region_id, execution) {
-            return Vec::new();
-        }
-        self.on_compaction_cancelled(region_id).await
-    }
-
     /// Records failure of the installed execution.
     ///
     /// # Effects
     ///
-    /// Removes the matching region status and fails all compaction waiters and
+    /// Resets the matching region to idle and fails all compaction waiters and
     /// dependent DDL requests with the supplied error.
     ///
     /// # Constraints
@@ -352,7 +455,7 @@ impl CompactionScheduler {
     ///
     /// The owning worker must invoke this as part of serialized region teardown.
     pub(crate) fn on_region_dropped(&mut self, region_id: RegionId) {
-        self.remove_region_on_failure(
+        self.remove_region(
             region_id,
             Arc::new(RegionDroppedSnafu { region_id }.build()),
         );
@@ -368,10 +471,10 @@ impl CompactionScheduler {
     ///
     /// The owning worker must invoke this as part of serialized region teardown.
     pub(crate) fn on_region_closed(&mut self, region_id: RegionId) {
-        self.remove_region_on_failure(region_id, Arc::new(RegionClosedSnafu { region_id }.build()));
+        self.remove_region(region_id, Arc::new(RegionClosedSnafu { region_id }.build()));
     }
 
-    /// Removes compaction state because the region was truncated.
+    /// Resets the cycle after truncate, retaining registration and outstanding DDL replies.
     ///
     /// # Effects
     ///
@@ -381,7 +484,7 @@ impl CompactionScheduler {
     ///
     /// The owning worker must invoke this after truncate completes.
     pub(crate) fn on_region_truncated(&mut self, region_id: RegionId) {
-        self.remove_region_on_failure(
+        self.fail_compaction(
             region_id,
             Arc::new(RegionTruncatedSnafu { region_id }.build()),
         );
@@ -412,6 +515,9 @@ impl CompactionScheduler {
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return Err((sender, request));
         };
+        if !status.is_compacting() {
+            return Err((sender, request));
+        }
         status.request_cancel();
 
         let request = SenderDdlRequest {
@@ -425,6 +531,23 @@ impl CompactionScheduler {
         );
         status.pending_ddl_requests.push(request);
         Ok(())
+    }
+
+    /// Pending and handed-off DDLs retain their turn until the final reply.
+    pub(crate) fn blocks_region_edits(&self, region_id: RegionId) -> bool {
+        self.region_status
+            .get(&region_id)
+            .is_some_and(|status| status.has_ddl())
+    }
+
+    /// Whether a staging request is still waiting for compaction cancellation.
+    pub(crate) fn has_pending_enter_staging(&self, region_id: RegionId) -> bool {
+        self.region_status.get(&region_id).is_some_and(|status| {
+            status
+                .pending_ddl_requests
+                .iter()
+                .any(|ddl| matches!(ddl.request, DdlRequest::EnterStaging(_)))
+        })
     }
 }
 
@@ -453,9 +576,37 @@ impl CompactionScheduler {
         max_parallelism: usize,
         time_range: Option<TimestampRange>,
     ) -> Result<bool> {
+        if self.disable_compaction {
+            if matches!(trigger, CompactionTrigger::Manual) {
+                waiter.send(
+                    UnsupportedOperationSnafu {
+                        err_msg: format!("SST compaction is disabled by {DISABLE_COMPACTION_ENV}"),
+                    }
+                    .fail(),
+                );
+            }
+            return Ok(false);
+        }
         let region_id = version_control.region_id();
+        let status = self.region_status.entry(region_id).or_insert_with(|| {
+            CompactionStatus::new(region_id, version_control.clone(), access_layer.clone())
+        });
+        if status.is_paused() {
+            waiter.send(CompactionCancelledSnafu.fail());
+            return Ok(false);
+        }
+        if status.has_ddl() {
+            info!(
+                "Region {} has pending DDL requests, ignoring compaction: queued={}, executing={}",
+                region_id,
+                status.pending_ddl_requests.len(),
+                status.executing_ddl.is_some(),
+            );
+            waiter.send(CompactionCancelledSnafu.fail());
+            return Ok(false);
+        }
         let current_state = manifest_ctx.current_state();
-        if current_state == RegionRoleState::Leader(RegionLeaderState::Staging) {
+        if current_state.in_staging_session() {
             info!(
                 "Skipping compaction for region {} in staging mode, options: {:?}",
                 region_id, compact_options
@@ -463,19 +614,24 @@ impl CompactionScheduler {
             waiter.send(Ok(0));
             return Ok(false);
         }
+        if manifest_ctx.awaits_leader_lease() {
+            info!(
+                "Skipping compaction for region {} that awaits its Leader lease, options: {:?}",
+                region_id, compact_options
+            );
+            waiter.send(Ok(0));
+            return Ok(false);
+        }
+        if status.has_pending_tails() {
+            info!(
+                "Skipping compaction for region {} with pending WAL tails, options: {:?}",
+                region_id, compact_options
+            );
+            waiter.send(Ok(0));
+            return Ok(false);
+        }
 
-        if let Some(status) = self.region_status.get_mut(&region_id) {
-            // Pending Truncate/EnterStaging requests form a scheduling fence. Any later
-            // manual request receives CompactionCancelled; automatic triggers are ignored.
-            if !status.pending_ddl_requests.is_empty() {
-                waiter.send(CompactionCancelledSnafu.fail());
-                info!(
-                    "Region {} has pending DDL requests, ignoring compaction: {:?}",
-                    region_id, compact_options
-                );
-                return Ok(false);
-            }
-
+        if status.is_compacting() {
             match trigger {
                 CompactionTrigger::Automatic => status.mark_automatic_trigger(),
                 CompactionTrigger::Manual if status.is_manual_compaction() => {
@@ -503,13 +659,10 @@ impl CompactionScheduler {
 
         // Publish the picking phase before dispatching background planning.
         let plan_id = Self::next_plan_id(&mut self.next_plan_id);
-        let mut status = CompactionStatus::new(
-            region_id,
-            version_control.clone(),
-            access_layer.clone(),
-            plan_id,
-            trigger,
-        );
+        status.start_picking_with_trigger(plan_id, trigger);
+        let pick_history = (trigger == CompactionTrigger::Automatic
+            && matches!(compact_options, compact_request::Options::Regular(_)))
+        .then(|| status.pick_history.clone());
         let request = status.new_compaction_request(
             self.request_sender.clone(),
             self.engine_config.clone(),
@@ -518,10 +671,10 @@ impl CompactionScheduler {
             self.listener.clone(),
             schema_metadata_manager,
             max_parallelism,
+            pick_history,
         );
         status.merge_waiter(waiter);
-        self.region_status.insert(region_id, status);
-        self.dispatch_compaction_planning(plan_id, request, compact_options, time_range);
+        self.dispatch_compaction_planning(plan_id, request, compact_options, time_range, trigger);
         self.listener.on_compaction_scheduled(region_id);
         Ok(true)
     }
@@ -544,6 +697,18 @@ impl CompactionScheduler {
         let Some(pending_request) = std::mem::take(&mut status.pending_request) else {
             return false;
         };
+        let awaits_leader_lease = manifest_ctx.awaits_leader_lease();
+        if awaits_leader_lease {
+            info!(
+                "Region {region_id} awaits its Leader lease, answering its queued compaction without compacting"
+            );
+        }
+        if status.has_pending_tails() || awaits_leader_lease {
+            status.pending_task_state = None;
+            status.publish_state();
+            pending_request.waiter.send(Ok(0));
+            return false;
+        }
 
         let PendingCompaction {
             options,
@@ -560,6 +725,7 @@ impl CompactionScheduler {
             self.listener.clone(),
             schema_metadata_manager,
             max_parallelism,
+            None,
         );
         status.merge_waiter(waiter);
         // Bump the counter through a disjoint field borrow so the `status`
@@ -567,7 +733,14 @@ impl CompactionScheduler {
         // was fetched above.
         let plan_id = Self::next_plan_id(&mut self.next_plan_id);
         status.start_picking_with_trigger(plan_id, CompactionTrigger::Manual);
-        self.dispatch_compaction_planning(plan_id, request, options, time_range);
+        status.active.task_state = status.pending_task_state.take();
+        self.dispatch_compaction_planning(
+            plan_id,
+            request,
+            options,
+            time_range,
+            CompactionTrigger::Manual,
+        );
         debug!(
             "Successfully scheduled manual compaction planning for region id: {}",
             region_id
@@ -583,8 +756,8 @@ impl CompactionScheduler {
         schema_metadata_manager: SchemaMetadataManagerRef,
         made_progress: bool,
     ) -> CompactionTransition {
-        if !self.region_status.contains_key(&region_id) {
-            return CompactionTransition::NoAction;
+        if let Some(ddls) = self.take_ready_ddls(region_id) {
+            return CompactionTransition::DdlReady(ddls);
         }
 
         if self.handle_pending_compaction_request(
@@ -595,25 +768,11 @@ impl CompactionScheduler {
             return CompactionTransition::NoAction;
         }
 
-        // The region status might be removed by the previous steps.
-        // So we return empty DDL requests.
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return CompactionTransition::NoAction;
         };
         for waiter in status.take_waiters() {
             waiter.send(Ok(0));
-        }
-
-        // A queued DDL was waiting for the current task to terminate; chaining
-        // another compaction ahead of it would delay the DDL by a whole extra
-        // plan/execution cycle, so dispatch the DDLs first.
-        let pending_ddl_requests = std::mem::take(&mut status.pending_ddl_requests);
-        if !pending_ddl_requests.is_empty() {
-            // The DDL supersedes any retained automatic follow-up.
-            self.region_status.remove(&region_id);
-            // If there are pending DDL requests, we should return them to the caller.
-            // And skip try to schedule next compaction task.
-            return CompactionTransition::DdlReady(pending_ddl_requests);
         }
 
         // Keep draining when the cycle latched an automatic trigger, or when the
@@ -625,7 +784,9 @@ impl CompactionScheduler {
         {
             return CompactionTransition::AutomaticFollowupScheduled;
         }
-        self.region_status.remove(&region_id);
+        if let Some(status) = self.region_status.get_mut(&region_id) {
+            status.become_idle();
+        }
         CompactionTransition::NoAction
     }
 
@@ -635,9 +796,19 @@ impl CompactionScheduler {
         manifest_ctx: &ManifestContextRef,
         schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> bool {
+        if self.disable_compaction {
+            return false;
+        }
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return false;
         };
+        let awaits_leader_lease = manifest_ctx.awaits_leader_lease();
+        if awaits_leader_lease {
+            info!("Region {region_id} awaits its Leader lease, starting no follow-up compaction");
+        }
+        if status.is_paused() || status.has_pending_tails() || awaits_leader_lease {
+            return false;
+        }
         // An external automatic trigger requires one unrestricted follow-up pick.
         let request = status.new_compaction_request(
             self.request_sender.clone(),
@@ -646,7 +817,8 @@ impl CompactionScheduler {
             manifest_ctx,
             self.listener.clone(),
             schema_metadata_manager,
-            MAX_PARALLEL_COMPACTION,
+            self.engine_config.max_background_compactions,
+            Some(status.pick_history.clone()),
         );
         // Bump the counter through a disjoint field borrow so the `status`
         // borrow stays alive; nothing could have removed the status since it
@@ -658,6 +830,7 @@ impl CompactionScheduler {
             request,
             compact_request::Options::Regular(Default::default()),
             None,
+            CompactionTrigger::Automatic,
         );
         debug!(
             "Successfully scheduled next compaction planning for region id: {}",
@@ -667,14 +840,15 @@ impl CompactionScheduler {
     }
 
     /// Notifies the scheduler that the compaction job is cancelled cooperatively.
+    #[cfg(test)]
     async fn on_compaction_cancelled(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
-        self.remove_region_on_cancel(region_id)
+        self.finish_compaction_on_cancel(region_id)
     }
 
     /// Notifies the scheduler that the compaction job is failed.
     fn on_compaction_failed(&mut self, region_id: RegionId, err: Arc<Error>) {
         error!(err; "Region {} failed to compact, cancel all pending tasks", region_id);
-        self.remove_region_on_failure(region_id, err);
+        self.fail_compaction(region_id, err);
     }
 
     #[cfg(test)]
@@ -708,31 +882,180 @@ impl CompactionScheduler {
             .request_cancel()
     }
 
-    fn remove_region_on_failure(&mut self, region_id: RegionId, err: Arc<Error>) {
-        // Remove this region.
-        let Some(status) = self.region_status.remove(&region_id) else {
-            return;
-        };
-
-        // Notifies all pending tasks.
-        status.on_failure(err);
+    /// Unregisters a closed or dropped region and fails its queued requests.
+    fn remove_region(&mut self, region_id: RegionId, err: Arc<Error>) {
+        if let Some(mut status) = self.region_status.remove(&region_id) {
+            status.on_failure(err);
+        }
+        self.coordinator.forget_region(region_id);
     }
 
-    fn remove_region_on_cancel(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
-        let Some(status) = self.region_status.remove(&region_id) else {
+    /// Fails a cycle without discarding the loaded region's registration.
+    fn fail_compaction(&mut self, region_id: RegionId, err: Arc<Error>) {
+        if let Some(status) = self.region_status.get_mut(&region_id) {
+            status.on_failure(err);
+        }
+    }
+
+    /// Completes task-specific cancellation without discarding another pending request.
+    fn finish_cancelled_compaction(
+        &mut self,
+        region_id: RegionId,
+        manifest: &ManifestContextRef,
+        schemas: SchemaMetadataManagerRef,
+    ) -> CompactionTransition {
+        if let Some(status) = self.region_status.get_mut(&region_id)
+            && status.finish_task_cancellation()
+        {
+            self.handle_pending_compaction_request(region_id, manifest, schemas);
+            return CompactionTransition::NoAction;
+        }
+        CompactionTransition::from_pending_ddls(self.finish_compaction_on_cancel(region_id))
+    }
+
+    /// Returns the cycle to idle and records any DDL handoff in the same resident entry.
+    fn finish_compaction_on_cancel(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
+        let Some(status) = self.region_status.get_mut(&region_id) else {
             return Vec::new();
         };
 
-        status.on_cancel()
+        let ddls = status.on_cancel();
+        self.fence_ddl_replies(region_id, ddls)
+    }
+
+    /// Hands off pending DDLs after compaction ends and cancels remaining compaction waiters.
+    fn take_ready_ddls(&mut self, region_id: RegionId) -> Option<Vec<SenderDdlRequest>> {
+        if self
+            .region_status
+            .get(&region_id)?
+            .pending_ddl_requests
+            .is_empty()
+        {
+            return None;
+        }
+        Some(self.finish_compaction_on_cancel(region_id))
+    }
+
+    /// Hands off a drained batch of DDLs and fences new compaction until every reply lands.
+    ///
+    /// Installs the fence, intercepts each DDL's reply, and returns the same batch so the caller
+    /// can execute it. The real result of each DDL is still forwarded to its original sender.
+    ///
+    /// # Constraints
+    /// Must only be called from a compaction terminal transition, and only by the worker that owns
+    /// `region_id`.
+    fn fence_ddl_replies(
+        &mut self,
+        region_id: RegionId,
+        mut ddls: Vec<SenderDdlRequest>,
+    ) -> Vec<SenderDdlRequest> {
+        if ddls.is_empty() {
+            return ddls;
+        }
+        let generation = Self::next_plan_id(&mut self.next_plan_id);
+        if let Some(status) = self.region_status.get_mut(&region_id) {
+            // Set region status to "executing DDLs" so future compaction won't be scheduled.
+            status.executing_ddl = Some(DdlExecution::new(generation, ddls.len()));
+        }
+
+        for (request_index, ddl) in ddls.iter_mut().enumerate() {
+            // Swap the DDL's real reply sender for a temporary one so we can observe it. The
+            // spawned task forwards the observed result to the original caller and, in between,
+            // notifies the scheduler that this slot of the batch has completed.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let reply = std::mem::replace(&mut ddl.sender, tx.into());
+            let sender = self.request_sender.clone();
+            common_runtime::spawn_global(async move {
+                use snafu::ResultExt;
+                let result = rx
+                    .await
+                    .context(crate::error::RecvSnafu)
+                    .and_then(|result| result);
+                // Route the completion through the worker channel so `on_ddl_complete` sees it
+                // serialized with other region state transitions.
+                //
+                // At most one batch can be outstanding per region: [`CompactionStatus::has_ddl`] blocks
+                // compaction admission while `executing_ddl` is set, so `fence_ddl_replies` cannot run again
+                // for the same region before the current batch drains. A single `(generation, request_index)`
+                // pair therefore identifies every reply. `generation` comes from the scheduler-wide counter,
+                // which outlives region statuses, so a late reply from a previous incarnation cannot clear the
+                // current fence. Inside the batch `request_index` makes completion idempotent: only the last
+                // distinct reply releases the fence.
+                let _ = sender
+                    .send(WorkerRequestWithTime::new(
+                        crate::request::WorkerRequest::Background {
+                            region_id,
+                            notify: crate::request::BackgroundNotify::CompactionDdlComplete {
+                                generation,
+                                request_index,
+                            },
+                        },
+                    ))
+                    .await;
+                reply.send(result);
+            });
+        }
+        ddls
+    }
+
+    /// Releases the DDL fence after its last reply, ignoring replies from an older generation.
+    pub(crate) fn on_ddl_complete(
+        &mut self,
+        region_id: RegionId,
+        generation: u64,
+        request_index: usize,
+    ) {
+        let Some(status) = self.region_status.get_mut(&region_id) else {
+            return;
+        };
+        // `complete` returns false for a stale generation or a duplicate `request_index`, so a late or
+        // repeated notify cannot end the batch early. It only clears the fence on the last distinct
+        // reply, which is what lets `has_ddl` unblock compaction admission again.
+        if let Some(ddl) = &mut status.executing_ddl
+            && ddl.complete(generation, request_index)
+        {
+            status.executing_ddl = None;
+        }
     }
 }
 
 impl Drop for CompactionScheduler {
     fn drop(&mut self) {
-        for (region_id, status) in self.region_status.drain() {
+        for (region_id, mut status) in self.region_status.drain() {
             // We are shutting down so notify all pending tasks.
             status.on_failure(Arc::new(RegionClosedSnafu { region_id }.build()));
+            self.coordinator.forget_region(region_id);
         }
+    }
+}
+
+impl CompactionScheduler {
+    /// Reads the same published task state as engine queries.
+    #[cfg(test)]
+    pub(crate) fn inspect_tasks(
+        &self,
+        filters: &MetadataFilter,
+        node_id: Option<u64>,
+    ) -> Vec<CompactionTaskEntry> {
+        let mut entries = Vec::new();
+        for (region_id, status) in &self.region_status {
+            if !filters.matches(|name| match name {
+                compaction_task::REGION_ID => Some(ScalarValue::UInt64(Some(region_id.as_u64()))),
+                compaction_task::TABLE_ID => Some(ScalarValue::UInt32(Some(region_id.table_id()))),
+                compaction_task::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                continue;
+            }
+            let (active, pending) = CompactionState::current(&status.shared_state);
+            for task in active.into_iter().chain(pending) {
+                let entry = task.snapshot(node_id);
+                if entry.matches(filters) {
+                    entries.push(entry);
+                }
+            }
+        }
+        entries
     }
 }
 

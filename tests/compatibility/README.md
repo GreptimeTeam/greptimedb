@@ -2,7 +2,101 @@
 
 Compatibility tests verify that one GreptimeDB version can restart on state written by another version.
 
-Tests are run via `cargo sqlness compat` and reuse the sqlness-runner infrastructure.
+SQL restart tests are run via `cargo sqlness compat` and reuse the sqlness-runner infrastructure.
+
+## Wire fixtures
+
+Frozen protobuf fixtures are exercised by the Rust tests that own their context
+conversion, not by SQLness case discovery. The
+[legacy query-context fixture](wire/read_preference/README.md) checks omitted
+read-preference defaulting and unrelated metadata preservation:
+
+```shell
+cargo nextest run -p session -E 'test(test_legacy_query_context_wire_defaults_to_leader)'
+```
+
+The same legacy fixture also checks that logical ALTER requests without pinned
+table IDs retain their original behavior, and that new pinned IDs survive the
+query-context protobuf conversion:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_pinned_logical_table_ids_wire_compatibility)'
+```
+
+The ID guard requires an updated metasrv; older metasrvs ignore the new internal
+extension. Update metasrv before enabling exemplar source-schema reconciliation
+on frontends. No procedure-state or protobuf fields are added.
+
+The [native histogram Remote Read fixture](wire/native_histogram_remote_read/README.md)
+checks the sampled encoder against independent Prometheus protobuf values,
+including exact integer counts, custom bounds, and NaN payloads:
+
+```shell
+cargo nextest run -p servers -E 'test(native_histogram_remote_read_wire_fixture)'
+```
+
+The [legacy region lease fixture](wire/candidate_lease_id/README.md) checks that a
+lease without a candidate lease id decodes as such and encodes to the same bytes
+as before the field existed:
+
+```shell
+cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
+```
+
+The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
+a region request discarding pending WAL tails stays at body field 24:
+
+```shell
+cargo nextest run -p store-api -E 'test(test_discard_pending_tails_request_wire)'
+```
+
+The [region statistic fixtures](wire/region_statistic_pending_tails/README.md) check that a
+region statistic without pending tails decodes and encodes as before the flag existed:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
+```
+
+The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
+that a downgrade reply that reports `has_skip_wal_writes` as false decodes and encodes as before
+the flag existed, and that a reply with the flag decodes in the layout before it:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_has_skip_wal_writes_wire)'
+```
+
+## Region option fixtures
+
+The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
+`test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
+keeps the previous one-group behavior and encoding.
+
+## Object store WAL fixtures
+
+Frozen objects of the object store WAL are checked byte for byte by the format tests of
+`log-store`. The SQL runner cannot cover the object store WAL: it owns `wal.provider`. See the
+[fixture notes](wal/object_store/README.md).
+
+## Manifest fixtures
+
+[Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
+They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
+
+The inline sketch-index fixtures in `src/mito2/src/manifest/action.rs` cover both
+file-level and column-level descriptors and mixed builtin/sketch indexes. They run without the enterprise feature:
+
+```shell
+cargo nextest run -p mito2 -E 'test(test_sketch_index_manifest_fixture)'
+```
+
+These fixtures verify supported-reader decoding, not downgrade support for binaries
+that predate the new index types. Upgrade all manifest readers before enabling a
+writer that emits these descriptors; downgrade only to readers that recognize them.
+The OSS build does not generate sketch payloads, so SQL restart cases cannot create
+these descriptors through an OSS writer.
+
+Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
+No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
 
 ## Quick Start
 
@@ -17,7 +111,7 @@ cargo run -p sqlness-runner -- compat --from-version v0.9.5
 cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/old --to-bins-dir ./bins/new
 
 # Test a downgrade from the current build to a released binary:
-cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/current --to-version v1.1.4
+cargo run -p sqlness-runner -- compat --from-bins-dir ./bins/current --to-version v1.2.1
 
 # Run a compatibility case in standalone mode:
 cargo run -p sqlness-runner -- compat --topology standalone --test-filter "downgrade_compatibility"
@@ -146,7 +240,10 @@ wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
 PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies.
+both distributed and standalone topologies. The oldest supported target is
+v1.2.0: SSTs written since #10528 can have inverted index segments that cross
+row group boundaries, and older readers return fewer rows for indexed queries
+on them without an error.
 
 ### `setup.sql` — Setup Phase (From Version)
 

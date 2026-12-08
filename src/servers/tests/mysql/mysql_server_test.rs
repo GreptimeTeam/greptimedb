@@ -30,10 +30,13 @@ use common_runtime::Builder as RuntimeBuilder;
 use common_runtime::runtime::BuilderBuild;
 use common_time::{Timestamp, Timezone};
 use datafusion_expr::LogicalPlan;
-use datatypes::prelude::VectorRef;
+use datatypes::prelude::{ConcreteDataType, VectorRef};
 use datatypes::schema::{ColumnSchema, Schema};
 use datatypes::value::Value;
-use datatypes::vectors::{Int32Vector, TimestampMicrosecondVector, TimestampSecondVector};
+use datatypes::vectors::{
+    Int32Vector, TimeNanosecondVector, TimestampMicrosecondVector, TimestampNanosecondVector,
+    TimestampSecondVector,
+};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Row, SslOpts};
 use query::QueryEngineFactory;
@@ -276,6 +279,13 @@ async fn test_schema_validation() -> Result<()> {
     let _ = create_connection_default_db_name(server_port, false)
         .await
         .unwrap();
+    let mut connection = create_connection(server_port, None, false).await.unwrap();
+    for schema in ["information_schema", "missing"] {
+        match connection.query_drop(format!("USE {schema}")).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(1044, error.code),
+            result => panic!("expected database access denied for {schema}, got {result:?}"),
+        }
+    }
     mysql_server.shutdown().await.unwrap();
 
     // change to another username
@@ -288,6 +298,15 @@ async fn test_schema_validation() -> Result<()> {
 
     let fail = create_connection_default_db_name(server_port, false).await;
     assert!(fail.is_err());
+    let mut connection = create_connection(server_port, None, false).await.unwrap();
+    match connection.query_drop("USE public").await {
+        Err(mysql_async::Error::Server(error)) => assert_eq!(1044, error.code),
+        result => panic!("expected database access denied, got {result:?}"),
+    }
+    let database: Option<Option<String>> =
+        connection.query_first("SELECT DATABASE()").await.unwrap();
+    assert_eq!(Some(None), database);
+    connection.disconnect().await.unwrap();
     mysql_server.shutdown().await.unwrap();
 
     Ok(())
@@ -459,7 +478,7 @@ async fn test_bearer_token_auth_over_clear_password() -> Result<()> {
             assert_eq!(1, value);
             assert_eq!(1, provider.authentications.load(Ordering::Relaxed));
             assert_eq!(
-                usize::from(database.is_some()),
+                1 + usize::from(database.is_some()),
                 provider.authorizations.load(Ordering::Relaxed)
             );
             connection.disconnect().await.unwrap();
@@ -577,9 +596,23 @@ async fn test_db_name() -> Result<()> {
     mysql_server.start(listening).await.unwrap();
     let server_addr = mysql_server.bind_addr().unwrap();
 
-    // None actually uses default database name
-    let r = create_connection_default_db_name(server_addr.port(), client_tls).await;
-    let _ = r.unwrap();
+    let mut connection = create_connection(server_addr.port(), None, client_tls)
+        .await
+        .unwrap();
+    let database: Option<String> = connection
+        .query_first("SELECT DATABASE()")
+        .await
+        .unwrap()
+        .flatten();
+    assert_eq!(Some("public".to_string()), database);
+    connection.query_drop("USE public").await.unwrap();
+    let database: String = connection
+        .query_first("SELECT DATABASE()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!("public", database);
+    connection.disconnect().await.unwrap();
 
     let r = create_connection(server_addr.port(), Some("tomcat"), client_tls).await;
     assert!(r.is_err());
@@ -859,6 +892,68 @@ async fn test_mysql_timestamp_precision_slot_isolation() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_mysql_nanosecond_timestamps_use_microsecond_precision() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+        "ts",
+        datatypes::prelude::ConcreteDataType::timestamp_nanosecond_datatype(),
+        true,
+    )]));
+    let timestamps = vec![
+        Some(1_792_572_935_718_870_300),
+        Some(123_000_789),
+        Some(999_999_999),
+        Some(999),
+        Some(-1),
+        Some(0),
+        None,
+    ];
+    let batch = RecordBatch::new(
+        schema,
+        vec![Arc::new(TimestampNanosecondVector::from(timestamps)) as VectorRef],
+    )
+    .unwrap();
+    let table = MemTable::table("nanosecond_timestamps", batch);
+    let query = "SELECT ts FROM nanosecond_timestamps".to_string();
+    let (result, health_check) = query_mysql_text_protocol(table.clone(), query.clone()).await;
+    let rows = result.unwrap();
+    let expected = [
+        Some("2026-10-21 08:55:35.718870"),
+        Some("1970-01-01 00:00:00.123"),
+        Some("1970-01-01 00:00:00.999999"),
+        Some("1970-01-01 00:00:00"),
+        Some("1969-12-31 23:59:59.999999"),
+        Some("1970-01-01 00:00:00"),
+        None,
+    ];
+    assert_eq!(expected.len(), rows.len());
+    for (row, expected) in rows.iter().zip(expected) {
+        assert_eq!(
+            vec![expected.map_or(Value::Null, |s| Value::from(s.as_bytes().to_vec()))],
+            row.values
+        );
+    }
+    assert_eq!(Some(1), health_check.unwrap());
+
+    let (result, health_check) = query_mysql_binary_protocol(table, query).await;
+    let rows = result.unwrap();
+    let expected = [
+        mysql_async::Value::Date(2026, 10, 21, 8, 55, 35, 718_870),
+        mysql_async::Value::Date(1970, 1, 1, 0, 0, 0, 123_000),
+        mysql_async::Value::Date(1970, 1, 1, 0, 0, 0, 999_999),
+        mysql_async::Value::Date(1970, 1, 1, 0, 0, 0, 0),
+        mysql_async::Value::Date(1969, 12, 31, 23, 59, 59, 999_999),
+        mysql_async::Value::Date(1970, 1, 1, 0, 0, 0, 0),
+        mysql_async::Value::NULL,
+    ];
+    assert_eq!(expected.len(), rows.len());
+    for (row, expected) in rows.iter().zip(expected) {
+        assert_eq!(Some(&expected), row.as_ref(0));
+    }
+    assert_eq!(Some(1), health_check.unwrap());
+    Ok(())
+}
+
 fn timestamp_table(table_name: &str, timestamp: Option<i64>) -> (TableRef, Arc<Schema>) {
     let schema = Arc::new(Schema::new(vec![
         ColumnSchema::new(
@@ -1068,6 +1163,41 @@ async fn test_query_concurrently() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mysql_binary_protocol_time_param() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        ColumnSchema::new("t", ConcreteDataType::time_nanosecond_datatype(), true),
+        ColumnSchema::new("n", ConcreteDataType::int32_datatype(), true),
+    ]));
+    let columns: Vec<VectorRef> = vec![
+        Arc::new(TimeNanosecondVector::from_values([3_600_000_000_000])),
+        Arc::new(Int32Vector::from_slice([1])),
+    ];
+    let table = MemTable::table("times", RecordBatch::new(schema, columns).unwrap());
+    let mut server = create_mysql_server(table, MysqlOpts::default())?;
+    server
+        .start("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .unwrap();
+    let port = server.bind_addr().unwrap().port();
+    let mut connection = create_connection_default_db_name(port, false)
+        .await
+        .unwrap();
+
+    // Selects `n` because binary-protocol TIME result columns are encoded as text.
+    let stmt = connection
+        .prep("SELECT n FROM times WHERE t = ?")
+        .await
+        .unwrap();
+    let rows: Vec<Row> = connection
+        .exec(stmt, vec![mysql_async::Value::Time(false, 0, 1, 0, 0, 0)])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_query_prepared() -> Result<()> {
     common_telemetry::init_default_ut_logging();
     let TestingData {
@@ -1138,6 +1268,23 @@ async fn test_query_prepared() -> Result<()> {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1, "LIMIT 1 should return 1 row");
+    }
+
+    // Binary-protocol integer params outside the column type fail instead of wrapping.
+    for (query, value) in [
+        (
+            "SELECT int8s FROM all_datatypes WHERE int8s = ?",
+            mysql_async::Value::Int(200),
+        ),
+        (
+            "SELECT uint64s FROM all_datatypes WHERE uint64s = ?",
+            mysql_async::Value::Int(-1),
+        ),
+    ] {
+        let stmt = connection.prep(query).await.unwrap();
+        let result: std::result::Result<Vec<Row>, _> = connection.exec(stmt, vec![value]).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("out of range"), "{error}");
     }
 
     // Untyped placeholders should still be advertised in the MySQL prepare

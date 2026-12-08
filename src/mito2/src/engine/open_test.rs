@@ -31,11 +31,13 @@ use store_api::region_request::{
     RegionRequest,
 };
 use store_api::storage::{RegionId, ScanRequest};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
-use crate::compaction::compactor::{OpenCompactionRegionRequest, open_compaction_region};
+use crate::compaction::compactor::{CompactionRegionOpener, OpenCompactionRegionRequest};
 use crate::config::MitoConfig;
+use crate::engine::MitoEngine;
 use crate::engine::flush_test::MockRegionHook;
+use crate::engine::listener::{EventListener, EventListenerRef};
 use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::region::opener::{PartitionExprFetcher, PartitionExprFetcherRef};
@@ -763,6 +765,112 @@ async fn test_open_region_skip_wal_replay_with_format(flat_format: bool) {
     assert_eq!(expected, batches.pretty_print().unwrap());
 }
 
+/// Holds the first background opener after registration without blocking the worker.
+#[derive(Default)]
+struct OpenRegistrationGate {
+    registrations: AtomicUsize,
+    entered: Notify,
+    resume: Notify,
+}
+
+#[async_trait::async_trait]
+impl EventListener for OpenRegistrationGate {
+    async fn on_region_open_registered(&self, _region_id: RegionId) {
+        if self.registrations.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
+/// Releases the opener even if a regression assertion fails.
+struct OpenRegistrationGateGuard(Arc<OpenRegistrationGate>);
+
+impl Drop for OpenRegistrationGateGuard {
+    fn drop(&mut self) {
+        self.0.resume.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn test_reopen_does_not_wait_for_previous_open_task() {
+    let mut env = TestEnv::with_prefix("reopen-before-open-task-exits").await;
+    let gate = Arc::new(OpenRegistrationGate::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                num_workers: 1,
+                ..Default::default()
+            },
+            None,
+            Some(gate.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new().build();
+    let open = RegionOpenRequest {
+        engine: String::new(),
+        table_dir: create.table_dir.clone(),
+        path_type: PathType::Bare,
+        options: Default::default(),
+        skip_wal_replay: false,
+        checkpoint: None,
+        requirements: Default::default(),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let guard = OpenRegistrationGateGuard(gate.clone());
+    let first_engine = engine.clone();
+    let first_request = open.clone();
+    let first_open = tokio::spawn(async move {
+        first_engine
+            .handle_request(region_id, RegionRequest::Open(first_request))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the first opener did not receive its registration acknowledgement");
+    assert!(engine.is_region_exists(region_id));
+
+    // A later open must load the region again, not join the first opener's waiters.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert!(!engine.is_region_exists(region_id));
+        engine
+            .handle_request(region_id, RegionRequest::Open(open))
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("reopening must not wait for the previous background opener to exit");
+    assert!(engine.is_region_exists(region_id));
+    assert!(!engine.is_region_opening(region_id));
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), first_open)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_open_region_wait_for_opening_region_ok() {
     test_open_region_wait_for_opening_region_ok_with_format(false).await;
@@ -930,20 +1038,143 @@ async fn test_open_compaction_region_with_format(flat_format: bool) {
         plugins: Plugins::new(),
     };
 
-    let compaction_region = open_compaction_region(
-        &req,
-        &mito_config,
-        object_store_manager.clone(),
-        Either::Right(schema_metadata_manager),
-    )
-    .await
-    .unwrap();
+    mito_config.index.aux_path = env
+        .data_home()
+        .join("compactor-index")
+        .display()
+        .to_string();
+    let opener = CompactionRegionOpener::new(mito_config, object_store_manager)
+        .await
+        .unwrap();
+    let compaction_region = opener
+        .open(&req, Either::Right(schema_metadata_manager))
+        .await
+        .unwrap();
 
     assert_eq!(region_id, compaction_region.region_id);
+    compaction_region.stop_purger_scheduler().await.unwrap();
+}
+
+// Regression: per-job initialization used to delete another compaction's live
+// atomic-write, external-sort, and staging files under the shared aux_path.
+#[tokio::test]
+async fn test_compaction_region_opens_preserve_live_index_files() {
+    use common_time::TimeToLive;
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    use index::external_provider::ExternalTempFileProvider;
+    use store_api::storage::FileId;
+
+    use crate::sst::index::intermediate::{IntermediateLocation, TempFileProvider};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let mut requests = Vec::new();
+    for (index, path_type) in [PathType::Bare, PathType::Data].into_iter().enumerate() {
+        let region_id = RegionId::new(100 + index as u32, 0);
+        let mut create = CreateRequestBuilder::new()
+            .table_dir(&format!("data/{}/", region_id.table_id()))
+            .build();
+        create.path_type = path_type;
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: rows_schema(&create),
+                rows: build_rows(0, 3),
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+        requests.push(OpenCompactionRegionRequest {
+            region_id,
+            table_dir: create.table_dir,
+            path_type,
+            region_options: RegionOptions::default(),
+            max_parallelism: 1,
+            plugins: Plugins::new(),
+        });
+    }
+
+    let mut config = MitoConfig::default();
+    config.sanitize(env.data_home().to_str().unwrap()).unwrap();
+    let aux_path = env.data_home().join("compactor-index");
+    config.index.aux_path = aux_path.display().to_string();
+    let opener = CompactionRegionOpener::new(config, env.get_object_store_manager().unwrap())
+        .await
+        .unwrap();
+    let first = opener
+        .open(&requests[0], Either::Left(TimeToLive::default()))
+        .await
+        .unwrap();
+    let provider = TempFileProvider::new(
+        IntermediateLocation::new(&first.region_id, &FileId::random()),
+        first.access_layer.intermediate_manager().clone(),
+    );
+    let mut committed = provider.create("sort", "committed").await.unwrap();
+    committed.write_all(b"committed sort input").await.unwrap();
+    committed.close().await.unwrap();
+    let mut pending = provider.create("sort", "pending").await.unwrap();
+    pending.write_all(b"pending sort input").await.unwrap();
+    pending.flush().await.unwrap();
+    let staging_file = aux_path.join("staging/inflight.tmp");
+    tokio::fs::write(&staging_file, b"staging input")
+        .await
+        .unwrap();
+
+    let cloned_opener = opener.clone();
+    let (second, reopened) = tokio::try_join!(
+        opener.open(&requests[1], Either::Left(TimeToLive::default())),
+        cloned_opener.open(&requests[0], Either::Left(TimeToLive::default())),
+    )
+    .unwrap();
+    assert_eq!(second.access_layer.path_type(), PathType::Data);
+    assert_eq!(reopened.access_layer.path_type(), PathType::Bare);
+    let missing = OpenCompactionRegionRequest {
+        region_id: RegionId::new(999, 0),
+        table_dir: "missing/".into(),
+        ..requests[0].clone()
+    };
+    assert!(matches!(
+        opener
+            .open(&missing, Either::Left(TimeToLive::default()))
+            .await,
+        Err(error::Error::EmptyRegionDir { .. })
+    ));
+    drop(cloned_opener);
+    drop(opener);
+
+    // Open regions retain the resources even after the opener itself is dropped.
+    pending.close().await.unwrap();
+    let mut contents = Vec::new();
+    for (_, mut reader) in provider.read_all("sort").await.unwrap() {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        contents.push(bytes);
+    }
+    contents.sort();
+    assert_eq!(
+        contents,
+        vec![
+            b"committed sort input".to_vec(),
+            b"pending sort input".to_vec()
+        ]
+    );
+    assert_eq!(
+        tokio::fs::read(&staging_file).await.unwrap(),
+        b"staging input"
+    );
+    provider.cleanup().await.unwrap();
+    for region in [first, second, reopened] {
+        region.stop_purger_scheduler().await.unwrap();
+    }
 }
 
 /// Returns a dummy fetcher that returns the expr_json only once.
-fn new_dummy_fetcher(region_id: RegionId, expr_json: String) -> PartitionExprFetcherRef {
+pub(crate) fn new_dummy_fetcher(region_id: RegionId, expr_json: String) -> PartitionExprFetcherRef {
     struct DummyFetcher {
         region_id: RegionId,
         expr_json: String,
@@ -968,19 +1199,19 @@ fn new_dummy_fetcher(region_id: RegionId, expr_json: String) -> PartitionExprFet
     })
 }
 
-#[tokio::test]
-async fn test_open_backfills_partition_expr_with_fetcher() {
-    let mut env = TestEnv::with_prefix("open-backfill-fetcher").await;
-
-    // prepare plugins with dummy fetcher
-    let region_id = RegionId::new(100, 1);
+/// Creates `region_id` without a partition expression, as a table created before the manifest
+/// stored it, and reopens it on an engine whose fetcher fills the expression in and that reports
+/// to `listener`. Returns the engine, the expression and the table directory.
+pub(crate) async fn open_region_with_backfilled_partition_expr(
+    env: &mut TestEnv,
+    region_id: RegionId,
+    listener: Option<EventListenerRef>,
+) -> (MitoEngine, String, String) {
     let expr_json = r#"{\"Expr\":{\"lhs\":{\"Column\":\"a\"},\"op\":\"GtEq\",\"rhs\":{\"Value\":{\"UInt32\":10}}}}"#.to_string();
     let fetcher = new_dummy_fetcher(region_id, expr_json.clone());
     let engine = env
-        .create_engine_with(MitoConfig::default(), None, None, Some(fetcher))
+        .create_engine_with(MitoConfig::default(), None, listener, Some(fetcher))
         .await;
-
-    // create region with partition_expr=None (legacy style)
     let request = CreateRequestBuilder::new()
         .table_dir("t")
         .partition_expr_json(None)
@@ -989,11 +1220,9 @@ async fn test_open_backfills_partition_expr_with_fetcher() {
         .handle_request(region_id, RegionRequest::Create(request.clone()))
         .await
         .unwrap();
-
     let meta = engine.get_region(region_id).unwrap().metadata();
     assert!(meta.partition_expr.is_none());
 
-    // close and reopen to trigger backfill in opener
     engine
         .handle_request(
             region_id,
@@ -1016,19 +1245,46 @@ async fn test_open_backfills_partition_expr_with_fetcher() {
         )
         .await
         .unwrap();
-
-    // verify partition_expr is backfilled and persisted
     let meta = engine.get_region(region_id).unwrap().metadata();
     assert_eq!(meta.partition_expr.as_deref(), Some(expr_json.as_str()));
+    (engine, expr_json, request.table_dir)
+}
+
+#[rstest::rstest]
+#[case::from_writable(false)]
+#[case::after_empty_staging(true)]
+#[tokio::test]
+async fn test_open_backfills_partition_expr_with_fetcher(#[case] staging: bool) {
+    let mut env = TestEnv::with_prefix("open-backfill-fetcher").await;
+    let region_id = RegionId::new(100, 1);
+    let (engine, expr_json, table_dir) =
+        open_region_with_backfilled_partition_expr(&mut env, region_id, None).await;
 
     // Set leader and trigger backfill
     engine
         .set_region_role(region_id, RegionRole::Leader)
         .unwrap();
+    if staging {
+        // Ending a staging with nothing to commit also backfills.
+        engine
+            .set_region_role_state_gracefully(region_id, SettableRegionRoleState::StagingLeader)
+            .await
+            .unwrap();
+    }
     engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Leader)
         .await
         .unwrap();
+    let manifest = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(
+        manifest.metadata.partition_expr.as_deref(),
+        Some(expr_json.as_str())
+    );
 
     // reopen again to ensure no further changes and still Some
     engine
@@ -1044,7 +1300,7 @@ async fn test_open_backfills_partition_expr_with_fetcher() {
             region_id,
             RegionRequest::Open(RegionOpenRequest {
                 engine: String::new(),
-                table_dir: request.table_dir.clone(),
+                table_dir,
                 path_type: PathType::Bare,
                 options: HashMap::default(),
                 skip_wal_replay: false,
@@ -1135,4 +1391,67 @@ async fn test_region_hook_on_open() {
     assert_eq!(hook.opened_count.load(Ordering::Relaxed), 2);
     assert_eq!(hook.closed_count.load(Ordering::Relaxed), 1);
     assert_eq!(hook.dropped_count.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_reopen_region_with_compressed_manifest_cache() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            enable_write_cache: true,
+            compress_manifest: true,
+            manifest_checkpoint_distance: 1,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    for i in 0..3 {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(i * 3, (i + 1) * 3),
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+    let region = engine.get_region(region_id).unwrap();
+    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.wait_for_pending_checkpoint(),
+    )
+    .await
+    .unwrap();
+    assert!(manager.checkpointer().last_checkpoint_version() > 0);
+    drop(manager);
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let expected = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .pretty_print()
+        .unwrap();
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let actual = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .pretty_print()
+        .unwrap();
+    assert_eq!(expected, actual);
 }

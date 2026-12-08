@@ -19,36 +19,38 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common_base::range_read::RangeReader;
+use common_base::term_token::{extract_like_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
+use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
+use index::fulltext_index::Config;
 use index::fulltext_index::search::{FulltextIndexSearcher, RowId, TantivyFulltextIndexSearcher};
-use index::fulltext_index::tokenizer::{ChineseTokenizer, EnglishTokenizer, Tokenizer};
-use index::fulltext_index::{Analyzer, Config};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
+use puffin::puffin_manager::file_key::PuffinFileKey;
 use puffin::puffin_manager::{GuardWithMetadata, PuffinManager, PuffinReader};
 use snafu::ResultExt;
+use store_api::metadata::RegionMetadata;
 use store_api::region_request::PathType;
-use store_api::storage::ColumnId;
 
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::index::bloom_filter_index::{
     BloomFilterIndexCacheRef, CachedBloomFilterIndexBlobReader, Tag,
 };
-use crate::cache::index::result_cache::PredicateKey;
 use crate::error::{
     ApplyBloomFilterIndexSnafu, ApplyFulltextIndexSnafu, MetadataSnafu, PuffinBuildReaderSnafu,
     PuffinReadBlobSnafu, Result,
 };
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
-use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, FulltextTerm};
+use crate::sst::index::column::fulltext_target_options;
+use crate::sst::index::fulltext_index::applier::builder::FulltextRequest;
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::puffin_manager::{
-    PuffinManagerFactory, SstPuffinBlob, SstPuffinDir, SstPuffinReader,
+    PuffinManagerFactory, SstPuffinBlob, SstPuffinDir, SstPuffinManager, SstPuffinReader,
 };
 use crate::sst::index::{TYPE_FULLTEXT_INDEX, trigger_index_background_download};
 
@@ -146,16 +148,16 @@ impl FulltextIndexApplyMetrics {
 /// `FulltextIndexApplier` is responsible for applying fulltext index to the provided SST files
 pub struct FulltextIndexApplier {
     /// Requests to be applied.
-    requests: Arc<BTreeMap<ColumnId, FulltextRequest>>,
+    requests: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
+
+    /// Expected fulltext settings from the current schema.
+    expected_options: BTreeMap<IndexTarget, FulltextOptions>,
 
     /// The source of the index.
     index_source: IndexSource,
 
     /// Cache for bloom filter index.
     bloom_filter_index_cache: Option<BloomFilterIndexCacheRef>,
-
-    /// Predicate key. Used to identify the predicate and fetch result from cache.
-    predicate_key: PredicateKey,
 }
 
 pub type FulltextIndexApplierRef = Arc<FulltextIndexApplier>;
@@ -166,18 +168,54 @@ impl FulltextIndexApplier {
         table_dir: String,
         path_type: PathType,
         store: ObjectStore,
-        requests: BTreeMap<ColumnId, FulltextRequest>,
+        requests: BTreeMap<IndexTarget, FulltextRequest>,
         puffin_manager_factory: PuffinManagerFactory,
+        metadata: &RegionMetadata,
     ) -> Self {
+        let expected_options = requests
+            .keys()
+            .filter_map(|target| {
+                fulltext_target_options(metadata, target)
+                    .inspect_err(|err| warn!(err; "Failed to resolve expected fulltext options for {target:?}"))
+                    .ok()
+                    .flatten()
+                    .map(|options| (target.clone(), options))
+            })
+            .collect();
         let requests = Arc::new(requests);
         let index_source = IndexSource::new(table_dir, path_type, puffin_manager_factory, store);
 
         Self {
-            predicate_key: PredicateKey::new_fulltext(requests.clone()),
             requests,
+            expected_options,
             index_source,
             bloom_filter_index_cache: None,
         }
+    }
+
+    /// Keeps ordinary string columns and JSON paths with compatible saved fulltext settings.
+    /// Returns `None` when no compatible request remains for this SST.
+    pub fn compatible_requests_for_sst(
+        &self,
+        metadata: &RegionMetadata,
+    ) -> Option<Arc<BTreeMap<IndexTarget, FulltextRequest>>> {
+        if self
+            .requests
+            .keys()
+            .all(|target| self.is_target_compatible(metadata, target))
+        {
+            return Some(self.requests.clone());
+        }
+        let requests: BTreeMap<_, _> = self
+            .requests
+            .iter()
+            .filter(|(target, _)| self.is_target_compatible(metadata, target))
+            .map(|(target, request)| (target.clone(), request.clone()))
+            .collect();
+        if requests.is_empty() {
+            return None;
+        }
+        Some(Arc::new(requests))
     }
 
     /// Sets the file cache.
@@ -205,9 +243,28 @@ impl FulltextIndexApplier {
         self
     }
 
-    /// Returns the predicate key.
-    pub fn predicate_key(&self) -> &PredicateKey {
-        &self.predicate_key
+    fn is_target_compatible(&self, metadata: &RegionMetadata, target: &IndexTarget) -> bool {
+        let Some(expected) = self.expected_options.get(target) else {
+            return false;
+        };
+        if let IndexTarget::ColumnId(id) = target {
+            // Rebuilding an ordinary column's index does not update Parquet metadata.
+            // Check only its type here; index readers use the actual blob's config.
+            return metadata
+                .column_by_id(*id)
+                .is_some_and(|column| column.column_schema.data_type.is_string());
+        }
+        let Some(actual) = fulltext_target_options(metadata, target)
+            .inspect_err(|err| warn!(err; "Failed to resolve SST fulltext options for {target:?}"))
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        // JSON path hints can change backend, case sensitivity, and analyzer.
+        expected.backend == actual.backend
+            && expected.case_sensitive == actual.case_sensitive
+            && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
     }
 }
 
@@ -218,6 +275,7 @@ impl FulltextIndexApplier {
     /// # Arguments
     /// * `file_id` - The region file ID to apply predicates to
     /// * `file_size_hint` - Optional hint for file size to avoid extra metadata reads
+    /// * `requests` - Compatible requests for this SST
     /// * `metrics` - Optional mutable reference to collect metrics on demand
     #[tracing::instrument(
         skip_all,
@@ -227,13 +285,17 @@ impl FulltextIndexApplier {
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
+        requests: &BTreeMap<IndexTarget, FulltextRequest>,
         mut metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<Option<BTreeSet<RowId>>> {
         let apply_start = Instant::now();
 
         let mut row_ids: Option<BTreeSet<RowId>> = None;
-        for (column_id, request) in self.requests.iter() {
-            if request.queries.is_empty() && request.terms.is_empty() {
+        for (target, request) in requests.iter() {
+            // Tantivy tokens don't follow `matches_term` boundaries, e.g. `SimpleTokenizer`
+            // keeps "错误error日志" as one token, so terms and patterns are left to the
+            // bloom backend.
+            if request.queries.is_empty() {
                 continue;
             }
 
@@ -241,7 +303,7 @@ impl FulltextIndexApplier {
                 .apply_fine_one_column(
                     file_size_hint,
                     file_id,
-                    *column_id,
+                    target,
                     request,
                     metrics.as_deref_mut(),
                 )
@@ -280,14 +342,12 @@ impl FulltextIndexApplier {
         &self,
         file_size_hint: Option<u64>,
         file_id: RegionIndexId,
-        column_id: ColumnId,
+        target: &IndexTarget,
         request: &FulltextRequest,
         metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<Option<BTreeSet<RowId>>> {
-        let blob_key = format!(
-            "{INDEX_BLOB_TYPE_TANTIVY}-{}",
-            IndexTarget::ColumnId(column_id)
-        );
+        let target_key = target.encode();
+        let blob_key = format!("{INDEX_BLOB_TYPE_TANTIVY}-{target_key}");
         let dir = self
             .index_source
             .dir(file_id, &blob_key, file_size_hint, metrics)
@@ -307,7 +367,6 @@ impl FulltextIndexApplier {
             TantivyFulltextIndexSearcher::new(path, config).context(ApplyFulltextIndexSnafu)?;
         let mut row_ids: Option<BTreeSet<RowId>> = None;
 
-        // 1. Apply queries
         for query in &request.queries {
             let result = searcher
                 .search(&query.0)
@@ -327,21 +386,6 @@ impl FulltextIndexApplier {
             }
         }
 
-        // 2. Apply terms
-        let query = request.terms_as_query(config.case_sensitive);
-        if !query.0.is_empty() {
-            let result = searcher
-                .search(&query.0)
-                .await
-                .context(ApplyFulltextIndexSnafu)?;
-
-            if let Some(ids) = row_ids.as_mut() {
-                ids.retain(|id| result.contains(id));
-            } else {
-                row_ids = Some(result);
-            }
-        }
-
         Ok(row_ids)
     }
 }
@@ -357,6 +401,7 @@ impl FulltextIndexApplier {
     /// * `file_id` - The region file ID to apply predicates to
     /// * `file_size_hint` - Optional hint for file size to avoid extra metadata reads
     /// * `row_groups` - Iterator of row group lengths and whether to search in the row group
+    /// * `requests` - Compatible requests for this SST
     /// * `metrics` - Optional mutable reference to collect metrics on demand
     #[allow(clippy::type_complexity)]
     #[tracing::instrument(
@@ -368,6 +413,7 @@ impl FulltextIndexApplier {
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
         row_groups: impl Iterator<Item = (usize, bool)>,
+        requests: &BTreeMap<IndexTarget, FulltextRequest>,
         mut metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<Option<Vec<(usize, Vec<Range<usize>>)>>> {
         let apply_start = Instant::now();
@@ -375,9 +421,8 @@ impl FulltextIndexApplier {
         let (input, mut output) = Self::init_coarse_output(row_groups);
         let mut applied = false;
 
-        for (column_id, request) in self.requests.iter() {
-            if request.terms.is_empty() {
-                // only apply terms
+        for (target, request) in requests.iter() {
+            if request.terms.is_empty() && request.likes.is_empty() {
                 continue;
             }
 
@@ -385,8 +430,8 @@ impl FulltextIndexApplier {
                 .apply_coarse_one_column(
                     file_id,
                     file_size_hint,
-                    *column_id,
-                    &request.terms,
+                    target,
+                    request,
                     &mut output,
                     metrics.as_deref_mut(),
                 )
@@ -416,16 +461,14 @@ impl FulltextIndexApplier {
         &self,
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
-        column_id: ColumnId,
-        terms: &[FulltextTerm],
+        target: &IndexTarget,
+        request: &FulltextRequest,
         output: &mut [(usize, Vec<Range<usize>>)],
         mut metrics: Option<&mut FulltextIndexApplyMetrics>,
     ) -> Result<bool> {
-        let blob_key = format!(
-            "{INDEX_BLOB_TYPE_BLOOM}-{}",
-            IndexTarget::ColumnId(column_id)
-        );
-        let Some(reader) = self
+        let target_key = target.encode();
+        let blob_key = format!("{INDEX_BLOB_TYPE_BLOOM}-{target_key}");
+        let Some((file_key, reader)) = self
             .index_source
             .blob(file_id, &blob_key, file_size_hint, metrics.as_deref_mut())
             .await?
@@ -435,7 +478,7 @@ impl FulltextIndexApplier {
         let config =
             Config::from_blob_metadata(reader.metadata()).context(ApplyFulltextIndexSnafu)?;
 
-        let predicates = Self::terms_to_predicates(terms, &config);
+        let predicates = Self::request_to_predicates(request, &config);
         if predicates.is_empty() {
             return Ok(false);
         }
@@ -448,9 +491,8 @@ impl FulltextIndexApplier {
                 .context(MetadataSnafu)?
                 .content_length;
             let reader = CachedBloomFilterIndexBlobReader::new(
-                file_id.file_id(),
-                file_id.version,
-                column_id,
+                file_key,
+                target.clone(),
                 Tag::Fulltext,
                 blob_size,
                 BloomFilterReaderImpl::new(range_reader),
@@ -524,46 +566,43 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Converts terms to predicates.
-    ///
-    /// Split terms by non-alphanumeric characters and convert them to lowercase if case-insensitive.
-    /// Multiple terms are combined with AND semantics.
-    fn terms_to_predicates(terms: &[FulltextTerm], config: &Config) -> Vec<InListPredicate> {
-        let mut probes = HashSet::new();
-        for term in terms {
-            if config.case_sensitive && term.col_lowered {
-                // lowercased terms are not indexed
-                continue;
+    /// Converts terms and `LIKE` patterns to predicates, one per token that a matching
+    /// row must contain. Multiple predicates are combined with AND semantics.
+    fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
+        // Probes of a lowercased column come from lowercased text and are indexed as is;
+        // a case-sensitive index has no tokens of the lowercased text.
+        let probes = |col_lowered: bool, probes: Vec<String>| -> Vec<Vec<u8>> {
+            match (col_lowered, config.case_sensitive) {
+                (true, true) => vec![],
+                (false, false) => probes
+                    .iter()
+                    .map(|p| p.to_lowercase().into_bytes())
+                    .collect(),
+                _ => probes.into_iter().map(String::into_bytes).collect(),
             }
-            probes.extend(Self::term_to_probes(&term.term, config));
-        }
+        };
+        let term_probes = request
+            .terms
+            .iter()
+            .flat_map(|term| probes(term.col_lowered, extract_term_probes(&term.term)));
+        let like_probes = request
+            .likes
+            .iter()
+            .flat_map(|like| probes(like.col_lowered, extract_like_probes(&like.pattern)));
 
-        probes
+        term_probes
+            .chain(like_probes)
+            .collect::<HashSet<_>>()
             .into_iter()
             .map(|p| InListPredicate {
                 list: iter::once(p).collect(),
             })
             .collect::<Vec<_>>()
     }
-
-    fn term_to_probes<'a>(term: &'a str, config: &'a Config) -> impl Iterator<Item = Vec<u8>> + 'a {
-        let tokens = match config.analyzer {
-            Analyzer::English => EnglishTokenizer {}.tokenize(term),
-            Analyzer::Chinese => ChineseTokenizer {}.tokenize(term),
-        };
-
-        tokens.into_iter().map(|t| {
-            if !config.case_sensitive {
-                t.to_lowercase()
-            } else {
-                t.to_string()
-            }
-            .into_bytes()
-        })
-    }
 }
 
 /// The source of the index.
+#[derive(Clone)]
 struct IndexSource {
     table_dir: String,
 
@@ -572,6 +611,10 @@ struct IndexSource {
 
     /// The puffin manager factory.
     puffin_manager_factory: PuffinManagerFactory,
+
+    /// Managers keep backend identity resolution out of per-blob reads.
+    remote_puffin_manager: SstPuffinManager,
+    cached_puffin_manager: Option<SstPuffinManager>,
 
     /// Store responsible for accessing remote index files.
     remote_store: ObjectStore,
@@ -590,10 +633,16 @@ impl IndexSource {
         puffin_manager_factory: PuffinManagerFactory,
         remote_store: ObjectStore,
     ) -> Self {
+        let remote_puffin_manager = puffin_manager_factory.build(
+            remote_store.clone(),
+            RegionFilePathFactory::new(table_dir.clone(), path_type),
+        );
         Self {
             table_dir,
             path_type,
             puffin_manager_factory,
+            remote_puffin_manager,
+            cached_puffin_manager: None,
             remote_store,
             file_cache: None,
             puffin_metadata_cache: None,
@@ -601,6 +650,13 @@ impl IndexSource {
     }
 
     fn set_file_cache(&mut self, file_cache: Option<FileCacheRef>) {
+        self.cached_puffin_manager = file_cache.as_ref().map(|cache| {
+            self.puffin_manager_factory.build_cached(
+                &self.remote_puffin_manager,
+                cache.local_store(),
+                WriteCachePathProvider::new(cache.clone()),
+            )
+        });
         self.file_cache = file_cache;
     }
 
@@ -617,7 +673,12 @@ impl IndexSource {
         key: &str,
         file_size_hint: Option<u64>,
         metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<GuardWithMetadata<SstPuffinBlob>>> {
+    ) -> Result<
+        Option<(
+            PuffinFileKey<RegionIndexId>,
+            GuardWithMetadata<SstPuffinBlob>,
+        )>,
+    > {
         let (reader, fallbacked) = self.ensure_reader(file_id, file_size_hint).await?;
 
         // Track cache miss if fallbacked to remote
@@ -627,7 +688,7 @@ impl IndexSource {
 
         let res = reader.blob(key).await;
         match res {
-            Ok(blob) => Ok(Some(blob)),
+            Ok(blob) => Ok(Some((reader.file_key(), blob))),
             Err(err) if err.is_blob_not_found() => Ok(None),
             Err(err) => {
                 if fallbacked {
@@ -637,7 +698,7 @@ impl IndexSource {
                     let reader = self.build_remote(file_id, file_size_hint).await?;
                     let res = reader.blob(key).await;
                     match res {
-                        Ok(blob) => Ok(Some(blob)),
+                        Ok(blob) => Ok(Some((reader.file_key(), blob))),
                         Err(err) if err.is_blob_not_found() => Ok(None),
                         Err(err) => Err(err).context(PuffinReadBlobSnafu),
                     }
@@ -716,7 +777,9 @@ impl IndexSource {
         file_id: RegionIndexId,
         file_size_hint: Option<u64>,
     ) -> Result<Option<SstPuffinReader>> {
-        let Some(file_cache) = &self.file_cache else {
+        let (Some(file_cache), Some(puffin_manager)) =
+            (&self.file_cache, &self.cached_puffin_manager)
+        else {
             return Ok(None);
         };
 
@@ -729,12 +792,8 @@ impl IndexSource {
             return Ok(None);
         };
 
-        let puffin_manager = self
-            .puffin_manager_factory
-            .build(
-                file_cache.local_store(),
-                WriteCachePathProvider::new(file_cache.clone()),
-            )
+        let puffin_manager = puffin_manager
+            .clone()
             .with_puffin_metadata_cache(self.puffin_metadata_cache.clone());
         let reader = puffin_manager
             .reader(&file_id)
@@ -761,8 +820,8 @@ impl IndexSource {
         );
 
         let puffin_manager = self
-            .puffin_manager_factory
-            .build(self.remote_store.clone(), path_factory)
+            .remote_puffin_manager
+            .clone()
             .with_puffin_metadata_cache(self.puffin_metadata_cache.clone());
 
         let reader = puffin_manager
@@ -772,5 +831,465 @@ impl IndexSource {
             .with_file_size_hint(file_size_hint);
 
         Ok(reader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::v1::SemanticType;
+    use common_function::scalars::matches_term::MatchesTermFinder;
+    use datatypes::arrow::array::{Scalar, StringArray};
+    use datatypes::arrow::compute::kernels::comparison::like;
+    use datatypes::data_type::ConcreteDataType;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::{JsonSettings, JsonTypeHint};
+    use datatypes::schema::{ColumnSchema, FulltextAnalyzer};
+    use index::fulltext_index::Analyzer;
+    use index::fulltext_index::tokenizer::{self, ScriptTokenizer};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::storage::RegionId;
+
+    use super::*;
+    use crate::cache::index::result_cache::PredicateKey;
+    use crate::sst::index::fulltext_index::applier::builder::{FulltextLike, FulltextTerm};
+
+    #[test]
+    fn test_json_fulltext_sst_compatibility() {
+        let (_dir, factory) = PuffinManagerFactory::new_for_test_block("json_fulltext_plan");
+        let ordinary = IndexTarget::ColumnId(1);
+        let path = IndexTarget::new_json_path(3, vec!["message".into()]).unwrap();
+        let other = IndexTarget::new_json_path(3, vec!["other".into()]).unwrap();
+        let missing = IndexTarget::new_json_path(3, vec!["missing".into()]).unwrap();
+        for backend in [FulltextBackend::Bloom, FulltextBackend::Tantivy] {
+            let options = FulltextOptions {
+                enable: true,
+                backend: backend.clone(),
+                ..Default::default()
+            };
+            let metadata = json_metadata(Some(options.clone()));
+            let requests = BTreeMap::from([
+                (ordinary.clone(), FulltextRequest::default()),
+                (path.clone(), FulltextRequest::default()),
+                (other.clone(), FulltextRequest::default()),
+            ]);
+            let applier = FulltextIndexApplier::new(
+                "test".into(),
+                PathType::Bare,
+                object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+                requests,
+                factory.clone(),
+                &metadata,
+            );
+            let unchanged = applier.compatible_requests_for_sst(&metadata).unwrap();
+            assert!(Arc::ptr_eq(&unchanged, &applier.requests));
+            for name in [
+                "granularity",
+                "false_positive_rate",
+                "analyzer",
+                "case_sensitive",
+                "backend",
+                "disabled",
+                "missing",
+            ] {
+                let mut changed = options.clone();
+                match name {
+                    "granularity" => changed.granularity += 1,
+                    "false_positive_rate" => changed.false_positive_rate_in_10000 += 1,
+                    "analyzer" => changed.analyzer = FulltextAnalyzer::Chinese,
+                    "case_sensitive" => changed.case_sensitive = true,
+                    "backend" => {
+                        changed.backend = if backend == FulltextBackend::Bloom {
+                            FulltextBackend::Tantivy
+                        } else {
+                            FulltextBackend::Bloom
+                        };
+                    }
+                    "disabled" => changed.enable = false,
+                    "missing" => {}
+                    _ => unreachable!(),
+                }
+                let compatible = matches!(name, "granularity" | "false_positive_rate")
+                    || (name == "analyzer" && backend == FulltextBackend::Bloom);
+                let sst = json_metadata((name != "missing").then_some(changed));
+                let requests = applier.compatible_requests_for_sst(&sst).unwrap();
+                assert!(requests.contains_key(&ordinary));
+                assert!(requests.contains_key(&other));
+                assert_eq!(
+                    requests.contains_key(&path),
+                    compatible,
+                    "{backend:?}, {name}"
+                );
+                assert_eq!(Arc::ptr_eq(&requests, &applier.requests), compatible);
+                assert_eq!(
+                    PredicateKey::new_fulltext(requests)
+                        == PredicateKey::new_fulltext(applier.requests.clone()),
+                    compatible,
+                );
+            }
+            // An unresolved query-side target must not become compatible merely
+            // because the expected options map has no entry for it.
+            let applier = FulltextIndexApplier::new(
+                "test".into(),
+                PathType::Bare,
+                object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+                BTreeMap::from([(missing.clone(), FulltextRequest::default())]),
+                factory.clone(),
+                &metadata,
+            );
+            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+            // Missing current options are also fail-closed even if the SST has them.
+            let applier = FulltextIndexApplier::new(
+                "test".into(),
+                PathType::Bare,
+                object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+                BTreeMap::from([(path.clone(), FulltextRequest::default())]),
+                factory.clone(),
+                &json_metadata(None),
+            );
+            assert!(applier.compatible_requests_for_sst(&metadata).is_none());
+        }
+    }
+
+    #[test]
+    fn test_ordinary_fulltext_sst_compatibility() {
+        let (_dir, factory) = PuffinManagerFactory::new_for_test_block("ordinary_fulltext_plan");
+        let metadata = mock_metadata_with_fulltext(FulltextBackend::Bloom);
+        let applier = FulltextIndexApplier::new(
+            "test".into(),
+            PathType::Bare,
+            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+            BTreeMap::from([(IndexTarget::ColumnId(1), FulltextRequest::default())]),
+            factory,
+            &metadata,
+        );
+        assert!(applier.compatible_requests_for_sst(&metadata).is_some());
+        assert!(
+            applier
+                .compatible_requests_for_sst(&mock_metadata_with_fulltext(FulltextBackend::Tantivy))
+                .is_some()
+        );
+        let mut non_string = metadata.clone();
+        non_string.column_metadatas[0].column_schema.data_type = ConcreteDataType::int64_datatype();
+        assert!(applier.compatible_requests_for_sst(&non_string).is_none());
+        assert!(
+            applier
+                .compatible_requests_for_sst(&mock_metadata_without_fulltext())
+                .is_some()
+        );
+        let mut disabled = metadata.clone();
+        disabled.column_metadatas[0]
+            .column_schema
+            .set_fulltext_options(&FulltextOptions {
+                enable: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(applier.compatible_requests_for_sst(&disabled).is_some());
+    }
+
+    /// A `matches_term` or `LIKE` predicate on `col`, or on `lower(col)` when `lowered`.
+    enum Predicate<'a> {
+        Term(&'a str),
+        Like(&'a str),
+        LowerTerm(&'a str),
+        LowerLike(&'a str),
+    }
+
+    impl Predicate<'_> {
+        fn eval(&self, text: &str) -> bool {
+            let like_matches = |text: &str, pattern: &str| {
+                like(
+                    &StringArray::from(vec![text]),
+                    &Scalar::new(StringArray::from(vec![pattern])),
+                )
+                .unwrap()
+                .value(0)
+            };
+            match self {
+                Predicate::Term(term) => MatchesTermFinder::new(term).find(text),
+                Predicate::Like(pattern) => like_matches(text, pattern),
+                Predicate::LowerTerm(term) => {
+                    MatchesTermFinder::new(term).find(&text.to_lowercase())
+                }
+                Predicate::LowerLike(pattern) => like_matches(&text.to_lowercase(), pattern),
+            }
+        }
+
+        fn request(&self) -> FulltextRequest {
+            let mut request = FulltextRequest::default();
+            let (term, like, col_lowered) = match *self {
+                Predicate::Term(term) => (Some(term), None, false),
+                Predicate::Like(pattern) => (None, Some(pattern), false),
+                Predicate::LowerTerm(term) => (Some(term), None, true),
+                Predicate::LowerLike(pattern) => (None, Some(pattern), true),
+            };
+            request.terms.extend(term.map(|term| FulltextTerm {
+                col_lowered,
+                term: term.to_string(),
+            }));
+            request.likes.extend(like.map(|pattern| FulltextLike {
+                col_lowered,
+                pattern: pattern.to_string(),
+            }));
+            request
+        }
+
+        /// Asserts that every probe is among `text`'s indexed tokens, i.e. the bloom
+        /// filter keeps the row, and returns the number of probes.
+        fn assert_probes_indexed(&self, text: &str) -> usize {
+            let mut num_probes = 0;
+            for case_sensitive in [true, false] {
+                let config = Config {
+                    analyzer: Analyzer::English,
+                    case_sensitive,
+                };
+                let tokens = tokenizer::Analyzer::new(Box::new(ScriptTokenizer), case_sensitive)
+                    .analyze_text(text)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<HashSet<_>>();
+                let predicates =
+                    FulltextIndexApplier::request_to_predicates(&self.request(), &config);
+                for predicate in &predicates {
+                    assert!(
+                        predicate.list.iter().any(|probe| tokens.contains(probe)),
+                        "probe {:?} not indexed, text: {text:?}, case_sensitive: {case_sensitive}",
+                        predicate
+                            .list
+                            .iter()
+                            .map(|p| String::from_utf8_lossy(p))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                num_probes = predicates.len();
+            }
+            num_probes
+        }
+    }
+
+    #[test]
+    fn test_probes_keep_matching_rows() {
+        // (text, predicate, whether the predicate yields probes)
+        let cases = [
+            ("hello_world", Predicate::Term("world"), true),
+            ("trace_id=abc", Predicate::Term("id"), true),
+            ("错误error日志", Predicate::Term("error"), true),
+            (
+                "登录手机号18888888888的动态key",
+                Predicate::Term("手机号"),
+                true,
+            ),
+            (
+                "登录手机号18888888888的动态key",
+                Predicate::Term("机号"),
+                true,
+            ),
+            (
+                "登录手机号18888888888的动态key",
+                Predicate::Term("18888888888"),
+                true,
+            ),
+            // The ASCII edge of a Han term may continue in the text.
+            (
+                "登录手机号18888888888的动态key",
+                Predicate::Term("机号1888"),
+                true,
+            ),
+            ("中国农业银行", Predicate::Term("农业"), true),
+            ("中国农业银行", Predicate::Term("农"), false),
+            ("连接timeout.5次", Predicate::Term("timeout"), true),
+            ("用户user-123登录", Predicate::Term("user"), true),
+            (
+                "CRITICAL error: disk",
+                Predicate::Term("CRITICAL error"),
+                true,
+            ),
+            ("café>", Predicate::Term("café"), true),
+            (
+                "connection timeout after 5s",
+                Predicate::Like("%timeout%"),
+                false,
+            ),
+            (
+                "connection timeout after 5s",
+                Predicate::Like("% timeout %"),
+                true,
+            ),
+            (
+                "connection timeout after 5s",
+                Predicate::Like("connection%"),
+                false,
+            ),
+            (
+                "connection timeout after 5s",
+                Predicate::Like("connection %"),
+                true,
+            ),
+            (
+                "connection timeout after 5s",
+                Predicate::Like("%after 5s"),
+                true,
+            ),
+            ("trace_id=abc", Predicate::Like(r"trace\_id=%"), true),
+            ("trace_id=abc", Predicate::Like("trace_id=%"), false),
+            ("100% done", Predicate::Like(r"100\% done"), true),
+            ("错误error日志", Predicate::Like("%错误error日%"), true),
+            ("错误error日志", Predicate::Like("%r日志"), true),
+        ];
+        let lowered_cases = [
+            (
+                "Connection TIMEOUT after 5s",
+                Predicate::LowerTerm("timeout"),
+                true,
+            ),
+            (
+                "Connection TIMEOUT after 5s",
+                Predicate::LowerLike("% timeout %"),
+                true,
+            ),
+            // Lowercasing changes the class of U+212A KELVIN SIGN, splits U+0130 into
+            // two characters, and lowercases `Σ` depending on what follows it.
+            ("a\u{212A}b", Predicate::LowerTerm("akb"), true),
+            ("\u{130}stanbul", Predicate::LowerTerm("stanbul"), true),
+            ("ΟΔΟΣ.x", Predicate::LowerTerm("οδοσ"), true),
+        ];
+        for (text, predicate, has_probes) in cases.into_iter().chain(lowered_cases) {
+            assert!(predicate.eval(text), "case doesn't match: {text:?}");
+            assert_eq!(
+                predicate.assert_probes_indexed(text) > 0,
+                has_probes,
+                "text: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_probes_keep_matching_rows_random() {
+        // Word characters of every class, separators, LIKE metacharacters, and
+        // characters whose lowercase changes length or class.
+        const ALPHABET: &[char] = &[
+            'a', 'b', 'A', '1', '_', '-', ' ', '.', '%', '\\', '错', '误', 'é', 'Д', '\u{212A}',
+            '\u{130}', 'Σ',
+        ];
+        let mut rng = StdRng::seed_from_u64(42);
+        let random_char = |rng: &mut StdRng| ALPHABET[rng.random_range(0..ALPHABET.len())];
+
+        for _ in 0..20000 {
+            let text = (0..rng.random_range(0..12))
+                .map(|_| random_char(&mut rng))
+                .collect::<String>();
+            let chars = text.chars().collect::<Vec<_>>();
+            let start = rng.random_range(0..=chars.len());
+            let end = rng.random_range(start..=chars.len());
+
+            let term = chars[start..end].iter().collect::<String>();
+            let lowered = term.to_lowercase();
+            for predicate in [Predicate::Term(&term), Predicate::LowerTerm(&lowered)] {
+                if predicate.eval(&text) {
+                    predicate.assert_probes_indexed(&text);
+                }
+            }
+
+            let mut pattern = String::new();
+            if start > 0 && rng.random_bool(0.5) {
+                pattern.push('%');
+            }
+            for &c in &chars[start..end] {
+                match rng.random_range(0..10) {
+                    0 => pattern.push('%'),
+                    1 => pattern.push('_'),
+                    _ if matches!(c, '%' | '_' | '\\') => {
+                        pattern.push('\\');
+                        pattern.push(c);
+                    }
+                    _ => pattern.push(c),
+                }
+            }
+            if end < chars.len() && rng.random_bool(0.5) {
+                pattern.push('%');
+            }
+            let lowered = pattern.to_lowercase();
+            for predicate in [Predicate::Like(&pattern), Predicate::LowerLike(&lowered)] {
+                if predicate.eval(&text) {
+                    predicate.assert_probes_indexed(&text);
+                }
+            }
+        }
+    }
+    pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
+        let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(
+            FulltextBackend::Bloom,
+        ));
+        let mut column =
+            ColumnSchema::new("attrs", ConcreteDataType::json2(Default::default()), true);
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::try_new(
+                vec![
+                    JsonTypeHint {
+                        path: vec!["message".into()],
+                        data_type: ConcreteDataType::string_datatype(),
+                        inverted_index: false,
+                        skipping_index: None,
+                        fulltext_index: options,
+                    },
+                    JsonTypeHint {
+                        path: vec!["other".into()],
+                        data_type: ConcreteDataType::string_datatype(),
+                        inverted_index: false,
+                        skipping_index: None,
+                        fulltext_index: Some(FulltextOptions {
+                            enable: true,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+                Some(0),
+            )
+            .unwrap(),
+        ))));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: column,
+            semantic_type: SemanticType::Field,
+            column_id: 3,
+        });
+        builder.build().unwrap()
+    }
+
+    pub(crate) fn mock_metadata_without_fulltext() -> RegionMetadata {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("text", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            });
+
+        builder.build().unwrap()
+    }
+
+    pub(crate) fn mock_metadata_with_fulltext(backend: FulltextBackend) -> RegionMetadata {
+        let mut metadata = mock_metadata_without_fulltext();
+        metadata.column_metadatas[0]
+            .column_schema
+            .set_fulltext_options(&FulltextOptions {
+                enable: true,
+                backend,
+                ..Default::default()
+            })
+            .unwrap();
+        RegionMetadataBuilder::from_existing(metadata)
+            .build()
+            .unwrap()
     }
 }

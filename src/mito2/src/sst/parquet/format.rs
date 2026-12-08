@@ -855,8 +855,11 @@ pub(crate) fn parquet_row_group_time_range(
         }
     };
 
-    debug_assert!(min >= file_meta.time_range.0.value() && min <= file_meta.time_range.1.value());
-    debug_assert!(max >= file_meta.time_range.0.value() && max <= file_meta.time_range.1.value());
+    // The cached footer may have come from an offline replacement whose
+    // current statistics do not fit the old manifest bounds.
+    if min > max || min < file_meta.time_range.0.value() || max > file_meta.time_range.1.value() {
+        return None;
+    }
     let unit = file_meta.time_range.0.unit();
 
     Some((Timestamp::new(min, unit), Timestamp::new(max, unit)))
@@ -1651,8 +1654,10 @@ mod tests {
         tag1: String,
     }
 
-    #[test]
-    fn test_flat_read_format_convert_format_with_dense_encoding() {
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_flat_read_format_convert_format_with_dense_encoding(#[case] skip_auto_convert: bool) {
         let metadata = build_test_region_metadata();
 
         let column_ids: Vec<_> = metadata
@@ -1665,7 +1670,7 @@ mod tests {
             ReadColumns::new(column_ids),
             Some(build_test_arrow_schema()),
             "test",
-            false,
+            skip_auto_convert,
         )
         .unwrap();
 

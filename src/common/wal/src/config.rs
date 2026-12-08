@@ -38,6 +38,10 @@ pub enum MetasrvWalConfig {
     #[default]
     RaftEngine,
     Kafka(MetasrvKafkaConfig),
+    /// Distributed object store WAL; metasrv only uses the public prefix.
+    #[cfg(feature = "enterprise")]
+    #[serde(rename = "experimental_object_store")]
+    ObjectStore(ObjectStoreWalConfig),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -87,6 +91,9 @@ impl TryFrom<DatanodeWalConfig> for MetasrvWalConfig {
                 provider: "noop".to_string(),
             }
             .fail(),
+            #[cfg(feature = "enterprise")]
+            DatanodeWalConfig::ObjectStore(config) => Ok(Self::ObjectStore(config)),
+            #[cfg(not(feature = "enterprise"))]
             DatanodeWalConfig::ObjectStore(_) => UnsupportedWalProviderSnafu {
                 provider: "experimental_object_store".to_string(),
             }
@@ -100,6 +107,8 @@ impl MetasrvWalConfig {
     pub fn enable_active_wal_pruning(&self) -> bool {
         match self {
             MetasrvWalConfig::RaftEngine => false,
+            #[cfg(feature = "enterprise")]
+            MetasrvWalConfig::ObjectStore(_) => false,
             MetasrvWalConfig::Kafka(config) => config.auto_prune_interval > Duration::ZERO,
         }
     }
@@ -108,6 +117,8 @@ impl MetasrvWalConfig {
     pub fn remote_wal_options(&self) -> Option<&MetasrvKafkaConfig> {
         match self {
             MetasrvWalConfig::RaftEngine => None,
+            #[cfg(feature = "enterprise")]
+            MetasrvWalConfig::ObjectStore(_) => None,
             MetasrvWalConfig::Kafka(config) => Some(config),
         }
     }
@@ -117,6 +128,8 @@ impl From<MetasrvWalConfig> for DatanodeWalConfig {
     fn from(config: MetasrvWalConfig) -> Self {
         match config {
             MetasrvWalConfig::RaftEngine => Self::RaftEngine(RaftEngineConfig::default()),
+            #[cfg(feature = "enterprise")]
+            MetasrvWalConfig::ObjectStore(config) => Self::ObjectStore(config),
             MetasrvWalConfig::Kafka(config) => Self::Kafka(DatanodeKafkaConfig {
                 connection: config.connection,
                 kafka_topic: config.kafka_topic,
@@ -140,6 +153,33 @@ mod tests {
     use crate::TopicSelectorType;
     use crate::config::object_store::{AckMode, CorruptedSegmentAction};
     use crate::config::{DatanodeKafkaConfig, MetasrvKafkaConfig};
+
+    #[test]
+    fn test_metasrv_object_store_feature_gate() {
+        let input = r#"provider = "experimental_object_store"
+prefix = "cluster/wal"
+storage_provider = "s3"
+max_batch_bytes = "4MB"
+"#;
+        #[cfg(not(feature = "enterprise"))]
+        assert!(toml::from_str::<MetasrvWalConfig>(input).is_err());
+        #[cfg(feature = "enterprise")]
+        {
+            let config: MetasrvWalConfig = toml::from_str(input).unwrap();
+            let datanode: DatanodeWalConfig = toml::from_str(input).unwrap();
+            assert_eq!(
+                MetasrvWalConfig::try_from(datanode.clone()).unwrap(),
+                config
+            );
+            assert_eq!(DatanodeWalConfig::from(config.clone()), datanode);
+            assert!(!config.enable_active_wal_pruning());
+            assert!(config.remote_wal_options().is_none());
+            assert_eq!(
+                toml::from_str::<MetasrvWalConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+                config
+            );
+        }
+    }
 
     #[test]
     fn test_toml_raft_engine() {
@@ -298,6 +338,8 @@ mod tests {
         assert_eq!(config.max_unpersisted_bytes, ReadableSize::mb(64));
         assert_eq!(config.max_unpersisted_age, Duration::from_secs(8));
         assert_eq!(config.on_corrupted_segment, CorruptedSegmentAction::Skip);
+        assert!(!config.accept_missing_history);
+        #[cfg(not(feature = "enterprise"))]
         assert!(matches!(
             MetasrvWalConfig::try_from(datanode_wal_config).unwrap_err(),
             Error::UnsupportedWalProvider { .. }
@@ -313,6 +355,7 @@ mod tests {
             max_unpersisted_bytes = "32MB"
             max_unpersisted_age = "4s"
             on_corrupted_segment = "fail"
+            accept_missing_history = true
         "#;
         let datanode_wal_config: DatanodeWalConfig = toml::from_str(toml_str).unwrap();
         let expected = ObjectStoreWalConfig {
@@ -324,6 +367,7 @@ mod tests {
             max_unpersisted_bytes: ReadableSize::mb(32),
             max_unpersisted_age: Duration::from_secs(4),
             on_corrupted_segment: CorruptedSegmentAction::Fail,
+            accept_missing_history: true,
         };
         assert_eq!(
             datanode_wal_config,
@@ -334,6 +378,7 @@ mod tests {
         assert_eq!(table["ack_mode"].as_str(), Some("enqueued"));
         assert_eq!(table["max_unpersisted_bytes"].as_str(), Some("32MiB"));
         assert_eq!(table["max_unpersisted_age"].as_str(), Some("4s"));
+        assert_eq!(table["accept_missing_history"].as_bool(), Some(true));
         assert_eq!(
             datanode_wal_config,
             toml::from_str::<DatanodeWalConfig>(&serialized).unwrap()
@@ -344,6 +389,49 @@ mod tests {
             provider = "object_store"
         "#;
         assert!(toml::from_str::<DatanodeWalConfig>(toml_str).is_err());
+    }
+
+    #[test]
+    fn test_removed_datanode_wal_index_config() {
+        let expected = DatanodeWalConfig::Kafka(DatanodeKafkaConfig::default());
+        for create_index in [false, true] {
+            let config = format!(
+                r#"
+                provider = "kafka"
+                create_index = {create_index}
+                dump_index_interval = "10s"
+                "#
+            );
+            let parsed: DatanodeWalConfig = toml::from_str(&config).unwrap();
+            assert_eq!(parsed, expected);
+            let serialized = toml::to_string(&parsed).unwrap();
+            let table: toml::Table = toml::from_str(&serialized).unwrap();
+            assert!(!table.contains_key("create_index"));
+            assert!(!table.contains_key("dump_index_interval"));
+            assert_eq!(
+                toml::from_str::<DatanodeWalConfig>(&serialized).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_kafka_password_serialization() {
+        for kind in ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"] {
+            let input = format!("type = '{kind}'\nusername = 'alice'\npassword = 'kafka-secret'");
+            let config: KafkaClientSaslConfig = toml::from_str(&input).unwrap();
+            match &config {
+                KafkaClientSaslConfig::Plain { password, .. }
+                | KafkaClientSaslConfig::ScramSha256 { password, .. }
+                | KafkaClientSaslConfig::ScramSha512 { password, .. } => {
+                    assert_eq!(password, "kafka-secret")
+                }
+            }
+            let serialized = toml::to_string(&config).unwrap();
+            assert!(!serialized.contains("kafka-secret"));
+            assert!(serialized.contains("<REDACTED>"));
+            assert!(serialized.contains("alice"));
+        }
     }
 
     #[test]

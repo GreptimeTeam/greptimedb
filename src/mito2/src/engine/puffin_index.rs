@@ -24,6 +24,7 @@ use index::fulltext_index::Config as FulltextConfig;
 use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
 use index::target::IndexTarget;
 use puffin::blob_metadata::BlobMetadata;
+use puffin::puffin_manager::file_key::PuffinFileKey;
 use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use serde_json::{Map, Value, json};
 use store_api::sst_entry::{
@@ -39,7 +40,8 @@ use crate::cache::index::inverted_index::{CachedInvertedIndexBlobReader, Inverte
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE as BLOOM_BLOB_TYPE;
 use crate::sst::index::fulltext_index::{
-    INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
+    FULLTEXT_BLOOM_VERSION, INDEX_BLOB_TYPE_BLOOM as FULLTEXT_BLOOM_BLOB_TYPE,
+    INDEX_BLOB_TYPE_BLOOM_V1 as FULLTEXT_BLOOM_V1_BLOB_TYPE,
     INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
 use crate::sst::index::inverted_index::INDEX_BLOB_TYPE as INVERTED_BLOB_TYPE;
@@ -48,6 +50,8 @@ use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
 const TARGET_TYPE_UNKNOWN: &str = "unknown";
 
 const TARGET_TYPE_COLUMN: &str = "column";
+
+const TARGET_TYPE_JSON_PATH: &str = "json_path";
 
 pub(crate) struct IndexEntryContext<'a> {
     pub(crate) table_dir: &'a str,
@@ -72,6 +76,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
 ) -> Vec<PuffinIndexMetaEntry> {
     let mut entries = Vec::new();
 
+    let file_key = manager.file_key(&region_index_id);
     let reader = match manager.reader(&region_index_id).await {
         Ok(reader) => reader,
         Err(err) => {
@@ -103,7 +108,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
             Some(BlobIndexTypeTargetKey::BloomFilter(target_key)) => {
                 let bloom_meta = try_read_bloom_meta(
                     &reader,
-                    region_index_id,
+                    &file_key,
                     blob.blob_type.as_str(),
                     target_key,
                     bloom_filter_cache.as_ref(),
@@ -126,10 +131,10 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 );
                 entries.push(entry);
             }
-            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key)) => {
+            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, bloom_version)) => {
                 let bloom_meta = try_read_bloom_meta(
                     &reader,
-                    region_index_id,
+                    &file_key,
                     blob.blob_type.as_str(),
                     target_key,
                     bloom_filter_cache.as_ref(),
@@ -139,7 +144,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 .await;
 
                 let bloom_value = bloom_meta.as_deref().map(bloom_meta_value);
-                let fulltext_value = Some(fulltext_meta_value(blob));
+                let fulltext_value = Some(fulltext_meta_value(blob, Some(bloom_version)));
                 let (target_type, target_json) = decode_target_info(target_key);
                 let meta_json = build_meta_json(bloom_value, fulltext_value, None);
                 let entry = build_index_entry(
@@ -154,7 +159,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 entries.push(entry);
             }
             Some(BlobIndexTypeTargetKey::FulltextTantivy(target_key)) => {
-                let fulltext_value = Some(fulltext_meta_value(blob));
+                let fulltext_value = Some(fulltext_meta_value(blob, None));
                 let (target_type, target_json) = decode_target_info(target_key);
                 let meta_json = build_meta_json(None, fulltext_value, None);
                 let entry = build_index_entry(
@@ -171,7 +176,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
             Some(BlobIndexTypeTargetKey::Inverted) => {
                 let mut inverted_entries = collect_inverted_entries(
                     &reader,
-                    region_index_id,
+                    &file_key,
                     inverted_index_cache.as_ref(),
                     &context,
                 )
@@ -187,13 +192,11 @@ pub(crate) async fn collect_index_entries_from_puffin(
 
 async fn collect_inverted_entries(
     reader: &SstPuffinReader,
-    region_index_id: RegionIndexId,
+    file_key: &PuffinFileKey<RegionIndexId>,
     cache: Option<&InvertedIndexCacheRef>,
     context: &IndexEntryContext<'_>,
 ) -> Vec<PuffinIndexMetaEntry> {
     // Read the inverted index blob and surface its per-column metadata entries.
-    let file_id = region_index_id.file_id();
-
     let guard = match reader.blob(INVERTED_BLOB_TYPE).await {
         Ok(guard) => guard,
         Err(err) => {
@@ -227,8 +230,7 @@ async fn collect_inverted_entries(
         .map(|meta| meta.content_length);
     let metas = if let (Some(cache), Some(blob_size)) = (cache, blob_size) {
         let reader = CachedInvertedIndexBlobReader::new(
-            file_id,
-            region_index_id.version,
+            file_key.clone(),
             blob_size,
             InvertedIndexBlobReader::new(blob_reader),
             cache.clone(),
@@ -289,7 +291,7 @@ fn build_inverted_entries(
 
 async fn try_read_bloom_meta(
     reader: &SstPuffinReader,
-    region_index_id: RegionIndexId,
+    file_key: &PuffinFileKey<RegionIndexId>,
     blob_type: &str,
     target_key: &str,
     cache: Option<&BloomFilterIndexCacheRef>,
@@ -311,9 +313,8 @@ async fn try_read_bloom_meta(
                 let result = match (cache, column_id, blob_size) {
                     (Some(cache), Some(column_id), Some(blob_size)) => {
                         CachedBloomFilterIndexBlobReader::new(
-                            region_index_id.file_id(),
-                            region_index_id.version,
-                            column_id,
+                            file_key.clone(),
+                            IndexTarget::ColumnId(column_id),
                             tag,
                             blob_size,
                             bloom_reader,
@@ -369,6 +370,11 @@ fn decode_target_info(target_key: &str) -> (String, String) {
             TARGET_TYPE_COLUMN.to_string(),
             json!({ "column": id }).to_string(),
         ),
+        Ok(IndexTarget::JsonPath(target)) => (
+            TARGET_TYPE_JSON_PATH.to_string(),
+            json!({ "json_path": { "column": target.column_id(), "path": target.path() } })
+                .to_string(),
+        ),
         _ => (
             TARGET_TYPE_UNKNOWN.to_string(),
             json!({ "error": "failed_to_decode" }).to_string(),
@@ -392,12 +398,16 @@ fn bloom_meta_value(meta: &BloomFilterMeta) -> Value {
     })
 }
 
-fn fulltext_meta_value(blob: &BlobMetadata) -> Value {
+fn fulltext_meta_value(blob: &BlobMetadata, bloom_version: Option<u8>) -> Value {
     let config = FulltextConfig::from_blob_metadata(blob).unwrap_or_default();
-    json!({
+    let mut value = json!({
         "analyzer": config.analyzer.to_str(),
         "case_sensitive": config.case_sensitive,
-    })
+    });
+    if let Some(version) = bloom_version {
+        value["bloom_version"] = json!(version);
+    }
+    value
 }
 
 fn inverted_meta_value(meta: &InvertedIndexMeta, metas: &InvertedIndexMetas) -> Value {
@@ -441,7 +451,8 @@ fn build_meta_json(
 
 enum BlobIndexTypeTargetKey<'a> {
     BloomFilter(&'a str),
-    FulltextBloom(&'a str),
+    /// Target key and version of a fulltext bloom blob.
+    FulltextBloom(&'a str, u8),
     FulltextTantivy(&'a str),
     Inverted,
 }
@@ -451,9 +462,17 @@ impl<'a> BlobIndexTypeTargetKey<'a> {
         if let Some(target_key) = Self::target_key_from_blob(blob_type, BLOOM_BLOB_TYPE) {
             Some(BlobIndexTypeTargetKey::BloomFilter(target_key))
         } else if let Some(target_key) =
+            // v2 goes first: the v1 type is a prefix of it.
             Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_BLOB_TYPE)
         {
-            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key))
+            Some(BlobIndexTypeTargetKey::FulltextBloom(
+                target_key,
+                FULLTEXT_BLOOM_VERSION,
+            ))
+        } else if let Some(target_key) =
+            Self::target_key_from_blob(blob_type, FULLTEXT_BLOOM_V1_BLOB_TYPE)
+        {
+            Some(BlobIndexTypeTargetKey::FulltextBloom(target_key, 1))
         } else if let Some(target_key) =
             Self::target_key_from_blob(blob_type, FULLTEXT_TANTIVY_BLOB_TYPE)
         {

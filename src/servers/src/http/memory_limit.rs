@@ -25,14 +25,14 @@
 //!    would otherwise be admitted for free), and a client can understate the
 //!    header while sending a much larger body.
 //!
-//! Permits acquired while streaming are held by [`BodyMemoryAccounting`],
+//! Upfront and streaming permits are held by [`BodyMemoryAccounting`],
 //! which is also inserted into the request extensions so they stay alive until
 //! the whole request is finished (extractors collect the body into owned
 //! buffers that outlive the body stream itself).
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -67,7 +67,9 @@ pub async fn memory_limit_middleware(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let _guard = match limiter.acquire(content_length).await {
+    // A fresh request must not claim partial FIFO permits that an active
+    // request (including PostgreSQL COPY) needs to finish.
+    let guard = match limiter.admit_stream(content_length).await {
         Ok(guard) => guard,
         Err(e) => {
             return (
@@ -87,6 +89,7 @@ pub async fn memory_limit_middleware(
     // Account whatever is actually streamed beyond the upfront reservation
     // (chunked transfer has none).
     let accounting = BodyMemoryAccounting::default();
+    accounting.hold(guard);
     // The middleware keeps its own handle so the acquired permits stay held
     // for the whole request: the body wrapper and the extensions are dropped
     // once the extractors finish collecting the body, before the handler is
@@ -127,16 +130,18 @@ fn quota_exceeded_response(accounting: &BodyMemoryAccounting, response: Response
     response
 }
 
-/// Route-local counterpart of [`memory_limit_middleware`] for routes that
-/// install `RequestDecompressionLayer`: it must be layered *inside* the
+/// Route-local accounting for routes that install `RequestDecompressionLayer`:
+/// it must be layered *inside* the
 /// decompression layer, so the body it wraps is the **decompressed** stream.
+/// It requires the global accounting installed by [`crate::http::HttpServer`]
+/// and must use the same [`ServerMemoryLimiter`].
 ///
-/// Only requests marked [`ContentEncoded`] by the global middleware are
+/// Only encoded requests marked by the global middleware are
 /// accounted; plain (uncompressed) requests are already covered by the global
 /// wire-byte accounting, and charging them here as well would double-count.
 /// For decompressed requests the `Content-Length` header has been stripped by
 /// the decompression layer, so the full decoded size is charged as it streams.
-pub(crate) async fn decoded_body_accounting_middleware(
+pub async fn decoded_body_accounting_middleware(
     State(limiter): State<ServerMemoryLimiter>,
     req: Request,
     next: Next,
@@ -152,7 +157,12 @@ pub(crate) async fn decoded_body_accounting_middleware(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let accounting = BodyMemoryAccounting::default();
+    // Share the wire-byte ledger so handlers see all permits held by this request.
+    let accounting = req
+        .extensions()
+        .get::<BodyMemoryAccounting>()
+        .cloned()
+        .unwrap_or_default();
     // Retain the permits for the whole request, like the global middleware.
     let retained_accounting = accounting.clone();
     let (mut parts, body) = req.into_parts();
@@ -166,21 +176,34 @@ pub(crate) async fn decoded_body_accounting_middleware(
     quota_exceeded_response(&retained_accounting, response)
 }
 
-/// Holds the memory guards acquired while a request body is streamed. Shared
+/// Holds the memory guards acquired upfront and while a request body is streamed. Shared
 /// between the [`AccountedBody`] wrapper, the request extensions and the
 /// middleware itself, so the permits are only released when the request
 /// (including any collected body buffers and the handler still using them)
 /// is finished.
 #[derive(Clone, Default)]
-struct BodyMemoryAccounting {
+pub(crate) struct BodyMemoryAccounting {
     guards: Arc<Mutex<Vec<MemoryGuard<RequestMemoryMetrics>>>>,
+    reserved_bytes: Arc<AtomicU64>,
     /// Set when an incremental charge hit the quota, so the rejection can be
     /// rewritten into a 429 after the middleware regains control.
     quota_exceeded: Arc<AtomicBool>,
 }
 
 impl BodyMemoryAccounting {
+    /// Includes permit rounding and all frames collected so far.
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes.load(Ordering::Acquire)
+    }
+
+    /// Observes subsequent body charges without extending the guards' lifetime.
+    pub(crate) fn reserved_bytes_counter(&self) -> Weak<AtomicU64> {
+        Arc::downgrade(&self.reserved_bytes)
+    }
+
     fn hold(&self, guard: MemoryGuard<RequestMemoryMetrics>) {
+        self.reserved_bytes
+            .fetch_add(guard.granted_bytes(), Ordering::Release);
         self.guards.lock().unwrap().push(guard);
     }
 
@@ -255,42 +278,42 @@ impl AccountedBody {
     /// byte count (under-reserving memory relative to what is marked charged).
     fn charge(&mut self, bytes: u64, cx: &mut Context<'_>) -> ChargeOutcome {
         debug_assert!(bytes > 0);
-        if let Some(fut) = self.pending_acquire.as_mut() {
-            return match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(guard)) => {
+        let fut = match &mut self.pending_acquire {
+            Some(fut) => fut,
+            None => {
+                if let Some(guard) = self.limiter.probe(bytes) {
                     self.accounting.hold(guard);
-                    self.pending_acquire = None;
                     self.incrementally_charged += bytes;
-                    ChargeOutcome::Charged
+                    return ChargeOutcome::Charged;
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_acquire = None;
-                    ChargeOutcome::Failed
-                }
-                Poll::Pending => ChargeOutcome::Pending,
-            };
-        }
-        // Fast path: the permit is immediately available.
-        if let Some(guard) = self.limiter.try_acquire(bytes) {
-            self.accounting.hold(guard);
-            self.incrementally_charged += bytes;
-            return ChargeOutcome::Charged;
-        }
-        let limiter = self.limiter.clone();
-        let mut fut = Box::pin(async move { limiter.acquire(bytes).await });
+                // Without Content-Length, the first data frame is the initial
+                // admission. Consult the shared ledger: a decoded body can
+                // already hold permits from its wire representation.
+                let initial = self.accounting.reserved_bytes() == 0;
+                let limiter = self.limiter.clone();
+                self.pending_acquire.insert(Box::pin(async move {
+                    if initial {
+                        limiter.admit_stream(bytes).await
+                    } else {
+                        limiter.acquire(bytes).await
+                    }
+                }))
+            }
+        };
         // Poll immediately so a ready result is not missed (returning
         // `Pending` without registering progress would park the task forever).
         match fut.as_mut().poll(cx) {
             Poll::Ready(Ok(guard)) => {
                 self.accounting.hold(guard);
+                self.pending_acquire = None;
                 self.incrementally_charged += bytes;
                 ChargeOutcome::Charged
             }
-            Poll::Ready(Err(_)) => ChargeOutcome::Failed,
-            Poll::Pending => {
-                self.pending_acquire = Some(fut);
-                ChargeOutcome::Pending
+            Poll::Ready(Err(_)) => {
+                self.pending_acquire = None;
+                ChargeOutcome::Failed
             }
+            Poll::Pending => ChargeOutcome::Pending,
         }
     }
 
@@ -514,6 +537,79 @@ mod tests {
     fn zstd_body(decoded: &[u8]) -> Body {
         let compressed = zstd::stream::encode_all(decoded, 3).unwrap();
         Body::from(compressed)
+    }
+
+    #[tokio::test]
+    async fn test_body_reservations_follow_context_without_extending_lifetime() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::Extension;
+        use session::context::QueryContext;
+        use tower_http::decompression::RequestDecompressionLayer;
+
+        use crate::batcher::BatchingProtocol;
+        use crate::http::set_http_write_batching;
+
+        for limit in [0, 8 * 1024] {
+            for compressed in [false, true] {
+                let limiter = ServerMemoryLimiter::new(limit, OnExhaustedPolicy::default());
+                let captured = Arc::new(Mutex::new(None));
+                let output = captured.clone();
+                let memory = limiter.clone();
+                let app = Router::new()
+                    .route(
+                        "/echo",
+                        post(
+                            move |Extension(ctx): Extension<QueryContext>, body: Bytes| async move {
+                                assert_eq!(body.len(), 1536);
+                                assert!(ctx.batching_enabled());
+                                assert!(ctx.held_memory_bytes() >= body.len() as u64);
+                                assert_eq!(ctx.held_memory_bytes(), memory.used_bytes());
+                                *output.lock().unwrap() = Some(ctx.with_write_admission());
+                                StatusCode::OK
+                            },
+                        ),
+                    )
+                    .layer(middleware::from_fn_with_state(
+                        limiter.clone(),
+                        super::decoded_body_accounting_middleware,
+                    ))
+                    .layer(RequestDecompressionLayer::new())
+                    .layer(middleware::from_fn_with_state(
+                        BatchingProtocol::Influxdb,
+                        set_http_write_batching,
+                    ))
+                    .layer(Extension(QueryContext::with("greptime", "public")))
+                    .layer(Extension(Arc::new(vec![BatchingProtocol::Influxdb])))
+                    .layer(middleware::from_fn_with_state(
+                        limiter.clone(),
+                        memory_limit_middleware,
+                    ));
+                let body = vec![b'x'; 1536];
+                let body = if compressed {
+                    zstd::stream::encode_all(body.as_slice(), 3).unwrap()
+                } else {
+                    body
+                };
+                let mut request = chunked_request("/echo", body, 512);
+                if compressed {
+                    request
+                        .headers_mut()
+                        .insert(header::CONTENT_ENCODING, "zstd".parse().unwrap());
+                }
+                assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+                assert_eq!(limiter.used_bytes(), 0);
+                assert_eq!(
+                    captured
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .held_memory_bytes(),
+                    0
+                );
+            }
+        }
     }
 
     #[tokio::test]

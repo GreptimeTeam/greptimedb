@@ -109,12 +109,19 @@ impl FlatWriteFormat {
             return Ok(batch.clone());
         };
 
-        let mut columns = batch.columns().to_vec();
-        let sequence_array = Arc::new(UInt64Array::from(vec![override_sequence; batch.num_rows()]));
-        columns[sequence_column_index(batch.num_columns())] = sequence_array;
-
-        RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
+        replace_sequence_column(batch, override_sequence)
     }
+}
+
+/// Replaces the sequence column of a flat SST batch with a uniform value.
+pub(crate) fn replace_sequence_column(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_column_index(batch.num_columns())] =
+        Arc::new(UInt64Array::from_value(sequence, batch.num_rows()));
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
 }
 
 /// Returns the position of the sequence column.
@@ -183,7 +190,11 @@ pub(crate) fn field_column_start(metadata: &RegionMetadata, num_columns: usize) 
 // sparse encoding).
 /// Helper for reading the flat SST format with projection.
 ///
-/// It only supports flat format that stores primary keys additionally.
+/// Physical Parquet projections describe stored columns and drive pruning and
+/// prefiltering. Converted projections describe batches returned by `convert_batch`.
+/// Sparse compaction can retain encoded-only tags; query reads may expand them.
+/// Neither layout is the final user projection. Compatibility aligns converted
+/// batches before merge; temporary predicate columns never change their layout.
 pub struct FlatReadFormat {
     /// Sequence number to override the sequence read from the SST.
     override_sequence: Option<SequenceNumber>,
@@ -252,7 +263,7 @@ impl FlatReadFormat {
         self.pk_dict_wrap_schema = Some(output_schema);
     }
 
-    /// Index of a column in the projected batch by its column id.
+    /// Index in the converted batch, never in a separately projected prefilter batch.
     pub fn projected_index_by_id(&self, column_id: ColumnId) -> Option<usize> {
         self.format_projection()
             .column_id_to_projected_index
@@ -1355,7 +1366,14 @@ mod tests {
             column_id: col_id,
         });
 
-        let primary_key: Vec<u32> = (0..num_tags as u32).collect();
+        let mut primary_key: Vec<u32> = (0..num_tags as u32).collect();
+        if encoding == PrimaryKeyEncoding::Sparse {
+            let reserved = crate::test_util::sst_util::sst_region_metadata_with_encoding(encoding);
+            primary_key.splice(0..0, reserved.primary_key.into_iter().take(2));
+            for column in reserved.column_metadatas.into_iter().take(2) {
+                builder.push_column_metadata(column);
+            }
+        }
         builder.primary_key(primary_key);
         builder.primary_key_encoding(encoding);
         builder.build().unwrap()
