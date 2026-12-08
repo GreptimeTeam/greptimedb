@@ -391,10 +391,6 @@ impl MetadataCache {
                 (bytes <= SAMPLE_DISCOVERY_MAX_BYTES).then_some(bytes)
             },
         )?;
-        // Avoid spending time populating a key the cache cannot admit.
-        if key_bytes > SAMPLE_DISCOVERY_MAX_BYTES {
-            return None;
-        }
         decoded_metadata_weight(cache, key_bytes)?;
         let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SampleDiscovery(Arc::new(
             SampleDiscoveryIdentity {
