@@ -142,6 +142,8 @@ impl MetasrvInstance {
 
         let (tx, rx) = mpsc::channel::<()>(1);
 
+        self.signal_sender = Some(tx);
+
         // Start gRPC server with admin services for backward compatibility
         let grpc_start = async {
             let mut router = router(self.metasrv.clone());
@@ -178,7 +180,6 @@ impl MetasrvInstance {
             }
         };
 
-        self.signal_sender = Some(tx);
         self.bind_addr = Some(socket_addr);
 
         *self.serve_state.lock().await = Some(serve_state_rx);
@@ -663,10 +664,66 @@ mod tests {
         assert_eq!(listener.stops(), 1);
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
 
-        instance.shutdown().await.unwrap();
+        let shutdown_err = instance.shutdown().await.unwrap_err();
+        assert!(matches!(
+            shutdown_err,
+            error::Error::SendShutdownSignal { .. }
+        ));
+        assert!(instance.get_inner().started().load(Ordering::Acquire));
+        assert_eq!(listener.stops(), 1);
+
+        instance.get_inner().shutdown().await.unwrap();
+        instance.http_server().unwrap().shutdown().await.unwrap();
         assert!(!instance.get_inner().started().load(Ordering::Acquire));
         assert_eq!(listener.stops(), 1);
         drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn test_metasrv_instance_stops_listeners_when_grpc_configurator_fails() {
+        struct FailingGrpcRouterConfigurator;
+
+        #[async_trait::async_trait]
+        impl servers::configurator::GrpcRouterConfigurator<()> for FailingGrpcRouterConfigurator {
+            async fn configure_grpc_router(
+                &self,
+                _route: Router,
+                _ctx: (),
+            ) -> std::result::Result<Router, common_error::ext::BoxedError> {
+                Err(common_error::ext::BoxedError::new(
+                    error::UnexpectedSnafu {
+                        violated: "injected grpc router configurator failure",
+                    }
+                    .build(),
+                ))
+            }
+        }
+
+        let (mut instance, listener, gc_ticker) =
+            build_no_election_instance_with_listener("127.0.0.1:0".to_string()).await;
+        instance
+            .plugins()
+            .insert::<GrpcRouterConfiguratorRef<()>>(Arc::new(FailingGrpcRouterConfigurator));
+
+        let err = instance.start().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                error::Error::Other { ref source, .. }
+                    if source
+                        .to_string()
+                        .contains("injected grpc router configurator failure")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(instance.get_inner().started().load(Ordering::Acquire));
+        assert_eq!(listener.starts(), 1);
+        assert_eq!(listener.stops(), 1);
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+
+        instance.get_inner().shutdown().await.unwrap();
+        instance.http_server().unwrap().shutdown().await.unwrap();
+        assert_eq!(listener.stops(), 1);
     }
 
     #[tokio::test]
