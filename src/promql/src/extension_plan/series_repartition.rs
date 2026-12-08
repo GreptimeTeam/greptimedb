@@ -1245,9 +1245,9 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // Raw and evaluated owners pack frames from the chunks they merged.
-        // Aggregate-state frame output forwards the child's state batches directly.
-        let hand_over = if read == InputRead::Chunks || content != FrameContent::AggregateState {
+        // Evaluated frame output keeps the frame path so queued slices do not
+        // retain backing allocations charged only by their logical length.
+        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
             series_execution_plan(input.as_ref())
         } else {
             None
