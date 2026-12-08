@@ -394,7 +394,7 @@ pub enum Error {
         peer_id,
         region_id
     ))]
-    LeaderMayAcceptWrites {
+    LeaderWriteFenceUnconfirmed {
         region_id: RegionId,
         peer_id: u64,
         #[snafu(implicit)]
@@ -1105,7 +1105,7 @@ impl ErrorExt for Error {
             Error::MailboxTimeout { .. } | Error::ExceededDeadline { .. } => StatusCode::Cancelled,
             Error::RepartitionPendingTails { .. }
             | Error::LeaderHoldsSkipWalWrites { .. }
-            | Error::LeaderMayAcceptWrites { .. } => StatusCode::RegionNotReady,
+            | Error::LeaderWriteFenceUnconfirmed { .. } => StatusCode::RegionNotReady,
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }

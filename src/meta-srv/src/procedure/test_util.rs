@@ -218,7 +218,7 @@ pub fn new_downgrade_region_reply(
             exists: exist,
             error: legacy_instruction_error(error),
             has_skip_wal_writes: false,
-            may_accept_writes: false,
+            write_fence_unconfirmed: false,
         }],
     )
 }

@@ -61,7 +61,7 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   a factory they return no procedure. Drain skips followers unless a factory is installed.
   With a factory, it batches both roles and excludes existing peers when choosing destinations.
   The configurator registers the follower recovery loader during construction.
-  A source that keeps refusing the downgrade (`may_accept_writes`) past its lease deadline
+  A source that keeps refusing the downgrade (`write_fence_unconfirmed`) past its lease deadline
   is rolled back, never taken over; a source that is unreachable from the start keeps the
   slow path. `DowngradeLeaderRegion::downgrade_region_with_retry` documents which failed
   attempts count as a refusal.

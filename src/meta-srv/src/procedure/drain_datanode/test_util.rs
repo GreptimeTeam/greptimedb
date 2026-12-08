@@ -249,7 +249,7 @@ fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
                         exists: true,
                         error: None,
                         has_skip_wal_writes: false,
-                        may_accept_writes: false,
+                        write_fence_unconfirmed: false,
                     })
                     .collect(),
             ))

@@ -87,7 +87,7 @@ impl State for DowngradeLeaderRegion {
             }
             Err(
                 err @ (error::Error::LeaderHoldsSkipWalWrites { .. }
-                | error::Error::LeaderMayAcceptWrites { .. }),
+                | error::Error::LeaderWriteFenceUnconfirmed { .. }),
             ) => {
                 warn!(err; "Rolling back the migration of regions {:?}", ctx.persistent_ctx.region_ids);
                 // The leader keeps the region, since the candidate would miss rows the leader
@@ -220,12 +220,13 @@ impl DowngradeLeaderRegion {
     /// - The Datanode replies, without the `has_skip_wal_writes` flag, with a retryable error.
     /// - The Datanode replies, without an error, that the region doesn't exist. A closing
     ///   region leaves the region map while its manifest write may still be in flight.
-    /// - [LeaderMayAcceptWrites](error::Error::LeaderMayAcceptWrites), no reply carries the
-    ///   `has_skip_wal_writes` flag and one carries the `may_accept_writes` flag, whatever the
-    ///   other replies say.
+    /// - [LeaderWriteFenceUnconfirmed](error::Error::LeaderWriteFenceUnconfirmed), no reply
+    ///   carries the `has_skip_wal_writes` flag and one carries the `write_fence_unconfirmed`
+    ///   flag, whatever the other replies say.
     ///
     /// Abort:
-    /// - The Datanode replies with a non-retryable error.
+    /// - The Datanode replies with a non-retryable error, unless a reply of the batch carries the
+    ///   `write_fence_unconfirmed` flag.
     /// - [PusherNotFound](error::Error::PusherNotFound), The datanode is unreachable, unless an
     ///   earlier attempt of the step was refused; see `downgrade_region_with_retry`.
     /// - [PushMessage](error::Error::PushMessage), The receiver is dropped, unless an earlier
@@ -288,9 +289,9 @@ impl DowngradeLeaderRegion {
                     }
                     .fail();
                 }
-                let may_accept_writes = replies
+                let refused_region_id = replies
                     .iter()
-                    .find(|reply| reply.may_accept_writes)
+                    .find(|reply| reply.write_fence_unconfirmed)
                     .map(|reply| reply.region_id);
                 let mut result = Ok(());
                 for reply in replies {
@@ -302,8 +303,8 @@ impl DowngradeLeaderRegion {
                         result = handled;
                     }
                 }
-                if let Some(region_id) = may_accept_writes {
-                    return error::LeaderMayAcceptWritesSnafu {
+                if let Some(region_id) = refused_region_id {
+                    return error::LeaderWriteFenceUnconfirmedSnafu {
                         region_id,
                         peer_id: ctx.persistent_ctx.from_peer.id,
                     }
@@ -391,14 +392,14 @@ impl DowngradeLeaderRegion {
     /// - Retries without counting towards `optimistic_retry` until the leader region lease
     ///   deadline as it stands when this method starts; a missing deadline has passed.
     /// - Once an attempt is refused, a later attempt that observes no reply is refused: no message
-    ///   id, no stream, or the mailbox reporting the stream closed, even with a reply queued. The
-    ///   operation budget check still comes first.
+    ///   id, no stream, or the mailbox reporting the stream closed. The operation budget check
+    ///   still comes first.
     ///
     /// Abort:
     /// - ExceededDeadline
     /// - LeaderHoldsSkipWalWrites
-    /// - LeaderMayAcceptWrites, once at least `optimistic_retry` attempts were made and an attempt
-    ///   that started at or after the lease deadline was refused.
+    /// - LeaderWriteFenceUnconfirmed, once at least `optimistic_retry` attempts were made and an
+    ///   attempt that started at or after the lease deadline was refused.
     async fn downgrade_region_with_retry(&self, ctx: &mut Context) -> Result<()> {
         let mut retry = 0;
         let mut attempts = 0;
@@ -414,7 +415,7 @@ impl DowngradeLeaderRegion {
                 ctx.update_operations_elapsed(timer);
                 attempts += 1;
                 let refused = match &err {
-                    error::Error::LeaderMayAcceptWrites { region_id, .. } => Some(*region_id),
+                    error::Error::LeaderWriteFenceUnconfirmed { region_id, .. } => Some(*region_id),
                     error::Error::PusherNotFound { .. }
                     | error::Error::PushMessage { .. }
                     | error::Error::MailboxChannelClosed { .. }
@@ -440,7 +441,7 @@ impl DowngradeLeaderRegion {
                         })?;
                     if attempts >= self.optimistic_retry && timer >= lease_deadline {
                         error!(err; "Failed to downgrade region leader, regions: {:?}, refused past the lease deadline", ctx.persistent_ctx.region_ids);
-                        return error::LeaderMayAcceptWritesSnafu {
+                        return error::LeaderWriteFenceUnconfirmedSnafu {
                             region_id,
                             peer_id: ctx.persistent_ctx.from_peer.id,
                         }
@@ -710,7 +711,7 @@ mod tests {
             exists: false,
             error: None,
             has_skip_wal_writes: false,
-            may_accept_writes: false,
+            write_fence_unconfirmed: false,
         };
         let failed = DowngradeRegionReply {
             region_id: RegionId::new(1024, 2),
@@ -723,7 +724,7 @@ mod tests {
                 RetryHint::NonRetryable,
             )),
             has_skip_wal_writes: false,
-            may_accept_writes: false,
+            write_fence_unconfirmed: false,
         };
         let downgraded = DowngradeRegionReply {
             region_id: RegionId::new(1024, 3),
@@ -732,7 +733,7 @@ mod tests {
             exists: true,
             error: None,
             has_skip_wal_writes: false,
-            may_accept_writes: false,
+            write_fence_unconfirmed: false,
         };
 
         for (replies, retryable) in [
@@ -953,7 +954,7 @@ mod tests {
                     exists: false,
                     error: None,
                     has_skip_wal_writes: false,
-                    may_accept_writes: false,
+                    write_fence_unconfirmed: false,
                 },
                 DowngradeRegionReply {
                     region_id: downgraded_region_id,
@@ -962,7 +963,7 @@ mod tests {
                     exists: true,
                     error: None,
                     has_skip_wal_writes: false,
-                    may_accept_writes: false,
+                    write_fence_unconfirmed: false,
                 },
             ];
             Ok(new_downgrade_regions_reply(id, replies))
@@ -1058,7 +1059,7 @@ mod tests {
                 ),
                 RetryHint::Retryable,
             )),
-            may_accept_writes: true,
+            write_fence_unconfirmed: true,
             ..Default::default()
         }
     }
@@ -1086,7 +1087,7 @@ mod tests {
             Ok(match attempt {
                 0..4 => vec![new_refused_reply(region_id)],
                 4 => vec![DowngradeRegionReply {
-                    may_accept_writes: false,
+                    write_fence_unconfirmed: false,
                     ..new_refused_reply(region_id)
                 }],
                 _ => vec![new_downgraded_reply(region_id)],
@@ -1273,7 +1274,7 @@ mod tests {
         let (mut ctx, attempts) = new_context_with_replies(&mut env, move |attempt| {
             Ok(vec![match attempt {
                 0 | 2 | 4 => DowngradeRegionReply {
-                    may_accept_writes: false,
+                    write_fence_unconfirmed: false,
                     ..new_refused_reply(region_id)
                 },
                 1 | 3 => new_refused_reply(region_id),
@@ -1346,7 +1347,8 @@ mod tests {
 
             assert_matches!(
                 err,
-                Error::LeaderMayAcceptWrites { region_id, .. } if region_id == RegionId::new(1024, 2)
+                Error::LeaderWriteFenceUnconfirmed { region_id, .. }
+                    if region_id == RegionId::new(1024, 2)
             );
             let entry_ids = |ids: Vec<(RegionId, u64)>, downgraded_id| {
                 HashMap::from_iter(
@@ -1380,7 +1382,7 @@ mod tests {
             new_context_with_replies(&mut env, move |attempt| match attempt {
                 1 => Ok([region_id, refused_region_id]
                     .map(|region_id| DowngradeRegionReply {
-                        may_accept_writes: false,
+                        write_fence_unconfirmed: false,
                         ..new_refused_reply(region_id)
                     })
                     .to_vec()),
@@ -1403,7 +1405,8 @@ mod tests {
         assert!(!err.is_retryable());
         assert_matches!(
             err,
-            Error::LeaderMayAcceptWrites { region_id, peer_id: 1, .. } if region_id == refused_region_id
+            Error::LeaderWriteFenceUnconfirmed { region_id, peer_id: 1, .. }
+                if region_id == refused_region_id
         );
         assert_eq!(attempts.load(Ordering::Relaxed), state.optimistic_retry);
 
@@ -1532,7 +1535,7 @@ mod tests {
                     } else {
                         error.clone()
                     },
-                    may_accept_writes: unflagged_refuses,
+                    write_fence_unconfirmed: unflagged_refuses,
                     ..Default::default()
                 };
                 // A follower reports the flag with its last entry id, a failed flush with its error.
@@ -1543,7 +1546,7 @@ mod tests {
                     exists: true,
                     error: error.clone(),
                     has_skip_wal_writes: true,
-                    may_accept_writes: flagged_refuses,
+                    write_fence_unconfirmed: flagged_refuses,
                     ..Default::default()
                 };
                 Ok(new_downgrade_regions_reply(id, vec![unflagged, flagged]))

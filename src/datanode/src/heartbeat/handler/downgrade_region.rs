@@ -84,7 +84,7 @@ impl DowngradeRegionsHandler {
                     region_id,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
-                    may_accept_writes: true,
+                    write_fence_unconfirmed: true,
                     ..Default::default()
                 };
             }
@@ -94,7 +94,7 @@ impl DowngradeRegionsHandler {
                     region_id,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
-                    may_accept_writes: true,
+                    write_fence_unconfirmed: true,
                     ..Default::default()
                 };
             }
@@ -304,7 +304,7 @@ mod tests {
             assert!(!reply.exists);
             assert!(reply.error.is_none());
             assert!(reply.last_entry_id.is_none());
-            assert!(!reply.may_accept_writes);
+            assert!(!reply.write_fence_unconfirmed);
         }
     }
 
@@ -349,7 +349,7 @@ mod tests {
             assert!(reply.exists);
             assert!(reply.error.is_none());
             assert_eq!(reply.last_entry_id.unwrap(), 1024);
-            assert!(!reply.may_accept_writes);
+            assert!(!reply.write_fence_unconfirmed);
         }
     }
 
@@ -386,7 +386,7 @@ mod tests {
         assert!(reply.exists);
         assert!(reply.error.as_ref().unwrap().message.contains("timeout"));
         assert!(reply.last_entry_id.is_none());
-        assert!(!reply.may_accept_writes);
+        assert!(!reply.write_fence_unconfirmed);
     }
 
     #[tokio::test]
@@ -542,7 +542,7 @@ mod tests {
         assert!(!reply.exists);
         assert!(reply.error.is_none());
         assert!(reply.last_entry_id.is_none());
-        assert!(!reply.may_accept_writes);
+        assert!(!reply.write_fence_unconfirmed);
     }
 
     #[tokio::test]
@@ -582,7 +582,7 @@ mod tests {
                 .contains("Failed to set region to readonly")
         );
         assert!(reply.last_entry_id.is_none());
-        assert!(!reply.may_accept_writes);
+        assert!(!reply.write_fence_unconfirmed);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -616,11 +616,10 @@ mod tests {
         }
     }
 
-    /// A downgrade reports that the region may still accept writes only when the engine does
-    /// not confirm the change to DowngradingLeader; a later failure comes after the region
-    /// stopped accepting writes.
+    /// A downgrade reports an unconfirmed write fence only when the role change that fences a
+    /// leader's writes fails; a later failure comes after the region stopped accepting writes.
     #[tokio::test]
-    async fn test_downgrade_reports_may_accept_writes_only_if_downgrading_leader_unconfirmed() {
+    async fn test_downgrade_reports_unconfirmed_write_fence_only_if_fencing_change_fails() {
         // Each case: whether the region is writable, how the changes to DowngradingLeader and
         // to Follower end, whether the flush fails, and the flag the downgrade reports.
         let cases = [
@@ -699,7 +698,7 @@ mod tests {
             // Every case injects a failure.
             assert!(reply.error.is_some() || !reply.exists, "{reply:?}");
             assert_eq!(
-                expected, reply.may_accept_writes,
+                expected, reply.write_fence_unconfirmed,
                 "writable: {writable}, {downgrading:?}, {follower:?}, flush fails: {flush_fails}, {reply:?}"
             );
         }
@@ -721,9 +720,9 @@ mod tests {
     }
 
     /// A Mito region that an ALTER keeps in Altering refuses the downgrade, and the reply says the
-    /// region may still accept writes, as it does once the ALTER ends.
+    /// write fence is unconfirmed: the region accepts writes again once the ALTER ends.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_downgrade_refused_while_altering_reports_may_accept_writes() {
+    async fn test_downgrade_refused_while_altering_reports_unconfirmed_write_fence() {
         let mut region_server = mock_region_server();
         let mut engine_env = TestEnv::with_prefix("downgrade-while-altering").await;
         let listener = Arc::new(AlteringListener::default());
@@ -769,7 +768,7 @@ mod tests {
         let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
         let error = reply.error.as_ref().unwrap();
         assert_eq!(RetryHint::Retryable, error.retry_hint, "{error:?}");
-        assert!(reply.may_accept_writes);
+        assert!(reply.write_fence_unconfirmed);
         alter.await.unwrap().unwrap();
     }
 
@@ -823,7 +822,7 @@ mod tests {
         assert!(reply[1].exists);
         assert!(reply[1].error.is_none());
         assert_eq!(reply[1].last_entry_id, Some(0));
-        assert!(reply.iter().all(|reply| !reply.may_accept_writes));
+        assert!(reply.iter().all(|reply| !reply.write_fence_unconfirmed));
 
         assert_eq!(engine.role(region_id).unwrap(), RegionRole::Follower);
         assert_eq!(engine.role(region_id1).unwrap(), RegionRole::Follower);

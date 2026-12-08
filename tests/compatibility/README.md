@@ -58,7 +58,7 @@ cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
 The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
-that a downgrade reply that reports `has_skip_wal_writes` and `may_accept_writes` as false
+that a downgrade reply that reports `has_skip_wal_writes` and `write_fence_unconfirmed` as false
 decodes and encodes as before the flags existed, and that a reply with the flags decodes in the
 layout before them:
 

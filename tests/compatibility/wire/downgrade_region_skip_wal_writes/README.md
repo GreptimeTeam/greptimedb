@@ -4,7 +4,7 @@
 from a released binary: a datanode's `InstructionReply::DowngradeRegions` in the layout that
 `common_meta::instruction` writes at GreptimeDB commit
 `9aebf3a8213c9c7fc13f5e6d2926d1ad1f73b22c`, before the `has_skip_wal_writes` and
-`may_accept_writes` fields. That
+`write_fence_unconfirmed` fields. That
 commit's `test_serialize_instruction_reply` pins the same layout.
 
 Logical contents: one reply for region `4398046511105` (table `1024`, region number `1`), which
