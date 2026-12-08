@@ -52,8 +52,8 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit, codec,
-    histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit,
+    ValueColumn, codec, histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -504,14 +504,6 @@ impl SamplesReader {
                 .project(&projection)
                 .map_err(|e| invalid(format!("sample projection: {e}")))?,
         );
-        let field_ids: HashSet<_> = projection
-            .iter()
-            .filter(|&&index| index >= 5)
-            // The exact series key column is appended after the data fields and has no
-            // column id of its own.
-            .filter_map(|&index| self.manifest.fields.get(index - 5))
-            .map(|field| field.column_id)
-            .collect();
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
         let prefix = self.prefix.clone();
@@ -620,6 +612,7 @@ impl SamplesReader {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
+            let payload_projection = PayloadProjection::new(&projection, &manifest.fields);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
@@ -805,12 +798,12 @@ impl SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids, &projection, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
                                 let prepared = prefetched.plan(block_index);
-                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &field_ids, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
+                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
@@ -1254,22 +1247,75 @@ enum DecodedBlock {
     FloatPut(FloatPutBlock),
 }
 
-fn block_payload_columns<'a>(
-    block: &'a Block,
-    needs_time: bool,
-    projection: &'a [usize],
-    field_ids: &'a HashSet<u32>,
-) -> impl Iterator<Item = &'a Column> {
-    block
-        .columns
-        .iter()
-        .filter(move |column| match column.role {
-            1 => needs_time,
-            2 => projection.contains(&3),
-            3 => projection.contains(&4),
-            4 => field_ids.contains(&column.id),
-            _ => false,
-        })
+enum PayloadFields {
+    None,
+    One { index: usize, float_put: bool },
+    Many(HashSet<u32>),
+}
+
+struct PayloadProjection<'a> {
+    time: bool,
+    sequence: bool,
+    operation: bool,
+    fields: PayloadFields,
+    manifest_fields: &'a [ValueColumn],
+}
+
+impl<'a> PayloadProjection<'a> {
+    fn new(projection: &[usize], manifest_fields: &'a [ValueColumn]) -> Self {
+        let time = projection.contains(&2);
+        let sequence = projection.contains(&3);
+        let operation = projection.contains(&4);
+        let mut selected = projection.iter().filter_map(|&column| {
+            let index = column.checked_sub(5)?;
+            manifest_fields.get(index).map(|field| (index, field))
+        });
+        let fields = match (selected.next(), selected.next()) {
+            (Some((index, field)), None) => PayloadFields::One {
+                index,
+                float_put: time && sequence && operation && !field.is_histogram(),
+            },
+            (Some((_, first)), Some((_, second))) => PayloadFields::Many(
+                [first.column_id, second.column_id]
+                    .into_iter()
+                    .chain(selected.map(|(_, field)| field.column_id))
+                    .collect(),
+            ),
+            _ => PayloadFields::None,
+        };
+        Self {
+            time,
+            sequence,
+            operation,
+            fields,
+            manifest_fields,
+        }
+    }
+
+    fn columns<'b>(
+        &'b self,
+        block: &'b Block,
+        needs_time: bool,
+    ) -> impl Iterator<Item = &'b Column> {
+        let (mandatory, fields) = block.columns.split_at(3);
+        let values = match &self.fields {
+            PayloadFields::None => &[],
+            PayloadFields::One { index, .. } => block
+                .field_column(*index, self.manifest_fields)
+                .map(std::slice::from_ref)
+                .unwrap_or_default(),
+            PayloadFields::Many(_) => fields,
+        };
+        let values = values.iter().filter(|column| match &self.fields {
+            PayloadFields::Many(ids) => ids.contains(&column.id),
+            _ => true,
+        });
+        mandatory
+            .iter()
+            .zip([needs_time, self.sequence, self.operation])
+            .filter_map(|(column, required)| required.then_some(column))
+            .chain(values)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1282,7 +1328,7 @@ async fn read_block(
     allow_float_put: bool,
     buffers_consumer: Option<&MemoryConsumer>,
     projection: &[usize],
-    field_ids: &HashSet<u32>,
+    payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
     prefetched: &mut PrefetchedBlocks,
     scratch: &mut ReadScratch,
@@ -1291,7 +1337,7 @@ async fn read_block(
 ) -> Result<Option<(DecodedBlock, Option<MemoryReservation>)>> {
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
-    let needs_time = boundary || projection.contains(&2);
+    let needs_time = boundary || payload_projection.time;
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
         .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
@@ -1301,9 +1347,7 @@ async fn read_block(
     let payload_bytes = if let Some(plan) = &prepared {
         plan.payload_bytes
     } else {
-        columns.extend(block_payload_columns(
-            block, needs_time, projection, field_ids,
-        ));
+        columns.extend(payload_projection.columns(block, needs_time));
         scratch.ranges.clear();
         let mut stored = 0;
         let mut decoded = 0;
@@ -1340,9 +1384,7 @@ async fn read_block(
         if result.is_err() && !prefetched.buffers.is_empty() {
             release_read_ahead(prefetched, &mut scratch.buffers);
             if prepared.take().is_some() {
-                columns.extend(block_payload_columns(
-                    block, needs_time, projection, field_ids,
-                ));
+                columns.extend(payload_projection.columns(block, needs_time));
             }
             result = reservation.try_grow(bytes);
         }
@@ -1437,24 +1479,16 @@ async fn read_block(
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
         && block.columns[2].payload.encoding == 6
-        && projection.contains(&2)
-        && projection.contains(&3)
-        && projection.contains(&4)
-        && field_ids.len() == 1
-        && let Some(field) = manifest
-            .fields
-            .iter()
-            .find(|field| field_ids.contains(&field.column_id))
-        && !field.is_histogram()
-        && let Some(value) = block.columns.iter().find(|c| {
-            c.role == 4
-                && c.id == field.column_id
-                && c.nulls == 0
-                && matches!(
-                    c.payload.encoding,
-                    FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
-                )
-        })
+        && let PayloadFields::One {
+            index,
+            float_put: true,
+        } = &payload_projection.fields
+        && let Some(value) = block.field_column(*index, payload_projection.manifest_fields)
+        && value.nulls == 0
+        && matches!(
+            value.payload.encoding,
+            FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
+        )
     {
         let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
         require(
@@ -1560,12 +1594,12 @@ async fn read_block(
                     Arc::new(values.slice(selected.start, selected.len()))
                 }
                 field => {
+                    let field_index = field - 5;
                     let field = manifest
                         .fields
-                        .get(field - 5)
+                        .get(field_index)
                         .ok_or_else(|| invalid("unknown sample field"))?;
-                    let id = field.column_id;
-                    let column = block.columns.iter().find(|c| c.role == 4 && c.id == id);
+                    let column = block.field_column(field_index, &manifest.fields);
                     if field.is_histogram() {
                         let data_type = schema
                             .field(
@@ -1915,10 +1949,9 @@ async fn prefetch_blocks(
     reader: &PartArea,
     blocks: &[Block],
     start: usize,
-    field_ids: &HashSet<u32>,
+    payload_projection: &PayloadProjection<'_>,
     request: &SamplesReadRequest,
     ids: Option<&[MetricSeriesId]>,
-    projection: &[usize],
     areas: Areas,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
@@ -1936,12 +1969,7 @@ async fn prefetch_blocks(
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
         // A boundary block keeps the per-block plan for timestamp pruning.
-        let selected = block_payload_columns(
-            block,
-            boundary || projection.contains(&2),
-            projection,
-            field_ids,
-        )
+        let selected = payload_projection.columns(block, boundary || payload_projection.time)
         .filter(|column| !boundary || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
