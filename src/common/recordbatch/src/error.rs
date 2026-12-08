@@ -37,6 +37,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Column '{column}' type mismatch: expected {expected}, got {actual}"))]
+    SchemaTypeMismatch {
+        column: String,
+        expected: String,
+        actual: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Data types error"))]
     DataTypes {
         #[snafu(implicit)]
@@ -197,6 +206,8 @@ impl ErrorExt for Error {
             | Error::EmptyStream { .. }
             | Error::SchemaNotMatch { .. } => StatusCode::InvalidArguments,
 
+            Error::SchemaTypeMismatch { .. } => StatusCode::SchemaTypeMismatch,
+
             Error::DataTypes { .. }
             | Error::CreateRecordBatches { .. }
             | Error::Format { .. }
@@ -284,6 +295,7 @@ mod tests {
             StatusCode::RequestOutdated,
             StatusCode::Unknown,
             StatusCode::Unsupported,
+            StatusCode::SchemaTypeMismatch,
         ] {
             let errors = [
                 boxed_error(status),
@@ -354,6 +366,7 @@ mod tests {
                 DataFusionError::Internal("neutral internal error".to_string()),
                 DataFusionError::NotImplemented("neutral not implemented error".to_string()),
                 DataFusionError::Plan("neutral plan error".to_string()),
+                DataFusionError::Execution("invalid function argument type".to_string()),
                 DataFusionError::External(Box::new(DataFusionError::Internal(
                     "inner error".to_string(),
                 ))),

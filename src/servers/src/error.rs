@@ -915,6 +915,7 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
 
         StatusCode::Unsupported
         | StatusCode::InvalidArguments
+        | StatusCode::SchemaTypeMismatch
         | StatusCode::InvalidSyntax
         | StatusCode::RequestOutdated
         | StatusCode::RegionAlreadyExists

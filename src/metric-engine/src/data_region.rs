@@ -163,6 +163,7 @@ impl DataRegion {
                     SemanticType::Tag => {
                         if !c.column_schema.data_type.is_string() {
                             return ColumnTypeMismatchSnafu {
+                                column: &c.column_schema.name,
                                 expect: ConcreteDataType::string_datatype(),
                                 actual: c.column_schema.data_type.clone(),
                             }

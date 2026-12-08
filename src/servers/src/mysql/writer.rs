@@ -566,7 +566,9 @@ fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
         | StatusCode::TableUnavailable
         | StatusCode::StorageUnavailable
         | StatusCode::RequestOutdated => ErrorKind::ER_INTERNAL_ERROR,
-        StatusCode::InvalidArguments => ErrorKind::ER_WRONG_ARGUMENTS,
+        StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch => {
+            ErrorKind::ER_WRONG_ARGUMENTS
+        }
         StatusCode::TableColumnNotFound => ErrorKind::ER_BAD_FIELD_ERROR,
         StatusCode::TableColumnExists => ErrorKind::ER_DUP_FIELDNAME,
         StatusCode::DatabaseAlreadyExists => ErrorKind::ER_DB_CREATE_EXISTS,

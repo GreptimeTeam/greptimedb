@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use api::v1::SemanticType;
 use common_recordbatch::error::{ArrowComputeSnafu, NewDfRecordBatchSnafu};
+use common_recordbatch::recordbatch::ensure_column_type;
 use common_recordbatch::{DfRecordBatch, RecordBatch};
 use datatypes::arrow::array::{Array, AsArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
@@ -318,13 +319,13 @@ impl FlatProjectionMapper {
         }
         // Construct output record batch directly from Arrow arrays to avoid
         // Arrow -> Vector -> Arrow roundtrips in the hot path.
+        let output_schema = self.output_schema.arrow_schema();
         let mut arrays = Vec::with_capacity(self.output_schema.num_columns());
         for (output_idx, index) in self.batch_indices.iter().enumerate() {
+            let field = &output_schema.fields()[output_idx];
             let mut array = batch.column(*index).clone();
-            if matches!(
-                self.output_schema.arrow_schema().fields()[output_idx].data_type(),
-                ArrowDataType::Dictionary(_, _)
-            ) && let Some(dictionary) = array.as_any_dictionary_opt()
+            if matches!(field.data_type(), ArrowDataType::Dictionary(_, _))
+                && let Some(dictionary) = array.as_any_dictionary_opt()
                 && dictionary.values().len() > dictionary.len()
             {
                 // Small scan slices must not retain an entire SST's tag dictionary in merges.
@@ -333,10 +334,7 @@ impl FlatProjectionMapper {
             }
             // Cast dictionary values to the target type.
             if let ArrowDataType::Dictionary(_key_type, value_type) = array.data_type()
-                && !matches!(
-                    self.output_schema.arrow_schema().fields()[output_idx].data_type(),
-                    ArrowDataType::Dictionary(_, _)
-                )
+                && !matches!(field.data_type(), ArrowDataType::Dictionary(_, _))
             {
                 // When a string dictionary column contains only a single value, reuse a cached
                 // repeated vector to avoid repeatedly expanding the dictionary.
@@ -366,12 +364,12 @@ impl FlatProjectionMapper {
                 }
             }
 
+            ensure_column_type(field, array.data_type())?;
             arrays.push(array);
         }
 
         let df_record_batch =
-            DfRecordBatch::try_new(self.output_schema.arrow_schema().clone(), arrays)
-                .context(NewDfRecordBatchSnafu)?;
+            DfRecordBatch::try_new(output_schema.clone(), arrays).context(NewDfRecordBatchSnafu)?;
         Ok(RecordBatch::from_df_record_batch(
             self.output_schema.clone(),
             df_record_batch,
