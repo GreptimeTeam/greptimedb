@@ -222,6 +222,9 @@ fn runs_async_function(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// read region by region - is therefore invisible to a plain traversal and is followed here
 /// explicitly.
 fn calls_async_udf(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+    #[cfg(test)]
+    ASYNC_UDF_WALKS.with(|walks| walks.set(walks.get() + 1));
+
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         if let DfLogicalPlan::Extension(extension) = node
@@ -239,6 +242,13 @@ fn calls_async_udf(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(found)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Counts the walks of `calls_async_udf` on this thread, so a test can assert that a plan
+    // without a broadcast stage is never walked.
+    static ASYNC_UDF_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `expr`, or an expression below it, calls an async UDF.
@@ -813,23 +823,26 @@ impl DatafusionQueryEngine {
             plan
         };
 
-        // The retry replays the query from its start, so a plan that calls an async UDF keeps its
-        // error: the admin functions are registered as immutable, and a second run would repeat
-        // their side effect. The logical plan is checked because a merge stage keeps the plan it
-        // ships to the regions out of the physical plan.
-        let allow_broadcast_fallback = allow_broadcast_fallback && !calls_async_udf(&plan)?;
-
         let physical_plan = self.plan_query(&mut ctx, &plan).await?;
         let stream = self.execute_stream(&ctx, &physical_plan)?;
+        // The retry replays the query from its start, so a plan that calls an async UDF keeps its
+        // error: the admin functions are registered as immutable, and a second run would repeat
+        // their side effect. The logical plan is read because a merge stage keeps the plan it
+        // ships to the regions out of the physical plan. The walk copies the expression trees of
+        // the plan, so it runs only after the cheap physical check found a stage to fall back
+        // from: a plan without one - a log query chains thousands of filters into one predicate -
+        // must not be walked, and is not.
         let stream: SendableRecordBatchStream =
-            if needs_broadcast_fallback(&physical_plan, allow_broadcast_fallback) {
+            if needs_broadcast_fallback(&physical_plan, allow_broadcast_fallback)
+                && !calls_async_udf(&plan)?
+            {
                 Box::pin(BroadcastFallbackStream::new(
                     stream,
                     BroadcastFallback {
                         engine: self.clone(),
                         plan,
                         query_ctx,
-                        physical_plan: physical_plan.clone(),
+                        physical_plan: Some(physical_plan.clone()),
                     },
                 ))
             } else {
@@ -1337,14 +1350,16 @@ struct BroadcastFallback {
     engine: DatafusionQueryEngine,
     plan: LogicalPlan,
     query_ctx: QueryContextRef,
-    /// The plan that failed. Its build side is released before the original plan is planned, as
-    /// the output metadata of the query keeps it alive and it charges the same memory pool.
-    physical_plan: Arc<dyn ExecutionPlan>,
+    /// The plan that failed, until the retry starts. Its build side is released before the
+    /// original plan is planned, as the output metadata of the query keeps it alive and it charges
+    /// the same memory pool. The plan is then dropped instead of being held for the rest of the
+    /// retry, so the builds of its other joins are not kept alive next to the ones of the retry.
+    physical_plan: Option<Arc<dyn ExecutionPlan>>,
 }
 
 impl BroadcastFallback {
     /// Plans and starts `plan` again without the broadcast materialization.
-    fn replan(&self) -> BoxFuture<'static, Result<SendableRecordBatchStream>> {
+    fn replan(&mut self) -> BoxFuture<'static, Result<SendableRecordBatchStream>> {
         let engine = self.engine.clone();
         let plan = self.plan.clone();
         let mut query_ctx = (*self.query_ctx).clone();
@@ -1352,8 +1367,11 @@ impl BroadcastFallback {
 
         // The retry runs against the pool the abandoned plan charged: the build side it
         // materialized is released first, so a query that fits is not refused for the memory of
-        // the plan it replaces.
-        MaterializeExec::release_cached_build(&self.physical_plan);
+        // the plan it replaces. The plan is dropped right after the release, whether or not it
+        // held a build side: nothing of a query that is not running may stay alive here.
+        if let Some(physical_plan) = self.physical_plan.take() {
+            MaterializeExec::release_cached_build(&physical_plan);
+        }
 
         async move {
             let mut ctx = engine.engine_context(Arc::new(query_ctx))?;
@@ -4550,7 +4568,7 @@ mod tests {
             engine: broadcast_fallback_engine(),
             plan: one_row_plan(),
             query_ctx: QueryContext::arc(),
-            physical_plan: plain_physical_plan(),
+            physical_plan: Some(plain_physical_plan()),
         }
     }
 
@@ -4777,7 +4795,7 @@ mod tests {
             Arc::new(TestMemoryExec::try_new(&partitions, arrow_schema.clone(), None).unwrap())
         };
 
-        let abandoned = MaterializeExec::new(build());
+        let abandoned = Arc::new(MaterializeExec::new(build()));
         abandoned.materialize(context.clone()).await.unwrap();
         assert_eq!(
             held,
@@ -4785,17 +4803,23 @@ mod tests {
             "the abandoned plan charges the whole pool"
         );
 
-        let fallback = BroadcastFallback {
+        let mut fallback = BroadcastFallback {
             engine: broadcast_fallback_engine(),
             plan: one_row_plan(),
             query_ctx: QueryContext::arc(),
-            physical_plan: Arc::new(abandoned.clone()),
+            physical_plan: Some(abandoned.clone()),
         };
+        assert_eq!(2, Arc::strong_count(&abandoned));
         let retried = fallback.replan().await.unwrap();
         assert_eq!(
             0,
             pool.reserved(),
             "the retry starts from the memory the abandoned plan gives back"
+        );
+        assert_eq!(
+            1,
+            Arc::strong_count(&abandoned),
+            "the fallback must not keep the plan it abandoned alive"
         );
         drop(retried);
 
@@ -4813,6 +4837,73 @@ mod tests {
         assert!(
             released.to_string().contains("was released"),
             "unexpected error: {released}"
+        );
+    }
+
+    /// The retry drops the plan it abandoned instead of holding it for the rest of the stream: the
+    /// builds of the other joins of that plan stay charged to the pool next to the ones of the
+    /// retry, and none of a query that is not running may stay alive.
+    #[tokio::test]
+    async fn test_broadcast_fallback_drops_the_abandoned_plan() {
+        let physical_plan = plain_physical_plan();
+        let mut fallback = BroadcastFallback {
+            engine: broadcast_fallback_engine(),
+            plan: one_row_plan(),
+            query_ctx: QueryContext::arc(),
+            physical_plan: Some(physical_plan.clone()),
+        };
+        assert_eq!(2, Arc::strong_count(&physical_plan));
+
+        let retried = fallback.replan().await.unwrap();
+        assert_eq!(
+            1,
+            Arc::strong_count(&physical_plan),
+            "the fallback holds the plan it abandoned"
+        );
+        assert!(fallback.physical_plan.is_none());
+        drop(retried);
+    }
+
+    /// A plan without a broadcast stage is never walked for async UDFs: the walk copies the
+    /// expression trees, and a log query folds thousands of filters into one predicate that no
+    /// SQL or PromQL depth check has bounded.
+    #[tokio::test]
+    async fn test_query_without_a_broadcast_stage_is_not_walked_for_async_udfs() {
+        common_telemetry::init_default_ut_logging();
+
+        // The predicate `build_filters` leaves behind: one left-deep `AND` chain.
+        let mut predicate = lit(true);
+        for _ in 0..4_000 {
+            predicate = datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+                Box::new(predicate),
+                datafusion_expr::Operator::And,
+                Box::new(lit(true)),
+            ));
+        }
+        let plan = LogicalPlan::Filter(
+            datafusion_expr::Filter::try_new(
+                predicate,
+                Arc::new(LogicalPlanBuilder::empty(true).build().unwrap()),
+            )
+            .unwrap(),
+        );
+
+        let walks = || ASYNC_UDF_WALKS.with(|walks| walks.get());
+        let before = walks();
+        let engine = broadcast_fallback_engine();
+        let result = engine
+            .exec_query_plan(plan, QueryContext::arc(), true)
+            .await;
+
+        assert_eq!(
+            before,
+            walks(),
+            "a plan without a broadcast stage must not be walked for async UDFs"
+        );
+        let err = result.expect_err("the depth limit rejects the chained predicate");
+        assert!(
+            err.to_string().to_lowercase().contains("depth"),
+            "the plan has to be rejected by the depth rule, got: {err}"
         );
     }
 
