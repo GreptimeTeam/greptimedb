@@ -37,9 +37,8 @@ use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
 pub use crate::hints::{
-    DISABLE_BROADCAST_MATERIALIZE_EXTENSION_KEY, LIVE_ANALYZE_METRICS_EXTENSION_KEY,
-    READ_PREFERENCE_EXTENSION_KEY, REMOTE_QUERY_ID_EXTENSION_KEY,
-    SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
+    LIVE_ANALYZE_METRICS_EXTENSION_KEY, READ_PREFERENCE_EXTENSION_KEY,
+    REMOTE_QUERY_ID_EXTENSION_KEY, SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
 use crate::protocol_ctx::ProtocolCtx;
 use crate::query_id::QueryId;
@@ -166,6 +165,11 @@ pub struct QueryContext {
     /// Local-only opt-in for logical metric writes, independent of ordinary-table batching.
     #[builder(default)]
     logical_batching_enabled: bool,
+    /// Local-only switch of the broadcast fallback: the retry replans the query without the
+    /// broadcast materialization. Never transported in protobuf extensions, as no datanode reads
+    /// it.
+    #[builder(default)]
+    disable_broadcast_materialize: bool,
     /// Track which protocol the query comes from.
     #[builder(default)]
     channel: Channel,
@@ -657,13 +661,12 @@ impl QueryContext {
     /// The query level fallback of a failed broadcast materialization replans with this switch, so
     /// the second plan is the frontend join the default planner produces.
     pub fn set_disable_broadcast_materialize(&mut self) {
-        self.set_extension(DISABLE_BROADCAST_MATERIALIZE_EXTENSION_KEY, "true");
+        self.disable_broadcast_materialize = true;
     }
 
     /// Whether this query must keep the frontend join instead of materializing a broadcast side.
     pub fn disable_broadcast_materialize(&self) -> bool {
-        self.extension(DISABLE_BROADCAST_MATERIALIZE_EXTENSION_KEY)
-            .is_some()
+        self.disable_broadcast_materialize
     }
 
     pub fn extensions(&self) -> HashMap<String, String> {
@@ -943,6 +946,7 @@ impl QueryContextBuilder {
             confirmed_writes: false,
             memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
+            disable_broadcast_materialize: self.disable_broadcast_materialize.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
             protocol_ctx: self.protocol_ctx.unwrap_or_default(),
@@ -1241,6 +1245,34 @@ mod test {
         );
         let restored = QueryContext::try_from(wire).unwrap();
         assert!(!restored.configuration_parameter().experimental_dist_join());
+    }
+
+    /// The switch of the broadcast fallback is frontend-local: it never enters the extensions of
+    /// the context, so no region read of the retried plan carries it to a datanode.
+    #[test]
+    fn test_disable_broadcast_materialize_stays_out_of_the_wire_context() {
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(!ctx.disable_broadcast_materialize());
+
+        ctx.set_disable_broadcast_materialize();
+        assert!(ctx.disable_broadcast_materialize());
+        assert!(
+            !ctx.extensions()
+                .contains_key("query.disable_broadcast_materialize"),
+            "the switch must not become an extension of the query context"
+        );
+
+        let wire: api::v1::QueryContext = ctx.into();
+        assert!(
+            !wire
+                .extensions
+                .contains_key("query.disable_broadcast_materialize")
+        );
+        assert!(
+            !QueryContext::try_from(wire)
+                .unwrap()
+                .disable_broadcast_materialize()
+        );
     }
 
     #[test]

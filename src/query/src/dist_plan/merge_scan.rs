@@ -78,8 +78,8 @@ use crate::dist_plan::dyn_filter_bridge::{
     resolve_scalar_subquery_dyn_filters,
 };
 use crate::dist_plan::{
-    FilterId, MaterializeExec, MaterializedInput, RemoteDynFilterProducerId,
-    RemoteDynFilterRegistryLease, Subscriber,
+    BroadcastMaterializeError, FilterId, MaterializeExec, MaterializedInput,
+    RemoteDynFilterProducerId, RemoteDynFilterRegistryLease, Subscriber,
 };
 use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCAN_REGIONS};
 use crate::options::{FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions};
@@ -567,14 +567,21 @@ pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
 pub(crate) const MAX_BROADCAST_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 /// Rejects an encoded remote plan that no region request can carry.
-fn ensure_broadcast_payload_fits(payload: usize) -> Result<()> {
+///
+/// The rejection is a [`BroadcastMaterializeError`]: only the broadcast stage ships such a payload,
+/// and a payload above the transport limit is a reason to run the query without the materialized
+/// build side instead of failing it.
+fn ensure_broadcast_payload_fits(
+    payload: usize,
+) -> std::result::Result<(), BroadcastMaterializeError> {
     if payload <= MAX_BROADCAST_PAYLOAD_BYTES {
         return Ok(());
     }
 
-    Err(DataFusionError::ResourcesExhausted(format!(
-        "the encoded broadcast build side is {payload} bytes, above the {MAX_BROADCAST_PAYLOAD_BYTES} bytes one region request can carry"
-    )))
+    Err(BroadcastMaterializeError::PayloadTooLarge {
+        payload,
+        limit: MAX_BROADCAST_PAYLOAD_BYTES,
+    })
 }
 
 /// The broadcast variant additionally owns the [`MaterializeExec`] that evaluates the build
@@ -876,12 +883,17 @@ impl MergeScanExec {
                     let prepared = broadcast
                         .prepared
                         .get_or_init(move || async move {
-                            Self::encode_plan(&encode_input)
-                                .and_then(|payload| {
-                                    ensure_broadcast_payload_fits(payload.len())?;
-                                    Ok(payload)
-                                })
-                                .map_err(Arc::new)
+                            let payload = Self::encode_plan(&encode_input).map_err(|error| {
+                                Arc::new(DataFusionError::External(Box::new(
+                                    BroadcastMaterializeError::Encode {
+                                        message: error.to_string(),
+                                    },
+                                )))
+                            })?;
+                            ensure_broadcast_payload_fits(payload.len()).map_err(|error| {
+                                Arc::new(DataFusionError::External(Box::new(error)))
+                            })?;
+                            Ok::<Bytes, Arc<DataFusionError>>(payload)
                         })
                         .await
                         .clone()
@@ -1857,8 +1869,9 @@ mod tests {
         let error = ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES + 1)
             .expect_err("an oversized payload is rejected");
         assert!(
-            matches!(error, DataFusionError::ResourcesExhausted(_)),
-            "an oversized payload is a resource limit, got {error:?}"
+            matches!(error, BroadcastMaterializeError::PayloadTooLarge { .. }),
+            "an oversized payload is a failure of the broadcast stage, so the query falls back \
+             to the frontend join, got {error:?}"
         );
     }
 
