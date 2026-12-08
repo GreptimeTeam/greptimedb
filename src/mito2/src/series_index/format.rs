@@ -132,6 +132,7 @@ impl SequenceTieRanges {
                 }
             }
         }
+        overlaps.shrink_to_fit();
         Some(Self { overlaps })
     }
 
