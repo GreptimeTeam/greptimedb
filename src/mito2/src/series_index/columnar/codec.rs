@@ -80,12 +80,18 @@ pub(crate) const RELEASED_OUTPUT_BYTES: usize = 64 * 1024;
 /// requirement, and it is refused before it reaches the decoder.
 const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
 
+/// Retain one small, idle decompressor per thread. A one-shot decode normally needs only the
+/// context's fixed workspace, since it writes into the caller's output buffer.
+const RETAINED_CONTEXT_BYTES: usize = 256 * 1024;
+
+std::thread_local! {
+    static PAYLOAD_CONTEXT: std::cell::RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 std::thread_local! {
-    /// Decompression contexts this thread has built. A stream must build one and reuse it for
-    /// every block it decodes, which nothing observable outside that stream shows, so tests
-    /// count the allocations directly. The counter is thread-local because a current-thread
-    /// runtime polls a stream on one thread and a decoder never moves between streams.
+    /// Decompression contexts created on the current test thread.
     static CONTEXTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -95,25 +101,18 @@ pub(crate) fn contexts_built() -> usize {
     CONTEXTS_BUILT.with(std::cell::Cell::get)
 }
 
-/// Scratch state for synchronous decoding of one sample block's columns.
-/// The caller reserves decoded column memory before allocating this output buffer.
-/// A stream owns one decoder and reuses it for every block it reads; no buffer or context is
-/// shared with another stream or retained in a cache.
+/// Output scratch for synchronous decoding of sample columns. The stream owns the output buffer,
+/// and callers reserve decoded column memory before allocating it. The decompression context is
+/// borrowed synchronously from the active thread, so an idle stream never pins a context.
 #[derive(Default)]
 pub(crate) struct PayloadDecoder {
-    context: Option<zstd::zstd_safe::DCtx<'static>>,
     output: Vec<u8>,
 }
 
 impl PayloadDecoder {
-    /// Releases the decompression context and any scratch above [`RELEASED_OUTPUT_BYTES`].
-    ///
-    /// A stream calls this before it waits for I/O that does not need the decoder: the context is
-    /// its only sizeable state, and the next compressed block builds it again. A modest output
-    /// buffer survives, so consecutive blocks of one stream still share it.
+    /// Releases scratch above [`RELEASED_OUTPUT_BYTES`] before waiting for the remaining columns.
     pub(crate) fn release(&mut self) {
-        self.context = None;
-        self.output.clear();
+        self.output.truncate(RELEASED_OUTPUT_BYTES);
         self.output.shrink_to(RELEASED_OUTPUT_BYTES);
     }
 
@@ -146,35 +145,35 @@ impl PayloadDecoder {
                     zstd::zstd_safe::find_frame_compressed_size(bytes).ok() == Some(bytes.len()),
                     "series payload is not one zstd frame",
                 )?;
-                let context = match self.context {
-                    Some(ref mut context) => context,
-                    None => {
-                        let created = zstd::zstd_safe::DCtx::try_create()
-                            .ok_or_else(|| invalid("cannot allocate series decoder context"))?;
-                        #[cfg(test)]
-                        CONTEXTS_BUILT.with(|built| built.set(built.get() + 1));
-                        self.context.insert(created)
+                // The validated metadata length bounds the destination, even if the reused
+                // allocation is larger or the frame declares a different decoded size.
+                if decoded > self.output.len() {
+                    self.output
+                        .try_reserve_exact(decoded - self.output.len())
+                        .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
+                    self.output.resize(decoded, 0);
+                }
+                let output = &mut self.output[..decoded];
+                let written = PAYLOAD_CONTEXT.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let context = match slot.as_mut() {
+                        Some(context) => context,
+                        None => {
+                            let created = zstd::zstd_safe::DCtx::try_create()
+                                .ok_or_else(|| invalid("cannot allocate series decoder context"))?;
+                            #[cfg(test)]
+                            CONTEXTS_BUILT.with(|built| built.set(built.get() + 1));
+                            slot.insert(created)
+                        }
+                    };
+                    let result = context.decompress(output, bytes);
+                    if context.sizeof() > RETAINED_CONTEXT_BYTES {
+                        *slot = None;
                     }
-                };
-                // Reset even after a previous corrupt, truncated, or oversized frame.
-                context
-                    .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
-                    .map_err(|e| invalid(format!("series decoder reset: {e}")))?;
-                self.output.clear();
-                // The bounded, validated metadata length controls the allocation,
-                // never the frame's claimed size. One extra byte detects overflow.
-                self.output
-                    .try_reserve_exact(decoded + 1)
-                    .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
-                zstd::stream::read::Decoder::with_context(bytes, context)
-                    .take(decoded as u64 + 1)
-                    .read_to_end(&mut self.output)
-                    .map_err(|e| invalid(format!("series decompression: {e}")))?;
-                require(
-                    self.output.len() == decoded,
-                    "series decoded length mismatch",
-                )?;
-                Ok(&self.output)
+                    result.map_err(|e| invalid(format!("series decompression: {e}")))
+                })?;
+                require(written == decoded, "series decoded length mismatch")?;
+                Ok(output)
             }
             id => Err(unsupported(format!("series compression {id}"))),
         }
@@ -184,10 +183,6 @@ impl PayloadDecoder {
 /// Test-only views of the decoder's scratch, so a test can assert what a release gives back.
 #[cfg(test)]
 impl PayloadDecoder {
-    pub(crate) fn holds_context(&self) -> bool {
-        self.context.is_some()
-    }
-
     pub(crate) fn retained_output_bytes(&self) -> usize {
         self.output.capacity()
     }
@@ -213,29 +208,29 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 
 pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
-    offset: usize,
 }
 impl<'a> Cursor<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+        Self { bytes }
     }
     pub(crate) fn remaining(&self) -> usize {
-        self.bytes.len() - self.offset
+        self.bytes.len()
     }
     pub(crate) fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let end = self
-            .offset
-            .checked_add(count)
-            .ok_or_else(|| invalid("series length overflow"))?;
-        let result = self
+        let (result, rest) = self
             .bytes
-            .get(self.offset..end)
+            .split_at_checked(count)
             .ok_or_else(|| invalid("truncated series payload"))?;
-        self.offset = end;
+        self.bytes = rest;
         Ok(result)
     }
+    #[inline(always)]
     pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        let Some((&byte, rest)) = self.bytes.split_first() else {
+            return Err(invalid("truncated series payload"));
+        };
+        self.bytes = rest;
+        Ok(byte)
     }
     pub(crate) fn u16(&mut self) -> Result<u16> {
         let b = self.take(2)?;
@@ -261,16 +256,23 @@ impl<'a> Cursor<'a> {
             .map_err(|_| invalid("invalid series UTF-8"))
     }
     pub(crate) fn varint(&mut self) -> Result<u64> {
-        let mut value = 0;
-        for shift in (0..70).step_by(7) {
-            let byte = self.u8()?;
-            require(shift != 63 || byte <= 1, "series varint overflow")?;
-            value |= u64::from(byte & 127) << shift;
-            if byte & 128 == 0 {
+        let first = self.u8()?;
+        if first < 128 {
+            return Ok(u64::from(first));
+        }
+        let mut value = u64::from(first & 127);
+        for (index, &byte) in self.bytes.iter().take(9).enumerate() {
+            // At the tenth byte, only the top bit of a u64 can still be set.
+            if index == 8 && byte > 1 {
+                return Err(invalid("series varint overflow"));
+            }
+            value |= u64::from(byte & 127) << (7 * (index + 1));
+            if byte < 128 {
+                self.bytes = &self.bytes[index + 1..];
                 return Ok(value);
             }
         }
-        Err(invalid("series varint overflow"))
+        Err(invalid("truncated series payload"))
     }
     pub(crate) fn end(self) -> Result<()> {
         require(self.remaining() == 0, "trailing series payload bytes")

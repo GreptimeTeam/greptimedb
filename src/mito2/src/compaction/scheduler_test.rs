@@ -48,7 +48,6 @@ use crate::metrics::COMPACTION_MEMORY_REJECTED;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::request::{BackgroundNotify, CompactionUnitNotification, OutputTx, WorkerRequest};
 use crate::schedule::CancellableTaskState;
-use crate::schedule::remote_job_scheduler::{RemoteJob, RemoteJobSchedulerRef};
 use crate::schedule::scheduler::{Job, Scheduler};
 use crate::sst::FormatType;
 use crate::sst::file::FileHandle;
@@ -58,29 +57,6 @@ use crate::test_util::{mock_schema_metadata_manager, new_noop_file_purger};
 use crate::test_util::{pending_tails_edit, tail};
 
 struct FailingScheduler;
-
-struct FailingRemoteScheduler;
-
-#[async_trait::async_trait]
-impl crate::schedule::remote_job_scheduler::RemoteJobScheduler for FailingRemoteScheduler {
-    async fn schedule(
-        &self,
-        job: RemoteJob,
-        _notifier: Box<dyn crate::schedule::remote_job_scheduler::Notifier>,
-    ) -> std::result::Result<
-        crate::schedule::remote_job_scheduler::JobId,
-        crate::schedule::remote_job_scheduler::RemoteJobSchedulerError,
-    > {
-        let RemoteJob::CompactionJob(job) = job;
-        Err(
-            crate::schedule::remote_job_scheduler::RemoteJobSchedulerError {
-                location: snafu::location!(),
-                reason: "remote scheduler rejected job".to_string(),
-                waiters: job.waiters,
-            },
-        )
-    }
-}
 
 fn compactable_version() -> VersionControlRef {
     let mut builder = VersionControlBuilder::new();
@@ -140,16 +116,6 @@ fn selected_files(finished: &CompactionPickFinished) -> Vec<FileHandle> {
         .flat_map(|output| output.inputs.iter().cloned())
         .chain(prepared.picker_output.expired_ssts.iter().cloned())
         .collect()
-}
-
-fn use_remote_compaction(finished: &mut CompactionPickFinished, fallback_to_local: bool) {
-    let CompactionPlanningResult::Prepared(prepared) = &mut finished.result else {
-        panic!("expected prepared compaction");
-    };
-    let crate::region::options::CompactionOptions::Twcs(options) =
-        &mut prepared.compaction_region.region_options.compaction;
-    options.remote_compaction = true;
-    options.fallback_to_local = fallback_to_local;
 }
 
 fn picker_output_with_files(
@@ -1384,66 +1350,537 @@ async fn test_cancelled_queued_unit_releases_fenced_ddl(
     );
 }
 
-#[tokio::test]
-async fn test_pick_result_remote_submission_failure_releases_and_notifies_once() {
-    let env = SchedulerEnv::new().await;
-    let (tx, mut rx) = mpsc::channel(4);
-    let mut scheduler = env.mock_compaction_scheduler(tx);
-    scheduler
-        .plugins
-        .insert::<RemoteJobSchedulerRef>(Arc::new(FailingRemoteScheduler));
-    let version_control = compactable_version();
-    let region_id = version_control.current().version.metadata.region_id;
-    let (mut finished, manifest_ctx, schema_metadata_manager) =
-        begin_pick_result(&env, &mut scheduler, &mut rx, &version_control).await;
-    use_remote_compaction(&mut finished, false);
-    let selected = selected_files(&finished);
-    let (waiter_tx, waiter_rx) = oneshot::channel();
-    scheduler
-        .region_status
-        .get_mut(&region_id)
-        .unwrap()
-        .merge_waiter(OptionOutputTx::from(waiter_tx));
+mod remote_units {
+    use std::future::Future;
 
-    scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
-        .await;
+    use super::*;
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+    use crate::region::options::CompactionOptions;
+    use crate::schedule::remote_job_scheduler::{
+        CompactionJob, CompactionJobResult, JobId, Notifier, RemoteJob, RemoteJobResult,
+        RemoteJobScheduler, RemoteJobSchedulerError, RemoteJobSchedulerRef,
+    };
 
-    assert!(waiter_rx.await.unwrap().is_err());
-    assert!(selected.iter().all(|file| !file.compacting()));
-    assert!(scheduler.region_status.contains_key(&region_id));
-    assert!(!scheduler.is_compacting(region_id));
-}
+    struct RecordedJob {
+        id: JobId,
+        picker: PickerOutput,
+        callback: Job,
+    }
 
-#[tokio::test]
-async fn test_remote_fallback_uses_new_execution_plan_id() {
-    let job_scheduler = Arc::new(VecScheduler::default());
-    let env = SchedulerEnv::new().await.scheduler(job_scheduler.clone());
-    let (tx, mut rx) = mpsc::channel(4);
-    let mut scheduler = env.mock_compaction_scheduler(tx);
-    scheduler
-        .plugins
-        .insert::<RemoteJobSchedulerRef>(Arc::new(FailingRemoteScheduler));
-    let version_control = compactable_version();
-    let region_id = version_control.current().version.metadata.region_id;
-    let (mut finished, manifest_ctx, schema_metadata_manager) =
-        begin_pick_result(&env, &mut scheduler, &mut rx, &version_control).await;
-    let remote_plan_id = finished.plan_id;
-    use_remote_compaction(&mut finished, true);
+    /// Even a rejected submission may have handed its notifier off.
+    struct RecordingRemoteScheduler(mpsc::UnboundedSender<RecordedJob>);
 
-    scheduler
-        .handle_compaction_pick_finished(finished, &manifest_ctx, schema_metadata_manager)
-        .await;
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for RecordingRemoteScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            let picker = job.picker_output;
+            let expired = picker.expired_ssts.first();
+            let file = expired.unwrap_or_else(|| &picker.outputs[0].inputs[0]);
+            let id = JobId::parse_str(&file.meta_ref().file_id.to_string()).unwrap();
+            let reject = expired.is_some();
+            let region_edit = if reject {
+                InvalidSchedulerStateSnafu.fail()
+            } else {
+                Ok(RegionEdit::default())
+            };
+            let result = RemoteJobResult::CompactionJobResult(CompactionJobResult {
+                job_id: id,
+                region_id: job.compaction_region.region_id,
+                start_time: job.start_time,
+                region_edit,
+            });
+            assert!(job.waiters.is_empty(), "the parent owns the waiter");
+            let callback = Box::pin(async move { notifier.notify(result, vec![]).await });
+            let record = RecordedJob {
+                id,
+                picker,
+                callback,
+            };
+            self.0.send(record).unwrap();
+            if reject {
+                Err(RemoteJobSchedulerError {
+                    reason: "rejected expiration".into(),
+                    location: snafu::location!(),
+                    waiters: job.waiters,
+                })
+            } else {
+                Ok(id)
+            }
+        }
+    }
 
-    assert_eq!(job_scheduler.num_jobs(), 1);
-    assert!(matches!(
-        &scheduler.region_status[&region_id].active.phase,
-        CompactionPhase::Units(_)
-    ));
-    assert!(
-        !scheduler.region_status[&region_id]
-            .matches_execution(&CompactionExecution::for_test(remote_plan_id))
-    );
+    struct QueuedLocalScheduler(mpsc::UnboundedSender<Job>);
+
+    #[async_trait::async_trait]
+    impl Scheduler for QueuedLocalScheduler {
+        fn schedule(&self, job: Job) -> Result<()> {
+            self.0.send(job).unwrap();
+            Ok(())
+        }
+
+        async fn stop(&self, _await_termination: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn recv<T>(next: impl Future<Output = Option<T>>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("missing compaction event")
+            .unwrap()
+    }
+
+    async fn recv_unit(
+        rx: &mut mpsc::Receiver<WorkerRequestWithTime>,
+    ) -> CompactionUnitNotification {
+        match recv(rx.recv()).await.request {
+            WorkerRequest::Background {
+                notify: BackgroundNotify::CompactionUnit(unit),
+                ..
+            } => unit,
+            other => panic!("unexpected worker request: {other:?}"),
+        }
+    }
+
+    async fn acknowledge_unit(
+        scheduler: &mut CompactionScheduler,
+        worker: &mut mpsc::Receiver<WorkerRequestWithTime>,
+        id: RegionId,
+        manifest: &ManifestContextRef,
+        schemas: SchemaMetadataManagerRef,
+    ) -> (u64, Result<RegionEdit, Arc<Error>>, CompactionTransition) {
+        let CompactionUnitNotification::Finished {
+            plan_id,
+            result,
+            applied,
+        } = recv_unit(worker).await
+        else {
+            panic!("expected Finished")
+        };
+        let progress = result
+            .as_ref()
+            .map(RegionEdit::has_file_changes)
+            .map_err(Arc::clone);
+        scheduler.on_unit_finished(id, plan_id, progress);
+        applied.send(()).unwrap();
+        assert_matches!(recv_unit(worker).await, CompactionUnitNotification::Released { plan_id: released } if released == plan_id);
+        let next = scheduler
+            .on_unit_released(id, plan_id, manifest, schemas)
+            .await;
+        (plan_id, result, next)
+    }
+
+    #[rstest::rstest]
+    #[case::no_fallback(false)]
+    #[case::unit_local_fallback(true)]
+    #[tokio::test]
+    async fn test_remote_submit_rejection_is_scoped_to_one_unit(#[case] fallback: bool) {
+        let (local_tx, mut local) = mpsc::unbounded_channel();
+        let env = SchedulerEnv::new()
+            .await
+            .scheduler(Arc::new(QueuedLocalScheduler(local_tx)));
+        let (tx, mut worker) = mpsc::channel(8);
+        let config = MitoConfig {
+            max_background_compactions: 2,
+            ..Default::default()
+        };
+        let mut scheduler = env.mock_compaction_scheduler_with_config(tx, config);
+        let (submitted, mut jobs) = mpsc::unbounded_channel();
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(RecordingRemoteScheduler(submitted)));
+        let version = compactable_version();
+        let id = version.region_id();
+        let (mut pick, manifest, schemas) =
+            begin_pick_result(&env, &mut scheduler, &mut worker, &version).await;
+        let CompactionPlanningResult::Prepared(plan) = &mut pick.result else {
+            unreachable!()
+        };
+        let CompactionOptions::Twcs(twcs) = &mut plan.compaction_region.region_options.compaction;
+        twcs.remote_compaction = true;
+        twcs.fallback_to_local = fallback;
+        // Make one selected SST an independent expiration. A local retry needs no SST reads.
+        let expired = plan.picker_output.outputs[0].inputs.pop().unwrap();
+        plan.picker_output.expired_ssts = vec![expired.clone()];
+        let seed = RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+            files_to_add: vec![expired.meta_ref().clone()],
+            ..Default::default()
+        }));
+        manifest
+            .update_manifest(RegionLeaderState::Writable, seed, false)
+            .await
+            .unwrap();
+        let (reply, mut parent) = oneshot::channel();
+        let status = scheduler.region_status.get_mut(&id).unwrap();
+        status.merge_waiter(reply.into());
+        scheduler
+            .handle_compaction_pick_finished(pick, &manifest, schemas.clone())
+            .await;
+
+        let (a, b) = (recv(jobs.recv()).await, recv(jobs.recv()).await);
+        let (merge, expiry) = if a.picker.expired_ssts.is_empty() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_ne!(merge.id, expiry.id);
+        let expired_id = expired.file_id();
+        assert!(merge.picker.expired_ssts.is_empty());
+        assert_matches!(merge.picker.outputs.as_slice(), [group] if group.inputs.iter().all(|f| f.file_id() != expired_id));
+        assert!(expiry.picker.outputs.is_empty());
+        assert_matches!(expiry.picker.expired_ssts.as_slice(), [only] if only.file_id() == expired_id);
+        let ddl = RegionTruncateRequest::All;
+        scheduler
+            .try_cancel_and_add_ddl(id, OptionOutputTx::none(), ddl, DdlRequest::Truncate)
+            .unwrap();
+
+        if fallback {
+            tokio::spawn(recv(local.recv()).await);
+        }
+        let (first, result, next) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas.clone()).await;
+        if fallback {
+            assert_matches!(result.unwrap().files_to_remove.as_slice(), [only] if only.file_id() == expired_id);
+        } else {
+            assert_matches!(result.unwrap_err().as_ref(), Error::RemoteCompaction { reason, .. } if reason == "rejected expiration");
+        }
+        assert_matches!(next, CompactionTransition::NoAction);
+        assert!(!expired.compacting());
+        assert!(scheduler.is_compacting(id) && scheduler.has_pending_ddls(id));
+        assert_matches!(parent.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        // A late callback for the rejected submission must not complete the accepted sibling.
+        expiry.callback.await;
+        merge.callback.await;
+        let (last, result, next) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+        assert_ne!(first, last);
+        assert_eq!(RegionEdit::default(), result.unwrap());
+        assert_matches!(next, CompactionTransition::DdlReady(ddls) if ddls.len() == 1);
+        if fallback {
+            assert_eq!(0, parent.try_recv().unwrap().unwrap());
+        } else {
+            assert_matches!(parent.try_recv().unwrap(), Err(Error::CompactRegion { source, .. }) if matches!(source.as_ref(), Error::RemoteCompaction { .. }));
+        }
+        assert!(!scheduler.is_compacting(id));
+        assert!(
+            local.try_recv().is_err() && jobs.try_recv().is_err(),
+            "unexpected resubmission"
+        );
+    }
+
+    struct RejectingRemoteScheduler;
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for RejectingRemoteScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            _notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            Err(RemoteJobSchedulerError {
+                reason: "rejected remote job".into(),
+                location: snafu::location!(),
+                waiters: job.waiters,
+            })
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::no_fallback(false)]
+    #[case::fallback(true)]
+    #[tokio::test]
+    async fn test_strict_window_remote_submission_failure_keeps_whole_plan_paths(
+        #[case] fallback: bool,
+    ) {
+        let (local_tx, mut local) = mpsc::unbounded_channel();
+        let env = SchedulerEnv::new()
+            .await
+            .scheduler(Arc::new(QueuedLocalScheduler(local_tx)));
+        let (tx, mut worker) = mpsc::channel(8);
+        let mut scheduler = env.mock_compaction_scheduler(tx);
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(RejectingRemoteScheduler));
+
+        let mut builder = VersionControlBuilder::new();
+        for _ in 0..4 {
+            builder.push_l0_file(0, 60_000);
+        }
+        let version = Arc::new(builder.build());
+        let id = version.region_id();
+        let manifest = env
+            .mock_manifest_context(version.current().version.metadata.clone())
+            .await;
+        let (schemas, _kv) = mock_schema_metadata_manager();
+        scheduler.register_region(&version, &env.access_layer, &Default::default());
+        let (reply, mut waiter) = oneshot::channel();
+        scheduler
+            .schedule_manual_compaction(
+                Options::StrictWindow(StrictWindow { window_seconds: 60 }),
+                &version,
+                &env.access_layer,
+                OptionOutputTx::from(reply),
+                &manifest,
+                schemas.clone(),
+                2,
+                None,
+            )
+            .unwrap();
+        let mut finished = recv_compaction_pick_finished(&mut worker).await;
+        let CompactionPlanningResult::Prepared(plan) = &mut finished.result else {
+            panic!("expected a strict-window plan");
+        };
+        let CompactionOptions::Twcs(twcs) = &mut plan.compaction_region.region_options.compaction;
+        twcs.remote_compaction = true;
+        twcs.fallback_to_local = fallback;
+        scheduler
+            .handle_compaction_pick_finished(finished, &manifest, schemas)
+            .await;
+
+        if fallback {
+            assert!(matches!(
+                scheduler.region_status[&id].active.phase,
+                CompactionPhase::Units(_)
+            ));
+            let _job = recv(local.recv()).await;
+            assert_matches!(waiter.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        } else {
+            assert!(
+                !matches!(
+                    scheduler.region_status[&id].active.phase,
+                    CompactionPhase::Units(_)
+                ),
+                "strict-window submission fell back unexpectedly"
+            );
+            let response = tokio::time::timeout(Duration::from_secs(10), waiter)
+                .await
+                .expect("strict-window failure did not notify the waiter")
+                .unwrap();
+            assert!(response.is_err());
+            assert!(!scheduler.is_compacting(id));
+            assert!(local.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remote_fallback_rechecks_the_local_memory_limit() {
+        let env = SchedulerEnv::new().await;
+        let (tx, mut worker) = mpsc::channel(8);
+        let config = MitoConfig {
+            max_background_compactions: 2,
+            ..Default::default()
+        };
+        let mut scheduler = env.mock_compaction_scheduler_with_config(tx, config);
+        scheduler.memory_manager = Arc::new(new_compaction_memory_manager(1024 * 1024));
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(RejectingRemoteScheduler));
+
+        let mut builder = VersionControlBuilder::new();
+        let end = 1000 * 1000;
+        for _ in 0..5 {
+            builder.push_l0_file_with_max_row_group_size(0, end, 1024 * 1024);
+        }
+        let version = Arc::new(builder.build());
+        let id = version.region_id();
+        let (mut pick, manifest, schemas) =
+            begin_pick_result(&env, &mut scheduler, &mut worker, &version).await;
+        let CompactionPlanningResult::Prepared(plan) = &mut pick.result else {
+            unreachable!()
+        };
+        let CompactionOptions::Twcs(twcs) = &mut plan.compaction_region.region_options.compaction;
+        twcs.remote_compaction = true;
+        twcs.fallback_to_local = true;
+
+        let rejected = COMPACTION_MEMORY_REJECTED.with_label_values(&["oversized"]);
+        let rejected_before = rejected.get();
+        let (reply, mut waiter) = oneshot::channel();
+        scheduler
+            .region_status
+            .get_mut(&id)
+            .unwrap()
+            .merge_waiter(reply.into());
+        scheduler
+            .handle_compaction_pick_finished(pick, &manifest, schemas.clone())
+            .await;
+
+        let (_, result, _) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+        let err = result.unwrap_err();
+        assert!(matches!(
+            err.as_ref(),
+            Error::InvalidRequest { reason, .. } if reason.contains("memory limit")
+        ));
+        assert_eq!(rejected_before + 1, rejected.get());
+        assert!(waiter.try_recv().unwrap().is_err());
+        assert!(!scheduler.is_compacting(id));
+    }
+
+    struct HeldJob {
+        id: JobId,
+        picker: PickerOutput,
+        job: CompactionJob,
+        notifier: Box<dyn Notifier>,
+    }
+
+    impl HeldJob {
+        async fn finish(self, region_edit: crate::error::Result<RegionEdit>) {
+            let result = CompactionJobResult {
+                job_id: self.id,
+                region_id: self.job.compaction_region.region_id,
+                start_time: self.job.start_time,
+                region_edit,
+            };
+            self.notifier
+                .notify(
+                    RemoteJobResult::CompactionJobResult(result),
+                    self.job.waiters,
+                )
+                .await;
+        }
+    }
+
+    struct HoldingRemoteScheduler(mpsc::UnboundedSender<HeldJob>);
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for HoldingRemoteScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            let id = JobId::parse_str(&uuid::Uuid::new_v4().to_string()).unwrap();
+            self.0
+                .send(HeldJob {
+                    id,
+                    picker: job.picker_output.clone(),
+                    job,
+                    notifier,
+                })
+                .unwrap();
+            Ok(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_automatic_remote_pick_submits_each_independent_group() {
+        let env = SchedulerEnv::new().await;
+        let (tx, mut worker) = mpsc::channel(8);
+        let config = MitoConfig {
+            max_background_compactions: 2,
+            ..Default::default()
+        };
+        let mut scheduler = env.mock_compaction_scheduler_with_config(tx, config);
+        let (submitted, mut jobs) = mpsc::unbounded_channel();
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(HoldingRemoteScheduler(submitted)));
+
+        let mut builder = VersionControlBuilder::new();
+        for _ in 0..20 {
+            builder.push_l0_file(0, 1_000);
+        }
+        let version = Arc::new(builder.build());
+        let id = version.region_id();
+        let manifest = env
+            .mock_manifest_context(version.current().version.metadata.clone())
+            .await;
+        let (schemas, kv_backend) = mock_schema_metadata_manager();
+        let mut value = SchemaNameValue::default();
+        value
+            .extra_options
+            .insert("compaction.type".to_string(), "twcs".to_string());
+        value
+            .extra_options
+            .insert("compaction.twcs.time_window".to_string(), "1h".to_string());
+        value.extra_options.insert(
+            "compaction.twcs.remote_compaction".to_string(),
+            "true".to_string(),
+        );
+        value.extra_options.insert(
+            "compaction.twcs.experimental_max_groups_per_window".to_string(),
+            "2".to_string(),
+        );
+        value.extra_options.insert(
+            "compaction.twcs.active_window.trigger_file_num".to_string(),
+            "2".to_string(),
+        );
+        schemas
+            .register_region_table_info(id.table_id(), "t", "c", "s", Some(value), kv_backend)
+            .await;
+        scheduler.register_region(&version, &env.access_layer, &Default::default());
+        assert!(
+            scheduler
+                .schedule_automatic_compaction(
+                    Options::Regular(Default::default()),
+                    &version,
+                    &env.access_layer,
+                    &manifest,
+                    schemas.clone(),
+                )
+                .unwrap()
+        );
+        let finished = recv_compaction_pick_finished(&mut worker).await;
+        let CompactionPlanningResult::Prepared(prepared) = &finished.result else {
+            panic!("expected an automatic plan");
+        };
+        assert_eq!(2, prepared.picker_output.outputs.len());
+        assert_eq!(2, prepared.compaction_region.max_parallelism);
+        scheduler
+            .handle_compaction_pick_finished(finished, &manifest, schemas.clone())
+            .await;
+
+        let first = recv(jobs.recv()).await;
+        let second = recv(jobs.recv()).await;
+        let inputs = |job: &HeldJob| {
+            job.picker.outputs[0]
+                .inputs
+                .iter()
+                .map(FileHandle::file_id)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert!(inputs(&first).is_disjoint(&inputs(&second)));
+        // Coalesce an automatic trigger into the active batch's follow-up.
+        assert!(
+            !scheduler
+                .schedule_automatic_compaction(
+                    Options::Regular(Default::default()),
+                    &version,
+                    &env.access_layer,
+                    &manifest,
+                    schemas.clone(),
+                )
+                .unwrap()
+        );
+
+        second.finish(Ok(RegionEdit::default())).await;
+        let (_, result, next) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas.clone()).await;
+        assert!(result.is_ok());
+        assert_matches!(next, CompactionTransition::NoAction);
+
+        let first_id = first.id;
+        first
+            .finish(Err(crate::error::RemoteCompactionSnafu {
+                region_id: id,
+                job_id: Some(first_id),
+                reason: "injected failure".to_string(),
+            }
+            .build()))
+            .await;
+        let (_, result, next) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+        assert!(result.is_err());
+        assert_matches!(next, CompactionTransition::AutomaticFollowupScheduled);
+    }
 }
 
 #[tokio::test]

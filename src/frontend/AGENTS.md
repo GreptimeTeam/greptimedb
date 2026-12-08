@@ -159,6 +159,9 @@ cargo nextest run -p frontend
   local `RegionServer` adapter vs `NodeClients` RPC), MetaClient usage, and
   whether heartbeat matters. The builder defaults local invalidation to its
   layered cache registry; callers may supply a custom invalidator.
+- Distributed rolling upgrades proceed `metasrv -> datanode -> frontend`:
+  `frontend` upgrades last and may rely on `metasrv` and `datanode` already
+  running the new version.
 
 ## Maintenance contract
 

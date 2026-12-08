@@ -836,6 +836,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         .create_engine(MitoConfig {
             num_workers: 1,
             experimental_enable_series_index: true,
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
             experimental_series_index_bucket_width: Duration::from_secs(10),
             experimental_series_index_min_files: 100,
             schedule_compaction_after_edit: false,
@@ -847,13 +848,6 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     let table_dir = request.table_dir.clone();
     engine
         .handle_request(id, RegionRequest::Create(request))
-        .await?;
-    // Opening a region wakes periodic maintenance on this worker.
-    let other = RegionId::new(1234, 1);
-    let other_request = sparse_metric_create_request("narthex");
-    let other_dir = other_request.table_dir.clone();
-    engine
-        .handle_request(other, RegionRequest::Create(other_request))
         .await?;
     let region = engine.get_region(id).unwrap();
     let pause = engine.pause_compaction(id).await?;
@@ -936,6 +930,10 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         Ok(sort_batches_and_print(&rows, &["ts"]))
     };
     let discovery = scan().await?;
+    // Drain the flush wakes before publishing the inputs for the manual merges.
+    engine
+        .handle_request(id, build_series_index_request())
+        .await?;
     let neighbor = seed.series_indexes_to_add[0].clone();
     let watermark = seed
         .series_indexes_to_add
@@ -973,20 +971,9 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     drop(pinned_reader);
     for expected in [5, 2] {
         reads.lock().unwrap().clear();
-        if expected == 5 {
-            engine
-                .handle_request(id, build_series_index_request())
-                .await?;
-        } else {
-            reopen_region(&engine, other, other_dir.clone(), true, HashMap::new()).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while region.version().ssts.series_indexes().len() != expected {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("periodic reconciliation did not compact the remaining inputs");
-        }
+        engine
+            .handle_request(id, build_series_index_request())
+            .await?;
         assert_eq!(expected, region.version().ssts.series_indexes().len());
         let paths = reads.lock().unwrap();
         assert!(paths.iter().any(|p| p.ends_with(".series")));

@@ -346,6 +346,22 @@ impl Instance {
         )
     }
 
+    /// Resolves the request's Flow memory scope before a statement or a plan is
+    /// dispatched, so every nested execution of the request shares one budget
+    /// (see `QueryEngine::with_flow_memory_scope_fallible`).
+    ///
+    /// The resolution is fallible and rejects a budget this build cannot enforce
+    /// or cannot parse: not every statement reaches `engine_context` (a literal
+    /// `INSERT ... VALUES` is written through the statement executor's fast
+    /// path), so relying on the engine to refuse it later would let such a
+    /// statement run unbudgeted. A request that declares no budget, or whose
+    /// context already carries a scope, comes back unchanged.
+    fn attach_flow_memory_scope(&self, query_ctx: QueryContextRef) -> Result<QueryContextRef> {
+        self.query_engine()
+            .with_flow_memory_scope_fallible(query_ctx)
+            .context(ExecLogicalPlanSnafu)
+    }
+
     /// Registers the statement in the process list if `stmt_for_log`, which
     /// [StatementForLog::new] built from it, is `Tracked`.
     async fn query_statement(
@@ -405,6 +421,7 @@ impl Instance {
         query_ctx: QueryContextRef,
         query_interceptor: Option<&SqlQueryInterceptorRef<Error>>,
     ) -> Result<Output> {
+        let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         match stmt {
             Statement::Query(_) | Statement::Explain(_) | Statement::Delete(_) => {
                 // TODO: remove this when format is supported in datafusion
@@ -642,6 +659,46 @@ fn attach_timeout(
     Ok(output)
 }
 
+/// Information-schema-backed `SHOW` variants whose output schema is derived
+/// from a [`DataFrame`] during `Describe`.
+#[derive(Debug, Clone, Copy)]
+enum DescribableShow<'a> {
+    Databases(&'a sql::statements::show::ShowDatabases),
+    Tables(&'a sql::statements::show::ShowTables),
+    Views(&'a sql::statements::show::ShowViews),
+    Flows(&'a sql::statements::show::ShowFlows),
+    Columns(&'a sql::statements::show::ShowColumns),
+    TableStatus(&'a sql::statements::show::ShowTableStatus),
+    Charset(&'a sql::statements::show::ShowKind),
+    Collation(&'a sql::statements::show::ShowKind),
+    Index(&'a sql::statements::show::ShowIndex),
+    Region(&'a sql::statements::show::ShowRegion),
+    Processlist(&'a sql::statements::show::ShowProcessList),
+    #[cfg(feature = "enterprise")]
+    Triggers(&'a sql::statements::show::trigger::ShowTriggers),
+}
+
+impl<'a> DescribableShow<'a> {
+    fn from_statement(stmt: &'a Statement) -> Option<Self> {
+        Some(match stmt {
+            Statement::ShowDatabases(show) => Self::Databases(show),
+            Statement::ShowTables(show) => Self::Tables(show),
+            Statement::ShowViews(show) => Self::Views(show),
+            Statement::ShowFlows(show) => Self::Flows(show),
+            Statement::ShowColumns(show) => Self::Columns(show),
+            Statement::ShowTableStatus(show) => Self::TableStatus(show),
+            Statement::ShowCharset(kind) => Self::Charset(kind),
+            Statement::ShowCollation(kind) => Self::Collation(kind),
+            Statement::ShowIndex(show) => Self::Index(show),
+            Statement::ShowRegion(show) => Self::Region(show),
+            Statement::ShowProcesslist(show) => Self::Processlist(show),
+            #[cfg(feature = "enterprise")]
+            Statement::ShowTriggers(show) => Self::Triggers(show),
+            _ => return None,
+        })
+    }
+}
+
 impl Instance {
     async fn copy_database(
         &self,
@@ -867,6 +924,7 @@ impl Instance {
             MAX_LOGICAL_TABLE_DDL_BYTES, MAX_LOGICAL_TABLE_DDL_STATEMENTS,
         };
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
+        let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         ensure!(
             query.len() <= MAX_LOGICAL_TABLE_DDL_BYTES,
             InvalidSqlSnafu {
@@ -956,6 +1014,15 @@ impl Instance {
             return vec![error::SuspendedSnafu {}.fail()];
         }
 
+        // Resolve the Flow memory scope before parsing so the interceptor chain,
+        // plan composition and table lookup of this request all share one budget.
+        // `exec_statement` attaches it again for the entries that dispatch without
+        // parsing SQL (`do_analyze_stream_query`); the second call is a no-op.
+        let query_ctx = match self.attach_flow_memory_scope(query_ctx) {
+            Ok(query_ctx) => query_ctx,
+            Err(e) => return vec![Err(e)],
+        };
+
         let query_interceptor_opt = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
         let query_interceptor = query_interceptor_opt.as_ref();
         let query = match query_interceptor.pre_parsing(query, query_ctx.clone()) {
@@ -1030,6 +1097,7 @@ impl Instance {
         query_ctx: QueryContextRef,
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
+        let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         if let Some(stmt) = &stmt {
             self.check_unselected_mysql_database(stmt, &query_ctx)
                 .await?;
@@ -1113,59 +1181,57 @@ impl Instance {
     }
 
     /// Builds the [`DataFrame`] for an information-schema-backed `SHOW`
-    /// statement; `None` for other statements. The future is boxed to keep
-    /// `do_describe_inner`'s state machine small.
+    /// statement. The future is boxed to keep `do_describe_inner`'s state
+    /// machine small.
     fn show_statement_dataframe<'a>(
         &'a self,
-        stmt: &'a Statement,
+        show: DescribableShow<'a>,
         query_ctx: &'a QueryContextRef,
-    ) -> Pin<Box<dyn Future<Output = Option<query::error::Result<DataFrame>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = query::error::Result<DataFrame>> + Send + 'a>> {
         Box::pin(async move {
             let engine = &self.query_engine;
             let catalog_manager = self.catalog_manager();
             let ctx = query_ctx.clone();
-            let dataframe = match stmt {
-                Statement::ShowDatabases(show) => {
+            match show {
+                DescribableShow::Databases(show) => {
                     query::sql::show_databases_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowTables(show) => {
+                DescribableShow::Tables(show) => {
                     query::sql::show_tables_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowViews(show) => {
+                DescribableShow::Views(show) => {
                     query::sql::show_views_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowFlows(show) => {
+                DescribableShow::Flows(show) => {
                     query::sql::show_flows_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowColumns(show) => {
+                DescribableShow::Columns(show) => {
                     query::sql::show_columns_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowTableStatus(show) => {
+                DescribableShow::TableStatus(show) => {
                     query::sql::show_table_status_dataframe(show, engine, catalog_manager, ctx)
                         .await
                 }
-                Statement::ShowCharset(kind) => {
+                DescribableShow::Charset(kind) => {
                     query::sql::show_charsets_dataframe(kind, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowCollation(kind) => {
+                DescribableShow::Collation(kind) => {
                     query::sql::show_collations_dataframe(kind, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowIndex(show) => {
+                DescribableShow::Index(show) => {
                     query::sql::show_index_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowRegion(show) => {
+                DescribableShow::Region(show) => {
                     query::sql::show_region_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                Statement::ShowProcesslist(show) => {
+                DescribableShow::Processlist(show) => {
                     query::sql::show_processlist_dataframe(show, engine, catalog_manager, ctx).await
                 }
                 #[cfg(feature = "enterprise")]
-                Statement::ShowTriggers(show) => {
+                DescribableShow::Triggers(show) => {
                     query::sql::show_triggers_dataframe(show, engine, catalog_manager, ctx).await
                 }
-                _ => return None,
-            };
-            Some(dataframe)
+            }
         })
     }
 
@@ -1177,6 +1243,17 @@ impl Instance {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         self.check_unselected_mysql_database(&stmt, &query_ctx)
             .await?;
+
+        let query_interceptor_opt = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
+        let query_interceptor = query_interceptor_opt.as_ref();
+        let mut stmts = query_interceptor.post_parsing(vec![stmt], query_ctx.clone())?;
+        ensure!(
+            stmts.len() == 1,
+            InvalidSqlSnafu {
+                err_msg: "prepared statement must rewrite to a single statement"
+            }
+        );
+        let stmt = stmts.remove(0);
 
         // EXPLAIN / EXPLAIN ANALYZE wrap an inner statement; describe them when the
         // wrapped statement is something we already plan (so that bind parameters
@@ -1206,13 +1283,12 @@ impl Instance {
         }
 
         // Describe SHOW statements from the same projection the executor builds.
-        if let Some(dataframe) = self
-            .show_statement_dataframe(&stmt, &query_ctx)
-            .await
-            .transpose()
-            .context(PlanStatementSnafu)?
-        {
+        if let Some(show) = DescribableShow::from_statement(&stmt) {
             self.check_sql_permission(&stmt, &query_ctx).await?;
+            let dataframe = self
+                .show_statement_dataframe(show, &query_ctx)
+                .await
+                .context(PlanStatementSnafu)?;
             let plan = dataframe.into_unoptimized_plan();
             return self
                 .query_engine
@@ -2541,7 +2617,6 @@ mod tests {
     use common_error::ext::{BoxedError, ErrorExt, PlainError};
     use common_error::status_code::StatusCode;
     use common_event_recorder::{Event, EventRecorder, EventTypeFilter, EventTypeFilterRef};
-    use common_frontend::metrics::{CACHE_HIT, CACHE_MISS};
     use common_frontend::slow_query_event::SlowQueryEvent;
     use common_meta::cache::LayeredCacheRegistryBuilder;
     use common_meta::kv_backend::memory::MemoryKvBackend;
@@ -2906,6 +2981,8 @@ mod tests {
     struct CheckedAction {
         action: PermissionAction,
         targets: Option<PermissionTableTargets>,
+        catalog: Option<String>,
+        resource_name: Option<String>,
     }
 
     #[derive(Default)]
@@ -2918,11 +2995,15 @@ mod tests {
             &self,
             action: PermissionAction,
             targets: Option<PermissionTableTargets>,
+            catalog: Option<&str>,
+            resource_name: Option<&str>,
         ) -> PermissionResp {
-            self.checks
-                .lock()
-                .unwrap()
-                .push(CheckedAction { action, targets });
+            self.checks.lock().unwrap().push(CheckedAction {
+                action,
+                targets,
+                catalog: catalog.map(str::to_owned),
+                resource_name: resource_name.map(str::to_owned),
+            });
             PermissionResp::Reject
         }
 
@@ -2940,7 +3021,17 @@ mod tests {
             req: PermissionReq,
         ) -> auth::error::Result<PermissionResp> {
             Ok(match req {
-                PermissionReq::Action(action) => self.reject(action, None),
+                PermissionReq::Action(action) => self.reject(action, None, None, None),
+                PermissionReq::Pipeline {
+                    catalog,
+                    action,
+                    name,
+                }
+                | PermissionReq::Dashboard {
+                    catalog,
+                    action,
+                    name,
+                } => self.reject(action, None, Some(catalog), name),
                 _ => PermissionResp::Allow,
             })
         }
@@ -2953,7 +3044,17 @@ mod tests {
             _current_schema: Option<&str>,
         ) -> auth::error::Result<PermissionResp> {
             Ok(match req {
-                PermissionReq::Action(action) => self.reject(action, Some(targets)),
+                PermissionReq::Action(action) => self.reject(action, Some(targets), None, None),
+                PermissionReq::Pipeline {
+                    catalog,
+                    action,
+                    name,
+                }
+                | PermissionReq::Dashboard {
+                    catalog,
+                    action,
+                    name,
+                } => self.reject(action, Some(targets), Some(catalog), name),
                 _ => PermissionResp::Allow,
             })
         }
@@ -4409,7 +4510,31 @@ mod tests {
         action: PermissionAction,
         targets: Option<PermissionTableTargets>,
     ) {
-        assert_eq!(CheckedAction { action, targets }, checker.take_check());
+        assert_eq!(
+            CheckedAction {
+                action,
+                targets,
+                catalog: None,
+                resource_name: None,
+            },
+            checker.take_check()
+        );
+    }
+
+    fn assert_resource_action_checked(
+        checker: &RejectEndpointPermissionChecker,
+        action: PermissionAction,
+        resource_name: Option<&str>,
+    ) {
+        assert_eq!(
+            CheckedAction {
+                action,
+                targets: None,
+                catalog: Some("greptime".to_string()),
+                resource_name: resource_name.map(str::to_owned),
+            },
+            checker.take_check()
+        );
     }
 
     #[tokio::test]
@@ -4750,7 +4875,7 @@ mod tests {
         assert_permission_denied(
             PipelineHandler::get_pipeline_str(&instance, "pipeline", None, ctx.clone()).await,
         );
-        assert_action_checked(&checker, PIPELINE_QUERY, None);
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, Some("pipeline"));
         assert_permission_denied(
             PipelineHandler::insert_pipeline(
                 &instance,
@@ -4761,11 +4886,11 @@ mod tests {
             )
             .await,
         );
-        assert_action_checked(&checker, PIPELINE_INSERT, None);
+        assert_resource_action_checked(&checker, PIPELINE_INSERT, Some("pipeline"));
         assert_permission_denied(
             PipelineHandler::delete_pipeline(&instance, "pipeline", None, ctx.clone()).await,
         );
-        assert_action_checked(&checker, PIPELINE_DELETE, None);
+        assert_resource_action_checked(&checker, PIPELINE_DELETE, Some("pipeline"));
         let app = axum::Router::new()
             .route(
                 "/pipelines/_dryrun",
@@ -4778,27 +4903,402 @@ mod tests {
             })
             .layer(axum::Extension((*ctx).clone()));
         let response = app
+            .clone()
             .oneshot(
                 axum::http::Request::post("/pipelines/_dryrun")
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline":"version: 2","data":"[]"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(axum::http::StatusCode::FORBIDDEN, response.status());
-        assert_action_checked(&checker, PIPELINE_QUERY, None);
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, None);
+
+        let named_body_response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"pipeline","data":"[]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            named_body_response.status()
+        );
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, Some("pipeline"));
+
+        let named_query_response = app
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun?pipeline_name=pipeline")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("[]"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            named_query_response.status()
+        );
+        assert_resource_action_checked(&checker, PIPELINE_QUERY, Some("pipeline"));
 
         assert_permission_denied(
             DashboardHandler::save(&instance, "dashboard", "{}", ctx.clone()).await,
         );
-        assert_action_checked(&checker, DASHBOARD_SAVE, None);
+        assert_resource_action_checked(&checker, DASHBOARD_SAVE, Some("dashboard"));
         assert_permission_denied(DashboardHandler::list(&instance, ctx.clone()).await);
-        assert_action_checked(&checker, DASHBOARD_QUERY, None);
+        assert_resource_action_checked(&checker, DASHBOARD_QUERY, None);
         assert_permission_denied(
             DashboardHandler::delete(&instance, "dashboard", ctx.clone()).await,
         );
-        assert_action_checked(&checker, DASHBOARD_DELETE, None);
+        assert_resource_action_checked(&checker, DASHBOARD_DELETE, Some("dashboard"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dashboard_list_and_named_pipeline_dryrun_enforce_targets() -> TestResult<()> {
+        struct NamedResourcePermissionChecker;
+
+        impl PermissionChecker for NamedResourcePermissionChecker {
+            fn check_permission(
+                &self,
+                user_info: UserInfoRef,
+                req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                match req {
+                    PermissionReq::Dashboard {
+                        catalog: "broken",
+                        action: DASHBOARD_QUERY,
+                        name: None,
+                    } => Ok(PermissionResp::Allow),
+                    PermissionReq::Dashboard {
+                        catalog: "broken",
+                        action: DASHBOARD_QUERY,
+                        name: Some("ops_overview"),
+                    } => auth::error::InternalStateSnafu {
+                        msg: "acl backend unavailable".to_string(),
+                    }
+                    .fail(),
+                    PermissionReq::Dashboard {
+                        catalog: "denied_access",
+                        action: DASHBOARD_QUERY,
+                        name: None,
+                    } => auth::error::AccessDeniedSnafu {
+                        catalog: "denied_access".to_string(),
+                        schema: common_catalog::consts::DEFAULT_SCHEMA_NAME.to_string(),
+                        username: user_info.username().to_string(),
+                    }
+                    .fail(),
+                    PermissionReq::Dashboard {
+                        catalog,
+                        action: DASHBOARD_QUERY,
+                        name: Some("exec_secret"),
+                    } => auth::error::AccessDeniedSnafu {
+                        catalog: catalog.to_string(),
+                        schema: "secret".to_string(),
+                        username: user_info.username().to_string(),
+                    }
+                    .fail(),
+                    PermissionReq::Dashboard {
+                        catalog: "greptime",
+                        action: DASHBOARD_QUERY,
+                        name: None | Some("ops_overview"),
+                    }
+                    | PermissionReq::Dashboard {
+                        catalog: "other",
+                        action: DASHBOARD_QUERY,
+                        name: None | Some("other_overview"),
+                    }
+                    | PermissionReq::Pipeline {
+                        catalog: "greptime",
+                        action: PIPELINE_QUERY,
+                        name: Some("pipeline" | "allowed_pipe"),
+                    } => Ok(PermissionResp::Allow),
+                    _ => Ok(PermissionResp::Reject),
+                }
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                user_info: UserInfoRef,
+                req: PermissionReq,
+                _targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                self.check_permission(user_info, req)
+            }
+        }
+
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(NamedResourcePermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let catalog_manager = instance
+            .catalog_manager()
+            .as_any()
+            .downcast_ref::<catalog::memory::MemoryCatalogManager>()
+            .unwrap();
+        for extra_catalog in ["other", "broken"] {
+            catalog_manager
+                .register_catalog_sync(extra_catalog)
+                .unwrap();
+            for schema in [
+                common_catalog::consts::DEFAULT_SCHEMA_NAME,
+                DEFAULT_PRIVATE_SCHEMA_NAME,
+            ] {
+                catalog_manager
+                    .register_schema_sync(catalog::RegisterSchemaRequest {
+                        catalog: extra_catalog.to_string(),
+                        schema: schema.to_string(),
+                    })
+                    .unwrap();
+            }
+        }
+
+        let dashboard_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("definition", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                "created_at",
+                ConcreteDataType::timestamp_nanosecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        ]));
+        let make_dashboard_table = |catalog: &str, table_id: TableId, names: Vec<&str>| {
+            let definitions: Vec<&str> = names.iter().map(|_| "{\"a\":1}").collect();
+            let timestamps: Vec<i64> = (1..=names.len() as i64).map(|i| i * 1000).collect();
+            let batch = RecordBatch::new(
+                dashboard_schema.clone(),
+                vec![
+                    Arc::new(StringVector::from(names)) as VectorRef,
+                    Arc::new(StringVector::from(definitions)) as VectorRef,
+                    Arc::new(TimestampNanosecondVector::from_vec(timestamps)) as VectorRef,
+                ],
+            )
+            .unwrap();
+            MemTable::new_with_catalog(
+                "dashboard",
+                batch,
+                table_id,
+                catalog.to_string(),
+                DEFAULT_PRIVATE_SCHEMA_NAME.to_string(),
+            )
+        };
+        let pipeline_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("schema", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("content_type", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("pipeline", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                "created_at",
+                ConcreteDataType::timestamp_nanosecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        ]));
+        let make_pipeline_table = |catalog: &str, table_id: TableId| {
+            let batch = RecordBatch::new(
+                pipeline_schema.clone(),
+                vec![
+                    Arc::new(StringVector::from(vec!["pipeline"])) as VectorRef,
+                    Arc::new(StringVector::from(vec!["public"])) as VectorRef,
+                    Arc::new(StringVector::from(vec!["application/yaml"])) as VectorRef,
+                    Arc::new(StringVector::from(vec![
+                        "transform:\n- field: ts\n  type: timestamp, ns\n  index: time\n",
+                    ])) as VectorRef,
+                    Arc::new(TimestampNanosecondVector::from_values([1])) as VectorRef,
+                ],
+            )
+            .unwrap();
+            MemTable::new_with_catalog(
+                "pipelines",
+                batch,
+                table_id,
+                catalog.to_string(),
+                DEFAULT_PRIVATE_SCHEMA_NAME.to_string(),
+            )
+        };
+
+        for (catalog, table_id, names) in [
+            (
+                "greptime",
+                2050,
+                vec!["ops_overview", "other_overview", "exec_secret"],
+            ),
+            (
+                "other",
+                2051,
+                vec!["ops_overview", "other_overview", "exec_secret"],
+            ),
+            ("broken", 2052, vec!["ops_overview"]),
+        ] {
+            catalog_manager
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: catalog.to_string(),
+                    schema: DEFAULT_PRIVATE_SCHEMA_NAME.to_string(),
+                    table_name: "dashboard".to_string(),
+                    table_id,
+                    table: make_dashboard_table(catalog, table_id, names),
+                })
+                .with_context(|_| RegisterTableSnafu {
+                    table_name: "dashboard".to_string(),
+                })?;
+        }
+        for (catalog, table_id) in [("greptime", 2053), ("other", 2054)] {
+            catalog_manager
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: catalog.to_string(),
+                    schema: DEFAULT_PRIVATE_SCHEMA_NAME.to_string(),
+                    table_name: "pipelines".to_string(),
+                    table_id,
+                    table: make_pipeline_table(catalog, table_id),
+                })
+                .with_context(|_| RegisterTableSnafu {
+                    table_name: "pipelines".to_string(),
+                })?;
+        }
+
+        // Same dashboard/pipeline names across catalogs are authorized independently.
+        let ctx = test_query_ctx(1);
+        let listed = DashboardHandler::list(&instance, ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(1, listed.len());
+        assert_eq!("ops_overview", listed[0].name);
+
+        let other_ctx: QueryContextRef =
+            QueryContext::with("other", common_catalog::consts::DEFAULT_SCHEMA_NAME).into();
+        let other_listed = DashboardHandler::list(&instance, other_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(1, other_listed.len());
+        assert_eq!("other_overview", other_listed[0].name);
+
+        assert!(
+            PipelineHandler::get_pipeline_str(&instance, "pipeline", None, ctx.clone())
+                .await
+                .is_ok()
+        );
+        assert_permission_denied(
+            PipelineHandler::get_pipeline_str(&instance, "pipeline", None, other_ctx).await,
+        );
+
+        // Non-denial ACL errors during per-item dashboard filtering must propagate, not return 200.
+        let broken_ctx: QueryContextRef =
+            QueryContext::with("broken", common_catalog::consts::DEFAULT_SCHEMA_NAME).into();
+        let list_err = DashboardHandler::list(&instance, broken_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::Unexpected, list_err.status_code());
+        assert_eq!(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::response::IntoResponse::into_response(list_err).status()
+        );
+
+        let denied_access_ctx: QueryContextRef =
+            QueryContext::with("denied_access", common_catalog::consts::DEFAULT_SCHEMA_NAME).into();
+        let denied_access_err = DashboardHandler::list(&instance, denied_access_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::AccessDenied, denied_access_err.status_code());
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            axum::response::IntoResponse::into_response(denied_access_err).status()
+        );
+
+        let app = axum::Router::new()
+            .route(
+                "/pipelines/_dryrun",
+                axum::routing::post(servers::http::event::pipeline_dryrun),
+            )
+            .with_state(servers::http::event::LogState {
+                log_handler: Arc::new(instance.clone()),
+                log_validator: None,
+                ingest_interceptor: None,
+            })
+            .layer(axum::Extension((*ctx).clone()));
+        let allowed_named = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"pipeline","data":"[{\"ts\":1}]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::OK, allowed_named.status());
+
+        let allowed_query_param = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun?pipeline_name=pipeline")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"[{"ts":1}]"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::OK, allowed_query_param.status());
+
+        let denied_inline = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline":"transform:\n- field: ts\n  type: timestamp, ns\n  index: time\n","data":"[{\"ts\":1}]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, denied_inline.status());
+
+        let denied_named = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"secret_pipe","data":"[{\"a\":1}]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, denied_named.status());
+
+        let denied_query_param = app
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun?pipeline_name=secret_pipe")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"[{"a":1}]"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            denied_query_param.status()
+        );
 
         Ok(())
     }
@@ -4830,20 +5330,32 @@ mod tests {
             })?;
         let ctx = test_query_ctx(1);
         let handler: PipelineHandlerRef = Arc::new(instance.clone());
-        let hits = CACHE_HIT.with_label_values(&["pipeline_table"]);
-        let misses = CACHE_MISS.with_label_values(&["pipeline_table"]);
-        let before = (hits.get(), misses.get());
+        assert!(
+            instance
+                .pipeline_operator
+                .get_pipeline_table_from_cache("greptime")
+                .is_none()
+        );
 
         handler
             .get_pipeline("pipeline", None, ctx.clone())
             .await
             .unwrap();
-        assert_eq!((hits.get(), misses.get()), (before.0 + 1, before.1 + 1));
+        let cached_table = instance
+            .pipeline_operator
+            .get_pipeline_table_from_cache("greptime")
+            .expect("pipeline table should be cached after first lookup");
+
         handler
             .get_pipeline("pipeline", None, ctx.clone())
             .await
             .unwrap();
-        assert_eq!((hits.get(), misses.get()), (before.0 + 3, before.1 + 1));
+        let cached_table_again = instance
+            .pipeline_operator
+            .get_pipeline_table_from_cache("greptime")
+            .expect("pipeline table should remain cached on second lookup");
+        assert!(Arc::ptr_eq(&cached_table, &cached_table_again));
+
         assert_permission_denied(
             PipelineHandler::get_pipeline_str(&instance, "pipeline", None, ctx.clone()).await,
         );
@@ -4859,18 +5371,385 @@ mod tests {
                 ingest_interceptor: None,
             })
             .layer(axum::Extension((*ctx).clone()));
-        let response = app
+        let inline_response = app
+            .clone()
             .oneshot(
                 axum::http::Request::post("/pipelines/_dryrun")
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline":"version: 2","data":"[]"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(axum::http::StatusCode::FORBIDDEN, response.status());
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, inline_response.status());
+
+        let named_response = app
+            .oneshot(
+                axum::http::Request::post("/pipelines/_dryrun")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"pipeline_name":"pipeline","data":"[]"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, named_response.status());
 
         Ok(())
+    }
+
+    /// Captures the context SQL execution receives, i.e. the context planning,
+    /// table lookup and every nested engine execution run under.
+    struct CapturingQueryContextInterceptor {
+        captured: std::sync::Mutex<Option<QueryContextRef>>,
+    }
+
+    impl CapturingQueryContextInterceptor {
+        fn new() -> Self {
+            Self {
+                captured: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// The context SQL execution received, or `None` when the request never
+        /// got past the entry (it is refused before parsing).
+        fn take(&self) -> Option<QueryContextRef> {
+            self.captured.lock().unwrap().take()
+        }
+
+        /// Like [`Self::take`], for a request that must have reached execution.
+        fn take_captured(&self) -> QueryContextRef {
+            self.take().expect("the query reached execution")
+        }
+    }
+
+    impl SqlQueryInterceptor for CapturingQueryContextInterceptor {
+        type Error = Error;
+
+        fn pre_parsing<'a>(
+            &self,
+            query: &'a str,
+            query_ctx: QueryContextRef,
+        ) -> Result<std::borrow::Cow<'a, str>> {
+            *self.captured.lock().unwrap() = Some(query_ctx);
+            Ok(std::borrow::Cow::Borrowed(query))
+        }
+    }
+
+    /// A Flow's declared memory budget must be resolved at the request entry: the
+    /// context is captured during table lookup - before `engine_context` runs -
+    /// and re-entered later, so a scope attached only there would never reach it.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_grpc_do_query_attaches_flow_memory_scope_before_execution() -> TestResult<()> {
+        let interceptor = Arc::new(CapturingQueryContextInterceptor::new());
+        let instance = test_instance_with_insert_select_interceptor(interceptor.clone()).await?;
+
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                    "4096".to_string(),
+                )
+                .set_extension(query::options::FLOW_ID.to_string(), "42".to_string())
+                .build(),
+        );
+        let request = Request::Query(api::v1::QueryRequest {
+            query: Some(Query::Sql("SELECT 1".to_string())),
+        });
+        servers::query_handler::grpc::GrpcQueryHandler::do_query(
+            &instance,
+            request,
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap();
+
+        // The captured context - the one planning and table lookup see - carries
+        // the scope the entry resolved, on a copy of the incoming context.
+        let captured = interceptor.take_captured();
+        assert!(!Arc::ptr_eq(&captured, &query_ctx));
+        let scope = captured
+            .memory_scope()
+            .expect("scope is recorded before planning");
+        assert_eq!("flow:42", scope.label());
+        assert!(matches!(
+            scope.pool().memory_limit(),
+            datafusion::execution::memory_pool::MemoryLimit::Finite(4096)
+        ));
+        // The caller's context is not mutated: a live pool never leaks out of the
+        // request.
+        assert!(query_ctx.memory_scope().is_none());
+
+        // Entering the engine again with that captured context - what a nested
+        // execution does - reuses one and the same pool.
+        let first = instance
+            .query_engine()
+            .engine_context(captured.clone())
+            .unwrap();
+        let nested = instance
+            .query_engine()
+            .engine_context(first.query_ctx().clone())
+            .unwrap();
+        let first_pool = first.query_ctx().memory_scope().expect("scope").pool();
+        let nested_pool = nested.query_ctx().memory_scope().expect("scope").pool();
+        assert!(Arc::ptr_eq(&first_pool, &nested_pool));
+        assert!(Arc::ptr_eq(&first_pool, &scope.pool()));
+
+        // Shared budget: what the first entry reserved is gone from the second.
+        let reservation = datafusion::execution::memory_pool::MemoryConsumer::new("flow_42")
+            .register(&first_pool);
+        reservation.try_grow(4096).unwrap();
+        assert_eq!(4096, nested_pool.reserved());
+
+        Ok(())
+    }
+
+    /// `max_memory` is an enterprise flow option: a default build must fail a
+    /// request that declares a budget instead of running it on the node pool,
+    /// where the missing limit would be invisible.
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn test_grpc_do_query_rejects_flow_memory_budget_on_default_build() -> TestResult<()> {
+        let interceptor = Arc::new(CapturingQueryContextInterceptor::new());
+        let instance = test_instance_with_insert_select_interceptor(interceptor.clone()).await?;
+
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                    "4096".to_string(),
+                )
+                .set_extension(query::options::FLOW_ID.to_string(), "42".to_string())
+                .build(),
+        );
+        let request = Request::Query(api::v1::QueryRequest {
+            query: Some(Query::Sql("SELECT 1".to_string())),
+        });
+        let err = servers::query_handler::grpc::GrpcQueryHandler::do_query(
+            &instance,
+            request,
+            query_ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(StatusCode::Unsupported, err.status_code());
+        assert!(
+            err.output_msg()
+                .contains("flow option `max_memory` requires the enterprise edition"),
+            "unexpected error: {}",
+            err.output_msg()
+        );
+        // The request entry never mutates the caller's context...
+        assert!(query_ctx.memory_scope().is_none());
+        // ...and the request is refused by the entry: SQL execution never starts,
+        // so no statement can run under the budget the build cannot enforce.
+        assert!(interceptor.take().is_none());
+
+        Ok(())
+    }
+
+    /// A literal `INSERT ... VALUES` is served by the statement executor's fast
+    /// path, which never builds an engine context: the statement dispatch point
+    /// is the only place a budget this build cannot enforce can refuse it.
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn test_literal_insert_with_flow_memory_budget_is_rejected_at_entry() -> TestResult<()> {
+        let interceptor = Arc::new(CapturingQueryContextInterceptor::new());
+        let instance = test_instance_with_insert_select_interceptor(interceptor.clone()).await?;
+
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                    "1024".to_string(),
+                )
+                .build(),
+        );
+        let err = match insert_literal_into_target(&instance, query_ctx.clone()).await {
+            Ok(_) => panic!("a budget this build cannot enforce must refuse the insert"),
+            Err(TestError::ExecuteSql { source, .. }) => source,
+            Err(e) => return Err(e),
+        };
+
+        // The refusal is the engine's `UnsupportedFlowMemoryBudget`, surfaced by
+        // the dispatch point before the statement reached the write path.
+        assert_eq!(StatusCode::Unsupported, err.status_code());
+        assert!(
+            matches!(
+                &err,
+                Error::ExecLogicalPlan {
+                    source: query::error::Error::UnsupportedFlowMemoryBudget { .. },
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            err.output_msg()
+                .contains("flow option `max_memory` requires the enterprise edition"),
+            "unexpected error: {}",
+            err.output_msg()
+        );
+        // The statement never reached parsing - let alone the write path - so no
+        // row could have been written.
+        assert!(interceptor.take().is_none());
+        assert_eq!(0, count_target_rows(&instance).await?);
+        // The caller's context is left alone.
+        assert!(query_ctx.memory_scope().is_none());
+
+        Ok(())
+    }
+
+    /// The same literal insert without a declared budget is unaffected: the entry
+    /// resolution is a no-op, so the statement is dispatched exactly as before.
+    #[tokio::test]
+    async fn test_literal_insert_without_flow_memory_budget_is_dispatched() -> TestResult<()> {
+        let interceptor = Arc::new(CapturingQueryContextInterceptor::new());
+        let instance = test_instance_with_insert_select_interceptor(interceptor.clone()).await?;
+
+        let outcome = insert_literal_into_target(&instance, test_query_ctx(1)).await;
+
+        // The statement ran: parsing saw the context, so the entry did not refuse
+        // a request that declares no budget.
+        let captured = interceptor.take_captured();
+        assert!(captured.memory_scope().is_none());
+        // The test instance has no datanode to route the write to, so the insert
+        // itself cannot complete here; what matters for this test is that it is
+        // not refused with the enterprise-only error.
+        match outcome {
+            Ok(output) => assert!(matches!(output.data, OutputData::AffectedRows(_))),
+            Err(TestError::ExecuteSql { source, .. }) => assert_ne!(
+                StatusCode::Unsupported,
+                source.status_code(),
+                "a request that declares no budget must not be rejected: {source}"
+            ),
+            Err(e) => return Err(e),
+        }
+        assert_eq!(0, count_target_rows(&instance).await?);
+
+        Ok(())
+    }
+
+    /// The pg extended protocol hands a pre-built plan to `do_exec_plan`, which
+    /// parses nothing: that dispatch point must refuse a budget this build cannot
+    /// enforce just like the SQL entry does.
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn test_do_exec_plan_rejects_flow_memory_budget_on_default_build() -> TestResult<()> {
+        let instance = test_instance_with_insert_select_interceptor(Arc::new(
+            CapturingQueryContextInterceptor::new(),
+        ))
+        .await?;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                    "1024".to_string(),
+                )
+                .build(),
+        );
+
+        // Prepared statements are described first and executed later, with the
+        // plan built here; only the execution is refused.
+        let stmt = parse_one_sql(INSERT_TARGET_SQL);
+        let described = instance
+            .do_describe_inner(stmt.clone(), query_ctx.clone())
+            .await
+            .context(ExecuteSqlSnafu {
+                sql: INSERT_TARGET_SQL,
+            })?
+            .expect("the insert describes to a plan");
+        let err = match instance
+            .do_exec_plan_inner(described.logical_plan, Some(stmt), query_ctx.clone())
+            .await
+        {
+            Ok(_) => panic!("a budget this build cannot enforce must refuse the plan"),
+            Err(err) => err,
+        };
+
+        assert_eq!(StatusCode::Unsupported, err.status_code());
+        assert!(
+            matches!(
+                &err,
+                Error::ExecLogicalPlan {
+                    source: query::error::Error::UnsupportedFlowMemoryBudget { .. },
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        // Nothing was written and the caller's context is untouched.
+        assert_eq!(0, count_target_rows(&instance).await?);
+        assert!(query_ctx.memory_scope().is_none());
+
+        Ok(())
+    }
+
+    /// On an enterprise build the declared budget is accepted, so the same
+    /// literal insert is dispatched instead of being refused.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_literal_insert_with_flow_memory_budget_is_dispatched_on_enterprise()
+    -> TestResult<()> {
+        let interceptor = Arc::new(CapturingQueryContextInterceptor::new());
+        let instance = test_instance_with_insert_select_interceptor(interceptor.clone()).await?;
+
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                    "1024".to_string(),
+                )
+                .set_extension(query::options::FLOW_ID.to_string(), "42".to_string())
+                .build(),
+        );
+        let outcome = insert_literal_into_target(&instance, query_ctx).await;
+
+        // Accepted at the entry: the statement is executed under the Flow's pool.
+        let captured = interceptor.take_captured();
+        assert_eq!("flow:42", captured.memory_scope().expect("scope").label());
+        match outcome {
+            Ok(output) => assert!(matches!(output.data, OutputData::AffectedRows(_))),
+            Err(TestError::ExecuteSql { source, .. }) => assert_ne!(
+                StatusCode::Unsupported,
+                source.status_code(),
+                "an enterprise build accepts the budget, so it must not be rejected: {source}"
+            ),
+            Err(e) => return Err(e),
+        }
+
+        Ok(())
+    }
+
+    /// The literal `INSERT ... VALUES` the entry-level budget check must cover: it
+    /// takes the statement executor's fast path and never builds an engine
+    /// context.
+    const INSERT_TARGET_SQL: &str = "INSERT INTO target(id, ts) VALUES (1, '2026-01-01 00:00:00')";
+
+    async fn insert_literal_into_target(
+        instance: &Instance,
+        query_ctx: QueryContextRef,
+    ) -> TestResult<Output> {
+        execute_one_sql(instance, INSERT_TARGET_SQL, query_ctx).await
+    }
+
+    /// Counts the rows of the `target` table through the ordinary SQL path, so a
+    /// test can assert that a refused insert wrote nothing.
+    async fn count_target_rows(instance: &Instance) -> TestResult<u64> {
+        let output =
+            execute_one_sql(instance, "SELECT count(*) FROM target", test_query_ctx(7)).await?;
+        let pretty = output.data.pretty_print().await;
+        // The single value row is the only line that parses as a number; the
+        // header and the table borders do not.
+        let count = pretty
+            .lines()
+            .find_map(|line| line.trim().trim_matches('|').trim().parse::<u64>().ok());
+        Ok(count.unwrap_or_else(|| panic!("unexpected count output:\n{pretty}")))
     }
 
     #[tokio::test]
@@ -8650,6 +9529,389 @@ mod tests {
             };
             assert_eq!("greptime", flow_task.catalog_name);
             assert_eq!(expected_sink, flow_task.sink_table_name);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_describe_applies_post_parsing_and_permission_before_show_plan()
+    -> TestResult<()> {
+        struct ShowRewriteInterceptor;
+
+        impl SqlQueryInterceptor for ShowRewriteInterceptor {
+            type Error = Error;
+
+            fn post_parsing(
+                &self,
+                statements: Vec<Statement>,
+                query_ctx: QueryContextRef,
+            ) -> Result<Vec<Statement>> {
+                Ok(statements
+                    .into_iter()
+                    .map(|stmt| match stmt {
+                        Statement::ShowTables(mut show) => {
+                            if show.database.is_none() {
+                                show.database = Some(query_ctx.current_schema());
+                            }
+                            let Statement::ShowTables(filtered) =
+                                parse_one_sql("SHOW TABLES WHERE Tables_in_public = 'source'")
+                            else {
+                                unreachable!()
+                            };
+                            show.kind = filtered.kind;
+                            Statement::ShowTables(show)
+                        }
+                        Statement::ShowFlows(_) => {
+                            parse_one_sql("SHOW FLOWS WHERE Flows = 'allowed_flow'")
+                        }
+                        #[cfg(feature = "enterprise")]
+                        Statement::ShowTriggers(_) => {
+                            parse_one_sql("SHOW TRIGGERS WHERE Triggers = 'allowed_trigger'")
+                        }
+                        other => other,
+                    })
+                    .collect())
+            }
+        }
+
+        struct RejectShowFlowsChecker;
+
+        impl auth::PermissionChecker for RejectShowFlowsChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                let denied = match req {
+                    PermissionReq::SqlStatement(Statement::ShowFlows(_)) => true,
+                    #[cfg(feature = "enterprise")]
+                    PermissionReq::SqlStatement(Statement::ShowTriggers(_)) => true,
+                    _ => false,
+                };
+                if denied {
+                    Ok(PermissionResp::Reject)
+                } else {
+                    Ok(PermissionResp::Allow)
+                }
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                user_info: UserInfoRef,
+                req: PermissionReq,
+                _targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                self.check_permission(user_info, req)
+            }
+        }
+
+        let flows_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("flow_name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("table_catalog", ConcreteDataType::string_datatype(), false),
+        ]));
+        let flows_batch = RecordBatch::new(
+            flows_schema,
+            vec![
+                Arc::new(StringVector::from(vec!["allowed_flow", "secret_flow"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["greptime", "greptime"])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let flows_table = MemTable::new_with_catalog(
+            "flows",
+            flows_batch,
+            2049,
+            "greptime".to_string(),
+            "information_schema".to_string(),
+        );
+
+        let catalog_manager =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "source")?);
+        let _ = catalog_manager.deregister_table_sync(catalog::DeregisterTableRequest {
+            catalog: "greptime".to_string(),
+            schema: "information_schema".to_string(),
+            table_name: "flows".to_string(),
+        });
+        catalog_manager
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "information_schema".to_string(),
+                table_name: "flows".to_string(),
+                table_id: 2049,
+                table: flows_table,
+            })
+            .unwrap();
+
+        #[cfg(feature = "enterprise")]
+        {
+            let triggers_schema = Arc::new(GtSchema::new(vec![ColumnSchema::new(
+                "trigger_name",
+                ConcreteDataType::string_datatype(),
+                false,
+            )]));
+            let triggers_batch = RecordBatch::new(
+                triggers_schema,
+                vec![Arc::new(StringVector::from(vec![
+                    "allowed_trigger",
+                    "secret_trigger",
+                ])) as VectorRef],
+            )
+            .unwrap();
+            let triggers_table = MemTable::new_with_catalog(
+                "triggers",
+                triggers_batch,
+                2051,
+                "greptime".to_string(),
+                "information_schema".to_string(),
+            );
+            let _ = catalog_manager.deregister_table_sync(catalog::DeregisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "information_schema".to_string(),
+                table_name: "triggers".to_string(),
+            });
+            catalog_manager
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "information_schema".to_string(),
+                    table_name: "triggers".to_string(),
+                    table_id: 2051,
+                    table: triggers_table,
+                })
+                .unwrap();
+        }
+
+        let tables_schema = Arc::new(GtSchema::new(vec![
+            ColumnSchema::new("table_name", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("table_schema", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("table_catalog", ConcreteDataType::string_datatype(), false),
+        ]));
+        let tables_batch = RecordBatch::new(
+            tables_schema,
+            vec![
+                Arc::new(StringVector::from(vec!["source", "target"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["public", "public"])) as VectorRef,
+                Arc::new(StringVector::from(vec!["greptime", "greptime"])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let tables_table = MemTable::new_with_catalog(
+            "tables",
+            tables_batch,
+            2048,
+            "greptime".to_string(),
+            "information_schema".to_string(),
+        );
+
+        let plugins = Plugins::new();
+        plugins.insert::<SqlQueryInterceptorRef<Error>>(Arc::new(ShowRewriteInterceptor));
+        let instance = test_instance_with_catalog_manager(
+            catalog_manager.clone(),
+            test_table(1025, "target")?,
+            plugins,
+            Some(tables_table),
+            Arc::new(NoopProcedureExecutor),
+        )
+        .await?;
+
+        async fn exec_prepared_first_col(
+            instance: &Instance,
+            sql: &str,
+            ctx: QueryContextRef,
+        ) -> Vec<String> {
+            let stmt = parse_one_sql(sql);
+            let described = instance
+                .do_describe_inner(stmt.clone(), ctx.clone())
+                .await
+                .unwrap()
+                .expect("expected SHOW statement to produce a logical plan");
+            let output = instance
+                .do_exec_plan_inner(described.logical_plan, Some(stmt), ctx)
+                .await
+                .unwrap();
+            let batches = match output.data {
+                OutputData::RecordBatches(rbs) => rbs.take(),
+                OutputData::Stream(stream) => {
+                    common_recordbatch::util::collect(stream).await.unwrap()
+                }
+                other => panic!("unexpected output: {other:?}"),
+            };
+            batches
+                .into_iter()
+                .flat_map(|batch| {
+                    let col = batch.column(0);
+                    (0..col.len())
+                        .map(|i| {
+                            datatypes::arrow::util::display::array_value_to_string(col.as_ref(), i)
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
+        let ctx = test_query_ctx(1);
+        assert_eq!(
+            exec_prepared_first_col(&instance, "SHOW FLOWS", ctx.clone()).await,
+            vec!["allowed_flow".to_string()]
+        );
+        assert_eq!(
+            exec_prepared_first_col(&instance, "SHOW TABLES", ctx.clone()).await,
+            vec!["source".to_string()]
+        );
+        #[cfg(feature = "enterprise")]
+        assert_eq!(
+            exec_prepared_first_col(&instance, "SHOW TRIGGERS", ctx.clone()).await,
+            vec!["allowed_trigger".to_string()]
+        );
+
+        // MySQL unselected database check must run BEFORE post_parsing binds show.database.
+        let mysql_empty_ctx: QueryContextRef = QueryContextBuilder::default()
+            .current_catalog("greptime".to_string())
+            .current_schema(String::new())
+            .channel(Channel::Mysql)
+            .build()
+            .into();
+        let err = instance
+            .do_describe_inner(parse_one_sql("SHOW TABLES"), mysql_empty_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::DatabaseNotFound);
+
+        // Permission check must run BEFORE show_statement_dataframe builds a SHOW plan.
+        let deny_plugins = Plugins::new();
+        deny_plugins.insert::<SqlQueryInterceptorRef<Error>>(Arc::new(ShowRewriteInterceptor));
+        deny_plugins.insert::<PermissionCheckerRef>(Arc::new(RejectShowFlowsChecker));
+        let deny_instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            deny_plugins,
+        )
+        .await?;
+        let deny_err = deny_instance
+            .do_describe_inner(parse_one_sql("SHOW FLOWS"), ctx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(deny_err.status_code(), StatusCode::PermissionDenied);
+        #[cfg(feature = "enterprise")]
+        {
+            let deny_trigger_err = deny_instance
+                .do_describe_inner(parse_one_sql("SHOW TRIGGERS"), ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(deny_trigger_err.status_code(), StatusCode::PermissionDenied);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_describe_show_statement_coverage() -> TestResult<()> {
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            Plugins::new(),
+        )
+        .await?;
+        #[cfg(feature = "enterprise")]
+        {
+            let catalog_manager = instance
+                .catalog_manager()
+                .as_any()
+                .downcast_ref::<catalog::memory::MemoryCatalogManager>()
+                .unwrap();
+            let triggers_schema = Arc::new(GtSchema::new(vec![ColumnSchema::new(
+                "trigger_name",
+                ConcreteDataType::string_datatype(),
+                false,
+            )]));
+            let triggers_batch = RecordBatch::new(
+                triggers_schema,
+                vec![Arc::new(StringVector::from(vec!["t1"])) as VectorRef],
+            )
+            .unwrap();
+            let triggers_table = MemTable::new_with_catalog(
+                "triggers",
+                triggers_batch,
+                2051,
+                "greptime".to_string(),
+                "information_schema".to_string(),
+            );
+            let _ = catalog_manager.deregister_table_sync(catalog::DeregisterTableRequest {
+                catalog: "greptime".to_string(),
+                schema: "information_schema".to_string(),
+                table_name: "triggers".to_string(),
+            });
+            catalog_manager
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "information_schema".to_string(),
+                    table_name: "triggers".to_string(),
+                    table_id: 2051,
+                    table: triggers_table,
+                })
+                .unwrap();
+        }
+
+        let ctx = test_query_ctx(1);
+        let describable_sqls = [
+            "SHOW DATABASES",
+            "SHOW TABLES",
+            "SHOW VIEWS",
+            "SHOW FLOWS",
+            "SHOW COLUMNS FROM source",
+            "SHOW TABLE STATUS",
+            "SHOW CHARSET",
+            "SHOW COLLATION",
+            "SHOW INDEX FROM source",
+            "SHOW REGION FROM source",
+            "SHOW PROCESSLIST",
+            #[cfg(feature = "enterprise")]
+            "SHOW TRIGGERS",
+        ];
+        for sql in describable_sqls {
+            let stmt = parse_one_sql(sql);
+            assert!(
+                DescribableShow::from_statement(&stmt).is_some(),
+                "expected DescribableShow::from_statement to match `{sql}`"
+            );
+            let described = instance
+                .do_describe_inner(stmt, ctx.clone())
+                .await
+                .unwrap_or_else(|e| panic!("unexpected error describing `{sql}`: {e}"));
+            assert!(
+                described.is_some(),
+                "expected do_describe_inner to produce a logical plan for `{sql}`"
+            );
+        }
+
+        let non_describable_stmts = [
+            parse_one_sql("SHOW VARIABLES system_time_zone"),
+            parse_one_sql("SHOW STATUS"),
+            Statement::ShowSearchPath(sql::statements::show::ShowSearchPath {}),
+            parse_one_sql("SHOW CREATE DATABASE public"),
+            parse_one_sql("SHOW CREATE TABLE source"),
+            parse_one_sql("SHOW CREATE FLOW f"),
+            parse_one_sql("SHOW CREATE VIEW v"),
+            parse_one_sql("SHOW FLOW STATUS"),
+            #[cfg(feature = "enterprise")]
+            parse_one_sql("SHOW CREATE TRIGGER t"),
+        ];
+        for stmt in non_describable_stmts {
+            let sql = stmt.to_string();
+            assert!(
+                DescribableShow::from_statement(&stmt).is_none(),
+                "expected DescribableShow::from_statement to return None for `{sql}`"
+            );
+            let described = instance
+                .do_describe_inner(stmt, ctx.clone())
+                .await
+                .unwrap_or_else(|e| panic!("unexpected error describing `{sql}`: {e}"));
+            assert!(
+                described.is_none(),
+                "expected do_describe_inner to return None for `{sql}`"
+            );
         }
 
         Ok(())
