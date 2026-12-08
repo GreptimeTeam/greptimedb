@@ -78,8 +78,6 @@ CREATE TABLE test_like_2 LIKE test_like_1;
 
 CREATE TABLE test_like_2 LIKE test_like_1;
 
-CREATE TABLE IF NOT EXISTS test_like_2 LIKE test_like_1;
-
 CREATE TABLE IF NOT EXISTS test_like_3 LIKE test_like_1;
 
 CREATE TABLE IF NOT EXISTS test_like_missing LIKE non_existent_source;
@@ -89,6 +87,8 @@ non TIMESTAMP(6) TIME INDEX,
 `iUSTO` DOUBLE DEFAULT 0.047318541668048164
 )
 ENGINE=mito;
+
+CREATE TABLE IF NOT EXISTS test_like_2 LIKE `ExcePTuRi`;
 
 DESC table `ExcePTuRi`;
 

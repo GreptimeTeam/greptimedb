@@ -611,7 +611,7 @@ pub struct CreateTableLike {
     pub table_name: ObjectName,
     /// The table that is designated to be imitated by `Like`
     pub source_name: ObjectName,
-    /// Create if not exists
+    /// Allows an existing destination table. The source table must still exist.
     pub if_not_exists: bool,
 }
 
@@ -1370,26 +1370,20 @@ WITH(
                 ParseOptions::default(),
             )
             .unwrap();
-            assert_eq!(1, stmts.len());
-            assert_matches!(&stmts[0], Statement::CreateTableLike { .. });
+            let [Statement::CreateTableLike(create)] = stmts.as_slice() else {
+                panic!("expected a single CreateTableLike statement, got {stmts:?}");
+            };
 
-            match &stmts[0] {
-                Statement::CreateTableLike(create) => {
-                    let formatted = create.to_string();
-                    assert_eq!(expected, formatted);
+            let formatted = create.to_string();
+            assert_eq!(expected, formatted);
 
-                    let reparsed = ParserContext::create_with_dialect(
-                        &formatted,
-                        &GreptimeDbDialect {},
-                        ParseOptions::default(),
-                    )
-                    .unwrap();
-                    assert_eq!(reparsed, stmts);
-                }
-                _ => {
-                    unreachable!();
-                }
-            }
+            let reparsed = ParserContext::create_with_dialect(
+                &formatted,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(reparsed, stmts);
         }
     }
 
