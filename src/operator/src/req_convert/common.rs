@@ -130,12 +130,17 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
     };
 
     for (col_idx, schema) in rows.schema.iter().enumerate() {
-        let column_type =
-            ColumnDataTypeWrapper::try_new(schema.datatype, schema.datatype_extension.clone())
-                .context(ColumnDataTypeSnafu)?
-                .into();
-
-        let ConcreteDataType::Vector(d) = column_type else {
+        // Resolves the enum alone so unknown datatypes are rejected without building
+        // a full type for every column.
+        let datatype = ColumnDataTypeWrapper::try_new(schema.datatype, None)
+            .context(ColumnDataTypeSnafu)?
+            .datatype();
+        if datatype != ColumnDataType::Vector {
+            continue;
+        }
+        let ConcreteDataType::Vector(d) =
+            ColumnDataTypeWrapper::new(datatype, schema.datatype_extension.clone()).into()
+        else {
             continue;
         };
 
@@ -659,6 +664,29 @@ mod tests {
                 .contains("Expecting 12 bytes of data for vector column, but got 4"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_preprocess_rejects_unknown_datatype_after_other_columns() {
+        let mut requests = vec![RowInsertRequest {
+            table_name: "t".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        ..Default::default()
+                    },
+                    ColumnSchema {
+                        column_name: "x".to_string(),
+                        datatype: i32::MAX,
+                        ..Default::default()
+                    },
+                ],
+                rows: vec![],
+            }),
+        }];
+        assert!(preprocess_row_insert_requests(&mut requests).is_err());
     }
 
     #[test]
