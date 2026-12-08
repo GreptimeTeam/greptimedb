@@ -12,21 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_schema::DataType;
+use common_function::scalars::json::json_get::JsonGetWithType;
 use datafusion::config::ConfigOptions;
 use datafusion_common::tree_node::Transformed;
-use datafusion_common::{DFSchema, DFSchemaRef, Result};
-use datafusion_expr::{LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue};
+use datafusion_expr::logical_plan::{
+    Distinct, Filter, Limit, Projection, Repartition, Sort, SubqueryAlias, Union,
+};
+use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datatypes::extension::json::{
     Json2ExtensionType, is_json2_extension_type, is_legacy_json2_extension_type,
 };
-use datatypes::types::json_type::JsonNativeType;
 
 use crate::dist_plan::MergeScanLogicalPlan;
-use crate::optimizer::json_type_concretize::deduce_json_types;
 
 /// Keeps JSON2 schemas consistent across distributed query boundaries.
 ///
@@ -73,12 +75,7 @@ impl AnalyzerRule for JsonSchemaConcretizeRule {
                 return Ok(Transformed::no(LogicalPlan::Extension(extension)));
             };
 
-            // Infer the boundary schema from the hidden remote plan, not its local consumer.
-            let json_types = deduce_json_types(merge_scan.input())?;
-            if json_types.is_empty() {
-                return Ok(Transformed::no(LogicalPlan::Extension(extension)));
-            }
-            let schema = concretize_json2_schema(merge_scan.schema(), &json_types)?;
+            let schema = concretize_json2_schema(merge_scan.schema())?;
             if schema.as_ref() == merge_scan.schema().as_ref() {
                 return Ok(Transformed::no(LogicalPlan::Extension(extension)));
             }
@@ -91,10 +88,19 @@ impl AnalyzerRule for JsonSchemaConcretizeRule {
             plan.data
                 .transform_up_with_subqueries(|plan| {
                     if matches!(plan, LogicalPlan::Extension(_)) || plan.inputs().is_empty() {
-                        Ok(Transformed::no(plan))
-                    } else {
-                        plan.recompute_schema().map(Transformed::yes)
+                        return Ok(Transformed::no(plan));
                     }
+                    let mut plan = plan.recompute_schema()?;
+                    match &mut plan {
+                        LogicalPlan::Projection(projection) => {
+                            for expr in &mut projection.expr {
+                                mark_json_get_for_pushdown(expr, projection.input.schema());
+                            }
+                        }
+                        LogicalPlan::Union(union) => concretize_json2_union(union)?,
+                        _ => {}
+                    }
+                    Ok(Transformed::yes(plan))
                 })
                 .map(|x| x.data)
         } else {
@@ -107,28 +113,130 @@ impl AnalyzerRule for JsonSchemaConcretizeRule {
     }
 }
 
-fn concretize_json2_schema(
-    schema: &DFSchemaRef,
-    json_types: &HashMap<String, JsonNativeType>,
-) -> Result<DFSchemaRef> {
-    if !schema
-        .iter()
-        .any(|(_, field)| json_types.contains_key(field.name()) && is_json2_extension_type(field))
-    {
-        return Ok(schema.clone());
+// Let DataFusion move a projected JSON2 extraction to the input that owns the column.
+// Keep conditional expressions and remote scan predicates in their original evaluation scope.
+fn mark_json_get_for_pushdown(expr: &mut Expr, schema: &DFSchema) {
+    match expr {
+        Expr::Alias(alias) => mark_json_get_for_pushdown(&mut alias.expr, schema),
+        Expr::BinaryExpr(binary) if binary.op.is_numerical_operators() => {
+            mark_json_get_for_pushdown(&mut binary.left, schema);
+            mark_json_get_for_pushdown(&mut binary.right, schema);
+        }
+        Expr::Negative(inner) => mark_json_get_for_pushdown(inner, schema),
+        Expr::ScalarFunction(f) if f.name() == JsonGetWithType::NAME => {
+            if let [Expr::Column(column), Expr::Literal(_, _), rest @ ..] = f.args.as_slice()
+                && matches!(rest, [] | [Expr::Literal(_, _)])
+                && let Some(index) = schema.maybe_index_of_column(column)
+                && is_json2_extension_type(schema.field(index))
+            {
+                f.func = JsonGetWithType::pushdown_udf();
+            }
+        }
+        _ => {}
+    }
+}
+
+// UNION coercion can turn SQL NULL into a null Struct before the distributed
+// boundary resolves its JSON2 sibling to Binary. Retype only proven nulls.
+fn concretize_json2_union(union: &mut Union) -> Result<()> {
+    let mut targets = Vec::new();
+    for (index, field) in union.schema.fields().iter().enumerate() {
+        if !matches!(field.data_type(), DataType::Struct(_)) {
+            continue;
+        }
+        let json_field = union
+            .inputs
+            .iter()
+            .map(|input| input.schema().field(index))
+            .find(|f| f.data_type() == &DataType::Binary && is_json2_extension_type(f));
+        if let Some(json_field) = json_field
+            && union.inputs.iter().all(|input| {
+                input.schema().field(index).data_type() == &DataType::Binary
+                    || is_null_output(input, index)
+            })
+        {
+            targets.push((index, Arc::clone(json_field)));
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
     }
 
+    for input in &mut union.inputs {
+        let mut exprs = None;
+        for (index, target) in &targets {
+            let index = *index;
+            let (qualifier, field) = input.schema().qualified_field(index);
+            if field.data_type() == &DataType::Binary {
+                continue;
+            }
+            let exprs = exprs
+                .get_or_insert_with(|| input.schema().iter().map(Expr::from).collect::<Vec<_>>());
+            exprs[index] = Expr::Literal(ScalarValue::Binary(None), Some(target.as_ref().into()))
+                .alias_qualified(qualifier.cloned(), field.name());
+        }
+        if let Some(exprs) = exprs {
+            *input = Arc::new(LogicalPlan::Projection(Projection::try_new(
+                exprs,
+                Arc::clone(input),
+            )?));
+        }
+    }
+    union.schema = Union::try_new(union.inputs.clone())?.schema;
+    Ok(())
+}
+
+fn is_null_output(plan: &LogicalPlan, index: usize) -> bool {
+    if plan.schema().field(index).data_type() == &DataType::Null {
+        return true;
+    }
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            let mut expr = &projection.expr[index];
+            loop {
+                match expr {
+                    Expr::Alias(alias) => expr = &alias.expr,
+                    Expr::Cast(cast) => expr = &cast.expr,
+                    Expr::Literal(value, _) => return value.is_null(),
+                    Expr::Column(column) => {
+                        return projection
+                            .input
+                            .schema()
+                            .maybe_index_of_column(column)
+                            .is_some_and(|i| is_null_output(&projection.input, i));
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
+        | LogicalPlan::Sort(Sort { input, .. })
+        | LogicalPlan::Limit(Limit { input, .. })
+        | LogicalPlan::Filter(Filter { input, .. })
+        | LogicalPlan::Repartition(Repartition { input, .. })
+        | LogicalPlan::Distinct(Distinct::All(input)) => is_null_output(input, index),
+        LogicalPlan::Extension(ext) => ext
+            .node
+            .as_any()
+            .downcast_ref::<MergeScanLogicalPlan>()
+            .is_some_and(|scan| is_null_output(scan.input(), index)),
+        _ => false,
+    }
+}
+
+fn concretize_json2_schema(schema: &DFSchemaRef) -> Result<DFSchemaRef> {
+    if !schema.fields().iter().any(is_json2_extension_type) {
+        return Ok(schema.clone());
+    }
     let mut changed = false;
     let fields = schema
         .iter()
         .map(|(qualifier, field)| {
-            let Some(json_type) = json_types
-                .get(field.name())
-                .filter(|_| is_json2_extension_type(field))
-            else {
+            if !is_json2_extension_type(field) {
                 return (qualifier.cloned(), field.clone());
-            };
-            let data_type = json_type.as_arrow_type();
+            }
+            // A JSON2 output crosses the remote boundary as a complete value.
+            let data_type = DataType::Binary;
             if field.data_type() == &data_type {
                 return (qualifier.cloned(), field.clone());
             }
@@ -160,6 +268,8 @@ fn concretize_json2_schema(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use arrow_schema::extension::{
         EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
     };

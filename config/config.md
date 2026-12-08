@@ -41,6 +41,11 @@
 | `http.cors_allowed_origins` | Array | Unset | Customize allowed origins for HTTP CORS. |
 | `http.enable_api_server` | Bool | `false` | Whether to start the dedicated public HTTP **API** server. This server serves<br/>only the `v1` interfaces plus the dashboard, and shares every other `[http]`<br/>option with the main server. It is disabled by default; set to `true` to enable. |
 | `http.api_server_addr` | String | `127.0.0.1:4006` | The address to bind the dedicated HTTP API server, in the same form as `addr`.<br/>Defaults to `127.0.0.1:4006`. |
+| `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC.<br/>Both http.addr and the optional http.api_server_addr use these settings.<br/>Use HTTPS for /health and /metrics on the main listener when TLS is required.<br/>The --tls-* CLI flags do not configure HTTP TLS. |
+| `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
+| `http.tls.cert_path` | String | Unset | Certificate file path. |
+| `http.tls.key_path` | String | Unset | Private key file path. |
+| `http.tls.watch` | Bool | `false` | Certificate watching is not supported for HTTP, as with gRPC. |
 | `grpc` | -- | -- | The gRPC server options. |
 | `grpc.bind_addr` | String | `127.0.0.1:4001` | The address to bind the gRPC server. |
 | `grpc.runtime_size` | Integer | `8` | The number of server worker threads. |
@@ -55,7 +60,6 @@
 | `mysql` | -- | -- | MySQL server options. |
 | `mysql.enable` | Bool | `true` | Whether to enable. |
 | `mysql.addr` | String | `127.0.0.1:4002` | The addr to bind the MySQL server. |
-| `mysql.runtime_size` | Integer | `2` | The number of server worker threads. |
 | `mysql.keep_alive` | String | `0s` | Server-side keep-alive time.<br/>Set to 0 (default) to disable. |
 | `mysql.prepared_stmt_cache_size` | Integer | `10000` | Maximum entries in the MySQL prepared statement cache; default is 10,000. |
 | `mysql.tls` | -- | -- | -- |
@@ -66,7 +70,6 @@
 | `postgres` | -- | -- | PostgresSQL server options. |
 | `postgres.enable` | Bool | `true` | Whether to enable |
 | `postgres.addr` | String | `127.0.0.1:4003` | The addr to bind the PostgresSQL server. |
-| `postgres.runtime_size` | Integer | `2` | The number of server worker threads. |
 | `postgres.keep_alive` | String | `0s` | Server-side keep-alive time.<br/>Set to 0 (default) to disable. |
 | `postgres.max_copy_in_payload` | String | `64MB` | Maximum size of a table-less `COPY ... FROM STDIN` payload: the influxdb line protocol, OTLP and Prometheus Remote Write formats, which buffer the whole payload until the copy completes, like an HTTP request body.<br/>Table-bound formats (csv, jsonl, arrow) stream and are not bound by it.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable the limit; nonzero sizes must be at least one byte. |
 | `postgres.tls` | -- | -- | PostgresSQL server TLS options, see `mysql.tls` section. |
@@ -191,9 +194,10 @@
 | `region_engine.mito.manifest_checkpoint_distance` | Integer | `10` | Number of meta action updated to trigger a new checkpoint for the manifest. |
 | `region_engine.mito.compress_manifest` | Bool | `false` | Whether to compress manifest and checkpoint file by gzip (default false). |
 | `region_engine.mito.experimental_enable_series_index` | Bool | `false` | Build certified series indexes for Narthex regions. |
-| `region_engine.mito.experimental_series_index_maintenance_interval` | String | `5m` | Interval between series-index maintenance runs. Zero uses the default of 5 min. |
+| `region_engine.mito.experimental_series_index_maintenance_interval` | String | `5m` | Fallback interval for series-index maintenance. Zero uses the default of five minutes. |
+| `region_engine.mito.experimental_series_index_grace_period` | String | `5s` | Minimum age of a sample SST before an automatic series-index build considers it.<br/>Zero disables the age check. |
 | `region_engine.mito.experimental_series_index_bucket_width` | String | `5days` | Series-index window width (default: 5 days). Native series indexes persist the<br/>width on first build. |
-| `region_engine.mito.experimental_series_index_min_files` | Integer | `4` | Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 4. |
+| `region_engine.mito.experimental_series_index_min_files` | Integer | `1` | Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1. |
 | `region_engine.mito.max_background_flushes` | Integer | Auto | Max number of running background flush jobs (default: 1/2 of cpu cores). |
 | `region_engine.mito.max_background_compactions` | Integer | Auto | Max number of running background compaction jobs (default: 1/4 of cpu cores).<br/>The same limit bounds engine-wide admission of local compaction units and<br/>the merge-output budget of each automatic per-region pick. Outputs sharing<br/>inputs form one unit. Expired SSTs may add one expiration-only unit outside<br/>the merge-output budget; it still consumes a slot in the same admission limit.<br/>Manual compaction keeps using the request's parallelism. |
 | `region_engine.mito.max_background_purges` | Integer | Auto | Max number of running background purge jobs (default: number of cpu cores). |
@@ -320,6 +324,11 @@
 | `http.cors_allowed_origins` | Array | Unset | Customize allowed origins for HTTP CORS. |
 | `http.enable_api_server` | Bool | `false` | Whether to start the dedicated public HTTP **API** server. This server serves<br/>only the `v1` interfaces plus the dashboard, and shares every other `[http]`<br/>option with the main server. It is disabled by default; set to `true` to enable. |
 | `http.api_server_addr` | String | `127.0.0.1:4006` | The address to bind the dedicated HTTP API server, in the same form as `addr`.<br/>Defaults to `127.0.0.1:4006`. |
+| `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC.<br/>Both http.addr and the optional http.api_server_addr use these settings.<br/>Use HTTPS for /health and /metrics on the main listener when TLS is required.<br/>The --tls-* CLI flags do not configure HTTP TLS. |
+| `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
+| `http.tls.cert_path` | String | Unset | Certificate file path. |
+| `http.tls.key_path` | String | Unset | Private key file path. |
+| `http.tls.watch` | Bool | `false` | Certificate watching is not supported for HTTP, as with gRPC. |
 | `grpc` | -- | -- | The gRPC server options. |
 | `grpc.bind_addr` | String | `127.0.0.1:4001` | The address to bind the gRPC server. |
 | `grpc.server_addr` | String | Unset | The address advertised to the metasrv, and used for connections from outside the host.<br/>If left empty or unset, the server will automatically use the IP address of the first network interface<br/>on the host, with the same port number as the one specified in `grpc.bind_addr`. |
@@ -346,7 +355,6 @@
 | `mysql` | -- | -- | MySQL server options. |
 | `mysql.enable` | Bool | `true` | Whether to enable. |
 | `mysql.addr` | String | `127.0.0.1:4002` | The addr to bind the MySQL server. |
-| `mysql.runtime_size` | Integer | `2` | The number of server worker threads. |
 | `mysql.keep_alive` | String | `0s` | Server-side keep-alive time.<br/>Set to 0 (default) to disable. |
 | `mysql.prepared_stmt_cache_size` | Integer | `10000` | Maximum entries in the MySQL prepared statement cache; default is 10,000. |
 | `mysql.tls` | -- | -- | -- |
@@ -357,7 +365,6 @@
 | `postgres` | -- | -- | PostgresSQL server options. |
 | `postgres.enable` | Bool | `true` | Whether to enable |
 | `postgres.addr` | String | `127.0.0.1:4003` | The addr to bind the PostgresSQL server. |
-| `postgres.runtime_size` | Integer | `2` | The number of server worker threads. |
 | `postgres.keep_alive` | String | `0s` | Server-side keep-alive time.<br/>Set to 0 (default) to disable. |
 | `postgres.max_copy_in_payload` | String | `64MB` | Maximum size of a table-less `COPY ... FROM STDIN` payload: the influxdb line protocol, OTLP and Prometheus Remote Write formats, which buffer the whole payload until the copy completes, like an HTTP request body.<br/>Table-bound formats (csv, jsonl, arrow) stream and are not bound by it.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable the limit; nonzero sizes must be at least one byte. |
 | `postgres.tls` | -- | -- | PostgresSQL server TLS options, see `mysql.tls` section. |
@@ -513,6 +520,11 @@
 | `http.addr` | String | `127.0.0.1:4000` | The address to bind the HTTP server. |
 | `http.timeout` | String | `0s` | HTTP request timeout. Set to 0 to disable timeout. |
 | `http.body_limit` | String | `64MB` | HTTP request body limit.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable limit. |
+| `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC. |
+| `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
+| `http.tls.cert_path` | String | Unset | Certificate file path. |
+| `http.tls.key_path` | String | Unset | Private key file path. |
+| `http.tls.watch` | Bool | `false` | Certificate watching is not supported for HTTP, as with gRPC. |
 | `procedure` | -- | -- | Procedure storage options. |
 | `procedure.max_retry_times` | Integer | `12` | Procedure max retry time. |
 | `procedure.retry_delay` | String | `500ms` | Initial retry delay of procedures, increases exponentially |
@@ -591,6 +603,11 @@
 | `http.addr` | String | `127.0.0.1:4000` | The address to bind the HTTP server. |
 | `http.timeout` | String | `0s` | HTTP request timeout. Set to 0 to disable timeout. |
 | `http.body_limit` | String | `64MB` | HTTP request body limit.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable limit. |
+| `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC. |
+| `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
+| `http.tls.cert_path` | String | Unset | Certificate file path. |
+| `http.tls.key_path` | String | Unset | Private key file path. |
+| `http.tls.watch` | Bool | `false` | Certificate watching is not supported for HTTP, as with gRPC. |
 | `grpc` | -- | -- | The gRPC server options. |
 | `grpc.bind_addr` | String | `127.0.0.1:3001` | The address to bind the gRPC server. |
 | `grpc.server_addr` | String | Unset | The address advertised to the metasrv, and used for connections from outside the host.<br/>If left empty or unset, the server will automatically use the IP address of the first network interface<br/>on the host, with the same port number as the one specified in `grpc.bind_addr`. |
@@ -696,9 +713,10 @@
 | `region_engine.mito.experimental_manifest_keep_removed_file_ttl` | String | `1h` | How long to keep removed files in the `removed_files` field of manifest<br/>after they are removed from manifest.<br/>files will only be removed from `removed_files` field<br/>if both `keep_removed_file_count` and `keep_removed_file_ttl` is reached. |
 | `region_engine.mito.compress_manifest` | Bool | `false` | Whether to compress manifest and checkpoint file by gzip (default false). |
 | `region_engine.mito.experimental_enable_series_index` | Bool | `false` | Build certified series indexes for Narthex regions. |
-| `region_engine.mito.experimental_series_index_maintenance_interval` | String | `5m` | Interval between series-index maintenance runs. Zero uses the default of 5 min. |
+| `region_engine.mito.experimental_series_index_maintenance_interval` | String | `5m` | Fallback interval for series-index maintenance. Zero uses the default of five minutes. |
+| `region_engine.mito.experimental_series_index_grace_period` | String | `5s` | Minimum age of a sample SST before an automatic series-index build considers it.<br/>Zero disables the age check. |
 | `region_engine.mito.experimental_series_index_bucket_width` | String | `5days` | Series-index window width (default: 5 days). Native series indexes persist the<br/>width on first build. |
-| `region_engine.mito.experimental_series_index_min_files` | Integer | `4` | Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 4. |
+| `region_engine.mito.experimental_series_index_min_files` | Integer | `1` | Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1. |
 | `region_engine.mito.max_background_flushes` | Integer | Auto | Max number of running background flush jobs (default: 1/2 of cpu cores). |
 | `region_engine.mito.max_background_compactions` | Integer | Auto | Max number of running background compaction jobs (default: 1/4 of cpu cores).<br/>The same limit bounds engine-wide admission of local compaction units and<br/>the merge-output budget of each automatic per-region pick. Outputs sharing<br/>inputs form one unit. Expired SSTs may add one expiration-only unit outside<br/>the merge-output budget; it still consumes a slot in the same admission limit.<br/>Manual compaction keeps using the request's parallelism. |
 | `region_engine.mito.max_background_purges` | Integer | Auto | Max number of running background purge jobs (default: number of cpu cores). |
@@ -816,6 +834,11 @@
 | `http.addr` | String | `127.0.0.1:4000` | The address to bind the HTTP server. |
 | `http.timeout` | String | `0s` | HTTP request timeout. Set to 0 to disable timeout. |
 | `http.body_limit` | String | `64MB` | HTTP request body limit.<br/>The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.<br/>Set to 0 to disable limit. |
+| `http.tls` | -- | -- | HTTP server TLS options, using the same mode semantics as gRPC. |
+| `http.tls.mode` | String | `disable` | TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and<br/>`verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified. |
+| `http.tls.cert_path` | String | Unset | Certificate file path. |
+| `http.tls.key_path` | String | Unset | Private key file path. |
+| `http.tls.watch` | Bool | `false` | Certificate watching is not supported for HTTP, as with gRPC. |
 | `meta_client` | -- | -- | The metasrv client options. |
 | `meta_client.metasrv_addrs` | Array | -- | The addresses of the metasrv. |
 | `meta_client.timeout` | String | `3s` | Operation timeout. |

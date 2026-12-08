@@ -656,20 +656,6 @@ async fn setup_standalone_instance_with_plugins(
         .await
 }
 
-async fn setup_standalone_instance_with_plugins_and_slow_query_threshold(
-    test_name: &str,
-    store_type: StorageType,
-    plugins: Plugins,
-    slow_query_threshold: std::time::Duration,
-) -> GreptimeDbStandalone {
-    GreptimeDbStandaloneBuilder::new(test_name)
-        .with_default_store_type(store_type)
-        .with_plugin(plugins)
-        .with_slow_query_threshold(slow_query_threshold)
-        .build()
-        .await
-}
-
 pub async fn setup_test_http_app(store_type: StorageType, name: &str) -> (Router, TestGuard) {
     let instance = setup_standalone_instance(name, store_type).await;
 
@@ -911,7 +897,6 @@ pub fn build_test_prom_server(
             frontend_ref.inserter().write_dispatcher().clone(),
             frontend_ref.catalog_manager().clone(),
             frontend_ref.table_flownode_set_cache().clone(),
-            true,
             frontend_ref.clone(),
             common_time::timestamp::TimeUnit::Millisecond,
             Duration::from_millis(50),
@@ -1091,48 +1076,11 @@ pub async fn setup_mysql_server_with_slow_query_threshold(
     name: &str,
     slow_query_threshold: std::time::Duration,
 ) -> (TestGuard, Arc<Box<dyn Server>>) {
-    let plugins = Plugins::new();
-    let instance = setup_standalone_instance_with_plugins_and_slow_query_threshold(
-        name,
-        store_type,
-        plugins,
-        slow_query_threshold,
-    )
-    .await;
-
-    let runtime = RuntimeBuilder::default()
-        .worker_threads(2)
-        .thread_name("mysql-runtime")
-        .build()
-        .unwrap();
-
-    let fe_mysql_addr = format!("127.0.0.1:{}", ports::get_port());
-
-    let fe_instance_ref = instance.fe_instance().clone();
-    let opts = MysqlOptions {
-        addr: fe_mysql_addr.clone(),
-        ..Default::default()
-    };
-    let mut mysql_server = MysqlServer::create_server(
-        runtime,
-        Arc::new(MysqlSpawnRef::new(fe_instance_ref, None)),
-        Arc::new(MysqlSpawnConfig::new(
-            false,
-            Arc::new(
-                ReloadableTlsServerConfig::try_new(opts.tls.clone())
-                    .expect("Failed to load certificates and keys"),
-            ),
-            0,
-            opts.reject_no_database.unwrap_or(false),
-            opts.prepared_stmt_cache_size,
-        )),
-        None,
-    );
-
-    mysql_server
-        .start(fe_mysql_addr.parse::<SocketAddr>().unwrap())
-        .await
-        .unwrap();
+    let instance =
+        setup_standalone_instance_with_slow_query_threshold(name, store_type, slow_query_threshold)
+            .await;
+    let mysql_server =
+        setup_mysql_server_for_frontend_instance(instance.fe_instance().clone(), None).await;
 
     (instance.guard, Arc::new(mysql_server))
 }
@@ -1212,51 +1160,8 @@ pub async fn setup_pg_server_with_slow_query_threshold(
     let instance =
         setup_standalone_instance_with_slow_query_threshold(name, store_type, slow_query_threshold)
             .await;
-
-    let runtime = RuntimeBuilder::default()
-        .worker_threads(2)
-        .thread_name("pg-runtime")
-        .build()
-        .unwrap();
-
-    let fe_pg_addr = format!("127.0.0.1:{}", ports::get_port());
-
-    let fe_instance_ref = instance.fe_instance().clone();
-    let opts = PostgresOptions {
-        addr: fe_pg_addr.clone(),
-        ..Default::default()
-    };
-    let tls_server_config = Arc::new(
-        ReloadableTlsServerConfig::try_new(opts.tls.clone())
-            .expect("Failed to load certificates and keys"),
-    );
-
-    let mut pg_server = Box::new(
-        PostgresServer::new(
-            fe_instance_ref.clone(),
-            fe_instance_ref.clone(),
-            opts.tls.should_force_tls(),
-            tls_server_config,
-            0,
-            runtime,
-            None,
-            None,
-        )
-        .with_influxdb_handler(fe_instance_ref.clone())
-        .with_otlp_handler(fe_instance_ref.clone(), true)
-        .with_prom_remote_write(
-            fe_instance_ref.clone(),
-            Some(fe_instance_ref.clone()),
-            true,
-            Default::default(),
-            None,
-        ),
-    );
-
-    pg_server
-        .start(fe_pg_addr.parse::<SocketAddr>().unwrap())
-        .await
-        .unwrap();
+    let pg_server =
+        setup_pg_server_for_frontend_instance(instance.fe_instance().clone(), None).await;
 
     (instance.guard, Arc::new(pg_server))
 }
@@ -1370,49 +1275,8 @@ pub async fn setup_pg_server_with_prom_native_histogram(
         .build();
     let app = http_server.build(http_server.make_app()).unwrap();
 
-    // Postgres server on the same instance.
-    let runtime = RuntimeBuilder::default()
-        .worker_threads(2)
-        .thread_name("pg-runtime")
-        .build()
-        .unwrap();
-
-    let fe_pg_addr = format!("127.0.0.1:{}", ports::get_port());
-    let opts = PostgresOptions {
-        addr: fe_pg_addr.clone(),
-        ..Default::default()
-    };
-    let tls_server_config = Arc::new(
-        ReloadableTlsServerConfig::try_new(opts.tls.clone())
-            .expect("Failed to load certificates and keys"),
-    );
-
-    let mut pg_server = Box::new(
-        PostgresServer::new(
-            instance.fe_instance().clone(),
-            instance.fe_instance().clone(),
-            opts.tls.should_force_tls(),
-            tls_server_config,
-            0,
-            runtime,
-            None,
-            None,
-        )
-        .with_influxdb_handler(instance.fe_instance().clone())
-        .with_otlp_handler(instance.fe_instance().clone(), true)
-        .with_prom_remote_write(
-            instance.fe_instance().clone(),
-            Some(instance.fe_instance().clone()),
-            true,
-            Default::default(),
-            None,
-        ),
-    );
-
-    pg_server
-        .start(fe_pg_addr.parse::<SocketAddr>().unwrap())
-        .await
-        .unwrap();
+    let pg_server =
+        setup_pg_server_for_frontend_instance(instance.fe_instance().clone(), None).await;
 
     (instance.guard, app, Arc::new(pg_server))
 }

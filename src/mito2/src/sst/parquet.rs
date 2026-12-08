@@ -2409,6 +2409,7 @@ mod tests {
             .unwrap();
         let cached = index_result_cache
             .get(&plan.predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         // inverted index will search all row groups
         assert!(cached.contains_row_group(0));
@@ -2465,6 +2466,7 @@ mod tests {
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
             .get(&bloom_predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         assert!(cached.contains_row_group(2));
         assert!(cached.contains_row_group(3));
@@ -2538,6 +2540,7 @@ mod tests {
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
             .get(&bloom_predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         assert!(cached.contains_row_group(0));
         assert!(cached.contains_row_group(1));

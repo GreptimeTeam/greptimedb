@@ -35,13 +35,14 @@ use std::time::Instant;
 
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
 use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
@@ -138,6 +139,21 @@ pub struct MetricEngine {
 
 #[async_trait]
 impl RegionEngine for MetricEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
+        if !self.inner.is_physical_region(region_id) {
+            return Err(BoxedError::new(PlainError::new(
+                format!("Index snapshots require a physical metric region: {region_id}"),
+                StatusCode::Unsupported,
+            )));
+        }
+        self.inner
+            .mito
+            .index_snapshot(utils::to_data_region_id(region_id))
+    }
+
     /// Name of this engine
     fn name(&self) -> &str {
         METRIC_ENGINE_NAME
@@ -562,6 +578,13 @@ impl RegionEngine for MetricEngine {
         Some(metadata && data)
     }
 
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        let mito = &self.inner.mito;
+        self.inner.is_physical_region(region_id)
+            && (mito.has_skip_wal_writes(utils::to_metadata_region_id(region_id))
+                || mito.has_skip_wal_writes(utils::to_data_region_id(region_id)))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -786,6 +809,21 @@ mod test {
     use crate::test_util::{
         TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
     };
+
+    #[tokio::test]
+    async fn test_index_snapshot_forwarding() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let physical = env.default_physical_region_id();
+        let snapshot = env.metric().index_snapshot(physical).unwrap();
+        assert_eq!(
+            snapshot.metadata().region_id,
+            utils::to_data_region_id(physical)
+        );
+
+        let result = env.metric().index_snapshot(env.default_logical_region_id());
+        assert_eq!(result.err().unwrap().status_code(), StatusCode::Unsupported);
+    }
 
     #[tokio::test]
     async fn test_build_series_index_forwarding() {
@@ -1401,6 +1439,124 @@ mod test {
             .unwrap();
 
         assert_candidate_lease_id_recorded(&mito, physical_region_id, Some(7));
+    }
+
+    #[tokio::test]
+    async fn test_reopen_loads_logical_regions_created_elsewhere() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        let open = || {
+            RegionRequest::Open(RegionOpenRequest {
+                engine: METRIC_ENGINE_NAME.to_string(),
+                table_dir: TestEnv::default_table_dir(),
+                path_type: PathType::Bare,
+                options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                    .into_iter()
+                    .collect(),
+                skip_wal_replay: false,
+                checkpoint: None,
+                requirements: Default::default(),
+            })
+        };
+        let close = || RegionRequest::Close(RegionCloseRequest::default());
+        // Fills the metadata cache, which outlives the close.
+        engine
+            .get_metadata(env.default_logical_region_id())
+            .await
+            .unwrap();
+        engine
+            .handle_request(physical_region_id, close())
+            .await
+            .unwrap();
+
+        // Another node takes over the region and creates a logical region.
+        let other = MetricEngine::try_new(env.mito(), Default::default()).unwrap();
+        other
+            .handle_request(physical_region_id, open())
+            .await
+            .unwrap();
+        other
+            .set_region_role(physical_region_id, RegionRole::Leader)
+            .unwrap();
+        let new_logical = RegionId::new(4, 2);
+        other
+            .handle_request(
+                new_logical,
+                RegionRequest::Create(create_logical_region_request(
+                    &["job"],
+                    physical_region_id,
+                    "test/4",
+                )),
+            )
+            .await
+            .unwrap();
+        other
+            .handle_request(physical_region_id, close())
+            .await
+            .unwrap();
+
+        engine
+            .handle_request(physical_region_id, open())
+            .await
+            .unwrap();
+        let metadata = engine.get_metadata(new_logical).await.unwrap();
+        assert!(metadata.column_by_name("job").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_recover_states_waits_for_uncached_logical_region_fill() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let inner = env.metric().inner.clone();
+        let physical_region_id = env.default_physical_region_id();
+        let logical_region_id = env.default_logical_region_id();
+        let options = *inner
+            .state
+            .read()
+            .unwrap()
+            .physical_region_states()
+            .get(&physical_region_id)
+            .unwrap()
+            .options();
+        inner
+            .state
+            .write()
+            .unwrap()
+            .invalid_logical_regions_cache([logical_region_id]);
+
+        // A column load that has taken the read lock and is about to publish what it read.
+        let fill_guard = inner
+            .metadata_region
+            .read_lock_logical_region(logical_region_id)
+            .await
+            .unwrap();
+        let mut recovery = tokio::spawn({
+            let inner = inner.clone();
+            async move { inner.recover_states(physical_region_id, options).await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut recovery)
+                .await
+                .is_err()
+        );
+        inner
+            .state
+            .write()
+            .unwrap()
+            .set_logical_columns(logical_region_id, Arc::from([]));
+        drop(fill_guard);
+        recovery.await.unwrap().unwrap();
+
+        assert!(
+            !inner
+                .state
+                .read()
+                .unwrap()
+                .logical_columns()
+                .contains_key(&logical_region_id)
+        );
     }
 
     #[tokio::test]

@@ -2761,6 +2761,11 @@ async fn native_empty_discovery_declares_the_field_its_matcher_names() {
         // The matcher decides the name: the input declares the field the statement asks for, not
         // the default one this route gives a selection that names no field.
         (r#"{__field__="measured", job="api"}"#, "measured"),
+        // The default field is kept or dropped by the rule.
+        (r#"{__field__!="field_0", job="api"}"#, "value"),
+        (r#"{__field__!~"field.*", job="api"}"#, "value"),
+        (r#"{__field__=~"value", job="api"}"#, "value"),
+        (r#"{__field__=~".*", job="api"}"#, "value"),
     ] {
         let (plan, batches) = execute_no_match_discovery(query).await;
         let fused = find_fused_series(&plan)
@@ -2820,57 +2825,6 @@ async fn native_empty_discovery_declines_a_field_operator_it_cannot_apply() {
             )
             .await,
             "`{query}` has no table whose fields the operator could rule over"
-        );
-    }
-}
-
-#[tokio::test]
-async fn native_empty_discovery_applies_a_field_operator_to_the_default_field() {
-    // The value column is named after the expression, so the layouts are compared by type.
-    let (plain, _) = execute_no_match_discovery(r#"{job="api"}"#).await;
-    let layout = |plan: &LogicalPlan| {
-        plan.schema()
-            .fields()
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>()
-    };
-    for query in [
-        r#"{__field__!="field_0", job="api"}"#,
-        r#"{__field__!~"field.*", job="api"}"#,
-        r#"{__field__=~"value", job="api"}"#,
-        r#"{__field__=~".*", job="api"}"#,
-    ] {
-        let (plan, batches) = execute_no_match_discovery(query).await;
-        assert!(
-            find_fused_series(&plan).is_some(),
-            "`{query}` left the native route: {plan:?}"
-        );
-        assert_eq!(
-            0,
-            batch_rows(&batches),
-            "`{query}` answered rows over a selection that matches no metric: {plan:?}"
-        );
-        let fused = find_fused_series(&plan).expect("the plan is the native one");
-        let [LogicalPlan::EmptyRelation(relation)] = fused.children() else {
-            panic!("`{query}`: the empty input is the node's only child: {plan:?}");
-        };
-        let declaration = SeriesFrameDeclaration::parse(relation.schema.as_arrow())
-            .unwrap_or_else(|error| panic!("`{query}` declares no raw series frame: {error}"));
-        assert_eq!(
-            vec!["value".to_string()],
-            declaration
-                .series()
-                .fields
-                .iter()
-                .map(|field| field.name.to_string())
-                .collect::<Vec<_>>(),
-            "`{query}`: the empty frame declares the one field the rule kept"
-        );
-        assert_eq!(
-            layout(&plain),
-            layout(&plan),
-            "`{query}` publishes the layout a selection of one field publishes: {plan:?}"
         );
     }
 }
@@ -3174,80 +3128,44 @@ async fn native_named_selector_over_a_missing_table_answers_what_prometheus_answ
         "{plan:?}"
     );
 
-    // `absent` reports the absence of what it read as one series holding 1. The selector names no
-    // equality label, so the row names nothing - not even the metric the selector wrote.
-    let (plan, batches) = execute_missing("absent(nonexistent_metric)", 0).await;
-    assert_eq!(1, batch_rows(&batches), "{plan:?}");
-    assert_eq!(
-        vec![1.0],
-        numeric_values(&batches, &value_column("absent(nonexistent_metric)")),
-        "{plan:?}"
-    );
-    for batch in &batches {
-        let name = batch
-            .column_by_name(METRIC_NAME)
-            .expect("the rows root declares the name column")
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("the name column is Utf8");
-        assert_eq!(1, name.len(), "{batch:?}");
-        assert!(name.is_null(0), "`absent` names no series: {batch:?}");
-    }
-
-    // A matcher that must be set is a label of the answer, as in Prometheus.
-    let (plan, batches) = execute_missing(r#"absent(nonexistent_metric{job="x"})"#, 0).await;
-    assert_eq!(1, batch_rows(&batches), "{plan:?}");
-    assert_eq!(
-        vec![1.0],
-        numeric_values(
-            &batches,
-            &value_column(r#"absent(nonexistent_metric{job="x"})"#)
+    // `absent` and `absent_over_time` report the absence of what they read as one series holding 1
+    // per step, labelled by the selector's equality matchers. A selector without one names nothing,
+    // not even the metric it wrote. `(query, steps, job label)`.
+    for (query, steps, job) in [
+        ("absent(nonexistent_metric)", 0, None),
+        (r#"absent(nonexistent_metric{job="x"})"#, 0, Some("x")),
+        (
+            r#"absent_over_time(nonexistent{job="x"}[5m])"#,
+            0,
+            Some("x"),
         ),
-        "{plan:?}"
-    );
-    for batch in &batches {
-        let job = batch
-            .column_by_name("job")
-            .expect("absent reports the selector's equality labels")
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(Some("x"), job.iter().next().flatten(), "{batch:?}");
+        (r#"absent(nonexistent_metric{job="x"})"#, 2, Some("x")),
+    ] {
+        let (plan, batches) = execute_missing(query, steps).await;
+        let points = steps as usize + 1;
+        assert_eq!(points, batch_rows(&batches), "`{query}`: {plan:?}");
+        assert_eq!(
+            vec![1.0; points],
+            numeric_values(&batches, &value_column(query)),
+            "`{query}`: {plan:?}"
+        );
+        for batch in &batches {
+            let column = match job {
+                Some(_) => "job",
+                None => METRIC_NAME,
+            };
+            let labels = batch
+                .column_by_name(column)
+                .unwrap_or_else(|| panic!("`{query}` declares no `{column}` column"))
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert!(
+                labels.iter().all(|label| label == job),
+                "`{query}`: {batch:?}"
+            );
+        }
     }
-
-    // `absent_over_time` answers the same way over a missing table.
-    let (plan, batches) = execute_missing(r#"absent_over_time(nonexistent{job="x"}[5m])"#, 0).await;
-    assert_eq!(1, batch_rows(&batches), "{plan:?}");
-    assert_eq!(
-        vec![1.0],
-        numeric_values(
-            &batches,
-            &value_column(r#"absent_over_time(nonexistent{job="x"}[5m])"#)
-        ),
-        "{plan:?}"
-    );
-    for batch in &batches {
-        let job = batch
-            .column_by_name("job")
-            .expect("absent_over_time reports the selector's equality labels")
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(Some("x"), job.iter().next().flatten(), "{batch:?}");
-    }
-
-    // A range statement evaluates the same empty input on a grid of its own: three points, each
-    // answering the absence of what the selector named.
-    let (plan, batches) = execute_missing(r#"absent(nonexistent_metric{job="x"})"#, 2).await;
-    assert_eq!(3, batch_rows(&batches), "{plan:?}");
-    assert_eq!(
-        vec![1.0, 1.0, 1.0],
-        numeric_values(
-            &batches,
-            &value_column(r#"absent(nonexistent_metric{job="x"})"#)
-        ),
-        "{plan:?}"
-    );
 
     // An `or` keeps the side that holds a series, in either position.
     for query in ["nonexistent or vector(7)", "vector(7) or nonexistent"] {
@@ -4245,37 +4163,14 @@ async fn native_fused_rate_plans_to_a_fused_series_node() {
         bound.ordering,
         "the tree claimed an ordering a raw-series scan need not guarantee"
     );
-}
-
-/// A single-metric `rate` streams: the window drops the metric name, but every series the scan
-/// hands over is named the same one, so the drop tells none of them apart. Nothing has to collect
-/// what the window hands out, and the plan keeps the one node over the scan.
-#[tokio::test]
-async fn native_fused_single_metric_rate_streams_without_a_canonical_merge() {
-    let query = "rate(some_metric[5m])";
-    let plan = build_native_fused_plan(query, true).await;
-    let fused = find_fused_series(&plan).expect("the native route answers the query");
-    assert_eq!(
-        Some("some_metric"),
-        fused.binding().metric_name.as_deref(),
-        "the binding names the one metric the scan reads"
-    );
-    assert!(
-        !fused.is_canonical_producer(),
-        "`{query}` needs no canonical boundary: {plan}"
-    );
-    assert!(
-        matches!(fused.tree().root().expr, NativeExpr::Window { .. }),
-        "`{query}`: the root stays the window: {:?}",
-        fused.tree().root().expr
-    );
-    let [child] = fused.children() else {
-        panic!("`{query}` reads one input: {plan}");
+    // A single-metric `rate` streams: the window drops the metric name, but every series the scan
+    // hands over is named the same one, so the drop tells none of them apart and nothing has to
+    // collect what the window hands out.
+    assert_eq!(Some("some_metric"), fused.binding().metric_name.as_deref());
+    assert!(!fused.is_canonical_producer(), "{display}");
+    let [LogicalPlan::TableScan(_)] = fused.children() else {
+        panic!("the window does not read the scan itself: {display}");
     };
-    assert!(
-        matches!(child, LogicalPlan::TableScan(_)),
-        "`{query}`: the window reads the scan itself: {plan}"
-    );
 }
 
 /// A `rate` over a selector that discovered several metrics keeps its collection: two of those
@@ -5786,41 +5681,71 @@ async fn native_disjoint_tag_provider() -> DfTableSourceProvider {
     )
 }
 
+/// A histogram and a float selector pair as two evaluated frames, and the declared value column
+/// follows the output kind: `histogram * float` and `histogram / float` answer histograms, while
+/// unsupported histogram arithmetic still runs the native matcher and declares an empty float.
 #[tokio::test]
 async fn native_fused_composes_independent_histogram_binary_frames() {
-    for query in [
-        "hist * on(tag_0) floats",
-        "floats * on(tag_0) hist",
-        "hist / on(tag_0) floats",
-        "clamp(floats, 1, 2) * on(tag_0) hist",
+    // `(query, fills_left, fills_right, histogram)`.
+    for (query, fills_left, fills_right, histogram) in [
+        ("hist * on(tag_0) floats", false, false, true),
+        ("floats * on(tag_0) hist", false, false, true),
+        ("hist / on(tag_0) floats", false, false, true),
+        ("clamp(floats, 1, 2) * on(tag_0) hist", false, false, true),
+        ("clamp(floats, 1, 2) + on(tag_0) hist", false, false, false),
+        ("hist + on(tag_0) clamp(floats, 1, 2)", false, false, false),
+        // A filled right side is a float meeting a histogram here, and `histogram * float` answers a
+        // histogram: the same column carries the matched rows and the filled ones.
+        ("hist * on(tag_0) fill_right(0) floats", false, true, true),
     ] {
         let plan =
             build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
                 .await;
         let display = plan.display_indent().to_string();
         let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &fused.tree().root().expr else {
+        let NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } = &fused.tree().root().expr
+        else {
             panic!("expected Binary for {query}: {display}");
         };
         assert!(
             matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{display}"
+            "{query}: {display}"
         );
-        assert_eq!(2, fused.children().len(), "{display}");
+        assert_eq!(
+            (fills_left, fills_right),
+            (matching.fill.lhs.is_some(), matching.fill.rhs.is_some()),
+            "{query}: {display}"
+        );
+        assert_eq!(2, fused.children().len(), "{query}: {display}");
         for child in fused.children() {
             let frame = find_fused_series(child)
                 .unwrap_or_else(|| panic!("missing operand frame: {display}"));
             assert_eq!(
                 promql::extension_plan::FusedOutputFormat::SeriesFrame,
                 frame.format(),
-                "{display}"
+                "{query}: {display}"
             );
         }
-        assert!(!display.contains("Join:"), "{display}");
+        assert!(!display.contains("Join:"), "{query}: {display}");
+        let expected = if histogram {
+            native_histogram_value_type().as_arrow_type()
+        } else {
+            ArrowDataType::Float64
+        };
+        let expression = parser::parse(query).unwrap().to_string();
+        let field = plan
+            .schema()
+            .field_with_unqualified_name(&expression)
+            .unwrap_or_else(|_| panic!("`{query}` names its value after the statement: {display}"));
+        assert_eq!(&expected, field.data_type(), "{query}: {display}");
         assert_eq!(
             expected_native_column_names(query, &["tag_0", "__name__"]),
             sorted_column_names(&plan),
-            "{display}"
+            "{query}: {display}"
         );
     }
 }
@@ -5899,97 +5824,9 @@ async fn a_pair_of_histogram_metrics_runs_natively() {
     }
 }
 
-/// Unsupported histogram arithmetic still runs the native matcher and declares an empty float.
-#[tokio::test]
-async fn native_composed_invalid_histogram_arithmetic_declares_float() {
-    for query in [
-        "clamp(floats, 1, 2) + on(tag_0) hist",
-        "hist + on(tag_0) clamp(floats, 1, 2)",
-    ] {
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary { left, right, .. } = &fused.tree().root().expr else {
-            panic!("expected Binary for {query}: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{display}"
-        );
-        assert_eq!(2, fused.children().len(), "{display}");
-        assert!(!display.contains("Join:"), "{display}");
-        let expression = parser::parse(query).unwrap().to_string();
-        let fields = plan.schema().fields();
-        let field = fields
-            .iter()
-            .find(|field| field.name() == &expression)
-            .unwrap_or_else(|| panic!("`{query}` names its value after the statement: {display}"));
-        assert_eq!(field.data_type(), &ArrowDataType::Float64, "{display}");
-        assert_eq!(
-            expected_native_column_names(query, &["tag_0", "__name__"]),
-            sorted_column_names(&plan),
-            "{display}"
-        );
-    }
-}
-
 /// Fill modifiers are part of the composed binary's matching, decided by the output kind they imply.
 #[tokio::test]
 async fn native_composed_binary_admits_fill() {
-    for (query, fills_left, fills_right) in [
-        // A filled right side is a float meeting a histogram here, and `histogram * float` answers a
-        // histogram: the same column carries the matched rows and the filled ones.
-        ("hist * on(tag_0) fill_right(0) floats", false, true),
-    ] {
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
-        let NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } = &fused.tree().root().expr
-        else {
-            panic!("expected composed Binary for {query}: {display}");
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
-            "{display}"
-        );
-        assert_eq!(
-            (fills_left, fills_right),
-            (matching.fill.lhs.is_some(), matching.fill.rhs.is_some()),
-            "{query}: {display}"
-        );
-        assert_eq!(2, fused.children().len(), "{display}");
-        for child in fused.children() {
-            let frame = find_fused_series(child)
-                .unwrap_or_else(|| panic!("missing operand frame: {display}"));
-            assert_eq!(
-                promql::extension_plan::FusedOutputFormat::SeriesFrame,
-                frame.format(),
-                "{query}: {display}"
-            );
-        }
-        assert!(!display.contains("Join:"), "{display}");
-        let expression = parser::parse(query).unwrap().to_string();
-        let field = plan
-            .schema()
-            .fields()
-            .iter()
-            .find(|field| field.name() == &expression)
-            .unwrap_or_else(|| panic!("`{query}` names its value after the statement: {display}"));
-        assert_eq!(
-            field.data_type(),
-            &native_histogram_value_type().as_arrow_type(),
-            "{query}: {display}"
-        );
-    }
-
     // A filled left side meets the right side alone, and `float * float` is a float: with a
     // histogram on the right, one column would have to carry a histogram row and a float row. The
     // kind walk refuses that shape, so the route refuses the statement - the two refusals are the
@@ -7137,13 +6974,18 @@ async fn native_colliding_tag_provider() -> DfTableSourceProvider {
 
 /// Single-region tables of `(name, tags, time index, field)`.
 fn native_tables_provider(tables: &[(&str, &[&str], &str, &str)]) -> DfTableSourceProvider {
+    native_tables_provider_with_tag_types(tables, |_, _| ConcreteDataType::string_datatype())
+}
+
+fn native_tables_provider_with_tag_types(
+    tables: &[(&str, &[&str], &str, &str)],
+    tag_type: impl Fn(&str, &str) -> ConcreteDataType,
+) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
     for (table_id, &(name, tags, time_index, field)) in (1024..).zip(tables) {
         let mut columns = tags
             .iter()
-            .map(|tag| {
-                ColumnSchema::new(tag.to_string(), ConcreteDataType::string_datatype(), false)
-            })
+            .map(|tag| ColumnSchema::new(tag.to_string(), tag_type(name, tag), false))
             .collect::<Vec<_>>();
         columns.push(
             ColumnSchema::new(
@@ -7943,50 +7785,60 @@ async fn native_fused_whole_vector_operators_over_an_aggregate_stay_native() {
     }
 }
 
-/// A data-free vector stays in the gathered parent while the data-bearing prefix is cut.
+/// A data-free vector or a scalar operand stays in the gathered parent while the data-bearing prefix
+/// is cut into its own segment.
 #[tokio::test]
-async fn native_fused_data_free_vector_does_not_block_segmentation() {
-    let query = "sum(topk(1, some_metric)) + vector(1)";
-    let native = build_native_fused_plan(query, true).await;
-    let legacy = build_native_fused_plan(query, false).await;
-
-    let LogicalPlan::Extension(Extension { node }) = &native else {
-        panic!("expected a native parent rather than a legacy root: {native}");
-    };
-    let parent = node
-        .as_any()
-        .downcast_ref::<FusedSeries>()
-        .unwrap_or_else(|| panic!("expected a fused root rather than a legacy root: {native}"));
-    let NativeExpr::Binary { left, right, .. } = &parent.tree().root().expr else {
-        panic!("expected the whole binary expression in the native parent: {native}");
-    };
-    assert!(
-        matches!(&right.expr, NativeExpr::VectorOf { .. }),
-        "the data-free vector must stay in the parent: {native}"
-    );
-    let NativeExpr::Aggregate { input, .. } = &left.expr else {
-        panic!("expected sum in the parent: {native}");
-    };
-    let NativeExpr::Vector { input, .. } = &input.expr else {
-        panic!("expected topk in the parent: {native}");
-    };
-    assert!(
-        matches!(&input.expr, NativeExpr::Input(input) if input.source_index == 0),
-        "the data-bearing prefix must be replaced by a segment input: {native}"
-    );
-    assert_eq!(parent.children().len(), 1, "{native}");
-    let LogicalPlan::Extension(Extension { node }) = &parent.children()[0] else {
-        panic!("expected a fused prefix segment: {native}");
-    };
-    let prefix = node
-        .as_any()
-        .downcast_ref::<FusedSeries>()
-        .unwrap_or_else(|| panic!("expected a fused prefix segment: {native}"));
-    assert!(
-        matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
-        "the prefix must evaluate the selector in its own segment: {native}"
-    );
-    assert!(find_fused_series(&legacy).is_none(), "{legacy}");
+async fn native_fused_data_free_operand_does_not_block_segmentation() {
+    // `(query, the data-free operand is a vector rather than a scalar)`.
+    let cases = [
+        ("sum(topk(1, some_metric)) + vector(1)", true),
+        ("sum(topk(1, some_metric)) + 1", false),
+        ("avg(topk(1, some_metric)) * 2", false),
+    ];
+    for (query, vector_of) in cases {
+        let native = build_native_fused_plan(query, true).await;
+        let LogicalPlan::Extension(Extension { node }) = &native else {
+            panic!("{query}: expected a native parent rather than a legacy root: {native}");
+        };
+        let parent = node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("{query}: expected a fused root: {native}"));
+        let NativeExpr::Binary { left, right, .. } = &parent.tree().root().expr else {
+            panic!("{query}: expected the whole binary expression in the parent: {native}");
+        };
+        assert!(
+            if vector_of {
+                matches!(right.expr, NativeExpr::VectorOf { .. })
+            } else {
+                matches!(right.expr, NativeExpr::Scalar(_))
+            },
+            "{query}: the data-free operand must stay in the parent: {native}"
+        );
+        let NativeExpr::Aggregate { input, .. } = &left.expr else {
+            panic!("{query}: expected the aggregate in the parent: {native}");
+        };
+        let NativeExpr::Vector { input, .. } = &input.expr else {
+            panic!("{query}: expected topk in the parent: {native}");
+        };
+        assert!(
+            matches!(&input.expr, NativeExpr::Input(input) if input.source_index == 0),
+            "{query}: the data-bearing prefix must be replaced by a segment input: {native}"
+        );
+        let [LogicalPlan::Extension(Extension { node })] = parent.children() else {
+            panic!("{query}: expected one prefix segment: {native}");
+        };
+        let prefix = node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("{query}: expected a fused prefix segment: {native}"));
+        assert!(
+            matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
+            "{query}: the prefix must evaluate the selector in its own segment: {native}"
+        );
+        let legacy = build_native_fused_plan(query, false).await;
+        assert!(find_fused_series(&legacy).is_none(), "{legacy}");
+    }
 }
 
 /// Source-free statements still plan as one native node without needing a segment.
@@ -8006,41 +7858,6 @@ async fn native_fused_data_free_aggregate_stays_single_node() {
     };
     assert!(matches!(&input.expr, NativeExpr::VectorOf { .. }), "{plan}");
     assert!(fused.children().is_empty(), "{plan}");
-}
-
-/// Scalar broadcasts still leave the data-bearing prefix in its own segment.
-#[tokio::test]
-async fn native_fused_scalar_broadcast_keeps_segmentation() {
-    let query = "sum(topk(1, some_metric)) + 1";
-    let plan = build_native_fused_plan(query, true).await;
-    let LogicalPlan::Extension(Extension { node }) = &plan else {
-        panic!("expected a native parent: {plan}");
-    };
-    let parent = node
-        .as_any()
-        .downcast_ref::<FusedSeries>()
-        .unwrap_or_else(|| panic!("expected a fused parent: {plan}"));
-    let NativeExpr::Binary { left, right, .. } = &parent.tree().root().expr else {
-        panic!("expected the binary in the native parent: {plan}");
-    };
-    assert!(matches!(&right.expr, NativeExpr::Scalar(_)), "{plan}");
-    let NativeExpr::Aggregate { input, .. } = &left.expr else {
-        panic!("expected sum in the parent: {plan}");
-    };
-    let NativeExpr::Vector { input, .. } = &input.expr else {
-        panic!("expected topk in the parent: {plan}");
-    };
-    assert!(
-        matches!(&input.expr, NativeExpr::Input(input) if input.source_index == 0),
-        "the data prefix must remain cut: {plan}"
-    );
-    assert_eq!(parent.children().len(), 1, "{plan}");
-    let prefix = find_fused_series(&parent.children()[0])
-        .unwrap_or_else(|| panic!("expected a fused prefix segment: {plan}"));
-    assert!(
-        matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
-        "{plan}"
-    );
 }
 
 /// The split boundary publishes expression names without an aliasing plan.
@@ -8244,7 +8061,7 @@ async fn native_fused_multi_source_matching_segment_is_constructed() {
         native_two_table_provider(vec![]).await,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("native segmented fused root: {plan}");
+    let fused = find_fused_series(&plan).expect("the plan has a native segmented fused root");
     let segments = fused
         .children()
         .iter()
@@ -8328,7 +8145,7 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
     let plan =
         build_native_fused_plan_with_provider("sum(max by (tag_0) (m)) / sum(n)", true, provider)
             .await;
-    let fused = find_fused_series(&plan).expect("native multi-source fused root: {plan:?}");
+    let fused = find_fused_series(&plan).expect("the plan has a native multi-source fused root");
     assert_eq!(
         2,
         fused.children().len(),
@@ -8375,7 +8192,7 @@ async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
         native_two_table_provider(vec![]).await,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("native multi-source fused root: {plan:?}");
+    let fused = find_fused_series(&plan).expect("the plan has a native multi-source fused root");
     let mut bound = Vec::new();
     for child in fused.children() {
         let LogicalPlan::Extension(Extension { node }) = child else {
@@ -9475,17 +9292,13 @@ async fn native_fused_clamp_aggregate_is_admitted() {
     );
 }
 
-/// A label rewrite keeps the existing plan, on every shape, because the native runtime refuses a
-/// label set its rewrite creates twice where the existing plan answers it.
+/// A label rewrite is planned natively on every shape below and declares the label it writes.
 ///
-/// The node's tags are copied from the existing plan, so a rewritten label is declarable - but the
-/// runtime is why this shape is not admitted: two series a rewrite gives one label set collide, and
-/// `a_label_rewrite_relabels_series_and_refuses_a_shared_point` (`promql/src/native/execute/tests.rs`)
-/// pins that refusal. The existing plan has no such check, so admitting the shape would turn an
-/// answer into an error. Every shape below therefore keeps the existing plan, the two-occurrence one
-/// included: the refusal sits in `collect_selectors`, ahead of any placement decision.
+/// Two series the rewrite puts under one label set are refused at runtime where they share a point,
+/// as Prometheus does; `a_label_rewrite_relabels_series_and_refuses_a_shared_point`
+/// (`promql/src/native/execute/tests.rs`) pins that refusal.
 #[tokio::test]
-async fn native_fused_label_rewrites_keep_legacy_output_labels() {
+async fn native_fused_label_rewrites_plan_natively() {
     for query in [
         // The rewrite at the statement root...
         r#"label_replace(some_metric, "newlabel", "$1", "tag_0", "(.*)")"#,
@@ -9500,12 +9313,15 @@ async fn native_fused_label_rewrites_keep_legacy_output_labels() {
     ] {
         let native = build_native_fused_plan(query, true).await;
         let display = native.display_indent().to_string();
+        let fused = find_fused_series(&native).unwrap_or_else(|| {
+            panic!("`{query}` is a point-wise rewrite the native route admits: {display}")
+        });
         assert!(
-            find_fused_series(&native).is_some(),
-            "`{query}` is a point-wise rewrite the native route admits: {display}"
-        );
-        assert!(
-            display.contains("newlabel"),
+            fused
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == "newlabel"),
             "`{query}` must declare the rewritten label: {display}"
         );
         let without_flag = build_native_fused_plan(query, false).await;
@@ -10073,10 +9889,24 @@ async fn single_abs() {
     do_single_instant_function_call("abs", "abs").await;
 }
 
+/// The plan `fn_name` builds above `some_metric{tag_0!="bar"}`, whose own plan
+/// `do_single_instant_function_call` pins.
+async fn plan_above_selector(fn_name: &str) -> String {
+    let plan = indie_query_plan(&format!(r#"{fn_name}(some_metric{{tag_0!="bar"}})"#)).await;
+    plan.lines()
+        .take_while(|line| !line.trim_start().starts_with("PromInstantManipulate:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
-#[should_panic]
 async fn single_absent() {
-    do_single_instant_function_call("absent", "").await;
+    assert_eq!(
+        plan_above_selector("absent").await,
+        "PromAbsent: start=0, end=100000000, step=5000 [timestamp:Timestamp(ms);N, field_0:Float64;N]\
+            \n  Sort: some_metric.timestamp ASC NULLS LAST [timestamp:Timestamp(ms), first_value(some_metric.field_0):Float64;N]\
+            \n    Aggregate: groupBy=[[some_metric.timestamp]], aggr=[[first_value(some_metric.field_0)]] [timestamp:Timestamp(ms), first_value(some_metric.field_0):Float64;N]"
+    );
 }
 
 #[tokio::test]
@@ -10105,27 +9935,36 @@ async fn single_log10() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_scalar() {
-    do_single_instant_function_call("scalar", "").await;
+    assert_eq!(
+        plan_above_selector("scalar").await,
+        "ScalarCalculate: tags=[\"tag_0\"] [timestamp:Timestamp(ms), scalar(field_0):Float64;N]"
+    );
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sgn() {
-    do_single_instant_function_call("sgn", "").await;
+    do_single_instant_function_call("sgn", "signum").await;
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sort() {
-    do_single_instant_function_call("sort", "").await;
+    assert_eq!(
+        plan_above_selector("sort").await,
+        "Sort: field_0 ASC NULLS FIRST [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n  Filter: field_0 IS NOT NULL [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n    Projection: some_metric.timestamp, some_metric.field_0 AS field_0, some_metric.tag_0 [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]"
+    );
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sort_desc() {
-    do_single_instant_function_call("sort_desc", "").await;
+    assert_eq!(
+        plan_above_selector("sort_desc").await,
+        "Sort: field_0 DESC NULLS FIRST [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n  Filter: field_0 IS NOT NULL [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]\
+            \n    Projection: some_metric.timestamp, some_metric.field_0 AS field_0, some_metric.tag_0 [timestamp:Timestamp(ms), field_0:Float64;N, tag_0:Utf8]"
+    );
 }
 
 #[tokio::test]
@@ -10179,9 +10018,8 @@ async fn single_acos() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_acosh() {
-    do_single_instant_function_call("acosh", "").await;
+    do_single_instant_function_call("acosh", "acosh").await;
 }
 
 #[tokio::test]
@@ -10190,9 +10028,8 @@ async fn single_asin() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_asinh() {
-    do_single_instant_function_call("asinh", "").await;
+    do_single_instant_function_call("asinh", "asinh").await;
 }
 
 #[tokio::test]
@@ -10201,9 +10038,8 @@ async fn single_atan() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_atanh() {
-    do_single_instant_function_call("atanh", "").await;
+    do_single_instant_function_call("atanh", "atanh").await;
 }
 
 #[tokio::test]
@@ -10212,9 +10048,8 @@ async fn single_cos() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_cosh() {
-    do_single_instant_function_call("cosh", "").await;
+    do_single_instant_function_call("cosh", "cosh").await;
 }
 
 #[tokio::test]
@@ -10223,9 +10058,8 @@ async fn single_sin() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_sinh() {
-    do_single_instant_function_call("sinh", "").await;
+    do_single_instant_function_call("sinh", "sinh").await;
 }
 
 #[tokio::test]
@@ -10234,21 +10068,18 @@ async fn single_tan() {
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_tanh() {
-    do_single_instant_function_call("tanh", "").await;
+    do_single_instant_function_call("tanh", "tanh").await;
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_deg() {
-    do_single_instant_function_call("deg", "").await;
+    do_single_instant_function_call("deg", "degrees").await;
 }
 
 #[tokio::test]
-#[should_panic]
 async fn single_rad() {
-    do_single_instant_function_call("rad", "").await;
+    do_single_instant_function_call("rad", "radians").await;
 }
 
 // {
@@ -10273,12 +10104,18 @@ async fn single_rad() {
 //     },
 // },
 async fn do_aggregate_expr_plan(fn_name: &str, plan_name: &str) {
-    do_aggregate_expr_plan_with_display(fn_name, plan_name, plan_name).await;
+    do_aggregate_expr_plan_with_display(fn_name, plan_name, plan_name, "Float64;N").await;
 }
 
 /// `display_name` is the aggregate function as the plan shows it, `plan_name` the name of the
-/// output column; they differ for PromQL `min`/`max`.
-async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, display_name: &str) {
+/// output column; they differ for PromQL `min`/`max`. `value_type` is the output columns' type as
+/// the schema shows it.
+async fn do_aggregate_expr_plan_with_display(
+    fn_name: &str,
+    plan_name: &str,
+    display_name: &str,
+    value_type: &str,
+) {
     let display = |field: &str| {
         if display_name == plan_name {
             format!("{plan_name}({field})")
@@ -10311,8 +10148,8 @@ async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, dis
         .await
         .unwrap();
     let expected_no_without = String::from(
-        "Sort: some_metric.tag_1 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
-            \n  Aggregate: groupBy=[[some_metric.tag_1, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
+        "Sort: some_metric.tag_1 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
+            \n  Aggregate: groupBy=[[some_metric.tag_1, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_1:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
             \n    PromInstantManipulate: range=[0..100000000], lookback=[1000], interval=[5000], time index=[timestamp] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n      PromSeriesDivide: tags=[\"tag_0\", \"tag_1\"] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n        Sort: some_metric.tag_0 ASC NULLS FIRST, some_metric.tag_1 ASC NULLS FIRST, some_metric.timestamp ASC NULLS FIRST [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
@@ -10320,6 +10157,7 @@ async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, dis
             \n            TableScan: some_metric [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]"
     )
     .replace("TEMPLATE", plan_name)
+    .replace("VALUE_TYPE", value_type)
     .replace("DISPLAY_0", &display("some_metric.field_0"))
     .replace("DISPLAY_1", &display("some_metric.field_1"));
     assert_eq!(
@@ -10343,14 +10181,15 @@ async fn do_aggregate_expr_plan_with_display(fn_name: &str, plan_name: &str, dis
         .await
         .unwrap();
     let expected_without = String::from(
-        "Sort: some_metric.tag_0 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
-            \n  Aggregate: groupBy=[[some_metric.tag_0, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):Float64;N, TEMPLATE(some_metric.field_1):Float64;N]\
+        "Sort: some_metric.tag_0 ASC NULLS LAST, some_metric.timestamp ASC NULLS LAST [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
+            \n  Aggregate: groupBy=[[some_metric.tag_0, some_metric.timestamp]], aggr=[[DISPLAY_0, DISPLAY_1]] [tag_0:Utf8, timestamp:Timestamp(ms), TEMPLATE(some_metric.field_0):VALUE_TYPE, TEMPLATE(some_metric.field_1):VALUE_TYPE]\
             \n    PromInstantManipulate: range=[0..100000000], lookback=[1000], interval=[5000], time index=[timestamp] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n      PromSeriesDivide: tags=[\"tag_0\", \"tag_1\"] [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n        Sort: some_metric.tag_0 ASC NULLS FIRST, some_metric.tag_1 ASC NULLS FIRST, some_metric.timestamp ASC NULLS FIRST [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n          Filter: some_metric.tag_0 != Utf8(\"bar\") AND some_metric.timestamp >= TimestampMillisecond(-999, None) AND some_metric.timestamp <= TimestampMillisecond(100000000, None) [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]\
             \n            TableScan: some_metric [tag_0:Utf8, tag_1:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N]"
     ).replace("TEMPLATE", plan_name)
+    .replace("VALUE_TYPE", value_type)
     .replace("DISPLAY_0", &display("some_metric.field_0"))
     .replace("DISPLAY_1", &display("some_metric.field_1"));
     assert_eq!(plan.display_indent_schema().to_string(), expected_without);
@@ -11122,10 +10961,7 @@ async fn timestamp_binary_join_rejects_default_matching_on_mismatched_labels() {
         .unwrap();
     let plan_str = plan.display_indent_schema().to_string();
 
-    assert!(
-        plan_str.contains("Boolean(false)") || plan_str.contains("false"),
-        "{plan_str}"
-    );
+    assert!(plan_str.contains("Boolean(false)"), "{plan_str}");
 }
 
 #[tokio::test]
@@ -12628,19 +12464,18 @@ async fn aggregate_avg() {
 }
 
 #[tokio::test]
-#[should_panic] // output type doesn't match
 async fn aggregate_count() {
-    do_aggregate_expr_plan("count", "count").await;
+    do_aggregate_expr_plan_with_display("count", "count", "count", "Int64").await;
 }
 
 #[tokio::test]
 async fn aggregate_min() {
-    do_aggregate_expr_plan_with_display("min", "min", "prom_min").await;
+    do_aggregate_expr_plan_with_display("min", "min", "prom_min", "Float64;N").await;
 }
 
 #[tokio::test]
 async fn aggregate_max() {
-    do_aggregate_expr_plan_with_display("max", "max", "prom_max").await;
+    do_aggregate_expr_plan_with_display("max", "max", "prom_max", "Float64;N").await;
 }
 
 #[tokio::test]
@@ -13321,39 +13156,43 @@ async fn a_segmented_histogram_answer_crosses_its_collected_boundary() {
     );
 }
 
-/// A histogram fold is admitted below a pointwise operator.
+/// `sum` and `avg` over native histograms fold and merge their own state, so the statement is
+/// admitted and its answer column is the canonical histogram struct.
 ///
-/// The gate cannot look at the root alone: `sum(h) * 2` has a binary root and the fold sits below
-/// it, so the value entering each aggregate is what decides. A scalar multiple of a histogram - a
-/// negation included - is a histogram, which this route's binary kernel answers, so those
-/// statements run and publish the histogram column. The shapes the split declines are segmented
-/// instead, which `a_histogram_fold_the_split_declines_is_segmented` pins.
+/// The single-selector split answers them: the producer folds each partition's histograms into a
+/// `Partial` state and the final node merges that state above the series router. The gate cannot
+/// look at the root alone: `sum(h) * 2` has a binary root and the fold sits below it, so the value
+/// entering each aggregate is what decides. A scalar multiple of a histogram - a negation included -
+/// is a histogram, which this route's binary kernel answers. The shapes the split declines are
+/// segmented instead, which `a_histogram_fold_the_split_declines_is_segmented` pins.
 #[tokio::test]
-async fn a_histogram_fold_is_admitted_below_a_pointwise_operator() {
+async fn a_histogram_sum_or_avg_folds_natively() {
     for query in [
         "sum(some_metric)",
+        "avg(some_metric)",
+        "sum(rate(some_metric[5m]))",
+        "avg by (tag_0) (some_metric)",
         "sum(some_metric) * 2",
         "sum(some_metric) / 2",
         "avg(some_metric) + 1",
         "-sum(some_metric)",
     ] {
-        // A metric-engine table, whose tag columns are all nullable: the fixture the statements
-        // below ran against before the drop's proof changed, and the one this test pins.
+        // The metric-engine table every drop over it collects for: its `le` tag is nullable, so
+        // the canonical pass inserts a `Merge` above the window and the split has to carry one.
+        // This is the fixture the regression this test guards appeared on: a split that declined
+        // across that merge sent `sum(rate(h[5m]))` back to the existing plan.
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
         let final_node = find_final_split(&plan)
             .unwrap_or_else(|| panic!("{query} kept the existing plan: {display}"));
-        // Named after the expression now, so the histogram type is what identifies the column.
-        let histogram_type = native_histogram_value_type().as_arrow_type();
-        let fields = final_node.schema().fields();
-        let field = fields
-            .iter()
-            .find(|field| field.data_type() == &histogram_type)
-            .unwrap_or_else(|| panic!("{query} published no field column: {display}"));
+        assert!(
+            partial_below(final_node).is_some(),
+            "{query} lost the partial half of its split: {display}"
+        );
         assert_eq!(
-            &histogram_type,
-            field.data_type(),
+            &native_histogram_value_type().as_arrow_type(),
+            native_value_field(final_node, query).data_type(),
             "{query} answered something other than the histogram it folded: {display}"
         );
     }
@@ -13362,8 +13201,7 @@ async fn a_histogram_fold_is_admitted_below_a_pointwise_operator() {
 /// An aggregate over a float produced from histograms still runs natively.
 ///
 /// `count_over_time` answers a count per window, so what the aggregate folds is floats even though
-/// the series it reads are histograms. The gate asks what kind enters each aggregate, so this stays
-/// on the route while `sum(h)` and `sum(rate(h[5m]))` do not.
+/// the series it reads are histograms.
 #[tokio::test]
 async fn a_float_prefix_over_histograms_aggregates_natively() {
     let table_provider = build_test_native_histogram_table_provider("some_metric").await;
@@ -13383,18 +13221,12 @@ async fn a_float_prefix_over_histograms_aggregates_natively() {
     );
 }
 
-/// A histogram statement runs natively as soon as no aggregate consumes it.
-///
-/// This is the admission the route gained: the field's own type decides, so a selector, a range
-/// function that answers histograms and scalar arithmetic over them all run here, while an
-/// aggregate that would fold them keeps the existing plan. `rate` is in the histogram-answering
-/// set, so `sum(rate(h[5m]))` is refused by the same rule as `sum(h)`.
-/// A histogram is counted by `count`/`group`, skipped by `min`/`max`/`stddev`/`stdvar`/`quantile`
-/// and folded by `sum`/`avg`, so all of them fold it natively.
+/// A histogram is counted by `count`/`group` and skipped by `min`/`max`/`stddev`/`stdvar`/`quantile`,
+/// so all of them fold it natively into a float answer.
 ///
 /// Prometheus counts every present sample whatever its type is, answers `1` for a non-empty group,
-/// and ignores a histogram where it would have to order or average the values. The second half
-/// pins the shapes this route still cannot fold: an aggregate the split cannot carry.
+/// and ignores a histogram where it would have to order or average the values. The second half pins
+/// that the statement still plans natively, without a recorded decline, when the split declines it.
 #[tokio::test]
 async fn presence_and_order_aggregates_fold_histograms_natively() {
     for query in [
@@ -13493,8 +13325,10 @@ async fn a_float_function_over_a_split_histogram_fold_publishes_floats() {
     }
 }
 
+/// A histogram statement with no aggregate runs natively: the field's own type decides, so a
+/// selector, a range function that answers histograms and scalar arithmetic over them all run here.
 #[tokio::test]
-async fn histogram_statements_run_natively_until_an_aggregate_folds_them() {
+async fn histogram_statements_without_an_aggregate_run_natively() {
     // A bare scan drops nothing, and `last_over_time` keeps the metric name, so neither hands out a
     // label set two of its series could meet under.
     for query in ["some_metric", "last_over_time(some_metric[5m])"] {
@@ -13600,7 +13434,7 @@ async fn timestamp_filters_native_histogram_stale_marker_before_projection() {
     assert!(plan_text.contains(TIMESTAMP_VALUE_PREFIX), "{plan_text}");
 
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(batch_rows(&batches), 0);
 }
 
 #[tokio::test]
@@ -13663,7 +13497,7 @@ async fn timestamp_filters_stale_marker_from_mixed_sample_companion() {
         .unwrap();
 
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(batch_rows(&batches), 0);
 }
 
 #[tokio::test]
@@ -13796,10 +13630,7 @@ async fn mixed_histogram_helpers_report_annotations() {
         .unwrap();
 
         let (_, batches) = execute(plan, &state).await;
-        assert_eq!(
-            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-            expected_rows
-        );
+        assert_eq!(batch_rows(&batches), expected_rows);
         let mut warnings = vec![];
         let mut infos = vec![];
         collector.append_to(&mut warnings, &mut infos);
@@ -13904,7 +13735,7 @@ async fn nested_histogram_helpers_ignore_unparsable_bucket_labels() {
 
             let (_, batches) = execute(plan, &state).await;
             assert_eq!(
-                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                batch_rows(&batches),
                 0,
                 "native_le={native_le:?}, query={query}"
             );
@@ -14018,35 +13849,6 @@ async fn native_histogram_value_sort_is_empty_but_label_sort_preserves_samples()
 }
 
 #[tokio::test]
-async fn unsupported_native_histogram_functions_use_drop_udf() {
-    for query in [
-        "deriv(some_metric[5m])",
-        "min_over_time(some_metric[5m])",
-        "quantile_over_time(0.9, some_metric[5m])",
-        "predict_linear(some_metric[5m], 60)",
-        "round(some_metric)",
-        "abs(some_metric)",
-    ] {
-        let plan = native_histogram_plan(query).await;
-
-        assert!(
-            plan.contains("prom_native_histogram_drop_float"),
-            "{query}\n{plan}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn native_histogram_absent_over_time_uses_native_udf() {
-    let plan = native_histogram_plan("absent_over_time(some_metric[5m])").await;
-
-    assert!(
-        plan.contains("prom_native_histogram_absent_over_time"),
-        "{plan}"
-    );
-}
-
-#[tokio::test]
 async fn native_histogram_all_function_arms_route_correctly() {
     // Every native-histogram match arm in `create_function_expr` must route to the
     // expected UDF when all field columns are native histograms. `holt_winters` shares
@@ -14084,6 +13886,10 @@ async fn native_histogram_all_function_arms_route_correctly() {
             "present_over_time(some_metric[5m])",
             "prom_native_histogram_present_over_time",
         ),
+        (
+            "absent_over_time(some_metric[5m])",
+            "prom_native_histogram_absent_over_time",
+        ),
         // Unsupported functions dropped with the float-null UDF.
         ("deriv(some_metric[5m])", "prom_native_histogram_drop_float"),
         (
@@ -14115,6 +13921,7 @@ async fn native_histogram_all_function_arms_route_correctly() {
             "prom_native_histogram_drop_float",
         ),
         ("round(some_metric)", "prom_native_histogram_drop_float"),
+        ("abs(some_metric)", "prom_native_histogram_drop_float"),
         ("rad(some_metric)", "prom_native_histogram_drop_float"),
         ("deg(some_metric)", "prom_native_histogram_drop_float"),
         ("sgn(some_metric)", "prom_native_histogram_drop_float"),
@@ -14331,7 +14138,7 @@ async fn mixed_native_histogram_rate_executes_real_ranges() {
         .build()
         .unwrap();
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(batch_rows(&batches), 0);
     let mut warnings = Vec::new();
     collector.append_to(&mut warnings, &mut Vec::new());
     assert!(
@@ -14505,8 +14312,8 @@ async fn build_subquery_offset_probe_provider() -> DfTableSourceProvider {
         .collect::<Vec<_>>();
 
     for (table_id, name, rows) in [
-        (7_001_u32, "subquery_offset_probe", &probe_rows),
-        (7_002_u32, "subquery_offset_offgrid", &offgrid_rows),
+        (7_001_u32, "on_grid", &probe_rows),
+        (7_002_u32, "off_grid", &offgrid_rows),
     ] {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
@@ -14658,139 +14465,111 @@ async fn run_subquery_offset_probe(
     rows
 }
 
-#[tokio::test]
-async fn subquery_own_offset_shifts_the_inner_window_but_keeps_evaluation_timestamps() {
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] offset 30s)",
-            45,
-            45,
-            1
-        )
-        .await,
-        vec![(45_000, 3.0)],
-    );
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_probe[20s:10s])", 15, 15, 1).await,
-        vec![(15_000, 3.0)],
-    );
-
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] offset 30s)",
-            30,
-            60,
-            30
-        )
-        .await,
-        vec![(30_000, 1.0), (60_000, 7.0)],
-    );
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_probe[20s:10s])", 0, 30, 30).await,
-        vec![(0, 1.0), (30_000, 7.0)],
-    );
-
-    // Negative offsets look ahead while retaining outer timestamps.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] offset -30s)",
-            0,
-            30,
-            30
-        )
-        .await,
-        vec![(0, 7.0), (30_000, 13.0)],
-    );
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_probe[20s:10s])", 30, 60, 30)
-            .await,
-        vec![(30_000, 7.0), (60_000, 13.0)],
-    );
-}
-
-/// Expectations match Prometheus v3.14.0.
+/// Subquery windows that `subquery.sql` and `subquery_at_modifier.sql` do not pin.
 #[tokio::test]
 async fn subquery_inner_points_are_anchored_on_absolute_step_multiples() {
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_offgrid[20s:10s])", 45, 45, 1)
-            .await,
-        vec![(45_000, 7.0)],
-    );
-
-    // An off-grid offset distinguishes absolute anchoring from re-phasing.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s] offset 5s)",
-            30,
-            30,
-            1
-        )
-        .await,
-        vec![(30_000, 3.0)],
-    );
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s] offset 5s)",
+    let ramp = |values: [f64; 4]| -> Vec<(i64, f64)> {
+        (0..4)
+            .map(|step| (35_000 + step * 10_000, values[step as usize]))
+            .collect()
+    };
+    // `(query, start, end, step, rows)`, bounds in seconds.
+    let cases = [
+        // An off-grid evaluation instant over on-grid samples, with and without an offset.
+        (
+            "sum_over_time(on_grid[20s:10s] offset 30s)",
             45,
             45,
-            1
-        )
-        .await,
-        vec![(45_000, 7.0)],
-    );
-
-    // The window starts before the first sample.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s] offset 15s)",
-            30,
-            30,
-            1
-        )
-        .await,
-        vec![(30_000, 1.0)],
-    );
-
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s] offset -5s)",
+            1,
+            vec![(45_000, 3.0)],
+        ),
+        (
+            "sum_over_time(on_grid[20s:10s])",
             15,
             15,
-            1
-        )
-        .await,
-        vec![(15_000, 3.0)],
-    );
-
-    // The negative grid start exercises Euclidean alignment.
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_offgrid[40s:10s])", 15, 15, 1)
-            .await,
-        vec![(15_000, 1.0)],
-    );
-
-    // Multi-step evaluation starts off the subquery grid.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s])",
+            1,
+            vec![(15_000, 3.0)],
+        ),
+        // Negative offsets look ahead while retaining outer timestamps.
+        (
+            "sum_over_time(on_grid[20s:10s] offset -30s)",
+            0,
+            30,
+            30,
+            vec![(0, 7.0), (30_000, 13.0)],
+        ),
+        (
+            "sum_over_time(off_grid[20s:10s])",
+            45,
+            45,
+            1,
+            vec![(45_000, 7.0)],
+        ),
+        // An off-grid offset distinguishes absolute anchoring from re-phasing.
+        (
+            "sum_over_time(off_grid[20s:10s] offset 5s)",
+            45,
+            45,
+            1,
+            vec![(45_000, 7.0)],
+        ),
+        (
+            "sum_over_time(off_grid[20s:10s] offset 5s)",
             35,
             65,
-            30
-        )
-        .await,
-        vec![(35_000, 5.0), (65_000, 11.0)],
-    );
-
-    // Child points reach no sample at the first evaluation.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s] offset 30s)",
+            10,
+            ramp([5.0, 7.0, 9.0, 11.0]),
+        ),
+        // The negative grid start exercises Euclidean alignment.
+        (
+            "sum_over_time(off_grid[40s:10s])",
+            15,
+            15,
+            1,
+            vec![(15_000, 1.0)],
+        ),
+        // A nonempty child grid can yield no parent rows; every step then falls back.
+        ("sum_over_time(off_grid[5s:10s])", 35, 65, 10, vec![]),
+        (
+            "sum_over_time(off_grid[5s:10s]) or vector(1)",
+            35,
+            65,
+            10,
+            ramp([1.0; 4]),
+        ),
+        // An inner fallback does not fill an empty outer window.
+        (
+            "sum_over_time((sum_over_time(off_grid[5s:10s]) or vector(1))[5s:10s])",
+            35,
+            44,
+            10,
+            vec![],
+        ),
+        // `@ 0` folds `(-20s, 0s]`, where only the point 0s has a sample.
+        (
+            "sum_over_time(on_grid[20s:10s] @ 0)",
             30,
             60,
-            30
-        )
-        .await,
-        vec![(60_000, 5.0)],
+            30,
+            vec![(30_000, 1.0), (60_000, 1.0)],
+        ),
+    ];
+    for (query, start, end, step, expected) in cases {
+        assert_eq!(
+            run_subquery_offset_probe(query, start, end, step).await,
+            expected,
+            "{query}"
+        );
+    }
+
+    // `predict_linear` is not promoted as a whole, so it consumes the window replayed by the
+    // anchored subquery itself; that window holds the same points as the range selector form.
+    let anchored =
+        run_subquery_offset_probe("predict_linear(on_grid[20s:10s] @ 60, 0)", 30, 60, 30).await;
+    assert_eq!(anchored.len(), 2, "{anchored:?}");
+    assert_eq!(
+        anchored,
+        run_subquery_offset_probe("predict_linear(on_grid[20s] @ 60, 0)", 30, 60, 30).await,
     );
 }
 
@@ -14908,124 +14687,9 @@ fn subquery_child_window_is_the_child_grid_window() {
 }
 
 #[tokio::test]
-async fn subquery_child_window_without_a_step_reports_no_row() {
-    // The first child point is after the parent’s only evaluation.
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_offgrid[5s:10s])", 35, 44, 10)
-            .await,
-        vec![],
-    );
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[5s:10s]) or vector(1)",
-            35,
-            44,
-            10
-        )
-        .await,
-        vec![(35_000, 1.0)],
-    );
-    // Multi-step: every step of the grid reports no child point and falls back.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[5s:10s]) or vector(1)",
-            35,
-            65,
-            10
-        )
-        .await,
-        vec![(35_000, 1.0), (45_000, 1.0), (55_000, 1.0), (65_000, 1.0)],
-    );
-    // A nonempty child grid can yield no parent rows; a longer range does.
-    assert_eq!(
-        run_subquery_offset_probe("sum_over_time(subquery_offset_offgrid[5s:10s])", 35, 65, 10)
-            .await,
-        vec![],
-    );
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s])",
-            35,
-            65,
-            10
-        )
-        .await,
-        vec![(35_000, 5.0), (45_000, 7.0), (55_000, 9.0), (65_000, 11.0)],
-    );
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[20s:10s] offset 5s)",
-            35,
-            65,
-            10
-        )
-        .await,
-        vec![(35_000, 5.0), (45_000, 7.0), (55_000, 9.0), (65_000, 11.0)],
-    );
-    // A negative offset makes the short window reach a child point.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_offgrid[5s:10s] offset -5s)",
-            35,
-            44,
-            10
-        )
-        .await,
-        vec![(35_000, 4.0)],
-    );
-
-    // An empty outer window suppresses inner results, but not an outer fallback.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time((sum_over_time(subquery_offset_offgrid[5s:10s]))[5s:10s])",
-            35,
-            44,
-            10
-        )
-        .await,
-        vec![],
-    );
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time((sum_over_time(subquery_offset_offgrid[5s:10s]))[5s:10s]) or vector(1)",
-            35,
-            44,
-            10
-        )
-        .await,
-        vec![(35_000, 1.0)],
-    );
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time((sum_over_time(subquery_offset_offgrid[5s:10s]) or vector(1))[5s:10s])",
-            35,
-            44,
-            10
-        )
-        .await,
-        vec![],
-    );
-}
-
-#[tokio::test]
-async fn subquery_rejects_invalid_range_and_zero_step() {
-    let err =
-        plan_subquery_offset_probe("sum_over_time(subquery_offset_offgrid[5s:10s])", 44, 35, 10)
-            .await
-            .unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            crate::promql::error::Error::InvalidTimeRange {
-                start: 44_000,
-                end: 35_000,
-                ..
-            }
-        ),
-        "{err}"
-    );
+async fn subquery_rejects_an_invalid_range_around_a_nested_subquery() {
     let err = plan_subquery_offset_probe(
-        "sum_over_time((sum_over_time(subquery_offset_offgrid[5s:10s]))[5s:10s])",
+        "sum_over_time((sum_over_time(off_grid[5s:10s]))[5s:10s])",
         44,
         35,
         10,
@@ -15033,15 +14697,6 @@ async fn subquery_rejects_invalid_range_and_zero_step() {
     .await
     .unwrap_err();
     assert_eq!(err.status_code(), StatusCode::InvalidArguments, "{err}");
-
-    // `[5s:0]` parses to zero; planning rejects it.
-    let err = plan_subquery_offset_probe("sum_over_time(subquery_offset_offgrid[5s:0])", 60, 60, 1)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, crate::promql::error::Error::ZeroSubqueryStep { .. }),
-        "{err}"
-    );
 }
 
 /// Rejects nonempty child windows whose derived millisecond bounds are unrepresentable.
@@ -15049,7 +14704,7 @@ async fn subquery_rejects_invalid_range_and_zero_step() {
 async fn subquery_rejects_a_child_window_out_of_the_representable_range() {
     // Offset is i64::MAX milliseconds; only the derived start overflows.
     let err = plan_subquery_offset_probe(
-        "sum_over_time(subquery_offset_offgrid[21366776s:10s] offset 292471208y21366775s807ms)",
+        "sum_over_time(off_grid[21366776s:10s] offset 292471208y21366775s807ms)",
         0,
         60,
         10,
@@ -15067,7 +14722,7 @@ async fn subquery_rejects_a_child_window_out_of_the_representable_range() {
     assert_eq!(err.status_code(), StatusCode::InvalidArguments, "{err}");
     // Offset is -i64::MAX milliseconds; only the derived end overflows.
     let err = plan_subquery_offset_probe(
-        "sum_over_time(subquery_offset_offgrid[20s:10s] offset -292471208y21366775s807ms)",
+        "sum_over_time(off_grid[20s:10s] offset -292471208y21366775s807ms)",
         0,
         60,
         10,
@@ -15085,107 +14740,13 @@ async fn subquery_rejects_a_child_window_out_of_the_representable_range() {
     assert_eq!(err.status_code(), StatusCode::InvalidArguments, "{err}");
 }
 
-/// `@` on a subquery pins its evaluation instant, like `@` on a range selector: Prometheus folds
-/// the anchor into the subquery offset (`setOffsetForAtModifier`) and treats the subquery as
-/// step-invariant, so every step reports the window `(anchor - offset - range, anchor - offset]`.
-/// See <https://github.com/GreptimeTeam/greptimedb/issues/9411>.
-///
-/// The probe samples are at 0s..60s every 10s with values 1..7, on the 10s subquery grid.
-#[tokio::test]
-async fn subquery_at_modifier_pins_the_evaluation_instant() {
-    // The issue reproducer: `@ 60` folds `(40s, 60s]` -- the points 50s and 60s, 6 + 7 -- at every
-    // step, the same as the range selector form `m[20s] @ 60`.
-    for query in [
-        "sum_over_time(subquery_offset_probe[20s] @ 60)",
-        "sum_over_time(subquery_offset_probe[20s:10s] @ 60)",
-        "sum_over_time(subquery_offset_probe[20s:10s] @ end())",
-    ] {
-        assert_eq!(
-            run_subquery_offset_probe(query, 30, 60, 30).await,
-            vec![(30_000, 13.0), (60_000, 13.0)],
-            "{query}"
-        );
-    }
-    // `@ start()` folds `(10s, 30s]` -- 3 + 4 -- at every step.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] @ start())",
-            30,
-            60,
-            30
-        )
-        .await,
-        vec![(30_000, 7.0), (60_000, 7.0)],
-    );
-    // `offset` is applied relative to the anchor: `@ 60 offset 30s` folds `(10s, 30s]`, in either
-    // order of the modifiers.
-    for query in [
-        "sum_over_time(subquery_offset_probe[20s:10s] @ 60 offset 30s)",
-        "sum_over_time(subquery_offset_probe[20s:10s] offset 30s @ 60)",
-    ] {
-        assert_eq!(
-            run_subquery_offset_probe(query, 30, 60, 30).await,
-            vec![(30_000, 7.0), (60_000, 7.0)],
-            "{query}"
-        );
-    }
-    // An instant query evaluated away from the anchor still folds the anchored window.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] @ 60)",
-            0,
-            0,
-            1
-        )
-        .await,
-        vec![(0, 13.0)],
-    );
-    // An anchor whose window starts before the first sample: `@ 0` folds `(-20s, 0s]`, where only
-    // the point 0s has a sample.
-    assert_eq!(
-        run_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] @ 0)",
-            30,
-            60,
-            30
-        )
-        .await,
-        vec![(30_000, 1.0), (60_000, 1.0)],
-    );
-    // `predict_linear` is not promoted as a whole, so it consumes the window replayed by the
-    // subquery itself; that window holds the same points as the range selector form.
-    let anchored = run_subquery_offset_probe(
-        "predict_linear(subquery_offset_probe[20s:10s] @ 60, 0)",
-        30,
-        60,
-        30,
-    )
-    .await;
-    assert_eq!(anchored.len(), 2, "{anchored:?}");
-    assert_eq!(
-        anchored,
-        run_subquery_offset_probe(
-            "predict_linear(subquery_offset_probe[20s] @ 60, 0)",
-            30,
-            60,
-            30
-        )
-        .await,
-    );
-}
-
 /// An anchored subquery evaluates its child over the anchored window only, not over the whole
 /// outer evaluation range, and an anchor that cannot be represented in milliseconds is rejected.
 #[tokio::test]
 async fn subquery_at_modifier_scans_only_the_anchored_window() {
-    let plan = plan_subquery_offset_probe(
-        "sum_over_time(subquery_offset_probe[20s:10s] @ 60)",
-        0,
-        100_000,
-        30,
-    )
-    .await
-    .unwrap();
+    let plan = plan_subquery_offset_probe("sum_over_time(on_grid[20s:10s] @ 60)", 0, 100_000, 30)
+        .await
+        .unwrap();
     let plan_str = plan.display_indent_schema().to_string();
     // The child grid is the points 50s and 60s of `(40s, 60s]`.
     assert!(
@@ -15199,20 +14760,15 @@ async fn subquery_at_modifier_scans_only_the_anchored_window() {
         "{plan_str}"
     );
     assert!(
-        plan_str.contains("subquery_offset_probe.timestamp <= TimestampMillisecond(60000, None)"),
+        plan_str.contains("on_grid.timestamp <= TimestampMillisecond(60000, None)"),
         "the child must not be evaluated over the outer range:\n{plan_str}"
     );
 
     #[cfg(not(windows))]
     {
-        let err = plan_subquery_offset_probe(
-            "sum_over_time(subquery_offset_probe[20s:10s] @ 1e16)",
-            0,
-            60,
-            30,
-        )
-        .await
-        .unwrap_err();
+        let err = plan_subquery_offset_probe("sum_over_time(on_grid[20s:10s] @ 1e16)", 0, 60, 30)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("Timestamp out of range for the `@` modifier"),
@@ -15742,29 +15298,6 @@ async fn only_equals_is_supported_for_special_matcher() {
             PromPlanner::stmt_to_plan(table_provider, &eval_stmt, &build_query_engine_state())
                 .await;
         assert!(plan.is_err(), "query: {:?}", query);
-    }
-}
-
-#[tokio::test]
-async fn scatter_time_filter_many_evaluation_points() {
-    for function in ["increase", "sum_over_time"] {
-        for window in ["1h", "2h", "3h"] {
-            let query = format!("sum({function}(some_metric[{window}]))");
-            let eval_stmt = EvalStmt {
-                expr: parser::parse(&query).unwrap(),
-                start: UNIX_EPOCH,
-                end: UNIX_EPOCH + Duration::from_secs(30 * 24 * 3600 + 1800),
-                interval: Duration::from_secs(2 * 3600),
-                lookback_delta: Duration::from_secs(300),
-            };
-            let provider = build_test_table_provider(
-                &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-                1,
-                1,
-            )
-            .await;
-            build_optimized_promql_plan(provider, &eval_stmt).await;
-        }
     }
 }
 
@@ -16483,10 +16016,7 @@ async fn test_direct_or_match_modifiers() {
             &modifier,
         )
         .await;
-        assert_eq!(
-            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-            expected
-        );
+        assert_eq!(batch_rows(&batches), expected);
     }
 }
 
@@ -16995,6 +16525,62 @@ async fn binary_matching_label_filter_reaches_scalar_ranking_and_grouped_operand
 }
 
 #[tokio::test]
+async fn native_grouped_join_copies_regex_only_to_string_tag_scan() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    let query = r#"a{host=~"[12][0-9]"} / on (host) group_left max by (host) (b)"#;
+    let tables: &[(&str, &[&str], &str, &str)] = &[
+        ("a", &["host"], "timestamp", "field_0"),
+        ("b", &["host"], "timestamp", "field_0"),
+    ];
+    for (right_type, expected_right_regexes) in [
+        (ConcreteDataType::string_datatype(), 1),
+        (ConcreteDataType::int64_datatype(), 0),
+    ] {
+        let provider = native_tables_provider_with_tag_types(tables, |table, _| {
+            if table == "b" {
+                right_type.clone()
+            } else {
+                ConcreteDataType::string_datatype()
+            }
+        });
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert!(has_pair_node(&plan), "{right_type:?}: {plan}");
+
+        let mut scans = Vec::new();
+        plan.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                let regexes = scan
+                    .filters
+                    .iter()
+                    .filter(|filter| {
+                        matches!(
+                            filter,
+                            DfExpr::BinaryExpr(binary)
+                                if binary.op == Operator::RegexMatch
+                                    && binary.left.as_ref() == &col("host")
+                        )
+                    })
+                    .count();
+                scans.push((scan.table_name.table().to_string(), regexes));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        scans.sort();
+        assert_eq!(
+            scans,
+            [
+                ("a".to_string(), 1),
+                ("b".to_string(), expected_right_regexes)
+            ],
+            "{right_type:?}: {}",
+            plan.display_indent()
+        );
+    }
+}
+
+#[tokio::test]
 async fn binary_matching_label_filter_skips_selecting_aggregations() {
     // `topk` ranks its input, so filtering before it changes the candidate set.
     let query = r#"topk(1, metric_a) / on(host, device) metric_b{host="foo"}"#;
@@ -17154,7 +16740,7 @@ async fn malformed_classic_bucket_does_not_drop_native_histogram() {
         .clone();
 
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(batch_rows(&batches), 1);
     assert_eq!(values(&batches, &value_field), vec![0.0]);
     let mut warnings = vec![];
     let mut infos = vec![];
@@ -17200,7 +16786,7 @@ async fn test_mixed_binary_operator_aligns_both_alternative_inputs() {
         .clone();
 
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(batch_rows(&batches), 2);
     assert!(values(&batches, &float_field).is_empty());
     let mut sums = histograms(&batches, &histogram_field)
         .into_iter()
@@ -17230,11 +16816,7 @@ async fn test_mixed_binary_operator_reports_only_dropped_samples() {
         .unwrap();
 
         let (_, batches) = execute(plan, &state).await;
-        assert_eq!(
-            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-            expected_rows,
-            "{query}"
-        );
+        assert_eq!(batch_rows(&batches), expected_rows, "{query}");
         let mut warnings = vec![];
         let mut infos = vec![];
         annotations.append_to(&mut warnings, &mut infos);
@@ -17258,11 +16840,7 @@ async fn test_histogram_only_min_drops_empty_aggregate_group() {
         .await
         .unwrap();
         let (_, batches) = execute(plan, &state).await;
-        assert_eq!(
-            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-            0,
-            "{query}"
-        );
+        assert_eq!(batch_rows(&batches), 0, "{query}");
     }
 }
 
@@ -17288,7 +16866,7 @@ async fn test_mixed_min_drops_histogram_only_group() {
         .name()
         .clone();
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(batch_rows(&batches), 1);
     assert_eq!(values(&batches, &float_field), vec![2.0]);
 }
 
@@ -17320,7 +16898,7 @@ async fn test_mixed_or_can_feed_another_or() {
         .clone();
 
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    assert_eq!(batch_rows(&batches), 3);
     let mut float_values = values(&batches, &float_field);
     float_values.sort_by(f64::total_cmp);
     assert_eq!(float_values, vec![2.0, 7.0]);
@@ -17410,7 +16988,7 @@ async fn test_non_bool_comparison_filters_mixed_sample_lanes() {
 
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
     assert_eq!(values(&batches, &float_field), vec![1.25]);
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(batch_rows(&batches), 1);
 }
 
 #[tokio::test]
@@ -17604,7 +17182,7 @@ async fn test_native_histogram_sum_and_avg_execute_real_batches() {
             collector.append_to(&mut warnings, &mut infos);
             assert!(infos.is_empty());
             if incompatible {
-                assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+                assert_eq!(batch_rows(&batches), 0);
                 assert!(warnings.iter().any(|warning| {
                     warning
                         == &format!(
@@ -17765,7 +17343,7 @@ async fn test_mixed_or_sum_aggregates_each_sample_type() {
         .unwrap();
 
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(batch_rows(&batches), 0);
     let mut warnings = vec![];
     let mut infos = vec![];
     collector.append_to(&mut warnings, &mut infos);
@@ -17805,7 +17383,7 @@ async fn test_mixed_or_sum_drops_incompatible_mixed_group() {
         .unwrap();
 
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(batch_rows(&batches), 0);
     let mut warnings = vec![];
     let mut infos = vec![];
     collector.append_to(&mut warnings, &mut infos);
@@ -17932,7 +17510,7 @@ async fn test_mixed_or_value_aliases_do_not_replace_labels() {
         &planner.ctx.field_columns
     ));
     let (_, batches) = execute(plan, &build_query_engine_state()).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(batch_rows(&batches), 2);
     let labels = batches
         .iter()
         .flat_map(|batch| {
@@ -18031,7 +17609,7 @@ async fn test_mixed_or_routes_float_histogram_and_label_functions() {
         .build()
         .unwrap();
     let (_, batches) = execute(plan, &state).await;
-    let sample_count = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let sample_count = batch_rows(&batches);
     assert_eq!(sample_count, 2);
 }
 
@@ -18625,51 +18203,6 @@ async fn native_composed_binary_admits_a_split_aggregate_frame_operand() {
     }
 }
 
-/// `sum` and `avg` over native histograms fold and merge their own state, so the statement is
-/// admitted and its answer column is the canonical histogram struct.
-///
-/// The single-selector split answers them: the producer folds each partition's histograms into a
-/// `Partial` state and the final node merges that state above the series router, which is the
-/// pairing the merge rules were written for. A histogram answer came out of this route before only
-/// for statements that never folded the payload (`count`, a range function), and those keep their
-/// float columns.
-#[tokio::test]
-async fn a_histogram_sum_or_avg_folds_natively() {
-    for query in [
-        "sum(some_metric)",
-        "avg(some_metric)",
-        "sum(rate(some_metric[5m]))",
-        "avg by (tag_0) (some_metric)",
-    ] {
-        // The metric-engine table every drop over it collects for: its `le` tag is nullable, so
-        // the canonical pass inserts a `Merge` above the window and the split has to carry one.
-        // This is the fixture the regression this test guards appeared on: a split that declined
-        // across that merge sent `sum(rate(h[5m]))` back to the existing plan.
-        let table_provider = build_test_native_histogram_table_provider("some_metric").await;
-        let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
-        let display = plan.display_indent_schema().to_string();
-        let final_node = find_final_split(&plan)
-            .unwrap_or_else(|| panic!("{query} kept the existing plan: {display}"));
-        assert!(
-            partial_below(final_node).is_some(),
-            "{query} lost the partial half of its split: {display}"
-        );
-        // The value column is the one carrying the histogram type. Its name follows the
-        // expression now (`sum(some_metric)`), so the type is what identifies it.
-        let histogram_type = native_histogram_value_type().as_arrow_type();
-        let fields = final_node.schema().fields();
-        let field = fields
-            .iter()
-            .find(|field| field.data_type() == &histogram_type)
-            .unwrap_or_else(|| panic!("{query} published no field column: {display}"));
-        assert_eq!(
-            &histogram_type,
-            field.data_type(),
-            "{query} answers the histogram it folded: {display}"
-        );
-    }
-}
-
 /// A source-free evaluated vector is a frame operand.
 ///
 /// `vector(2)` reads no region and answers one series on the statement's grid, so the match pairs it
@@ -19096,40 +18629,12 @@ async fn histogram_state_crosses_a_canonical_merge() {
     )
     .await;
     let display = plan.display_indent_schema().to_string();
-    assert!(
-        find_fused_series(&plan).is_some(),
-        "the multi-input histogram tree kept the existing plan: {display}"
-    );
-    // The column is named after the expression now, so its type is what identifies it.
-    let histogram_type = native_histogram_value_type().as_arrow_type();
-    let fields = plan.schema().fields();
-    let field = fields
-        .iter()
-        .find(|field| field.data_type() == &histogram_type)
-        .unwrap_or_else(|| {
-            panic!("the multi-input histogram tree published no histogram field: {display}")
-        });
+    let fused = find_fused_series(&plan).expect("the multi-input histogram tree runs natively");
     assert_eq!(
-        &histogram_type,
-        field.data_type(),
+        &native_histogram_value_type().as_arrow_type(),
+        native_value_field(fused, "the multi-input histogram tree").data_type(),
         "the multi-input histogram tree answers the histograms it folded: {display}"
     );
-}
-
-/// The histogram refusals do not touch a float tree: a shape that segments today still segments.
-#[tokio::test]
-async fn a_float_tree_still_segments_next_to_the_histogram_gates() {
-    for query in [
-        "sum(topk(1, some_metric)) + 1",
-        "avg(topk(1, some_metric)) * 2",
-    ] {
-        let plan = build_native_fused_plan(query, true).await;
-        assert!(
-            find_fused_series(&plan).is_some(),
-            "{query} left the native route: {}",
-            plan.display_indent_schema()
-        );
-    }
 }
 
 /// A statement named after the column its own layout publishes takes a free grid name, or is

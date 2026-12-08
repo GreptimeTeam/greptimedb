@@ -25,7 +25,10 @@ const SCHEMA_LOCK_PREFIX: &str = "__schema_lock";
 const TABLE_LOCK_PREFIX: &str = "__table_lock";
 const TABLE_NAME_LOCK_PREFIX: &str = "__table_name_lock";
 const FLOW_NAME_LOCK_PREFIX: &str = "__flow_name_lock";
-const REGION_LOCK_PREFIX: &str = "__region_lock";
+// Sort region write locks after table write locks. Otherwise a skip-WAL alter
+// can hold region locks while waiting for a repartition parent that needs its
+// children to acquire those region locks.
+const REGION_LOCK_PREFIX: &str = "__table_region_lock";
 const FLOW_LOCK_PREFIX: &str = "__flow_lock";
 const REMOTE_WAL_LOCK_PREFIX: &str = "__remote_wal_lock";
 

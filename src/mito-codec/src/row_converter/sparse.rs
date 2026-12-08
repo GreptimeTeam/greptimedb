@@ -59,7 +59,6 @@ use crate::row_converter::{CompositeValues, PrimaryKeyCodec, PrimaryKeyFilter};
 #[derive(Clone, Debug)]
 pub struct SparsePrimaryKeyCodec {
     inner: Arc<SparsePrimaryKeyCodecInner>,
-    preserve_labels: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -308,7 +307,6 @@ impl SparsePrimaryKeyCodec {
                 label_field: SortField::new(ConcreteDataType::string_datatype()),
                 columns: Some(columns),
             }),
-            preserve_labels: false,
         }
     }
 
@@ -338,7 +336,6 @@ impl SparsePrimaryKeyCodec {
                 label_field: SortField::new(ConcreteDataType::string_datatype()),
                 columns: None,
             }),
-            preserve_labels: false,
         }
     }
 
@@ -347,13 +344,6 @@ impl SparsePrimaryKeyCodec {
         let mut codec = Self::from_columns(fields.iter().map(|f| f.0));
         Arc::make_mut(&mut codec.inner).fields = Some(fields);
         codec
-    }
-
-    /// Reconstructs existing keys during reads without omitting stored labels.
-    #[must_use]
-    pub fn for_existing_keys(mut self) -> Self {
-        self.preserve_labels = true;
-        self
     }
 
     /// Returns the field of the given column id.
@@ -381,8 +371,7 @@ impl SparsePrimaryKeyCodec {
             }
 
             if let Some(field) = self.get_field(column_id) {
-                if !self.preserve_labels
-                    && let ValueRef::String(value) = &value
+                if let ValueRef::String(value) = &value
                     && encoded_label_len(value.len())
                         > MAX_SPARSE_KEY_BYTES.saturating_sub(buffer.len())
                 {
@@ -419,7 +408,7 @@ impl SparsePrimaryKeyCodec {
         for (tag_column_id, tag_value) in row {
             let value_len = tag_value.len();
             let encoded_len = encoded_label_len(value_len);
-            if !self.preserve_labels && encoded_len > max_end.saturating_sub(buffer.len()) {
+            if encoded_len > max_end.saturating_sub(buffer.len()) {
                 break;
             }
             buffer.reserve(encoded_len);
@@ -1083,24 +1072,6 @@ mod tests {
         assert!(decoded.get(&3).is_some());
         assert!(decoded.get(&1).is_none());
         assert!(decoded.get(&2).is_none());
-
-        let mut existing = Vec::new();
-        codec
-            .clone()
-            .for_existing_keys()
-            .encode_raw(
-                42,
-                7,
-                labels.map(|(id, value)| (id, value.as_bytes())),
-                &mut existing,
-            )
-            .unwrap();
-        assert!(existing.len() > MAX_SPARSE_KEY_BYTES);
-        assert!(existing.starts_with(&raw));
-        assert_eq!(
-            codec.decode_sparse(&existing).unwrap().get(&2),
-            Some(&Value::from("suffix"))
-        );
     }
 
     #[test]

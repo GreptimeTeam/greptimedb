@@ -82,15 +82,11 @@ mod sequence_test;
 #[cfg(test)]
 mod set_role_state_test;
 #[cfg(test)]
-mod shared_file_test;
-#[cfg(test)]
 mod skip_wal_test;
 #[cfg(test)]
 mod staging_test;
 #[cfg(test)]
 mod sync_test;
-#[cfg(feature = "enterprise")]
-pub mod table_compaction;
 #[cfg(test)]
 mod tail_replay_test;
 #[cfg(test)]
@@ -103,6 +99,7 @@ mod remap_manifests_test;
 
 #[cfg(test)]
 mod apply_staging_manifest_test;
+mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
@@ -134,6 +131,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
@@ -671,6 +669,19 @@ impl MitoEngine {
         self.find_region(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.inner.workers.stalling_count(region_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
+        self.inner
+            .workers
+            .worker(region_id)
+            .has_pending_series_index_wake(region_id)
+    }
+
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {
         self.inner.workers.get_region(region_id)
     }
@@ -712,6 +723,12 @@ impl MitoEngine {
             column_metadatas, region_id
         );
         Ok(())
+    }
+
+    /// Returns whether the memtables of the region hold no rows, or `None` if it is not found.
+    pub fn is_memtable_empty(&self, region_id: RegionId) -> Option<bool> {
+        self.find_region(region_id)
+            .map(|region| region.version().memtables.is_empty())
     }
 
     /// Find the current version's memtables and SSTs stats by region_id.
@@ -1784,6 +1801,29 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(Box::new(index_snapshot::MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.ssts.clone(),
+            manager,
+        )))
+    }
+
     fn name(&self) -> &str {
         MITO_ENGINE_NAME
     }
@@ -2047,6 +2087,11 @@ impl RegionEngine for MitoEngine {
     fn is_confirmed_leader(&self, region_id: RegionId) -> Option<bool> {
         self.find_region(region_id)
             .map(|region| region.is_confirmed_leader())
+    }
+
+    fn has_skip_wal_writes(&self, region_id: RegionId) -> bool {
+        self.find_region(region_id)
+            .is_some_and(|region| region.version().memtables.has_skip_wal_writes())
     }
 
     fn as_any(&self) -> &dyn Any {

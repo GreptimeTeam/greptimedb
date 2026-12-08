@@ -2068,6 +2068,19 @@ pub async fn test_postgres_extended_query_row_returning_statements(store_type: S
     assert_eq!(1, rows[0].columns().len());
     assert_eq!("TIMEZONE", rows[0].columns()[0].name());
     let _ = rows[0].get::<_, String>(0);
+    let rows = client
+        .query("SHOW VARIABLES \"query.parallelism\"", &[])
+        .await
+        .unwrap();
+    assert_eq!("query.parallelism", rows[0].columns()[0].name());
+
+    // ---- SHOW CREATE TABLE: `Table` + `Create Table` columns ----
+    let rows = client
+        .query("SHOW CREATE TABLE demo_metrics", &[])
+        .await
+        .unwrap();
+    let names: Vec<&str> = rows[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(vec!["Table", "Create Table"], names);
 
     // ---- DESCRIBE TABLE: fixed six-column string schema ----
     let rows = client
@@ -2447,6 +2460,33 @@ pub async fn test_mysql_prepare_stmt_insert_timestamp(store_type: StorageType) {
 
     let x: DateTime<Utc> = rows[2].get("ts");
     assert_eq!(x.to_string(), "2023-12-19 13:20:01.123 UTC");
+
+    // Microsecond columns keep the sub-millisecond part.
+    sqlx::query("create table demo_us(i bigint, ts timestamp(6) time index)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (i, micros) in [(0, 123100), (1, 123200)] {
+        sqlx::query("insert into demo_us values(?, ?)")
+            .bind(i)
+            .bind(
+                NaiveDate::from_ymd_opt(2023, 12, 19)
+                    .and_then(|x| x.and_hms_micro_opt(13, 20, 1, micros))
+                    .unwrap(),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let rows = sqlx::query("select i, ts from demo_us order by i")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let x: DateTime<Utc> = rows[0].get("ts");
+    assert_eq!(x.to_string(), "2023-12-19 13:20:01.123100 UTC");
+    let x: DateTime<Utc> = rows[1].get("ts");
+    assert_eq!(x.to_string(), "2023-12-19 13:20:01.123200 UTC");
 
     let _ = server.shutdown().await;
     guard.remove_all().await;

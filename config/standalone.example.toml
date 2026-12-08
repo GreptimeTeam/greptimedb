@@ -121,6 +121,23 @@ enable_api_server = false
 ## Defaults to `127.0.0.1:4006`.
 api_server_addr = "127.0.0.1:4006"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+## Both http.addr and the optional http.api_server_addr use these settings.
+## Use HTTPS for /health and /metrics on the main listener when TLS is required.
+## The --tls-* CLI flags do not configure HTTP TLS.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
+
 ## The gRPC server options.
 [grpc]
 ## The address to bind the gRPC server.
@@ -161,8 +178,6 @@ watch = false
 enable = true
 ## The addr to bind the MySQL server.
 addr = "127.0.0.1:4002"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
@@ -196,8 +211,6 @@ watch = false
 enable = true
 ## The addr to bind the PostgresSQL server.
 addr = "127.0.0.1:4003"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
@@ -814,15 +827,19 @@ compress_manifest = false
 ## Build certified series indexes for Narthex regions.
 #+ experimental_enable_series_index = false
 
-## Interval between series-index maintenance runs. Zero uses the default of 5 min.
+## Fallback interval for series-index maintenance. Zero uses the default of five minutes.
 #+ experimental_series_index_maintenance_interval = "5m"
+
+## Minimum age of a sample SST before an automatic series-index build considers it.
+## Zero disables the age check.
+#+ experimental_series_index_grace_period = "5s"
 
 ## Series-index window width (default: 5 days). Native series indexes persist the
 ## width on first build.
 #+ experimental_series_index_bucket_width = "5days"
 
-## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 4.
-#+ experimental_series_index_min_files = 4
+## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1.
+#+ experimental_series_index_min_files = 1
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"

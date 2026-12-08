@@ -17,7 +17,8 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    Manifest, MetricSeriesId, histogram, invalid, require, unsupported, valid_rows,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
+    invalid, require, unsupported, valid_rows,
 };
 
 pub(super) const HEADER_SIZE: u64 = 16;
@@ -427,6 +428,25 @@ impl BlockOrder {
 }
 
 impl Block {
+    /// Finds a value column using the projection's position in the validated manifest.
+    pub(super) fn field_column(
+        &self,
+        field_index: usize,
+        manifest_fields: &[ValueColumn],
+    ) -> Option<&Column> {
+        let fields = &self.columns[3..];
+        if fields.len() == manifest_fields.len() {
+            return fields.get(field_index);
+        }
+        let id = manifest_fields.get(field_index)?.column_id;
+        // Descriptors preserve manifest order and omit all-null fields. At most this many
+        // omitted columns can shift the target to an earlier position.
+        let omitted = manifest_fields.len() - fields.len();
+        let start = field_index.saturating_sub(omitted);
+        let end = (field_index + 1).min(fields.len());
+        fields[start..end].iter().find(|column| column.id == id)
+    }
+
     /// The ordering boundary this block contributes, scoped to its group.
     pub(crate) fn order(&self, group: u64) -> BlockOrder {
         BlockOrder {
@@ -513,6 +533,8 @@ impl Block {
             let column_id = c.u32()?;
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
+            let known_encoding = payload.encoding <= histogram::ENCODING
+                || payload.encoding == SHUFFLED_FLOAT64_ENCODING;
             if index < 3 {
                 require(
                     role == index as u32 + 1
@@ -538,19 +560,27 @@ impl Block {
                 next_field = position + 1;
                 // A known value encoding must be the one its field's type is stored with, so a
                 // chunk is never decoded as another kind of value.
-                if payload.encoding <= histogram::ENCODING {
+                if known_encoding {
+                    let field_encoding = manifest.fields[position].encoding()?;
                     require(
-                        payload.encoding == manifest.fields[position].encoding()?,
-                        "sample field codec does not match its field type",
+                        payload.encoding == field_encoding
+                            || (payload.encoding == SHUFFLED_FLOAT64_ENCODING
+                                && field_encoding == FLOAT64_ENCODING
+                                && nulls == 0
+                                && payload.decoded == rows * 8),
+                        "sample field codec does not match its field type, null count, or length",
                     )?;
                 }
             }
-            if payload.encoding <= histogram::ENCODING {
+            if known_encoding {
                 let valid = match role {
                     1 => matches!(payload.encoding, 1 | 2),
                     2 => matches!(payload.encoding, 3 | 4),
                     3 => matches!(payload.encoding, 6 | 7),
-                    4 => matches!(payload.encoding, 5 | histogram::ENCODING),
+                    4 => matches!(
+                        payload.encoding,
+                        FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
+                    ),
                     _ => false,
                 };
                 require(valid, "sample codec role mismatch")?;

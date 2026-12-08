@@ -57,6 +57,21 @@ region statistic without pending tails decodes and encodes as before the flag ex
 cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
+The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
+that a downgrade reply that reports `has_skip_wal_writes` and `write_fence_unconfirmed` as false
+decodes and encodes as before the flags existed, and that a reply with the flags decodes in the
+layout before them:
+
+```shell
+cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
+```
+
+## Region option fixtures
+
+The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
+`test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
+keeps the previous one-group behavior and encoding.
+
 ## Object store WAL fixtures
 
 Frozen objects of the object store WAL are checked byte for byte by the format tests of
@@ -65,9 +80,8 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 
 ## Manifest fixtures
 
-[Table-compaction fixtures](manifest/table_compaction/README.md) are exercised by
-mito2's Rust tests. They cover ordinary file-edit compatibility, supported SST
-levels, and explicit rejection of unpublished prototype task-state records.
+[Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
+They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
 
 The inline sketch-index fixtures in `src/mito2/src/manifest/action.rs` cover both
 file-level and column-level descriptors and mixed builtin/sketch indexes. They run without the enterprise feature:

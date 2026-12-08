@@ -114,8 +114,11 @@ pub fn mock_region_server() -> RegionServer {
 pub type MockRequestHandler =
     Box<dyn Fn(RegionId, RegionRequest) -> Result<AffectedRows, Error> + Send + Sync>;
 
-pub type MockSetReadonlyGracefullyHandler =
-    Box<dyn Fn(RegionId) -> Result<SetRegionRoleStateResponse, Error> + Send + Sync>;
+pub type MockSetReadonlyGracefullyHandler = Box<
+    dyn Fn(RegionId, SettableRegionRoleState) -> Result<SetRegionRoleStateResponse, Error>
+        + Send
+        + Sync,
+>;
 
 pub type MockGetMetadataHandler =
     Box<dyn Fn(RegionId) -> Result<RegionMetadataRef, Error> + Send + Sync>;
@@ -136,6 +139,7 @@ pub struct MockRegionEngine {
     pub(crate) handle_stop_mock_fn: Option<MockStopHandler>,
     pub(crate) mock_role: Option<Option<RegionRole>>,
     pub(crate) mock_confirmed_leader: Option<bool>,
+    pub(crate) mock_skip_wal_writes: bool,
     /// The candidate lease ids of the leases the engine received.
     pub(crate) candidate_lease_ids: Mutex<Vec<Option<u64>>>,
     engine: String,
@@ -156,6 +160,7 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
                 engine: engine.to_string(),
             }),
@@ -180,6 +185,7 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
                 engine: engine.to_string(),
             }),
@@ -204,6 +210,7 @@ impl MockRegionEngine {
                 handle_stop_mock_fn: None,
                 mock_role: None,
                 mock_confirmed_leader: None,
+                mock_skip_wal_writes: false,
                 candidate_lease_ids: Mutex::default(),
                 engine: engine.to_string(),
             }),
@@ -229,6 +236,7 @@ impl MockRegionEngine {
             handle_stop_mock_fn: None,
             mock_role: None,
             mock_confirmed_leader: None,
+            mock_skip_wal_writes: false,
             candidate_lease_ids: Mutex::default(),
             engine: engine.to_string(),
         };
@@ -319,10 +327,10 @@ impl RegionEngine for MockRegionEngine {
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
-        _region_role_state: SettableRegionRoleState,
+        region_role_state: SettableRegionRoleState,
     ) -> Result<SetRegionRoleStateResponse, BoxedError> {
         if let Some(mock_fn) = &self.handle_set_readonly_gracefully_mock_fn {
-            return mock_fn(region_id).map_err(BoxedError::new);
+            return mock_fn(region_id, region_role_state).map_err(BoxedError::new);
         };
 
         unreachable!()
@@ -340,6 +348,10 @@ impl RegionEngine for MockRegionEngine {
             self.mock_confirmed_leader
                 .unwrap_or(role != RegionRole::Follower)
         })
+    }
+
+    fn has_skip_wal_writes(&self, _region_id: RegionId) -> bool {
+        self.mock_skip_wal_writes
     }
 
     async fn sync_region(

@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
+use datafusion::arrow::array::Array;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datatypes::series::histogram::{CounterResetHint, HistogramBatchBuilder, HistogramView};
@@ -760,6 +761,10 @@ fn binary_field(
             .then(HashSet::new),
         implicit_many_to_one: None,
     };
+    let dense_arithmetic = match matching.op.kind() {
+        BinaryKind::Arithmetic(op) if !matching.return_bool && pairs.matched.is_none() => Some(op),
+        _ => None,
+    };
     for (many_index, many_series) in many.series.iter().enumerate() {
         let key = group_key(&many_series.metric, &matching.labels);
         let candidates = one_groups.get(&key).map_or(&[][..], Vec::as_slice);
@@ -779,6 +784,35 @@ fn binary_field(
                 drop_name,
             )?;
             let label_set = result_set_bytes(&metric, &one.series[one_index].metric, include);
+            if let Some(op) = dense_arithmetic
+                && let (Some(many_values), Some(one_values)) = (
+                    many.dense_present_floats(many_index),
+                    one.dense_present_floats(one_index),
+                )
+            {
+                let mut slot = RowSlot::Unfiled(&mut results.series);
+                for pair in many.shared_runs(many_index, one, one_index) {
+                    let many_run = &many_values[pair.row..pair.row + pair.len];
+                    let one_run = &one_values[pair.other_row..pair.other_row + pair.len];
+                    let (lhs, rhs) = if one_is_left {
+                        (one_run, many_run)
+                    } else {
+                        (many_run, one_run)
+                    };
+                    slot = slot.file_float_run(
+                        &mut results.totals,
+                        &metric,
+                        label_set,
+                        group,
+                        pair.position,
+                        lhs.iter()
+                            .zip(rhs)
+                            .map(|(&left, &right)| op.calculate(left, right)),
+                        budget,
+                    )?;
+                }
+                continue;
+            }
             // Shared runs ascend, so one forward `RowCursor` per side serves the whole pairing.
             let (mut many_cursor, mut one_cursor) =
                 (many.cursor(many_index), one.cursor(one_index));
@@ -1918,6 +1952,15 @@ impl<'a> Operand<'a> {
         self.series[index].time.positions()
     }
 
+    fn dense_present_floats(&self, index: usize) -> Option<&'a [f64]> {
+        let Some(DenseSamplesRef::Float(values)) =
+            self.series[index].fields.as_slice()[self.field].dense()
+        else {
+            return None;
+        };
+        (values.null_count() == 0).then(|| values.values().as_ref())
+    }
+
     /// A forward reader of `series[index]`'s field. Use it instead of
     /// [`Samples::sample`](datatypes::series::samples::Samples::sample), which rescans the chunk
     /// descriptors per call.
@@ -1946,11 +1989,16 @@ impl<'a> Operand<'a> {
     /// Whether any series is present at each grid point.
     fn presence(&self, points: usize) -> Vec<bool> {
         let mut presence = vec![false; points];
+        let mut remaining = points;
         for index in 0..self.series.len() {
             let mut cursor = self.cursor(index);
             for (point, row) in self.positions(index) {
                 if !presence[point] && !matches!(cursor.at(row), SampleRef::Missing) {
                     presence[point] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return presence;
+                    }
                 }
             }
         }
@@ -2136,20 +2184,13 @@ enum RowSlot<'a> {
 }
 
 impl<'a> RowSlot<'a> {
-    /// Files one row and returns the slot for the pairing's next point. A filtered (`None`) value
-    /// is still a row, so its label set reaches the merge.
-    #[allow(clippy::too_many_arguments)]
-    fn file(
+    fn rows(
         self,
-        totals: &mut ResultTotals,
         metric: &SeriesLabels,
         label_set: usize,
-        group: usize,
-        point: usize,
-        value: Option<GridSample>,
         budget: &mut Budget<'_>,
-    ) -> Result<Self> {
-        let rows = match self {
+    ) -> Result<&'a mut ResultRows> {
+        Ok(match self {
             Self::Row(rows) => rows,
             Self::Unfiled(series) => match series.entry(key_of(metric)) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -2163,7 +2204,66 @@ impl<'a> RowSlot<'a> {
                     })
                 }
             },
-        };
+        })
+    }
+
+    /// Every row of this arithmetic run is present and kept. Charge the output growth in one step.
+    #[allow(clippy::too_many_arguments)]
+    fn file_float_run(
+        self,
+        totals: &mut ResultTotals,
+        metric: &SeriesLabels,
+        label_set: usize,
+        group: usize,
+        first_point: usize,
+        values: impl ExactSizeIterator<Item = f64>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Self> {
+        let count = values.len();
+        if count == 0 {
+            return Ok(self);
+        }
+        let rows = self.rows(metric, label_set, budget)?;
+        let required = rows.points.len().saturating_add(count);
+        let capacity = rows.points.capacity();
+        if required > capacity {
+            // An exact-sized first run can leave a non-power-of-two capacity. Limit later
+            // doubling to the capacity scalar pushes would have reached at this row count.
+            let scalar_capacity = required.checked_next_power_of_two().unwrap_or(usize::MAX);
+            let grown = capacity
+                .saturating_mul(2)
+                .max(required)
+                .min(scalar_capacity)
+                .max(VEC_MIN_CAPACITY);
+            budget.hold((grown - capacity).saturating_mul(RESULT_ROW_BYTES))?;
+            let additional = grown - rows.points.len();
+            rows.points.reserve_exact(additional);
+            rows.groups.reserve_exact(additional);
+            rows.values.reserve_exact(additional);
+        }
+        rows.points.extend(first_point..first_point + count);
+        rows.groups.extend(std::iter::repeat_n(group, count));
+        rows.values
+            .extend(values.map(|value| Some(GridSample::Float(value))));
+        totals.rows = totals.rows.saturating_add(count);
+        totals.kept = totals.kept.saturating_add(count);
+        Ok(Self::Row(rows))
+    }
+
+    /// Files one row and returns the slot for the pairing's next point. A filtered (`None`) value
+    /// is still a row, so its label set reaches the merge.
+    #[allow(clippy::too_many_arguments)]
+    fn file(
+        self,
+        totals: &mut ResultTotals,
+        metric: &SeriesLabels,
+        label_set: usize,
+        group: usize,
+        point: usize,
+        value: Option<GridSample>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Self> {
+        let rows = self.rows(metric, label_set, budget)?;
         // The three row vectors grow together; charge their next block before the push.
         if rows.points.len() == rows.points.capacity() {
             let grown = (2 * rows.points.capacity()).max(VEC_MIN_CAPACITY);
@@ -2205,22 +2305,18 @@ impl Results {
                 let mut values = std::mem::take(&mut rows.values);
                 rows.values = order.iter().map(|&row| values[row].take()).collect();
             }
-            let mut start = 0;
-            while start < rows.points.len() {
-                let point = rows.points[start];
-                let end = start + rows.points[start..].partition_point(|&p| p == point);
-                if end - start > 1 {
-                    let mut groups = rows.groups[start..end].to_vec();
-                    groups.sort_unstable();
-                    let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
-                    if first.is_none_or(|(first_point, first_within, _)| {
-                        (point, !within_group) < (first_point, !first_within)
-                    }) {
-                        first = Some((point, within_group, key));
-                    }
-                    break;
-                }
-                start = end;
+            let Some(start) = rows.points.windows(2).position(|pair| pair[0] == pair[1]) else {
+                continue;
+            };
+            let point = rows.points[start];
+            let end = start + rows.points[start..].partition_point(|&p| p == point);
+            let mut groups = rows.groups[start..end].to_vec();
+            groups.sort_unstable();
+            let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
+            if first.is_none_or(|(first_point, first_within, _)| {
+                (point, !within_group) < (first_point, !first_within)
+            }) {
+                first = Some((point, within_group, key));
             }
         }
         first.map(|(point, within_group, key)| Duplicate {

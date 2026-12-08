@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Generates Rust protobuf bindings for `proto/logstore.proto`.
+//! Generates prost bindings for `proto/logstore.proto`.
 //!
 //! The protoc compiler is selected in the following order:
 //!
@@ -33,7 +33,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use protoc_rust::{Codegen, Customize};
+use prost_build::Config;
 
 /// Returns whether `protoc` runs and meets GreptimeDB's minimum supported version.
 fn usable_protoc(protoc: &Path) -> bool {
@@ -91,15 +91,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", proto.display());
     std::fs::create_dir_all(&out_dir).expect("failed to create protobuf output directory");
 
-    Codegen::new()
-        .protoc_path(protoc_path())
-        .out_dir(out_dir)
-        .input(proto)
-        .include(proto_dir)
-        .customize(Customize {
-            gen_mod_rs: Some(true),
-            ..Default::default()
-        })
-        .run()
-        .expect("failed to generate log-store protobuf bindings")
+    // Writes `<out_dir>/logstore.rs`, included by `src/raft_engine.rs`.
+    Config::new()
+        .protoc_executable(protoc_path())
+        .out_dir(&out_dir)
+        .compile_protos(&[proto], &[proto_dir])
+        .expect("failed to generate log-store prost bindings")
 }

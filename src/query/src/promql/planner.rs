@@ -1557,6 +1557,12 @@ impl PromPlanner {
                     &right_context.tag_columns,
                     &left_context.aggregation_field_labels,
                     &right_context.aggregation_field_labels,
+                    |label| {
+                        [&left_input, &right_input].into_iter().all(|plan| {
+                            Self::matcher_scan_schema(plan)
+                                .is_some_and(|schema| Self::scan_label_is_string(schema, label))
+                        })
+                    },
                 ) {
                     // A copied matcher belongs to the scan, not to the operand's identity:
                     // `absent()` turns `selector_matcher` into the labels it reports, so the
@@ -5773,6 +5779,23 @@ impl PromPlanner {
 
     fn native_histogram_arrow_type() -> ArrowDataType {
         native_histogram_value_type().as_arrow_type()
+    }
+
+    /// Matcher rewrites cover selectors beneath unary plans with one scan.
+    fn matcher_scan_schema(plan: &LogicalPlan) -> Option<&DFSchemaRef> {
+        match plan {
+            LogicalPlan::TableScan(_) => Some(plan.schema()),
+            _ => match plan.inputs().as_slice() {
+                [input] => Self::matcher_scan_schema(input),
+                _ => None,
+            },
+        }
+    }
+
+    fn scan_label_is_string(schema: &DFSchemaRef, name: &str) -> bool {
+        Self::field_column_type(schema, name)
+            .and_then(Self::string_value_data_type)
+            .is_some()
     }
 
     fn field_column_type<'a>(

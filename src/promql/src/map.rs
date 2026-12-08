@@ -336,13 +336,8 @@ pub(crate) fn drop_metric_name(metric: &SeriesLabels) -> Result<SeriesLabels> {
     SeriesLabels::try_new(None, kept).map_err(series_error)
 }
 
-/// Drops labels with empty values, which Prometheus treats as absent.
-pub(crate) fn drop_empty_labels(metric: &SeriesLabels) -> Result<SeriesLabels> {
-    let name = metric.name().filter(|name| !name.is_empty()).map(Arc::from);
-    rebuild_labels(metric, name, |_| true)
-}
-
-fn rebuild_labels(
+/// Builds a label set from the selected nonempty tags and the supplied metric name.
+pub(crate) fn rebuild_labels(
     metric: &SeriesLabels,
     name: Option<Arc<str>>,
     keep: impl Fn(&str) -> bool,

@@ -15,9 +15,13 @@
 //! Object-store Authority election, Head v1 codec and conditional storage.
 
 mod authority;
+mod candidates;
+mod election;
 mod head;
 mod probe;
 mod store;
+#[cfg(test)]
+mod test_util;
 #[cfg(test)]
 mod tests;
 
@@ -25,5 +29,6 @@ pub use authority::{
     Authority, AuthorityMutation, AuthorityPrecondition, AuthorityStatus, FencingToken,
     TakeoverOutcome,
 };
+pub use election::{ElectionEvent, ObjectStoreElection};
 pub use head::{AuthorityHead, HEAD_FORMAT_VERSION, NodeIdentity};
 pub use store::{AuthorityState, HeadStore};
