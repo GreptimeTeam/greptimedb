@@ -616,6 +616,9 @@ mod tests {
             .await;
         let region_id = RegionId::new(1024, 0);
         let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("compaction.type".to_owned(), "twcs".to_owned());
         for option in [
             "compaction.twcs.active_window.trigger_file_num",
             "compaction.twcs.inactive_window.trigger_file_num",
