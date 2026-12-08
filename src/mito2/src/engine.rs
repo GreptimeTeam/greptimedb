@@ -99,6 +99,7 @@ mod remap_manifests_test;
 
 #[cfg(test)]
 mod apply_staging_manifest_test;
+mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
@@ -130,6 +131,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
@@ -1794,6 +1796,29 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(Box::new(index_snapshot::MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.ssts.clone(),
+            manager,
+        )))
+    }
+
     fn name(&self) -> &str {
         MITO_ENGINE_NAME
     }
