@@ -159,8 +159,9 @@ pub(crate) struct FloatPutBlock {
     pub(crate) sequence: PutSequence,
 }
 
-/// Arrow batches or a float Put block for one exact series key.
+/// Sample batches, typed Put blocks, or keys from a discovery scan.
 pub(crate) enum MergeSamples {
+    Key(ExactSeriesKey),
     Batch(SamplesBatch),
     FloatPut {
         key: ExactSeriesKey,
@@ -176,6 +177,24 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
+
+    /// Reads candidate series keys without applying sample row visibility.
+    fn read_series_keys(
+        &self,
+        table_id: Option<u32>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
+        let stream = self.read(SamplesReadRequest {
+            table_id,
+            memory_pool,
+            ..Default::default()
+        })?;
+        Ok(Box::pin(stream.and_then(|batch| async move {
+            batch
+                .into_key()
+                .ok_or_else(|| invalid("expected a series discovery key"))
+        })))
+    }
 
     /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
     fn read_for_merge(
