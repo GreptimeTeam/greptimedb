@@ -205,6 +205,7 @@ impl SampleTimestamps {
 
     /// The raw reader clips out empty blocks before it slices a timestamp run.
     pub(crate) fn slice(self, selected: Range<usize>) -> Self {
+        debug_assert!(!selected.is_empty());
         match self {
             Self::Explicit(time) => Self::Explicit(time.slice(selected.start, selected.len())),
             Self::Regular(time) => Self::Regular(RegularTimestamps {
