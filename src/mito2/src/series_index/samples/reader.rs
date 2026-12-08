@@ -2263,6 +2263,62 @@ mod tests {
     }
 
     #[test]
+    fn field_lookup_uses_manifest_order_with_omitted_columns() {
+        let field_ids = [19, 3, 22, 7];
+        let fields = field_ids.map(|column_id| super::super::ValueColumn {
+            column_id,
+            name: format!("field_{column_id}"),
+            data_type: "float64".to_string(),
+            nullable: true,
+        });
+        let column = |role, id, offset| Column {
+            role,
+            id,
+            payload: metadata::PayloadReference {
+                offset,
+                stored: 8,
+                decoded: 8,
+                encoding: FLOAT64_ENCODING,
+                compression: 0,
+            },
+            nulls: 0,
+        };
+        for mask in 0..1 << fields.len() {
+            let mut block = Block {
+                id: MetricSeriesId {
+                    table_id: 1,
+                    tsid: 2,
+                },
+                key: metadata::KeyRef {
+                    offset: 0,
+                    length: 32,
+                },
+                min: 0,
+                max: 0,
+                ordinal: 0,
+                rows: 1,
+                columns: vec![column(1, 99, 0), column(2, 0, 8), column(3, 0, 16)],
+            };
+            for (index, &id) in field_ids.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    block.columns.push(column(4, id, 24 + 16 * index as u64));
+                }
+            }
+            for (index, &id) in field_ids.iter().enumerate() {
+                let expected = (mask & (1 << index) != 0).then_some(id);
+                assert_eq!(
+                    block.field_column(index, &fields).map(|column| column.id),
+                    expected
+                );
+                let projection = PayloadProjection::new(&[index + 5], &fields);
+                let mut selected = projection.columns(&block, false);
+                assert_eq!(selected.next().map(|column| column.id), expected);
+                assert!(selected.next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn leaf_table_span_contains_only_requested_table_blocks() {
         let blocks = [1, 1, 3, 3, 4].map(|table_id| Block {
             id: MetricSeriesId { table_id, tsid: 0 },
