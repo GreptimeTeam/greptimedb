@@ -585,6 +585,7 @@ impl SamplesFormatReader for SamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
+            let allow_float_put = allow_float_put && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond);
             let samples = samples_meta(&handle)?;
             // One decoder and one scratch per stream, reused by every block. The decoder holds
             // the only zstd context this stream builds, and the scratch keeps its containers
@@ -754,7 +755,7 @@ impl SamplesFormatReader for SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids.as_ref(), &projection, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids.as_ref(), &projection, allow_float_put, group.areas(), &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
@@ -1177,6 +1178,16 @@ enum DecodedBlock {
     FloatPut(FloatPutBlock),
 }
 
+/// The block cannot need a cross-source sequence when its stored time span is disjoint.
+fn can_omit_sequence(block: &Block, request: &SamplesReadRequest, allow_float_put: bool) -> bool {
+    allow_float_put
+        && block.columns[2].payload.encoding == 6
+        && request
+            .sequence_ties
+            .as_ref()
+            .is_some_and(|ties| !ties.may_tie(block.min, block.max))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_block(
     reader: &PartArea,
@@ -1196,7 +1207,9 @@ async fn read_block(
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || projection.contains(&2);
-    let columns: Vec<_> = block
+    let omit_sequence =
+        projection.contains(&3) && can_omit_sequence(block, request, allow_float_put);
+    let mut columns: Vec<_> = block
         .columns
         .iter()
         .filter(|column| match column.role {
@@ -1228,6 +1241,7 @@ async fn read_block(
         std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT;
     let sequence_payload = block.columns[1].payload;
     let retained_sequence = if allow_float_put
+        && !omit_sequence
         && request.defer_sequences
         && sequence_payload.encoding == 4
         && sequence_payload.compression == 1
@@ -1259,6 +1273,10 @@ async fn read_block(
             result = reservation.try_grow(bytes);
         }
         result.context(crate::error::ScanMemoryExhaustedSnafu)?;
+    }
+    // Keep the full projection's reservation. The Arrow path can still fetch the sequence.
+    if omit_sequence {
+        columns.retain(|column| column.role != 2);
     }
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
@@ -1334,9 +1352,8 @@ async fn read_block(
         )
         .await?;
     }
-    let decode_started = Instant::now();
+    let mut decode_started = Instant::now();
     if allow_float_put
-        && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond)
         && times.as_ref().is_some_and(|time| {
             if block.columns[0].payload.encoding == 1 {
                 rows == 1 || block.min < block.max
@@ -1374,9 +1391,16 @@ async fn read_block(
             let start = selected.start;
             let len = selected.len();
             let sequence_column = &block.columns[1];
-            let sequence = if request.sequence_ties.as_ref().is_some_and(|ties| {
-                !ties.may_tie(time[start] as i64, time[selected.end - 1] as i64)
-            }) {
+            let sequence = if omit_sequence
+                || request.sequence_ties.as_ref().is_some_and(|ties| {
+                    !ties.may_tie(time[start] as i64, time[selected.end - 1] as i64)
+                }) {
+                if omit_sequence {
+                    *metrics
+                        .counts
+                        .entry("float_put_sequence_ranges_omitted")
+                        .or_default() += 1;
+                }
                 *metrics
                     .counts
                     .entry("float_put_sequences_elided")
@@ -1433,6 +1457,20 @@ async fn read_block(
                 reservation,
             )));
         }
+    }
+    if omit_sequence {
+        // Deletes, repeated timestamps, or other shapes that need Arrow retain their sequences.
+        metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+        decoder.release();
+        fetch_columns(
+            reader,
+            &[&block.columns[1]],
+            &mut scratch.buffers,
+            reservation.as_ref(),
+            metrics,
+        )
+        .await?;
+        decode_started = Instant::now();
     }
     scratch.arrays.clear();
     // Visit columns in physical order, regardless of requested output order.
@@ -1787,6 +1825,7 @@ async fn prefetch_blocks(
     request: &SamplesReadRequest,
     ids: Option<&BTreeSet<MetricSeriesId>>,
     projection: &[usize],
+    allow_float_put: bool,
     areas: Areas,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
@@ -1803,6 +1842,7 @@ async fn prefetch_blocks(
         }
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
+        let omit_sequence = can_omit_sequence(block, request, allow_float_put);
         // Boundary blocks request timestamps first. Coalescing may include value
         // bytes in gaps, but values are only decoded after timestamp pruning.
         let selected: Vec<_> = block
@@ -1814,7 +1854,7 @@ async fn prefetch_blocks(
                 }
                 match column.role {
                     1 => projection.contains(&2),
-                    2 => projection.contains(&3),
+                    2 => !omit_sequence && projection.contains(&3),
                     3 => projection.contains(&4),
                     4 => field_ids.contains(&column.id),
                     _ => false,

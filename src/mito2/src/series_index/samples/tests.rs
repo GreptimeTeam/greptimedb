@@ -905,6 +905,55 @@ async fn float_put_matches_generic_float_reads(
     }
 }
 
+#[rstest::rstest]
+#[case::deletes(false, api::v1::OpType::Delete as u8)]
+#[case::repeated_times(true, api::v1::OpType::Put as u8)]
+#[tokio::test]
+async fn fetches_omitted_sequence_when_typed_put_falls_back(
+    #[case] duplicate_timestamps: bool,
+    #[case] operation: u8,
+) {
+    use crate::series_index::format::SequenceTieRanges;
+
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = (0..32)
+        .map(|index| {
+            let timestamp = if duplicate_timestamps {
+                index / 2
+            } else {
+                index
+            };
+            (
+                1,
+                7,
+                timestamp,
+                (32 - index) as u64,
+                operation,
+                Some((index as f64).to_bits()),
+            )
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let last = rows.last().unwrap().2;
+    let mut request = full_request();
+    request.sequence_ties = Some(Arc::new(
+        SequenceTieRanges::try_from_sources([Some((0, last)), Some((last + 1, last + 1))]).unwrap(),
+    ));
+    let mut stream = reader.read_for_merge(request, true).unwrap();
+    let mut output = Vec::new();
+    while let Some(item) = stream.try_next().await.unwrap() {
+        let MergeSamples::Batch(batch) = item else {
+            panic!("the sequence must be present on the Arrow path");
+        };
+        output.push(batch);
+    }
+    assert_eq!(collect_rows(&output), rows);
+}
+
 #[test]
 fn constant_operation_arrays_share_buffers() {
     for operation in [0, 1] {
