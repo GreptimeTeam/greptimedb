@@ -526,15 +526,14 @@ mod tests {
     async fn test_worker_preserves_first_deadline_and_inline_shutdown() {
         let flush_interval = Duration::from_secs(10);
         let worker_idle_timeout = Duration::from_secs(30);
-        let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
-            spawn_test_worker(flush_interval, worker_idle_timeout, 3, 1).await;
+        let worker = spawn_test_worker(flush_interval, worker_idle_timeout, 3, 1).await;
 
         // Start the worker, then size-flush a batch halfway to the first
         // worker-aligned interval boundary. This arms the reusable timer and
         // drains the batch before that deadline is reached.
         tokio::task::yield_now().await;
         advance(flush_interval / 2).await;
-        let size_flush_rx = submit_mock_worker_batch(&worker_tx, 3, 1000).await;
+        let size_flush_rx = submit_mock_worker_batch(&worker.tx, 3, 1000).await;
         let size_flush_result =
             receive_mock_flush_result(size_flush_rx, "row threshold did not flush the first batch")
                 .await;
@@ -543,11 +542,11 @@ mod tests {
         // Submit a low-volume batch before the first batch's old timer would
         // expire. It must receive a fresh full interval.
         advance(flush_interval / 5).await;
-        let mut timed_flush_rx = submit_mock_worker_batch(&worker_tx, 1, 2000).await;
+        let mut timed_flush_rx = submit_mock_worker_batch(&worker.tx, 1, 2000).await;
 
         let first_submission = tokio::time::Instant::now();
         advance(flush_interval / 2).await;
-        let later_flush_rx = submit_mock_worker_batch(&worker_tx, 1, 3000).await;
+        let later_flush_rx = submit_mock_worker_batch(&worker.tx, 1, 3000).await;
         advance(flush_interval / 2 - Duration::from_millis(1)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -578,10 +577,10 @@ mod tests {
         );
 
         // Shutdown retains the existing inline path even with no flush permits.
-        let _held_permit = flush_limiter.acquire().await.unwrap();
-        let shutdown_flush_rx = submit_mock_worker_batch(&worker_tx, 1, 4000).await;
+        let _held_permit = worker.flush_limiter.acquire().await.unwrap();
+        let shutdown_flush_rx = submit_mock_worker_batch(&worker.tx, 1, 4000).await;
         let shutdown_at = tokio::time::Instant::now();
-        let _ = shutdown.send(());
+        let _ = worker.shutdown.send(());
         assert_missing_physical_table(
             receive_mock_flush_result(
                 shutdown_flush_rx,
@@ -590,12 +589,12 @@ mod tests {
             .await,
         );
         assert_eq!(shutdown_at, tokio::time::Instant::now());
-        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
+        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker.handle)
             .await
             .expect("worker did not exit after shutdown")
             .unwrap();
         assert!(
-            workers.is_empty().await,
+            worker.workers.is_empty().await,
             "worker did not remove itself after shutdown"
         );
     }
@@ -606,33 +605,33 @@ mod tests {
         let worker_idle_timeout = Duration::from_secs(30);
 
         for replace_during_drain in [false, true] {
-            let (key, workers, worker_tx, _shutdown, flush_limiter, worker_handle) =
-                spawn_test_worker(flush_interval, worker_idle_timeout, 3, 1).await;
+            let worker = spawn_test_worker(flush_interval, worker_idle_timeout, 3, 1).await;
 
             tokio::task::yield_now().await;
 
-            let held_permit = flush_limiter.acquire().await.unwrap();
+            let held_permit = worker.flush_limiter.acquire().await.unwrap();
             // Simulate a concurrent `send()` that reserved a channel slot before
             // the idle timeout fired (`rx.len() == 0` while the permit is held).
-            let permit = worker_tx.reserve().await.unwrap();
+            let permit = worker.tx.reserve().await.unwrap();
 
             advance(worker_idle_timeout).await;
-            tokio::time::timeout(Duration::from_secs(1), worker_tx.closed())
+            tokio::time::timeout(Duration::from_secs(1), worker.tx.closed())
                 .await
                 .expect("idle timeout should close the worker channel");
 
             assert!(
-                workers.get(&key).await.is_none(),
+                worker.workers.get(&worker.key).await.is_none(),
                 "closed worker channel should not be returned for new submissions"
             );
 
             let replacement = if replace_during_drain {
-                let (replacement_tx, replacement_rx) = workers.get_or_create(key.clone(), 1).await;
+                let (replacement_tx, replacement_rx) =
+                    worker.workers.get_or_create(worker.key.clone(), 1).await;
                 assert!(
                     replacement_rx.is_some(),
                     "closing worker entry should be replaced immediately"
                 );
-                assert!(!worker_tx.same_channel(&replacement_tx));
+                assert!(!worker.tx.same_channel(&replacement_tx));
                 Some((replacement_tx, replacement_rx))
             } else {
                 None
@@ -640,7 +639,7 @@ mod tests {
 
             let (cmd, mut response_rx) = mock_submit_command(1, 1000);
             permit.send(cmd);
-            drop(worker_tx);
+            drop(worker.tx);
 
             assert!(
                 tokio::time::timeout(Duration::from_secs(1), &mut response_rx)
@@ -657,20 +656,21 @@ mod tests {
             .await;
             assert_missing_physical_table(result);
 
-            tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
+            tokio::time::timeout(WORKER_TEST_TIMEOUT, worker.handle)
                 .await
                 .expect("worker did not exit after draining on idle timeout")
                 .unwrap();
 
             if let Some((replacement_tx, _replacement_rx)) = replacement {
-                let registered = workers
-                    .get(&key)
+                let registered = worker
+                    .workers
+                    .get(&worker.key)
                     .await
                     .expect("exiting worker removed replacement entry");
                 assert!(registered.same_channel(&replacement_tx));
             } else {
                 assert!(
-                    workers.is_empty().await,
+                    worker.workers.is_empty().await,
                     "worker did not remove itself after draining and exiting on idle timeout"
                 );
             }
@@ -681,18 +681,17 @@ mod tests {
     async fn test_worker_drains_reserved_submission_on_shutdown() {
         let flush_interval = Duration::from_secs(10);
         let worker_idle_timeout = Duration::from_secs(30);
-        let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
-            spawn_test_worker(flush_interval, worker_idle_timeout, 2, 3).await;
+        let worker = spawn_test_worker(flush_interval, worker_idle_timeout, 2, 3).await;
 
         tokio::task::yield_now().await;
 
-        let _held_permit = flush_limiter.acquire().await.unwrap();
-        let permit1 = worker_tx.reserve().await.unwrap();
-        let permit2 = worker_tx.reserve().await.unwrap();
-        let permit3 = worker_tx.reserve().await.unwrap();
+        let _held_permit = worker.flush_limiter.acquire().await.unwrap();
+        let permit1 = worker.tx.reserve().await.unwrap();
+        let permit2 = worker.tx.reserve().await.unwrap();
+        let permit3 = worker.tx.reserve().await.unwrap();
 
-        let _ = shutdown.send(());
-        tokio::time::timeout(Duration::from_secs(1), worker_tx.closed())
+        let _ = worker.shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(1), worker.tx.closed())
             .await
             .expect("shutdown should close the worker channel before idle timeout");
 
@@ -716,7 +715,7 @@ mod tests {
         );
 
         drop(permit3);
-        drop(worker_tx);
+        drop(worker.tx);
         let result = receive_mock_flush_result(
             partial_rx,
             "shutting-down worker dropped a sub-threshold submission",
@@ -724,12 +723,12 @@ mod tests {
         .await;
         assert_missing_physical_table(result);
 
-        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
+        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker.handle)
             .await
             .expect("worker did not exit after shutdown drain")
             .unwrap();
         assert!(
-            workers.is_empty().await,
+            worker.workers.is_empty().await,
             "worker did not remove itself after draining and exiting on shutdown"
         );
     }
@@ -739,14 +738,13 @@ mod tests {
         let flush_interval = Duration::from_secs(10);
         let worker_idle_timeout = Duration::from_secs(30);
         let (cmd, response_rx) = mock_submit_command(1, 1000);
-        let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
-            spawn_test_worker(flush_interval, worker_idle_timeout, 2, 1).await;
+        let worker = spawn_test_worker(flush_interval, worker_idle_timeout, 2, 1).await;
 
-        let _held_permit = flush_limiter.acquire().await.unwrap();
-        worker_tx.try_send(cmd).unwrap();
+        let _held_permit = worker.flush_limiter.acquire().await.unwrap();
+        worker.tx.try_send(cmd).unwrap();
         let shutdown_at = tokio::time::Instant::now();
-        let _ = shutdown.send(());
-        drop(worker_tx);
+        let _ = worker.shutdown.send(());
+        drop(worker.tx);
 
         let result = receive_mock_flush_result(
             response_rx,
@@ -756,12 +754,12 @@ mod tests {
         assert_missing_physical_table(result);
         assert_eq!(shutdown_at, tokio::time::Instant::now());
 
-        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
+        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker.handle)
             .await
             .expect("worker did not exit after early shutdown")
             .unwrap();
         assert!(
-            workers.is_empty().await,
+            worker.workers.is_empty().await,
             "worker did not remove itself after early shutdown"
         );
     }
@@ -770,18 +768,17 @@ mod tests {
     async fn test_worker_flushes_inline_on_shutdown_while_waiting_for_flush_permit() {
         let flush_interval = Duration::from_secs(10);
         let worker_idle_timeout = Duration::from_secs(30);
-        let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
-            spawn_test_worker(flush_interval, worker_idle_timeout, 1, 1).await;
+        let worker = spawn_test_worker(flush_interval, worker_idle_timeout, 1, 1).await;
 
         tokio::task::yield_now().await;
 
-        let _held_permit = flush_limiter.acquire().await.unwrap();
+        let _held_permit = worker.flush_limiter.acquire().await.unwrap();
         let (cmd, mut response_rx) = mock_submit_command(1, 1000);
-        worker_tx.send(cmd).await.unwrap();
+        worker.tx.send(cmd).await.unwrap();
 
         // With capacity 1, reserving again proves the worker dequeued `cmd`.
         drop(
-            tokio::time::timeout(Duration::from_secs(1), worker_tx.reserve())
+            tokio::time::timeout(Duration::from_secs(1), worker.tx.reserve())
                 .await
                 .expect("worker did not dequeue threshold submission")
                 .unwrap(),
@@ -793,11 +790,11 @@ mod tests {
             "threshold flush did not wait for the held flush permit"
         );
 
-        let _ = shutdown.send(());
-        tokio::time::timeout(Duration::from_secs(1), worker_tx.closed())
+        let _ = worker.shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(1), worker.tx.closed())
             .await
             .expect("shutdown should close the worker channel while waiting for flush capacity");
-        drop(worker_tx);
+        drop(worker.tx);
 
         let result = receive_mock_flush_result(
             response_rx,
@@ -806,31 +803,33 @@ mod tests {
         .await;
         assert_missing_physical_table(result);
 
-        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
+        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker.handle)
             .await
             .expect("worker did not exit after shutdown while waiting for flush permit")
             .unwrap();
         assert!(
-            workers.is_empty().await,
+            worker.workers.is_empty().await,
             "worker did not remove itself after shutdown"
         );
     }
 
     const WORKER_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+    struct WorkerTest {
+        key: BatchKey,
+        workers: Arc<WorkerRegistry<BatchKey, WorkerCommand>>,
+        tx: mpsc::Sender<WorkerCommand>,
+        shutdown: broadcast::Sender<()>,
+        flush_limiter: FlushLimiter,
+        handle: JoinHandle<()>,
+    }
+
     async fn spawn_test_worker(
         flush_interval: Duration,
         worker_idle_timeout: Duration,
         max_batch_rows: usize,
         channel_capacity: usize,
-    ) -> (
-        BatchKey,
-        Arc<WorkerRegistry<BatchKey, WorkerCommand>>,
-        mpsc::Sender<WorkerCommand>,
-        broadcast::Sender<()>,
-        FlushLimiter,
-        JoinHandle<()>,
-    ) {
+    ) -> WorkerTest {
         let key = BatchKey {
             catalog: "greptime".to_string(),
             schema: "public".to_string(),
@@ -838,10 +837,8 @@ mod tests {
             skip_wal: false,
         };
         let workers = Arc::new(WorkerRegistry::new());
-        let (worker_tx, worker_rx) = mpsc::channel(channel_capacity);
-        workers
-            .get_or_insert_with(key.clone(), || worker_tx.clone())
-            .await;
+        let (tx, worker_rx) = mpsc::channel(channel_capacity);
+        workers.get_or_insert_with(key.clone(), || tx.clone()).await;
 
         let backend = Arc::new(MemoryKvBackend::default());
         let table_route_cache = Arc::new(new_table_route_cache(
@@ -872,9 +869,9 @@ mod tests {
         let (shutdown, _) = broadcast::channel(1);
 
         let flush_limiter = FlushLimiter::try_new(1).unwrap();
-        let worker_handle = start_worker(
+        let handle = start_worker(
             key.clone(),
-            worker_tx.clone(),
+            tx.clone(),
             workers.clone(),
             worker_rx,
             shutdown.clone(),
@@ -887,14 +884,14 @@ mod tests {
             flush_limiter.clone(),
         );
 
-        (
+        WorkerTest {
             key,
             workers,
-            worker_tx,
+            tx,
             shutdown,
             flush_limiter,
-            worker_handle,
-        )
+            handle,
+        }
     }
 
     fn mock_submit_command(
