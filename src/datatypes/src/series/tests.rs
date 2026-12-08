@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use super::{Label, SeriesLabels};
+use super::{Label, SeriesLabelBatch, SeriesLabels};
 
 fn label(name: &str, value: &str) -> Label {
     Label {
@@ -186,4 +186,22 @@ fn batch_labels_borrow_values_and_retain_owner() {
     assert!(weak.upgrade().is_some());
     drop(empty);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn zero_label_batch_keeps_its_row_count_without_allocating_row_sizes() {
+    let rows = 1_000_000_000;
+    let batch = arrow::record_batch::RecordBatch::try_new_with_options(
+        std::sync::Arc::new(arrow::datatypes::Schema::empty()),
+        vec![],
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .unwrap();
+    let labels = Arc::new(SeriesLabelBatch::try_new(batch, vec![], Arc::new(())).unwrap());
+    assert!(labels.row_sizes.is_empty());
+    assert!(labels.estimated_size() < 1024);
+    let last = SeriesLabels::from_batch(Some("metric".into()), labels.clone(), rows - 1).unwrap();
+    assert_eq!(last.name(), Some("metric"));
+    assert_eq!(last.tag_count(), 0);
+    assert!(SeriesLabels::from_batch(None, labels, rows).is_err());
 }
