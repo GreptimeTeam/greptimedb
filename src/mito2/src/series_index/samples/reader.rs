@@ -705,6 +705,8 @@ impl SamplesReader {
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
+                        let table_span = request.table_id.filter(|_| ids.is_none())
+                            .map(|table_id| leaf_table_span(blocks, table_id));
                         let mut prefetched = PrefetchedBlocks::default();
                         for (block_index, block) in blocks.iter().enumerate() {
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
@@ -735,7 +737,12 @@ impl SamplesReader {
                                     prior.group() == group_id && prior.key() == block.key
                                 });
                             let mut owner = false;
-                            if matches(block.bounds(), &request, ids) {
+                            let selected = match &table_span {
+                                Some(span) => span.contains(&block_index)
+                                    && overlaps_time(block.min, block.max, &request),
+                                None => matches(block.bounds(), &request, ids),
+                            };
+                            if selected {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
@@ -1070,15 +1077,24 @@ impl GroupKeyReader<'_> {
     }
 }
 
+/// Leaf decoding validates ordering by table and series ID.
+fn leaf_table_span(blocks: &[Block], table_id: u32) -> std::ops::Range<usize> {
+    let start = blocks.partition_point(|block| block.id.table_id < table_id);
+    let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
+    start..end
+}
+
+fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
+    !request.start.is_some_and(|start| max < start) && !request.end.is_some_and(|end| min >= end)
+}
+
 /// Bounds-only pruning. Selection itself is exact and decided by [`owns`].
 fn matches(
     bounds: Bounds,
     request: &SamplesReadRequest,
     ids: Option<&BTreeSet<MetricSeriesId>>,
 ) -> bool {
-    if request.start.is_some_and(|start| bounds.max < start)
-        || request.end.is_some_and(|end| bounds.min >= end)
-    {
+    if !overlaps_time(bounds.min, bounds.max, request) {
         return false;
     }
     let mut first = bounds.first;
@@ -2034,6 +2050,28 @@ mod tests {
         assert_eq!(prefetched.end, 11);
         assert!(prefetched.buffers.is_empty());
         assert_eq!(current[&3], b"full".as_slice());
+    }
+
+    #[test]
+    fn leaf_table_span_contains_only_requested_table_blocks() {
+        let blocks = [1, 1, 3, 3, 4].map(|table_id| Block {
+            id: MetricSeriesId { table_id, tsid: 0 },
+            key: metadata::KeyRef {
+                offset: 0,
+                length: 1,
+            },
+            min: 0,
+            max: 0,
+            ordinal: 0,
+            rows: 1,
+            columns: vec![],
+        });
+        assert_eq!(leaf_table_span(&blocks, 0), 0..0);
+        assert_eq!(leaf_table_span(&blocks, 1), 0..2);
+        assert_eq!(leaf_table_span(&blocks, 2), 2..2);
+        assert_eq!(leaf_table_span(&blocks, 3), 2..4);
+        assert_eq!(leaf_table_span(&blocks, 4), 4..5);
+        assert_eq!(leaf_table_span(&blocks, 5), 5..5);
     }
 
     #[test]
