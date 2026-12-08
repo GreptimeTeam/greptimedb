@@ -2715,7 +2715,7 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     );
 }
 
-/// Streams own their output scratch and can reuse a decoder context on the same thread.
+/// Streams own separate output scratch and reuse the decoding thread's context.
 #[tokio::test]
 async fn streams_reuse_the_thread_context_and_keep_separate_output_scratch() {
     let store = store();
