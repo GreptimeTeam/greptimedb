@@ -333,12 +333,13 @@ impl BulkPart {
             .column_metadatas
             .iter()
             .map(|c| {
-                let data_type_wrapper =
-                    ColumnDataTypeWrapper::try_from(c.column_schema.data_type.clone())?;
+                let (datatype, datatype_extension) =
+                    ColumnDataTypeWrapper::try_from(c.column_schema.data_type.clone())?.to_parts();
                 Ok(api::v1::ColumnSchema {
                     column_name: c.column_schema.name.clone(),
-                    datatype: data_type_wrapper.datatype() as i32,
+                    datatype: datatype as i32,
                     semantic_type: c.semantic_type as i32,
+                    datatype_extension,
                     ..Default::default()
                 })
             })
