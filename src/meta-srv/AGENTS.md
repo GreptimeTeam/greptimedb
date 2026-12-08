@@ -38,10 +38,11 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 
 - **Heartbeat**: `service/heartbeat.rs` receives datanode/frontend heartbeats and
   runs the handler chain in `handler/`; responses carry mailbox messages (DDL
-  results, cache invalidation). Only the leader refreshes node information and
-  writes datanode/flownode leases to `in_memory`, after `CheckLeaderHandler` and
-  `OnLeaderStartHandler`. Datanode statistics collection and flownode remapping
-  share `handler/utils.rs` for per-node address persistence. Datanode address
+  results, cache invalidation). Heartbeats rejected by `CheckLeaderHandler` stop
+  before node information or datanode/flownode leases are written to `in_memory`;
+  for admitted heartbeats, `OnLeaderStartHandler` runs before those writes.
+  Datanode statistics collection and flownode remapping share `handler/utils.rs`
+  for per-node address persistence. Datanode address
   updates retain the statistics handler's per-node ordering. Address epochs are
   confirmed only after a successful save; cache invalidation remains best effort.
   A changed datanode address invalidates every table on that node (`__dn_table`),

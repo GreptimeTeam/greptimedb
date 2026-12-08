@@ -1655,22 +1655,25 @@ mod tests {
     }
 
     fn keep_lease_cases() -> [(Role, HeartbeatRequest, Vec<u8>); 2] {
-        let make_req = |role, node_id, addr: &str| HeartbeatRequest {
-            header: Some(RequestHeader::new(node_id, role, Default::default())),
-            peer: Some(Peer::new(node_id, addr)),
-            ..Default::default()
+        let make_case = |role, node_id, addr: &str| {
+            let lease_key = match role {
+                Role::Datanode => DatanodeLeaseKey { node_id }.try_into().unwrap(),
+                Role::Flownode => FlownodeLeaseKey { node_id }.try_into().unwrap(),
+                other => panic!("unexpected role for keep-lease test: {other:?}"),
+            };
+            (
+                role,
+                HeartbeatRequest {
+                    header: Some(RequestHeader::new(node_id, role, Default::default())),
+                    peer: Some(Peer::new(node_id, addr)),
+                    ..Default::default()
+                },
+                lease_key,
+            )
         };
         [
-            (
-                Role::Datanode,
-                make_req(Role::Datanode, 1, "127.0.0.1:4001"),
-                DatanodeLeaseKey { node_id: 1 }.try_into().unwrap(),
-            ),
-            (
-                Role::Flownode,
-                make_req(Role::Flownode, 2, "127.0.0.1:5001"),
-                FlownodeLeaseKey { node_id: 2 }.try_into().unwrap(),
-            ),
+            make_case(Role::Datanode, 1, "127.0.0.1:4001"),
+            make_case(Role::Flownode, 2, "127.0.0.1:5001"),
         ]
     }
 
