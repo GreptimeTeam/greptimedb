@@ -14,6 +14,7 @@
 
 //! Lossless, bounded sample column encodings. Nulls never become NaNs.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use datatypes::arrow::array::UInt8Array;
@@ -159,19 +160,26 @@ pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
     }
 }
 
-/// Reconstructs the selected Float64 values from the byte planes.
+/// Reconstructs a contiguous range of Float64 values from the byte planes.
 pub(crate) fn decode_shuffled_float(
     bytes: &[u8],
     rows: usize,
-    selected: impl Iterator<Item = usize>,
+    selected: Range<usize>,
 ) -> Result<Vec<f64>> {
     require(
         (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
         "invalid shuffled samples float body",
     )?;
-    let planes: [&[u8]; 8] = std::array::from_fn(|byte| &bytes[byte * rows..(byte + 1) * rows]);
-    Ok(selected
-        .map(|row| f64::from_le_bytes(std::array::from_fn(|byte| planes[byte][row])))
+    require(
+        selected.start <= selected.end && selected.end <= rows,
+        "invalid shuffled samples float range",
+    )?;
+    let [a, b, c, d, e, f, g, h]: [&[u8]; 8] = std::array::from_fn(|byte| {
+        let start = byte * rows;
+        &bytes[start + selected.start..start + selected.end]
+    });
+    Ok(itertools::izip!(a, b, c, d, e, f, g, h)
+        .map(|(&a, &b, &c, &d, &e, &f, &g, &h)| f64::from_le_bytes([a, b, c, d, e, f, g, h]))
         .collect())
 }
 

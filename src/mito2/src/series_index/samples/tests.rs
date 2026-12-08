@@ -655,8 +655,57 @@ fn frozen_shuffled_float_byte_planes() {
         decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
         bits
     );
+    let clipped = codec::decode_shuffled_float(&bytes, bits.len(), 1..bits.len() - 1).unwrap();
+    assert_eq!(
+        clipped.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        bits[1..bits.len() - 1],
+    );
+    assert!(codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len() + 1).is_err());
     assert!(codec::decode_shuffled_float(&bytes[1..], bits.len(), 0..bits.len()).is_err());
     assert!(codec::decode_shuffled_float(&encoded, bits.len(), 0..bits.len()).is_err());
+}
+
+#[tokio::test]
+async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let put = api::v1::OpType::Put as u8;
+    let rows = [
+        (1, 7, 0, 11, put, Some(1.0_f64.to_bits())),
+        (1, 7, 1, 22, put, Some(0x7ff8_0000_0000_0042)),
+        (1, 7, 2, 33, put, None),
+        (1, 7, 3, 44, put, Some((-0.0_f64).to_bits())),
+        (1, 7, 4, 55, put, Some(2.0_f64.to_bits())),
+    ];
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].columns[3].payload.encoding, FLOAT64_ENCODING);
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let full = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut request = full_request();
+    request.start = Some(1);
+    request.end = Some(4);
+    let clipped = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let full = collect_rows(&full);
+    assert_eq!(full, rows);
+    assert_eq!(collect_rows(&clipped), full[1..4]);
 }
 
 #[tokio::test]
