@@ -85,6 +85,20 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to join a blocking task of the log store"))]
+    Join {
+        #[snafu(source)]
+        error: tokio::task::JoinError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Object store WAL I/O permit is already installed"))]
+    WalIoPermitAlreadyInstalled {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Log store not started yet"))]
     IllegalState {
         #[snafu(implicit)]
@@ -168,16 +182,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to produce records to Kafka, topic: {}, size: {}", topic, size))]
-    ProduceRecord {
-        topic: String,
-        size: usize,
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: rskafka::client::producer::Error,
-    },
-
     #[snafu(display("Failed to produce batch records to Kafka"))]
     BatchProduce {
         #[snafu(implicit)]
@@ -202,12 +206,6 @@ pub enum Error {
         location: Location,
         #[snafu(source)]
         error: rskafka::client::error::Error,
-    },
-
-    #[snafu(display("Failed to do a cast"))]
-    Cast {
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Failed to encode object into json"))]
@@ -257,39 +255,6 @@ pub enum Error {
         location: Location,
         #[snafu(source)]
         error: tokio::sync::oneshot::error::RecvError,
-    },
-
-    #[snafu(display("Failed to wait for result of DumpIndex"))]
-    WaitDumpIndex {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: tokio::sync::oneshot::error::RecvError,
-    },
-
-    #[snafu(display("Failed to create writer"))]
-    CreateWriter {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: object_store::Error,
-    },
-
-    #[snafu(display("Failed to write index"))]
-    WriteIndex {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: object_store::Error,
-    },
-
-    #[snafu(display("Failed to read index, path: {path}"))]
-    ReadIndex {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: object_store::Error,
-        path: String,
     },
 
     #[snafu(display(
@@ -427,6 +392,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to fetch a segment of WAL object, path: {}", path))]
+    WalSegmentFetch {
+        path: String,
+        #[snafu(source)]
+        error: tokio::task::JoinError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid WAL object, path: {}", path))]
     InvalidWalObject {
         path: String,
@@ -448,14 +422,73 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Object store WAL prefix {} on {} does not hold the history of region {}: {}. \
+         If the WAL was moved, stop the instance, copy every object under the prefix from the \
+         old location to this one and start again. If the old WAL is lost, start once with \
+         `[wal].accept_missing_history = true`, which opens the region without its writes that \
+         were not flushed, and turn the option off again once the instance has written to the WAL",
+        prefix,
+        storage,
+        region_id,
+        reason
+    ))]
+    MissingWalHistory {
+        region_id: RegionId,
+        prefix: String,
+        /// The storage the prefix is read from, as configured.
+        storage: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Source WAL prefix {prefix} on {storage} does not hold the history of region {region_id}: {reason}. \
+         Check the source node prefix and whether its WAL objects were reclaimed or moved"
+    ))]
+    MissingSourceWalHistory {
+        region_id: RegionId,
+        prefix: String,
+        storage: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Object store WAL gave up its start object {} after refusing a region without its history, and accepts nothing more until it opens again",
+        path
+    ))]
+    WalStartWithdrawn {
+        path: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Object store WAL log store is stopped"))]
     ObjectStoreWalStopped {
         #[snafu(implicit)]
         location: Location,
     },
 
+    #[snafu(display("Object store WAL node lease is unavailable or expired"))]
+    ObjectStoreWalLeaseExpired {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Object store WAL operation failed"))]
     ObjectStoreWal {
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Object store WAL rejects appends until the object store accepts its acknowledged backlog"
+    ))]
+    ObjectStoreWalFailing {
         source: Arc<Error>,
         #[snafu(implicit)]
         location: Location,
@@ -493,38 +526,42 @@ impl ErrorExt for Error {
             | OverrideCompactedEntry { .. }
             | InvalidWalObjectStore { .. }
             | MismatchedWalPrefix { .. }
+            | MissingWalHistory { .. }
+            | MissingSourceWalHistory { .. }
             | MismatchedWalRegion { .. }
             | IncompleteWalEntry { .. }
             | InvalidWalEntryRange { .. } => StatusCode::InvalidArguments,
             StartWalTask { .. }
             | StopWalTask { .. }
+            | Join { .. }
             | IllegalState { .. }
             | NoMaxValue { .. }
-            | Cast { .. }
             | EncodeJson { .. }
             | DecodeJson { .. }
             | IllegalSequence { .. }
             | DiscontinuousLogIndex { .. }
             | OrderedBatchProducerStopped { .. }
             | WaitProduceResultReceiver { .. }
-            | WaitDumpIndex { .. }
             | MetaLengthExceededLimit { .. }
-            | ObjectStoreWalStopped { .. } => StatusCode::Internal,
+            | ObjectStoreWalStopped { .. }
+            | WalStartWithdrawn { .. }
+            | WalSegmentFetch { .. } => StatusCode::Internal,
 
             CorruptedWalObject { .. }
             | WalObjectConflict { .. }
             | WalObjectSequenceExhausted { .. }
             | WalEntryPositionExhausted { .. } => StatusCode::Unexpected,
-            WalObjectSequenceUnsettled { .. } => StatusCode::IllegalState,
+            WalObjectSequenceUnsettled { .. } | WalIoPermitAlreadyInstalled { .. } => {
+                StatusCode::IllegalState
+            }
 
             InvalidWalObject { source, .. } => source.status_code(),
             ObjectStoreWal { source, .. } => source.status_code(),
+            ObjectStoreWalFailing { .. } => StatusCode::StorageUnavailable,
+            ObjectStoreWalLeaseExpired { .. } => StatusCode::RegionNotReady,
 
             // Object store related errors
-            CreateWriter { .. }
-            | WriteIndex { .. }
-            | ReadIndex { .. }
-            | WalObjectStore { .. }
+            WalObjectStore { .. }
             | StaleWalObject { .. }
             | UnconfirmedWalEpochStart { .. }
             | Io { .. } => StatusCode::StorageUnavailable,
@@ -533,14 +570,6 @@ impl ErrorExt for Error {
                 StatusCode::StorageUnavailable
             }
             // Kafka producer related errors
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_status_code(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => StatusCode::Internal,
-            },
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }
@@ -553,10 +582,7 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            CreateWriter { error, .. }
-            | WriteIndex { error, .. }
-            | ReadIndex { error, .. }
-            | WalObjectStore { error, .. } => retry_hint_from_opendal_error(error),
+            WalObjectStore { error, .. } => retry_hint_from_opendal_error(error),
             ObjectStoreWal { source, .. } => source.retry_hint(),
             Io { error, .. } => retry_hint_from_io_error(error),
             FetchEntry { .. }
@@ -564,15 +590,9 @@ impl ErrorExt for Error {
             | AddEntryLogBatch { .. }
             | WalObjectSequenceUnsettled { .. }
             | StaleWalObject { .. }
-            | UnconfirmedWalEpochStart { .. } => RetryHint::Retryable,
-            ProduceRecord { error, .. } => match error {
-                rskafka::client::producer::Error::Client(error) => {
-                    rskafka_client_error_to_retry_hint(error)
-                }
-                rskafka::client::producer::Error::Aggregator(_)
-                | rskafka::client::producer::Error::FlushError(_)
-                | rskafka::client::producer::Error::TooLarge => RetryHint::NonRetryable,
-            },
+            | UnconfirmedWalEpochStart { .. }
+            | ObjectStoreWalFailing { .. } => RetryHint::Retryable,
+            ObjectStoreWalLeaseExpired { .. } => RetryHint::RetryAfterRouteRefresh,
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }

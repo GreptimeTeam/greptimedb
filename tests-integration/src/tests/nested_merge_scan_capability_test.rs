@@ -158,7 +158,7 @@ async fn test_nested_merge_scan_capability_rejects_internal_read_preference() {
         .map(|id| (*id, rpc_requests(&cluster, *id)))
         .collect::<BTreeMap<_, _>>();
 
-    for value in ["", "invalid", "follower"] {
+    for value in ["", "invalid"] {
         let mut header = region_request_header(&query_ctx);
         header
             .query_context
@@ -172,6 +172,7 @@ async fn test_nested_merge_scan_capability_rejects_internal_read_preference() {
                 header: header.clone(),
                 region_id: RegionId::from_u64(*region_id),
                 plan: plan.clone(),
+                prepared_plan: None,
             })
             .await
             .err()
@@ -210,6 +211,7 @@ async fn test_nested_merge_scan_capability_rejects_internal_read_preference() {
             header,
             region_id: RegionId::from_u64(*region_id),
             plan: plan.clone(),
+            prepared_plan: None,
         };
         let flight_message = match Datanode::handle_query(&requester, request).await {
             Err(error) => {

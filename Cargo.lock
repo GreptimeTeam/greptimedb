@@ -663,8 +663,8 @@ dependencies = [
 
 [[package]]
 name = "arrow-pg"
-version = "0.15.0"
-source = "git+https://github.com/datafusion-contrib/datafusion-postgres.git?rev=ffb14a52b3d7c7489559812e1ec38096f225ce93#ffb14a52b3d7c7489559812e1ec38096f225ce93"
+version = "0.16.0"
+source = "git+https://github.com/datafusion-contrib/datafusion-postgres.git?rev=3ae0a6cb30b1c5131687f4637247ff4f84ac11e4#3ae0a6cb30b1c5131687f4637247ff4f84ac11e4"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -920,7 +920,7 @@ checksum = "37672978ae0febce7516ae0a85b53e6185159a9a28787391eb63fc44ec36037d"
 dependencies = [
  "async-fs",
  "futures-lite",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -974,6 +974,7 @@ dependencies = [
  "hmac 0.12.1",
  "pbkdf2",
  "rand 0.9.4",
+ "serde",
  "sha1 0.10.6",
  "sha2 0.10.9",
  "snafu 0.8.6",
@@ -1002,9 +1003,9 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.17.0"
+version = "1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ec2f1fc3ec205783a5da9a7e6c1509cc69dedf09a1949e412c1e18469326d00"
+checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -1013,14 +1014,15 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.41.0"
+version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2f9779ce85b93ab6170dd940ad0169b5766ff848247aff13bb788b832fe3f4"
+checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
  "fs_extra",
+ "pkg-config",
 ]
 
 [[package]]
@@ -1199,6 +1201,12 @@ name = "base16"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d27c3610c36aee21ce8ac510e6224498de4228ad772a171ed65643a24693a5a8"
+
+[[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base62"
@@ -1649,7 +1657,7 @@ dependencies = [
  "maybe-owned",
  "rustix 1.0.7",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -1672,7 +1680,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1d8af896b707212cd0e99c112a78c9497dd32994192a463ed2f7419d29bd8c6"
 dependencies = [
  "serde",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "toml 0.8.23",
 ]
 
@@ -1704,7 +1712,6 @@ dependencies = [
  "common-procedure",
  "common-query",
  "common-recordbatch",
- "common-runtime",
  "common-telemetry",
  "common-time",
  "common-version",
@@ -1722,7 +1729,7 @@ dependencies = [
  "moka",
  "partition",
  "paste",
- "prometheus 0.14.0",
+ "prometheus",
  "promql-parser",
  "rand 0.9.4",
  "serde",
@@ -1733,7 +1740,6 @@ dependencies = [
  "store-api",
  "table",
  "tokio",
- "tokio-stream",
 ]
 
 [[package]]
@@ -2036,37 +2042,29 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "cache",
  "chrono",
  "clap",
  "client",
  "common-base",
  "common-catalog",
- "common-config",
  "common-datasource",
  "common-error",
  "common-grpc",
  "common-macro",
  "common-meta",
- "common-procedure",
- "common-runtime",
  "common-telemetry",
  "common-test-util",
- "common-time",
  "common-wal",
  "datatypes",
- "etcd-client",
  "fs2",
  "futures",
  "humantime",
  "indicatif",
- "meta-client",
  "meta-srv",
  "object-store",
  "operator",
  "partition",
  "paste",
- "query",
  "rand 0.9.4",
  "reqwest 0.13.4",
  "serde",
@@ -2111,7 +2109,7 @@ dependencies = [
  "lazy_static",
  "moka",
  "parking_lot 0.12.4",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -2122,6 +2120,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic 0.14.2",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -2202,7 +2201,6 @@ dependencies = [
  "datafusion-physical-plan",
  "datanode",
  "datatypes",
- "etcd-client",
  "file-engine",
  "flow",
  "frontend",
@@ -2223,7 +2221,7 @@ dependencies = [
  "parquet",
  "plugins",
  "pprof",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -2235,6 +2233,7 @@ dependencies = [
  "similar-asserts",
  "smallvec",
  "snafu 0.8.6",
+ "sql",
  "sqlparser",
  "standalone",
  "store-api",
@@ -2251,6 +2250,15 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "codespan-reporting"
@@ -2276,7 +2284,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -2311,6 +2319,7 @@ dependencies = [
  "bytes",
  "common-test-util",
  "futures",
+ "icu_properties",
  "lazy_static",
  "pin-project",
  "regex",
@@ -2318,6 +2327,7 @@ dependencies = [
  "strum 0.27.1",
  "tokio",
  "toml 0.8.23",
+ "uuid",
  "zeroize",
 ]
 
@@ -2327,6 +2337,19 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "dashmap",
  "futures",
+ "tokio",
+]
+
+[[package]]
+name = "common-cache"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "common-base",
+ "futures",
+ "moka",
+ "prometheus",
  "tokio",
 ]
 
@@ -2368,6 +2391,7 @@ dependencies = [
  "arrow-schema 59.2.0",
  "async-compression",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "common-base",
  "common-error",
@@ -2384,6 +2408,7 @@ dependencies = [
  "lazy_static",
  "object-store",
  "object_store_opendal",
+ "opendal-service-azure-common",
  "orc-rust",
  "parquet",
  "paste",
@@ -2461,7 +2486,7 @@ dependencies = [
  "greptime-proto",
  "lazy_static",
  "meta-client",
- "prometheus 0.14.0",
+ "prometheus",
  "serde",
  "serde_json",
  "snafu 0.8.6",
@@ -2478,6 +2503,7 @@ dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
  "async-trait",
+ "auth",
  "axum 0.8.4",
  "bincode",
  "catalog",
@@ -2487,6 +2513,7 @@ dependencies = [
  "common-macro",
  "common-meta",
  "common-query",
+ "common-sketch",
  "common-telemetry",
  "common-time",
  "common-version",
@@ -2506,12 +2533,12 @@ dependencies = [
  "geohash",
  "h3o",
  "hyperloglogplus",
- "icu_properties",
  "jsonb",
  "memchr",
  "mito-codec",
  "nalgebra",
  "num-traits",
+ "partition",
  "paste",
  "pretty_assertions",
  "regex",
@@ -2653,6 +2680,7 @@ dependencies = [
  "bytes",
  "chrono",
  "common-base",
+ "common-cache",
  "common-catalog",
  "common-error",
  "common-event-recorder",
@@ -2669,6 +2697,7 @@ dependencies = [
  "common-wal",
  "common-workload",
  "datafusion-common",
+ "datafusion-expr",
  "datatypes",
  "deadpool",
  "deadpool-postgres",
@@ -2683,7 +2712,7 @@ dependencies = [
  "lazy_static",
  "moka",
  "object-store",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "prost-types 0.14.1",
  "rand 0.9.4",
@@ -2696,7 +2725,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "snafu 0.8.6",
- "sqlx",
+ "sqlx 0.9.0",
  "store-api",
  "strum 0.27.1",
  "table",
@@ -2789,6 +2818,7 @@ dependencies = [
  "common-time",
  "datafusion",
  "datafusion-common",
+ "datafusion-datasource",
  "datafusion-expr",
  "datafusion-proto",
  "datatypes",
@@ -2823,10 +2853,18 @@ dependencies = [
  "jsonb",
  "pin-project",
  "regex",
+ "regex-automata",
  "serde",
  "serde_json",
  "snafu 0.8.6",
  "tokio",
+]
+
+[[package]]
+name = "common-relational"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "datatypes",
 ]
 
 [[package]]
@@ -2845,7 +2883,7 @@ dependencies = [
  "once_cell",
  "paste",
  "pin-project",
- "prometheus 0.14.0",
+ "prometheus",
  "ratelimit",
  "serde",
  "snafu 0.8.6",
@@ -2863,6 +2901,20 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "serde",
  "strum 0.27.1",
+]
+
+[[package]]
+name = "common-sketch"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "bincode",
+ "common-base",
+ "common-error",
+ "common-macro",
+ "datasketches 0.7.1",
+ "hyperloglogplus",
+ "ref-cast",
+ "snafu 0.8.6",
 ]
 
 [[package]]
@@ -2893,7 +2945,7 @@ dependencies = [
  "common-telemetry",
  "nix 0.30.1",
  "num_cpus",
- "prometheus 0.14.0",
+ "prometheus",
  "sysinfo",
  "tokio",
 ]
@@ -2905,22 +2957,24 @@ dependencies = [
  "backtrace",
  "common-base",
  "common-error",
+ "common-macro",
  "common-version",
  "console-subscriber",
  "greptime-proto",
  "humantime-serde",
  "lazy_static",
+ "log",
  "once_cell",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions 0.30.0",
  "opentelemetry_sdk",
  "parking_lot 0.12.4",
- "prometheus 0.14.0",
+ "prometheus",
  "serde",
  "serde_json",
+ "snafu 0.8.6",
  "tempfile",
- "tokio",
  "tracing",
  "tracing-appender",
  "tracing-log",
@@ -3453,6 +3507,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a52aa3fcda4e6302a9f48734f234d35d4721b96f8fe07d073f07ce9df4f0271"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "num-traits",
+ "rand_core 0.10.0",
+ "serdect",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3470,6 +3538,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint",
+ "rand_core 0.10.0",
 ]
 
 [[package]]
@@ -3722,7 +3800,7 @@ checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 [[package]]
 name = "datafusion"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -3774,7 +3852,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -3798,7 +3876,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -3821,7 +3899,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-ipc 59.2.0",
@@ -3847,7 +3925,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "futures",
  "log",
@@ -3857,7 +3935,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-compression",
@@ -3893,7 +3971,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-ipc 59.2.0",
@@ -3917,7 +3995,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -3940,7 +4018,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -3963,7 +4041,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -3995,12 +4073,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 
 [[package]]
 name = "datafusion-execution"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-buffer 59.2.0",
@@ -4025,7 +4103,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -4049,7 +4127,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4060,7 +4138,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-buffer 59.2.0",
@@ -4091,7 +4169,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4111,7 +4189,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4122,7 +4200,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-ord 59.2.0",
@@ -4146,7 +4224,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -4161,7 +4239,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4177,7 +4255,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -4186,7 +4264,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -4196,7 +4274,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "chrono",
@@ -4229,8 +4307,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-pg-catalog"
-version = "0.18.3"
-source = "git+https://github.com/datafusion-contrib/datafusion-postgres.git?rev=ffb14a52b3d7c7489559812e1ec38096f225ce93#ffb14a52b3d7c7489559812e1ec38096f225ce93"
+version = "0.19.0"
+source = "git+https://github.com/datafusion-contrib/datafusion-postgres.git?rev=3ae0a6cb30b1c5131687f4637247ff4f84ac11e4#3ae0a6cb30b1c5131687f4637247ff4f84ac11e4"
 dependencies = [
  "arrow-pg",
  "async-trait",
@@ -4244,7 +4322,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -4267,7 +4345,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4281,7 +4359,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "chrono",
@@ -4298,7 +4376,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4317,7 +4395,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-data 59.2.0",
@@ -4354,7 +4432,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-catalog",
@@ -4380,7 +4458,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4390,7 +4468,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -4400,7 +4478,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4415,7 +4493,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow-schema 59.2.0",
  "async-trait",
@@ -4429,7 +4507,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "bigdecimal 0.4.8",
@@ -4448,7 +4526,7 @@ dependencies = [
 [[package]]
 name = "datafusion-substrait"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=e3221b8f74b15c7192621576e5d1e354a6cf097a#e3221b8f74b15c7192621576e5d1e354a6cf097a"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -4470,6 +4548,7 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "api",
  "arrow-flight",
+ "async-stream",
  "async-trait",
  "bytes",
  "cache",
@@ -4516,10 +4595,11 @@ dependencies = [
  "num_cpus",
  "object-store",
  "partition",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
- "reqwest 0.13.4",
+ "rand 0.9.4",
+ "relational-engine",
  "serde",
  "serde_json",
  "servers",
@@ -4541,6 +4621,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
+name = "datasketches"
+version = "0.7.1"
+source = "git+https://github.com/apache/datasketches-rust.git?rev=5143a1bff920fb59e1c6e59534560c33e4d5ea91#5143a1bff920fb59e1c6e59534560c33e4d5ea91"
+
+[[package]]
 name = "datatypes"
 version = "1.4.0-alpha.0"
 dependencies = [
@@ -4558,12 +4643,12 @@ dependencies = [
  "jsonb",
  "num",
  "num-traits",
+ "once_cell",
  "ordered-float 4.6.0",
  "parquet-variant",
  "parquet-variant-compute",
  "parquet-variant-json",
  "paste",
- "regex",
  "serde",
  "serde_json",
  "snafu 0.8.6",
@@ -4624,15 +4709,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "delta-encoding"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cabe72c7de5725dcd4597e7d2bc8a4b7a4698879481607385fbc50a23203eeb9"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4641,7 +4717,18 @@ dependencies = [
  "const-oid 0.9.6",
  "der_derive",
  "flagset",
- "pem-rfc7468",
+ "pem-rfc7468 0.7.0",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a878c850e9e421b20262e9b41f9c860e4785fa07541c266b62ff9d1ef998a80a"
+dependencies = [
+ "const-oid 0.10.2",
+ "pem-rfc7468 1.0.0",
  "zeroize",
 ]
 
@@ -4979,7 +5066,7 @@ dependencies = [
  "chrono",
  "rust_decimal",
  "serde",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "time",
  "winnow 0.6.26",
 ]
@@ -5026,6 +5113,18 @@ checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "ena"
@@ -5161,6 +5260,16 @@ dependencies = [
  "cfg-if",
  "home",
  "windows-sys 0.48.0",
+]
+
+[[package]]
+name = "etcetera"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de48cc4d1c1d97a20fd819def54b890cadde72ed3ad0c614822a0a433361be96"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5447,7 +5556,6 @@ dependencies = [
  "datafusion-physical-expr",
  "datatypes",
  "futures",
- "get-size2",
  "greptime-proto",
  "hostname 0.4.1",
  "humantime-serde",
@@ -5456,7 +5564,7 @@ dependencies = [
  "meta-client",
  "operator",
  "pretty_assertions",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -5506,6 +5614,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "flume"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "spin 0.9.8",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5525,9 +5644,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -5598,7 +5717,6 @@ dependencies = [
  "common-test-util",
  "common-time",
  "common-version",
- "dashmap",
  "datafusion",
  "datafusion-expr",
  "datatypes",
@@ -5616,7 +5734,8 @@ dependencies = [
  "otel-arrow-rust",
  "partition",
  "pipeline",
- "prometheus 0.14.0",
+ "prometheus",
+ "promql",
  "promql-parser",
  "prost 0.14.1",
  "query",
@@ -5771,9 +5890,9 @@ dependencies = [
 
 [[package]]
 name = "futures-channel"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dff15bf788c671c1934e366d07e30c1814a8ef514e1af724a602e8a2fbe1b10"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -5781,15 +5900,15 @@ dependencies = [
 
 [[package]]
 name = "futures-core"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05f29059c0c2090612e8d742178b0580d2dc940c837851ad723096f87af6663e"
+checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
 name = "futures-executor"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e28d1d997f585e54aebc3f97d39e72338912123a67330d723fdbb564d646c9f"
+checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
 dependencies = [
  "futures-core",
  "futures-task",
@@ -5809,9 +5928,9 @@ dependencies = [
 
 [[package]]
 name = "futures-io"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e5c1b78ca4aae1ac06c48a526a655760685149f0d465d21f37abfe57ce075c6"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-lite"
@@ -5828,26 +5947,26 @@ dependencies = [
 
 [[package]]
 name = "futures-macro"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "162ee34ebcb7c64a8abebc059ce0fee27c2262618d7b60ed8faf72fef13c3650"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.5",
 ]
 
 [[package]]
 name = "futures-sink"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e575fab7d1e0dcb8d0c7bcf9a63ee213816ab51902e6d244a95819acacf1d4f7"
+checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
 
 [[package]]
 name = "futures-task"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f90f7dce0722e95104fcb095585910c0977252f286e354b5e3bd38902cd99988"
+checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
 
 [[package]]
 name = "futures-timer"
@@ -5857,9 +5976,9 @@ checksum = "f288b0a4f20f9a56b5d1da57e2227c661b7b16168e2f72365f57b63326e29b24"
 
 [[package]]
 name = "futures-util"
-version = "0.3.31"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fa08315bb612088cc391249efdc3bc77536f16c91f6cf495e6fbe85b20a4a81"
+checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -5869,7 +5988,6 @@ dependencies = [
  "futures-task",
  "memchr",
  "pin-project-lite",
- "pin-utils",
  "slab",
 ]
 
@@ -5986,12 +6104,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "get-size2"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5034f0cabe33ffe2b0c193e283568fb0ebe93fe93f05b424ed1b751d2cf42b"
-
-[[package]]
 name = "getopts"
 version = "0.2.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6087,7 +6199,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=9533078d6fd4bdaddbca0750cb9bf7ad64b2e568#9533078d6fd4bdaddbca0750cb9bf7ad64b2e568"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=67dcc5efc2a87756401b7ad852cc59e340e5bf9f#67dcc5efc2a87756401b7ad852cc59e340e5bf9f"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -6180,11 +6292,11 @@ dependencies = [
 
 [[package]]
 name = "halfbrown"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa2c385c6df70fd180bbb673d93039dbd2cd34e41d782600bdf6e1ca7bce39aa"
+checksum = "0c7ed2f2edad8a14c8186b847909a41fbb9c3eafa44f88bd891114ed5019da09"
 dependencies = [
- "hashbrown 0.15.4",
+ "hashbrown 0.16.1",
  "serde",
 ]
 
@@ -6259,6 +6371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashlink"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
+dependencies = [
+ "hashbrown 0.16.1",
+]
+
+[[package]]
 name = "hdfs-native"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6292,7 +6413,7 @@ dependencies = [
  "regex",
  "roxmltree",
  "socket2 0.6.4",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "url",
  "uuid",
@@ -6383,6 +6504,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
 dependencies = [
  "hmac 0.12.1",
+]
+
+[[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -6635,7 +6765,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -6681,7 +6811,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -6957,13 +7087,12 @@ dependencies = [
  "common-telemetry",
  "common-test-util",
  "criterion 0.7.0",
+ "datatypes",
  "fastbloom",
  "fst",
  "futures",
  "greptime-proto",
  "itertools 0.14.0",
- "jieba-rs",
- "lazy_static",
  "mockall",
  "pin-project",
  "prost 0.14.1",
@@ -7156,6 +7285,17 @@ name = "integer-encoding"
 version = "4.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d762194228a2f1c11063e46e32e5acb96e66e906382b9eb5441f2e0504bbd5a"
+
+[[package]]
+name = "intern-arc"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fe5735fd955e619f30a5257c8ce5234354cbe72d8a04a24414c9004125f02b2"
+dependencies = [
+ "loom",
+ "once_cell",
+ "parking_lot 0.12.4",
+]
 
 [[package]]
 name = "inventory"
@@ -7411,7 +7551,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -7496,7 +7636,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.5.6"
-source = "git+https://github.com/GreptimeTeam/jsonb?rev=dd1e2341e3df35e9de38959328caa7628e81b6b1#dd1e2341e3df35e9de38959328caa7628e81b6b1"
+source = "git+https://github.com/GreptimeTeam/jsonb?rev=ae1ca9a26c65902dac9b53864bf502843c312ea5#ae1ca9a26c65902dac9b53864bf502843c312ea5"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -7538,7 +7678,7 @@ dependencies = [
  "pest_derive",
  "regex",
  "serde_json",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8066,7 +8206,7 @@ checksum = "656b3b27f8893f7bbf9485148ff9a65f019e3f33bd5cdc87c83cab16b3fd9ec8"
 dependencies = [
  "libc",
  "neli",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "windows-sys 0.59.0",
 ]
 
@@ -8107,6 +8247,7 @@ dependencies = [
  "bytes",
  "chrono",
  "common-base",
+ "common-cache",
  "common-config",
  "common-error",
  "common-macro",
@@ -8118,17 +8259,16 @@ dependencies = [
  "common-wal",
  "crc32fast",
  "dashmap",
- "delta-encoding",
  "derive_builder 0.20.2",
  "futures",
  "futures-util",
  "lazy_static",
  "object-store",
  "pin-project",
- "prometheus 0.14.0",
- "protobuf 2.28.0",
+ "prometheus",
+ "prost 0.14.1",
+ "prost-build 0.14.1",
  "protoc-bin-vendored",
- "protoc-rust",
  "raft-engine",
  "rand 0.9.4",
  "rskafka",
@@ -8137,6 +8277,7 @@ dependencies = [
  "snafu 0.8.6",
  "store-api",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 
@@ -8302,7 +8443,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb4bdc8b0ce69932332cf76d24af69c3a155242af95c226b2ab6c2e371ed1149"
 dependencies = [
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "zerocopy",
  "zerocopy-derive",
 ]
@@ -8485,6 +8626,7 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "api",
  "async-trait",
+ "auth",
  "axum 0.8.4",
  "axum-macros",
  "chrono",
@@ -8511,7 +8653,6 @@ dependencies = [
  "common-workload",
  "dashmap",
  "datatypes",
- "deadpool",
  "deadpool-postgres",
  "derive_builder 0.20.2",
  "either",
@@ -8526,7 +8667,7 @@ dependencies = [
  "once_cell",
  "ordered-float 4.6.0",
  "partition",
- "prometheus 0.14.0",
+ "prometheus",
  "rand 0.9.4",
  "regex",
  "rskafka",
@@ -8534,7 +8675,7 @@ dependencies = [
  "serde_json",
  "servers",
  "snafu 0.8.6",
- "sqlx",
+ "sqlx 0.9.0",
  "store-api",
  "strum 0.27.1",
  "table",
@@ -8599,15 +8740,18 @@ dependencies = [
  "futures-util",
  "fxhash",
  "humantime-serde",
+ "intern-arc",
  "itertools 0.14.0",
  "lazy_static",
+ "log-store",
  "mito-codec",
  "mito2",
  "moka",
  "mur3",
  "object-store",
  "partition",
- "prometheus 0.14.0",
+ "prometheus",
+ "rstest",
  "serde",
  "serde_json",
  "smallvec",
@@ -8688,6 +8832,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datatypes",
+ "fxhash",
  "memcomparable",
  "paste",
  "serde",
@@ -8702,6 +8847,7 @@ dependencies = [
  "api",
  "aquamarine",
  "arrow-schema 59.2.0",
+ "arrow-select 59.2.0",
  "async-channel 1.9.0",
  "async-stream",
  "async-trait",
@@ -8710,6 +8856,7 @@ dependencies = [
  "bytes",
  "chrono",
  "common-base",
+ "common-cache",
  "common-datasource",
  "common-error",
  "common-function",
@@ -8741,6 +8888,7 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "index",
+ "intern-arc",
  "itertools 0.14.0",
  "lazy_static",
  "log-store",
@@ -8750,7 +8898,7 @@ dependencies = [
  "parquet",
  "partition",
  "pin-project",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "puffin",
  "rand 0.9.4",
@@ -8772,6 +8920,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "twox-hash",
  "uuid",
  "winner_tree",
  "zstd",
@@ -8884,7 +9033,7 @@ dependencies = [
  "twox-hash",
  "url",
  "webpki",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -8920,7 +9069,7 @@ dependencies = [
  "quote",
  "syn 2.0.117",
  "termcolor",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8944,13 +9093,13 @@ dependencies = [
  "rustls",
  "serde",
  "socket2 0.6.4",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "twox-hash",
  "url",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -9016,7 +9165,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.6",
  "sha2 0.10.9",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "time",
  "uuid",
 ]
@@ -9045,7 +9194,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.0",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -9242,7 +9391,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9554,19 +9703,21 @@ dependencies = [
  "derive_builder 0.20.2",
  "futures",
  "hdfs-native",
+ "http 1.5.0",
  "humantime-serde",
  "object-store",
  "object_store",
  "object_store_opendal",
  "opendal",
  "opendal-http-transport-reqwest",
- "prometheus 0.14.0",
+ "prometheus",
  "reqwest 0.13.4",
  "serde",
  "snafu 0.8.6",
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "url",
  "uuid",
 ]
 
@@ -9587,7 +9738,7 @@ dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.4",
  "percent-encoding",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -9637,6 +9788,9 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "parking_lot_core 0.9.11",
+]
 
 [[package]]
 name = "once_cell_polyfill"
@@ -9790,7 +9944,7 @@ checksum = "404e766cc2e4e4c9225ce08605ae151f768a05a41a448a235e016b1aea9ff98f"
 dependencies = [
  "opendal-core",
  "opendal-layer-observe-metrics-common",
- "prometheus 0.14.0",
+ "prometheus",
 ]
 
 [[package]]
@@ -9928,7 +10082,7 @@ dependencies = [
  "asyncband",
  "opendal-core",
  "serde",
- "sqlx",
+ "sqlx 0.8.6",
 ]
 
 [[package]]
@@ -10001,7 +10155,7 @@ dependencies = [
  "futures-sink",
  "js-sys",
  "pin-project-lite",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -10031,7 +10185,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prost 0.14.1",
  "reqwest 0.13.4",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tonic 0.14.2",
  "tonic-types",
@@ -10078,7 +10232,7 @@ dependencies = [
  "percent-encoding",
  "portable-atomic",
  "rand 0.9.4",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
 ]
@@ -10090,10 +10244,13 @@ dependencies = [
  "ahash 0.8.12",
  "api",
  "arrow 59.2.0",
+ "arrow-schema 59.2.0",
  "async-stream",
  "async-trait",
  "axum 0.8.4",
+ "backon",
  "bytes",
+ "cache",
  "catalog",
  "chrono",
  "client",
@@ -10110,6 +10267,7 @@ dependencies = [
  "common-meta",
  "common-query",
  "common-recordbatch",
+ "common-relational",
  "common-runtime",
  "common-sql",
  "common-stat",
@@ -10124,18 +10282,21 @@ dependencies = [
  "futures",
  "futures-util",
  "humantime",
+ "humantime-serde",
  "itertools 0.14.0",
  "jsonb",
  "lazy_static",
  "meta-client",
  "meter-core",
  "meter-macros",
+ "mito-codec",
  "moka",
+ "mysql_async",
  "object-store",
  "partition",
  "path-slash",
  "percent-encoding",
- "prometheus 0.14.0",
+ "prometheus",
  "prost-types 0.14.1",
  "query",
  "regex",
@@ -10150,6 +10311,7 @@ dependencies = [
  "substrait 1.4.0-alpha.0",
  "table",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tonic 0.14.2",
  "tracing",
@@ -10488,9 +10650,11 @@ dependencies = [
  "common-error",
  "common-macro",
  "common-meta",
+ "common-time",
  "criterion 0.7.0",
  "datafusion-common",
  "datafusion-expr",
+ "datafusion-optimizer",
  "datafusion-physical-expr",
  "datatypes",
  "moka",
@@ -10577,7 +10741,7 @@ checksum = "500fa4cdeacd98997c5865e3d0d1cb8fe7e9d7d75ecc775e07989a433a9a9a59"
 dependencies = [
  "arrayvec",
  "bitflags 2.12.1",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "zerocopy",
  "zerocopy-derive",
 ]
@@ -10608,6 +10772,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10626,7 +10799,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1db05f56d34358a8b1066f67cbb203ee3e7ed2ba674a6263a1d5ec6db2204323"
 dependencies = [
  "memchr",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "ucd-trie",
 ]
 
@@ -10708,9 +10881,9 @@ dependencies = [
 
 [[package]]
 name = "pgwire"
-version = "0.41.0"
+version = "0.42.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c667f8f4046889d52ed11e17aae954b1816d3df48dd23bdebcf199cef332df93"
+checksum = "69354d96ef951739b5ccc75a99a8a1b09bc164afde265be9656ddab87395b481"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -10732,7 +10905,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "stringprep",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -10892,7 +11065,7 @@ dependencies = [
  "once_cell",
  "operator",
  "ordered-float 4.6.0",
- "prometheus 0.14.0",
+ "prometheus",
  "query",
  "regex",
  "serde",
@@ -10901,6 +11074,8 @@ dependencies = [
  "snafu 0.8.6",
  "sql",
  "table",
+ "temp-env",
+ "tempfile",
  "tokio",
  "urlencoding",
  "vrl",
@@ -10924,9 +11099,19 @@ version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
 dependencies = [
- "der",
- "pkcs8",
- "spki",
+ "der 0.7.10",
+ "pkcs8 0.10.2",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs1"
+version = "0.8.0-rc.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f485dbafe293ea6ccaa7d82bc591651a796eb8a9aec3df040b057b706073dbc3"
+dependencies = [
+ "der 0.8.2",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -10937,11 +11122,11 @@ checksum = "e847e2c91a18bfa887dd028ec33f2fe6f25db77db3619024764914affe8b69a6"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
- "der",
+ "der 0.7.10",
  "pbkdf2",
  "scrypt",
  "sha2 0.10.9",
- "spki",
+ "spki 0.7.3",
 ]
 
 [[package]]
@@ -10950,10 +11135,20 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der",
+ "der 0.7.10",
  "pkcs5",
  "rand_core 0.6.4",
- "spki",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.2",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -11030,6 +11225,7 @@ dependencies = [
  "serde_json",
  "snafu 0.8.6",
  "standalone",
+ "tokio",
 ]
 
 [[package]]
@@ -11056,6 +11252,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a106d1259c23fac8e543272398ae0e3c0b8d33c88ed73d0cc71b0f1d902618"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postcard"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6764c3b5dd454e283a30e6dfe78e9b31096d9e32036b5d1eaac7a6119ccb9a24"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
 ]
 
 [[package]]
@@ -11109,8 +11317,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "pprof"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38a01da47675efa7673b032bf8efd8214f1917d89685e07e395ab125ea42b187"
+source = "git+https://github.com/tikv/pprof-rs?rev=01cff82dbe6fe110a707bf2b38d8ebb1d14a18f8#01cff82dbe6fe110a707bf2b38d8ebb1d14a18f8"
 dependencies = [
  "aligned-vec",
  "backtrace",
@@ -11128,13 +11335,13 @@ dependencies = [
  "prost 0.12.6",
  "prost-build 0.12.6",
  "prost-derive 0.12.6",
- "protobuf 3.7.2",
+ "protobuf",
  "sha2 0.10.9",
  "smallvec",
  "spin 0.10.1",
  "symbolic-demangle",
  "tempfile",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -11310,21 +11517,6 @@ dependencies = [
 
 [[package]]
 name = "prometheus"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d33c28a30771f7f96db69893f78b857f7450d7e0237e9c8fc6427a81bae7ed1"
-dependencies = [
- "cfg-if",
- "fnv",
- "lazy_static",
- "memchr",
- "parking_lot 0.12.4",
- "protobuf 2.28.0",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "prometheus"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ca5326d8d0b950a9acd87e6a3f94745394f62e4dae1b1ee22b2bc0c394af43a"
@@ -11336,8 +11528,8 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.4",
  "procfs",
- "protobuf 3.7.2",
- "thiserror 2.0.17",
+ "protobuf",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -11357,12 +11549,14 @@ name = "promql"
 version = "1.4.0-alpha.0"
 dependencies = [
  "ahash 0.8.12",
+ "api",
  "async-trait",
  "bytemuck",
  "common-error",
  "common-macro",
  "common-query",
  "common-recordbatch",
+ "common-runtime",
  "common-telemetry",
  "criterion 0.7.0",
  "datafusion",
@@ -11372,10 +11566,19 @@ dependencies = [
  "futures",
  "greptime-proto",
  "lazy_static",
- "prometheus 0.14.0",
+ "mito-codec",
+ "postcard",
+ "prometheus",
  "prost 0.14.1",
+ "rand 0.9.4",
+ "regex",
+ "serde",
  "snafu 0.8.6",
+ "stacker",
+ "store-api",
+ "table",
  "tokio",
+ "twox-hash",
 ]
 
 [[package]]
@@ -11477,7 +11680,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6c3320f9abac597dcbc668774ef006702672474aad53c6d596b62e487b40b1"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "once_cell",
@@ -11525,7 +11728,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -11538,7 +11741,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9120690fafc389a67ba3803df527d0ec9cbbc9cc45e4cc20b332996dfb672425"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -11593,15 +11796,6 @@ dependencies = [
 
 [[package]]
 name = "protobuf"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "106dd99e98437432fed6519dedecfade6a06a73bb7b2a1e019fdd2bee5778d94"
-dependencies = [
- "bytes",
-]
-
-[[package]]
-name = "protobuf"
 version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
@@ -11612,31 +11806,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "protobuf-codegen"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "033460afb75cf755fcfc16dfaed20b86468082a2ea24e05ac35ab4a099a017d6"
-dependencies = [
- "protobuf 2.28.0",
-]
-
-[[package]]
 name = "protobuf-support"
 version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
 dependencies = [
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "protoc"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0218039c514f9e14a5060742ecd50427f8ac4f85a6dc58f2ddb806e318c55ee"
-dependencies = [
- "log",
- "which",
 ]
 
 [[package]]
@@ -11704,18 +11879,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95067976aca6421a523e491fce939a3e65249bac4b977adee0ee9771568e8aa3"
 
 [[package]]
-name = "protoc-rust"
-version = "2.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f8a182bb17c485f20bdc4274a8c39000a61024cfe461c799b50fec77267838"
-dependencies = [
- "protobuf 2.28.0",
- "protobuf-codegen",
- "protoc",
- "tempfile",
-]
-
-[[package]]
 name = "psl"
 version = "2.1.123"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11781,6 +11944,7 @@ dependencies = [
  "bitflags 2.12.1",
  "bytes",
  "common-base",
+ "common-cache",
  "common-error",
  "common-macro",
  "common-runtime",
@@ -11791,13 +11955,14 @@ dependencies = [
  "lz4_flex 0.11.6",
  "moka",
  "pin-project",
- "prometheus 0.14.0",
+ "prometheus",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "snafu 0.8.6",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -11833,6 +11998,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bytes",
+ "cache",
  "catalog",
  "chrono",
  "common-base",
@@ -11843,6 +12009,7 @@ dependencies = [
  "common-macro",
  "common-meta",
  "common-plugins",
+ "common-procedure",
  "common-query",
  "common-recordbatch",
  "common-runtime",
@@ -11877,7 +12044,7 @@ dependencies = [
  "partition",
  "paste",
  "pretty_assertions",
- "prometheus 0.14.0",
+ "prometheus",
  "promql",
  "promql-parser",
  "prost 0.14.1",
@@ -11889,6 +12056,7 @@ dependencies = [
  "snafu 0.8.6",
  "sql",
  "sqlparser",
+ "stacker",
  "store-api",
  "substrait 1.4.0-alpha.0",
  "table",
@@ -11940,7 +12108,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2 0.5.10",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "web-time",
@@ -11963,7 +12131,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
@@ -12019,8 +12187,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 [[package]]
 name = "raft-engine"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1213c3a24e3fee8afcc74b2be08c4081adde96f092e0fc1c607abb3e16ae722e"
+source = "git+https://github.com/GreptimeTeam/raft-engine.git?rev=a049cf52bd6597417b60f4f6d9447e3f3839a5b7#a049cf52bd6597417b60f4f6d9447e3f3839a5b7"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -12038,9 +12205,9 @@ dependencies = [
  "num-derive",
  "num-traits",
  "parking_lot 0.12.4",
- "prometheus 0.13.4",
+ "prometheus",
  "prometheus-static-metric",
- "protobuf 2.28.0",
+ "prost 0.14.1",
  "rayon",
  "scopeguard",
  "serde",
@@ -12180,6 +12347,19 @@ checksum = "1465873a3dfdaa8ae7cb14b4383657caab0b3e8a0aa9ae8e04b044854c8dfce2"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
 ]
 
 [[package]]
@@ -12335,6 +12515,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "relational-engine"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "api",
+ "async-stream",
+ "async-trait",
+ "common-catalog",
+ "common-decimal",
+ "common-error",
+ "common-macro",
+ "common-recordbatch",
+ "common-relational",
+ "common-telemetry",
+ "common-test-util",
+ "common-time",
+ "datatypes",
+ "mysql_async",
+ "object-store",
+ "serde",
+ "serde_json",
+ "snafu 0.8.6",
+ "store-api",
+ "table",
+ "tokio",
+]
+
+[[package]]
 name = "relative-path"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12432,7 +12639,7 @@ dependencies = [
  "pem",
  "percent-encoding",
  "reqsign-core",
- "rsa",
+ "rsa 0.9.10",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -12455,7 +12662,7 @@ dependencies = [
  "log",
  "mea",
  "percent-encoding",
- "rsa",
+ "rsa 0.9.10",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -12486,7 +12693,7 @@ dependencies = [
  "percent-encoding",
  "reqsign-aws-v4",
  "reqsign-core",
- "rsa",
+ "rsa 0.9.10",
  "serde",
  "serde_json",
  "tokio",
@@ -12532,7 +12739,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -12546,6 +12753,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2 0.4.11",
  "http 1.5.0",
  "http-body 1.0.1",
  "http-body-util",
@@ -12608,7 +12816,7 @@ dependencies = [
  "reqwest 0.12.24",
  "reqwest-middleware",
  "retry-policies",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "wasmtimer",
 ]
@@ -12727,13 +12935,31 @@ dependencies = [
  "num-bigint-dig",
  "num-integer",
  "num-traits",
- "pkcs1",
- "pkcs8",
+ "pkcs1 0.7.5",
+ "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sha2 0.10.9",
- "signature",
- "spki",
+ "signature 2.2.0",
+ "spki 0.7.3",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rsa"
+version = "0.10.0-rc.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
+dependencies = [
+ "const-oid 0.10.2",
+ "crypto-bigint",
+ "crypto-primes",
+ "digest 0.11.3",
+ "pkcs1 0.8.0-rc.5",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.0",
+ "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -12753,7 +12979,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "stringprep",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -12773,7 +12999,7 @@ dependencies = [
  "rsasl",
  "rustls",
  "snap",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -12974,9 +13200,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.28"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7160e3e10bf4535308537f3c4e1641468cd0e485175d6163087c0393c7d46643"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -13050,7 +13276,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13061,9 +13287,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -13250,7 +13476,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -13504,6 +13730,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serdect"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
+dependencies = [
+ "base16ct",
+ "serde",
+]
+
+[[package]]
 name = "servers"
 version = "1.4.0-alpha.0"
 dependencies = [
@@ -13575,6 +13811,7 @@ dependencies = [
  "local-ip-address",
  "log-query",
  "loki-proto",
+ "lz4_flex 0.14.0",
  "meter-core",
  "meter-macros",
  "metric-engine",
@@ -13582,7 +13819,6 @@ dependencies = [
  "moka",
  "mysql_async",
  "mysql_common 0.38.2",
- "notify",
  "object-pool",
  "once_cell",
  "opensrv-mysql",
@@ -13598,12 +13834,13 @@ dependencies = [
  "pipeline",
  "postgres-types",
  "pprof",
- "prometheus 0.14.0",
+ "prometheus",
  "promql-parser",
  "prost 0.14.1",
  "query",
  "quoted-string",
  "rand 0.9.4",
+ "rcgen",
  "regex",
  "reqwest 0.13.4",
  "rust-embed",
@@ -13635,6 +13872,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-util",
+ "toml 0.8.23",
  "tonic 0.14.2",
  "tonic-reflection",
  "tonic-web",
@@ -13664,11 +13902,13 @@ dependencies = [
  "common-telemetry",
  "common-time",
  "datafusion-common",
+ "datafusion-execution",
  "derive_builder 0.20.2",
  "derive_more",
  "prost 0.14.1",
  "snafu 0.8.6",
  "sql",
+ "tokio",
  "uuid",
 ]
 
@@ -13778,6 +14018,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest 0.11.3",
+ "rand_core 0.10.0",
+]
+
+[[package]]
 name = "simba"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13798,13 +14048,11 @@ checksum = "d66dc143e6b11c1eddc06d5c423cfc97062865baf299914ab64caa38182078fe"
 
 [[package]]
 name = "simd-json"
-version = "0.15.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c962f626b54771990066e5435ec8331d1462576cd2d1e62f24076ae014f92112"
+checksum = "e8f2e4d523646f7da6dde3983bd18ede0babc21c258ab708b3dd93ea0259719d"
 dependencies = [
- "getrandom 0.3.4",
  "halfbrown",
- "ref-cast",
  "serde",
  "serde_json",
  "simdutf8",
@@ -13953,7 +14201,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14005,7 +14253,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der 0.8.2",
 ]
 
 [[package]]
@@ -14014,7 +14272,6 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "api",
  "arrow-buffer 59.2.0",
- "arrow-schema 59.2.0",
  "chrono",
  "common-base",
  "common-catalog",
@@ -14132,11 +14389,24 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fefb893899429669dcdd979aff487bd78f4064e5e7907e4269081e0ef7d97dc"
 dependencies = [
- "sqlx-core",
- "sqlx-macros",
- "sqlx-mysql",
- "sqlx-postgres",
- "sqlx-sqlite",
+ "sqlx-core 0.8.6",
+ "sqlx-macros 0.8.6",
+ "sqlx-mysql 0.8.6",
+ "sqlx-postgres 0.8.6",
+ "sqlx-sqlite 0.8.6",
+]
+
+[[package]]
+name = "sqlx"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "378620ccc25c62c89d8be1c819e76a88d59bdcc3304733330788948e619bfd71"
+dependencies = [
+ "sqlx-core 0.9.0",
+ "sqlx-macros 0.9.0",
+ "sqlx-mysql 0.9.0",
+ "sqlx-postgres 0.9.0",
+ "sqlx-sqlite 0.9.0",
 ]
 
 [[package]]
@@ -14147,7 +14417,6 @@ checksum = "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "chrono",
  "crc",
  "crossbeam-queue",
  "either",
@@ -14157,11 +14426,48 @@ dependencies = [
  "futures-io",
  "futures-util",
  "hashbrown 0.15.4",
- "hashlink",
+ "hashlink 0.10.0",
  "indexmap 2.14.2",
  "log",
  "memchr",
  "once_cell",
+ "percent-encoding",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "sqlx-core"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "cfg-if",
+ "chrono",
+ "crc",
+ "crossbeam-queue",
+ "either",
+ "event-listener 5.4.0",
+ "futures-core",
+ "futures-intrusive",
+ "futures-io",
+ "futures-util",
+ "hashbrown 0.16.1",
+ "hashlink 0.11.1",
+ "indexmap 2.14.2",
+ "log",
+ "memchr",
  "percent-encoding",
  "rust_decimal",
  "rustls",
@@ -14169,12 +14475,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tracing",
  "url",
- "webpki-roots 0.26.11",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -14185,8 +14491,21 @@ checksum = "a2d452988ccaacfbf5e0bdbc348fb91d7c8af5bee192173ac3636b5fb6e6715d"
 dependencies = [
  "proc-macro2",
  "quote",
- "sqlx-core",
- "sqlx-macros-core",
+ "sqlx-core 0.8.6",
+ "sqlx-macros-core 0.8.6",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "sqlx-macros"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd2b84f2bc39a5705ef27ec785a11c934a41bbd4a24941e257927cddc26b60bf"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sqlx-core 0.9.0",
+ "sqlx-macros-core 0.9.0",
  "syn 2.0.117",
 ]
 
@@ -14206,11 +14525,37 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sqlx-core",
- "sqlx-mysql",
- "sqlx-postgres",
- "sqlx-sqlite",
+ "sqlx-core 0.8.6",
+ "sqlx-mysql 0.8.6",
+ "sqlx-postgres 0.8.6",
+ "sqlx-sqlite 0.8.6",
  "syn 2.0.117",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "sqlx-macros-core"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb8d96de5fdc85a5c4ec813432b523ec637e80ba98f046555f75f7908ddac7c3"
+dependencies = [
+ "cfg-if",
+ "dotenvy",
+ "either",
+ "heck 0.5.0",
+ "hex",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx-core 0.9.0",
+ "sqlx-mysql 0.9.0",
+ "sqlx-postgres 0.9.0",
+ "sqlx-sqlite 0.9.0",
+ "syn 2.0.117",
+ "thiserror 2.0.21",
  "tokio",
  "url",
 ]
@@ -14226,7 +14571,6 @@ dependencies = [
  "bitflags 2.12.1",
  "byteorder",
  "bytes",
- "chrono",
  "crc",
  "digest 0.10.7",
  "dotenvy",
@@ -14237,7 +14581,7 @@ dependencies = [
  "futures-util",
  "generic-array",
  "hex",
- "hkdf",
+ "hkdf 0.12.4",
  "hmac 0.12.1",
  "itoa",
  "log",
@@ -14246,17 +14590,46 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "rand 0.8.5",
- "rsa",
- "rust_decimal",
+ "rsa 0.9.10",
  "serde",
  "sha1 0.10.6",
  "sha2 0.10.9",
  "smallvec",
- "sqlx-core",
+ "sqlx-core 0.8.6",
  "stringprep",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tracing",
  "whoami 1.6.0",
+]
+
+[[package]]
+name = "sqlx-mysql"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90b8020fe17c5f2c245bfa2505d7ef59c5604839527c740266ad2214acebea27"
+dependencies = [
+ "bitflags 2.12.1",
+ "byteorder",
+ "bytes",
+ "chrono",
+ "crc",
+ "digest 0.11.3",
+ "dotenvy",
+ "either",
+ "futures-core",
+ "futures-util",
+ "generic-array",
+ "log",
+ "percent-encoding",
+ "rand 0.10.1",
+ "rsa 0.10.0-rc.19",
+ "rust_decimal",
+ "serde",
+ "sha1 0.11.0",
+ "sha2 0.11.0",
+ "sqlx-core 0.9.0",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -14269,15 +14642,14 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.12.1",
  "byteorder",
- "chrono",
  "crc",
  "dotenvy",
- "etcetera",
+ "etcetera 0.8.0",
  "futures-channel",
  "futures-core",
  "futures-util",
  "hex",
- "hkdf",
+ "hkdf 0.12.4",
  "hmac 0.12.1",
  "home",
  "itoa",
@@ -14286,16 +14658,52 @@ dependencies = [
  "memchr",
  "once_cell",
  "rand 0.8.5",
- "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
- "sqlx-core",
+ "sqlx-core 0.8.6",
  "stringprep",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tracing",
  "whoami 1.6.0",
+]
+
+[[package]]
+name = "sqlx-postgres"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a2bdd6e83f6b3ea525ca9fee568030508b58355a43d0b2c1674d5f79dcd65e"
+dependencies = [
+ "atoi",
+ "base64 0.22.1",
+ "bitflags 2.12.1",
+ "byteorder",
+ "chrono",
+ "crc",
+ "dotenvy",
+ "etcetera 0.11.0",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "hex",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "itoa",
+ "log",
+ "md-5 0.11.0",
+ "memchr",
+ "rand 0.10.1",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "smallvec",
+ "sqlx-core 0.9.0",
+ "stringprep",
+ "thiserror 2.0.21",
+ "tracing",
+ "whoami 2.1.3",
 ]
 
 [[package]]
@@ -14305,8 +14713,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2d12fe70b2c1b4401038055f90f151b78208de1f9f89a7dbfd41587a10c3eea"
 dependencies = [
  "atoi",
- "chrono",
- "flume",
+ "flume 0.11.1",
  "futures-channel",
  "futures-core",
  "futures-executor",
@@ -14317,8 +14724,33 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_urlencoded",
- "sqlx-core",
- "thiserror 2.0.17",
+ "sqlx-core 0.8.6",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "sqlx-sqlite"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488e99c397a62007e4229aec669a179816339afc6d2620ca6fa420dbee2e982c"
+dependencies = [
+ "atoi",
+ "chrono",
+ "flume 0.12.0",
+ "form_urlencoded",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-intrusive",
+ "futures-util",
+ "libsqlite3-sys",
+ "log",
+ "percent-encoding",
+ "serde",
+ "sqlx-core 0.9.0",
+ "thiserror 2.0.21",
  "tracing",
  "url",
 ]
@@ -14339,7 +14771,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14348,6 +14780,7 @@ version = "1.4.0-alpha.0"
 dependencies = [
  "api",
  "async-trait",
+ "auth",
  "catalog",
  "client",
  "common-base",
@@ -14371,6 +14804,7 @@ dependencies = [
  "flow",
  "frontend",
  "hostname 0.4.1",
+ "humantime-serde",
  "log-store",
  "mito2",
  "pipeline",
@@ -14411,6 +14845,7 @@ dependencies = [
  "common-time",
  "common-wal",
  "datafusion-common",
+ "datafusion-execution",
  "datafusion-expr",
  "datafusion-physical-plan",
  "datatypes",
@@ -14420,7 +14855,7 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "num_enum 0.7.4",
- "prometheus 0.14.0",
+ "prometheus",
  "prost 0.14.1",
  "serde",
  "serde_json",
@@ -14600,6 +15035,7 @@ dependencies = [
  "promql",
  "prost 0.14.1",
  "snafu 0.8.6",
+ "tokio",
 ]
 
 [[package]]
@@ -14735,7 +15171,6 @@ dependencies = [
  "common-macro",
  "common-query",
  "common-recordbatch",
- "common-sql",
  "common-telemetry",
  "common-test-util",
  "common-time",
@@ -14757,6 +15192,7 @@ dependencies = [
  "snafu 0.8.6",
  "store-api",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -14780,7 +15216,7 @@ dependencies = [
  "census",
  "crc32fast",
  "crossbeam-channel",
- "datasketches",
+ "datasketches 0.2.0",
  "downcast-rs",
  "fastdivide",
  "fnv",
@@ -14811,7 +15247,7 @@ dependencies = [
  "tantivy-stacker",
  "tantivy-tokenizer-api",
  "tempfile",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "time",
  "typetag",
  "uuid",
@@ -14961,7 +15397,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.0.7",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15041,7 +15477,7 @@ dependencies = [
  "snafu 0.8.6",
  "sql",
  "sqlparser",
- "sqlx",
+ "sqlx 0.9.0",
  "store-api",
  "strum 0.27.1",
  "tinytemplate",
@@ -15058,6 +15494,7 @@ dependencies = [
  "auth",
  "axum 0.8.4",
  "base64 0.22.1",
+ "bytes",
  "cache",
  "catalog",
  "chrono",
@@ -15111,9 +15548,11 @@ dependencies = [
  "opentelemetry-proto",
  "operator",
  "otel-arrow-rust",
+ "partition",
  "paste",
  "pipeline",
  "plugins",
+ "promql",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",
@@ -15126,7 +15565,7 @@ dependencies = [
  "session",
  "similar-asserts",
  "sql",
- "sqlx",
+ "sqlx 0.9.0",
  "standalone",
  "store-api",
  "substrait 1.4.0-alpha.0",
@@ -15158,11 +15597,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.17"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f63587ca0f12b72a0600bcba1d40081f830876000bb46dd2337a3051618f4fc8"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.17",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -15178,13 +15617,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.17"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ff15c8ecd7de3849db632e14d18d2571fa09dfc5ed93479bc4485c7a517c913"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.5",
 ]
 
 [[package]]
@@ -15375,9 +15814,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-metrics"
-version = "0.3.1"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eace09241d62c98b7eeb1107d4c5c64ca3bd7da92e8c218c153ab3a78f9be112"
+checksum = "0e0410015c6db7b67b9c9ab2a3af4d74a942d637ff248d0d055073750deac6f9"
 dependencies = [
  "futures-util",
  "pin-project-lite",
@@ -15387,13 +15826,13 @@ dependencies = [
 
 [[package]]
 name = "tokio-metrics-collector"
-version = "0.2.3"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8092b7a97ed5dac2f44892db190eca8f476ede0fa585bc87664de4151cd0b64"
+checksum = "f360c6fa7fd188e65904979ea07f1f44c57f0759ab18ecca88551c26acdf4cd6"
 dependencies = [
  "lazy_static",
  "parking_lot 0.12.4",
- "prometheus 0.13.4",
+ "prometheus",
  "tokio",
  "tokio-metrics",
 ]
@@ -15483,6 +15922,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "slab",
  "tokio",
@@ -15815,7 +16255,7 @@ checksum = "050686193eb999b4bb3bc2acfa891a13da00f79734704c4b8b4ef1a10b368a3c"
 dependencies = [
  "crossbeam-channel",
  "symlink",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "time",
  "tracing-subscriber",
 ]
@@ -15985,7 +16425,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.117",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "unicode-ident",
 ]
 
@@ -16029,7 +16469,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f0495d3e02c0e9b074e5631de7af419b9f4fdbfec4b1ca1b3180c8b3a926cb5"
 dependencies = [
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "vu128",
 ]
 
@@ -16141,9 +16581,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.7"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08bc136a29a3d1758e07a9cca267be308aeebf5cfd5a10f3f67ab2097683ef5b"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -16212,9 +16652,9 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "value-trait"
-version = "0.11.0"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0508fce11ad19e0aab49ce20b6bec7f8f82902ded31df1c9fc61b90f0eb396b8"
+checksum = "545a3d7089f11f1741d12963c057adf9443fc24325110a6a6daf582e825fd51b"
 dependencies = [
  "float-cmp",
  "halfbrown",
@@ -16357,7 +16797,7 @@ dependencies = [
  "strum_macros 0.26.4",
  "syslog_loose",
  "termcolor",
- "thiserror 2.0.17",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "ua-parser",
@@ -16650,28 +17090,16 @@ version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
 dependencies = [
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.9"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "which"
-version = "4.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87ba24419a2078cd2b0f2ede2691b6c66d8e47836da3b6db8265ebad47afbfc7"
-dependencies = [
- "either",
- "home",
- "once_cell",
- "rustix 0.38.44",
 ]
 
 [[package]]
@@ -16729,7 +17157,7 @@ version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf221c93e13a30d793f7645a0e7762c55d169dbb0a49671918a2319d289b10bb"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -17314,8 +17742,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
 dependencies = [
  "const-oid 0.9.6",
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
  "tls_codec",
 ]
 
@@ -17328,13 +17756,13 @@ dependencies = [
  "bcder",
  "bytes",
  "chrono",
- "der",
+ "der 0.7.10",
  "hex",
  "pem",
  "ring",
- "signature",
- "spki",
- "thiserror 2.0.17",
+ "signature 2.2.0",
+ "spki 0.7.3",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
@@ -17368,6 +17796,15 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

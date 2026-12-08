@@ -15,13 +15,11 @@
 use std::any::Any;
 use std::net::SocketAddr;
 use std::string::FromUtf8Error;
-use std::sync::Arc;
 
 use axum::http::StatusCode as HttpStatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http};
 use base64::DecodeError;
-use common_base::readable_size::ReadableSize;
 use common_error::define_into_tonic_status;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
@@ -94,12 +92,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: common_recordbatch::error::Error,
-    },
-
-    #[snafu(display("Failed to start HTTP server"))]
-    StartHttp {
-        #[snafu(source)]
-        error: hyper::Error,
     },
 
     #[snafu(display("Failed to start gRPC server"))]
@@ -188,18 +180,6 @@ pub enum Error {
     #[snafu(display("Invalid OTLP metric input: {}", reason))]
     InvalidOtlpMetricInput { reason: String },
 
-    #[snafu(display(
-        "Too many concurrent large requests, limit: {}, request size: {}",
-        ReadableSize(*limit as u64),
-        ReadableSize(*request_size as u64)
-    ))]
-    TooManyConcurrentRequests {
-        limit: usize,
-        request_size: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Unsupported operation: {}", operation))]
     UnsupportedOperation { operation: String },
 
@@ -278,14 +258,6 @@ pub enum Error {
         "Unsupported content type 'application/json'. OTLP endpoint only supports 'application/x-protobuf'. Please configure your OTLP exporter to use protobuf encoding."
     ))]
     UnsupportedJsonContentType {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "OTLP metric input have incompatible existing tables, please refer to docs for details"
-    ))]
-    OtlpMetricModeIncompatible {
         #[snafu(implicit)]
         location: Location,
     },
@@ -409,14 +381,6 @@ pub enum Error {
     InvalidBase64Value {
         #[snafu(source)]
         error: DecodeError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Invalid utf-8 value"))]
-    InvalidUtf8Value {
-        #[snafu(source)]
-        error: FromUtf8Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -621,21 +585,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid table name"))]
-    InvalidTableName {
-        #[snafu(source)]
-        error: tonic::metadata::errors::ToStrError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to initialize a watcher for file {}", path))]
-    FileWatch {
-        path: String,
-        #[snafu(source)]
-        error: notify::Error,
-    },
-
     #[snafu(display("Timestamp overflow: {}", error))]
     TimestampOverflow {
         error: String,
@@ -743,9 +692,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("Failed to submit batch: {}", source))]
-    SubmitBatch { source: Arc<Error> },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -758,17 +704,14 @@ impl ErrorExt for Error {
             | BatcherChannelClosed
             | InternalIo { .. }
             | TokioIo { .. }
-            | StartHttp { .. }
             | StartGrpc { .. }
             | TcpBind { .. }
             | BuildHttpResponse { .. }
-            | Arrow { .. }
-            | FileWatch { .. } => StatusCode::Internal,
+            | Arrow { .. } => StatusCode::Internal,
 
             AddressBind { .. }
             | AlreadyStarted { .. }
-            | InvalidPromRemoteReadQueryResult { .. }
-            | OtlpMetricModeIncompatible { .. } => StatusCode::IllegalState,
+            | InvalidPromRemoteReadQueryResult { .. } => StatusCode::IllegalState,
 
             UnsupportedDataType { .. } | UnsupportedOperation { .. } => StatusCode::Unsupported,
 
@@ -817,7 +760,6 @@ impl ErrorExt for Error {
             | UnsupportedContentType { .. }
             | TimestampOverflow { .. }
             | UnsupportedJsonDataTypeForTag { .. }
-            | InvalidTableName { .. }
             | PrepareStatementNotFound { .. }
             | FailedToParseQuery { .. }
             | InvalidElasticsearchInput { .. }
@@ -845,9 +787,7 @@ impl ErrorExt for Error {
             #[cfg(feature = "mem-prof")]
             DumpProfileData { source, .. } => source.status_code(),
 
-            InvalidUtf8Value { .. } | InvalidHeaderValue { .. } => StatusCode::InvalidArguments,
-
-            TooManyConcurrentRequests { .. } => StatusCode::RuntimeResourcesExhausted,
+            InvalidHeaderValue { .. } => StatusCode::InvalidArguments,
 
             ParsePromQL { source, .. } => source.status_code(),
             Other { source, .. } => source.status_code(),
@@ -885,7 +825,6 @@ impl ErrorExt for Error {
             Partition { source, .. } => source.status_code(),
             MetricEngine { source, .. } => source.status_code(),
             Operator { source, .. } => source.status_code(),
-            SubmitBatch { source, .. } => source.status_code(),
         }
     }
 
@@ -920,12 +859,11 @@ impl ErrorExt for Error {
             Partition { source, .. } => source.retry_hint(),
             MetricEngine { source, .. } => source.retry_hint(),
             Operator { source, .. } => source.retry_hint(),
-            SubmitBatch { source, .. } => source.retry_hint(),
 
             MemoryLimitExceeded { source, .. } => source.retry_hint(),
             CollectRecordbatch { source, .. } => source.retry_hint(),
 
-            TooManyConcurrentRequests { .. } | WriteRejected { .. } => RetryHint::Retryable,
+            WriteRejected { .. } => RetryHint::Retryable,
 
             _ => RetryHint::NonRetryable,
         }
@@ -1014,6 +952,7 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         StatusCode::Internal
         | StatusCode::Unexpected
         | StatusCode::IllegalState
+        | StatusCode::PartialFailure
         | StatusCode::Unknown
         | StatusCode::RuntimeResourcesExhausted
         | StatusCode::EngineExecuteQuery => HttpStatusCode::INTERNAL_SERVER_ERROR,
@@ -1022,8 +961,9 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
 
 #[cfg(test)]
 mod tests {
-    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
     use common_error::ext::PlainError;
+    use common_error::mock::MockError;
+    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
     use super::*;
 
@@ -1051,5 +991,42 @@ mod tests {
                 .unwrap(),
             (StatusCode::RequestOutdated as u32).to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn test_storage_write_retry_hints_reach_tonic_status() {
+        for hint in [
+            RetryHint::NonRetryable,
+            RetryHint::Retryable,
+            RetryHint::RetryAfterRouteRefresh,
+        ] {
+            let source =
+                BoxedError::new(MockError::new(StatusCode::RequestOutdated).with_retry_hint(hint));
+            let completion = common_query::WriteCompletion::new(std::future::ready(Err(source)));
+            let error = Error::ExecuteGrpcQuery {
+                source: completion.wait().await.unwrap_err(),
+                location: Location::default(),
+            };
+            let status: tonic::Status = error.into();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                (StatusCode::RequestOutdated as u32).to_string()
+            );
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                hint.as_str()
+            );
+        }
     }
 }

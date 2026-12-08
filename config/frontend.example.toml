@@ -2,7 +2,7 @@
 ## @toml2docs:none-default
 default_timezone = "UTC"
 
-## The default column prefix for auto-created time index, value, and native histogram columns.
+## The default column prefix for auto-created time index, value, native histogram, and exemplar-label columns.
 ## Legacy OTLP summary columns keep their historical `greptime_` prefix.
 ## @toml2docs:none-default
 default_column_prefix = "greptime"
@@ -11,9 +11,12 @@ default_column_prefix = "greptime"
 ## When `false`, a missing table is never auto-created even if the request sets the `auto_create_table` hint to `true`. Default: `true`.
 #+ auto_create_table = true
 
-## Enables experimental Parquet COPY DATABASE using shared Metric physical scans.
-## Resume requires the previous export and storage writes to have ended; HTTP timeout is not confirmation.
-#+ experimental_metric_export = false
+## Time index unit for physical metric tables created by auto table creation
+## (Prometheus remote write, OTLP metrics, and other metric-engine ingestion).
+## New logical tables created under such a physical table inherit its unit.
+## Options: "Second", "Millisecond" (default), "Microsecond", "Nanosecond".
+## @toml2docs:none-default
+#+ auto_create_physical_table_timestamp_unit = "Millisecond"
 
 ## The user provider for authentication.
 ## Examples: "static_user_provider:file:/path/to/users", "static_user_provider:cmd:greptime_user=greptime_pwd"
@@ -31,13 +34,17 @@ default_column_prefix = "greptime"
 ## @toml2docs:none-default
 #+ user_provider = "static_user_provider:file:/path/to/users"
 
-## Maximum total memory for all concurrent write request bodies and messages (HTTP, gRPC, Flight).
+## Shared quota for concurrent write request bodies and messages (HTTP, gRPC, Flight)
+## plus retained decoder memory and estimated PB-to-Arrow conversion memory for ordinary-table batching.
+## A batch must fit together with its request's existing reservations; only additional memory is acquired.
 ## Set to 0 to disable the limit. Default: "0" (unlimited)
 ## @toml2docs:none-default="0"
 #+ max_in_flight_write_bytes = "1GB"
 
 ## Policy when write bytes quota is exhausted.
 ## Options: "wait" (default, 10s timeout), "wait(<duration>)" (e.g., "wait(30s)"), "fail"
+## Table-batch conversion never waits for additional memory. Under a wait policy,
+## temporary contention returns a retryable error; requests that cannot fit are rejected.
 #+ write_bytes_exhausted_policy = "wait"
 
 ## The runtime options.
@@ -82,6 +89,23 @@ enable_api_server = false
 ## The address to bind the dedicated HTTP API server, in the same form as `addr`.
 ## Defaults to `127.0.0.1:4006`.
 api_server_addr = "127.0.0.1:4006"
+
+## HTTP server TLS options, using the same mode semantics as gRPC.
+## Both http.addr and the optional http.api_server_addr use these settings.
+## Use HTTPS for /health and /metrics on the main listener when TLS is required.
+## The --tls-* CLI flags do not configure HTTP TLS.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
 
 ## The gRPC server options.
 [grpc]
@@ -173,8 +197,6 @@ watch = false
 enable = true
 ## The addr to bind the MySQL server.
 addr = "127.0.0.1:4002"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
@@ -209,11 +231,14 @@ watch = false
 enable = true
 ## The addr to bind the PostgresSQL server.
 addr = "127.0.0.1:4003"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
+## Maximum size of a table-less `COPY ... FROM STDIN` payload: the influxdb line protocol, OTLP and Prometheus Remote Write formats, which buffer the whole payload until the copy completes, like an HTTP request body.
+## Table-bound formats (csv, jsonl, arrow) stream and are not bound by it.
+## The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.
+## Set to 0 to disable the limit; nonzero sizes must be at least one byte.
+max_copy_in_payload = "64MB"
 
 ## PostgresSQL server TLS options, see `mysql.tls` section.
 [postgres.tls]
@@ -278,8 +303,8 @@ max_inflight_requests = 3000
 ## Maximum number of queued table Flow notifications.
 flow_notification_queue_capacity = 1024
 
-## Metric-engine logical-table batching for Prom remote write and non-legacy OTLP metrics.
-## Requires prom_store.with_metric_engine. Logs, traces and legacy metrics are not eligible.
+## Metric-engine logical-table batching for Prom remote write and OTLP metrics.
+## Requires prom_store.with_metric_engine. Logs and traces are not eligible.
 ## Enable independently with protocols and a nonzero flush interval.
 ## Omitted fields use independent defaults, not parent settings.
 ## Empty protocols or a zero interval disables logical batching without fallback.
@@ -331,7 +356,7 @@ with_metric_engine = true
 ## Available options:
 ## - strict: deny invalid UTF-8 strings (default).
 ## - lossy: allow invalid UTF-8 strings, replace invalid characters with REPLACEMENT_CHARACTER(U+FFFD).
-## - unchecked: do not valid strings.
+## - unchecked: same as `lossy`. Kept for compatibility.
 prom_validation_mode = "strict"
 
 
@@ -363,6 +388,16 @@ metadata_cache_tti = "5m"
 
 ## The query engine options.
 [query]
+
+## Enable experimental native PromQL execution for compatible standalone queries.
+## Requires in-process region transport. This is the engine-wide default: a
+## session SET query.experimental_native_promql = true or a per-request
+## query.experimental_native_promql option overrides it, in that order.
+## Default: false
+#+ experimental_native_promql = false
+## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
+experimental_enable_factorized_join_agg = false
+
 ## Parallelism of the query engine.
 ## Default to 0, which means the number of CPU cores.
 parallelism = 0
@@ -374,7 +409,8 @@ allow_query_fallback = false
 ## Supports absolute size (e.g., "4GB", "8GB") or percentage of system memory (e.g., "30%").
 ## Setting it to 0 disables the limit. Defaults to 0 (unlimited); this example sets it to `50%`.
 ## When this limit is reached, queries will fail with ResourceExhausted error.
-## NOTE: This does NOT limit memory used by table scans (only applies to datanodes).
+## This pool applies to operators on this frontend. Datanodes use their own query
+## pools for local operators and internal series merges during table scans.
 ## @toml2docs:none-default="0"
 memory_pool_size = "50%"
 
@@ -401,6 +437,35 @@ memory_pool_size = "50%"
 ## Ignored unless mode is "custom".
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
+
+## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
+## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
+## external table scans. Unset or empty means no restriction.
+## Entries: `host`, `host:port`, `*.domain` (subdomains only), `*.domain:port`, or `[::1]:9000`.
+## An entry without a port matches any port.
+## Every request is checked, including credential requests, and redirects aren't followed.
+## GCS service account keys also need `oauth2.googleapis.com`; OSS needs `*.oss-<region>.aliyuncs.com`.
+## Credentials from instance metadata are unavailable while the list is set.
+## Don't list metadata services, such as `169.254.169.254`, or internal services: request paths
+## aren't restricted.
+## @toml2docs:none-default
+#+ remote_allowed_hosts = ["minio.internal:9000"]
+## Whether object storage in SQL statements may use the server's own credentials (environment
+## variables, credential files, or instance metadata) when no credentials are given. When false,
+## statements must provide credentials or use OSS `allow_anonymous`.
+allow_server_credentials = true
+
+## Retry retryable distributed write failures.
+## Backoff grows exponentially, with jitter to spread concurrent retries.
+[write_retry]
+## Maximum retries after the initial write attempt. Set to 0 to disable retries.
+max_retries = 3
+## Initial backoff before jitter is applied. Must be positive.
+initial_backoff = "1500ms"
+## Maximum backoff before jitter is applied. Must be at least initial_backoff.
+max_backoff = "10s"
+## Backoff multiplier. Must be finite and at least 1.
+backoff_multiplier = 2.0
 
 ## Datanode options.
 [datanode]
@@ -444,6 +509,8 @@ max_log_files = 720
 
 ## The maximum total size of managed log files in `dir`.
 ## Old closed log files are removed before writing when necessary. Active files may exceed it. Set to `0B` to disable.
+## Requires symbolic links in the log directory; initialization fails if they cannot be created.
+## On Windows, enable Developer Mode or leave this at `0B`.
 max_log_dir_size = "0B"
 
 ## Whether to enable per-region metrics.
@@ -473,7 +540,9 @@ enable = true
 
 ## The record type of slow queries. It can be `system_table` or `log`.
 ## If `system_table` is selected, the slow queries will be recorded in a system table `greptime_private.slow_queries`.
-## If `log` is selected, the slow queries will be logged in a log file `greptimedb-slow-queries.*`.
+## If `log` is selected, slow queries are logged to stdout when `logging.append_stdout` is enabled,
+## and to `greptimedb-slow-queries.*` when `logging.enable_file_logging` is enabled and `logging.dir` is nonempty.
+## Slow query logging is independent of `logging.level` and uses `logging.log_format` and the logging retention settings.
 record_type = "system_table"
 
 ## The threshold of slow query. It can be human readable time string, for example: `10s`, `100ms`, `1s`.
@@ -504,6 +573,16 @@ enable_heap_profiling = true
 ## Time to live of the frontend-local pipeline cache. A pipeline created or deleted on
 ## another frontend takes effect on this one after at most this duration.
 cache_ttl = "10s"
+## Allow VRL to access the server environment, filesystem, hostname, local timezone,
+## network, and logs. Default is false. Enable only for trusted pipeline authors.
+## Applies to pipeline creation, execution, and dry-runs. Requires a restart.
+allow_vrl_host_access = false
+## Default for the HTTP log ingestion and pipeline dry-run `ignore_errors` parameter.
+## Explicit request values override this setting. Malformed input may be discarded,
+## and invalid custom timestamps in identity ingestion fall back to server time.
+## Pipeline execution errors are controlled separately by `skip_error`.
+## Default is false. Requires a restart.
+ignore_errors = false
 
 ## Configuration options for the event recorder.
 [event_recorder]
@@ -514,3 +593,26 @@ ttl = "90d"
 ## Set to an empty array to disable event recording.
 ## @toml2docs:none-default="All"
 #+ event_types = ["admin_function"]
+
+## The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
+[promql_rollup_cache]
+## Whether range queries may be served from the cache.
+enable = false
+## The total memory budget for cached chunks and their annotations.
+## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
+## Uses 32MiB if memory detection is unavailable.
+## @toml2docs:none-default="Auto"
+#+ max_bytes = "256MiB"
+## The target chunk duration. It is global while the step belongs to the query, so planning
+## aligns it down to a whole number of the query's steps, floored at 20 steps: any step is
+## cacheable, the chunk of one step is one fixed length, and a coarse step is never cut into
+## one-point chunks.
+chunk = "5m"
+## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
+## Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends.
+tail = "5m"
+## How long a cached chunk is served, counted from the read that produced it. Nothing probes
+## the source, so this age is the cache's whole freshness rule: a write reaches a served chunk
+## within it, and a late write can stay invisible for that long.
+## Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be.
+ttl = "30m"

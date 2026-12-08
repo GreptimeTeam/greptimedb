@@ -254,6 +254,20 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("invalid label name {:?}", label_name))]
+    InvalidLabelName {
+        label_name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Native PromQL route declined this expression: {}", reason))]
+    NativeDeclined {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -281,7 +295,8 @@ impl ErrorExt for Error {
             | SystemTimeOutOfRange { .. }
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
-            | InvalidDestinationLabelName { .. } => StatusCode::InvalidArguments,
+            | InvalidDestinationLabelName { .. }
+            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 
@@ -294,6 +309,7 @@ impl ErrorExt for Error {
             MultipleMetricMatchers { .. } | NoMetricMatcher { .. } => StatusCode::InvalidSyntax,
 
             MultiFieldsNotSupported { .. } => StatusCode::Unsupported,
+            NativeDeclined { .. } => StatusCode::Unsupported,
             Catalog { source, .. } => source.status_code(),
         }
     }

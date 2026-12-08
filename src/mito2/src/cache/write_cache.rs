@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, info};
-use futures::AsyncWriteExt;
 use object_store::ObjectStore;
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::{
-    FilePathProvider, Metrics, OperationType, RegionFilePathFactory, SstInfoArray, SstWriteRequest,
-    TempFileCleaner, WriteCachePathProvider, WriteType, new_fs_cache_store,
+    EncodedSstIndexBuildParams, FilePathProvider, Metrics, OperationType, RegionFilePathFactory,
+    SstInfoArray, SstWriteRequest, TempFileCleaner, WriteCachePathProvider, new_fs_cache_store,
 };
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey, IndexValue};
 use crate::cache::manifest_cache::ManifestCache;
@@ -35,11 +35,13 @@ use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
 use crate::sst::file::RegionFileId;
-use crate::sst::index::IndexerBuilderImpl;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
-use crate::sst::parquet::WriteOptions;
-use crate::sst::parquet::writer::ParquetWriter;
+use crate::sst::index::registry::IndexRegistry;
+use crate::sst::index::{IndexerBuilderImpl, build_index_from_parquet_bytes};
+use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
+use crate::sst::parquet::{SstInfo, WriteOptions};
+use crate::sst::upload::{self, UploadError};
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
 /// Wraps the remote object store used by write cache uploads.
@@ -66,6 +68,7 @@ pub struct WriteCache {
     /// Intermediate manager for index.
     intermediate_manager: IntermediateManager,
     /// Sender for region load cache tasks.
+    edit_slots: Arc<tokio::sync::Semaphore>,
     task_sender: UnboundedSender<RegionLoadCacheTask>,
     /// Optional cache for manifest files.
     manifest_cache: Option<ManifestCache>,
@@ -76,6 +79,10 @@ pub struct WriteCache {
 pub type WriteCacheRef = Arc<WriteCache>;
 
 impl WriteCache {
+    pub(crate) fn reserve_edit_preload(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.edit_slots.clone().try_acquire_owned().ok()
+    }
+
     /// Create the cache with a `local_store` to cache files and a
     /// `object_store_manager` for all object stores.
     #[allow(clippy::too_many_arguments)]
@@ -104,6 +111,7 @@ impl WriteCache {
             file_cache,
             puffin_manager_factory,
             intermediate_manager,
+            edit_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
@@ -173,16 +181,22 @@ impl WriteCache {
     }
 
     /// Put encoded SST data to the cache and upload to the remote object store.
+    ///
+    /// Builds the SST's indexes from `data` when `index_build_params` is set and uploads them
+    /// with the SST.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn put_and_upload_sst(
         &self,
         data: &bytes::Bytes,
-        region_file_id: RegionFileId,
+        region_id: RegionId,
+        sst_info: &mut SstInfo,
         upload_request: SstUploadRequest,
         write_buffer_size: ReadableSize,
-    ) -> Result<Metrics> {
-        let region_id = region_file_id.region_id();
-        let file_id = region_file_id.file_id();
-        let mut metrics = Metrics::new(WriteType::Flush);
+        index_build_params: Option<EncodedSstIndexBuildParams>,
+        metrics: &mut Metrics,
+    ) -> Result<()> {
+        let file_id = sst_info.file_id;
+        let region_file_id = RegionFileId::new(region_id, file_id);
 
         // Create index key for the SST file
         let parquet_key = IndexKey::new(region_id, file_id, FileType::Parquet);
@@ -204,32 +218,71 @@ impl WriteCache {
 
         metrics.write_batch = cache_start.elapsed();
 
+        if let Some(params) = index_build_params {
+            let start = Instant::now();
+            let builder = params.indexer_builder(
+                self.build_puffin_manager(),
+                true,
+                self.intermediate_manager.clone(),
+            );
+            sst_info.index_metadata =
+                build_index_from_parquet_bytes(&builder, region_file_id, data).await;
+            metrics.update_index = start.elapsed();
+        }
+
         // Upload to remote store
+        let remote_store = &upload_request.remote_store;
+        let mut upload_tracker = UploadTracker::new(region_id);
         let upload_start = Instant::now();
         let remote_path = upload_request
             .dest_path_provider
             .build_sst_file_path(region_file_id);
-
-        if let Err(e) = self
+        let mut result = self
             .upload(
                 parquet_key,
                 &remote_path,
-                &upload_request.remote_store,
+                remote_store,
                 UploadOptions {
                     // `put_and_upload_sst` is only used by the flush path.
                     op_type: OperationType::Flush,
                     write_buffer_size,
                 },
             )
-            .await
-        {
-            // Clean up cache on failure
-            self.remove(parquet_key).await;
-            return Err(e);
+            .await;
+        metrics.upload_parquet = upload_start.elapsed();
+
+        if result.is_ok() && sst_info.index_metadata.file_size > 0 {
+            upload_tracker.push_uploaded_file(remote_path);
+            let puffin_key = IndexKey::new(region_id, file_id, FileType::Puffin(0));
+            let puffin_path = upload_request
+                .dest_path_provider
+                .build_index_file_path(region_file_id);
+            let start = Instant::now();
+            result = self
+                .upload(
+                    puffin_key,
+                    &puffin_path,
+                    remote_store,
+                    UploadOptions {
+                        op_type: OperationType::Flush,
+                        write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                    },
+                )
+                .await;
+            metrics.upload_puffin = start.elapsed();
         }
 
-        metrics.upload_parquet = upload_start.elapsed();
-        Ok(metrics)
+        if let Err(e) = result {
+            upload_tracker
+                .clean(
+                    std::slice::from_ref(sst_info),
+                    &self.file_cache,
+                    remote_store,
+                )
+                .await;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Returns the intermediate manager of the write cache.
@@ -237,24 +290,22 @@ impl WriteCache {
         &self.intermediate_manager
     }
 
-    /// Writes SST to the cache and then uploads it to the remote object store.
-    pub(crate) async fn write_and_upload_sst(
+    /// Preserves write ownership and cancellation through local encoding and upload.
+    pub(crate) async fn write_and_upload_sst_with_context(
         &self,
         write_request: SstWriteRequest,
         upload_request: SstUploadRequest,
         write_opts: &WriteOptions,
         metrics: &mut Metrics,
+        context: SstWriteContext,
     ) -> Result<SstInfoArray> {
         let region_id = write_request.metadata.region_id;
-        let override_sequence = if write_request.preserve_row_sequence {
-            None
-        } else {
-            write_request.max_sequence
-        };
+        let override_sequence = write_request.sequence_override();
 
         let store = self.file_cache.local_store();
         let path_provider = WriteCachePathProvider::new(self.file_cache.clone());
         let indexer = IndexerBuilderImpl {
+            index_build_inputs: write_request.index_build_inputs,
             build_type: write_request.op_type.into(),
             metadata: write_request.metadata.clone(),
             puffin_manager: self
@@ -263,9 +314,11 @@ impl WriteCache {
             write_cache_enabled: true,
             intermediate_manager: self.intermediate_manager.clone(),
             index_options: write_request.index_options,
-            inverted_index_config: write_request.inverted_index_config,
-            fulltext_index_config: write_request.fulltext_index_config,
-            bloom_filter_index_config: write_request.bloom_filter_index_config,
+            registry: Arc::new(IndexRegistry::new(
+                write_request.inverted_index_config,
+                write_request.fulltext_index_config,
+                write_request.bloom_filter_index_config,
+            )),
         };
 
         let cleaner = TempFileCleaner::new(region_id, store.clone());
@@ -279,7 +332,9 @@ impl WriteCache {
             metrics,
         )
         .await
-        .with_file_cleaner(cleaner);
+        .with_file_cleaner(cleaner)
+        .with_write_guard(context.guard)
+        .with_cancellation(context.cancellation.clone());
 
         let sst_info = match write_request.sst_write_format {
             crate::sst::FormatType::PrimaryKey => {
@@ -290,6 +345,12 @@ impl WriteCache {
                         write_opts,
                     )
                     .await?
+            }
+            crate::sst::FormatType::Narthex => {
+                return crate::error::UnsupportedOperationSnafu {
+                    err_msg: "narthex writer bypasses Parquet write cache",
+                }
+                .fail();
             }
             crate::sst::FormatType::Flat => {
                 writer
@@ -308,13 +369,21 @@ impl WriteCache {
         let op_type = write_request.op_type;
         let remote_store = &upload_request.remote_store;
         for sst in &sst_info {
+            if context
+                .cancellation
+                .as_ref()
+                .is_some_and(|handle| handle.is_cancelled())
+            {
+                err = Some(error::SstWriteCancelledSnafu.build());
+                break;
+            }
             let parquet_key = IndexKey::new(region_id, sst.file_id, FileType::Parquet);
             let parquet_path = upload_request
                 .dest_path_provider
                 .build_sst_file_path(RegionFileId::new(region_id, sst.file_id));
             let start = Instant::now();
             if let Err(e) = self
-                .upload(
+                .upload_with_cancellation(
                     parquet_key,
                     &parquet_path,
                     remote_store,
@@ -322,6 +391,7 @@ impl WriteCache {
                         op_type,
                         write_buffer_size: write_opts.write_buffer_size,
                     },
+                    context.cancellation.as_ref(),
                 )
                 .await
             {
@@ -338,7 +408,7 @@ impl WriteCache {
                     .build_index_file_path(RegionFileId::new(region_id, sst.file_id));
                 let start = Instant::now();
                 if let Err(e) = self
-                    .upload(
+                    .upload_with_cancellation(
                         puffin_key,
                         &puffin_path,
                         remote_store,
@@ -346,6 +416,7 @@ impl WriteCache {
                             op_type,
                             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
                         },
+                        context.cancellation.as_ref(),
                     )
                     .await
                 {
@@ -387,28 +458,11 @@ impl WriteCache {
             .await
     }
 
-    /// Downloads the target file into write cache only when it is not cached.
-    ///
-    /// Returns `Ok(true)` if this call performs a download, or `Ok(false)` if the
-    /// file is already present in write cache and download is skipped.
-    pub(crate) async fn download_if_absent(
-        &self,
-        index_key: IndexKey,
-        remote_path: &str,
-        remote_store: &ObjectStore,
-        file_size: u64,
-    ) -> Result<bool> {
-        if self.file_cache.contains_key(&index_key) {
-            debug!(
-                "Skip downloading file already in write cache, region: {}, file: {}",
-                index_key.region_id, index_key.file_id
-            );
-            return Ok(false);
-        }
+    pub(crate) const NARTHEX_STAGE: &'static str = "cache/staging/narthex/";
 
-        self.download(index_key, remote_path, remote_store, file_size)
-            .await?;
-        Ok(true)
+    /// Staging is distinct from authoritative paths even if both stores share an FS root.
+    pub(crate) fn narthex_stage(path: &str) -> String {
+        format!("{}{path}", Self::NARTHEX_STAGE)
     }
 
     /// Uploads a Parquet file or a Puffin file to the remote object store.
@@ -419,9 +473,20 @@ impl WriteCache {
         remote_store: &ObjectStore,
         options: UploadOptions,
     ) -> Result<()> {
+        self.upload_with_cancellation(index_key, upload_path, remote_store, options, None)
+            .await
+    }
+
+    async fn upload_with_cancellation(
+        &self,
+        index_key: IndexKey,
+        upload_path: &str,
+        remote_store: &ObjectStore,
+        options: UploadOptions,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<()> {
         let region_id = index_key.region_id;
         let file_id = index_key.file_id;
-        let file_type = index_key.file_type;
         let cache_path = self.file_cache.cache_file_path(index_key);
 
         let start = Instant::now();
@@ -431,13 +496,14 @@ impl WriteCache {
             .stat(&cache_path)
             .await
             .context(error::OpenDalSnafu)?;
-        let reader = self
+        let mut reader = self
             .file_cache
             .local_store()
-            .reader(&cache_path)
+            .reader_with(&cache_path)
+            .chunk(options.write_buffer_size.as_bytes().max(1) as usize)
             .await
             .context(error::OpenDalSnafu)?
-            .into_futures_async_read(0..cached_value.content_length())
+            .into_stream(0..cached_value.content_length())
             .await
             .context(error::OpenDalSnafu)?;
 
@@ -450,24 +516,50 @@ impl WriteCache {
             .chunk(options.write_buffer_size.as_bytes() as usize)
             .concurrent(DEFAULT_WRITE_CONCURRENCY)
             .await
-            .context(error::OpenDalSnafu)?
-            .into_futures_async_write();
+            .context(error::OpenDalSnafu)?;
 
-        let bytes_written =
-            futures::io::copy(reader, &mut writer)
+        let result = async {
+            let bytes_written = upload::copy(
+                &mut reader,
+                &mut writer,
+                options.write_buffer_size.as_bytes() as usize,
+                cancellation,
+            )
+            .await
+            .map_err(|error| match error {
+                UploadError::Cancelled => error::SstWriteCancelledSnafu.build(),
+                UploadError::Read { source } => error::OpenDalSnafu.into_error(source),
+                UploadError::Write { source } => error::UploadSnafu {
+                    region_id,
+                    file_id,
+                    file_type: index_key.file_type,
+                }
+                .into_error(std::io::Error::from(source)),
+            })?;
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return error::SstWriteCancelledSnafu.fail();
+            }
+            writer
+                .close()
                 .await
+                .map_err(std::io::Error::from)
                 .context(error::UploadSnafu {
                     region_id,
                     file_id,
-                    file_type,
+                    file_type: index_key.file_type,
                 })?;
-
-        // Must close to upload all data.
-        writer.close().await.context(error::UploadSnafu {
-            region_id,
-            file_id,
-            file_type,
-        })?;
+            Ok(bytes_written)
+        }
+        .await;
+        let bytes_written = match result {
+            Ok(bytes_written) => bytes_written,
+            Err(error) => {
+                if let Err(abort_error) = writer.abort().await {
+                    common_telemetry::warn!(abort_error; "Failed to abort SST upload, region: {}, file: {}", region_id, file_id);
+                }
+                return Err(error);
+            }
+        };
 
         UPLOAD_BYTES_TOTAL.inc_by(bytes_written);
 
@@ -493,6 +585,84 @@ impl WriteCache {
     /// If the receiver has been dropped, the error is ignored.
     pub(crate) fn load_region_cache(&self, task: RegionLoadCacheTask) {
         let _ = self.task_sender.send(task);
+    }
+}
+
+/// The writer owns a fresh physical file ID until the complete upload returns.
+pub(crate) struct NarthexUpload {
+    cache: WriteCacheRef,
+    remote: ObjectStore,
+    artifact_dir: String,
+    manifest_key: IndexKey,
+    op_type: OperationType,
+    cancellation: Option<CancellationToken>,
+    uploaded: Vec<IndexKey>,
+}
+
+impl NarthexUpload {
+    pub(crate) fn new(
+        cache: &WriteCacheRef,
+        remote: &ObjectStore,
+        artifact_dir: String,
+        manifest_key: IndexKey,
+        op_type: OperationType,
+        cancellation: Option<CancellationToken>,
+    ) -> Self {
+        Self {
+            cache: cache.clone(),
+            remote: remote.clone(),
+            artifact_dir,
+            manifest_key,
+            op_type,
+            cancellation,
+            uploaded: Vec::new(),
+        }
+    }
+
+    /// Each codec closes parts in ID order and closes the manifest last.
+    pub(crate) async fn upload_closed(&mut self, path: &str) -> Result<()> {
+        let mut key = self.manifest_key;
+        if !path.ends_with("/manifest.json") {
+            let part = Some(self.uploaded.len() as u32);
+            key.file_type = match key.file_type {
+                FileType::Samples(_) => FileType::Samples(part),
+                FileType::Series(_) => FileType::Series(part),
+                _ => unreachable!(),
+            };
+        }
+        self.uploaded.push(key);
+        let disk = self.cache.file_cache();
+        disk.local_store()
+            .rename(&WriteCache::narthex_stage(path), &disk.cache_file_path(key))
+            .await
+            .context(error::OpenDalSnafu)?;
+        self.cache
+            .upload_with_cancellation(
+                key,
+                path,
+                &self.remote,
+                UploadOptions {
+                    op_type: self.op_type,
+                    write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                },
+                self.cancellation.as_ref(),
+            )
+            .await
+    }
+
+    pub(crate) async fn clean(&mut self) {
+        for &key in &self.uploaded {
+            self.cache.remove(key).await;
+        }
+        self.uploaded.clear();
+        if let Err(error) = self
+            .remote
+            .delete_with(&self.artifact_dir)
+            .recursive(true)
+            .await
+        {
+            common_telemetry::warn!(error; "Failed to remove unpublished Narthex artifact {}", self.artifact_dir);
+        }
     }
 }
 
@@ -537,7 +707,7 @@ impl UploadTracker {
     /// Cleans uploaded files and files in the file cache at best effort.
     pub(crate) async fn clean(
         &self,
-        sst_info: &SstInfoArray,
+        sst_info: &[SstInfo],
         file_cache: &FileCacheRef,
         remote_store: &ObjectStore,
     ) {
@@ -584,7 +754,7 @@ mod tests {
     use store_api::storage::FileId;
 
     use super::*;
-    use crate::access_layer::OperationType;
+    use crate::access_layer::{OperationType, WriteType};
     use crate::cache::file_cache::IndexValue;
     use crate::cache::test_util::{assert_parquet_metadata_equal, new_fs_store};
     use crate::cache::{CacheManager, CacheStrategy};
@@ -597,6 +767,358 @@ mod tests {
         WriteChunkRecorder, new_flat_source_from_record_batches, new_record_batch_by_range,
         sst_file_handle_with_file_id, sst_region_metadata,
     };
+
+    struct CancellingUploadWriter {
+        inner: object_store::layers::mock::oio::Writer,
+        cancellation: CancellationToken,
+        bytes_written: Arc<std::sync::atomic::AtomicUsize>,
+        aborted: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl object_store::layers::mock::oio::Write for CancellingUploadWriter {
+        async fn write(&mut self, buffer: object_store::Buffer) -> object_store::Result<()> {
+            let len = buffer.len();
+            self.inner.write(buffer).await?;
+            self.bytes_written
+                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            self.cancellation.cancel();
+            Ok(())
+        }
+        async fn close(
+            &mut self,
+        ) -> object_store::layers::mock::Result<object_store::layers::mock::Metadata> {
+            self.inner.close().await
+        }
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.aborted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.inner.abort().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_upload_aborts_incomplete_object() {
+        use object_store::layers::mock::MockLayerBuilder;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let env = TestEnv::new().await;
+        let local_store = ObjectStore::new(Memory::default()).unwrap();
+        let cancellation = CancellationToken::new();
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let signal = cancellation.clone();
+        let bytes = bytes_written.clone();
+        let abort = aborted.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| {
+                Box::new(CancellingUploadWriter {
+                    inner,
+                    cancellation: signal.clone(),
+                    bytes_written: bytes.clone(),
+                    aborted: abort.clone(),
+                })
+            }))
+            .build()
+            .unwrap();
+        let remote_store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let cache = env
+            .create_write_cache(local_store.clone(), ReadableSize::mb(10))
+            .await;
+        let key = IndexKey::new(RegionId::new(1024, 1), FileId::random(), FileType::Parquet);
+        let data = vec![42; 1024 * 1024];
+        local_store
+            .write(&cache.file_cache.cache_file_path(key), data.clone())
+            .await
+            .unwrap();
+        let result = cache
+            .upload_with_cancellation(
+                key,
+                "cancelled.parquet",
+                &remote_store,
+                UploadOptions {
+                    op_type: OperationType::Compact,
+                    write_buffer_size: ReadableSize::kb(1),
+                },
+                Some(&cancellation),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(error::Error::SstWriteCancelled { .. })
+        ));
+        assert!(aborted.load(Ordering::Relaxed));
+        let bytes = bytes_written.load(Ordering::Relaxed);
+        assert!(
+            bytes > 0 && bytes < data.len(),
+            "wrote {bytes} bytes before cancelling"
+        );
+        assert!(!remote_store.exists("cancelled.parquet").await.unwrap());
+    }
+
+    struct FailingUploadWriter {
+        inner: object_store::layers::mock::oio::Writer,
+        fail_close: bool,
+        fail_abort: bool,
+        successful_writes: usize,
+    }
+
+    impl object_store::layers::mock::oio::Write for FailingUploadWriter {
+        async fn write(&mut self, bytes: object_store::Buffer) -> object_store::Result<()> {
+            if !self.fail_close && self.successful_writes == 1 {
+                return Err(object_store::Error::new(
+                    object_store::ErrorKind::NotFound,
+                    "injected write failure",
+                ));
+            }
+            self.inner.write(bytes).await?;
+            self.successful_writes += 1;
+            Ok(())
+        }
+
+        async fn close(&mut self) -> object_store::Result<object_store::layers::mock::Metadata> {
+            Err(object_store::Error::new(
+                object_store::ErrorKind::NotFound,
+                "injected close failure",
+            ))
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            if self.fail_abort {
+                return Err(object_store::Error::new(
+                    object_store::ErrorKind::Unexpected,
+                    "injected abort failure",
+                ));
+            }
+            self.inner.abort().await
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::write(false, false)]
+    #[case::close(true, false)]
+    #[case::write_and_abort(false, true)]
+    #[tokio::test]
+    async fn test_upload_error_preserves_file_context(
+        #[case] fail_close: bool,
+        #[case] fail_abort: bool,
+    ) {
+        use object_store::layers::mock::{MockLayerBuilder, ObservedWriter, WriterObservations};
+
+        let env = TestEnv::new().await;
+        let local_store = ObjectStore::new(Memory::default()).unwrap();
+        let observations = Arc::new(std::sync::Mutex::new(WriterObservations::default()));
+        let observed = observations.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| {
+                Box::new(ObservedWriter::new(
+                    Box::new(FailingUploadWriter {
+                        inner,
+                        fail_close,
+                        fail_abort,
+                        successful_writes: 0,
+                    }),
+                    observed.clone(),
+                ))
+            }))
+            .build()
+            .unwrap();
+        let remote_store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let cache = env
+            .create_write_cache(local_store.clone(), ReadableSize::mb(10))
+            .await;
+        let key = IndexKey::new(RegionId::new(1024, 1), FileId::random(), FileType::Parquet);
+        local_store
+            .write(&cache.file_cache.cache_file_path(key), vec![42; 4096])
+            .await
+            .unwrap();
+        assert!(!cache.file_cache.contains_key(&key));
+        let err = cache
+            .upload(
+                key,
+                "failed.parquet",
+                &remote_store,
+                UploadOptions {
+                    op_type: OperationType::Compact,
+                    write_buffer_size: ReadableSize::kb(1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.is_object_not_found());
+        assert!(err.may_have_persisted_manifest_update());
+        match err {
+            error::Error::Upload {
+                region_id,
+                file_id,
+                file_type,
+                error,
+                ..
+            } => {
+                assert_eq!(key.region_id, region_id);
+                assert_eq!(key.file_id, file_id);
+                assert_eq!(key.file_type, file_type);
+                assert_eq!(std::io::ErrorKind::NotFound, error.kind());
+                let message = if fail_close {
+                    "injected close failure"
+                } else {
+                    "injected write failure"
+                };
+                assert!(error.to_string().contains(message));
+            }
+            err => panic!("expected Upload error, got {err:?}"),
+        }
+        assert!(!cache.file_cache.contains_key(&key));
+        assert!(!remote_store.exists("failed.parquet").await.unwrap());
+        let observations = observations.lock().unwrap();
+        // The write failure follows one completed chunk, so partial progress is exercised.
+        assert_eq!(
+            vec![1024; if fail_close { 4 } else { 2 }],
+            observations.write_sizes
+        );
+        assert_eq!(1, observations.abort_calls);
+        assert_eq!(usize::from(fail_close), observations.close_calls);
+    }
+
+    #[rstest::rstest]
+    #[case::failed_manifest(false)]
+    #[case::cancelled_manifest(true)]
+    #[tokio::test]
+    async fn narthex_upload_cleans_staged_and_uploaded_parts(#[case] cancel: bool) {
+        use crate::series_index::artifact::ArtifactObject;
+        use object_store::layers::mock::MockLayerBuilder;
+        let env = TestEnv::new().await;
+        let root = create_temp_dir("narthex-upload");
+        let cache = env
+            .create_write_cache_from_path(root.path().to_str().unwrap(), ReadableSize::mb(8))
+            .await;
+        let local = cache.file_cache().local_store();
+        let signal = CancellationToken::new();
+        let on_manifest = signal.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with("manifest.json") {
+                    if cancel {
+                        on_manifest.cancel();
+                    }
+                    return Box::new(FailingUploadWriter {
+                        inner,
+                        fail_close: true,
+                        fail_abort: false,
+                        successful_writes: 0,
+                    });
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
+        let remote_root = create_temp_dir("narthex-remote");
+        let remote = new_fs_store(remote_root.path().to_str().unwrap()).layer(layer);
+        let owner = RegionId::new(1, 1);
+        let id = FileId::random();
+        let artifact_dir = crate::sst::location::narthex_file_dir("region", id);
+        let mut inventory = Vec::new();
+        for (part, name) in [
+            (Some(0), "part-0.series"),
+            (Some(1), "part-1.series"),
+            (None, "manifest.json"),
+        ] {
+            let path = format!("{artifact_dir}{name}");
+            local
+                .write(&WriteCache::narthex_stage(&path), vec![42; 16])
+                .await
+                .unwrap();
+            inventory.push((
+                IndexKey::new(owner, id, FileType::Series(part)),
+                ArtifactObject {
+                    path,
+                    file_size: 16,
+                    tail_size: None,
+                },
+            ));
+        }
+        let mut upload = NarthexUpload::new(
+            &cache,
+            &remote,
+            artifact_dir.clone(),
+            IndexKey::new(owner, id, FileType::Series(None)),
+            OperationType::Compact,
+            Some(signal),
+        );
+        for (_, object) in &inventory[..2] {
+            upload.upload_closed(&object.path).await.unwrap();
+            assert!(remote.exists(&object.path).await.unwrap());
+            assert!(
+                !local
+                    .exists(&WriteCache::narthex_stage(&object.path))
+                    .await
+                    .unwrap()
+            );
+        }
+        let error = upload
+            .upload_closed(&inventory[2].1.path)
+            .await
+            .unwrap_err();
+        let directory = remote_root.path().join(&artifact_dir);
+        assert!(directory.is_dir());
+        upload.clean().await;
+        assert!(!directory.try_exists().unwrap());
+        assert_eq!(
+            matches!(error, error::Error::SstWriteCancelled { .. }),
+            cancel
+        );
+        for (key, object) in inventory {
+            assert!(!remote.exists(&object.path).await.unwrap());
+            assert!(
+                !local
+                    .exists(&WriteCache::narthex_stage(&object.path))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !local
+                    .exists(&cache.file_cache.cache_file_path(key))
+                    .await
+                    .unwrap()
+            );
+            assert!(!cache.file_cache.contains_key(&key));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upload_local_read_error() {
+        use object_store::layers::mock::MockLayerBuilder;
+
+        let env = TestEnv::new().await;
+        // The unit reader rejects reads after stat and reader creation succeed.
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(|_, _, _| Box::new(())))
+            .build()
+            .unwrap();
+        let local_store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let remote_store = ObjectStore::new(Memory::default()).unwrap();
+        let cache = env
+            .create_write_cache(local_store.clone(), ReadableSize::mb(10))
+            .await;
+        let key = IndexKey::new(RegionId::new(1024, 1), FileId::random(), FileType::Parquet);
+        local_store
+            .write(&cache.file_cache.cache_file_path(key), vec![42; 4096])
+            .await
+            .unwrap();
+        let err = cache
+            .upload(
+                key,
+                "failed.parquet",
+                &remote_store,
+                UploadOptions {
+                    op_type: OperationType::Compact,
+                    write_buffer_size: ReadableSize::kb(1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, error::Error::OpenDal { .. }));
+        assert!(!remote_store.exists("failed.parquet").await.unwrap());
+    }
 
     struct RedirectUploadStoreWrapper {
         target_store: ObjectStore,
@@ -698,6 +1220,7 @@ mod tests {
         ]);
 
         let write_request = SstWriteRequest {
+            index_build_inputs: None,
             op_type,
             metadata,
             source,
@@ -726,7 +1249,13 @@ mod tests {
         // Write to cache and upload sst to mock remote store
         let mut metrics = Metrics::new(WriteType::Flush);
         let mut sst_infos = write_cache
-            .write_and_upload_sst(write_request, upload_request, &write_opts, &mut metrics)
+            .write_and_upload_sst_with_context(
+                write_request,
+                upload_request,
+                &write_opts,
+                &mut metrics,
+                SstWriteContext::default(),
+            )
             .await
             .unwrap();
         let sst_info = sst_infos.remove(0);
@@ -815,6 +1344,7 @@ mod tests {
 
         // Write to local cache and upload sst to mock remote store
         let write_request = SstWriteRequest {
+            index_build_inputs: None,
             op_type: OperationType::Flush,
             metadata,
             source,
@@ -839,7 +1369,13 @@ mod tests {
 
         let mut metrics = Metrics::new(WriteType::Flush);
         let mut sst_infos = write_cache
-            .write_and_upload_sst(write_request, upload_request, &write_opts, &mut metrics)
+            .write_and_upload_sst_with_context(
+                write_request,
+                upload_request,
+                &write_opts,
+                &mut metrics,
+                SstWriteContext::default(),
+            )
             .await
             .unwrap();
         let sst_info = sst_infos.remove(0);
@@ -907,6 +1443,7 @@ mod tests {
 
         // Write to local cache and upload sst to mock remote store
         let write_request = SstWriteRequest {
+            index_build_inputs: None,
             op_type: OperationType::Flush,
             metadata,
             source,
@@ -931,7 +1468,13 @@ mod tests {
 
         let mut metrics = Metrics::new(WriteType::Flush);
         write_cache
-            .write_and_upload_sst(write_request, upload_request, &write_opts, &mut metrics)
+            .write_and_upload_sst_with_context(
+                write_request,
+                upload_request,
+                &write_opts,
+                &mut metrics,
+                SstWriteContext::default(),
+            )
             .await
             .unwrap_err();
         let atomic_write_dir = write_cache_dir.path().join(ATOMIC_WRITE_DIR);
@@ -971,6 +1514,7 @@ mod tests {
             .await;
 
         let downloaded = write_cache
+            .file_cache()
             .download_if_absent(key, "missing/path.parquet", &remote_store, 1)
             .await
             .unwrap();
@@ -1000,6 +1544,7 @@ mod tests {
             .unwrap();
 
         let downloaded = write_cache
+            .file_cache()
             .download_if_absent(key, &remote_path, &remote_store, remote_data.len() as u64)
             .await
             .unwrap();

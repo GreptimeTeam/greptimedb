@@ -16,11 +16,12 @@ use std::sync::Arc;
 
 use async_stream::try_stream;
 use common_error::ext::BoxedError;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use snafu::ResultExt;
+use store_api::logstore::LogStore;
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
-use store_api::logstore::{LogStore, WalIndex};
 use store_api::storage::RegionId;
 use tokio_stream::StreamExt;
 
@@ -30,39 +31,54 @@ use crate::wal::EntryId;
 /// A stream that yields [Entry].
 pub type EntryStream<'a> = BoxStream<'a, Result<Entry>>;
 
-/// [RawEntryReader] provides the ability to read [Entry] from the underlying [LogStore].
+/// [RawEntryReader] reads [Entry] from the underlying [LogStore] and lists the WAL of another
+/// node for a bound.
 pub(crate) trait RawEntryReader: Send + Sync {
     fn read(&self, provider: &Provider, start_id: EntryId) -> Result<EntryStream<'static>>;
+
+    /// Returns a bound at or above every entry, of any region, in the listed objects of the WAL
+    /// of node `node_id`, see [LogStore::list_upper_bound], or None if the log store cannot list
+    /// that WAL. `region_id` only names the request in errors.
+    fn list_upper_bound(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+    ) -> BoxFuture<'_, std::result::Result<Option<EntryId>, BoxedError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Implement the [RawEntryReader] for the [LogStore].
 pub struct LogStoreRawEntryReader<S> {
     store: Arc<S>,
-    wal_index: Option<WalIndex>,
 }
 
 impl<S> LogStoreRawEntryReader<S> {
     pub fn new(store: Arc<S>) -> Self {
-        Self {
-            store,
-            wal_index: None,
-        }
-    }
-
-    pub fn with_wal_index(mut self, wal_index: WalIndex) -> Self {
-        self.wal_index = Some(wal_index);
-        self
+        Self { store }
     }
 }
 
 impl<S: LogStore> RawEntryReader for LogStoreRawEntryReader<S> {
+    fn list_upper_bound(
+        &self,
+        node_id: u64,
+        region_id: RegionId,
+    ) -> BoxFuture<'_, std::result::Result<Option<EntryId>, BoxedError>> {
+        Box::pin(async move {
+            self.store
+                .list_upper_bound(node_id, region_id)
+                .await
+                .map_err(BoxedError::new)
+        })
+    }
+
     fn read(&self, provider: &Provider, start_id: EntryId) -> Result<EntryStream<'static>> {
         let store = self.store.clone();
         let provider = provider.clone();
-        let wal_index = self.wal_index;
         let stream = try_stream!({
             let mut stream = store
-                .read(&provider, start_id, wal_index)
+                .read(&provider, start_id)
                 .await
                 .map_err(BoxedError::new)
                 .with_context(|_| error::ReadWalSnafu {
@@ -129,9 +145,7 @@ mod tests {
 
     use futures::{TryStreamExt, stream};
     use store_api::logstore::entry::{Entry, NaiveEntry};
-    use store_api::logstore::{
-        AppendBatchResponse, EntryId, LogStore, SendableEntryStream, WalIndex,
-    };
+    use store_api::logstore::{AppendBatchResponse, EntryId, LogStore, SendableEntryStream};
     use store_api::storage::RegionId;
 
     use super::*;
@@ -161,7 +175,6 @@ mod tests {
             &self,
             _provider: &Provider,
             _id: EntryId,
-            _index: Option<WalIndex>,
         ) -> Result<SendableEntryStream<'static, Entry, Self::Error>, Self::Error> {
             Ok(Box::pin(stream::iter(vec![Ok(self.entries.clone())])))
         }

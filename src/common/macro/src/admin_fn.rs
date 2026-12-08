@@ -46,6 +46,7 @@ pub(crate) fn process_admin_fn(args: TokenStream, input: TokenStream) -> TokenSt
     let mut ret: Option<Ident> = None;
     let mut user_path: Option<Path> = None;
     let mut single_row = false;
+    let mut preserve_error = false;
 
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("name") {
@@ -65,6 +66,9 @@ pub(crate) fn process_admin_fn(args: TokenStream, input: TokenStream) -> TokenSt
             Ok(())
         } else if meta.path.is_ident("single_row") {
             single_row = true;
+            Ok(())
+        } else if meta.path.is_ident("preserve_error") {
+            preserve_error = true;
             Ok(())
         } else {
             Err(meta.error("unsupported property"))
@@ -118,6 +122,7 @@ pub(crate) fn process_admin_fn(args: TokenStream, input: TokenStream) -> TokenSt
             display_name,
             user_path.expect("user_path required"),
             single_row,
+            preserve_error,
         );
         result.extend(struct_code);
     }
@@ -164,6 +169,7 @@ fn build_struct(
     display_name_ident: Ident,
     user_path: Path,
     single_row: bool,
+    preserve_error: bool,
 ) -> TokenStream {
     let display_name = display_name_ident.to_string();
     let ret = Ident::new(&format!("{ret}_datatype"), ret.span());
@@ -177,6 +183,20 @@ fn build_struct(
             }
         }
     });
+    // A flattened message carries no status code; keep the type so a caller can recover it.
+    let function_error = if preserve_error {
+        quote! {
+            .map_err(|e| {
+                datafusion_common::DataFusionError::External(Box::new(
+                    common_error::ext::BoxedError::new(e),
+                ))
+            })?
+        }
+    } else {
+        quote! {
+            .map_err(|e| datafusion_common::DataFusionError::Execution(e.output_msg()))?
+        }
+    };
     // Get the handler name in function state by the argument ident
     // TODO(discord9): consider simple depend injection if more handlers are needed
     let (handler, snafu_type) = match handler_type.to_string().as_str() {
@@ -311,12 +331,13 @@ fn build_struct(
                 // Safety check: Ensure under the `greptime` catalog for security
                 #user_path::ensure_greptime!(self.func_ctx);
 
-                let columns_num = columns.len();
-                let rows_num = if columns.is_empty() {
-                    1
-                } else {
-                    columns[0].len()
-                };
+                #user_path::ensure_admin_privilege(
+                    &self.func_ctx,
+                    #display_name,
+                )?;
+
+                // Zero-argument functions also execute once per input row.
+                let rows_num = columns.first().map_or(args.number_rows, |column| column.len());
                 #validate_rows
 
                 use snafu::{OptionExt, ResultExt};
@@ -333,22 +354,15 @@ fn build_struct(
                 let mut builder = store_api::storage::ConcreteDataType::#ret()
                     .create_mutable_vector(rows_num);
 
-                if columns_num == 0 {
-                    let result = #fn_name(handler, query_ctx, &[]).await
-                        .map_err(|e| datafusion_common::DataFusionError::Execution(e.output_msg()))?;
+                for i in 0..rows_num {
+                    let args: Vec<_> = columns.iter()
+                        .map(|vector| vector.get_ref(i))
+                        .collect();
+
+                    let result = #fn_name(handler, query_ctx, &args).await
+                        #function_error;
 
                     builder.push_value_ref(&result.as_value_ref());
-                } else {
-                    for i in 0..rows_num {
-                        let args: Vec<_> = columns.iter()
-                            .map(|vector| vector.get_ref(i))
-                            .collect();
-
-                        let result = #fn_name(handler, query_ctx, &args).await
-                            .map_err(|e| datafusion_common::DataFusionError::Execution(e.output_msg()))?;
-
-                        builder.push_value_ref(&result.as_value_ref());
-                    }
                 }
 
                 let result_vector = builder.to_vector();

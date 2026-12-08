@@ -42,7 +42,7 @@ use catalog::process_manager::ProcessManagerRef;
 use client::RecordBatches;
 use client::error::{ExternalSnafu as ClientExternalSnafu, Result as ClientResult};
 use client::inserter::{InsertOptions, Inserter};
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::key::flow::{FlowMetadataManager, FlowMetadataManagerRef};
@@ -100,7 +100,7 @@ use crate::error::{
 };
 use crate::insert::InserterRef;
 use crate::statement::copy_database::{COPY_DATABASE_TIME_END_KEY, COPY_DATABASE_TIME_START_KEY};
-use crate::statement::set::set_allow_query_fallback;
+use crate::statement::set::set_query_option;
 
 /// A configurator that customizes or enhances a [`StatementExecutor`].
 #[async_trait::async_trait]
@@ -150,6 +150,7 @@ pub struct StatementExecutor {
     origin_frontend_addr: String,
     admin_function_service: AdminFunctionServiceRef,
     pub(crate) local_file_access: LocalFileAccess,
+    pub(crate) remote_storage_access: RemoteStorageAccess,
     #[cfg(feature = "enterprise")]
     create_database_handler: Option<CreateDatabaseHandlerRef>,
     #[cfg(feature = "enterprise")]
@@ -189,6 +190,7 @@ impl StatementExecutor {
         process_manager: Option<ProcessManagerRef>,
         origin_frontend_addr: String,
         local_file_access: LocalFileAccess,
+        remote_storage_access: RemoteStorageAccess,
     ) -> Self {
         let admin_function_service = admin::new_admin_function_service(query_engine.clone());
         Self {
@@ -205,6 +207,7 @@ impl StatementExecutor {
             origin_frontend_addr,
             admin_function_service,
             local_file_access,
+            remote_storage_access,
             #[cfg(feature = "enterprise")]
             create_database_handler: None,
             #[cfg(feature = "enterprise")]
@@ -421,6 +424,7 @@ impl StatementExecutor {
                 .await
             }
             Statement::TruncateTable(stmt) => {
+                let ddl_options = ddl::parse_ddl_options(stmt.options())?;
                 let (catalog, schema, table) =
                     table_idents_to_full_name(stmt.table_name(), &query_ctx)
                         .map_err(BoxedError::new)
@@ -429,7 +433,7 @@ impl StatementExecutor {
                 let time_ranges = self
                     .convert_truncate_time_ranges(&table_name, stmt.time_ranges(), &query_ctx)
                     .await?;
-                self.truncate_table(table_name, time_ranges, query_ctx)
+                self.truncate_table_with_options(table_name, time_ranges, ddl_options, query_ctx)
                     .await
             }
             Statement::CreateDatabase(stmt) => {
@@ -521,13 +525,51 @@ impl StatementExecutor {
             SchemaNotFoundSnafu { schema_info: &db }
         );
 
+        let previous_schema = query_ctx.current_schema();
         query_ctx.set_current_schema(&db);
+        debug!(user = query_ctx.current_user().username(), protocol = %query_ctx.channel(),
+            catalog, schema = %db, previous_schema, process_id = query_ctx.process_id(),
+            "Database selected");
 
         Ok(Output::new_with_record_batches(RecordBatches::empty()))
     }
 
+    /// Selects the first existing schema from candidates authorized by the caller.
+    pub async fn set_search_path(
+        &self,
+        schemas: Vec<String>,
+        query_ctx: QueryContextRef,
+    ) -> Result<Output> {
+        let mut selected = String::new();
+        for schema in schemas {
+            if !schema.is_empty()
+                && self
+                    .catalog_manager
+                    .schema_exists(query_ctx.current_catalog(), &schema, Some(&query_ctx))
+                    .await
+                    .context(CatalogSnafu)?
+            {
+                selected = schema;
+                break;
+            }
+            debug!(user = query_ctx.current_user().username(), protocol = %query_ctx.channel(),
+                catalog = query_ctx.current_catalog(), schema = %schema,
+                process_id = query_ctx.process_id(), reason = "schema_not_found",
+                "Skipping unavailable search_path candidate");
+        }
+        // An empty effective path must not retain access to the previous schema.
+        let previous_schema = query_ctx.current_schema();
+        query_ctx.set_current_schema(&selected);
+        debug!(user = query_ctx.current_user().username(), protocol = %query_ctx.channel(),
+            catalog = query_ctx.current_catalog(), schema = %selected, previous_schema,
+            process_id = query_ctx.process_id(), empty_path = selected.is_empty(),
+            "Search path schema selected");
+        Ok(Output::new_with_affected_rows(0))
+    }
+
     fn set_variables(&self, set_var: SetVariables, query_ctx: QueryContextRef) -> Result<Output> {
-        let var_name = set_var.variable.to_string().to_uppercase();
+        let variable = sql::ast::object_name_to_string_unquoted(&set_var.variable);
+        let var_name = variable.to_uppercase();
 
         debug!(
             "Trying to set {}={} for session: {} ",
@@ -535,6 +577,10 @@ impl StatementExecutor {
             set_var.value.iter().map(|e| e.to_string()).join(", "),
             query_ctx.conn_info()
         );
+
+        if set_query_option(&variable, set_var.value.clone(), query_ctx.clone())? {
+            return Ok(Output::new_with_affected_rows(0));
+        }
 
         match var_name.as_str() {
             "READ_PREFERENCE" => set_read_preference(set_var.value, query_ctx)?,
@@ -551,9 +597,6 @@ impl StatementExecutor {
             // The tracked issue is https://github.com/GreptimeTeam/greptimedb/issues/3442.
             "DATESTYLE" => set_datestyle(set_var.value, query_ctx)?,
             "INTERVALSTYLE" => set_intervalstyle(set_var.value, query_ctx)?,
-
-            // Allow query to fallback when failed to push down.
-            "ALLOW_QUERY_FALLBACK" => set_allow_query_fallback(set_var.value, query_ctx)?,
 
             "CLIENT_ENCODING" => validate_client_encoding(set_var)?,
             "@@SESSION.MAX_EXECUTION_TIME" | "MAX_EXECUTION_TIME" => match query_ctx.channel() {
@@ -591,17 +634,10 @@ impl StatementExecutor {
                 }
             },
             "SEARCH_PATH" => {
-                if query_ctx.channel() == Channel::Postgres {
-                    let search_path = set_var.search_path().context(NotSupportedSnafu {
-                        feat: "Unsupported search path in set variable statement",
-                    })?;
-                    query_ctx.set_current_schema(search_path);
-                } else {
-                    return NotSupportedSnafu {
-                        feat: format!("Unsupported set variable {}", var_name),
-                    }
-                    .fail();
+                return NotSupportedSnafu {
+                    feat: "Unsupported search_path assignment",
                 }
+                .fail();
             }
             _ => {
                 if query_ctx.channel() == Channel::Postgres || query_ctx.channel() == Channel::Mysql

@@ -133,6 +133,19 @@ pub(super) struct PromStore {
     pub(super) max_concurrent_flushes: u64,
     pub(super) worker_channel_capacity: u64,
     pub(super) max_inflight_requests: u64,
+    /// Rollup cache rendered into the candidate frontend configuration only.
+    #[serde(default)]
+    pub(super) candidate_promql_rollup_cache: Option<PromqlRollupCache>,
+}
+
+/// The frontend `[promql_rollup_cache]` section as the strings the frontend
+/// parses. An unset bound is not rendered, so the frontend default applies.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct PromqlRollupCache {
+    pub(super) max_bytes: Option<String>,
+    pub(super) chunk: Option<String>,
+    pub(super) tail: Option<String>,
+    pub(super) ttl: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -226,10 +239,26 @@ pub(super) struct Query {
     pub(super) iterations: usize,
     #[serde(default)]
     pub(super) thresholds: Map<String, Value>,
+    /// Whether this query must be planned on the native PromQL route.
+    ///
+    /// The runner states `query.experimental_native_promql=true` in the request
+    /// hints of every request it makes for the query, on every target, and proves
+    /// the plan tree of the statement names a `FusedSeries`/`FusedSeriesExec` node
+    /// before it records a timing sample. Only a `TQL ANALYZE ... FORMAT JSON`
+    /// statement answers that plan tree, so any other statement is a configuration
+    /// error.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) require_native: bool,
 }
 
 const fn one() -> usize {
     1
+}
+
+/// Skips the default value of [`Query::require_native`] in reports, so a case
+/// that does not declare it serializes as it did before the field existed.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Serialize)]

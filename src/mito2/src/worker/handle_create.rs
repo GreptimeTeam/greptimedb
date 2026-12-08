@@ -22,7 +22,10 @@ use store_api::storage::RegionId;
 
 use crate::error::Result;
 use crate::region::opener::{RegionOpener, check_recovered_region};
-use crate::worker::RegionWorkerLoop;
+use crate::sst::index::handler::IndexKindProviderRef;
+#[cfg(feature = "hdfs-object-store")]
+use crate::temp_file_sweeper;
+use crate::worker::{RegionWorkerLoop, index_registry};
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_create_request(
@@ -55,10 +58,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Create a MitoRegion from the RegionMetadata.
         let requirements = request.requirements;
+        let registry = index_registry(&self.config, self.plugins.get::<IndexKindProviderRef>())?;
         let opener = RegionOpener::new(
             region_id,
             &request.table_dir,
             request.path_type,
+            self.node_lease.clone(),
             self.memtable_builder_provider.clone(),
             self.object_store_manager.clone(),
             self.purge_scheduler.clone(),
@@ -71,13 +76,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         .metadata_builder(builder)
         .parse_options(request.options)?
         .cache(Some(self.cache_manager.clone()))
-        .series_index_store(self.series_index_store.clone())
-        .series_index_purger(self.series_index_purger.clone())
-        .hook(self.plugins.get());
+        .hook(self.plugins.get())
+        .with_index_registry(registry);
 
         opener.ensure_region_requirements(requirements)?;
 
         let region = opener.create_or_open(&self.config, &self.wal).await?;
+
+        // A Create retried after a crash opens an existing region as a leader
+        // without a role-state change, so sweep here as well.
+        #[cfg(feature = "hdfs-object-store")]
+        temp_file_sweeper::spawn_region_sweep(
+            region.access_layer(),
+            region_id,
+            self.config.gc.unknown_file_lingering_time,
+            self.sweep_limiter.clone(),
+        );
 
         info!(
             "A new region created with requirement {:?}, worker: {}, region: {:?}",
@@ -94,10 +108,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             hook.on_region_opened(region_id, &region.metadata()).await;
         }
 
+        // The region takes writes under the node lease until its first Leader grant.
+        self.node_lease.seed(&region.manifest_ctx.leader_deadline);
         // Insert the MitoRegion into the RegionMap.
-        self.regions.insert_region(region);
+        self.register_region(region);
         if let Some(state) = &self.series_index_task_state {
-            state.wake();
+            state.wake(region_id);
         }
 
         Ok(0)

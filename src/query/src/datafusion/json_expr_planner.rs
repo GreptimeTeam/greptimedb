@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use arrow_schema::Field;
 use arrow_schema::extension::ExtensionType;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
-use common_function::scalars::udf::create_udf;
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, TableReference,
@@ -29,11 +28,10 @@ use datafusion_expr::planner::{
     RawWindowExpr,
 };
 use datafusion_expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
-use datafusion_expr::{
-    Expr, ExprSchemable, GetFieldAccess, Operator, ScalarUDF, WindowFunctionDefinition,
-};
+use datafusion_expr::{Expr, ExprSchemable, GetFieldAccess, Operator, WindowFunctionDefinition};
 use datatypes::extension::json::{
-    Json2ExtensionType, is_json2_extension_type, parse_legacy_json2_settings,
+    Json2ExtensionType, is_any_json_extension_type, is_json2_extension_type,
+    parse_legacy_json2_settings,
 };
 use datatypes::types::json_type::JsonNativeType;
 use jsonb::jsonpath::Path;
@@ -138,14 +136,16 @@ impl ExprPlanner for JsonExprPlanner {
         qualifier: Option<&TableReference>,
         nested_names: &[String],
     ) -> Result<PlannerResult<Vec<Expr>>> {
-        if !is_json2_extension_type(field) {
+        if !is_any_json_extension_type(field)
+            // SQL-created JSONB columns use Binary with greptime:type=Json, without an Arrow extension.
+            && field
+                .metadata()
+                .get(datatypes::schema::TYPE_KEY)
+                .is_none_or(|value| value != "Json")
+        {
             return Ok(PlannerResult::Original(Vec::new()));
         }
 
-        static JSON_GET_UDF: LazyLock<Arc<ScalarUDF>> =
-            LazyLock::new(|| Arc::new(create_udf(Arc::new(JsonGetWithType::default()))));
-
-        let json_get = JSON_GET_UDF.clone();
         let mut path = "$".to_string();
         for name in nested_names {
             path.push('.');
@@ -159,7 +159,7 @@ impl ExprPlanner for JsonExprPlanner {
         apply_json_type_hint(field, nested_names, &mut args)?;
 
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
-            ScalarFunction::new_udf(json_get, args),
+            ScalarFunction::new_udf(JsonGetWithType::udf(), args),
         )))
     }
 
@@ -514,14 +514,15 @@ mod tests {
     use datafusion_expr::WindowFrame;
     use datafusion_functions::core::coalesce;
     use datafusion_functions::math::{abs, power};
-    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::extension::json::{Json2ExtensionType, JsonExtensionType, JsonMetadata};
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::prelude::ConcreteDataType;
+    use std::collections::HashMap;
 
     use super::*;
 
     fn json_get_expr(base: Expr, path: &str) -> Expr {
-        let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+        let json_get = JsonGetWithType::udf();
         Expr::ScalarFunction(ScalarFunction::new_udf(
             json_get,
             vec![
@@ -654,78 +655,85 @@ mod tests {
         let qualifier = TableReference::bare("events");
         let nested_names = vec!["payload".to_string(), "cpu".to_string()];
 
-        let planned = planner.plan_compound_identifier(
-            &Field::new("labels", DataType::Struct(Fields::empty()), true)
+        for field in [
+            Field::new("labels", DataType::Struct(Fields::empty()), true)
                 .with_extension_type(Json2ExtensionType::default()),
-            Some(&qualifier),
-            &nested_names,
-        )?;
+            Field::new("labels", DataType::Binary, true).with_extension_type(JsonExtensionType),
+            Field::new("labels", DataType::Binary, true).with_metadata(HashMap::from([(
+                datatypes::schema::TYPE_KEY.to_string(),
+                "Json".to_string(),
+            )])),
+        ] {
+            let planned =
+                planner.plan_compound_identifier(&field, Some(&qualifier), &nested_names)?;
 
-        match planned {
-            PlannerResult::Planned(Expr::ScalarFunction(func)) => {
-                assert_eq!(func.func.name(), JsonGetWithType::NAME);
-                assert_eq!(func.args.len(), 2);
-                assert_eq!(
-                    func.args[0],
-                    Expr::Column(Column::new(Some(qualifier.clone()), "labels"))
-                );
+            match planned {
+                PlannerResult::Planned(Expr::ScalarFunction(func)) => {
+                    assert_eq!(func.func.name(), JsonGetWithType::NAME);
+                    assert_eq!(func.args.len(), 2);
+                    assert_eq!(
+                        func.args[0],
+                        Expr::Column(Column::new(Some(qualifier.clone()), "labels"))
+                    );
+                    assert_eq!(
+                        func.args[1],
+                        Expr::Literal(ScalarValue::Utf8(Some("$.payload.cpu".to_string())), None)
+                    );
+                }
+                other => panic!("expected json_get scalar function, got {other:?}"),
+            }
+
+            for (key, path) in [
+                ("http.status_code", r#"$."http.status_code""#),
+                ("a\"b", r#"$."a\"b""#),
+                ("a\\b", r#"$."a\\b""#),
+            ] {
+                let planned = planner.plan_compound_identifier(
+                    &field,
+                    Some(&qualifier),
+                    &[key.to_string()],
+                )?;
+                let PlannerResult::Planned(Expr::ScalarFunction(func)) = planned else {
+                    unreachable!()
+                };
                 assert_eq!(
                     func.args[1],
-                    Expr::Literal(ScalarValue::Utf8(Some("$.payload.cpu".to_string())), None)
+                    Expr::Literal(ScalarValue::Utf8(Some(path.to_string())), None)
                 );
             }
-            other => panic!("expected json_get scalar function, got {other:?}"),
-        }
 
-        for (key, path) in [
-            ("http.status_code", r#"$."http.status_code""#),
-            ("a\"b", r#"$."a\"b""#),
-            ("a\\b", r#"$."a\\b""#),
-        ] {
-            let planned = planner.plan_compound_identifier(
-                &Field::new("labels", DataType::Struct(Fields::empty()), true)
-                    .with_extension_type(Json2ExtensionType::default()),
-                Some(&qualifier),
-                &[key.to_string()],
-            )?;
-            let PlannerResult::Planned(Expr::ScalarFunction(func)) = planned else {
+            let PlannerResult::Planned(Expr::ScalarFunction(func)) = planner
+                .plan_compound_identifier(
+                    &field,
+                    Some(&qualifier),
+                    &["resource".to_string(), "http.status_code".to_string()],
+                )?
+            else {
                 unreachable!()
             };
             assert_eq!(
                 func.args[1],
-                Expr::Literal(ScalarValue::Utf8(Some(path.to_string())), None)
+                Expr::Literal(
+                    ScalarValue::Utf8(Some(r#"$.resource."http.status_code""#.to_string())),
+                    None
+                )
             );
         }
 
-        let PlannerResult::Planned(Expr::ScalarFunction(func)) = planner.plan_compound_identifier(
-            &Field::new("labels", DataType::Struct(Fields::empty()), true)
-                .with_extension_type(Json2ExtensionType::default()),
-            Some(&qualifier),
-            &["resource".to_string(), "http.status_code".to_string()],
-        )?
-        else {
-            unreachable!()
-        };
-        assert_eq!(
-            func.args[1],
-            Expr::Literal(
-                ScalarValue::Utf8(Some(r#"$.resource."http.status_code""#.to_string())),
-                None
-            )
-        );
+        for data_type in [DataType::Utf8, DataType::Binary] {
+            let original = planner.plan_compound_identifier(
+                &Field::new("plain", data_type, true),
+                Some(&qualifier),
+                &nested_names,
+            )?;
 
-        let original = planner.plan_compound_identifier(
-            &Field::new("plain", DataType::Utf8, true),
-            Some(&qualifier),
-            &nested_names,
-        )?;
-
-        match original {
-            PlannerResult::Original(exprs) => assert!(exprs.is_empty()),
-            other => panic!(
-                "expected original empty result for non-json field, got {:?}",
-                other,
-            ),
+            match original {
+                PlannerResult::Original(exprs) => assert!(exprs.is_empty()),
+                other => panic!(
+                    "expected original empty result for non-json field, got {:?}",
+                    other,
+                ),
+            }
         }
 
         Ok(())
@@ -738,6 +746,8 @@ mod tests {
                 path: vec!["payload".to_string(), "cpu".to_string()],
                 data_type: ConcreteDataType::int64_datatype(),
                 inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
             }],
             None,
         )
@@ -772,11 +782,15 @@ mod tests {
                     path: vec!["payload".to_string(), "cpu".to_string()],
                     data_type: ConcreteDataType::int64_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
                 JsonTypeHint {
                     path: vec!["payload.cpu".to_string()],
                     data_type: ConcreteDataType::string_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 },
             ],
             None,

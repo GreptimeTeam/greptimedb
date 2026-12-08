@@ -24,17 +24,104 @@ use crate::error::{RegionNotFoundSnafu, StaleCompactionExecutionSnafu};
 use crate::metrics::COMPACTION_REQUEST_COUNT;
 use crate::region::MitoRegionRef;
 use crate::request::{
-    BuildIndexRequest, CompactionCancelled, CompactionFailed, CompactionFinished, OnFailure,
+    BuildIndexRequest, CompactionFailed, CompactionFinished, CompactionUnitNotification, OnFailure,
     OptionOutputTx,
 };
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
+use crate::worker::handle_rebuild_index::needs_background_indexes;
 
 fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
     files_to_add > 0 || files_to_remove > files_to_add
 }
 
 impl<S> RegionWorkerLoop<S> {
+    /// Applies each published unit edit before its task releases the input reservations.
+    pub(crate) async fn handle_compaction_unit(
+        &mut self,
+        region_id: RegionId,
+        notify: CompactionUnitNotification,
+    ) where
+        S: LogStore,
+    {
+        match notify {
+            CompactionUnitNotification::Finished {
+                plan_id,
+                result,
+                applied,
+            } => {
+                let Some(region) = self.regions.get_region(region_id) else {
+                    return;
+                };
+                match result {
+                    Ok(edit) => {
+                        if !self.compaction_scheduler.can_apply_unit(region_id, plan_id) {
+                            let _ = applied.send(());
+                            return;
+                        }
+                        let progress =
+                            made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
+                        self.apply_published_edit(&region, edit.clone(), &[]).await;
+                        self.listener.on_compaction_unit_applied(region_id, plan_id);
+                        self.compaction_scheduler.on_unit_finished(
+                            region_id,
+                            plan_id,
+                            Ok(progress),
+                        );
+                        let files_to_index = edit
+                            .files_to_add
+                            .into_iter()
+                            .filter(needs_background_indexes)
+                            .collect::<Vec<_>>();
+                        if self.config.index.build_mode == IndexBuildMode::Async
+                            && !files_to_index.is_empty()
+                        {
+                            self.handle_rebuild_index(
+                                BuildIndexRequest {
+                                    region_id,
+                                    build_type: IndexBuildType::Compact,
+                                    file_metas: files_to_index,
+                                    result_senders: Vec::new(),
+                                },
+                                OptionOutputTx::new(None),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        self.compaction_scheduler
+                            .on_unit_finished(region_id, plan_id, Err(err));
+                    }
+                }
+                let _ = applied.send(());
+            }
+            CompactionUnitNotification::Released { plan_id } => {
+                let Some(region) = self.regions.get_region(region_id) else {
+                    return;
+                };
+                let transition = self
+                    .compaction_scheduler
+                    .on_unit_released(
+                        region_id,
+                        plan_id,
+                        &region.manifest_ctx,
+                        self.schema_metadata_manager.clone(),
+                    )
+                    .await;
+                self.listener.on_compaction_result_notified(region_id).await;
+                match transition {
+                    CompactionTransition::AutomaticFollowupScheduled => {
+                        region.update_schedule_compaction_millis()
+                    }
+                    CompactionTransition::DdlReady(mut ddls) => {
+                        self.handle_ddl_requests(&mut ddls).await
+                    }
+                    CompactionTransition::NoAction => {}
+                }
+            }
+        }
+    }
+
     pub(crate) async fn handle_compaction_pick_finished(
         &mut self,
         region_id: RegionId,
@@ -45,8 +132,8 @@ impl<S> RegionWorkerLoop<S> {
         let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
-        // A terminal pick (canceled, no plan, or failed) may remove the
-        // compaction status and release DDLs fenced behind its picking phase.
+        // A terminal pick (canceled, no plan, or failed) may return the region
+        // to idle and release DDLs fenced behind its picking phase.
         // Such a pick never produces an execution callback, so the worker must
         // execute the returned DDLs from this notification.
         let transition = self
@@ -140,13 +227,13 @@ impl<S> RegionWorkerLoop<S> {
             request.edit.files_to_remove.len(),
         );
 
-        region.version_control.apply_edit(
-            Some(request.edit.clone()),
-            &[],
-            region.file_purger.clone(),
-        );
+        self.apply_published_edit(&region, request.edit.clone(), &[])
+            .await;
 
-        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add);
+        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
+            .into_iter()
+            .filter(needs_background_indexes)
+            .collect::<Vec<_>>();
 
         // compaction finished.
         request.on_success();
@@ -161,6 +248,7 @@ impl<S> RegionWorkerLoop<S> {
                     region_id,
                     build_type: IndexBuildType::Compact,
                     file_metas: index_build_file_metas,
+                    result_senders: Vec::new(),
                 },
                 OptionOutputTx::new(None),
             )
@@ -189,36 +277,6 @@ impl<S> RegionWorkerLoop<S> {
         }
     }
 
-    pub(crate) async fn handle_compaction_cancelled(
-        &mut self,
-        region_id: RegionId,
-        request: CompactionCancelled,
-    ) where
-        S: LogStore,
-    {
-        let execution = request.execution.clone();
-        let is_current = self.regions.get_region(region_id).is_some_and(|_| {
-            self.compaction_scheduler
-                .is_current_execution(region_id, &execution)
-        });
-        request.on_success();
-
-        if !is_current {
-            return;
-        }
-
-        // Reuse the scheduler's finish path to wake pending DDLs after a cooperative stop.
-        let mut pending_ddls = self
-            .compaction_scheduler
-            .on_execution_cancelled(region_id, &execution)
-            .await;
-        if !pending_ddls.is_empty() {
-            self.listener.on_compaction_result_notified(region_id).await;
-        }
-
-        self.handle_ddl_requests(&mut pending_ddls).await;
-    }
-
     /// When compaction fails, we simply log the error.
     pub(crate) async fn handle_compaction_failure(&mut self, req: CompactionFailed) {
         if self.regions.get_region(req.region_id).is_none() {
@@ -242,9 +300,9 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Schedule compaction for the region if necessary.
     pub(crate) async fn schedule_compaction(&mut self, region: &MitoRegionRef) {
-        if region.is_staging() || region.is_enter_staging() {
+        if region.in_staging_session() || region.is_enter_staging() || region.is_truncating() {
             info!(
-                "Region {} is staging or entering staging, skip compaction",
+                "Region {} is staging, entering staging, or truncating, skip compaction",
                 region.region_id
             );
             return;

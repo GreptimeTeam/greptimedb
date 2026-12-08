@@ -35,9 +35,12 @@ use store_api::region_engine::{
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
 use crate::read::pruner::{PartitionPruner, Pruner};
-use crate::read::scan_region::{ScanInput, StreamContext};
+#[cfg(test)]
+use crate::read::scan_region::ScanInput;
+use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::{
-    PartitionMetrics, PartitionMetricsList, scan_flat_file_ranges, scan_flat_mem_ranges,
+    PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
+    scan_flat_mem_ranges,
 };
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream};
 use crate::read::{ScannerMetrics, scan_util};
@@ -58,15 +61,10 @@ pub struct UnorderedScan {
 
 impl UnorderedScan {
     /// Creates a new [UnorderedScan].
-    pub(crate) fn new(input: ScanInput) -> Self {
-        let mut properties = ScannerProperties::default()
-            .with_append_mode(input.append_mode)
-            .with_total_rows(input.total_rows())
-            .with_total_rows_is_exact(input.append_mode && input.total_rows_is_exact());
-        if let Some(counters) = input.query_stat_counters.clone() {
-            properties.set_query_stat_counters(counters);
-        }
-        let stream_ctx = Arc::new(StreamContext::unordered_scan_ctx(input));
+    pub(crate) fn new(stream_ctx: StreamContext) -> Self {
+        let input = &stream_ctx.input;
+        let mut properties = input.scanner_properties();
+        let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
         // Create the shared pruner with number of workers equal to CPU cores.
@@ -89,8 +87,9 @@ impl UnorderedScan {
     pub(crate) async fn build_stream(&self) -> Result<SendableRecordBatchStream, BoxedError> {
         let metrics_set = ExecutionPlanMetricsSet::new();
         let part_num = self.properties.num_partitions();
+        let ctx = QueryScanContext::default();
         let streams = (0..part_num)
-            .map(|i| self.scan_partition(&QueryScanContext::default(), &metrics_set, i))
+            .map(|i| self.scan_partition(&ctx, &metrics_set, i))
             .collect::<Result<Vec<_>, BoxedError>>()?;
         let stream = stream! {
             for mut stream in streams {
@@ -133,6 +132,7 @@ impl UnorderedScan {
                         *index,
                         range_meta.time_range,
                     );
+                    let stream = prepare_flat_mem_stream(stream_ctx.clone(), stream);
                     for await record_batch in stream {
                         yield record_batch?;
                     }
@@ -358,6 +358,7 @@ impl RegionScanner for UnorderedScan {
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
+        self.properties.clear_exact_num_rows();
         self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
     }
 
@@ -383,20 +384,8 @@ impl RegionScanner for UnorderedScan {
 
 impl DisplayAs for UnorderedScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "UnorderedScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-                self.metrics_list.format_verbose_metrics(f)
-            }
-        }
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, None, t, f)
     }
 }
 

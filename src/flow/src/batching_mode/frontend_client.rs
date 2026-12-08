@@ -26,6 +26,7 @@ use common_grpc::channel_manager::{ChannelConfig, ChannelManager, load_client_tl
 use common_meta::peer::{Peer, PeerDiscovery};
 use common_query::{Output, OutputData};
 use common_telemetry::warn;
+use common_time::Timezone;
 use futures::stream::{FuturesUnordered, StreamExt};
 use meta_client::client::MetaClient;
 use query::datafusion::QUERY_PARALLELISM_HINT;
@@ -295,6 +296,7 @@ impl FrontendClient {
             control_channel_manager,
             query: _,
             batch_opts,
+            ..
         } = self
         else {
             return UnexpectedSnafu {
@@ -362,12 +364,39 @@ impl FrontendClient {
         })
     }
 
-    /// Execute a SQL statement on the frontend.
-    pub async fn sql(&self, catalog: &str, schema: &str, sql: &str) -> Result<Output, Error> {
+    /// Executes SQL with optional Flow budget extensions and an optional
+    /// timezone override.
+    ///
+    /// `timezone`, when set, overrides the session timezone for this statement.
+    ///
+    /// `extensions` are forwarded to the executing frontend exactly like
+    /// `query_with_terminal_metrics` does: as query context extensions in
+    /// standalone mode and as Flow extensions on the Flight request in
+    /// distributed mode.
+    ///
+    /// A flow-owned SQL statement must pass the budget extensions of the flow
+    /// that issues it (`flow.max_memory_bytes` together with `flow.flow_id`, as
+    /// returned by `BatchingTask::memory_budget_extensions`); a statement that
+    /// omits them while the flow declares a `max_memory` budget escapes that
+    /// budget and can run unbounded. Callers that issue a statement not owned by
+    /// a flow pass an empty slice.
+    pub async fn sql(
+        &self,
+        catalog: &str,
+        schema: &str,
+        sql: &str,
+        extensions: &[(&str, &str)],
+        timezone: Option<Timezone>,
+    ) -> Result<Output, Error> {
         match self {
             FrontendClient::Distributed { .. } => {
-                let db = self.get_random_active_frontend(catalog, schema).await?;
+                let mut db = self.get_random_active_frontend(catalog, schema).await?;
+                if let Some(timezone) = timezone {
+                    db.database.set_timezone(timezone.to_string());
+                }
                 db.database
+                    .flight_request()
+                    .with_flow_extensions(extensions)
                     .sql(sql)
                     .await
                     .map_err(BoxedError::new)
@@ -376,40 +405,46 @@ impl FrontendClient {
             FrontendClient::Standalone {
                 database_client, ..
             } => {
-                let ctx = QueryContextBuilder::default()
+                // Each request gets fresh query state, including read snapshots.
+                let mut ctx = QueryContextBuilder::default()
                     .current_catalog(catalog.to_string())
                     .current_schema(schema.to_string())
-                    .build();
-                let ctx = Arc::new(ctx);
-                {
-                    let database_client = {
-                        database_client
-                            .handler
-                            .lock()
-                            .map_err(|e| {
-                                UnexpectedSnafu {
-                                    reason: format!("Failed to lock database client: {e}"),
-                                }
-                                .build()
-                            })?
-                            .as_ref()
-                            .context(UnexpectedSnafu {
-                                reason: "Standalone's frontend instance is not set",
-                            })?
-                            .upgrade()
-                            .context(UnexpectedSnafu {
-                                reason: "Failed to upgrade database client",
-                            })?
-                    };
-                    let req = Request::Query(QueryRequest {
-                        query: Some(Query::Sql(sql.to_string())),
-                    });
-                    database_client
-                        .do_query(req, ctx)
-                        .await
-                        .map_err(BoxedError::new)
-                        .context(ExternalSnafu)
+                    .extensions(HashMap::from_iter(
+                        extensions
+                            .iter()
+                            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+                    ));
+                if let Some(timezone) = timezone {
+                    ctx = ctx.timezone(timezone);
                 }
+                let ctx = Arc::new(ctx.build());
+                let database_client = {
+                    database_client
+                        .handler
+                        .lock()
+                        .map_err(|e| {
+                            UnexpectedSnafu {
+                                reason: format!("Failed to lock database client: {e}"),
+                            }
+                            .build()
+                        })?
+                        .as_ref()
+                        .context(UnexpectedSnafu {
+                            reason: "Standalone's frontend instance is not set",
+                        })?
+                        .upgrade()
+                        .context(UnexpectedSnafu {
+                            reason: "Failed to upgrade database client",
+                        })?
+                };
+                let req = Request::Query(QueryRequest {
+                    query: Some(Query::Sql(sql.to_string())),
+                });
+                database_client
+                    .do_query(req, ctx)
+                    .await
+                    .map_err(BoxedError::new)
+                    .context(ExternalSnafu)
             }
         }
     }
@@ -500,10 +535,10 @@ impl FrontendClient {
                 query, batch_opts, ..
             } => {
                 let query_parallelism = query.parallelism.to_string();
-                let hints = vec![
-                    (QUERY_PARALLELISM_HINT, query_parallelism.as_str()),
-                    (READ_PREFERENCE_HINT, batch_opts.read_preference.as_ref()),
-                ];
+                let mut hints = vec![(READ_PREFERENCE_HINT, batch_opts.read_preference.as_ref())];
+                if query.parallelism > 0 {
+                    hints.push((QUERY_PARALLELISM_HINT, query_parallelism.as_str()));
+                }
                 let db = self.get_random_active_frontend(catalog, schema).await?;
                 *peer_desc = Some(PeerDesc::Dist {
                     peer: db.peer.clone(),
@@ -522,12 +557,16 @@ impl FrontendClient {
             FrontendClient::Standalone {
                 database_client,
                 query,
+                ..
             } => {
                 *peer_desc = Some(PeerDesc::Standalone);
-                let mut extensions_map = HashMap::from([(
-                    QUERY_PARALLELISM_HINT.to_string(),
-                    query.parallelism.to_string(),
-                )]);
+                let mut extensions_map = HashMap::new();
+                if query.parallelism > 0 {
+                    extensions_map.insert(
+                        QUERY_PARALLELISM_HINT.to_string(),
+                        query.parallelism.to_string(),
+                    );
+                }
                 for (key, value) in extensions {
                     extensions_map.insert((*key).to_string(), (*value).to_string());
                 }
@@ -570,82 +609,6 @@ impl FrontendClient {
         }
     }
 
-    /// Handle an insert request with one attempt.
-    ///
-    /// Unlike [`Self::handle`], this does not use the batching retry policy. It
-    /// is intended for stateless streaming sinks, where retrying an insert can
-    /// duplicate rows.
-    pub(crate) async fn handle_insert_once(
-        &self,
-        req: api::v1::greptime_request::Request,
-        catalog: &str,
-        schema: &str,
-        peer_desc: &mut Option<PeerDesc>,
-    ) -> Result<u32, Error> {
-        match self {
-            FrontendClient::Distributed { .. } => {
-                let db = self.get_random_active_frontend(catalog, schema).await?;
-
-                *peer_desc = Some(PeerDesc::Dist {
-                    peer: db.peer.clone(),
-                });
-
-                db.database
-                    .handle(req.clone())
-                    .await
-                    .with_context(|_| InvalidRequestSnafu {
-                        context: format!("Failed to handle request at {:?}: {:?}", db.peer, req),
-                    })
-            }
-            FrontendClient::Standalone {
-                database_client,
-                query,
-            } => {
-                let ctx = QueryContextBuilder::default()
-                    .current_catalog(catalog.to_string())
-                    .current_schema(schema.to_string())
-                    .channel(Channel::Internal)
-                    .extensions(HashMap::from([(
-                        QUERY_PARALLELISM_HINT.to_string(),
-                        query.parallelism.to_string(),
-                    )]))
-                    .build();
-                let ctx = Arc::new(ctx);
-                let database_client = {
-                    database_client
-                        .handler
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .context(UnexpectedSnafu {
-                            reason: "Standalone's frontend instance is not set",
-                        })?
-                        .upgrade()
-                        .context(UnexpectedSnafu {
-                            reason: "Failed to upgrade database client",
-                        })?
-                };
-                let resp: common_query::Output = database_client
-                    .do_query(req, ctx)
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(ExternalSnafu)?;
-                match resp.data {
-                    common_query::OutputData::AffectedRows(rows) => rows.try_into().map_err(|_| {
-                        UnexpectedSnafu {
-                            reason: format!("Failed to convert rows to u32: {}", rows),
-                        }
-                        .build()
-                    }),
-                    _ => UnexpectedSnafu {
-                        reason: "Unexpected output data",
-                    }
-                    .fail(),
-                }
-            }
-        }
-    }
-
     /// Handle a request to frontend
     pub(crate) async fn handle(
         &self,
@@ -664,14 +627,16 @@ impl FrontendClient {
                     peer: db.peer.clone(),
                 });
 
+                let query_parallelism = query.parallelism.to_string();
+                let mut hints = vec![(READ_PREFERENCE_HINT, batch_opts.read_preference.as_ref())];
+                if query.parallelism > 0 {
+                    hints.push((QUERY_PARALLELISM_HINT, query_parallelism.as_str()));
+                }
                 db.database
                     .handle_with_retry(
                         req.clone(),
                         batch_opts.experimental_grpc_max_retries,
-                        &[
-                            (QUERY_PARALLELISM_HINT, &query.parallelism.to_string()),
-                            (READ_PREFERENCE_HINT, batch_opts.read_preference.as_ref()),
-                        ],
+                        &hints,
                     )
                     .await
                     .with_context(|_| InvalidRequestSnafu {
@@ -681,14 +646,19 @@ impl FrontendClient {
             FrontendClient::Standalone {
                 database_client,
                 query,
+                ..
             } => {
                 let ctx = QueryContextBuilder::default()
                     .current_catalog(catalog.to_string())
                     .current_schema(schema.to_string())
-                    .extensions(HashMap::from([(
-                        QUERY_PARALLELISM_HINT.to_string(),
-                        query.parallelism.to_string(),
-                    )]))
+                    .extensions(if query.parallelism > 0 {
+                        HashMap::from([(
+                            QUERY_PARALLELISM_HINT.to_string(),
+                            query.parallelism.to_string(),
+                        )])
+                    } else {
+                        HashMap::new()
+                    })
                     .build();
                 let ctx = Arc::new(ctx);
                 {
@@ -866,12 +836,13 @@ mod tests {
     struct MetricsHandler;
 
     #[derive(Debug)]
-    struct InsertOnceHandler {
+    struct ExtensionAwareHandler;
+
+    /// Records the extensions of every standalone query context it receives.
+    struct CapturingExtensionHandler {
+        extensions: Arc<Mutex<HashMap<String, String>>>,
         calls: Arc<AtomicUsize>,
     }
-
-    #[derive(Debug)]
-    struct ExtensionAwareHandler;
 
     #[derive(Debug)]
     struct SnapshotBindingHandler;
@@ -902,19 +873,6 @@ mod tests {
             _ctx: QueryContextRef,
         ) -> std::result::Result<Output, BoxedError> {
             Ok(Output::new_with_affected_rows(0))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl GrpcQueryHandlerWithBoxedError for InsertOnceHandler {
-        async fn do_query(
-            &self,
-            _query: Request,
-            ctx: QueryContextRef,
-        ) -> std::result::Result<Output, BoxedError> {
-            assert_eq!(ctx.channel(), Channel::Internal);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Output::new_with_affected_rows(1))
         }
     }
 
@@ -961,6 +919,30 @@ mod tests {
             assert_eq!(ctx.channel(), Channel::Internal);
             Ok(Output::new_with_affected_rows(1))
         }
+    }
+
+    #[async_trait::async_trait]
+    impl GrpcQueryHandlerWithBoxedError for CapturingExtensionHandler {
+        async fn do_query(
+            &self,
+            _query: Request,
+            ctx: QueryContextRef,
+        ) -> std::result::Result<Output, BoxedError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.extensions.lock().unwrap() = ctx.extensions();
+            Ok(Output::new_with_affected_rows(0))
+        }
+    }
+
+    /// The sorted `flow.*` extension keys of a query context.
+    fn flow_extension_keys(extensions: &HashMap<String, String>) -> Vec<&str> {
+        let mut keys = extensions
+            .keys()
+            .filter(|key| key.starts_with("flow."))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
     }
 
     #[async_trait::async_trait]
@@ -1066,6 +1048,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sql_timezone_and_fresh_context() {
+        struct ContextHandler {
+            expected_timezone: Timezone,
+            contexts: Mutex<Vec<QueryContextRef>>,
+        }
+
+        #[async_trait::async_trait]
+        impl GrpcQueryHandlerWithBoxedError for ContextHandler {
+            async fn do_query(
+                &self,
+                request: Request,
+                ctx: QueryContextRef,
+            ) -> std::result::Result<Output, BoxedError> {
+                assert_eq!(ctx.current_catalog(), "test_catalog");
+                assert_eq!(ctx.current_schema(), "test_schema");
+                assert_eq!(ctx.timezone(), self.expected_timezone);
+                assert!(ctx.snapshots().is_empty());
+                ctx.set_snapshot(1, 42);
+                self.contexts.lock().unwrap().push(ctx);
+                assert!(matches!(request, Request::Query(QueryRequest {
+                    query: Some(Query::Sql(sql)),
+                }) if sql == "SELECT to_unixtime('2026-01-01 00:00:00')"));
+                Ok(Output::new_with_affected_rows(0))
+            }
+        }
+
+        for timezone in [None, Some("UTC"), Some("+08:00")] {
+            let timezone = timezone.map(|tz| Timezone::from_tz_string(tz).unwrap());
+            let handler = Arc::new(ContextHandler {
+                expected_timezone: timezone
+                    .clone()
+                    .unwrap_or_else(|| QueryContextBuilder::default().build().timezone()),
+                contexts: Mutex::new(Vec::new()),
+            });
+            let grpc_handler: Arc<dyn GrpcQueryHandlerWithBoxedError> = handler.clone();
+            let client = FrontendClient::from_grpc_handler(
+                Arc::downgrade(&grpc_handler),
+                QueryOptions::default(),
+            );
+            for _ in 0..2 {
+                client
+                    .sql(
+                        "test_catalog",
+                        "test_schema",
+                        "SELECT to_unixtime('2026-01-01 00:00:00')",
+                        &[],
+                        timezone.clone(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let contexts = handler.contexts.lock().unwrap();
+            assert_eq!(contexts.len(), 2);
+            assert!(!Arc::ptr_eq(&contexts[0], &contexts[1]));
+        }
+    }
+
+    #[tokio::test]
     async fn wait_initialized() {
         let (client, handler_mut) =
             FrontendClient::from_empty_grpc_handler(QueryOptions::default());
@@ -1111,28 +1151,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_insert_once_calls_standalone_handler_once() {
+    async fn test_sql_forwards_given_extensions_in_standalone_mode() {
+        let extensions = Arc::new(Mutex::new(HashMap::new()));
         let calls = Arc::new(AtomicUsize::new(0));
-        let handler: Arc<dyn GrpcQueryHandlerWithBoxedError> = Arc::new(InsertOnceHandler {
-            calls: calls.clone(),
-        });
+        let handler: Arc<dyn GrpcQueryHandlerWithBoxedError> =
+            Arc::new(CapturingExtensionHandler {
+                extensions: extensions.clone(),
+                calls: calls.clone(),
+            });
         let client =
             FrontendClient::from_grpc_handler(Arc::downgrade(&handler), QueryOptions::default());
-        let mut peer_desc = None;
 
-        let affected_rows = client
-            .handle_insert_once(
-                Request::RowInserts(api::v1::RowInsertRequests { inserts: vec![] }),
+        client
+            .sql(
                 "greptime",
                 "public",
-                &mut peer_desc,
+                "select 1",
+                &[
+                    (query::options::FLOW_MAX_MEMORY_BYTES, "536870912"),
+                    (query::options::FLOW_ID, "7"),
+                ],
+                None,
             )
             .await
             .unwrap();
 
-        assert_eq!(affected_rows, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(peer_desc.is_none());
+        let captured = extensions.lock().unwrap();
+        assert_eq!(
+            captured
+                .get(query::options::FLOW_MAX_MEMORY_BYTES)
+                .map(String::as_str),
+            Some("536870912")
+        );
+        assert_eq!(
+            captured.get(query::options::FLOW_ID).map(String::as_str),
+            Some("7")
+        );
+        // Nothing else is invented for the flow-owned statement. The query
+        // context adds unrelated internal extensions (e.g. `remote_query_id`),
+        // so only the flow-owned keys are inspected here.
+        assert_eq!(
+            flow_extension_keys(&captured),
+            ["flow.flow_id", "flow.max_memory_bytes"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_without_extensions_forwards_no_flow_extension_in_standalone_mode() {
+        let extensions = Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn GrpcQueryHandlerWithBoxedError> =
+            Arc::new(CapturingExtensionHandler {
+                extensions: extensions.clone(),
+                calls: calls.clone(),
+            });
+        let client =
+            FrontendClient::from_grpc_handler(Arc::downgrade(&handler), QueryOptions::default());
+
+        client
+            .sql("greptime", "public", "select 1", &[], None)
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let captured = extensions.lock().unwrap();
+        assert!(
+            flow_extension_keys(&captured).is_empty(),
+            "a caller without extensions must not forward any flow extension: {captured:?}"
+        );
     }
 
     #[tokio::test]

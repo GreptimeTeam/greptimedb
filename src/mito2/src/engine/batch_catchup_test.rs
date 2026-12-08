@@ -27,6 +27,7 @@ use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::engine::object_store_wal_test::CANDIDATE_LEASE_ID;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, TestEnv, build_rows, flush_region,
     kafka_log_store_factory, prepare_test_for_kafka_log_store, put_rows, rows_schema,
@@ -184,8 +185,9 @@ async fn test_batch_catchup_with_format(factory: Option<LogStoreFactory>, flat_f
                     set_writable: true,
                     entry_id: None,
                     metadata_entry_id: None,
-                    location_id: None,
                     checkpoint: None,
+                    source_node_id: None,
+                    candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 },
             )
         })
@@ -231,8 +233,9 @@ async fn test_batch_catchup_err_with_format(factory: Option<LogStoreFactory>, fl
                     set_writable: true,
                     entry_id: None,
                     metadata_entry_id: None,
-                    location_id: None,
                     checkpoint: None,
+                    source_node_id: None,
+                    candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 },
             )
         })

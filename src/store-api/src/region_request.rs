@@ -23,11 +23,11 @@ use api::v1::column_def::{
 };
 use api::v1::region::bulk_insert_request::Body;
 use api::v1::region::{
-    AlterRequest, AlterRequests, BuildIndexRequest, BulkInsertRequest,
+    AlterRequest, AlterRequests, BuildIndexRequest, BulkInsertRequest, CancelCompactionRequest,
     CleanUpRequest as PbCleanUpRequest, CloseRequest, CompactRequest, CreateRequest,
-    CreateRequests, DeleteRequests, DropRequest, DropRequests, FlushRequest, InsertRequests,
-    OpenRequest, TruncateRequest, alter_request, build_index_request, compact_request,
-    region_request, truncate_request,
+    CreateRequests, DeleteRequests, DiscardPendingTailsRequest, DropRequest, DropRequests,
+    FlushRequest, InsertRequests, OpenRequest, TruncateRequest, alter_request, build_index_request,
+    compact_request, region_request, truncate_request,
 };
 use api::v1::{
     self, Analyzer, ArrowIpc, FulltextBackend as PbFulltextBackend, Option as PbOption, Rows,
@@ -60,9 +60,10 @@ use crate::metadata::{
 use crate::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
 use crate::metrics;
 use crate::mito_engine_options::{
-    APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, MAX_ROW_GROUP_ROW_COUNT,
-    MAX_ROW_GROUP_ROW_COUNT_LIMIT, PRESERVE_ROW_SEQUENCE, SKIP_WAL_KEY, SST_FORMAT_KEY, TTL_KEY,
-    TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+    APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
+    MAX_ROW_GROUP_ROW_COUNT, MAX_ROW_GROUP_ROW_COUNT_LIMIT, PRESERVE_ROW_SEQUENCE, SKIP_WAL_KEY,
+    SST_FORMAT_KEY, TTL_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
     TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, WRITE_BUFFER_SIZE_KEY,
 };
@@ -160,6 +161,8 @@ pub enum RegionRequest {
     Alter(RegionAlterRequest),
     Flush(RegionFlushRequest),
     Compact(RegionCompactRequest),
+    CancelCompaction(RegionCancelCompactionRequest),
+    DiscardPendingTails(RegionDiscardPendingTailsRequest),
     BuildIndex(RegionBuildIndexRequest),
     Truncate(RegionTruncateRequest),
     Catchup(RegionCatchupRequest),
@@ -183,6 +186,10 @@ impl RegionRequest {
             region_request::Body::Alter(alter) => make_region_alter(alter),
             region_request::Body::Flush(flush) => make_region_flush(flush),
             region_request::Body::Compact(compact) => make_region_compact(compact),
+            region_request::Body::CancelCompaction(cancel) => make_region_cancel_compaction(cancel),
+            region_request::Body::DiscardPendingTails(discard) => {
+                make_region_discard_pending_tails(discard)
+            }
             region_request::Body::BuildIndex(index) => make_region_build_index(index),
             region_request::Body::Truncate(truncate) => make_region_truncate(truncate),
             region_request::Body::Creates(creates) => make_region_creates(creates),
@@ -213,47 +220,55 @@ impl RegionRequest {
     }
 }
 
+/// Converts one insert, treating absent rows as a no-op like vector inserts.
+pub fn make_region_put(
+    request: api::v1::region::InsertRequest,
+) -> Option<(RegionId, RegionPutRequest)> {
+    request.rows.map(|rows| {
+        (
+            request.region_id.into(),
+            RegionPutRequest {
+                rows,
+                hint: None,
+                skip_wal: request.skip_wal,
+                partition_expr_version: request.partition_expr_version.map(|version| version.value),
+            },
+        )
+    })
+}
+
 fn make_region_puts(inserts: InsertRequests) -> Result<Vec<(RegionId, RegionRequest)>> {
-    let requests = inserts
+    Ok(inserts
         .requests
         .into_iter()
-        .filter_map(|r| {
-            let region_id = r.region_id.into();
-            r.rows.map(|rows| {
-                (
-                    region_id,
-                    RegionRequest::Put(RegionPutRequest {
-                        rows,
-                        hint: None,
-                        skip_wal: r.skip_wal,
-                        partition_expr_version: r.partition_expr_version.map(|v| v.value),
-                    }),
-                )
-            })
-        })
-        .collect();
-    Ok(requests)
+        .filter_map(make_region_put)
+        .map(|(region_id, request)| (region_id, RegionRequest::Put(request)))
+        .collect())
+}
+
+/// Converts one delete, treating absent rows as a no-op like vector deletes.
+pub fn make_region_delete(
+    request: api::v1::region::DeleteRequest,
+) -> Option<(RegionId, RegionDeleteRequest)> {
+    request.rows.map(|rows| {
+        (
+            request.region_id.into(),
+            RegionDeleteRequest {
+                rows,
+                hint: None,
+                partition_expr_version: request.partition_expr_version.map(|version| version.value),
+            },
+        )
+    })
 }
 
 fn make_region_deletes(deletes: DeleteRequests) -> Result<Vec<(RegionId, RegionRequest)>> {
-    let requests = deletes
+    Ok(deletes
         .requests
         .into_iter()
-        .filter_map(|r| {
-            let region_id = r.region_id.into();
-            r.rows.map(|rows| {
-                (
-                    region_id,
-                    RegionRequest::Delete(RegionDeleteRequest {
-                        rows,
-                        hint: None,
-                        partition_expr_version: r.partition_expr_version.map(|v| v.value),
-                    }),
-                )
-            })
-        })
-        .collect();
-    Ok(requests)
+        .filter_map(make_region_delete)
+        .map(|(region_id, request)| (region_id, RegionRequest::Delete(request)))
+        .collect())
 }
 
 fn parse_region_create(create: CreateRequest) -> Result<(RegionId, RegionCreateRequest)> {
@@ -435,6 +450,36 @@ fn make_region_compact(compact: CompactRequest) -> Result<Vec<(RegionId, RegionR
             options,
             parallelism,
             time_range,
+        }),
+    )])
+}
+
+fn make_region_cancel_compaction(
+    cancel: CancelCompactionRequest,
+) -> Result<Vec<(RegionId, RegionRequest)>> {
+    let region_id = cancel.region_id.into();
+    ensure!(
+        !cancel.task_id.trim().is_empty(),
+        InvalidRegionRequestSnafu {
+            region_id,
+            err: "compaction task_id must not be empty".to_string(),
+        }
+    );
+    Ok(vec![(
+        region_id,
+        RegionRequest::CancelCompaction(RegionCancelCompactionRequest {
+            task_id: cancel.task_id,
+        }),
+    )])
+}
+
+fn make_region_discard_pending_tails(
+    discard: DiscardPendingTailsRequest,
+) -> Result<Vec<(RegionId, RegionRequest)>> {
+    Ok(vec![(
+        discard.region_id.into(),
+        RegionRequest::DiscardPendingTails(RegionDiscardPendingTailsRequest {
+            node_id: discard.datanode_id,
         }),
     )])
 }
@@ -735,6 +780,12 @@ impl RegionCleanUpRequest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegionCloseRequest {
     /// Whether to flush the region before closing it.
+    ///
+    /// When set and the engine cannot flush the region's unflushed data in its
+    /// current state, the request fails with a retryable error and the region
+    /// is not removed, so a retry of the close reaches it. An engine may
+    /// instead close the region without the flush when no retry could perform
+    /// it, and logs that it waived the flush.
     pub flush_on_close: bool,
 }
 
@@ -1561,7 +1612,27 @@ fn json_settings_from_proto(settings: v1::JsonSettings) -> Result<JsonSettings> 
             Ok(JsonTypeHint {
                 path: hint.path,
                 data_type,
-                inverted_index: false,
+                inverted_index: hint.inverted_index,
+                fulltext_index: hint
+                    .fulltext_index
+                    .map(api::v1::column_def::json_fulltext_options_from_proto)
+                    .transpose()
+                    .map_err(|err| {
+                        InvalidRawRegionRequestSnafu {
+                            err: err.to_string(),
+                        }
+                        .build()
+                    })?,
+                skipping_index: hint
+                    .skipping_index
+                    .map(api::v1::column_def::json_skipping_options_from_proto)
+                    .transpose()
+                    .map_err(|err| {
+                        InvalidRawRegionRequestSnafu {
+                            err: err.to_string(),
+                        }
+                        .build()
+                    })?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1595,6 +1666,8 @@ pub enum SetRegionOption {
     PreserveRowSequence(bool),
     // Whether to skip writing new WAL entries.
     SkipWal(bool),
+    /// Overrides per-output compaction parallelism; None restores the engine default.
+    CompactionOutputParallelism(Option<usize>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1608,6 +1681,7 @@ enum SetRegionOptionSerde {
     MaxRowGroupRowCount(Option<usize>),
     PreserveRowSequence(bool),
     SkipWal(bool),
+    CompactionOutputParallelism(Option<usize>),
 }
 
 impl Serialize for SetRegionOption {
@@ -1630,6 +1704,9 @@ impl Serialize for SetRegionOption {
             Self::MaxRowGroupRowCount(value) => SetRegionOptionSerde::MaxRowGroupRowCount(*value),
             Self::PreserveRowSequence(value) => SetRegionOptionSerde::PreserveRowSequence(*value),
             Self::SkipWal(value) => SetRegionOptionSerde::SkipWal(*value),
+            Self::CompactionOutputParallelism(value) => {
+                SetRegionOptionSerde::CompactionOutputParallelism(*value)
+            }
         };
         option.serialize(serializer)
     }
@@ -1659,6 +1736,9 @@ impl From<SetRegionOptionSerde> for SetRegionOption {
             SetRegionOptionSerde::MaxRowGroupRowCount(value) => Self::MaxRowGroupRowCount(value),
             SetRegionOptionSerde::PreserveRowSequence(value) => Self::PreserveRowSequence(value),
             SetRegionOptionSerde::SkipWal(value) => Self::SkipWal(value),
+            SetRegionOptionSerde::CompactionOutputParallelism(value) => {
+                Self::CompactionOutputParallelism(value)
+            }
         }
     }
 }
@@ -1702,6 +1782,7 @@ impl TryFrom<&PbOption> for SetRegionOption {
             | TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER
             | TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM
             | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER
+            | TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
             | TWCS_MAX_OUTPUT_FILE_SIZE
             | TWCS_TIME_WINDOW => Ok(Self::Twsc(key.clone(), value.clone())),
             SST_FORMAT_KEY => Ok(Self::Format(value.clone())),
@@ -1724,6 +1805,17 @@ impl TryFrom<&PbOption> for SetRegionOption {
                     return InvalidSetRegionOptionRequestSnafu { key, value }.fail();
                 }
                 Ok(Self::AutoFlushInterval(Some(interval)))
+            }
+            COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM => {
+                if value.is_empty() {
+                    return Ok(Self::CompactionOutputParallelism(None));
+                }
+                let parallelism = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|parallelism| *parallelism > 0)
+                    .ok_or_else(|| InvalidSetRegionOptionRequestSnafu { key, value }.build())?;
+                Ok(Self::CompactionOutputParallelism(Some(parallelism)))
             }
             MAX_ROW_GROUP_ROW_COUNT => {
                 if value.is_empty() {
@@ -1773,7 +1865,8 @@ impl From<&UnsetRegionOption> for SetRegionOption {
             UnsetRegionOption::TwcsInactiveWindowL1MergeTrigger => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
-            UnsetRegionOption::TwcsMaxOutputFileSize => {
+            UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow
+            | UnsetRegionOption::TwcsMaxOutputFileSize => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
             UnsetRegionOption::TwcsTimeWindow => {
@@ -1783,6 +1876,9 @@ impl From<&UnsetRegionOption> for SetRegionOption {
             UnsetRegionOption::MaxRowGroupRowCount => SetRegionOption::MaxRowGroupRowCount(None),
             UnsetRegionOption::WriteBufferSize => SetRegionOption::WriteBufferSize(None),
             UnsetRegionOption::PreserveRowSequence => SetRegionOption::PreserveRowSequence(false),
+            UnsetRegionOption::CompactionOutputParallelism => {
+                SetRegionOption::CompactionOutputParallelism(None)
+            }
         }
     }
 }
@@ -1799,10 +1895,12 @@ impl TryFrom<&str> for UnsetRegionOption {
             TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsActiveWindowL1MergeTrigger),
             TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM => Ok(Self::TwcsInactiveWindowTriggerFileNum),
             TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsInactiveWindowL1MergeTrigger),
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => Ok(Self::TwcsExperimentalMaxGroupsPerWindow),
             TWCS_MAX_OUTPUT_FILE_SIZE => Ok(Self::TwcsMaxOutputFileSize),
             TWCS_TIME_WINDOW => Ok(Self::TwcsTimeWindow),
             MAX_ROW_GROUP_ROW_COUNT => Ok(Self::MaxRowGroupRowCount),
             PRESERVE_ROW_SEQUENCE => Ok(Self::PreserveRowSequence),
+            COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM => Ok(Self::CompactionOutputParallelism),
             _ => InvalidUnsetRegionOptionRequestSnafu { key }.fail(),
         }
     }
@@ -1821,6 +1919,8 @@ pub enum UnsetRegionOption {
     WriteBufferSize,
     PreserveRowSequence,
     TwcsActiveWindowL1MergeTrigger,
+    CompactionOutputParallelism,
+    TwcsExperimentalMaxGroupsPerWindow,
 }
 
 impl UnsetRegionOption {
@@ -1833,10 +1933,12 @@ impl UnsetRegionOption {
             Self::TwcsActiveWindowL1MergeTrigger => TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
             Self::TwcsInactiveWindowTriggerFileNum => TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
             Self::TwcsInactiveWindowL1MergeTrigger => TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
+            Self::TwcsExperimentalMaxGroupsPerWindow => TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
             Self::TwcsMaxOutputFileSize => TWCS_MAX_OUTPUT_FILE_SIZE,
             Self::TwcsTimeWindow => TWCS_TIME_WINDOW,
             Self::MaxRowGroupRowCount => MAX_ROW_GROUP_ROW_COUNT,
             Self::PreserveRowSequence => PRESERVE_ROW_SEQUENCE,
+            Self::CompactionOutputParallelism => COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
         }
     }
 }
@@ -1857,7 +1959,12 @@ pub enum RegionFlushReason {
     RemoteWalPrune,
     /// Flush region before closing region.
     Closing,
-    /// Flush region before downgrading region.
+    /// Flush region before downgrading region. The engine may skip the whole flush when the
+    /// region's next leader recovers the memtable's rows from this node's WAL (a handover from the
+    /// durable last entry the downgrade reports; a takeover only the entries already stored);
+    /// otherwise it flushes the whole memtable. Sent to a region already set to
+    /// DowngradingLeader; an engine may answer RegionBusy for a region in another state, such as
+    /// a staging region with unflushed rows.
     Downgrading,
 }
 
@@ -1865,6 +1972,21 @@ pub enum RegionFlushReason {
 pub struct RegionFlushRequest {
     pub row_group_size: Option<usize>,
     pub reason: Option<RegionFlushReason>,
+}
+
+/// Cancels one exact live compaction identity without pausing future compactions.
+#[derive(Debug)]
+pub struct RegionCancelCompactionRequest {
+    pub task_id: String,
+}
+
+/// Discards the region's pending WAL tails, the WAL ranges it still has to recover, that
+/// datanode `node_id` wrote, without replaying them. Returns the number of discarded tails; a
+/// region without such tails returns 0 and changes nothing.
+#[derive(Debug)]
+pub struct RegionDiscardPendingTailsRequest {
+    /// The datanode that wrote the tails.
+    pub node_id: u64,
 }
 
 #[derive(Debug)]
@@ -1906,6 +2028,7 @@ pub enum RegionTruncateRequest {
     /// WAL is obsoleted last. Retrying is safe: a request against a region with nothing
     /// left to discard only re-attempts the WAL obsoletion.
     Unflushed,
+    /// Retires fully contained SST references.
     ByTimeRanges {
         /// Time ranges to truncate. Both bound are inclusive.
         /// only files that are fully contained in the time range will be truncated.
@@ -1917,7 +2040,8 @@ pub enum RegionTruncateRequest {
 /// Catchup region request.
 ///
 /// Makes a readonly region to catch up to leader region changes.
-/// There is no effect if it operating on a leader region.
+/// There is no effect if it operating on a leader region, unless the engine reports that the
+/// region is not a [confirmed leader](crate::region_engine::RegionEngine::is_confirmed_leader).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RegionCatchupRequest {
     /// Sets it to writable if it's available after it has caught up with all changes.
@@ -1929,10 +2053,17 @@ pub struct RegionCatchupRequest {
     /// The `entry_id` that was expected to reply to.
     /// `None` stands replaying to latest.
     pub metadata_entry_id: Option<entry::Id>,
-    /// The hint for replaying memtable.
-    pub location_id: Option<u64>,
     /// Replay checkpoint.
     pub checkpoint: Option<ReplayCheckpoint>,
+    /// Id of the datanode that led the region before: the one that reported `entry_id`, or,
+    /// without `entry_id`, the one a takeover takes the region over from.
+    pub source_node_id: Option<u64>,
+    /// The candidate lease id of the migration's registration of this region, which a takeover
+    /// waits for before it commits: a catchup with `set_writable`, `source_node_id` and no
+    /// `entry_id`, of a region whose manifest is published conditionally. Only a catchup with the
+    /// id of the catchup that promoted a region awaiting its Leader lease repeats it; a catchup
+    /// without an id never does.
+    pub candidate_lease_id: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2030,6 +2161,8 @@ impl fmt::Display for RegionRequest {
             RegionRequest::Alter(_) => write!(f, "Alter"),
             RegionRequest::Flush(_) => write!(f, "Flush"),
             RegionRequest::Compact(_) => write!(f, "Compact"),
+            RegionRequest::CancelCompaction(_) => write!(f, "CancelCompaction"),
+            RegionRequest::DiscardPendingTails(_) => write!(f, "DiscardPendingTails"),
             RegionRequest::BuildIndex(_) => write!(f, "BuildIndex"),
             RegionRequest::Truncate(_) => write!(f, "Truncate"),
             RegionRequest::Catchup(_) => write!(f, "Catchup"),
@@ -2054,6 +2187,54 @@ mod tests {
 
     use super::*;
     use crate::metadata::RegionMetadataBuilder;
+
+    #[test]
+    fn test_cancel_compaction_request_conversion() {
+        let region_id = RegionId::new(7, 3);
+        let requests = RegionRequest::try_from_request_body(
+            region_request::Body::CancelCompaction(CancelCompactionRequest {
+                region_id: region_id.as_u64(),
+                task_id: "task-1".to_string(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, region_id);
+        let RegionRequest::CancelCompaction(request) = &requests[0].1 else {
+            panic!("expected cancellation")
+        };
+        assert_eq!(request.task_id, "task-1");
+        for task_id in ["", " ", "\t\n"] {
+            assert!(
+                RegionRequest::try_from_request_body(region_request::Body::CancelCompaction(
+                    CancelCompactionRequest {
+                        region_id: region_id.as_u64(),
+                        task_id: task_id.to_string()
+                    }
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_discard_pending_tails_request_wire() {
+        use api::v1::region::RegionRequest as PbRegionRequest;
+        use prost::Message;
+
+        let bytes = include_bytes!(
+            "../../../tests/compatibility/wire/discard_pending_tails/discard_pending_tails.pb"
+        );
+        let request = PbRegionRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(request.encode_to_vec(), bytes);
+        let mut requests = RegionRequest::try_from_request_body(request.body.unwrap()).unwrap();
+        let (region_id, request) = requests.remove(0);
+        assert_eq!(RegionId::new(1024, 1), region_id);
+        let RegionRequest::DiscardPendingTails(request) = request else {
+            panic!("expected a pending tails discard, got {request:?}")
+        };
+        assert_eq!(7, request.node_id);
+    }
 
     #[test]
     fn test_build_index_options_round_trip() {
@@ -2210,6 +2391,42 @@ mod tests {
             location: None,
         })
         .unwrap_err();
+    }
+
+    #[test]
+    fn test_compaction_output_parallelism_set_unset_and_serde() {
+        for (raw, expected) in [("", None), ("1", Some(1)), ("4", Some(4))] {
+            let option = SetRegionOption::try_from(&PbOption {
+                key: COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM.to_string(),
+                value: raw.to_string(),
+            })
+            .unwrap();
+            assert_eq!(
+                SetRegionOption::CompactionOutputParallelism(expected),
+                option
+            );
+            let json = serde_json::to_string(&option).unwrap();
+            assert_eq!(
+                option,
+                serde_json::from_str::<SetRegionOption>(&json).unwrap()
+            );
+        }
+        for raw in ["0", "-1", "1.5", "invalid", "18446744073709551616"] {
+            assert!(
+                SetRegionOption::try_from(&PbOption {
+                    key: COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM.to_string(),
+                    value: raw.to_string(),
+                })
+                .is_err()
+            );
+        }
+        let unset =
+            UnsetRegionOption::try_from(COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM).unwrap();
+        assert_eq!(COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM, unset.as_str());
+        assert_eq!(
+            SetRegionOption::CompactionOutputParallelism(None),
+            (&unset).into()
+        );
     }
 
     #[test]
@@ -2388,6 +2605,7 @@ mod tests {
             "compaction.twcs.active_window.l1_merge_trigger",
             "compaction.twcs.inactive_window.trigger_file_num",
             "compaction.twcs.inactive_window.l1_merge_trigger",
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
         ] {
             let option = PbOption {
                 key: key.to_string(),
@@ -2416,6 +2634,10 @@ mod tests {
                 "compaction.twcs.inactive_window.trigger_file_num",
                 UnsetRegionOption::TwcsInactiveWindowTriggerFileNum,
             ),
+            (
+                TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+                UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow,
+            ),
         ] {
             assert_eq!(expected, UnsetRegionOption::try_from(key).unwrap());
             assert_eq!(
@@ -2431,6 +2653,46 @@ mod tests {
             SetRegionOption::Twsc(key.to_string(), String::new()),
             SetRegionOption::from(&option)
         );
+    }
+
+    #[test]
+    fn test_json_settings_path_validation_from_proto() {
+        for (path, valid_path) in [
+            (vec!["nested", "leaf"], true),
+            (vec![""], false),
+            (vec!["nested", ""], false),
+            (
+                vec!["nested", datatypes::json::JSON2_REMAINDER_FIELD_NAME],
+                false,
+            ),
+        ] {
+            for inverted_index in [false, true] {
+                let settings = api::v1::SetJsonSettings {
+                    column_name: "payload".into(),
+                    settings: Some(api::v1::JsonSettings {
+                        type_hints: vec![api::v1::JsonTypeHint {
+                            path: path.iter().map(|part| (*part).to_string()).collect(),
+                            data_type: ColumnDataType::String as i32,
+                            inverted_index,
+                            skipping_index: None,
+                            fulltext_index: None,
+                            ..Default::default()
+                        }],
+                        max_auto_expanded_paths: Some(0),
+                    }),
+                };
+                let result = RegionAlterRequest::try_from(AlterRequest {
+                    region_id: 0,
+                    schema_version: 1,
+                    kind: Some(alter_request::Kind::SetJsonSettings(settings)),
+                });
+                assert_eq!(
+                    result.is_ok(),
+                    valid_path,
+                    "path: {path:?}, inverted_index: {inverted_index}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2498,6 +2760,13 @@ mod tests {
                         path: vec!["service".to_string()],
                         data_type: ColumnDataType::String as i32,
                         datatype_extension: None,
+                        inverted_index: true,
+                        fulltext_index: None,
+                        skipping_index: Some(v1::JsonSkippingIndexOptions {
+                            granularity: 8,
+                            index_type: 0,
+                            false_positive_rate: 0.05,
+                        }),
                     }],
                     max_auto_expanded_paths: Some(10),
                 }),
@@ -2515,6 +2784,15 @@ mod tests {
         assert_eq!("payload", column_name);
         assert_eq!(Some(10), settings.max_auto_expanded_paths());
         assert_eq!(1, settings.type_hints().len());
+        assert!(settings.type_hints()[0].inverted_index);
+        assert_eq!(
+            settings.type_hints()[0]
+                .skipping_index
+                .as_ref()
+                .unwrap()
+                .granularity,
+            8
+        );
     }
 
     #[test]

@@ -29,7 +29,12 @@ default = [
     "meta-srv/mysql_kvbackend",
 ]
 ai_functions = ["query/ai_functions"]
-enterprise = ["common-meta/enterprise", "frontend/enterprise", "meta-srv/enterprise"]
+enterprise = [
+    "common-meta/enterprise",
+    "flow/enterprise",
+    "frontend/enterprise",
+    "meta-srv/enterprise",
+]
 # Developer-only helper binaries and diagnostic datanode commands.
 # Kept out of `default` so normal/release builds don't compile them.
 dev-tools = []
@@ -76,7 +81,6 @@ datafusion-physical-plan.workspace = true
 datafusion_object_store.workspace = true
 datanode.workspace = true
 datatypes.workspace = true
-etcd-client.workspace = true
 flow.workspace = true
 frontend = { workspace = true, default-features = false }
 futures.workspace = true
@@ -104,6 +108,7 @@ serde_json.workspace = true
 servers.workspace = true
 smallvec.workspace = true
 snafu.workspace = true
+sql.workspace = true
 sqlparser.workspace = true
 standalone.workspace = true
 store-api.workspace = true
@@ -128,7 +133,7 @@ common-version.workspace = true
 datanode = { workspace = true, features = ["testing"] }
 file-engine.workspace = true
 metric-engine.workspace = true
-mito2.workspace = true
+mito2 = { workspace = true, features = ["test"] }
 serde.workspace = true
 similar-asserts.workspace = true
 temp-env = "0.3"

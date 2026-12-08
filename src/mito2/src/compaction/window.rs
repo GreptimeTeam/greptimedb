@@ -123,7 +123,7 @@ impl WindowedCompactionPicker {
         // would remove that SST without rewriting all its remaining segments.
         if last_non_null
             && windows.values().any(|(_, inputs)| {
-                inputs.iter().any(FileHandle::compacting)
+                inputs.iter().any(|file| file.compacting())
                     || !inputs_precede_memtables(inputs, current_version.memtable_min_sequence)
             })
         {
@@ -356,6 +356,7 @@ mod tests {
                 auto_flush_interval: None,
                 compaction: Default::default(),
                 compaction_override: false,
+                compaction_output_parallelism: None,
                 storage: None,
                 append_mode: false,
                 skip_wal: false,

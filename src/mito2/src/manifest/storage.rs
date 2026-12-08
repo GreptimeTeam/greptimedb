@@ -24,27 +24,29 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use common_datasource::compression::CompressionType;
+use common_error::ext::ErrorExt;
 use common_telemetry::{debug, warn};
 use crc32fast::Hasher;
+use futures::{TryStream, TryStreamExt};
 use lazy_static::lazy_static;
 use object_store::util::join_dir;
-use object_store::{Lister, ObjectStore, util};
+use object_store::{Entry, ErrorKind, Lister, ObjectStore, util};
 use regex::Regex;
-#[cfg(test)]
-use snafu::ResultExt;
-use snafu::ensure;
-use store_api::ManifestVersion;
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
+use store_api::{MIN_VERSION, ManifestVersion};
 
 use crate::cache::manifest_cache::ManifestCache;
-#[cfg(test)]
-use crate::error::OpenDalSnafu;
-use crate::error::{ChecksumMismatchSnafu, Result};
+use crate::error::{
+    ChecksumMismatchSnafu, EmptyManifestDirSnafu, ManifestVersionConflictSnafu, OpenDalSnafu,
+    Result, UnsupportedOperationSnafu,
+};
 use crate::manifest::storage::checkpoint::CheckpointStorage;
 use crate::manifest::storage::delta::DeltaStorage;
 use crate::manifest::storage::size_tracker::{CheckpointTracker, DeltaTracker, SizeTracker};
 use crate::manifest::storage::staging::StagingStorage;
 use crate::manifest::storage::utils::remove_from_cache;
+use crate::metrics::manifest_size::RegionManifestSizeMetric;
 
 lazy_static! {
     static ref DELTA_RE: Regex = Regex::new("^\\d+\\.json").unwrap();
@@ -166,6 +168,8 @@ pub struct ManifestObjectStore {
     delta_storage: DeltaStorage<DeltaTracker>,
     /// The staging file storage.
     staging_storage: StagingStorage,
+    /// Whether deltas are created conditionally and the last checkpoint is found by LIST.
+    conditional_publication: bool,
 }
 
 impl ManifestObjectStore {
@@ -176,10 +180,29 @@ impl ManifestObjectStore {
         total_manifest_size: Arc<AtomicU64>,
         manifest_cache: Option<ManifestCache>,
     ) -> Self {
+        Self::new_with_metric(
+            path,
+            object_store,
+            compress_type,
+            total_manifest_size,
+            None,
+            manifest_cache,
+        )
+    }
+
+    /// Constructs a store sharing the region instance's publication state.
+    pub(crate) fn new_with_metric(
+        path: &str,
+        object_store: ObjectStore,
+        compress_type: CompressionType,
+        total_manifest_size: Arc<AtomicU64>,
+        metric: Option<RegionManifestSizeMetric>,
+        manifest_cache: Option<ManifestCache>,
+    ) -> Self {
         common_telemetry::info!("Create manifest store, cache: {}", manifest_cache.is_some());
 
         let path = util::normalize_dir(path);
-        let size_tracker = SizeTracker::new(total_manifest_size);
+        let size_tracker = SizeTracker::new(total_manifest_size, metric);
         let checkpoint_tracker = Arc::new(size_tracker.checkpoint_tracker());
         let delta_tracker = Arc::new(size_tracker.manifest_tracker());
         let checkpoint_storage = CheckpointStorage::new(
@@ -196,8 +219,7 @@ impl ManifestObjectStore {
             manifest_cache.clone(),
             delta_tracker,
         );
-        let staging_storage =
-            StagingStorage::new(path.clone(), object_store.clone(), compress_type);
+        let staging_storage = StagingStorage::new(path.clone(), object_store.clone());
 
         Self {
             object_store,
@@ -207,7 +229,32 @@ impl ManifestObjectStore {
             checkpoint_storage,
             delta_storage,
             staging_storage,
+            conditional_publication: false,
         }
+    }
+
+    /// Sets whether this store publishes deltas by conditional create and recovers from the
+    /// highest checkpoint found by LIST.
+    ///
+    /// Returns an error if the mode is enabled on a backend without conditional create.
+    pub(crate) fn with_conditional_publication(mut self, enabled: bool) -> Result<Self> {
+        let capability = self.object_store.info().capability();
+        ensure!(
+            !enabled || capability.write_with_if_not_exists,
+            UnsupportedOperationSnafu {
+                err_msg: format!(
+                    "conditional create is required for manifest {} of a region whose writes need a lease",
+                    self.path
+                ),
+            }
+        );
+        self.conditional_publication = enabled;
+        Ok(self)
+    }
+
+    /// Returns whether this store publishes deltas by conditional create.
+    pub(crate) fn is_conditional_publication(&self) -> bool {
+        self.conditional_publication
     }
 
     /// Returns the manifest dir
@@ -215,21 +262,64 @@ impl ManifestObjectStore {
         &self.path
     }
 
-    /// Returns an iterator of manifests from normal or staging directory.
+    /// Returns whether the directory holds a delta or checkpoint of a version after
+    /// `last_version`. It reads the directory without locking it.
+    pub(crate) async fn has_version_after(&self, last_version: ManifestVersion) -> Result<bool> {
+        self.versions_after(last_version)
+            .await?
+            .try_any(|version| async move { version.is_some() })
+            .await
+            .context(OpenDalSnafu)
+    }
+
+    /// Returns the largest version of a delta or checkpoint in the directory, or `last_version`
+    /// if none is after it. It reads the directory without locking it.
+    pub(crate) async fn latest_version(
+        &self,
+        last_version: ManifestVersion,
+    ) -> Result<ManifestVersion> {
+        self.versions_after(last_version)
+            .await?
+            .try_fold(last_version, |latest, version| async move {
+                Ok(version.map_or(latest, |version| latest.max(version)))
+            })
+            .await
+            .context(OpenDalSnafu)
+    }
+
+    /// Lists the directory after `last_version`, yielding for each entry the version of a delta
+    /// or checkpoint after it, and None for other entries.
+    async fn versions_after(
+        &self,
+        last_version: ManifestVersion,
+    ) -> Result<impl TryStream<Ok = Option<ManifestVersion>, Error = object_store::Error>> {
+        // Skip older files at the object-store layer. Files for `v == last_version`
+        // may still appear (`{path}{v:020}` sorts before `{path}{v:020}.json`) but
+        // they are filtered out below by the `version > last_version` check.
+        let start_after = list_start_after(self.manifest_dir(), last_version);
+        let streamer =
+            self.manifest_lister(Some(&start_after))
+                .await?
+                .context(EmptyManifestDirSnafu {
+                    manifest_dir: self.manifest_dir(),
+                })?;
+        Ok(streamer.map_ok(move |entry| {
+            let file_name = entry.name();
+            (is_delta_file(file_name) || is_checkpoint_file(file_name))
+                .then(|| file_version(file_name))
+                .filter(|version| *version > last_version)
+        }))
+    }
+
+    /// Returns an iterator of manifests.
     ///
-    /// `start_after` is forwarded to the non-staging lister to skip entries
-    /// whose name is lexicographically less than or equal to it. It is
-    /// ignored for the staging directory.
+    /// `start_after` is forwarded to the lister to skip entries whose name is
+    /// lexicographically less than or equal to it.
     pub(crate) async fn manifest_lister(
         &self,
-        is_staging: bool,
         start_after: Option<&str>,
     ) -> Result<Option<Lister>> {
-        if is_staging {
-            self.staging_storage.manifest_lister().await
-        } else {
-            self.delta_storage.manifest_lister(start_after).await
-        }
+        self.delta_storage.manifest_lister(start_after).await
     }
 
     /// Fetches manifests in range [start_version, end_version).
@@ -262,7 +352,7 @@ impl ManifestObjectStore {
     /// Delete manifest files that version < end.
     /// If keep_last_checkpoint is true, the last checkpoint file will be kept.
     /// ### Return
-    /// The number of deleted files.
+    /// The number of files whose deletion was acknowledged by the object store.
     pub async fn delete_until(
         &self,
         end: ManifestVersion,
@@ -336,9 +426,9 @@ impl ManifestObjectStore {
 
         // Try batch delete first. On failure, fall back to per-file deletes.
         // This is a workaround for S3-compatible object stores that do not support batch delete. See issue #7986.
-        let mut succeeded = vec![false; del_entries.len()];
+        let mut deleted = 0;
         match self.object_store.delete_iter(paths.clone()).await {
-            Ok(()) => succeeded.fill(true),
+            Ok(()) => deleted = total,
             Err(batch_err) => {
                 warn!(
                     batch_err;
@@ -354,23 +444,8 @@ impl ManifestObjectStore {
                         );
                         break;
                     }
-                    succeeded[i] = true;
+                    deleted += 1;
                 }
-            }
-        }
-
-        let mut deleted = 0usize;
-        for (i, (_, is_checkpoint, version)) in del_entries.iter().enumerate() {
-            if !succeeded[i] {
-                continue;
-            }
-            deleted += 1;
-            if *is_checkpoint {
-                self.size_tracker
-                    .remove(&size_tracker::FileKey::Checkpoint(*version));
-            } else {
-                self.size_tracker
-                    .remove(&size_tracker::FileKey::Delta(*version));
             }
         }
 
@@ -378,17 +453,34 @@ impl ManifestObjectStore {
     }
 
     /// Save the delta manifest file.
-    pub async fn save(
-        &mut self,
-        version: ManifestVersion,
-        bytes: &[u8],
-        is_staging: bool,
-    ) -> Result<()> {
-        if is_staging {
-            self.staging_storage.save(version, bytes).await
+    pub async fn save(&mut self, version: ManifestVersion, bytes: &[u8]) -> Result<()> {
+        if self.conditional_publication {
+            self.delta_storage.save_conditional(version, bytes).await
         } else {
             self.delta_storage.save(version, bytes).await
         }
+    }
+
+    /// Fails with a version conflict unless LIST proves that no checkpoint at or above `version`
+    /// exists.
+    ///
+    /// Cleanup deletes a delta only after a checkpoint that covers it is saved, and never deletes
+    /// the highest checkpoint. So a late create that landed on a deleted name always finds one.
+    pub(crate) async fn ensure_version_not_checkpointed(
+        &self,
+        version: ManifestVersion,
+    ) -> Result<()> {
+        let reason = match self.find_checkpoint(version, false, false).await {
+            Ok(None) => return Ok(()),
+            Ok(Some((checkpoint, _))) => format!("covered by checkpoint {checkpoint}"),
+            Err(e) => format!("cannot list the checkpoints: {}", e.output_msg()),
+        };
+        ManifestVersionConflictSnafu {
+            version,
+            manifest_dir: &self.path,
+            reason,
+        }
+        .fail()
     }
 
     /// Save the checkpoint manifest file.
@@ -404,8 +496,24 @@ impl ManifestObjectStore {
 
     /// Load the latest checkpoint.
     /// Return manifest version and the raw [RegionCheckpoint](crate::manifest::action::RegionCheckpoint) content if any
+    /// Also applies the checkpoint retention rule to the tracked size.
     pub async fn load_last_checkpoint(&mut self) -> Result<Option<(ManifestVersion, Vec<u8>)>> {
-        self.checkpoint_storage.load_last_checkpoint().await
+        let checkpoint = if self.conditional_publication {
+            match self.find_checkpoint(MIN_VERSION, false, true).await? {
+                Some((version, compress_type)) => Some(
+                    self.checkpoint_storage
+                        .load_listed_checkpoint(version, compress_type)
+                        .await?,
+                ),
+                None => None,
+            }
+        } else {
+            self.checkpoint_storage.load_last_checkpoint().await?
+        };
+        if let Some((version, _)) = &checkpoint {
+            self.retain_manifest_size_after(*version);
+        }
+        Ok(checkpoint)
     }
 
     /// Compute the size(Byte) in manifest size map.
@@ -413,24 +521,36 @@ impl ManifestObjectStore {
         self.size_tracker.total()
     }
 
-    /// Resets the size of all files.
-    pub(crate) fn reset_manifest_size(&mut self) {
-        self.size_tracker.reset();
+    /// Accounts for the latest checkpoint already covered by this follower's replay.
+    /// Only a changed or previously unaccounted checkpoint needs a stat.
+    pub(crate) async fn update_manifest_size(
+        &self,
+        replayed_version: ManifestVersion,
+    ) -> Result<()> {
+        let Some(metadata) = self
+            .checkpoint_storage
+            .read_last_checkpoint_metadata()
+            .await?
+        else {
+            return Ok(());
+        };
+        if metadata.version > replayed_version {
+            // Pruning now would stop counting deltas still in this follower's recovery set.
+            // Retention applies once replay covers this version or sync installs the checkpoint.
+            return Ok(());
+        }
+        if !self.size_tracker.contains_checkpoint(metadata.version) {
+            self.checkpoint_storage
+                .record_checkpoint_size(metadata.version)
+                .await?;
+        }
+        self.retain_manifest_size_after(metadata.version);
+        Ok(())
     }
 
-    /// Set the size of the delta file by delta version.
-    pub(crate) fn set_delta_file_size(&mut self, version: ManifestVersion, size: u64) {
-        self.size_tracker.record_delta(version, size);
-    }
-
-    /// Set the size of the checkpoint file by checkpoint version.
-    pub(crate) fn set_checkpoint_file_size(&self, version: ManifestVersion, size: u64) {
-        self.size_tracker.record_checkpoint(version, size);
-    }
-
-    /// Fetch all staging manifest files and return them as (version, action_list) pairs.
-    pub async fn fetch_staging_manifests(&self) -> Result<Vec<(ManifestVersion, Vec<u8>)>> {
-        self.staging_storage.fetch_manifests().await
+    /// Prunes logical accounting independently of physical cleanup success.
+    pub(crate) fn retain_manifest_size_after(&self, version: ManifestVersion) {
+        self.size_tracker.retain_after(version);
     }
 
     /// Clear all staging manifest files.
@@ -442,10 +562,76 @@ impl ManifestObjectStore {
     pub(crate) fn staging_storage(&self) -> &StagingStorage {
         &self.staging_storage
     }
-}
 
-#[cfg(test)]
-impl ManifestObjectStore {
+    fn conditional_entries(
+        &self,
+        start: ManifestVersion,
+        mut allow_absent: bool,
+    ) -> impl futures::Stream<Item = Result<Entry>> {
+        async_stream::try_stream! {
+            let mut list = self.object_store.lister_with(&self.path);
+            if start > 0 {
+                list = list.start_after(&list_start_after(&self.path, start));
+            }
+            let mut lister = match list.await {
+                Err(e) if allow_absent && e.kind() == ErrorKind::NotFound => return,
+                result => result.context(OpenDalSnafu)?,
+            };
+            while let Some(entry) = match lister.try_next().await {
+                Err(e) if allow_absent && e.kind() == ErrorKind::NotFound => None,
+                result => result.context(OpenDalSnafu)?,
+            } {
+                allow_absent = false;
+                yield entry;
+            }
+        }
+    }
+
+    pub(crate) async fn scan_conditional(
+        &self,
+        start: ManifestVersion,
+        allow_absent: bool,
+    ) -> Result<Vec<(ManifestVersion, Entry)>> {
+        let mut lister = std::pin::pin!(self.conditional_entries(start, allow_absent));
+        let mut entries = Vec::new();
+        while let Some(entry) = lister.try_next().await? {
+            if is_delta_file(entry.name()) {
+                let version = file_version(entry.name());
+                if (start..store_api::MAX_VERSION).contains(&version) {
+                    entries.push((version, entry));
+                }
+            }
+        }
+        utils::sort_manifests(&mut entries);
+        Ok(entries)
+    }
+
+    /// Finds a checkpoint at or above `min_version`. Stops at the first match if `first_only`
+    /// is true and returns the highest match otherwise.
+    pub(crate) async fn find_checkpoint(
+        &self,
+        min_version: ManifestVersion,
+        first_only: bool,
+        allow_absent: bool,
+    ) -> Result<Option<(ManifestVersion, CompressionType)>> {
+        let mut lister = std::pin::pin!(self.conditional_entries(min_version, allow_absent));
+        let mut highest = None;
+        while let Some(entry) = lister.try_next().await? {
+            let file_name = entry.name();
+            if is_checkpoint_file(file_name) {
+                let version = file_version(file_name);
+                if version >= min_version && highest.is_none_or(|(v, _)| v < version) {
+                    highest = Some((version, file_compress_type(file_name)));
+                    if first_only {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(highest)
+    }
+
+    #[cfg(test)]
     pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
         self.object_store
             .read(path)
@@ -454,6 +640,7 @@ impl ManifestObjectStore {
             .map(|v| v.to_vec())
     }
 
+    #[cfg(test)]
     pub(crate) fn checkpoint_storage(&self) -> &CheckpointStorage<CheckpointTracker> {
         &self.checkpoint_storage
     }
@@ -462,10 +649,10 @@ impl ManifestObjectStore {
         &self.delta_storage
     }
 
+    #[cfg(test)]
     pub(crate) fn set_compress_type(&mut self, compress_type: CompressionType) {
         self.checkpoint_storage.set_compress_type(compress_type);
         self.delta_storage.set_compress_type(compress_type);
-        self.staging_storage.set_compress_type(compress_type);
     }
 }
 
@@ -531,7 +718,7 @@ mod tests {
     async fn test_manifest_log_store_case(mut log_store: ManifestObjectStore) {
         for v in 0..5 {
             log_store
-                .save(v, format!("hello, {v}").as_bytes(), false)
+                .save(v, format!("hello, {v}").as_bytes())
                 .await
                 .unwrap();
         }
@@ -608,7 +795,7 @@ mod tests {
         log_store.set_compress_type(CompressionType::Uncompressed);
         for v in 0..5 {
             log_store
-                .save(v, format!("hello, {v}").as_bytes(), false)
+                .save(v, format!("hello, {v}").as_bytes())
                 .await
                 .unwrap();
         }
@@ -628,7 +815,7 @@ mod tests {
         // write compressed data to stimulate compress algorithm take effect
         for v in 5..10 {
             log_store
-                .save(v, format!("hello, {v}").as_bytes(), false)
+                .save(v, format!("hello, {v}").as_bytes())
                 .await
                 .unwrap();
         }
@@ -667,6 +854,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_latest_version_counts_deltas_and_checkpoints() {
+        let mut store = new_test_manifest_store();
+        for v in 0..3 {
+            store.save(v, b"delta").await.unwrap();
+        }
+        assert_eq!(2, store.latest_version(0).await.unwrap());
+        assert_eq!(5, store.latest_version(5).await.unwrap());
+        store.save_checkpoint(7, b"checkpoint").await.unwrap();
+        assert_eq!(7, store.latest_version(2).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_file_version() {
         let version = file_version("00000000000000000007.checkpoint");
         assert_eq!(version, 7);
@@ -685,7 +884,7 @@ mod tests {
         log_store.set_compress_type(CompressionType::Uncompressed);
         for v in 0..5 {
             log_store
-                .save(v, format!("hello, {v}").as_bytes(), false)
+                .save(v, format!("hello, {v}").as_bytes())
                 .await
                 .unwrap();
         }
@@ -701,8 +900,10 @@ mod tests {
         // delete 3 manifest files
         assert_eq!(log_store.delete_until(3, false).await.unwrap(), 3);
 
-        // manifest files size after delete
-        assert_eq!(log_store.total_manifest_size(), 39);
+        // Physical deletion does not define the logical recovery set.
+        assert_eq!(log_store.total_manifest_size(), 63);
+        log_store.retain_manifest_size_after(5);
+        assert_eq!(log_store.total_manifest_size(), 23);
 
         // delete all manifest files
         assert_eq!(
@@ -713,7 +914,7 @@ mod tests {
             3
         );
 
-        assert_eq!(log_store.total_manifest_size(), 0);
+        assert_eq!(log_store.total_manifest_size(), 23);
     }
 
     #[tokio::test]
@@ -724,7 +925,7 @@ mod tests {
         // write 5 manifest files
         for v in 0..5 {
             log_store
-                .save(v, format!("hello, {v}").as_bytes(), false)
+                .save(v, format!("hello, {v}").as_bytes())
                 .await
                 .unwrap();
         }
@@ -739,8 +940,10 @@ mod tests {
         // delete 3 manifest files
         assert_eq!(log_store.delete_until(3, false).await.unwrap(), 3);
 
-        // manifest files size after delete
-        assert_eq!(log_store.total_manifest_size(), 97);
+        // Physical deletion does not define the logical recovery set.
+        assert_eq!(log_store.total_manifest_size(), 181);
+        log_store.retain_manifest_size_after(5);
+        assert_eq!(log_store.total_manifest_size(), 41);
 
         // delete all manifest files
         assert_eq!(
@@ -751,7 +954,7 @@ mod tests {
             3
         );
 
-        assert_eq!(log_store.total_manifest_size(), 0);
+        assert_eq!(log_store.total_manifest_size(), 41);
     }
 
     #[tokio::test]
@@ -781,7 +984,7 @@ mod tests {
     async fn test_scan_with_start_after_case(mut log_store: ManifestObjectStore) {
         for v in 0..10 {
             log_store
-                .save(v, format!("hello, {v}").as_bytes(), false)
+                .save(v, format!("hello, {v}").as_bytes())
                 .await
                 .unwrap();
         }
@@ -814,5 +1017,244 @@ mod tests {
             .await
             .unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CacheSource {
+        WriteThrough,
+        RemoteFill,
+        LegacyDecoded,
+        Truncated,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum PayloadKind {
+        Delta,
+        Checkpoint { checksum: bool },
+    }
+
+    // Exercise both representations left by older versions, as well as new writes
+    // and remote fills. Truncation only applies to compression envelopes.
+    #[rstest::rstest]
+    #[case::write_through_uncompressed(CacheSource::WriteThrough, CompressionType::Uncompressed)]
+    #[case::write_through_gzip(CacheSource::WriteThrough, CompressionType::Gzip)]
+    #[case::write_through_zstd(CacheSource::WriteThrough, CompressionType::Zstd)]
+    #[case::write_through_xz(CacheSource::WriteThrough, CompressionType::Xz)]
+    #[case::write_through_bzip2(CacheSource::WriteThrough, CompressionType::Bzip2)]
+    #[case::remote_fill_uncompressed(CacheSource::RemoteFill, CompressionType::Uncompressed)]
+    #[case::remote_fill_gzip(CacheSource::RemoteFill, CompressionType::Gzip)]
+    #[case::remote_fill_zstd(CacheSource::RemoteFill, CompressionType::Zstd)]
+    #[case::remote_fill_xz(CacheSource::RemoteFill, CompressionType::Xz)]
+    #[case::remote_fill_bzip2(CacheSource::RemoteFill, CompressionType::Bzip2)]
+    #[case::legacy_decoded_uncompressed(CacheSource::LegacyDecoded, CompressionType::Uncompressed)]
+    #[case::legacy_decoded_gzip(CacheSource::LegacyDecoded, CompressionType::Gzip)]
+    #[case::legacy_decoded_zstd(CacheSource::LegacyDecoded, CompressionType::Zstd)]
+    #[case::legacy_decoded_xz(CacheSource::LegacyDecoded, CompressionType::Xz)]
+    #[case::legacy_decoded_bzip2(CacheSource::LegacyDecoded, CompressionType::Bzip2)]
+    #[case::truncated_gzip(CacheSource::Truncated, CompressionType::Gzip)]
+    #[case::truncated_zstd(CacheSource::Truncated, CompressionType::Zstd)]
+    #[case::truncated_xz(CacheSource::Truncated, CompressionType::Xz)]
+    #[case::truncated_bzip2(CacheSource::Truncated, CompressionType::Bzip2)]
+    #[tokio::test]
+    async fn test_manifest_cache_payload(
+        #[case] source: CacheSource,
+        #[case] compression: CompressionType,
+        #[values(PayloadKind::Delta, PayloadKind::Checkpoint { checksum: false }, PayloadKind::Checkpoint { checksum: true })]
+        payload: PayloadKind,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_base::readable_size::ReadableSize;
+        use object_store::layers::mock::MockLayerBuilder;
+
+        let remote_dir = create_temp_dir("manifest-cache-remote");
+        let cache_dir = create_temp_dir("manifest-cache-local");
+        let remote =
+            ObjectStore::new(Fs::default().root(remote_dir.path().to_str().unwrap())).unwrap();
+        let local =
+            ObjectStore::new(Fs::default().root(cache_dir.path().to_str().unwrap())).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        let remote = remote.layer(
+            MockLayerBuilder::default()
+                .reader_factory(Arc::new(move |_, _, reader| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    reader
+                }))
+                .build()
+                .unwrap(),
+        );
+        let mut cache = ManifestCache::new(local.clone(), ReadableSize::mb(32), None, true).await;
+        let mut store = ManifestObjectStore::new(
+            "region/manifest/",
+            remote.clone(),
+            compression,
+            Default::default(),
+            (source != CacheSource::RemoteFill).then(|| cache.clone()),
+        );
+        let data = br#"{"manifest":"persistent cache payload"}"#;
+        let key = gen_path(
+            "region/manifest/",
+            &if matches!(payload, PayloadKind::Checkpoint { .. }) {
+                checkpoint_file(3)
+            } else {
+                delta_file(3)
+            },
+            compression,
+        );
+        if matches!(payload, PayloadKind::Checkpoint { .. }) {
+            store.save_checkpoint(3, data).await.unwrap();
+        } else {
+            store.save(3, data).await.unwrap();
+        }
+        let encoded = remote.read(&key).await.unwrap().to_vec();
+        if source == CacheSource::LegacyDecoded {
+            cache.put_file(key.clone(), data.to_vec()).await;
+        } else if source == CacheSource::Truncated {
+            cache
+                .put_file(key.clone(), encoded[..encoded.len() / 2].to_vec())
+                .await;
+        }
+        drop(store);
+        for iteration in 0..2 {
+            drop(cache);
+            cache = ManifestCache::new(local.clone(), ReadableSize::mb(32), None, true).await;
+            if source != CacheSource::RemoteFill || iteration > 0 {
+                assert!(
+                    cache.get(&key).await.is_some(),
+                    "cache recovery missed {key}"
+                );
+            }
+            store = ManifestObjectStore::new(
+                "region/manifest/",
+                remote.clone(),
+                compression,
+                Default::default(),
+                Some(cache.clone()),
+            );
+            let before = reads.load(Ordering::Relaxed);
+            let actual = if let PayloadKind::Checkpoint { checksum } = payload {
+                let metadata = CheckpointMetadata {
+                    size: data.len(),
+                    version: 3,
+                    checksum: checksum.then(|| checkpoint_checksum(data)),
+                    extend_metadata: Default::default(),
+                };
+                store
+                    .checkpoint_storage
+                    .load_checkpoint(metadata)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            } else {
+                let mut deltas = store.fetch_manifests(3, 4).await.unwrap();
+                assert_eq!(1, deltas.len());
+                deltas.remove(0)
+            };
+            assert_eq!((3, data.to_vec()), actual);
+            // A successful roundtrip alone could hide a decoded refill that causes
+            // repeated cache misses. Check both the bytes and remote read count.
+            assert_eq!(encoded, cache.get_file(&key).await.unwrap());
+            let must_refill = iteration == 0
+                && (source == CacheSource::RemoteFill
+                    || (compression != CompressionType::Uncompressed
+                        && (source == CacheSource::LegacyDecoded
+                            || source == CacheSource::Truncated)));
+            assert_eq!(
+                usize::from(must_refill),
+                reads.load(Ordering::Relaxed) - before
+            );
+            drop(store);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::checksum(false)]
+    #[case::decompression(true)]
+    #[tokio::test]
+    async fn test_manifest_cache_corrupted_remote(#[case] invalid_encoding: bool) {
+        use crate::error::Error;
+        use common_base::readable_size::ReadableSize;
+
+        let remote_dir = create_temp_dir("manifest-cache-remote");
+        let cache_dir = create_temp_dir("manifest-cache-local");
+        let remote =
+            ObjectStore::new(Fs::default().root(remote_dir.path().to_str().unwrap())).unwrap();
+        let local =
+            ObjectStore::new(Fs::default().root(cache_dir.path().to_str().unwrap())).unwrap();
+        let cache = ManifestCache::new(local, ReadableSize::mb(32), None, true).await;
+        let mut store = ManifestObjectStore::new(
+            "region/",
+            remote.clone(),
+            CompressionType::Gzip,
+            Default::default(),
+            Some(cache.clone()),
+        );
+        store.save_checkpoint(3, b"checkpoint").await.unwrap();
+        let key = gen_path("region/", &checkpoint_file(3), CompressionType::Gzip);
+        let corrupted = if invalid_encoding {
+            b"invalid gzip".to_vec()
+        } else {
+            CompressionType::Gzip
+                .encode(b"other".as_slice())
+                .await
+                .unwrap()
+        };
+        remote.write(&key, corrupted).await.unwrap();
+        // A legacy decoded cache entry must not hide the remote error on refill.
+        cache.put_file(key.clone(), b"checkpoint".to_vec()).await;
+        let error = store.load_last_checkpoint().await.unwrap_err();
+        if invalid_encoding {
+            assert!(matches!(error, Error::DecompressObject { .. }), "{error}");
+        } else {
+            assert!(matches!(error, Error::ChecksumMismatch { .. }), "{error}");
+        }
+        assert!(cache.get(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_manifest_cache_uncompressed_fallback() {
+        use common_base::readable_size::ReadableSize;
+
+        let remote_dir = create_temp_dir("manifest-cache-remote");
+        let cache_dir = create_temp_dir("manifest-cache-local");
+        let remote =
+            ObjectStore::new(Fs::default().root(remote_dir.path().to_str().unwrap())).unwrap();
+        let local =
+            ObjectStore::new(Fs::default().root(cache_dir.path().to_str().unwrap())).unwrap();
+        let cache = ManifestCache::new(local.clone(), ReadableSize::mb(32), None, true).await;
+        let store = ManifestObjectStore::new(
+            "region/",
+            remote.clone(),
+            CompressionType::Uncompressed,
+            Default::default(),
+            Some(cache.clone()),
+        );
+        store.save_checkpoint(3, b"checkpoint").await.unwrap();
+        drop(store);
+        drop(cache);
+        let cache = ManifestCache::new(local, ReadableSize::mb(32), None, true).await;
+        assert!(
+            cache
+                .get("region/00000000000000000003.checkpoint")
+                .await
+                .is_some()
+        );
+        // Keep _last_checkpoint, but remove its payload to prove the fallback hit.
+        remote
+            .delete("region/00000000000000000003.checkpoint")
+            .await
+            .unwrap();
+        let mut store = ManifestObjectStore::new(
+            "region/",
+            remote,
+            CompressionType::Gzip,
+            Default::default(),
+            Some(cache),
+        );
+        assert_eq!(
+            Some((3, b"checkpoint".to_vec())),
+            store.load_last_checkpoint().await.unwrap()
+        );
     }
 }

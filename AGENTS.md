@@ -62,6 +62,7 @@ a module map, read/write paths, change-coupling points, and gotchas:
 - [`src/servers/AGENTS.md`](src/servers/AGENTS.md)
 - [`src/operator/AGENTS.md`](src/operator/AGENTS.md)
 - [`src/mito2/AGENTS.md`](src/mito2/AGENTS.md)
+- [`src/promql/AGENTS.md`](src/promql/AGENTS.md)
 - [`src/metric-engine/AGENTS.md`](src/metric-engine/AGENTS.md)
 - [`src/flow/AGENTS.md`](src/flow/AGENTS.md)
 - [`src/frontend/AGENTS.md`](src/frontend/AGENTS.md)
@@ -151,18 +152,35 @@ PR, for example review fixes, publish a revision of the rationale (Step 6 of
    the CLA.
 10. When creating or updating a pull request, follow
    [`.github/pull_request_template.md`](.github/pull_request_template.md): include
-   the CLA statement, fill the change-intention section with enough detail, and
-   update checklist items accurately. "This PR requires documentation updates"
-   refers to the official docs site repository
-   ([`GreptimeTeam/docs`](https://github.com/GreptimeTeam/docs)), not to rustdoc
-   or comments in this repo. Check it only when that site would be wrong or
-   incomplete without a matching change; a change users cannot observe does not
-   need it.
+   the CLA statement, fill the change-intention subsections as described in
+   [PR descriptions](#pr-descriptions), and update checklist items accurately.
+   "This PR requires documentation updates" refers to the official docs site
+   repository ([`GreptimeTeam/docs`](https://github.com/GreptimeTeam/docs)), not
+   to rustdoc or comments in this repo. Check it only when that site would be
+   wrong or incomplete without a matching change; a change users cannot observe
+   does not need it.
 11. If the change must also land on release branches, add the matching
    `backport-<target>` labels (e.g. `backport-v1.3` targets `release/v1.3`). The
    Backport workflow (`.github/workflows/backport.yml`) cherry-picks a merged PR
    onto each target branch and opens a backport PR automatically; on conflicts
    it aborts and files an issue for a manual backport.
+
+## PR descriptions
+
+Follow
+[`.github/pull_request_template.md`](.github/pull_request_template.md) and delete
+the subsections that do not apply. These rules do not relax when an LLM agent
+drafts the text: use plain, concrete sentences, skip preamble and marketing
+language, and verify every claim against the diff. The author, not the agent, is
+accountable for what the description states.
+
+| Subsection | Required content |
+| --- | --- |
+| Purpose | The problem, why this approach fits, and the requirement source (issue, discussion, RFC, incident); link it, or state that none exists. |
+| Changes | What the PR does, grouped by module or behavior rather than file by file. |
+| Behavior changes | Per case: previous behavior, new behavior, and the difference a user or operator sees. Not only the new behavior. |
+| New dependencies | Source (crates.io, git, vendored fork), why existing dependencies do not cover the need, last release, recent activity, open issues, license. |
+| Storage format or public API | A bold summary plus a compatibility matrix covering upgrade, downgrade, mixed-version cluster, wire protocol, and public API, with evidence per row; follow invariant 1 in [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md). |
 
 ## More
 

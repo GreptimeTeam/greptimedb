@@ -15,14 +15,15 @@
 pub mod common;
 pub mod lease_based;
 pub mod load_based;
+mod options;
 pub mod round_robin;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub mod weight_compute;
 pub mod weighted_choose;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use api::v1::meta::heartbeat_request::NodeWorkloads;
+use common_meta::affinity::AffinityRequirements;
 use serde::{Deserialize, Serialize};
 use store_api::storage::RegionId;
 use strum::AsRefStr;
@@ -30,18 +31,24 @@ use strum::AsRefStr;
 use crate::error;
 use crate::error::Result;
 
+pub use options::{SelectionAffinity, SelectorOptions, SelectorOptionsBuilder};
+
 #[async_trait::async_trait]
 pub trait Selector: Send + Sync {
     type Context;
     type Output;
 
-    async fn select(&self, ctx: &Self::Context, opts: SelectorOptions) -> Result<Self::Output>;
+    async fn select(&self, ctx: &Self::Context, opts: SelectorOptions<'_>) -> Result<Self::Output>;
 }
 
 /// A selector that aware of region statistics
 ///
 /// It selects the best destination peer for a list of regions.
 /// The selection is based on the region statistics, such as the region leader's write throughput.
+///
+/// A region is never placed on `exclude_peer_ids`, nor on its own peers in
+/// `exclude_peer_ids_by_region`. It returns the regions it placed, possibly none: a region
+/// without a remaining candidate is left out. Errors are for other failures.
 #[async_trait::async_trait]
 pub trait RegionStatAwareSelector: Send + Sync {
     type Context;
@@ -53,33 +60,9 @@ pub trait RegionStatAwareSelector: Send + Sync {
         from_peer_id: u64,
         region_ids: &[RegionId],
         exclude_peer_ids: HashSet<u64>,
+        exclude_peer_ids_by_region: &HashMap<RegionId, BTreeSet<u64>>,
+        affinity: Option<&AffinityRequirements>,
     ) -> Result<Self::Output>;
-}
-
-#[derive(Debug)]
-pub struct SelectorOptions {
-    /// Minimum number of selected results.
-    pub min_required_items: usize,
-    /// Whether duplicates are allowed in the selected result, default false.
-    pub allow_duplication: bool,
-    /// The peers to exclude from the selection.
-    pub exclude_peer_ids: HashSet<u64>,
-    /// The filter to select the peers based on their workloads.
-    pub workload_filter: Option<fn(&NodeWorkloads) -> bool>,
-    /// Additional placement context, such as the frontend identity that originated the request.
-    pub extensions: HashMap<String, String>,
-}
-
-impl Default for SelectorOptions {
-    fn default() -> Self {
-        Self {
-            min_required_items: 1,
-            allow_duplication: false,
-            exclude_peer_ids: HashSet::new(),
-            workload_filter: None,
-            extensions: HashMap::new(),
-        }
-    }
 }
 
 /// [`SelectorType`] refers to the load balancer used when creating tables.

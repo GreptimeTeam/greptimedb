@@ -19,10 +19,10 @@ use cache::{
     build_datanode_layered_cache_registry, build_fundamental_cache_registry,
     with_default_composite_cache_registry,
 };
-use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use catalog::process_manager::ProcessManager;
 use common_base::Plugins;
+use common_base::readable_size::ReadableSize;
 use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
 use common_config::KvBackendConfig;
 use common_datasource::object_store::LocalFileAccess;
@@ -46,16 +46,21 @@ use common_telemetry::logging::SlowQueryOptions;
 use common_test_util::find_workspace_path;
 use common_wal::config::DatanodeWalConfig;
 use datanode::datanode::{Datanode, DatanodeBuilder};
-use flow::{FlownodeBuilder, FrontendClient, GrpcQueryHandlerWithBoxedError};
+use flow::{FlownodeBuilder, FlownodeEngineRef, FrontendClient, GrpcQueryHandlerWithBoxedError};
 use frontend::frontend::Frontend;
 use frontend::instance::Instance;
 use frontend::instance::builder::FrontendBuilder;
 use frontend::server::Services;
-use frontend::service_config::{BatcherOptions, PendingRowsBatcherOptions};
+use frontend::service_config::{
+    BatcherOptions, PendingRowsBatcherOptions, PromqlRollupCacheOptions,
+};
 use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
 use servers::grpc::GrpcOptions;
 use standalone::options::StandaloneOptions;
-use standalone::{StandaloneDatanodeManager, StandaloneRepartitionProcedureFactory};
+use standalone::{
+    StandaloneDatanodeManager, StandaloneInformationExtension,
+    StandaloneRepartitionProcedureFactory,
+};
 
 use crate::test_util::{self, StorageType, TestGuard, create_tmp_dir_and_datanode_opts};
 
@@ -71,6 +76,10 @@ pub struct GreptimeDbStandalone {
     pub kv_backend: KvBackendRef,
     pub procedure_manager: ProcedureManagerRef,
     pub event_recorder_handle: EventRecorderHandle,
+    /// Its consistency-check task is not started: once started it holds the engine on the global
+    /// runtime until stopped, past this instance and any rebuild. A test that needs
+    /// `ADMIN FLUSH_FLOW` starts the task and stops it before returning.
+    pub flow_engine: FlownodeEngineRef,
 }
 
 impl GreptimeDbStandalone {
@@ -88,10 +97,14 @@ pub struct GreptimeDbStandaloneBuilder {
     slow_query_options: SlowQueryOptions,
     event_recorder_options: EventRecorderOptions,
     auto_create_table: bool,
-    experimental_metric_export: bool,
+    auto_create_physical_table_timestamp_unit: Option<common_time::timestamp::TimeUnit>,
     logical_batcher: Option<BatcherOptions>,
     table_batcher: BatcherOptions,
+    max_in_flight_write_bytes: ReadableSize,
     mito_config: Option<mito2::config::MitoConfig>,
+    query_options: query::options::QueryOptions,
+    pipeline_options: pipeline::PipelineOptions,
+    promql_rollup_cache: Option<PromqlRollupCacheOptions>,
 }
 
 impl GreptimeDbStandaloneBuilder {
@@ -110,11 +123,30 @@ impl GreptimeDbStandaloneBuilder {
             },
             event_recorder_options: EventRecorderOptions::default(),
             auto_create_table: true,
-            experimental_metric_export: false,
+            auto_create_physical_table_timestamp_unit: None,
             logical_batcher: None,
             table_batcher: BatcherOptions::default(),
+            max_in_flight_write_bytes: ReadableSize(0),
             mito_config: None,
+            query_options: query::options::QueryOptions::default(),
+            pipeline_options: pipeline::PipelineOptions::default(),
+            promql_rollup_cache: None,
         }
+    }
+
+    /// Installs the frontend rollup cache with these options; it is disabled
+    /// unless this is called.
+    #[must_use]
+    pub fn with_promql_rollup_cache(mut self, options: PromqlRollupCacheOptions) -> Self {
+        self.promql_rollup_cache = Some(options);
+        self
+    }
+
+    /// Overrides query options for this standalone test instance.
+    #[must_use]
+    pub fn with_query_options(mut self, options: query::options::QueryOptions) -> Self {
+        self.query_options = options;
+        self
     }
 
     /// Overrides the Mito configuration for this test instance.
@@ -124,10 +156,10 @@ impl GreptimeDbStandaloneBuilder {
         self
     }
 
-    /// Enables experimental Metric export for the standalone test instance.
+    /// Configures pipeline compilation and caching for this test instance.
     #[must_use]
-    pub fn with_experimental_metric_export(mut self) -> Self {
-        self.experimental_metric_export = true;
+    pub fn with_pipeline_options(mut self, options: pipeline::PipelineOptions) -> Self {
+        self.pipeline_options = options;
         self
     }
 
@@ -135,6 +167,13 @@ impl GreptimeDbStandaloneBuilder {
     #[must_use]
     pub fn with_table_batcher(mut self, options: BatcherOptions) -> Self {
         self.table_batcher = options;
+        self
+    }
+
+    /// Configures the shared protocol and conversion memory quota.
+    #[must_use]
+    pub fn with_write_memory_limit(mut self, bytes: u64) -> Self {
+        self.max_in_flight_write_bytes = ReadableSize(bytes);
         self
     }
 
@@ -148,6 +187,16 @@ impl GreptimeDbStandaloneBuilder {
     #[must_use]
     pub fn with_auto_create_table(mut self, auto_create_table: bool) -> Self {
         self.auto_create_table = auto_create_table;
+        self
+    }
+
+    /// Sets the time index unit for auto-created physical metric tables.
+    #[must_use]
+    pub fn with_auto_create_physical_table_timestamp_unit(
+        mut self,
+        unit: common_time::timestamp::TimeUnit,
+    ) -> Self {
+        self.auto_create_physical_table_timestamp_unit = Some(unit);
         self
     }
 
@@ -234,8 +283,12 @@ impl GreptimeDbStandaloneBuilder {
             .build(),
         );
 
+        let information_extension = Arc::new(StandaloneInformationExtension::new(
+            datanode.region_server(),
+            procedure_manager.clone(),
+        ));
         let catalog_manager = KvBackendCatalogManagerBuilder::new(
-            Arc::new(NoopInformationExtension),
+            information_extension.clone(),
             kv_backend.clone(),
             cache_registry.clone(),
         )
@@ -253,6 +306,9 @@ impl GreptimeDbStandaloneBuilder {
             Arc::new(frontend_client),
         );
         let flownode = Arc::new(flow_builder.build().await.unwrap());
+        information_extension
+            .set_flow_engine(flownode.flow_engine())
+            .await;
 
         let node_manager = Arc::new(StandaloneDatanodeManager {
             region_server: datanode.region_server(),
@@ -290,6 +346,9 @@ impl GreptimeDbStandaloneBuilder {
         let repartition_procedure_factory = Arc::new(StandaloneRepartitionProcedureFactory);
         let ddl_manager = Arc::new(DdlManager::new(
             DdlContext {
+                affinity_resolver: None,
+                affinity_fallback: Default::default(),
+                peer_alloc_context_provider: None,
                 node_manager: node_manager.clone(),
                 cache_invalidator: cache_registry.clone(),
                 memory_region_keeper: Arc::new(MemoryRegionKeeper::default()),
@@ -363,6 +422,7 @@ impl GreptimeDbStandaloneBuilder {
             kv_backend,
             procedure_manager,
             event_recorder_handle,
+            flow_engine: flownode.flow_engine(),
         }
     }
 
@@ -398,7 +458,13 @@ impl GreptimeDbStandaloneBuilder {
             slow_query: self.slow_query_options.clone(),
             event_recorder: self.event_recorder_options.clone(),
             auto_create_table: self.auto_create_table,
-            experimental_metric_export: self.experimental_metric_export,
+            query: self.query_options.clone(),
+            auto_create_physical_table_timestamp_unit: self
+                .auto_create_physical_table_timestamp_unit
+                .unwrap_or(common_time::timestamp::TimeUnit::Millisecond),
+            pipeline: self.pipeline_options.clone(),
+            promql_rollup_cache: self.promql_rollup_cache.clone().unwrap_or_default(),
+            max_in_flight_write_bytes: self.max_in_flight_write_bytes,
             pending_rows_batcher: PendingRowsBatcherOptions {
                 logical_table: self.logical_batcher.clone(),
                 table: self.table_batcher.clone(),

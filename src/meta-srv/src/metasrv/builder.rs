@@ -22,6 +22,9 @@ use client::inserter::InsertOptions;
 use common_base::Plugins;
 use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
 use common_event_recorder::{DEFAULT_COMPACTION_TIME_WINDOW, EventRecorderImpl, EventRecorderRef};
+use common_meta::affinity::{AffinityFallback, AffinityRef, NoopAffinity};
+use common_meta::cache_invalidator::CacheInvalidatorRef;
+use common_meta::cluster::Role;
 use common_meta::ddl::flow_meta::FlowMetadataAllocator;
 use common_meta::ddl::table_meta::{TableMetadataAllocator, TableMetadataAllocatorRef};
 use common_meta::ddl::{
@@ -30,31 +33,37 @@ use common_meta::ddl::{
 use common_meta::ddl_manager::{
     DdlManager, DdlManagerConfiguratorRef, RepartitionProcedureFactoryRef,
 };
-use common_meta::distributed_time_constants::default_distributed_time_constants;
-use common_meta::key::TableMetadataManager;
+use common_meta::distributed_time_constants::{
+    DistributedTimeConstants, default_distributed_time_constants,
+};
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_state::FlowStateManager;
 use common_meta::key::runtime_switch::{RuntimeSwitchManager, RuntimeSwitchManagerRef};
+use common_meta::key::{TableMetadataManager, TableMetadataManagerRef};
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::kv_backend::{KvBackendRef, ResettableKvBackendRef};
+use common_meta::node_expiry_listener::NodeExpiryListener;
 use common_meta::node_manager::NodeManagerRef;
+use common_meta::peer::PeerDiscoveryRef;
 use common_meta::reconciliation::manager::ReconciliationManager;
-use common_meta::region_keeper::MemoryRegionKeeper;
+use common_meta::region_keeper::{MemoryRegionKeeper, MemoryRegionKeeperRef};
 use common_meta::region_registry::LeaderRegionRegistry;
 use common_meta::sequence::SequenceBuilder;
 use common_meta::state_store::KvStateStore;
 use common_meta::stats::topic::TopicStatsRegistry;
-use common_meta::wal_provider::{build_kafka_client, build_wal_provider};
+use common_meta::wal_provider::{WalProvider, build_kafka_client, build_wal_provider};
 use common_procedure::ProcedureManagerRef;
 use common_procedure::local::{LocalManager, ManagerConfig};
 use common_stat::ResourceStatImpl;
 use common_telemetry::{info, warn};
+use common_wal::config::object_store::EnableObjectStoreWal;
 use snafu::{ResultExt, ensure};
 use store_api::storage::MAX_REGION_SEQ;
 
 use crate::bootstrap::build_default_meta_peer_client;
 use crate::cache_invalidator::MetasrvCacheInvalidator;
 use crate::cluster::MetaPeerClientRef;
+use crate::discovery::node_scheduling::SchedulingAwarePeerDiscovery;
 use crate::error::{self, BuildWalProviderSnafu, OtherSnafu, Result};
 use crate::event::EventHandlerImpl;
 use crate::gc::{DefaultGcSchedulerCtx, GcScheduler};
@@ -66,9 +75,12 @@ use crate::handler::region_lease_handler::{CustomizedRegionLeaseRenewerRef, Regi
 use crate::handler::{HeartbeatHandlerGroupBuilder, HeartbeatMailbox, Pushers};
 use crate::metasrv::{
     ElectionRef, FLOW_ID_SEQ, METASRV_DATA_DIR, Metasrv, MetasrvInfo, MetasrvOptions,
-    RegionStatAwareSelectorRef, SelectTarget, SelectorContext, SelectorRef, TABLE_ID_SEQ,
+    RegionStatAwareSelectorRef, SelectTarget, SelectorContext, SelectorFactoryRef, SelectorRef,
+    TABLE_ID_SEQ,
 };
+use crate::node_scheduling::NodeSchedulingManager;
 use crate::peer::MetasrvPeerAllocator;
+use crate::procedure::drain_datanode::manager::DrainDatanodeManager;
 use crate::procedure::region_migration::DefaultContextFactory;
 use crate::procedure::region_migration::manager::RegionMigrationManager;
 use crate::procedure::repartition::gc_requirement::RepartitionGcRequirementManager;
@@ -220,6 +232,23 @@ impl MetasrvBuilder {
 
         let options = options.unwrap_or_default();
         options.gc.validate()?;
+        if let Some(plugins) = &plugins
+            && plugins.get::<auth::UserProviderRef>().is_some()
+        {
+            ensure!(
+                plugins.get::<auth::PermissionCheckerRef>().is_some(),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "A metasrv user provider requires a permission checker",
+                }
+            );
+        } else {
+            ensure!(
+                options.user_provider.is_none(),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "No metasrv user provider registered for the configured user_provider",
+                }
+            );
+        }
 
         let kv_backend = kv_backend.unwrap_or_else(|| Arc::new(MemoryKvBackend::new()));
         let in_memory = in_memory.unwrap_or_else(|| Arc::new(MemoryKvBackend::new()));
@@ -236,7 +265,31 @@ impl MetasrvBuilder {
 
         let meta_peer_client = meta_peer_client
             .unwrap_or_else(|| build_default_meta_peer_client(&election, &in_memory));
-        let database_operator = Arc::new(DatabaseOperator::new(meta_peer_client.clone()));
+
+        let node_scheduling_manager = Arc::new(NodeSchedulingManager::new(kv_backend.clone()));
+
+        // The only place a node scheduling decorator is built. Every consumer that reads the
+        // datanode list (region placement, failover exclusions) must go through
+        // `Metasrv::selector_ctx().peer_discovery`, and building a `PeerDiscoveryRef` from the raw
+        // client is impossible by construction. Bypassing this decorator silently drops the
+        // drain fence, so do not build a second instance.
+        let selector_ctx = SelectorContext {
+            affinity_fallback: plugins
+                .as_ref()
+                .and_then(|plugins| plugins.get::<AffinityFallback>())
+                .unwrap_or_default(),
+            affinity: plugins
+                .as_ref()
+                .and_then(|plugins| plugins.get::<AffinityRef>())
+                .unwrap_or_else(|| Arc::new(NoopAffinity)),
+            peer_discovery: Arc::new(SchedulingAwarePeerDiscovery::new(
+                node_scheduling_manager.clone(),
+                meta_peer_client.clone(),
+            )),
+        };
+        // Frontends only; the decorator passes them through unchanged.
+        let database_operator =
+            Arc::new(DatabaseOperator::new(selector_ctx.peer_discovery.clone()));
 
         let event_inserter = Box::new(InsertForwarder::new(
             database_operator.clone(),
@@ -273,13 +326,21 @@ impl MetasrvBuilder {
             leader_cached_kv_backend.clone() as _,
         ));
 
-        let selector_ctx = SelectorContext {
-            peer_discovery: meta_peer_client.clone(),
-        };
-
         let wal_provider = build_wal_provider(&options.wal, kv_backend.clone())
             .await
             .context(BuildWalProviderSnafu)?;
+        if matches!(wal_provider, WalProvider::ObjectStore { .. }) {
+            ensure!(
+                plugins
+                    .as_ref()
+                    .and_then(|plugins| plugins.get::<EnableObjectStoreWal>())
+                    .is_some(),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "WAL provider `experimental_object_store` requires the `EnableObjectStoreWal` plugin",
+                }
+            );
+        }
+
         let wal_provider = Arc::new(wal_provider);
         let is_remote_wal = wal_provider.is_remote_wal();
         let table_metadata_allocator = table_metadata_allocator.unwrap_or_else(|| {
@@ -371,8 +432,7 @@ impl MetasrvBuilder {
             (Arc::new(NoopRegionFailureDetectorControl) as _, None as _)
         };
 
-        // region migration manager
-        let region_migration_manager = Arc::new(RegionMigrationManager::new(
+        let region_migration_manager = RegionMigrationManager::new(
             procedure_manager.clone(),
             DefaultContextFactory::new(
                 in_memory.clone(),
@@ -383,8 +443,48 @@ impl MetasrvBuilder {
                 options.grpc.server_addr.clone(),
                 cache_invalidator.clone(),
             ),
-        ));
+        );
+        let region_migration_manager = if let Some(configurator) = plugins
+            .as_ref()
+            .and_then(|plugins| plugins.get::<RegionMigrationManagerConfiguratorRef>())
+        {
+            configurator.configure(
+                region_migration_manager,
+                RegionMigrationManagerConfigureContext {
+                    procedure_manager: procedure_manager.clone(),
+                    table_metadata_manager: table_metadata_manager.clone(),
+                    memory_region_keeper: memory_region_keeper.clone(),
+                    mailbox: mailbox.clone(),
+                    server_addr: options.grpc.server_addr.clone(),
+                    cache_invalidator: cache_invalidator.clone(),
+                    meta_peer_client: meta_peer_client.clone(),
+                },
+            )?
+        } else {
+            region_migration_manager
+        };
+        let region_migration_manager = Arc::new(region_migration_manager);
         region_migration_manager.try_start()?;
+
+        let affinity_resolver = plugins
+            .as_ref()
+            .and_then(|plugins| plugins.get::<SelectorFactoryRef>())
+            .and_then(|factory| {
+                factory.build_affinity_resolver(
+                    meta_peer_client.clone(),
+                    selector_ctx.peer_discovery.clone(),
+                )
+            });
+        let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
+            procedure_manager.clone(),
+            table_metadata_manager.clone(),
+            node_scheduling_manager.clone(),
+            region_migration_manager.clone(),
+            selector_ctx.clone(),
+            selector.clone(),
+            affinity_resolver.clone(),
+        ));
+        drain_datanode_manager.try_start()?;
         let region_supervisor_selector = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<RegionStatAwareSelectorRef>());
@@ -409,6 +509,11 @@ impl MetasrvBuilder {
                 leader_cached_kv_backend.clone(),
             )
             .with_state(state.clone());
+            let region_supervisor = if let Some(resolver) = &affinity_resolver {
+                region_supervisor.with_affinity_resolver(resolver.clone())
+            } else {
+                region_supervisor
+            };
 
             Some(RegionFailureHandler::new(
                 region_supervisor,
@@ -422,6 +527,9 @@ impl MetasrvBuilder {
         let topic_stats_registry = Arc::new(TopicStatsRegistry::default());
 
         let ddl_context = DdlContext {
+            peer_alloc_context_provider: None,
+            affinity_fallback: selector_ctx.affinity_fallback,
+            affinity_resolver,
             node_manager: node_manager.clone(),
             cache_invalidator: cache_invalidator.clone(),
             memory_region_keeper: memory_region_keeper.clone(),
@@ -461,7 +569,7 @@ impl MetasrvBuilder {
         {
             let ctx = DdlManagerConfigureContext {
                 kv_backend: kv_backend.clone(),
-                meta_peer_client: meta_peer_client.clone(),
+                peer_discovery: selector_ctx.peer_discovery.clone(),
             };
             configurator
                 .configure(ddl_manager, ctx)
@@ -476,8 +584,8 @@ impl MetasrvBuilder {
 
         let ddl_manager = Arc::new(ddl_manager);
 
-        let region_flush_ticker = if is_remote_wal {
-            let remote_wal_options = options.wal.remote_wal_options().unwrap();
+        let region_flush_ticker = if let Some(remote_wal_options) = options.wal.remote_wal_options()
+        {
             let (region_flush_trigger, region_flush_ticker) = RegionFlushTrigger::new(
                 table_metadata_manager.clone(),
                 leader_region_registry.clone(),
@@ -496,11 +604,11 @@ impl MetasrvBuilder {
             None
         };
 
-        // remote WAL prune ticker and manager
-        let wal_prune_ticker = if is_remote_wal && options.wal.enable_active_wal_pruning() {
+        // Kafka WAL prune ticker and manager.
+        let wal_prune_ticker = if let Some(remote_wal_options) = options.wal.remote_wal_options()
+            && options.wal.enable_active_wal_pruning()
+        {
             let (tx, rx) = WalPruneManager::channel();
-            // Safety: Must be remote WAL.
-            let remote_wal_options = options.wal.remote_wal_options().unwrap();
             let kafka_client = build_kafka_client(&remote_wal_options.connection)
                 .await
                 .context(error::BuildKafkaClientSnafu)?;
@@ -614,7 +722,16 @@ impl MetasrvBuilder {
         let mut resource_stat = ResourceStatImpl::default();
         resource_stat.start_collect_cpu_usage();
 
+        let datanode_lease =
+            DistributedTimeConstants::from_heartbeat_interval(options.heartbeat_interval)
+                .datanode_lease;
+        let node_expiry_listener = Arc::new(
+            NodeExpiryListener::new(options.node_max_idle_time, in_memory.clone())
+                .with_role_idle_limit(Role::Datanode, datanode_lease.saturating_mul(5)),
+        );
+
         Ok(Metasrv {
+            node_expiry_listener,
             state,
             started: Arc::new(AtomicBool::new(false)),
             start_time_ms: common_time::util::current_time_millis() as u64,
@@ -643,9 +760,10 @@ impl MetasrvBuilder {
                 enable_telemetry,
             )
             .await,
-            plugins: plugins.unwrap_or_else(Plugins::default),
+            plugins: plugins.unwrap_or_default(),
             memory_region_keeper,
             region_migration_manager,
+            drain_datanode_manager,
             region_supervisor_ticker,
             cache_invalidator,
             leader_region_registry,
@@ -657,6 +775,7 @@ impl MetasrvBuilder {
             resource_stat: Arc::new(resource_stat),
             gc_ticker,
             database_operator,
+            node_scheduling_manager,
         })
     }
 }
@@ -719,15 +838,145 @@ impl Default for MetasrvBuilder {
     }
 }
 
+/// Configures migration extensions before their procedure loaders are started.
+pub trait RegionMigrationManagerConfigurator: Send + Sync {
+    /// Installs migration factories and their recovery loaders before startup.
+    fn configure(
+        &self,
+        manager: RegionMigrationManager,
+        context: RegionMigrationManagerConfigureContext,
+    ) -> Result<RegionMigrationManager>;
+}
+
+pub type RegionMigrationManagerConfiguratorRef = Arc<dyn RegionMigrationManagerConfigurator>;
+
+/// Shared runtime dependencies available while assembling migration extensions.
+pub struct RegionMigrationManagerConfigureContext {
+    pub procedure_manager: ProcedureManagerRef,
+    pub table_metadata_manager: TableMetadataManagerRef,
+    pub memory_region_keeper: MemoryRegionKeeperRef,
+    pub mailbox: MailboxRef,
+    pub server_addr: String,
+    pub cache_invalidator: CacheInvalidatorRef,
+    pub meta_peer_client: MetaPeerClientRef,
+}
+
 /// The context for [`DdlManagerConfiguratorRef`].
 pub struct DdlManagerConfigureContext {
     pub kv_backend: KvBackendRef,
-    pub meta_peer_client: MetaPeerClientRef,
+    pub peer_discovery: PeerDiscoveryRef,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_configured_user_provider_requires_registered_provider() {
+        let options = MetasrvOptions {
+            user_provider: Some("static_user_provider:cmd:user=secret".to_string().into()),
+            ..Default::default()
+        };
+        for builder in [
+            MetasrvBuilder::new(),
+            MetasrvBuilder::new().plugins(Plugins::new()),
+        ] {
+            let result = builder.options(options.clone()).build().await;
+            assert!(matches!(
+                result,
+                Err(error::Error::InvalidArguments { err_msg, .. })
+                    if err_msg == "No metasrv user provider registered for the configured user_provider"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_user_provider_requires_permission_checker() {
+        let plugins = Plugins::new();
+        plugins.insert::<auth::UserProviderRef>(
+            auth::user_provider_from_option("static_user_provider:cmd:user=secret").unwrap(),
+        );
+        let result = MetasrvBuilder::new().plugins(plugins).build().await;
+        assert!(matches!(
+            result,
+            Err(error::Error::InvalidArguments { err_msg, .. })
+                if err_msg == "A metasrv user provider requires a permission checker"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_migration_factory_is_resolved_during_construction() {
+        use crate::procedure::region_migration::test_util::TestRegionFollowerMigrationProcedureFactory;
+        struct Configurator;
+        impl RegionMigrationManagerConfigurator for Configurator {
+            fn configure(
+                &self,
+                manager: RegionMigrationManager,
+                _context: RegionMigrationManagerConfigureContext,
+            ) -> Result<RegionMigrationManager> {
+                let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
+                Ok(manager.with_follower_migration_factory(factory))
+            }
+        }
+        for installed in [false, true] {
+            let plugins = Plugins::default();
+            if installed {
+                plugins.insert::<RegionMigrationManagerConfiguratorRef>(Arc::new(Configurator));
+            }
+            let metasrv = MetasrvBuilder::new()
+                .plugins(plugins.clone())
+                .build()
+                .await
+                .unwrap();
+            assert_eq!(
+                installed,
+                metasrv
+                    .region_migration_manager()
+                    .supports_follower_migration()
+            );
+            // Runtime registry changes do not alter an assembled manager's dependencies.
+            if !installed {
+                plugins.insert::<RegionMigrationManagerConfiguratorRef>(Arc::new(Configurator));
+            }
+            assert_eq!(
+                installed,
+                metasrv
+                    .region_migration_manager()
+                    .supports_follower_migration()
+            );
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_object_store_wal_requires_enablement() {
+        use common_wal::config::MetasrvWalConfig;
+
+        let options = MetasrvOptions {
+            wal: MetasrvWalConfig::ObjectStore(Default::default()),
+            enable_region_failover: true,
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        let result = MetasrvBuilder::new().options(options.clone()).build().await;
+        assert!(matches!(
+            result,
+            Err(error::Error::InvalidArguments { err_msg, .. })
+                if err_msg == "WAL provider `experimental_object_store` requires the `EnableObjectStoreWal` plugin"
+        ));
+        let plugins = Plugins::new();
+        plugins.insert(EnableObjectStoreWal);
+        let metasrv = MetasrvBuilder::new()
+            .options(options)
+            .plugins(plugins)
+            .build()
+            .await
+            .unwrap();
+        assert!(metasrv.wal_provider.is_remote_wal());
+        assert!(metasrv.region_supervisor_ticker.is_some());
+        assert!(metasrv.region_flush_ticker.is_none());
+        assert!(metasrv.wal_prune_ticker.is_none());
+    }
 
     #[cfg(feature = "enterprise")]
     #[test]
@@ -795,10 +1044,247 @@ mod tests {
         options.gc.enable = false;
         options.gc.max_concurrent_tables = 0;
 
-        MetasrvBuilder::new()
+        let metasrv = MetasrvBuilder::new()
             .options(options)
             .build()
             .await
             .unwrap();
+        let context = metasrv.ddl_manager().create_context();
+        assert_eq!(context.affinity_fallback, AffinityFallback::Error);
+        assert!(context.affinity_resolver.is_none());
+        assert!(context.peer_alloc_context_provider.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_builder_injects_affinity_components() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_meta::affinity::{
+            Affinity, AffinityRef, AffinityReference, AffinityRequirements, AffinityResolver,
+            AffinityResolverRef,
+        };
+        use common_meta::cluster::NodeInfo;
+        use common_meta::error::Result as MetaResult;
+
+        use common_meta::ddl_manager::DdlManagerConfigurator;
+
+        use crate::discovery::node_info::NodeInfoAccessor;
+        use crate::metasrv::{SelectorFactory, SelectorFactoryContext};
+
+        struct TestAffinity;
+
+        impl Affinity for TestAffinity {
+            fn matches(&self, _: &AffinityRequirements, _: &NodeInfo) -> bool {
+                true
+            }
+        }
+
+        struct TestResolver;
+
+        #[async_trait::async_trait]
+        impl AffinityResolver for TestResolver {
+            async fn resolve(
+                &self,
+                references: &[AffinityReference],
+            ) -> MetaResult<Vec<Option<AffinityRequirements>>> {
+                Ok(vec![None; references.len()])
+            }
+        }
+
+        struct RecordingFactory {
+            calls: Arc<AtomicUsize>,
+            resolver: AffinityResolverRef,
+            discovery: Arc<std::sync::Mutex<Option<PeerDiscoveryRef>>>,
+        }
+
+        struct RecordingConfigurator {
+            discovery: Arc<std::sync::Mutex<Option<PeerDiscoveryRef>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DdlManagerConfigurator<DdlManagerConfigureContext> for RecordingConfigurator {
+            async fn configure(
+                &self,
+                ddl_manager: DdlManager,
+                ctx: DdlManagerConfigureContext,
+            ) -> std::result::Result<DdlManager, common_error::ext::BoxedError> {
+                *self.discovery.lock().unwrap() = Some(ctx.peer_discovery);
+                Ok(ddl_manager)
+            }
+        }
+
+        impl SelectorFactory for RecordingFactory {
+            fn build_affinity_resolver(
+                &self,
+                _: Arc<dyn NodeInfoAccessor>,
+                peer_discovery: PeerDiscoveryRef,
+            ) -> Option<AffinityResolverRef> {
+                *self.discovery.lock().unwrap() = Some(peer_discovery);
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Some(self.resolver.clone())
+            }
+
+            fn build(&self, ctx: SelectorFactoryContext) -> SelectorRef {
+                ctx.base_selector
+            }
+        }
+
+        let factory_discovery = Arc::new(std::sync::Mutex::new(None));
+        let configurator_discovery = Arc::new(std::sync::Mutex::new(None));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver: AffinityResolverRef = Arc::new(TestResolver);
+        let affinity: AffinityRef = Arc::new(TestAffinity);
+        let plugins = Plugins::new();
+        plugins.insert(affinity.clone());
+        plugins.insert(AffinityFallback::Unconstrained);
+        plugins.insert(Arc::new(RecordingFactory {
+            calls: calls.clone(),
+            resolver: resolver.clone(),
+            discovery: factory_discovery.clone(),
+        }) as SelectorFactoryRef);
+        plugins.insert(Arc::new(RecordingConfigurator {
+            discovery: configurator_discovery.clone(),
+        })
+            as DdlManagerConfiguratorRef<DdlManagerConfigureContext>);
+        let metasrv = MetasrvBuilder::new()
+            .options(MetasrvOptions {
+                enable_telemetry: false,
+                ..Default::default()
+            })
+            .plugins(plugins)
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            metasrv.selector_ctx().affinity_fallback,
+            AffinityFallback::Unconstrained
+        );
+        assert_eq!(
+            metasrv.ddl_manager().create_context().affinity_fallback,
+            AffinityFallback::Unconstrained
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        for discovery in [factory_discovery, configurator_discovery] {
+            assert!(Arc::ptr_eq(
+                discovery.lock().unwrap().as_ref().unwrap(),
+                &metasrv.selector_ctx().peer_discovery,
+            ));
+        }
+        assert!(Arc::ptr_eq(&metasrv.selector_ctx().affinity, &affinity));
+        assert!(Arc::ptr_eq(
+            metasrv
+                .ddl_manager()
+                .create_context()
+                .affinity_resolver
+                .as_ref()
+                .unwrap(),
+            &resolver
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_datanode_expiry_without_election() {
+        use common_meta::cluster::{NodeInfo, NodeInfoKey};
+        use common_meta::peer::Peer;
+        use common_meta::rpc::store::PutRequest;
+
+        // Seed two registrations on opposite sides of the expected cleanup threshold.
+        for (heartbeat_secs, global_secs, retained_age, expired_age) in [
+            (90, 86_400, 70, 1_360),
+            (3, 86_400, 40, 55),
+            (90, 86_400, 1_350, 1_360),
+            (90, 30, 20, 35),
+        ] {
+            let metasrv = MetasrvBuilder::new()
+                .options(MetasrvOptions {
+                    heartbeat_interval: Duration::from_secs(heartbeat_secs),
+                    node_max_idle_time: Duration::from_secs(global_secs),
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            assert!(metasrv.election().is_none());
+            crate::test_util::put_datanodes(
+                metasrv.meta_peer_client(),
+                vec![Peer::empty(1), Peer::empty(2)],
+            )
+            .await;
+            let backend = metasrv.in_memory();
+            let key = |node_id| {
+                Vec::from(&NodeInfoKey {
+                    role: Role::Datanode,
+                    node_id,
+                })
+            };
+            for (id, age) in [(1, retained_age), (2, expired_age)] {
+                let record = backend.get(&key(id)).await.unwrap().unwrap();
+                let mut node = NodeInfo::try_from(record.value).unwrap();
+                node.last_activity_ts -= age * 1000;
+                backend
+                    .put(
+                        PutRequest::new()
+                            .with_key(key(id))
+                            .with_value(Vec::try_from(node).unwrap()),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            metasrv.try_start().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while backend.get(&key(2)).await.unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("expired datanode should be removed on the first cleanup tick");
+            assert!(
+                backend.get(&key(1)).await.unwrap().is_some(),
+                "heartbeat={heartbeat_secs}s, age={retained_age}s"
+            );
+            metasrv.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_builder_wires_node_scheduling_discovery() {
+        use common_meta::peer::Peer;
+
+        use crate::key::NodeSchedulingRole;
+        use crate::test_util::put_datanodes;
+
+        let metasrv = MetasrvBuilder::new()
+            .options(MetasrvOptions {
+                enable_telemetry: false,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+
+        put_datanodes(
+            metasrv.meta_peer_client(),
+            vec![Peer::empty(1), Peer::empty(2)],
+        )
+        .await;
+        metasrv
+            .node_scheduling_manager()
+            .mark_unschedulable(NodeSchedulingRole::Datanode, 2)
+            .await
+            .unwrap();
+
+        let datanodes = metasrv
+            .selector_ctx()
+            .peer_discovery
+            .active_datanodes(None)
+            .await
+            .unwrap();
+        assert_eq!(2, datanodes.len());
+        for datanode in datanodes {
+            let expected = datanode.peer.id != 2;
+            assert_eq!(Some(expected), datanode.schedulable);
+        }
     }
 }

@@ -15,11 +15,12 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use api::region::RegionResponse;
 use async_trait::async_trait;
 use common_catalog::consts::FILE_ENGINE;
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_recordbatch::SendableRecordBatchStream;
 use common_telemetry::{error, info};
@@ -53,9 +54,14 @@ impl FileRegionEngine {
         _config: EngineConfig,
         object_store: ObjectStore,
         local_file_access: LocalFileAccess,
+        remote_storage_access: RemoteStorageAccess,
     ) -> Self {
         Self {
-            inner: Arc::new(EngineInner::new(object_store, local_file_access)),
+            inner: Arc::new(EngineInner::new(
+                object_store,
+                local_file_access,
+                remote_storage_access,
+            )),
         }
     }
 
@@ -69,7 +75,11 @@ impl FileRegionEngine {
             .await
             .context(RegionNotFoundSnafu { region_id })
             .map_err(BoxedError::new)?
-            .query(request, &self.inner.local_file_access)
+            .query(
+                request,
+                &self.inner.local_file_access,
+                &self.inner.remote_storage_access,
+            )
             .await
             .map_err(BoxedError::new)
     }
@@ -131,6 +141,18 @@ impl RegionEngine for FileRegionEngine {
             .map_err(BoxedError::new)
     }
 
+    /// Regions of this engine take no writes, so the lease is not needed.
+    fn set_region_role_with_lease(
+        &self,
+        region_id: RegionId,
+        role: RegionRole,
+        _sent_at: Instant,
+        _deadline: Instant,
+        _candidate_lease_id: Option<u64>,
+    ) -> Result<bool, BoxedError> {
+        self.set_region_role(region_id, role).map(|_| true)
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,
@@ -190,6 +212,8 @@ struct EngineInner {
     object_store: ObjectStore,
 
     local_file_access: LocalFileAccess,
+
+    remote_storage_access: RemoteStorageAccess,
 }
 
 type EngineInnerRef = Arc<EngineInner>;
@@ -213,12 +237,17 @@ fn ensure_region_requirements(
 }
 
 impl EngineInner {
-    fn new(object_store: ObjectStore, local_file_access: LocalFileAccess) -> Self {
+    fn new(
+        object_store: ObjectStore,
+        local_file_access: LocalFileAccess,
+        remote_storage_access: RemoteStorageAccess,
+    ) -> Self {
         Self {
             regions: RwLock::new(HashMap::new()),
             region_mutex: Mutex::new(()),
             object_store,
             local_file_access,
+            remote_storage_access,
         }
     }
 

@@ -15,20 +15,43 @@
 use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use api::v1::OpType;
 use bytes::Bytes;
+use common_time::Timestamp;
+use common_time::timestamp::TimeUnit;
+use datatypes::arrow::datatypes::DataType;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use parquet::arrow::async_reader::MetadataFetch;
+use parquet::arrow::parquet_to_arrow_schema;
+use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type};
 use parquet::errors::{ParquetError, Result as ParquetResult};
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::metadata::{
+    KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+};
 use parquet::file::statistics::Statistics;
+use parquet::schema::types::SchemaDescriptor;
 use snafu::{IntoError as _, ResultExt};
-use store_api::metadata::RegionMetadata;
-use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+use store_api::metadata::{ColumnMetadata, RegionMetadata};
+use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME};
 
 use crate::error::{self, Result};
+use crate::region::options::MergeMode;
+use crate::sst::file::FileTimeRange;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+
+/// Presence certifies at most one physical row per (primary key, timestamp).
+/// The value has no meaning. Any new claim must use a different key.
+pub const DEDUPED_SST_KEY: &str = "greptimedb.deduped";
+
+/// Whether the footer carries a writer's deduplication claim.
+pub fn has_deduped_sst_marker(metadata: &ParquetMetaData) -> bool {
+    metadata
+        .file_metadata()
+        .key_value_metadata()
+        .is_some_and(|entries| entries.iter().any(|entry| entry.key == DEDUPED_SST_KEY))
+}
 
 /// The estimated size of the footer and metadata need to read from the end of parquet file.
 const DEFAULT_PREFETCH_SIZE: u64 = 64 * 1024;
@@ -121,7 +144,70 @@ fn unbox_external_error(e: ParquetError) -> StdResult<object_store::Error, Parqu
     }
 }
 
-pub(crate) fn extract_primary_key_range(
+/// Returns the leaf index of the top-level `__primary_key` column. A leaf name alone also
+/// matches nested fields, such as a JSON child named `__primary_key`.
+pub(crate) fn primary_key_leaf_index(schema: &SchemaDescriptor) -> Option<usize> {
+    top_level_leaf_index(schema, PRIMARY_KEY_COLUMN_NAME, Type::BYTE_ARRAY)
+}
+
+/// Returns a leaf only if exactly one top-level column has this name and type.
+fn top_level_leaf_index(
+    schema: &SchemaDescriptor,
+    name: &str,
+    physical_type: Type,
+) -> Option<usize> {
+    let mut matches = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| matches!(column.path().parts(), [part] if part == name));
+    let (index, column) = matches.next()?;
+    (matches.next().is_none() && column.physical_type() == physical_type).then_some(index)
+}
+
+/// Whether the internal op-type statistics prove that every row is a put.
+pub(crate) fn has_only_puts(row_groups: &[RowGroupMetaData]) -> bool {
+    let Some(column) = row_groups.first().and_then(|group| {
+        let schema = group.schema_descr();
+        let index = top_level_leaf_index(schema, OP_TYPE_COLUMN_NAME, Type::INT32)?;
+        let column = schema.column(index);
+        let is_uint8 = match column.logical_type_ref() {
+            Some(logical_type) => *logical_type == LogicalType::integer(8, false),
+            None => column.converted_type() == ConvertedType::UINT_8,
+        };
+        is_uint8.then_some(index)
+    }) else {
+        return false;
+    };
+    let put = OpType::Put as i32;
+    row_groups.iter().all(|group| {
+        matches!(
+            group.column(column).statistics(),
+            Some(Statistics::Int32(stats))
+                if stats.null_count_opt() == Some(0)
+                    && stats.min_is_exact()
+                    && stats.max_is_exact()
+                    && stats.min_opt() == Some(&put)
+                    && stats.max_opt() == Some(&put)
+        )
+    })
+}
+
+/// Adds the uniqueness claim to an output of a writer that folded versions.
+/// LastNonNull may preserve multiple rows for a key across delete barriers.
+pub(crate) fn deduped_sst_marker(
+    merge_mode: Option<MergeMode>,
+    row_groups: &[RowGroupMetaData],
+) -> Option<KeyValue> {
+    let deduped = match merge_mode? {
+        MergeMode::LastRow => true,
+        MergeMode::LastNonNull => has_only_puts(row_groups),
+    };
+    deduped.then(|| KeyValue::new(DEDUPED_SST_KEY.to_owned(), None))
+}
+
+/// Returns complete encoded primary-key endpoints, if all row groups provide them.
+pub fn extract_primary_key_range(
     parquet_meta: &ParquetMetaData,
     region_metadata: &RegionMetadata,
 ) -> Option<(Bytes, Bytes)> {
@@ -129,12 +215,7 @@ pub(crate) fn extract_primary_key_range(
         return None;
     }
 
-    let pk_column_idx = parquet_meta
-        .file_metadata()
-        .schema_descr()
-        .columns()
-        .iter()
-        .position(|column| column.name() == PRIMARY_KEY_COLUMN_NAME)?;
+    let pk_column_idx = primary_key_leaf_index(parquet_meta.file_metadata().schema_descr())?;
 
     let mut min: Option<Bytes> = None;
     let mut max: Option<Bytes> = None;
@@ -162,6 +243,60 @@ pub(crate) fn extract_primary_key_range(
     }
 
     min.zip(max)
+}
+
+/// Returns exact time-index bounds with the unit stored in this SST.
+pub fn extract_time_range(
+    parquet_meta: &ParquetMetaData,
+    time_index: &ColumnMetadata,
+) -> Option<FileTimeRange> {
+    let name = &time_index.column_schema.name;
+    let file = parquet_meta.file_metadata();
+    let index = top_level_leaf_index(file.schema_descr(), name, Type::INT64)?;
+    let column = file.schema_descr().column(index);
+    let unit = match (column.logical_type_ref(), column.converted_type()) {
+        (Some(LogicalType::Timestamp(timestamp)), _) => match timestamp.unit {
+            ParquetTimeUnit::MILLIS => TimeUnit::Millisecond,
+            ParquetTimeUnit::MICROS => TimeUnit::Microsecond,
+            ParquetTimeUnit::NANOS => TimeUnit::Nanosecond,
+        },
+        (None, ConvertedType::TIMESTAMP_MILLIS) => TimeUnit::Millisecond,
+        (None, ConvertedType::TIMESTAMP_MICROS) => TimeUnit::Microsecond,
+        (None, ConvertedType::NONE) => {
+            // Parquet has no timestamp annotation for seconds. Arrow stores
+            // the type in its schema metadata and leaves the INT64 unannotated.
+            let schema =
+                parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata()).ok()?;
+            let DataType::Timestamp(unit, _) = schema.field_with_name(name).ok()?.data_type()
+            else {
+                return None;
+            };
+            TimeUnit::from(unit)
+        }
+        _ => return None,
+    };
+    if time_index.column_schema.data_type.as_timestamp()?.unit() != unit {
+        return None;
+    }
+
+    let mut min = i64::MAX;
+    let mut max = i64::MIN;
+    for group in parquet_meta.row_groups() {
+        let Statistics::Int64(stats) = group.column(index).statistics()? else {
+            return None;
+        };
+        let (low, high) = (*stats.min_opt()?, *stats.max_opt()?);
+        if low > high
+            || !stats.min_is_exact()
+            || !stats.max_is_exact()
+            || stats.null_count_opt() != Some(0)
+        {
+            return None;
+        }
+        min = min.min(low);
+        max = max.max(high);
+    }
+    (min <= max).then(|| (Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
 struct ObjectStoreFetch<'a> {
@@ -194,7 +329,7 @@ mod tests {
     use std::sync::Arc;
 
     use datatypes::arrow::array::{
-        ArrayRef, BinaryArray, DictionaryArray, Int64Array, UInt32Array,
+        ArrayRef, BinaryArray, DictionaryArray, Int64Array, StructArray, UInt32Array,
     };
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
     use datatypes::arrow::record_batch::RecordBatch;
@@ -323,6 +458,40 @@ mod tests {
         assert_eq!(
             Some((Bytes::from_static(b"aaa"), Bytes::from_static(b"zzz"))),
             extract_primary_key_range(&metadata, &region_metadata)
+        );
+    }
+
+    #[test]
+    fn test_extract_primary_key_range_ignores_nested_primary_key_name() {
+        let nested = Field::new("__primary_key", ArrowDataType::Binary, false);
+        let json = StructArray::from(vec![(
+            Arc::new(nested.clone()),
+            Arc::new(BinaryArray::from_iter_values([b"jjj", b"kkk"])) as ArrayRef,
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("json", ArrowDataType::Struct(vec![nested].into()), false),
+            Field::new("__primary_key", ArrowDataType::Binary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(json),
+                Arc::new(BinaryArray::from_iter_values([b"aaa", b"zzz"])),
+            ],
+        )
+        .unwrap();
+        let mut parquet_bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut parquet_bytes, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet_bytes))
+            .unwrap()
+            .metadata()
+            .clone();
+
+        assert_eq!(
+            Some((Bytes::from_static(b"aaa"), Bytes::from_static(b"zzz"))),
+            extract_primary_key_range(&metadata, &sst_region_metadata())
         );
     }
 

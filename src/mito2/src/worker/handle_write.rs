@@ -25,8 +25,9 @@ use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
 
 use crate::error::{
-    InvalidRequestSnafu, PartitionExprVersionMismatchSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RejectWriteSnafu, Result,
+    InvalidRequestSnafu, PartitionExprVersionMismatchSnafu, RegionLeaseExpiredSnafu,
+    RegionNotFoundSnafu, RegionStateSnafu, RejectWriteInStagingSnafu, RejectWriteSnafu, Result,
+    UnacknowledgedWriteSnafu,
 };
 use crate::metrics;
 use crate::metrics::{
@@ -34,7 +35,10 @@ use crate::metrics::{
 };
 use crate::region::{RegionLeaderState, RegionRoleState};
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
-use crate::request::{SenderBulkRequest, SenderWriteRequest, WriteRequest};
+use crate::request::{
+    SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
+};
+use crate::sst::FormatType;
 use crate::wal::Wal;
 use crate::worker::RegionWorkerLoop;
 
@@ -116,6 +120,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         }
+        self.listener.on_write_wal_end().await;
+        self.fail_writes_after_lease_expiry(&mut region_ctxs);
 
         let (mut put_rows, mut delete_rows) = (0, 0);
         // Write to memtables.
@@ -292,8 +298,10 @@ impl<S> RegionWorkerLoop<S> {
     ) -> HashMap<RegionId, RegionWriteCtx> {
         // Initialize region write context map.
         let mut region_ctxs = HashMap::new();
-        self.process_write_requests(&mut region_ctxs, write_requests);
-        self.process_bulk_requests(&mut region_ctxs, bulk_requests);
+        // One reading serves the batch, as preparing it does not wait.
+        let lease_now = self.node_lease.is_enabled().then(|| self.node_lease.now());
+        self.process_write_requests(&mut region_ctxs, write_requests, lease_now);
+        self.process_bulk_requests(&mut region_ctxs, bulk_requests, lease_now);
         region_ctxs
     }
 
@@ -301,6 +309,7 @@ impl<S> RegionWorkerLoop<S> {
         &mut self,
         region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
         write_requests: &mut Vec<SenderWriteRequest>,
+        lease_now: Option<u64>,
     ) {
         for mut sender_req in write_requests.drain(..) {
             let region_id = sender_req.request.region_id;
@@ -311,6 +320,13 @@ impl<S> RegionWorkerLoop<S> {
                 // Safety: The region has pending ddls.
                 self.flush_scheduler
                     .add_write_request_to_pending(sender_req);
+                continue;
+            }
+            if self.stalled_requests.has_staging_drain(&region_id) {
+                self.stalling_count.add(1);
+                WRITE_STALL_TOTAL.inc();
+                self.stalled_requests.push(sender_req);
+                self.listener.on_write_stall();
                 continue;
             }
 
@@ -332,25 +348,34 @@ impl<S> RegionWorkerLoop<S> {
                 match region.state() {
                     RegionRoleState::Leader(RegionLeaderState::Writable)
                     | RegionRoleState::Leader(RegionLeaderState::Staging) => {
+                        let leader_deadline = region.manifest_ctx.leader_deadline.get();
+                        if lease_now.is_some_and(|now| now >= leader_deadline) {
+                            sender_req
+                                .sender
+                                .send(RegionLeaseExpiredSnafu { region_id }.fail());
+                            continue;
+                        }
                         if region.reject_all_writes_in_staging() {
                             sender_req
                                 .sender
-                                .send(RejectWriteSnafu { region_id }.fail());
+                                .send(RejectWriteInStagingSnafu { region_id }.fail());
                             continue;
                         }
 
-                        let region_ctx = RegionWriteCtx::new(
+                        let mut region_ctx = RegionWriteCtx::new(
                             region.region_id,
                             &region.version_control,
                             region.provider.clone(),
                             Some(region.region_stats.written_bytes.clone()),
                             WriteSource::Request,
                         );
+                        region_ctx.lease = lease_now.map(|_| (region, leader_deadline));
 
                         e.insert(region_ctx);
                     }
-                    RegionRoleState::Leader(RegionLeaderState::Altering)
-                    | RegionRoleState::Leader(RegionLeaderState::Editing) => {
+                    state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
+                    | RegionRoleState::Leader(RegionLeaderState::Editing)
+                    | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
                         // Editing is transient: queue the write so edit completion can drain it
                         // before starting the next queued edit.
                         debug!(
@@ -361,6 +386,10 @@ impl<S> RegionWorkerLoop<S> {
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push(sender_req);
+                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
+                            self.stalled_requests.add_staging_drain(region_id);
+                            self.listener.on_write_stall();
+                        }
                         continue;
                     }
                     RegionRoleState::Leader(RegionLeaderState::EnteringStaging) => {
@@ -399,7 +428,7 @@ impl<S> RegionWorkerLoop<S> {
             if region.reject_all_writes_in_staging() {
                 sender_req
                     .sender
-                    .send(RejectWriteSnafu { region_id }.fail());
+                    .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
             let expected_version = region.expected_partition_expr_version();
@@ -419,6 +448,23 @@ impl<S> RegionWorkerLoop<S> {
                 // Do not allow non-put op under append mode.
                 sender_req.sender.send(Err(e));
 
+                continue;
+            }
+
+            if let Err(e) = sender_req
+                .request
+                .check_primary_key_encoding(&region_ctx.version().metadata)
+            {
+                sender_req.sender.send(Err(e));
+                continue;
+            }
+            if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
+                && let Err(e) = crate::series_index::samples::check_histogram_rows(
+                    &region_ctx.version().metadata,
+                    &sender_req.request.rows,
+                )
+            {
+                sender_req.sender.send(Err(e));
                 continue;
             }
 
@@ -458,6 +504,7 @@ impl<S> RegionWorkerLoop<S> {
         &mut self,
         region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
         requests: &mut Vec<SenderBulkRequest>,
+        lease_now: Option<u64>,
     ) {
         let _timer = metrics::REGION_WORKER_HANDLE_WRITE_ELAPSED
             .with_label_values(&["prepare_bulk_request"])
@@ -470,6 +517,13 @@ impl<S> RegionWorkerLoop<S> {
                 self.flush_scheduler.add_bulk_request_to_pending(bulk_req);
                 continue;
             }
+            if self.stalled_requests.has_staging_drain(&region_id) {
+                self.stalling_count.add(1);
+                WRITE_STALL_TOTAL.inc();
+                self.stalled_requests.push_bulk(bulk_req);
+                self.listener.on_write_stall();
+                continue;
+            }
 
             // Checks whether the region exists and is it stalling.
             if let hash_map::Entry::Vacant(e) = region_ctxs.entry(region_id) {
@@ -480,22 +534,33 @@ impl<S> RegionWorkerLoop<S> {
                 match region.state() {
                     RegionRoleState::Leader(RegionLeaderState::Writable)
                     | RegionRoleState::Leader(RegionLeaderState::Staging) => {
-                        if region.reject_all_writes_in_staging() {
-                            bulk_req.sender.send(RejectWriteSnafu { region_id }.fail());
+                        let leader_deadline = region.manifest_ctx.leader_deadline.get();
+                        if lease_now.is_some_and(|now| now >= leader_deadline) {
+                            bulk_req
+                                .sender
+                                .send(RegionLeaseExpiredSnafu { region_id }.fail());
                             continue;
                         }
-                        let region_ctx = RegionWriteCtx::new(
+                        if region.reject_all_writes_in_staging() {
+                            bulk_req
+                                .sender
+                                .send(RejectWriteInStagingSnafu { region_id }.fail());
+                            continue;
+                        }
+                        let mut region_ctx = RegionWriteCtx::new(
                             region.region_id,
                             &region.version_control,
                             region.provider.clone(),
                             Some(region.region_stats.written_bytes.clone()),
                             WriteSource::Request,
                         );
+                        region_ctx.lease = lease_now.map(|_| (region, leader_deadline));
 
                         e.insert(region_ctx);
                     }
-                    RegionRoleState::Leader(RegionLeaderState::Altering)
-                    | RegionRoleState::Leader(RegionLeaderState::Editing) => {
+                    state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
+                    | RegionRoleState::Leader(RegionLeaderState::Editing)
+                    | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
                         // Editing is transient: queue the bulk write so edit completion can drain
                         // it before starting the next queued edit.
                         debug!(
@@ -506,6 +571,10 @@ impl<S> RegionWorkerLoop<S> {
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push_bulk(bulk_req);
+                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
+                            self.stalled_requests.add_staging_drain(region_id);
+                            self.listener.on_write_stall();
+                        }
                         continue;
                     }
                     state => {
@@ -529,7 +598,9 @@ impl<S> RegionWorkerLoop<S> {
                 continue;
             };
             if region.reject_all_writes_in_staging() {
-                bulk_req.sender.send(RejectWriteSnafu { region_id }.fail());
+                bulk_req
+                    .sender
+                    .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
             let expected_version = region.expected_partition_expr_version();
@@ -548,11 +619,29 @@ impl<S> RegionWorkerLoop<S> {
                     aligned_schema.schema_version == region_ctx.version().metadata.schema_version
                 });
 
-            // Fill missing columns if needed
-            if need_fill_missing_columns
-                && let Err(e) = bulk_req
-                    .request
-                    .fill_missing_columns(&region_ctx.version().metadata)
+            // Fill missing columns if needed. The batch is checked again as the region
+            // schema may have changed since the request was checked.
+            if !need_fill_missing_columns
+                && let Err(e) =
+                    check_bulk_insert_batch(&region_ctx.version().metadata, &bulk_req.request.batch)
+            {
+                bulk_req.sender.send(Err(e));
+                continue;
+            }
+            if need_fill_missing_columns {
+                let metadata = &region_ctx.version().metadata;
+                if let Err(e) = check_bulk_insert_batch(metadata, &bulk_req.request.batch)
+                    .and_then(|_| bulk_req.request.fill_missing_columns(metadata))
+                {
+                    bulk_req.sender.send(Err(e));
+                    continue;
+                }
+            }
+
+            // Checked after the fill, which may add histogram columns from defaults.
+            if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
+                && let Err(e) =
+                    crate::series_index::samples::check_histogram_batch(&bulk_req.request.batch)
             {
                 bulk_req.sender.send(Err(e));
                 continue;
@@ -560,8 +649,32 @@ impl<S> RegionWorkerLoop<S> {
 
             // Collect requests by region.
             if !region_ctx.push_bulk(bulk_req.sender, bulk_req.request, None, bulk_req.skip_wal) {
-                return;
+                continue;
             }
+        }
+    }
+
+    /// Fails the waiters of writes whose WAL append completed at or after their region's Leader
+    /// deadline. The writes still go to the memtables, as their entries are in the WAL.
+    fn fail_writes_after_lease_expiry(&self, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
+        if !self.node_lease.is_enabled() {
+            return;
+        }
+        let now = self.node_lease.now();
+        for (region_id, region_ctx) in region_ctxs.iter_mut() {
+            // A Leader grant may have extended the deadline during the append.
+            let expired = region_ctx.lease.as_ref().is_some_and(|(region, deadline)| {
+                now >= *deadline && now >= region.manifest_ctx.leader_deadline.get()
+            });
+            if !expired || region_ctx.is_failed() {
+                continue;
+            }
+            region_ctx.fail_waiters(Arc::new(
+                UnacknowledgedWriteSnafu {
+                    region_id: *region_id,
+                }
+                .build(),
+            ));
         }
     }
 
@@ -754,7 +867,7 @@ mod tests {
     };
     use store_api::logstore::entry::{Entry, NaiveEntry};
     use store_api::logstore::provider::Provider;
-    use store_api::logstore::{AppendBatchResponse, EntryId, SendableEntryStream, WalIndex};
+    use store_api::logstore::{AppendBatchResponse, EntryId, SendableEntryStream};
     use store_api::region_request::AffectedRows;
     use tokio::sync::oneshot;
 
@@ -824,7 +937,6 @@ mod tests {
             &self,
             _provider: &Provider,
             _entry_id: EntryId,
-            _index: Option<WalIndex>,
         ) -> LogStoreResult<SendableEntryStream<'static, Entry, Self::Error>> {
             Ok(Box::pin(stream::empty()))
         }
@@ -991,6 +1103,13 @@ mod tests {
         assert!(region_ctxs[&failing_region].is_failed());
         assert!(!region_ctxs[&ok_region].is_failed());
         assert_eq!(entry_id + 1, region_ctxs[&ok_region].next_entry_id());
+        assert_eq!(
+            region_ctxs[&failing_region]
+                .version_control()
+                .current()
+                .last_sequence,
+            1
+        );
 
         for region_ctx in region_ctxs.values_mut() {
             region_ctx.write_memtables().await;
@@ -1023,6 +1142,7 @@ mod tests {
     async fn check_bulk_write_sequence_not_committed_before_install_worker_level(skip_wal: bool) {
         let region_id = RegionId::new(1, 1);
         let version_control = Arc::new(VersionControlBuilder::new().build());
+        version_control.update_last_sequence(2);
 
         let mut region_ctxs = HashMap::new();
         let mut ctx = RegionWriteCtx::new(
@@ -1057,6 +1177,9 @@ mod tests {
         .await
         .expect("bulk write never reached the install barrier");
 
+        assert_eq!(version_control.current().last_sequence, 5);
+        assert_eq!(version_control.current().last_entry_id, 0);
+
         assert_eq!(
             0,
             version_control.committed_sequence(),
@@ -1066,11 +1189,14 @@ mod tests {
         barrier.release();
         write_handle.await.expect("bulk write should complete");
         assert_eq!(
-            3,
+            5,
             version_control.committed_sequence(),
             "committed sequence must cover the installed bulk rows"
         );
 
+        let current = version_control.current();
+        assert_eq!(current.last_sequence, 5);
+        assert_eq!(current.last_entry_id, u64::from(!skip_wal));
         assert_eq!(3, rx.await.unwrap().unwrap());
     }
 
@@ -1105,6 +1231,7 @@ mod tests {
 
         let mut region_ctxs = HashMap::new();
         let (ctx, rx) = new_region_ctx(region_id, false);
+        let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
 
         assert!(!write_wal(&wal, &mut region_ctxs).await);
@@ -1112,5 +1239,11 @@ mod tests {
         // All contexts are consumed and waiters are notified with the error.
         assert!(region_ctxs.is_empty());
         assert!(rx.await.unwrap().is_err());
+        let current = version_control.current();
+        assert_eq!(current.last_sequence, 1);
+        assert_eq!(current.committed_sequence, 0);
+        assert_eq!(current.last_entry_id, 0);
+        assert_eq!(current.version.flushed_sequence, 0);
+        assert_eq!(current.version.flushed_entry_id, 0);
     }
 }

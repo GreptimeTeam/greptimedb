@@ -12,16 +12,22 @@ on:
 
 name: Build API docs
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   apidoc:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # github-pages-deploy-action pushes to gh-pages with GITHUB_TOKEN.
     steps:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-    - uses: arduino/setup-protoc@v3
+    - uses: taiki-e/install-action@v2
       with:
-        repo-token: ${{ secrets.GITHUB_TOKEN }}
+        tool: protoc@3.23.4
     - uses: actions-rust-lang/setup-rust-toolchain@v1
     - run: cargo doc --workspace --no-deps --document-private-items
     - run: |

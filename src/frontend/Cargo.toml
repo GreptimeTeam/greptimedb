@@ -48,7 +48,6 @@ common-stat.workspace = true
 common-telemetry.workspace = true
 common-time.workspace = true
 common-version.workspace = true
-dashmap.workspace = true
 datafusion.workspace = true
 datafusion-expr.workspace = true
 datatypes.workspace = true
@@ -66,6 +65,7 @@ otel-arrow-rust.workspace = true
 partition.workspace = true
 pipeline.workspace = true
 prometheus.workspace = true
+promql.workspace = true
 promql-parser.workspace = true
 prost.workspace = true
 query.workspace = true
@@ -86,6 +86,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 arrow-flight.workspace = true
+auth = { workspace = true, features = ["testing"] }
 catalog = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 datatypes.workspace = true

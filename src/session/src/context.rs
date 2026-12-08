@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use api::v1::ExplainOptions;
@@ -31,6 +32,7 @@ use common_telemetry::warn;
 use common_time::Timezone;
 use common_time::timezone::parse_timezone;
 use datafusion_common::config::ConfigOptions;
+use datafusion_execution::memory_pool::MemoryPool;
 use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
@@ -43,7 +45,35 @@ use crate::query_id::QueryId;
 use crate::session_config::{
     InvalidConfigValueSnafu, PGByteaOutputValue, PGDateOrder, PGDateTimeStyle, PGIntervalStyle,
 };
+use crate::write_progress::WriteProgress;
 use crate::{MutableInner, ReadPreference};
+
+/// Which logical metric tables this request's selector may discover, decided by the frontend
+/// against the caller's grants. It is process-local authorization state and is never carried by
+/// `api::v1::QueryContext`: a remote node must not receive a scope that widens what it may read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MetricDiscoveryScope {
+    /// Discovery is unavailable on paths that do not prepare frontend authorization.
+    #[default]
+    Unavailable,
+    /// Every metric table may be discovered.
+    Unrestricted,
+    /// Only these tables may be discovered.
+    Allowed(std::collections::HashSet<auth::PermissionTableTarget>),
+}
+
+impl MetricDiscoveryScope {
+    pub fn allowed(targets: impl IntoIterator<Item = (String, String, String)>) -> Self {
+        Self::Allowed(
+            targets
+                .into_iter()
+                .map(|(catalog, schema, table)| {
+                    auth::PermissionTableTarget::new(catalog, schema, table)
+                })
+                .collect(),
+        )
+    }
+}
 
 pub type QueryContextRef = Arc<QueryContext>;
 pub type ConnInfoRef = Arc<ConnInfo>;
@@ -58,6 +88,52 @@ pub fn generate_remote_query_id() -> String {
 
 pub fn generate_remote_query_id_value() -> QueryId {
     QueryId::new()
+}
+
+/// A process-local, bounded DataFusion memory pool that one logical unit of
+/// work (for example a single Flow) executes its plan against.
+///
+/// This is deliberately never serialized and never transported over the wire:
+/// it wraps a live [`MemoryPool`], which only means something inside the
+/// process that created it. It is modeled on the other process-local fields of
+/// [`QueryContext`] (`admitted_write`, `write_progress`, `batching_enabled`).
+#[derive(Clone)]
+pub struct QueryMemoryScope {
+    label: String,
+    pool: Arc<dyn MemoryPool>,
+}
+
+impl QueryMemoryScope {
+    /// Creates a scope called `label` bounded by `pool`.
+    pub fn new(label: impl Into<String>, pool: Arc<dyn MemoryPool>) -> Self {
+        Self {
+            label: label.into(),
+            pool,
+        }
+    }
+
+    /// Returns the human-readable label of this scope, e.g. the Flow name.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns the memory pool bounding this scope.
+    ///
+    /// The pool is a shared limiter: cloning the `Arc` does not split the
+    /// budget, so concurrent work installed into the same scope pool competes
+    /// for the same bytes.
+    pub fn pool(&self) -> Arc<dyn MemoryPool> {
+        self.pool.clone()
+    }
+}
+
+/// Hand-written because the label is the only stable identifier worth logging.
+impl Debug for QueryMemoryScope {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryMemoryScope")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Builder, Clone)]
@@ -78,6 +154,8 @@ pub struct QueryContext {
     sql_dialect: Arc<dyn Dialect + Send + Sync>,
     #[builder(default)]
     extensions: HashMap<String, String>,
+    #[builder(setter(skip))]
+    query_options_snapshotted: bool,
     /// The configuration parameter are used to store the parameters that are set by the user
     #[builder(default)]
     configuration_parameter: Arc<ConfigurationVariables>,
@@ -93,6 +171,19 @@ pub struct QueryContext {
     /// Process-local admission for one database in this request. Never sent over the wire.
     #[builder(setter(skip))]
     admitted_write: Option<(String, String)>,
+    /// Process-local storage acknowledgements; never accepted from a wire context.
+    #[builder(setter(skip))]
+    write_progress: Option<Arc<WriteProgress>>,
+    /// Reads transport-owned reservations without retaining them in queued writes.
+    #[builder(setter(skip))]
+    body_memory_bytes: Weak<AtomicU64>,
+    /// Preserve storage acknowledgements for protocol-level partial-write accounting.
+    #[builder(setter(skip))]
+    confirmed_writes: bool,
+    /// Process-local memory pool bounding this query. Never serialized or sent
+    /// over the wire; see [`QueryMemoryScope`].
+    #[builder(default)]
+    memory_scope: Option<QueryMemoryScope>,
     /// Process id for managing on-going queries
     #[builder(default)]
     process_id: u32,
@@ -102,6 +193,22 @@ pub struct QueryContext {
     /// Protocol specific context
     #[builder(default)]
     protocol_ctx: ProtocolCtx,
+    /// Process-local discovery allowlist, set by the frontend before planning. Skipped by the
+    /// builder for the same reason as `admitted_write`: it is not part of the request's identity.
+    #[builder(setter(skip))]
+    metric_discovery_scope: MetricDiscoveryScope,
+}
+
+impl QueryContext {
+    /// The metric discovery scope this request's frontend authorization produced.
+    pub fn metric_discovery_scope(&self) -> &MetricDiscoveryScope {
+        &self.metric_discovery_scope
+    }
+
+    /// Sets the metric discovery scope for this request.
+    pub fn set_metric_discovery_scope(&mut self, scope: MetricDiscoveryScope) {
+        self.metric_discovery_scope = scope;
+    }
 }
 
 /// This fields hold data that is only valid to current query context
@@ -287,6 +394,59 @@ impl From<&QueryContext> for api::v1::QueryContext {
 }
 
 impl QueryContext {
+    pub fn write_progress(&self) -> Option<&Arc<WriteProgress>> {
+        self.write_progress.as_ref()
+    }
+
+    pub fn set_write_progress(&mut self, progress: Arc<WriteProgress>) {
+        self.write_progress = Some(progress);
+    }
+
+    /// Attaches the live, process-local count of transport-owned memory permits.
+    pub fn set_body_memory_bytes(&mut self, bytes: Weak<AtomicU64>) {
+        self.body_memory_bytes = bytes;
+    }
+
+    /// Returns permits held through conversion, excluding independently flushing Arrow batches.
+    pub fn held_memory_bytes(&self) -> u64 {
+        self.body_memory_bytes
+            .upgrade()
+            .map_or(0, |bytes| bytes.load(Ordering::Acquire))
+            .saturating_add(
+                self.write_progress
+                    .as_ref()
+                    .map_or(0, |progress| progress.reserved_bytes()),
+            )
+    }
+
+    /// Forks this context to retain storage acknowledgements for partial write accounting.
+    ///
+    /// Insertion APIs returning `Output` may return `Ok` while carrying storage errors
+    /// in `Output.meta.write_completions`, even on synchronous write paths. Callers must
+    /// await `Output::write_progress()` and inspect both its acknowledged row count and
+    /// its `error` before treating the write as successful.
+    pub fn with_confirmed_writes(&self) -> Self {
+        let mut ctx = self.fork();
+        ctx.confirmed_writes = true;
+        ctx
+    }
+
+    /// Whether insertion outputs retain storage acknowledgements and may defer errors.
+    /// See [`Self::with_confirmed_writes`] for the caller's completion-handling contract.
+    pub fn confirmed_writes(&self) -> bool {
+        self.confirmed_writes
+    }
+
+    /// Returns the process-local memory scope of this query, if any.
+    pub fn memory_scope(&self) -> Option<&QueryMemoryScope> {
+        self.memory_scope.as_ref()
+    }
+
+    /// Sets the process-local memory scope that bounds this query.
+    pub fn set_memory_scope(&mut self, scope: QueryMemoryScope) {
+        self.memory_scope = Some(scope);
+    }
+
     /// Forks this context with an independent snapshot of mutable session data.
     ///
     /// Unlike [`Clone`], changes to the schema, user, timezone, and other fields
@@ -435,6 +595,24 @@ impl QueryContext {
         self.mutable_session_data.write().unwrap().read_preference = read_preference;
     }
 
+    /// Returns the latest procedure ID recorded in this Session.
+    pub fn last_procedure_id(&self) -> Option<String> {
+        self.mutable_session_data
+            .read()
+            .unwrap()
+            .last_procedure_id
+            .clone()
+    }
+
+    /// Records a procedure ID after successful statement execution and
+    /// construction of its ID result.
+    ///
+    /// Recording precedes `post_execute` hooks and protocol transmission, which
+    /// may still fail. It does not confirm that the client received the ID.
+    pub fn set_last_procedure_id(&self, procedure_id: String) {
+        self.mutable_session_data.write().unwrap().last_procedure_id = Some(procedure_id);
+    }
+
     pub fn current_user(&self) -> UserInfoRef {
         self.mutable_session_data.read().unwrap().user_info.clone()
     }
@@ -474,6 +652,71 @@ impl QueryContext {
 
     pub fn extensions(&self) -> HashMap<String, String> {
         self.extensions.clone()
+    }
+
+    /// Returns normalized query options from the request over session defaults.
+    pub fn effective_query_options(
+        &self,
+    ) -> Result<HashMap<String, String>, crate::session_config::Error> {
+        let mut request_options = HashMap::new();
+        for (key, value) in &self.extensions {
+            if crate::hints::is_reserved_extension_key(key) {
+                continue;
+            }
+            // Older Frontends and Flownodes forward `query_parallelism=0` (their
+            // "use the server default" encoding) untouched inside the wire
+            // query context, so accept it as unset instead of failing the
+            // query on the Datanode side. The canonical
+            // `query.parallelism = 0` stays rejected.
+            if key.eq_ignore_ascii_case("query_parallelism") && value == "0" {
+                continue;
+            }
+            // Wire decoding preserves legacy frontend nonzero values; public entry points enforce the limit.
+            if let Some((canonical, normalized)) =
+                crate::query_options::parse_query_option(key, value, u16::MAX)?
+            {
+                if request_options
+                    .get(&canonical)
+                    .is_some_and(|previous| previous != &normalized)
+                {
+                    return crate::session_config::InvalidConfigValueSnafu {
+                        name: key,
+                        value,
+                        hint: "Conflicting aliases for the same query option",
+                    }
+                    .fail();
+                }
+                request_options.insert(canonical, normalized);
+            }
+        }
+        let mut effective = if self.query_options_snapshotted {
+            HashMap::new()
+        } else {
+            self.configuration_parameter.query_options()
+        };
+        effective.extend(request_options);
+        Ok(effective)
+    }
+
+    /// Creates a per-query immutable option snapshot while retaining shared mutable session data.
+    pub fn query_option_snapshot(&self) -> Result<Self, crate::session_config::Error> {
+        let mut snapshot = self.clone();
+        let options = snapshot.effective_query_options()?;
+        snapshot
+            .extensions
+            .retain(|key, _| crate::query_options::canonical_query_option_name(key).is_none());
+        // Older Datanodes only understand the legacy `query_parallelism` hint key, so
+        // mirror the canonical parallelism override for the wire format while keeping
+        // the canonical key for in-process consumers.
+        let legacy_parallelism = options
+            .get("query.parallelism")
+            .map(|parallelism| ("query_parallelism".to_string(), parallelism.clone()));
+        snapshot.extensions.extend(options);
+        if let Some((key, value)) = legacy_parallelism {
+            snapshot.extensions.entry(key).or_insert(value);
+        }
+        snapshot.query_options_snapshotted = true;
+        Ok(snapshot)
     }
 
     /// Default to double quote and fallback to back quote
@@ -671,12 +914,18 @@ impl QueryContextBuilder {
                 .sql_dialect
                 .unwrap_or_else(|| Arc::new(GreptimeDbDialect {})),
             extensions,
+            query_options_snapshotted: false,
             configuration_parameter: self
                 .configuration_parameter
                 .unwrap_or_else(|| Arc::new(ConfigurationVariables::default())),
             channel,
             batching_enabled: self.batching_enabled.unwrap_or_default(),
             admitted_write: None,
+            metric_discovery_scope: MetricDiscoveryScope::default(),
+            write_progress: None,
+            body_memory_bytes: Weak::new(),
+            confirmed_writes: false,
+            memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
@@ -735,7 +984,7 @@ pub struct ConfigurationVariables {
     postgres_bytea_output: ArcSwap<PGByteaOutputValue>,
     pg_datestyle_format: ArcSwap<(PGDateTimeStyle, PGDateOrder)>,
     pg_intervalstyle_format: ArcSwap<PGIntervalStyle>,
-    allow_query_fallback: ArcSwap<bool>,
+    query_options: RwLock<HashMap<String, String>>,
 }
 
 impl Clone for ConfigurationVariables {
@@ -744,7 +993,7 @@ impl Clone for ConfigurationVariables {
             postgres_bytea_output: ArcSwap::new(self.postgres_bytea_output.load().clone()),
             pg_datestyle_format: ArcSwap::new(self.pg_datestyle_format.load().clone()),
             pg_intervalstyle_format: ArcSwap::new(self.pg_intervalstyle_format.load().clone()),
-            allow_query_fallback: ArcSwap::new(self.allow_query_fallback.load().clone()),
+            query_options: RwLock::new(self.query_options.read().unwrap().clone()),
         }
     }
 }
@@ -779,22 +1028,87 @@ impl ConfigurationVariables {
     }
 
     pub fn allow_query_fallback(&self) -> bool {
-        **self.allow_query_fallback.load()
+        self.query_options().get("query.allow_query_fallback") == Some(&"true".to_string())
     }
 
     pub fn set_allow_query_fallback(&self, allow: bool) {
-        self.allow_query_fallback.swap(Arc::new(allow));
+        self.query_options
+            .write()
+            .unwrap()
+            .insert("query.allow_query_fallback".to_string(), allow.to_string());
+    }
+
+    /// Validates and stores one canonicalized per-session query option.
+    pub fn set_query_option(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<(), crate::session_config::Error> {
+        let (canonical, normalized) = crate::query_options::parse_query_option(
+            key,
+            value,
+            crate::query_options::MAX_PUBLIC_PARALLELISM,
+        )?
+        .ok_or_else(|| crate::session_config::Error::InvalidConfigValue {
+            name: key.to_string(),
+            value: value.to_string(),
+            hint: "Not a supported query option".to_string(),
+            location: snafu::Location::new(file!(), line!(), column!()),
+        })?;
+        self.query_options
+            .write()
+            .unwrap()
+            .insert(canonical, normalized);
+        Ok(())
+    }
+
+    /// Returns the session's canonical query option overrides.
+    pub fn query_options(&self) -> HashMap<String, String> {
+        self.query_options.read().unwrap().clone()
     }
 }
 
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
 
     use crate::Session;
     use crate::context::{Channel, *};
+
+    #[test]
+    fn test_query_parallelism_wire_accepts_legacy_value() {
+        let mut context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        context.set_extension("query_parallelism", "2048");
+
+        assert_eq!(
+            context
+                .effective_query_options()
+                .unwrap()
+                .get("query.parallelism"),
+            Some(&"2048".to_string())
+        );
+    }
+
+    #[test]
+    fn test_set_query_parallelism_public_limit() {
+        let context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(
+            context
+                .configuration_parameter()
+                .set_query_option("query.parallelism", "1025")
+                .is_err()
+        );
+        assert!(
+            context
+                .configuration_parameter()
+                .set_query_option("query.parallelism", "1024")
+                .is_ok()
+        );
+    }
 
     #[test]
     fn test_session() {
@@ -974,7 +1288,7 @@ mod test {
             assert_eq!(ctx.read_preference(), ReadPreference::Leader);
             assert!(!ctx.extensions().contains_key(READ_PREFERENCE_EXTENSION_KEY));
         }
-        for value in ["", "unknown", "follower", "follower_preferred", "random"] {
+        for value in ["", "unknown"] {
             let error = QueryContext::try_from(wire(Some(value))).unwrap_err();
             assert!(matches!(
                 error,
@@ -1093,5 +1407,20 @@ mod test {
             .set_extension("batching_enabled".to_string(), "true".to_string())
             .build();
         assert!(!ctx.batching_enabled());
+    }
+
+    #[test]
+    fn test_memory_scope_is_local_only() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(ctx.memory_scope().is_none());
+
+        ctx.set_memory_scope(QueryMemoryScope::new("flow_b", pool.clone()));
+        assert_eq!("flow_b", ctx.memory_scope().unwrap().label());
+
+        // A live pool must never leak into the wire context.
+        let wire: api::v1::QueryContext = ctx.into();
+        let restored = QueryContext::try_from(wire).unwrap();
+        assert!(restored.memory_scope().is_none());
     }
 }
