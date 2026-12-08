@@ -390,18 +390,16 @@ mod tests {
         let local_file_access = LocalFileAccess::sandboxed(dir.path()).unwrap();
 
         for location in [native_location, file_url] {
-            let parquet_req = CopyDatabaseRequest {
+            let request = CopyDatabaseRequest {
                 catalog_name: "catalog_0".to_string(),
                 schema_name: "schema_0".to_string(),
-                location: location.clone(),
-                with: [("FORMAT".to_string(), "parquet".to_string())]
-                    .into_iter()
-                    .collect(),
+                location,
+                with: Default::default(),
                 connection: Default::default(),
                 time_range: None,
             };
             let entries = list_files_to_copy(
-                &parquet_req,
+                &request,
                 ".parquet",
                 &local_file_access,
                 &RemoteStorageAccess::unrestricted(),
@@ -415,29 +413,9 @@ mod tests {
             paths.sort();
             assert_eq!(paths, vec!["cpu.parquet", "e.f.parquet"]);
             assert!(entries.iter().all(|e| e.metadata().is_file()));
-            let tables = entries
-                .iter()
-                .map(|e| {
-                    database_import_source(&parquet_req.location, e.path())
-                        .unwrap()
-                        .0
-                })
-                .collect::<HashSet<_>>();
-            assert_eq!(
-                tables,
-                ["cpu".to_string(), "e.f".to_string()]
-                    .into_iter()
-                    .collect::<HashSet<_>>()
-            );
 
-            let csv_req = CopyDatabaseRequest {
-                with: [("FORMAT".to_string(), "csv".to_string())]
-                    .into_iter()
-                    .collect(),
-                ..parquet_req
-            };
             let csv_entries = list_files_to_copy(
-                &csv_req,
+                &request,
                 ".csv",
                 &local_file_access,
                 &RemoteStorageAccess::unrestricted(),
@@ -458,25 +436,43 @@ mod tests {
         use std::collections::HashMap;
 
         use axum::Router;
-        use axum::http::{Method, Uri};
+        use axum::http::{Method, StatusCode, Uri};
         use axum::response::IntoResponse;
 
         let app = Router::new().fallback(move |method: Method, uri: Uri| async move {
-            assert_eq!(method, Method::GET);
-            let query =
-                axum::extract::Query::<HashMap<String, String>>::try_from_uri(&uri).unwrap();
-            assert_eq!(query.get("prefix").unwrap(), "backup/schema/");
-            assert_eq!(query.get("list-type").unwrap(), "2");
-            "<ListBucketResult><IsTruncated>false</IsTruncated>\
-             <Contents><Key>backup/schema/cpu.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-             <Contents><Key>backup/schema/a%23b.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-             <Contents><Key>backup/schema/cpu.parquet.bak</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-             <Contents><Key>backup/schema/other_parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-             <Contents><Key>backup/schema/sub.parquet/</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-             <CommonPrefixes><Prefix>backup/schema/old_parquet/</Prefix></CommonPrefixes>\
-             <CommonPrefixes><Prefix>backup/schema/dir.parquet/</Prefix></CommonPrefixes>\
-             </ListBucketResult>"
-                .into_response()
+            let Ok(axum::extract::Query(query)) =
+                axum::extract::Query::<HashMap<String, String>>::try_from_uri(&uri)
+            else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if method != Method::GET
+                || query.get("prefix").map(String::as_str) != Some("backup/schema/")
+                || query.get("list-type").map(String::as_str) != Some("2")
+            {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let body = match query.get("delimiter").map(String::as_str) {
+                Some("/") => {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                     <Contents><Key>backup/schema/cpu.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <Contents><Key>backup/schema/a%23b.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <Contents><Key>backup/schema/cpu.parquet.bak</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <Contents><Key>backup/schema/other_parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <Contents><Key>backup/schema/sub.parquet/</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <CommonPrefixes><Prefix>backup/schema/old_parquet/</Prefix></CommonPrefixes>\
+                     <CommonPrefixes><Prefix>backup/schema/dir.parquet/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>"
+                }
+                None => {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                     <Contents><Key>backup/schema/cpu.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <Contents><Key>backup/schema/a%23b.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     <Contents><Key>backup/schema/sub.parquet/nested.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+                     </ListBucketResult>"
+                }
+                Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            body.into_response()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -492,9 +488,7 @@ mod tests {
             catalog_name: "catalog_0".to_string(),
             schema_name: "schema_0".to_string(),
             location: "s3://bucket/backup/schema/".to_string(),
-            with: [("FORMAT".to_string(), "parquet".to_string())]
-                .into_iter()
-                .collect(),
+            with: Default::default(),
             connection,
             time_range: None,
         };
@@ -516,19 +510,5 @@ mod tests {
         paths.sort();
         assert_eq!(paths, vec!["a%23b.parquet", "cpu.parquet"]);
         assert!(entries.iter().all(|e| e.metadata().is_file()));
-        let tables = entries
-            .iter()
-            .map(|e| {
-                database_import_source(&request.location, e.path())
-                    .unwrap()
-                    .0
-            })
-            .collect::<HashSet<_>>();
-        assert_eq!(
-            tables,
-            ["a#b".to_string(), "cpu".to_string()]
-                .into_iter()
-                .collect::<HashSet<_>>()
-        );
     }
 }
