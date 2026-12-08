@@ -125,6 +125,17 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
+-- The two sides share the column name `ts`, and the sort below pushes a dynamic filter on
+-- `b.ts` down. The broadcast stage publishes no remote dynamic filter, so no bound of `b.ts`
+-- can be resolved to the `ts` of the probe side and drop the rows that join here.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, b.b_id, b.ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY b.ts DESC, p.p_id, b.b_id
+LIMIT 5;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;
