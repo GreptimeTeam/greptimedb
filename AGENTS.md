@@ -127,13 +127,13 @@ portability and validation guidance in
 
 Create or update every pull request with the `greptimedb-create-pr` skill, not
 a personal skill of the same purpose and not by hand. The skill defines the PR
-title and description and publishes the author's rationale to the private
-review repository when the author has access. After pushing new commits to an
-open PR, for example review fixes, run it again to update the description and
-publish a revision of the rationale.
+title and description. Authors with access to the private review repository
+may also publish their rationale there; after pushing new commits to such a
+PR, for example review fixes, run the skill again to update the description
+and publish a revision.
 
 Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
-followed by a comparison with the published rationale, is optional; install it
+followed by a comparison with the rationale when one is published, is optional; install it
 as described in [`.agents/README.md`](.agents/README.md).
 
 1. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license

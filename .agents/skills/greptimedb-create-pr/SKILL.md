@@ -1,7 +1,7 @@
 ---
 name: greptimedb-create-pr
-description: Create or update a GreptimeDB pull request for the current branch. Runs the pre-PR checks, writes a conventional title and a body that fills the PR template's fields in plain English, opens it as a draft, then publishes the author's rationale and agent session to the private review repository when the author has access. Use when asked to open, create, or update a GreptimeDB PR.
-argument-hint: "[notes, e.g. ready, related issue, extra sessions codex:<id>]"
+description: Create or update a GreptimeDB pull request for the current branch. Runs the pre-PR checks, writes a conventional title and a body that fills the PR template's fields in plain English, opens it as a draft, then, if the author has access and chooses to, publishes the author's rationale and agent session to the private review repository. Use when asked to open, create, or update a GreptimeDB PR.
+argument-hint: "[notes, e.g. ready, rationale | no-rationale, related issue, extra sessions codex:<id>]"
 ---
 
 # Create a GreptimeDB PR
@@ -175,7 +175,11 @@ python3 $S access
 example an external contributor). Stop here and report "private review context
 skipped". This is not an error.
 
-With `full`:
+With `full`, publishing is the author's choice. Ask whether to publish the
+rationale and session for this PR, unless the notes already say (`rationale` or
+`no-rationale`). If the author declines, stop and report "private review
+context not published". For an update, a PR whose rationale was never
+published needs no revision; offer a first `--rationale` instead.
 
 1. Write `rationale.md` to a temp file outside the repository, from this
    session's work:
