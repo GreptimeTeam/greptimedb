@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::data_type::DataType;
-use crate::error::{InvalidJsonSnafu, InvalidJsonbSnafu, Result, UnsupportedArrowTypeSnafu};
+use crate::error::{
+    InvalidJsonNativeTypeSnafu, InvalidJsonSnafu, InvalidJsonbSnafu, Result,
+    UnsupportedArrowTypeSnafu,
+};
 use crate::prelude::ConcreteDataType;
 use crate::scalars::ScalarVectorBuilder;
 use crate::type_id::LogicalTypeId;
@@ -151,11 +154,10 @@ impl JsonNativeType {
             JsonNativeType::Bool | JsonNativeType::Number(_) | JsonNativeType::String
         )
     }
-}
 
-impl From<&ConcreteDataType> for JsonNativeType {
-    fn from(value: &ConcreteDataType) -> Self {
-        match value {
+    /// Converts a concrete data type to native JSON, returning an error for unsupported types.
+    pub fn try_from_concrete_type(data_type: &ConcreteDataType) -> Result<Self> {
+        let native_type = match data_type {
             ConcreteDataType::Null(_) => JsonNativeType::Null,
             ConcreteDataType::Boolean(_) => JsonNativeType::Bool,
             ConcreteDataType::UInt64(_)
@@ -168,19 +170,38 @@ impl From<&ConcreteDataType> for JsonNativeType {
             | ConcreteDataType::Int8(_) => JsonNativeType::i64(),
             ConcreteDataType::Float64(_) | ConcreteDataType::Float32(_) => JsonNativeType::f64(),
             ConcreteDataType::String(_) => JsonNativeType::String,
-            ConcreteDataType::List(list_type) => {
-                JsonNativeType::Array(Box::new(JsonNativeType::from(list_type.item_type())))
+            ConcreteDataType::List(list_type) => JsonNativeType::Array(Box::new(
+                Self::try_from_concrete_type(list_type.item_type())?,
+            )),
+            ConcreteDataType::Struct(struct_type) => {
+                let mut object = JsonObjectType::new();
+                for field in struct_type.fields().iter() {
+                    let native_type = Self::try_from_concrete_type(field.data_type())?;
+                    object.insert(field.name().to_string(), native_type);
+                }
+                JsonNativeType::Object(object)
             }
-            ConcreteDataType::Struct(struct_type) => JsonNativeType::Object(
-                struct_type
-                    .fields()
-                    .iter()
-                    .map(|field| (field.name().to_string(), field.data_type().into()))
-                    .collect(),
-            ),
             ConcreteDataType::Json(json_type) => json_type.native_type().clone(),
             ConcreteDataType::Binary(_) => JsonNativeType::Variant,
-            _ => unreachable!(),
+            _ => {
+                return InvalidJsonNativeTypeSnafu {
+                    data_type: data_type.name(),
+                }
+                .fail();
+            }
+        };
+        Ok(native_type)
+    }
+}
+
+impl From<&ConcreteDataType> for JsonNativeType {
+    /// Converts an already validated type, such as a JSON2 type hint.
+    ///
+    /// Panics if the type is unsupported. Use [Self::try_from_concrete_type] for unchecked types.
+    fn from(value: &ConcreteDataType) -> Self {
+        match Self::try_from_concrete_type(value) {
+            Ok(native_type) => native_type,
+            Err(error) => unreachable!("{error}"),
         }
     }
 }
@@ -592,6 +613,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn test_native_json_conversion_rejects_unsupported_types() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        use crate::types::{StructField, StructType};
+
+        let unsupported = ConcreteDataType::date_datatype();
+        let nested =
+            ConcreteDataType::struct_datatype(StructType::new(Arc::new(vec![StructField::new(
+                "items",
+                ConcreteDataType::list_datatype(Arc::new(unsupported.clone())),
+                true,
+            )])));
+
+        for data_type in [&unsupported, &nested] {
+            let error = JsonNativeType::try_from_concrete_type(data_type).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+            assert!(matches!(
+                error,
+                Error::InvalidJsonNativeType { data_type, .. } if data_type == unsupported.name()
+            ));
+        }
+    }
 
     #[test]
     fn test_json_type_include() {
