@@ -17,6 +17,16 @@ SELECT
 FROM dirty_marker_source
 GROUP BY series, window_start;
 
+-- A second flow reads the same source without a time window and keeps its own sink,
+-- so one source write must update both flows.
+CREATE FLOW dirty_marker_series_flow SINK TO dirty_marker_series_sink EVAL INTERVAL '1m' AS
+SELECT
+    series,
+    max(amount) AS max_amount,
+    max(event_ts) AS last_ts
+FROM dirty_marker_source
+GROUP BY series;
+
 INSERT INTO dirty_marker_source
     (series, event_ts, unrelated_ts, amount, payload)
 VALUES
@@ -40,11 +50,22 @@ VALUES ('gamma', '2024-01-01 00:00:05', 13,
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
 
 SELECT series, window_start, row_count, amount_sum
 FROM dirty_marker_sink
 ORDER BY window_start, series;
+
+-- The window-less flow aggregated the same source rows into its own sink.
+SELECT series, max_amount, last_ts
+FROM dirty_marker_series_sink
+ORDER BY series;
 
 -- The persisted source rows, including the defaulted time index, are unchanged by aggregation.
 SELECT series, event_ts, unrelated_ts, amount
@@ -63,16 +84,29 @@ VALUES
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
 
 SELECT series, window_start, row_count, amount_sum
 FROM dirty_marker_sink
 ORDER BY window_start, series;
+
+-- The late row and the upsert reach the second flow too.
+SELECT series, max_amount, last_ts
+FROM dirty_marker_series_sink
+ORDER BY series;
 
 SELECT series, event_ts, unrelated_ts, amount
 FROM dirty_marker_source
 ORDER BY event_ts, series;
 
 DROP FLOW dirty_marker_flow;
+DROP FLOW dirty_marker_series_flow;
 DROP TABLE dirty_marker_sink;
+DROP TABLE dirty_marker_series_sink;
 DROP TABLE dirty_marker_source;

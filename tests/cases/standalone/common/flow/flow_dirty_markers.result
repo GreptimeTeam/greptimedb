@@ -21,6 +21,18 @@ GROUP BY series, window_start;
 
 Affected Rows: 0
 
+-- A second flow reads the same source without a time window and keeps its own sink,
+-- so one source write must update both flows.
+CREATE FLOW dirty_marker_series_flow SINK TO dirty_marker_series_sink EVAL INTERVAL '1m' AS
+SELECT
+    series,
+    max(amount) AS max_amount,
+    max(event_ts) AS last_ts
+FROM dirty_marker_source
+GROUP BY series;
+
+Affected Rows: 0
+
 INSERT INTO dirty_marker_source
     (series, event_ts, unrelated_ts, amount, payload)
 VALUES
@@ -54,6 +66,15 @@ ADMIN FLUSH_FLOW('dirty_marker_flow');
 +---------------------------------------+
 
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
++----------------------------------------------+
+| ADMIN FLUSH_FLOW('dirty_marker_series_flow') |
++----------------------------------------------+
+|  FLOW_FLUSHED  |
++----------------------------------------------+
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
 +---------------------------------------+
@@ -61,6 +82,15 @@ ADMIN FLUSH_FLOW('dirty_marker_flow');
 +---------------------------------------+
 |  FLOW_FLUSHED  |
 +---------------------------------------+
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
++----------------------------------------------+
+| ADMIN FLUSH_FLOW('dirty_marker_series_flow') |
++----------------------------------------------+
+|  FLOW_FLUSHED  |
++----------------------------------------------+
 
 SELECT series, window_start, row_count, amount_sum
 FROM dirty_marker_sink
@@ -76,6 +106,19 @@ ORDER BY window_start, series;
 | alpha  | 1970-01-01T00:01:00 | 1         | 7          |
 | gamma  | 1970-01-01T00:03:00 | 1         | 13         |
 +--------+---------------------+-----------+------------+
+
+-- The window-less flow aggregated the same source rows into its own sink.
+SELECT series, max_amount, last_ts
+FROM dirty_marker_series_sink
+ORDER BY series;
+
++--------+------------+---------------------+
+| series | max_amount | last_ts             |
++--------+------------+---------------------+
+| alpha  | 7          | 1970-01-01T00:01:01 |
+| beta   | 11         | 1970-01-01T00:00:00 |
+| gamma  | 13         | 1970-01-01T00:03:17 |
++--------+------------+---------------------+
 
 -- The persisted source rows, including the defaulted time index, are unchanged by aggregation.
 SELECT series, event_ts, unrelated_ts, amount
@@ -113,6 +156,15 @@ ADMIN FLUSH_FLOW('dirty_marker_flow');
 +---------------------------------------+
 
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
++----------------------------------------------+
+| ADMIN FLUSH_FLOW('dirty_marker_series_flow') |
++----------------------------------------------+
+|  FLOW_FLUSHED  |
++----------------------------------------------+
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
 +---------------------------------------+
@@ -120,6 +172,15 @@ ADMIN FLUSH_FLOW('dirty_marker_flow');
 +---------------------------------------+
 |  FLOW_FLUSHED  |
 +---------------------------------------+
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
++----------------------------------------------+
+| ADMIN FLUSH_FLOW('dirty_marker_series_flow') |
++----------------------------------------------+
+|  FLOW_FLUSHED  |
++----------------------------------------------+
 
 SELECT series, window_start, row_count, amount_sum
 FROM dirty_marker_sink
@@ -135,6 +196,19 @@ ORDER BY window_start, series;
 | alpha  | 1970-01-01T00:01:00 | 1         | 7          |
 | gamma  | 1970-01-01T00:03:00 | 1         | 13         |
 +--------+---------------------+-----------+------------+
+
+-- The late row and the upsert reach the second flow too.
+SELECT series, max_amount, last_ts
+FROM dirty_marker_series_sink
+ORDER BY series;
+
++--------+------------+---------------------+
+| series | max_amount | last_ts             |
++--------+------------+---------------------+
+| alpha  | 20         | 1970-01-01T00:01:01 |
+| beta   | 11         | 1970-01-01T00:00:00 |
+| gamma  | 13         | 1970-01-01T00:03:17 |
++--------+------------+---------------------+
 
 SELECT series, event_ts, unrelated_ts, amount
 FROM dirty_marker_source
@@ -156,7 +230,15 @@ DROP FLOW dirty_marker_flow;
 
 Affected Rows: 0
 
+DROP FLOW dirty_marker_series_flow;
+
+Affected Rows: 0
+
 DROP TABLE dirty_marker_sink;
+
+Affected Rows: 0
+
+DROP TABLE dirty_marker_series_sink;
 
 Affected Rows: 0
 

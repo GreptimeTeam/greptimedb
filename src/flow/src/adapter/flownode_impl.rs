@@ -113,6 +113,19 @@ impl FlownodeEngine {
 
     /// wait for recovering to be done, this will only happen when flownode just started
     async fn wait_for_all_flow_recover(&self, waiting_req_cnt: usize) -> Result<(), Error> {
+        // wait 3 seconds, check every 1 second
+        // TODO(discord9): make this configurable
+        self.wait_for_flow_recover(waiting_req_cnt, std::time::Duration::from_secs(1), 3)
+            .await
+    }
+
+    /// Waits up to `max_retry` intervals of `interval` for recovery to finish.
+    async fn wait_for_flow_recover(
+        &self,
+        waiting_req_cnt: usize,
+        interval: std::time::Duration,
+        max_retry: usize,
+    ) -> Result<(), Error> {
         if self.is_recover_done() {
             return Ok(());
         }
@@ -121,23 +134,20 @@ impl FlownodeEngine {
             "FlownodeEngine is not done recovering, {} insert request waiting for recovery",
             waiting_req_cnt
         );
-        // wait 3 seconds, check every 1 second
-        // TODO(discord9): make this configurable
         let mut retry = 0;
-        let max_retry = 3;
         while retry < max_retry && !self.is_recover_done() {
             warn!(
-                "FlownodeEngine is not done recovering, retry {} in 1s",
-                retry
+                "FlownodeEngine is not done recovering, retry {} in {:?}",
+                retry, interval
             );
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio::time::sleep(interval).await;
             retry += 1;
         }
-        if retry == max_retry {
+        // Recovery may finish during the last wait, so the flag decides the outcome.
+        if !self.is_recover_done() {
             return FlowNotRecoveredSnafu.fail();
-        } else {
-            info!("FlownodeEngine is done recovering");
         }
+        info!("FlownodeEngine is done recovering");
         // TODO(discord9): also put to centralized logging for flow once it implemented
         Ok(())
     }
@@ -683,10 +693,15 @@ impl FlowEngine for FlownodeEngine {
         self.batching_engine.handle_flow_inserts(request).await
     }
 
+    /// Handle compact dirty-window markers: one request per source table and peer.
+    ///
+    /// A marker that arrives before recovery finished would be applied to windows
+    /// that are not restored yet, so it waits like [`Self::handle_flow_inserts`].
     async fn handle_mark_window_dirty(
         &self,
         req: api::v1::flow::DirtyWindowRequests,
     ) -> Result<(), Error> {
+        self.wait_for_all_flow_recover(req.requests.len()).await?;
         self.batching_engine.handle_mark_window_dirty(req).await
     }
 }
@@ -833,8 +848,7 @@ impl common_meta::node_manager::Flownode for FlownodeEngine {
     }
 
     async fn handle_mark_window_dirty(&self, req: DirtyWindowRequests) -> MetaResult<FlowResponse> {
-        self.batching_engine()
-            .handle_mark_dirty_time_window(req)
+        FlowEngine::handle_mark_window_dirty(self, req)
             .await
             .map(|_| FlowResponse::default())
             .map_err(to_meta_err(snafu::location!()))
@@ -1053,6 +1067,69 @@ mod tests {
             let msg = err.err().map(|err| err.to_string()).unwrap_or_default();
             assert!(!msg.contains("no longer supported"), "unexpected: {msg}");
         }
+    }
+
+    /// The wait retries every second up to three times, so this takes ~3s until
+    /// it reports the flownode is still recovering.
+    #[tokio::test]
+    async fn test_mark_window_dirty_waits_for_recovery() {
+        let engine = new_test_engine().await;
+        assert!(!engine.is_recover_done());
+
+        // Markers applied before recovery finished would dirty windows that are
+        // about to be rebuilt, so the RPC path waits instead of accepting them.
+        let err = FlowEngine::handle_mark_window_dirty(
+            &engine,
+            api::v1::flow::DirtyWindowRequests::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::FlowNotRecovered { .. }),
+            "unexpected: {err}"
+        );
+
+        engine.set_done_recovering();
+        FlowEngine::handle_mark_window_dirty(
+            &engine,
+            api::v1::flow::DirtyWindowRequests::default(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_recover_wait_accepts_recovery_during_the_last_wait() {
+        let engine = Arc::new(new_test_engine().await);
+        // Recovery finishes while the wait sleeps its final interval: the wait must
+        // report readiness instead of failing on its retry count.
+        let setter = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                engine.set_done_recovering();
+            })
+        };
+        engine
+            .wait_for_flow_recover(0, std::time::Duration::from_millis(200), 1)
+            .await
+            .unwrap();
+        setter.await.unwrap();
+        assert!(engine.is_recover_done());
+    }
+
+    #[tokio::test]
+    async fn test_recover_wait_fails_when_recovery_never_finishes() {
+        let engine = new_test_engine().await;
+        let err = engine
+            .wait_for_flow_recover(0, std::time::Duration::from_millis(10), 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FlowNotRecovered { .. }),
+            "unexpected: {err}"
+        );
+        assert!(!engine.is_recover_done());
     }
 
     #[test]

@@ -45,11 +45,24 @@ Flow metadata lives in `common-meta`, not here:
 `Frontend → Flownode (gRPC)` → `FlowService` (`server.rs`) → `FlownodeEngine`
 (`adapter/flownode_impl.rs`) → `BatchingEngine`.
 
+- `FlowService::handle_mark_dirty_time_window` → `FlowEngine::handle_mark_window_dirty`
+  → `BatchingEngine::handle_mark_dirty_time_window` is the normal write path: a
+  write to a flow source sends one `DirtyWindowRequest` per source table and
+  peer, carrying the time index values in that column's native unit (plus
+  `time_ranges` when the caller knows window bounds). Each timestamp dirties the
+  window it aligns to; a flow without a usable time window is marked with
+  `set_dirty()`. A writer marks only the entries storage acknowledged, so a
+  partly failed write still marks the windows of the rows it persisted. Markers
+  are best effort — the source write never fails because a notification could
+  not be prepared, kept within its pending budget, or delivered.
 - `FlowService::handle_mirror_request` → `FlowEngine::handle_flow_inserts` →
-  `BatchingEngine::handle_inserts_inner`. The mirrored full-row payload is how
-  batching marks dirty windows (and `set_dirty()` for flows without a time
-  window). **Keep this RPC and this path**: it is not a leftover of the removed
-  streaming executor.
+  `BatchingEngine::handle_inserts_inner` still accepts the old full-row mirror
+  payload so a frontend that predates dirty-window markers keeps working during
+  a rolling upgrade. This frontend no longer sends rows there: **keep the
+  receiver** (it is not a leftover of the removed streaming executor), but do
+  not add new row-payload senders.
+- Both entry points wait for recovery (`wait_for_all_flow_recover`) before they
+  touch dirty windows.
 - A flow round later runs its SQL through the frontend client and writes the
   sink table.
 

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use api::v1::alter_table_expr::Kind;
 use api::v1::column_def::{options_from_compression, options_from_skipping, try_as_column_def};
+use api::v1::flow::{DirtyWindowRequest, DirtyWindowRequests};
 use api::v1::region::{
     InsertRequest as RegionInsertRequest, InsertRequests as RegionInsertRequests, RegionRequest,
     RegionRequestHeader,
@@ -35,6 +36,7 @@ use api::v1::{
     AlterTableExpr, ColumnDataType, ColumnSchema, CreateTableExpr, InsertRequests,
     RowInsertRequest, RowInsertRequests, Rows, SemanticType,
 };
+use arrow::array::BooleanArray;
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::extension::ExtensionType;
@@ -65,9 +67,9 @@ use common_telemetry::{debug, error, warn};
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datatypes::schema::{
-    ColumnDefaultConstraint, ColumnEncoding, CompressionOptions, SkippingIndexOptions,
+    ColumnDefaultConstraint, ColumnEncoding, CompressionOptions, Schema, SkippingIndexOptions,
 };
-use futures_util::{StreamExt, TryStreamExt, future, stream};
+use futures_util::{StreamExt, future, stream};
 use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use partition::manager::PartitionRuleManagerRef;
@@ -134,9 +136,9 @@ pub struct Inserter {
     auto_create_physical_table_timestamp_unit: TimeUnit,
     pending_rows_batcher: Option<Arc<dyn PendingRowsBatcher>>,
     conversion_memory_limiter: Option<Arc<dyn ConversionMemoryLimiter>>,
-    /// Rows handed to detached flow mirror tasks that have not finished yet.
-    /// Bounds how much row data in-flight mirror writes may keep alive, see
-    /// [`MAX_MIRROR_PENDING_ROWS`].
+    /// Timestamps handed to detached flow dirty-window notifications that have
+    /// not finished yet. Bounds how much marker data in-flight notifications may
+    /// keep alive, see [`MAX_MIRROR_PENDING_ROWS`].
     mirror_pending_rows: Arc<AtomicU64>,
 }
 
@@ -192,7 +194,7 @@ pub struct InstantAndNormalInsertRequests {
     /// Requests with normal ttl.
     pub normal_requests: RegionInsertRequests,
     /// Requests with ttl=instant.
-    /// Will be discarded immediately at frontend, wouldn't even insert into memtable, and only sent to flow node if needed.
+    /// Discarded at the frontend: they never reach a memtable and never mark flow windows dirty.
     pub instant_requests: RegionInsertRequests,
 }
 
@@ -424,7 +426,8 @@ impl Inserter {
         .await
     }
 
-    /// Inserts exemplars using sparse bulk ingestion, Flow mirroring, and nanosecond auto-create defaults.
+    /// Inserts exemplars using sparse bulk ingestion, Flow dirty-window notification, and
+    /// nanosecond auto-create defaults.
     pub async fn handle_exemplar_inserts(
         &self,
         exemplars: ExemplarBatch,
@@ -653,6 +656,7 @@ impl Inserter {
             .collect())
     }
 
+    /// Meters the exemplar rows before they are persisted or discarded.
     async fn meter_and_mirror_exemplars(
         &self,
         exemplars: &ExemplarBatch,
@@ -671,22 +675,9 @@ impl Inserter {
                 exemplars.to_unpadded_region_requests(resolved_table_ids, destination)?,
                 is_instant,
             );
-            let write_cost = write_meter!(catalog, schema, metered, rows_to_admit, channel)
+            return write_meter!(catalog, schema, metered, rows_to_admit, channel)
                 .await
-                .context(WriteRejectedSnafu)?;
-            let requests = if is_instant {
-                metered.instant_requests.requests.iter()
-            } else {
-                metered.normal_requests.requests.iter()
-            };
-            let flow_mirror_task =
-                FlowMirrorTask::new(&self.table_flownode_set_cache, requests).await?;
-            flow_mirror_task.detach(
-                self.node_manager.clone(),
-                self.mirror_pending_rows.clone(),
-                is_instant,
-            )?;
-            return Ok(write_cost);
+                .context(WriteRejectedSnafu);
         }
 
         write_meter!(
@@ -1360,7 +1351,7 @@ impl Inserter {
             }
         }
 
-        // The suffix is needed for metering and Flow only. Its rows go to storage as Arrow batches.
+        // The suffix is needed for Metering only. Its rows go to storage as Arrow batches.
         let dense_request_count = metered.normal_requests.requests.len();
         metered.normal_requests.requests.extend(sparse_envelopes);
         let write_cost = write_meter!(
@@ -1373,30 +1364,12 @@ impl Inserter {
         .await
         .context(WriteRejectedSnafu)?;
 
-        let flow_mirror_task = FlowMirrorTask::new(
-            &self.table_flownode_set_cache,
-            metered
-                .normal_requests
-                .requests
-                .iter()
-                .chain(metered.instant_requests.requests.iter()),
-        )
-        .await?;
-        let has_instant_rows = metered.instant_requests.requests.iter().any(|request| {
-            request
-                .rows
-                .as_ref()
-                .is_some_and(|rows| !rows.rows.is_empty())
-        });
-        flow_mirror_task.detach(
-            self.node_manager.clone(),
-            self.mirror_pending_rows.clone(),
-            has_instant_rows,
-        )?;
         drop(metered.instant_requests);
         let mut dense_inserts = metered.normal_requests;
         dense_inserts.requests.truncate(dense_request_count);
 
+        // Each group notifies the flows of the entries storage acknowledges in it,
+        // so one group's failure cannot suppress another group's markers.
         let mut results = Vec::new();
         for (info, batch) in sparse_batches {
             results.push(
@@ -1405,9 +1378,29 @@ impl Inserter {
             );
         }
         if !dense_inserts.requests.is_empty() {
+            let flow_mirror_task = FlowMirrorTask::new(
+                &self.table_flownode_set_cache,
+                table_infos.clone(),
+                dense_inserts
+                    .requests
+                    .iter()
+                    .map(|request| RegionId::from_u64(request.region_id).table_id()),
+            )
+            .await;
+            let notifications = dense_inserts
+                .requests
+                .iter()
+                .map(|request| Some(flow_mirror_task.row_entry(request)))
+                .collect();
             results.push(
-                self.dispatch_normal_region_requests(dense_inserts, 0, ctx)
-                    .await,
+                self.dispatch_normal_region_requests(
+                    dense_inserts,
+                    0,
+                    ctx,
+                    flow_mirror_task,
+                    notifications,
+                )
+                .await,
             );
         }
         collect_batcher_outputs(results, write_cost as usize, ctx).await
@@ -1425,6 +1418,25 @@ impl Inserter {
         let partitioner = TablePartitioner::try_new(&self.partition_manager, table_info)
             .await
             .context(crate::error::InvalidPartitionSnafu)?;
+        // Markers follow the same region masks the bulk requests are built from.
+        let flow_mirror_task = FlowMirrorTask::new(
+            &self.table_flownode_set_cache,
+            HashMap::from_iter([(table_info.table_id(), table_info.clone())]),
+            std::iter::once(table_info.table_id()),
+        )
+        .await;
+        let notifications = partitioner
+            .bulk_insert_masks(&batch)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, mask)| !mask.select_none())
+            .map(|(region, mask)| {
+                (
+                    RegionId::new(table_info.table_id(), region),
+                    flow_mirror_task.bulk_entry(table_info.table_id(), &batch, &mask),
+                )
+            })
+            .collect::<HashMap<_, _>>();
         let header = Some(RegionRequestHeader {
             tracing_context: TracingContext::from_current_span().to_w3c(),
             dbname: ctx.get_db_string(),
@@ -1434,7 +1446,7 @@ impl Inserter {
         if ctx.confirmed_writes() {
             let num_rows = batch.num_rows();
             let writes = partitioner
-                .partition_tracked_bulk_insert_requests(batch, vec![0; num_rows], skip_wal)?
+                .partition_tracked_bulk_insert_requests(batch.clone(), vec![0; num_rows], skip_wal)?
                 .into_iter()
                 .map(|(request, owners)| crate::write_dispatcher::TrackedWrite {
                     request: RegionRequest {
@@ -1444,20 +1456,44 @@ impl Inserter {
                     owners,
                 })
                 .collect();
+            let notifications = partitioner
+                .partition_tracked_bulk_insert_requests(batch, vec![0; num_rows], skip_wal)?
+                .into_iter()
+                .map(|(request, _)| {
+                    notifications
+                        .get(&RegionId::from_u64(request.region_id))
+                        .cloned()
+                })
+                .collect();
             return self
-                .execute_tracked_writes(writes, ctx, write_cost, permit)
+                .execute_tracked_writes(
+                    writes,
+                    ctx,
+                    write_cost,
+                    permit,
+                    flow_mirror_task,
+                    notifications,
+                )
                 .await;
         }
 
         let requests = partitioner
             .partition_bulk_insert_requests(batch, None, skip_wal)?
             .into_iter()
-            .map(|request| RegionRequest {
-                header: header.clone(),
-                body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
+            .map(|request| {
+                let notification = notifications
+                    .get(&RegionId::from_u64(request.region_id))
+                    .cloned();
+                (
+                    RegionRequest {
+                        header: header.clone(),
+                        body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
+                    },
+                    vec![notification],
+                )
             })
             .collect();
-        self.execute_untracked_writes(requests, ctx, write_cost, permit)
+        self.execute_untracked_writes(requests, ctx, write_cost, permit, flow_mirror_task)
             .await
     }
 
@@ -1695,32 +1731,33 @@ impl Inserter {
 
         let InstantAndNormalInsertRequests {
             normal_requests,
-            instant_requests,
+            instant_requests: _,
         } = requests;
 
-        // Mirror requests for source table to flownode asynchronously
+        // Instant rows are discarded instead of stored and are never notified.
         let flow_mirror_task = FlowMirrorTask::new(
             &self.table_flownode_set_cache,
+            table_infos.clone(),
             normal_requests
                 .requests
                 .iter()
-                .chain(instant_requests.requests.iter()),
+                .map(|request| RegionId::from_u64(request.region_id).table_id()),
         )
-        .await?;
-        let has_instant_rows = instant_requests.requests.iter().any(|request| {
-            request
-                .rows
-                .as_ref()
-                .is_some_and(|rows| !rows.rows.is_empty())
-        });
-        flow_mirror_task.detach(
-            self.node_manager.clone(),
-            self.mirror_pending_rows.clone(),
-            has_instant_rows,
-        )?;
+        .await;
+        let notifications = normal_requests
+            .requests
+            .iter()
+            .map(|request| Some(flow_mirror_task.row_entry(request)))
+            .collect();
 
-        self.dispatch_normal_region_requests(normal_requests, write_cost as _, ctx)
-            .await
+        self.dispatch_normal_region_requests(
+            normal_requests,
+            write_cost as _,
+            ctx,
+            flow_mirror_task,
+            notifications,
+        )
+        .await
     }
 
     async fn execute_tracked_writes(
@@ -1729,12 +1766,18 @@ impl Inserter {
         ctx: &QueryContextRef,
         write_cost: usize,
         permit: Option<PendingRowsPermit>,
+        flow_mirror_task: FlowMirrorTask,
+        notifications: crate::write_dispatcher::EntryNotifications,
     ) -> Result<Output> {
         let dispatcher = self.write_dispatcher.clone();
-        let (writes, progress) = dispatcher.prepare_tracked(writes, 1).await;
+        let (writes, progress) = dispatcher
+            .prepare_tracked_with(writes, 1, notifications)
+            .await;
         let cancellation = CancellationToken::new();
         let _guard = cancellation.clone().drop_guard();
         let counter = ctx.write_progress().cloned();
+        let node_manager = self.node_manager.clone();
+        let mirror_pending_rows = self.mirror_pending_rows.clone();
         let progress = common_runtime::spawn_global(async move {
             let _permit = permit;
             let progress = dispatcher
@@ -1743,6 +1786,9 @@ impl Inserter {
             if let Some(counter) = counter {
                 counter.add_written(progress.iter().map(|part| part.affected_rows).sum());
             }
+            // Dispatch work outlives the caller, so acknowledged entries are
+            // notified here instead of after the caller folds the output.
+            flow_mirror_task.notify_acknowledged(node_manager, mirror_pending_rows);
             progress
         })
         .await
@@ -1769,27 +1815,32 @@ impl Inserter {
 
     async fn execute_untracked_writes(
         &self,
-        requests: Vec<RegionRequest>,
+        requests: Vec<(RegionRequest, crate::write_dispatcher::EntryNotifications)>,
         ctx: &QueryContextRef,
         write_cost: usize,
         permit: Option<PendingRowsPermit>,
+        flow_mirror_task: FlowMirrorTask,
     ) -> Result<Output> {
         let dispatcher = self.write_dispatcher.clone();
-        let writes = dispatcher.prepare(requests).await?;
+        let writes = dispatcher.prepare_with(requests).await?;
         // Dropping the caller stops retries without abandoning in-flight writes.
         let cancellation = CancellationToken::new();
         let _guard = cancellation.clone().drop_guard();
         let progress = ctx.write_progress().cloned();
-        let affected_rows = common_runtime::spawn_global(async move {
+        let node_manager = self.node_manager.clone();
+        let mirror_pending_rows = self.mirror_pending_rows.clone();
+        let result = common_runtime::spawn_global(async move {
             let _permit = permit;
-            dispatcher
+            let result = dispatcher
                 .execute_with_progress(writes, None, Some(&cancellation), progress)
-                .await
+                .await;
+            // A partly failed request still persists the entries it acknowledged.
+            flow_mirror_task.notify_acknowledged(node_manager, mirror_pending_rows);
+            result
         })
         .await
-        .context(JoinTaskSnafu)?
-        .context(RequestInsertsSnafu)?
-        .affected_rows;
+        .context(JoinTaskSnafu)?;
+        let affected_rows = result.context(RequestInsertsSnafu)?.affected_rows;
         crate::metrics::DIST_INGEST_ROW_COUNT
             .with_label_values(&[ctx.get_db_string().as_str()])
             .inc_by(affected_rows as u64);
@@ -1804,6 +1855,8 @@ impl Inserter {
         normal_requests: RegionInsertRequests,
         write_cost: usize,
         ctx: &QueryContextRef,
+        flow_mirror_task: FlowMirrorTask,
+        notifications: crate::write_dispatcher::EntryNotifications,
     ) -> Result<Output> {
         let request_factory = RegionRequestFactory::new(RegionRequestHeader {
             tracing_context: TracingContext::from_current_span().to_w3c(),
@@ -1825,12 +1878,25 @@ impl Inserter {
                 })
                 .collect();
             return self
-                .execute_tracked_writes(writes, ctx, write_cost, None)
+                .execute_tracked_writes(
+                    writes,
+                    ctx,
+                    write_cost,
+                    None,
+                    flow_mirror_task,
+                    notifications,
+                )
                 .await;
         }
         let request = request_factory.build_insert(normal_requests);
-        self.execute_untracked_writes(vec![request], ctx, write_cost, None)
-            .await
+        self.execute_untracked_writes(
+            vec![(request, notifications)],
+            ctx,
+            write_cost,
+            None,
+            flow_mirror_task,
+        )
+        .await
     }
 
     /// Returns `Some(reason)` if the config or request hint disables automatic
@@ -3349,16 +3415,15 @@ struct CreateAlterTableResult {
     table_infos: HashMap<TableId, Arc<TableInfo>>,
 }
 
-/// Upper bound of rows buffered by detached flow mirror tasks on this frontend.
+/// Upper bound of dirty timestamps buffered by detached flow notifications on
+/// this frontend.
 ///
-/// Rows retained by in-flight mirror RPCs count against this bound. If ordinary
-/// persisted source-table mirroring exceeds it, that mirror batch is best-effort
-/// dropped while its datanode write continues. Instant-TTL batches fail retryably
-/// on temporary saturation; oversized batches fail non-retryably so the client
-/// can reduce the batch size.
+/// Timestamps retained by in-flight marker RPCs count against this bound. A
+/// notification that would exceed it is best-effort dropped while the source
+/// write continues, because the write has already been acknowledged.
 const MAX_MIRROR_PENDING_ROWS: usize = 1_000_000;
 
-/// How often at most each mirror event is reported.
+/// How often at most each notification event is reported.
 const MIRROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const MIRROR_LOG_NEVER_REPORTED: u64 = u64::MAX;
 
@@ -3409,170 +3474,557 @@ fn mirror_drop_log_millis() -> u64 {
 // A cold table needs a prefix scan to discover its flow partitions.
 const MAX_CONCURRENT_FLOW_LOOKUPS: usize = 8;
 
+/// Dirty-window notification data for one persisted write group.
+///
+/// Flows are resolved before any timestamp is extracted, so a write to a table
+/// without subscribers never pays for extraction, and each region entry keeps its
+/// own timestamps until storage reports which entries it acknowledged.
+/// Collects the markers of the entries storage acknowledged in one write group.
+#[derive(Default)]
+struct FlowAckSink {
+    acknowledged: std::sync::Mutex<Vec<(TableId, Vec<i64>)>>,
+}
+
+impl FlowAckSink {
+    fn record(&self, table_id: TableId, timestamps: &[i64]) {
+        self.acknowledged
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((table_id, timestamps.to_vec()));
+    }
+
+    fn take(&self) -> Vec<(TableId, Vec<i64>)> {
+        std::mem::take(
+            &mut *self
+                .acknowledged
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+/// Context needed to rebuild an entry's markers from its actual payload after a
+/// route refresh, so a repartitioned entry never keeps stale timestamps.
+struct FlowMarkerContext {
+    table_infos: HashMap<TableId, Arc<TableInfo>>,
+}
+
+impl FlowMarkerContext {
+    /// Expected rows and, for a subscribed table, the timestamps of a single-entry
+    /// request's actual payload.
+    fn entry(
+        &self,
+        request: &RegionRequest,
+        table_id: TableId,
+        subscribed: bool,
+    ) -> Option<(usize, Option<Vec<i64>>)> {
+        match &request.body {
+            Some(api::v1::region::region_request::Body::Inserts(inserts)) => {
+                let rows = inserts.requests.first()?.rows.as_ref()?;
+                let expected_rows = rows.rows.len();
+                let timestamps = if subscribed {
+                    let Some(table_info) = self.table_infos.get(&table_id) else {
+                        report_mirror_failure(format!("no table info for table {table_id}"));
+                        return Some((expected_rows, None));
+                    };
+                    match row_timestamps(rows, &table_info.meta.schema) {
+                        Ok(timestamps) => Some(timestamps),
+                        Err(error) => {
+                            report_mirror_failure(format!(
+                                "table {table_id} is not notified: {error}"
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some((expected_rows, timestamps))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Markers of one write entry: the rows it carries and, for a subscribed table,
+/// its timestamps. Storage must acknowledge exactly those rows before they count.
+struct FlowEntryNotification {
+    table_id: TableId,
+    expected_rows: usize,
+    /// `None` when the table has no Flow subscriber: the entry only validates the
+    /// acknowledgement group.
+    timestamps: Option<Vec<i64>>,
+    sink: Arc<FlowAckSink>,
+    context: Arc<FlowMarkerContext>,
+}
+
+impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
+    fn expected_rows(&self) -> usize {
+        self.expected_rows
+    }
+
+    fn acknowledge(&self) {
+        if let Some(timestamps) = &self.timestamps {
+            self.sink.record(self.table_id, timestamps);
+        }
+    }
+
+    fn rebuilt(
+        &self,
+        request: &RegionRequest,
+    ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
+        let (expected_rows, timestamps) =
+            self.context
+                .entry(request, self.table_id, self.timestamps.is_some())?;
+        Some(Arc::new(Self {
+            table_id: self.table_id,
+            expected_rows,
+            timestamps,
+            sink: self.sink.clone(),
+            context: self.context.clone(),
+        }))
+    }
+
+    fn rebuild_bulk(
+        &self,
+        batch: &RecordBatch,
+        masks: &HashMap<RegionNumber, partition::partition::RegionMask>,
+    ) -> Option<HashMap<RegionNumber, Arc<dyn crate::write_dispatcher::EntryNotification>>> {
+        let subscribed = self.timestamps.is_some();
+        let table_info = self.context.table_infos.get(&self.table_id)?;
+        let time_index = if subscribed {
+            table_info.meta.schema.timestamp_column()
+        } else {
+            None
+        };
+        Some(
+            masks
+                .iter()
+                .filter(|(_, mask)| !mask.select_none())
+                .map(|(region, mask)| {
+                    let timestamps = time_index.and_then(|time_index| {
+                        batch_row_timestamps(batch, &time_index.name, Some(mask.array())).ok()
+                    });
+                    let notification: Arc<dyn crate::write_dispatcher::EntryNotification> =
+                        Arc::new(Self {
+                            table_id: self.table_id,
+                            expected_rows: mask.selected_rows(),
+                            timestamps,
+                            sink: self.sink.clone(),
+                            context: self.context.clone(),
+                        });
+                    (*region, notification)
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Dirty-window notification data for one persisted write group.
+///
+/// Flows are resolved before any timestamp is extracted, so a write to a table
+/// without subscribers never pays for extraction, and each write entry keeps its
+/// own markers until storage acknowledges exactly it.
 struct FlowMirrorTask {
-    requests: HashMap<Peer, RegionInsertRequests>,
+    /// Distinct flownode peers per source table with a subscribed flow.
+    flows: HashMap<TableId, Vec<Peer>>,
+    sink: Arc<FlowAckSink>,
+    context: Arc<FlowMarkerContext>,
 }
 
 impl FlowMirrorTask {
     async fn new(
         cache: &TableFlownodeSetCacheRef,
-        requests: impl Iterator<Item = &RegionInsertRequest>,
-    ) -> Result<Self> {
-        let mut by_table: HashMap<TableId, Vec<&RegionInsertRequest>> = HashMap::new();
-        for req in requests {
-            let table_id = RegionId::from_u64(req.region_id).table_id();
-            by_table.entry(table_id).or_default().push(req);
+        table_infos: HashMap<TableId, Arc<TableInfo>>,
+        table_ids: impl Iterator<Item = TableId>,
+    ) -> Self {
+        let flows = resolve_flow_peers(cache, table_ids).await;
+        Self {
+            flows,
+            sink: Arc::new(FlowAckSink::default()),
+            context: Arc::new(FlowMarkerContext { table_infos }),
         }
+    }
 
-        let table_ids: Vec<_> = by_table.keys().copied().collect();
-        let mut lookups = stream::iter(table_ids)
-            .map(|id| async move { cache.get(id).await.map(|flows| (id, flows)) })
-            .buffer_unordered(MAX_CONCURRENT_FLOW_LOOKUPS);
-        let mut inserts: HashMap<Peer, RegionInsertRequests> = HashMap::new();
-        while let Some((id, flows)) = lookups.try_next().await.context(RequestInsertsSnafu)? {
-            if let Some(flows) = flows {
-                for peer in flows.values().collect::<HashSet<_>>() {
-                    inserts
-                        .entry(peer.clone())
-                        .or_default()
-                        .requests
-                        .extend(by_table[&id].iter().copied().cloned());
+    /// Whether `table_id` has at least one Flow subscriber.
+    fn is_subscribed(&self, table_id: TableId) -> bool {
+        self.flows.contains_key(&table_id)
+    }
+
+    /// Builds the marker of one row-insert entry from the rows that are about to
+    /// be persisted.
+    fn row_entry(
+        &self,
+        request: &RegionInsertRequest,
+    ) -> Arc<dyn crate::write_dispatcher::EntryNotification> {
+        let table_id = RegionId::from_u64(request.region_id).table_id();
+        let subscribed = self.is_subscribed(table_id);
+        let rows = request.rows.as_ref().filter(|rows| !rows.rows.is_empty());
+        let expected_rows = rows.map_or(0, |rows| rows.rows.len());
+        let timestamps = rows.and_then(|rows| {
+            if !subscribed {
+                return None;
+            }
+            let Some(table_info) = self.context.table_infos.get(&table_id) else {
+                report_mirror_failure(format!("no table info for table {table_id}"));
+                return None;
+            };
+            match row_timestamps(rows, &table_info.meta.schema) {
+                Ok(timestamps) => Some(timestamps),
+                Err(error) => {
+                    report_mirror_failure(format!("table {table_id} is not notified: {error}"));
+                    None
                 }
             }
-        }
-
-        Ok(Self { requests: inserts })
+        });
+        Arc::new(FlowEntryNotification {
+            table_id,
+            expected_rows,
+            timestamps,
+            sink: self.sink.clone(),
+            context: self.context.clone(),
+        })
     }
 
-    /// Rows of row data this task keeps alive once detached: the payload it
-    /// spawns per peer, not the source requests it was built from.
-    ///
-    /// A source table mapped to several flownodes clones its requests per peer
-    /// and every clone owns its own copy of the rows, so reserving from
-    /// `self.requests` is what the per-peer shares released by [`Self::detach`]
-    /// sum to. Counting the source requests instead under-reserves whenever a
-    /// batch holds several requests for the same source table.
-    fn pending_rows(&self) -> u64 {
-        self.requests.values().map(region_inserts_rows).sum()
+    /// Builds the marker of one bulk region from the batch rows it selects.
+    fn bulk_entry(
+        &self,
+        table_id: TableId,
+        batch: &RecordBatch,
+        mask: &partition::partition::RegionMask,
+    ) -> Arc<dyn crate::write_dispatcher::EntryNotification> {
+        let subscribed = self.is_subscribed(table_id);
+        let timestamps = if subscribed {
+            self.context
+                .table_infos
+                .get(&table_id)
+                .and_then(|table_info| {
+                    table_info
+                        .meta
+                        .schema
+                        .timestamp_column()
+                        .and_then(|time_index| {
+                            batch_row_timestamps(batch, &time_index.name, Some(mask.array())).ok()
+                        })
+                })
+        } else {
+            None
+        };
+        Arc::new(FlowEntryNotification {
+            table_id,
+            expected_rows: mask.selected_rows(),
+            timestamps,
+            sink: self.sink.clone(),
+            context: self.context.clone(),
+        })
     }
 
-    fn detach(
+    /// Timestamps of one table this task would notify, used by tests.
+    #[cfg(test)]
+    fn subscribed_tables(&self) -> Vec<TableId> {
+        let mut tables = self.flows.keys().copied().collect::<Vec<_>>();
+        tables.sort_unstable();
+        tables
+    }
+
+    /// Sends the acknowledged entries' timestamps to the tables' flow peers.
+    fn notify_acknowledged(
         self,
         node_manager: NodeManagerRef,
         mirror_pending_rows: Arc<AtomicU64>,
-        has_instant_rows: bool,
-    ) -> Result<()> {
-        // Reserve the cloned per-peer payload before spawning. A full budget
-        // drops normal mirrors or rejects instant writes before datanode dispatch.
-        let num_rows = self.pending_rows();
-        if num_rows == 0 {
-            return Ok(());
+    ) {
+        let mut by_table: HashMap<TableId, Vec<i64>> = HashMap::new();
+        for (table_id, timestamps) in self.sink.take() {
+            by_table.entry(table_id).or_default().extend(timestamps);
         }
-        if has_instant_rows && num_rows > MAX_MIRROR_PENDING_ROWS as u64 {
-            return InvalidInsertRequestSnafu {
-                reason: format!(
-                    "flow mirror batch has {num_rows} peer-fan-out rows, exceeding the limit of {}; reduce the batch size",
-                    MAX_MIRROR_PENDING_ROWS
-                ),
+        let mut requests: HashMap<Peer, DirtyWindowRequests> = HashMap::new();
+        for (table_id, timestamps) in by_table {
+            let Some(peers) = self.flows.get(&table_id) else {
+                continue;
+            };
+            for peer in peers {
+                requests
+                    .entry(peer.clone())
+                    .or_default()
+                    .requests
+                    .push(DirtyWindowRequest {
+                        table_id,
+                        timestamps: timestamps.clone(),
+                        time_ranges: Vec::new(),
+                    });
             }
-            .fail();
         }
-
-        let pending = reserve_mirror_pending_rows(&mirror_pending_rows, num_rows);
-        if pending > MAX_MIRROR_PENDING_ROWS as u64 {
-            release_mirror_pending_rows(&mirror_pending_rows, num_rows);
-            if has_instant_rows {
-                return Err(meter_core::collect::WriteRejected::new(
-                    "flow mirror pending rows limit exceeded for instant-TTL insert",
-                ))
-                .context(WriteRejectedSnafu);
-            }
-            crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.inc_by(num_rows);
-            if let Some(events) = MIRROR_DROP_LOG.claim_report(mirror_drop_log_millis()) {
-                warn!(
-                    "Flow mirror write dropped: {} pending rows exceeds limit {}, {} drop events since last report",
-                    pending, MAX_MIRROR_PENDING_ROWS, events
-                );
-            }
-            return Ok(());
-        }
-
-        for (peer, inserts) in self.requests {
-            // Each spawned task releases exactly its own share of the
-            // reservation. The shares are computed over the same per-peer
-            // payload as `pending_rows`, so they sum to the reservation.
-            let peer_rows = region_inserts_rows(&inserts);
-            let node_manager = node_manager.clone();
-            let mirror_pending_rows = mirror_pending_rows.clone();
-            common_runtime::spawn_global(async move {
-                let result = node_manager
-                    .flownode(&peer)
-                    .await
-                    .handle_inserts(inserts)
-                    .await
-                    .context(RequestInsertsSnafu);
-
-                match result {
-                    Ok(resp) => {
-                        let affected_rows = resp.affected_rows;
-                        crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(affected_rows);
-                    }
-                    Err(err) => {
-                        if let Some(events) =
-                            MIRROR_FAILURE_LOG.claim_report(mirror_drop_log_millis())
-                        {
-                            error!(err; flownode_id = peer.id, flownode_addr = %peer.addr, "Failed to insert data into flownode ({} total mirror failures across peers since last report)", events);
-                        }
-                    }
-                }
-                // Release the reservation on both the success and the failure
-                // path, otherwise a broken flownode would fill the budget forever.
-                release_mirror_pending_rows(&mirror_pending_rows, peer_rows);
-            });
-        }
-
-        Ok(())
+        notify_flows(requests, node_manager, mirror_pending_rows);
     }
 }
 
-/// Rows of row data carried by `inserts`. A request without a `rows` payload
-/// carries nothing to keep buffered and contributes zero.
-fn region_inserts_rows(inserts: &RegionInsertRequests) -> u64 {
-    inserts
+/// Resolves the distinct flow peers of `table_ids` with bounded concurrency.
+///
+/// Only tables that have at least one peer are returned; lookup failures are
+/// logged and leave their table unnotified.
+async fn resolve_flow_peers(
+    cache: &TableFlownodeSetCacheRef,
+    table_ids: impl Iterator<Item = TableId>,
+) -> HashMap<TableId, Vec<Peer>> {
+    let table_ids = table_ids.collect::<HashSet<_>>();
+    let mut lookups = stream::iter(table_ids)
+        .map(|table_id| async move { (table_id, cache.get(table_id).await) })
+        .buffer_unordered(MAX_CONCURRENT_FLOW_LOOKUPS);
+    let mut flows: HashMap<TableId, Vec<Peer>> = HashMap::new();
+    while let Some((table_id, result)) = lookups.next().await {
+        let peers = match result {
+            Ok(peers) => peers.unwrap_or_default(),
+            Err(err) => {
+                report_mirror_failure(format!(
+                    "failed to look up the flows of table {table_id}: {err}"
+                ));
+                continue;
+            }
+        };
+        // Several flow partitions of one table may share a flownode.
+        let peers = peers
+            .values()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        if !peers.is_empty() {
+            flows.insert(table_id, peers);
+        }
+    }
+    flows
+}
+
+/// Sends one best-effort notification per peer.
+///
+/// A notification that would push the shared budget past
+/// [`MAX_MIRROR_PENDING_ROWS`] is dropped, never rejected: the source rows are
+/// already persisted.
+fn notify_flows(
+    requests: HashMap<Peer, DirtyWindowRequests>,
+    node_manager: NodeManagerRef,
+    mirror_pending_rows: Arc<AtomicU64>,
+) {
+    for (peer, requests) in requests {
+        let num_timestamps = dirty_timestamps_len(&requests);
+        if num_timestamps == 0 {
+            continue;
+        }
+
+        // Reserve the cloned per-peer payload before spawning, so the budget
+        // covers every timestamp this notification keeps alive.
+        let pending = reserve_mirror_pending_rows(&mirror_pending_rows, num_timestamps);
+        if pending > MAX_MIRROR_PENDING_ROWS as u64 {
+            release_mirror_pending_rows(&mirror_pending_rows, num_timestamps);
+            crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.inc_by(num_timestamps);
+            if let Some(events) = MIRROR_DROP_LOG.claim_report(mirror_drop_log_millis()) {
+                warn!(
+                    "Flow dirty-window notification dropped: {} pending timestamps exceeds limit {}, {} drop events since last report",
+                    pending, MAX_MIRROR_PENDING_ROWS, events
+                );
+            }
+            continue;
+        }
+
+        let node_manager = node_manager.clone();
+        let mirror_pending_rows = mirror_pending_rows.clone();
+        common_runtime::spawn_global(async move {
+            let result = node_manager
+                .flownode(&peer)
+                .await
+                .handle_mark_window_dirty(requests)
+                .await;
+
+            match result {
+                Ok(_) => {
+                    crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
+                }
+                Err(err) => {
+                    report_mirror_failure(format!(
+                        "flownode {} ({}) rejected the dirty windows: {err}",
+                        peer.id, peer.addr
+                    ));
+                }
+            }
+            // Release the reservation on both the success and the failure
+            // path, otherwise a broken flownode would fill the budget forever.
+            release_mirror_pending_rows(&mirror_pending_rows, num_timestamps);
+        });
+    }
+}
+
+/// Reports a failed best-effort flow notification at most once per interval.
+fn report_mirror_failure(message: impl std::fmt::Display) {
+    if let Some(events) = MIRROR_FAILURE_LOG.claim_report(mirror_drop_log_millis()) {
+        error!(
+            "Failed to mark flow windows dirty: {message} ({events} notification failures since last report)"
+        );
+    }
+}
+
+/// Timestamps carried by `requests`.
+fn dirty_timestamps_len(requests: &DirtyWindowRequests) -> u64 {
+    requests
         .requests
         .iter()
-        .filter_map(|req| req.rows.as_ref())
-        .map(|rows| rows.rows.len() as u64)
+        .map(|request| request.timestamps.len() as u64)
         .sum()
 }
 
-/// Reserves `rows` of the pending mirror budget and returns the resulting
-/// pending row count. The caller must [`release_mirror_pending_rows`] exactly
-/// these rows once they are no longer buffered, whether it spawns the batch or
-/// drops it.
-fn reserve_mirror_pending_rows(mirror_pending_rows: &AtomicU64, rows: u64) -> u64 {
-    let pending = mirror_pending_rows.fetch_add(rows, Ordering::Relaxed) + rows;
+/// Extracts the time index values of `rows` in the native unit of `schema`'s
+/// time index column.
+///
+/// The rows may omit that column, in which case its constant default applies;
+/// impure defaults must have been filled before. An explicit null is invalid
+/// rather than defaulted, and fails the whole request this helper is called for.
+fn row_timestamps(rows: &Rows, schema: &Schema) -> Result<Vec<i64>> {
+    let time_index = schema
+        .timestamp_column()
+        .context(InvalidInsertRequestSnafu {
+            reason: "table has no time index column".to_string(),
+        })?;
+    let name = &time_index.name;
+    // The time index is addressed by name: rows may list their columns in any order.
+    let value_index = rows
+        .schema
+        .iter()
+        .position(|column| column.column_name == *name);
+    let default_timestamp = if value_index.is_some() {
+        None
+    } else {
+        ensure!(
+            !time_index.is_default_impure(),
+            InvalidInsertRequestSnafu {
+                reason: format!(
+                    "time index column {name} has an impure default that was not filled"
+                )
+            }
+        );
+        let default_value = time_index.create_default().map_err(|error| {
+            InvalidInsertRequestSnafu {
+                reason: error.to_string(),
+            }
+            .build()
+        })?;
+        let timestamp = default_value
+            .and_then(|value| value.as_timestamp())
+            .context(InvalidInsertRequestSnafu {
+                reason: format!("time index column {name} has no timestamp default"),
+            })?;
+        Some(timestamp)
+    };
+    let unit = time_index
+        .data_type
+        .as_timestamp()
+        .map(|timestamp| timestamp.unit());
+
+    let mut timestamps = Vec::with_capacity(rows.rows.len());
+    for row in &rows.rows {
+        let timestamp = if let Some(index) = value_index {
+            let value = row
+                .values
+                .get(index)
+                .with_context(|| InvalidInsertRequestSnafu {
+                    reason: format!("row is missing a value for time index column {name}"),
+                })?;
+            pb_timestamp(value).with_context(|| InvalidInsertRequestSnafu {
+                reason: format!("time index column {name} has a null or non-timestamp value"),
+            })?
+        } else {
+            default_timestamp.with_context(|| InvalidInsertRequestSnafu {
+                reason: format!("row is missing time index column {name}"),
+            })?
+        };
+        let timestamp = match unit {
+            Some(unit) => {
+                timestamp
+                    .convert_to(unit)
+                    .with_context(|| InvalidInsertRequestSnafu {
+                        reason: format!(
+                            "timestamp {} overflows the unit of time index column {name}",
+                            timestamp.value()
+                        ),
+                    })?
+            }
+            None => timestamp,
+        };
+        timestamps.push(timestamp.value());
+    }
+    Ok(timestamps)
+}
+
+/// Reads a protobuf timestamp value.
+///
+/// Only the timestamp variants are accepted: the generic protobuf conversion
+/// rejects nothing else safely, so an invalid column type is a preparation error
+/// instead of a panic.
+fn pb_timestamp(value: &api::v1::Value) -> Option<Timestamp> {
+    match value.value_data.as_ref()? {
+        ValueData::TimestampSecondValue(value) => Some(Timestamp::new_second(*value)),
+        ValueData::TimestampMillisecondValue(value) => Some(Timestamp::new_millisecond(*value)),
+        ValueData::TimestampMicrosecondValue(value) => Some(Timestamp::new_microsecond(*value)),
+        ValueData::TimestampNanosecondValue(value) => Some(Timestamp::new_nanosecond(*value)),
+        _ => None,
+    }
+}
+
+/// Extracts the time index values of an Arrow batch, restricted to `mask` when set.
+fn batch_row_timestamps(
+    batch: &RecordBatch,
+    time_index_name: &str,
+    mask: Option<&BooleanArray>,
+) -> Result<Vec<i64>> {
+    let column = batch
+        .column_by_name(time_index_name)
+        .with_context(|| InvalidInsertRequestSnafu {
+            reason: format!("batch has no time index column {time_index_name}"),
+        })?
+        .clone();
+    let column = match mask {
+        Some(mask) => arrow::compute::filter(column.as_ref(), mask).map_err(|error| {
+            InvalidInsertRequestSnafu {
+                reason: error.to_string(),
+            }
+            .build()
+        })?,
+        None => column,
+    };
+    let mut timestamps = Vec::with_capacity(column.len());
+    datatypes::timestamp::append_timestamps(&column, &mut timestamps).context(
+        InvalidInsertRequestSnafu {
+            reason: format!("time index column {time_index_name} is not a timestamp"),
+        },
+    )?;
+    Ok(timestamps)
+}
+
+/// Reserves `timestamps` of the pending notification budget and returns the
+/// resulting pending count. The caller must [`release_mirror_pending_rows`]
+/// exactly these timestamps once they are no longer buffered, whether it spawns
+/// the notification or drops it.
+fn reserve_mirror_pending_rows(mirror_pending_rows: &AtomicU64, timestamps: u64) -> u64 {
+    let pending = mirror_pending_rows.fetch_add(timestamps, Ordering::Relaxed) + timestamps;
     // Keep the gauge in step by applying the same increment, never by setting an
     // absolute value: another task may move the budget in between.
-    crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.add(rows as i64);
+    crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.add(timestamps as i64);
     pending
 }
 
-/// Releases `rows` of the pending mirror budget.
+/// Releases `timestamps` of the pending notification budget.
 ///
 /// Every release mirrors the reservation it hands back, so a well-behaved
 /// release never subtracts more than is pending; the saturating update only
 /// keeps a duplicated release from wrapping the shared budget around.
-fn release_mirror_pending_rows(mirror_pending_rows: &AtomicU64, rows: u64) {
+fn release_mirror_pending_rows(mirror_pending_rows: &AtomicU64, timestamps: u64) {
     let prev = mirror_pending_rows
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
-            Some(pending.saturating_sub(rows))
+            Some(pending.saturating_sub(timestamps))
         })
         .unwrap_or_else(|prev| prev);
     // Subtract from the gauge with the opposite sign of
     // [`reserve_mirror_pending_rows`]; reading the budget here and `set`-ting it
     // would publish a stale value whenever another task releases concurrently.
-    let released = rows.min(prev);
+    let released = timestamps.min(prev);
     if released > 0 {
         crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.sub(released as i64);
     }
@@ -4333,13 +4785,21 @@ mod tests {
         kv_backend: &common_meta::kv_backend::KvBackendRef,
         table_info: &TableInfo,
     ) {
+        register_table_route(kv_backend, table_info, 1).await;
+    }
+
+    async fn register_table_route(
+        kv_backend: &common_meta::kv_backend::KvBackendRef,
+        table_info: &TableInfo,
+        region_number: u32,
+    ) {
         common_meta::key::TableMetadataManager::new(kv_backend.clone())
             .create_table_metadata(
                 table_info.clone(),
                 common_meta::key::table_route::TableRouteValue::physical(vec![
                     common_meta::rpc::router::RegionRoute {
                         region: common_meta::rpc::router::Region {
-                            id: RegionId::new(table_info.table_id(), 1),
+                            id: RegionId::new(table_info.table_id(), region_number),
                             name: "r0".to_string(),
                             attrs: BTreeMap::new(),
                             partition_expr: String::new(),
@@ -4456,12 +4916,22 @@ mod tests {
             Channel::Postgres,
         ));
         let rows_request = || {
+            // Flow targets are resolved from the persisted rows' time index, so the
+            // rows carry one.
             let build = |num_rows| RegionInsertRequests {
                 requests: vec![RegionInsertRequest {
                     region_id: RegionId::new(1, 1).as_u64(),
                     rows: Some(Rows {
-                        schema: vec![],
-                        rows: vec![api::v1::Row { values: vec![] }; num_rows],
+                        schema: vec![time_index_column_schema(
+                            "ts",
+                            ColumnDataType::TimestampMillisecond,
+                        )],
+                        rows: vec![
+                            api::v1::Row {
+                                values: vec![ValueData::TimestampMillisecondValue(1).into()],
+                            };
+                            num_rows
+                        ],
                     }),
                     ..Default::default()
                 }],
@@ -5524,27 +5994,23 @@ mod tests {
         assert!(matches!(output.data, OutputData::AffectedRows(0)));
     }
 
-    /// Flownode handler that keeps mirror inserts in flight until the test
-    /// releases the gate, so the pending mirror budget can be observed
+    /// Flownode handler that keeps dirty-window notifications in flight until
+    /// the test releases the gate, so the pending budget can be observed
     /// deterministically.
     #[derive(Clone)]
     struct GatedFlownodeHandler {
         gate: Arc<tokio::sync::Semaphore>,
-        affected_rows: u64,
     }
 
     #[async_trait::async_trait]
     impl MockFlownodeHandler for GatedFlownodeHandler {
-        async fn handle_inserts(
+        async fn handle_mark_window_dirty(
             &self,
             _peer: &Peer,
-            _requests: api::v1::region::InsertRequests,
+            _requests: api::v1::flow::DirtyWindowRequests,
         ) -> common_meta::error::Result<FlowResponse> {
             let _permit = self.gate.acquire().await.unwrap();
-            Ok(FlowResponse {
-                affected_rows: self.affected_rows,
-                ..Default::default()
-            })
+            Ok(FlowResponse::default())
         }
     }
 
@@ -5558,9 +6024,18 @@ mod tests {
     #[derive(Clone)]
     struct RecordingNodeManager {
         datanode_dispatch: tokio::sync::mpsc::UnboundedSender<usize>,
-        flownode_dispatch: mpsc::UnboundedSender<(Peer, RegionInsertRequests)>,
+        flownode_dispatch: mpsc::UnboundedSender<(Peer, api::v1::flow::DirtyWindowRequests)>,
         gates: Arc<std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>>,
         fail_flownode: bool,
+        fail_datanode: bool,
+        /// Region the datanode reports as a partial failure while storing the rest.
+        reject_region: Option<u64>,
+        /// Entry indices rejected on each attempt, with their storage errors.
+        reject_entries: Arc<
+            std::sync::Mutex<std::collections::VecDeque<Vec<(usize, common_meta::error::Error)>>>,
+        >,
+        /// Acknowledge the request without storing any row.
+        zero_ack: bool,
     }
 
     #[async_trait::async_trait]
@@ -5617,6 +6092,73 @@ mod tests {
                 _ => 0,
             };
             let _ = self.manager.datanode_dispatch.send(rows);
+            if self.manager.zero_ack {
+                return Ok(api::region::RegionResponse::new(0));
+            }
+            // Rejected payload indices fail independently, even when their region IDs match.
+            let rejections = self
+                .manager
+                .reject_entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front()
+                .unwrap_or_default();
+            if let Some(region) = self.manager.reject_region
+                && let Some(api::v1::region::region_request::Body::Inserts(requests)) =
+                    &_request.body
+                && let Some(index) = requests
+                    .requests
+                    .iter()
+                    .position(|request| request.region_id == region)
+            {
+                return Err(common_meta::error::Error::PartialRegion {
+                    response: Box::new(api::region::BatchRegionResponse {
+                        affected_rows: rows.saturating_sub(
+                            requests.requests[index]
+                                .rows
+                                .as_ref()
+                                .map_or(0, |rows| rows.rows.len()),
+                        ),
+                        extensions: Default::default(),
+                        failures: vec![(
+                            index,
+                            common_meta::error::UnexpectedSnafu {
+                                err_msg: "test region rejection".to_string(),
+                            }
+                            .build(),
+                        )],
+                    }),
+                });
+            }
+            if !rejections.is_empty() {
+                let failed = rejections
+                    .iter()
+                    .map(|(index, _)| *index)
+                    .collect::<std::collections::HashSet<_>>();
+                let acknowledged = match &_request.body {
+                    Some(api::v1::region::region_request::Body::Inserts(requests)) => requests
+                        .requests
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| !failed.contains(index))
+                        .map(|(_, request)| request.rows.as_ref().map_or(0, |rows| rows.rows.len()))
+                        .sum(),
+                    _ => 0,
+                };
+                return Err(common_meta::error::Error::PartialRegion {
+                    response: Box::new(api::region::BatchRegionResponse {
+                        affected_rows: acknowledged,
+                        extensions: Default::default(),
+                        failures: rejections,
+                    }),
+                });
+            }
+            if self.manager.fail_datanode {
+                return Err(common_meta::error::UnexpectedSnafu {
+                    err_msg: "test datanode failure".to_string(),
+                }
+                .build());
+            }
             Ok(api::region::RegionResponse::new(rows))
         }
 
@@ -5639,7 +6181,14 @@ mod tests {
 
         async fn handle_inserts(
             &self,
-            request: api::v1::region::InsertRequests,
+            _request: api::v1::region::InsertRequests,
+        ) -> common_meta::error::Result<FlowResponse> {
+            unreachable!("row-payload Flow mirroring must not be used")
+        }
+
+        async fn handle_mark_window_dirty(
+            &self,
+            request: api::v1::flow::DirtyWindowRequests,
         ) -> common_meta::error::Result<FlowResponse> {
             let _ = self
                 .manager
@@ -5663,26 +6212,59 @@ mod tests {
             }
             Ok(FlowResponse::default())
         }
+    }
 
-        async fn handle_mark_window_dirty(
-            &self,
-            _request: api::v1::flow::DirtyWindowRequests,
-        ) -> common_meta::error::Result<FlowResponse> {
-            unreachable!()
+    /// One region insert whose rows carry the `ts` time index in milliseconds.
+    fn timestamp_insert(table_id: TableId, region: u32, timestamps: &[i64]) -> RegionInsertRequest {
+        RegionInsertRequest {
+            region_id: RegionId::new(table_id, region).as_u64(),
+            rows: Some(Rows {
+                schema: vec![time_index_column_schema(
+                    "ts",
+                    ColumnDataType::TimestampMillisecond,
+                )],
+                rows: timestamps
+                    .iter()
+                    .map(|timestamp| Row {
+                        values: vec![ValueData::TimestampMillisecondValue(*timestamp).into()],
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
         }
     }
 
-    fn mirror_requests(peer: &Peer, num_rows: usize) -> HashMap<Peer, RegionInsertRequests> {
+    fn timestamp_value(unit: TimeUnit, value: i64) -> Value {
+        match unit {
+            TimeUnit::Second => ValueData::TimestampSecondValue(value).into(),
+            TimeUnit::Millisecond => ValueData::TimestampMillisecondValue(value).into(),
+            TimeUnit::Microsecond => ValueData::TimestampMicrosecondValue(value).into(),
+            TimeUnit::Nanosecond => ValueData::TimestampNanosecondValue(value).into(),
+        }
+    }
+
+    fn timestamp_inserts(table_id: TableId, timestamps: &[i64]) -> RegionInsertRequests {
+        RegionInsertRequests {
+            requests: vec![timestamp_insert(table_id, 1, timestamps)],
+        }
+    }
+
+    /// A table whose `ts` time index is the one `timestamp_insert` writes.
+    fn source_table_info(table_id: TableId) -> Arc<TableInfo> {
+        Arc::new(new_test_table_info(table_id, "source", [1].into_iter()))
+    }
+
+    fn dirty_window_requests(
+        peer: &Peer,
+        num_timestamps: usize,
+    ) -> HashMap<Peer, DirtyWindowRequests> {
         HashMap::from_iter([(
             peer.clone(),
-            RegionInsertRequests {
-                requests: vec![RegionInsertRequest {
-                    region_id: RegionId::new(1, 1).as_u64(),
-                    rows: Some(Rows {
-                        schema: vec![],
-                        rows: vec![api::v1::Row { values: vec![] }; num_rows],
-                    }),
-                    ..Default::default()
+            DirtyWindowRequests {
+                requests: vec![DirtyWindowRequest {
+                    table_id: 1,
+                    timestamps: vec![0; num_timestamps],
+                    time_ranges: vec![],
                 }],
             },
         )])
@@ -5702,10 +6284,7 @@ mod tests {
     // `MIRROR_METRIC_TEST_LOCK` and assert on the difference their own budget
     // publishes instead of on absolute values.
     #[tokio::test]
-    async fn flow_mirror_saturation_preserves_instant_and_normal_contracts() {
-        use common_error::ext::{ErrorExt, RetryHint};
-        use common_error::status_code::StatusCode;
-
+    async fn flow_mirror_budget_drops_markers_without_failing_the_write() {
         let _guard = lock_mirror_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
@@ -5716,8 +6295,11 @@ mod tests {
             flownode_dispatch: flownode_tx,
             gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             fail_flownode: false,
+            fail_datanode: false,
+            reject_region: None,
+            reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+            zero_ack: false,
         });
-        let flow_cache = Cache::new(10);
         let flow_cache_backend = prepare_mocked_backend().await;
         let inserter = Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
@@ -5725,7 +6307,7 @@ mod tests {
             node_manager,
             Arc::new(new_table_flownode_set_cache(
                 String::new(),
-                flow_cache.clone(),
+                Cache::new(10),
                 flow_cache_backend,
             )),
             true,
@@ -5751,107 +6333,61 @@ mod tests {
             DEFAULT_CATALOG_NAME,
             DEFAULT_SCHEMA_NAME,
         ));
-        let insert = |table_id, num_rows| RegionInsertRequests {
-            requests: vec![RegionInsertRequest {
-                region_id: RegionId::new(table_id, 1).as_u64(),
-                rows: Some(Rows {
-                    schema: vec![],
-                    rows: vec![api::v1::Row::default(); num_rows],
-                }),
-                ..Default::default()
-            }],
-        };
-        let make_request = |normal, instant| InstantAndNormalInsertRequests {
-            normal_requests: if normal == 0 {
+        let make_request = |normal: &[i64], instant: &[i64]| InstantAndNormalInsertRequests {
+            normal_requests: if normal.is_empty() {
                 RegionInsertRequests::default()
             } else {
-                insert(1, normal)
+                timestamp_inserts(1, normal)
             },
-            instant_requests: if instant == 0 {
+            instant_requests: if instant.is_empty() {
                 RegionInsertRequests::default()
             } else {
-                insert(2, instant)
+                timestamp_inserts(2, instant)
             },
         };
 
+        // A full budget drops the notification of a persisted write; the write itself succeeds.
         let pending = inserter.mirror_pending_rows.clone();
-        let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
         crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.add(MAX_MIRROR_PENDING_ROWS as i64);
         pending.store(MAX_MIRROR_PENDING_ROWS as u64, Ordering::Relaxed);
+        let gauge_with_full_budget = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
         let dropped_before = crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get();
-        for request in [make_request(0, 1), make_request(1, 1)] {
-            let error = inserter
-                .do_request(request, &table_infos, &ctx)
-                .await
-                .unwrap_err();
-            assert_eq!(error.status_code(), StatusCode::RateLimited);
-            assert_eq!(error.retry_hint(), RetryHint::Retryable);
-            assert!(datanode_rx.try_recv().is_err());
-            assert!(flownode_rx.try_recv().is_err());
-            assert_eq!(
-                pending.load(Ordering::Relaxed),
-                MAX_MIRROR_PENDING_ROWS as u64
-            );
-        }
-        assert_eq!(
-            crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
-            dropped_before
-        );
-
-        for pending_before in [0, MAX_MIRROR_PENDING_ROWS as u64] {
-            if pending_before == 0 {
-                pending.store(0, Ordering::Relaxed);
-                crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.sub(MAX_MIRROR_PENDING_ROWS as i64);
-            }
-            let gauge_before_rejection = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
-            for (normal, instant) in [
-                (0, MAX_MIRROR_PENDING_ROWS + 1),
-                (MAX_MIRROR_PENDING_ROWS / 2, MAX_MIRROR_PENDING_ROWS / 2 + 1),
-            ] {
-                let error = inserter
-                    .do_request(make_request(normal, instant), &table_infos, &ctx)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.status_code(), StatusCode::InvalidArguments);
-                assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
-                let message = error.to_string();
-                assert!(message.contains("1000001"), "{message}");
-                assert!(message.contains("1000000"), "{message}");
-                assert!(message.contains("reduce the batch size"), "{message}");
-                assert!(datanode_rx.try_recv().is_err());
-                assert!(flownode_rx.try_recv().is_err());
-                assert_eq!(pending.load(Ordering::Relaxed), pending_before);
-                assert_eq!(
-                    crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get(),
-                    gauge_before_rejection
-                );
-                assert_eq!(
-                    crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
-                    dropped_before
-                );
-            }
-            if pending_before == 0 {
-                crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.add(MAX_MIRROR_PENDING_ROWS as i64);
-                pending.store(MAX_MIRROR_PENDING_ROWS as u64, Ordering::Relaxed);
-            }
-        }
-
         let result = inserter
-            .do_request(make_request(1, 0), &table_infos, &ctx)
+            .do_request(make_request(&[7, 8, 9], &[4, 5]), &table_infos, &ctx)
             .await
             .unwrap();
-        assert!(matches!(result.data, OutputData::AffectedRows(1)));
-        assert_eq!(1, datanode_rx.try_recv().unwrap());
+        assert!(matches!(result.data, OutputData::AffectedRows(3)));
+        assert_eq!(3, datanode_rx.try_recv().unwrap());
         assert!(flownode_rx.try_recv().is_err());
         assert_eq!(
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
-            dropped_before + 1
+            dropped_before + 3,
+            "only the persisted rows are dropped"
+        );
+        // The dropped notification must not leak its reservation.
+        assert_eq!(
+            MAX_MIRROR_PENDING_ROWS as u64,
+            pending.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            gauge_with_full_budget,
+            crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get(),
+            "a dropped notification must not change the pending gauge"
         );
         pending.store(0, Ordering::Relaxed);
         crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.sub(MAX_MIRROR_PENDING_ROWS as i64);
+
+        // Instant rows are discarded instead of stored, so they are never notified.
+        let result = inserter
+            .do_request(make_request(&[], &[1, 2]), &table_infos, &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(result.data, OutputData::AffectedRows(0)));
+        assert!(datanode_rx.try_recv().is_err());
+        assert!(flownode_rx.try_recv().is_err());
         assert_eq!(
-            crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get(),
-            gauge_before
+            crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
+            dropped_before + 3
         );
     }
 
@@ -5873,28 +6409,31 @@ mod tests {
             CreateFlow {
                 flow_id: 1,
                 source_table_ids: vec![1],
-                partition_to_peer_mapping: vec![(0, peer1), (1, peer2)],
+                partition_to_peer_mapping: vec![(0, peer1.clone()), (1, peer2.clone())],
             },
         )
         .await;
-        let request = |region_id| RegionInsertRequest {
-            region_id,
-            rows: Some(Rows {
-                schema: vec![],
-                rows: vec![api::v1::Row { values: vec![] }; 3],
-            }),
-            ..Default::default()
-        };
+        // Two entries of the SAME region still keep their own timestamps.
         let requests = [
-            request(RegionId::new(1, 0).as_u64()),
-            request(RegionId::new(1, 1).as_u64()),
+            timestamp_insert(1, 0, &[-3, 1]),
+            timestamp_insert(1, 0, &[5]),
         ];
-        let task = FlowMirrorTask::new(&cache, requests.iter()).await.unwrap();
-        assert_eq!(12, task.pending_rows());
-        assert_eq!(2, task.requests.len());
-        for mirrored in task.requests.values() {
-            assert_eq!(mirrored.requests.as_slice(), requests.as_slice());
+        let table_infos = HashMap::from_iter([(1, source_table_info(1))]);
+        let task = FlowMirrorTask::new(
+            &cache,
+            table_infos,
+            requests
+                .iter()
+                .map(|request| RegionId::from_u64(request.region_id).table_id()),
+        )
+        .await;
+        for request in &requests {
+            task.row_entry(request).acknowledge();
         }
+        assert_eq!(vec![(1, vec![-3, 1]), (1, vec![5])], task.sink.take());
+        let mut peers = task.flows[&1].clone();
+        peers.sort_by_key(|peer| peer.id);
+        assert_eq!(vec![peer1, peer2], peers);
     }
 
     #[tokio::test]
@@ -5913,15 +6452,17 @@ mod tests {
             }),
             common_meta::instruction::CacheIdent::table_id_key,
         ));
+        let table_infos = HashMap::from_iter((1..=12).map(|id| (id, source_table_info(id))));
         let requests: Vec<_> = (1..=12)
-            .flat_map(|id| {
-                (0..2).map(move |region| RegionInsertRequest {
-                    region_id: RegionId::new(id, region).as_u64(),
-                    ..Default::default()
-                })
-            })
+            .flat_map(|id| (0..2).map(move |region| timestamp_insert(id, region, &[7])))
             .collect();
-        let mut task = Box::pin(FlowMirrorTask::new(&cache, requests.iter()));
+        let mut task = Box::pin(FlowMirrorTask::new(
+            &cache,
+            table_infos,
+            requests
+                .iter()
+                .map(|request| RegionId::from_u64(request.region_id).table_id()),
+        ));
         let mut seen = BTreeSet::new();
         // Every table occurs twice. Only eight distinct misses may start before one completes.
         for expected in [8, 4] {
@@ -5936,8 +6477,856 @@ mod tests {
                 gate.send(()).unwrap();
             }
         }
-        assert!(task.await.unwrap().requests.is_empty());
+        assert!(task.await.flows.is_empty());
         assert_eq!(seen.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn dirty_marker_uses_native_time_index_and_preserves_row_order() {
+        use datatypes::schema::SchemaBuilder;
+
+        let cache_backend = prepare_mocked_backend().await;
+        let cache = Arc::new(new_table_flownode_set_cache(
+            String::new(),
+            Cache::new(10),
+            cache_backend,
+        ));
+        let peer = flownode_peer();
+        cache_test_flow(
+            &cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, peer.clone())],
+            },
+        )
+        .await;
+
+        for (unit, datatype, values, expected) in [
+            (
+                TimeUnit::Second,
+                ColumnDataType::TimestampSecond,
+                vec![-2, -2, -3],
+                vec![-2, -2, -3],
+            ),
+            (
+                TimeUnit::Millisecond,
+                ColumnDataType::TimestampMillisecond,
+                vec![-23, -23, -31],
+                vec![-23, -23, -31],
+            ),
+            (
+                TimeUnit::Microsecond,
+                ColumnDataType::TimestampMicrosecond,
+                vec![-23_001, -23_001, -31_009],
+                vec![-23_001, -23_001, -31_009],
+            ),
+            (
+                TimeUnit::Nanosecond,
+                ColumnDataType::TimestampNanosecond,
+                vec![-23_000_001, -23_000_001, -31_000_009],
+                vec![-23_000_001, -23_000_001, -31_000_009],
+            ),
+        ] {
+            let mut info = new_test_table_info(1, "source", [1].into_iter());
+            info.meta.schema = Arc::new(
+                SchemaBuilder::try_from_columns(vec![
+                    ColumnSchema::new("b", ConcreteDataType::int32_datatype(), true),
+                    ColumnSchema::new(
+                        "actual_ts",
+                        ConcreteDataType::timestamp_datatype(unit),
+                        false,
+                    )
+                    .with_time_index(true),
+                ])
+                .unwrap()
+                .build()
+                .unwrap(),
+            );
+            let request = RegionInsertRequest {
+                region_id: RegionId::new(1, 1).as_u64(),
+                rows: Some(Rows {
+                    schema: vec![
+                        field_column_schema("payload", ColumnDataType::Int32),
+                        time_index_column_schema("unrelated_timestamp", datatype),
+                        time_index_column_schema("actual_ts", datatype),
+                    ],
+                    rows: values
+                        .iter()
+                        .map(|value| Row {
+                            values: vec![
+                                ValueData::I32Value(7).into(),
+                                timestamp_value(unit, 999),
+                                timestamp_value(unit, *value),
+                            ],
+                        })
+                        .collect(),
+                }),
+                ..Default::default()
+            };
+            let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+            let task = FlowMirrorTask::new(
+                &cache,
+                table_infos,
+                std::iter::once(RegionId::from_u64(request.region_id).table_id()),
+            )
+            .await;
+            task.row_entry(&request).acknowledge();
+            assert_eq!(vec![peer.clone()], task.flows[&1]);
+            // Negative, repeated and unsorted timestamps survive in row order.
+            assert_eq!(vec![(1, expected)], task.sink.take());
+        }
+    }
+
+    #[tokio::test]
+    async fn dirty_marker_fills_constant_defaults_and_skips_invalid_timestamps() {
+        use datatypes::schema::{ColumnDefaultConstraint, SchemaBuilder};
+        use datatypes::value::Value as DataValue;
+
+        let cache_backend = prepare_mocked_backend().await;
+        let cache = Arc::new(new_table_flownode_set_cache(
+            String::new(),
+            Cache::new(10),
+            cache_backend,
+        ));
+        let peer = flownode_peer();
+        cache_test_flow(
+            &cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, peer.clone())],
+            },
+        )
+        .await;
+
+        let source_info = |default: Option<ColumnDefaultConstraint>| {
+            let mut time_index = ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true);
+            if let Some(default) = default {
+                time_index = time_index.with_default_constraint(Some(default)).unwrap();
+            }
+            let mut info = new_test_table_info(1, "source", [1].into_iter());
+            info.meta.schema = Arc::new(
+                SchemaBuilder::try_from_columns(vec![
+                    ColumnSchema::new("a", ConcreteDataType::int32_datatype(), true),
+                    time_index,
+                ])
+                .unwrap()
+                .build()
+                .unwrap(),
+            );
+            Arc::new(info)
+        };
+        let request =
+            |schema: Vec<api::v1::ColumnSchema>, values: Vec<Value>| RegionInsertRequest {
+                region_id: RegionId::new(1, 1).as_u64(),
+                rows: Some(Rows {
+                    schema,
+                    rows: vec![Row { values }],
+                }),
+                ..Default::default()
+            };
+        let field = field_column_schema("a", ColumnDataType::Int32);
+        let field_value: Value = ValueData::I32Value(1).into();
+        let timestamp_column = time_index_column_schema("ts", ColumnDataType::TimestampMillisecond);
+        let omitted = request(vec![field.clone()], vec![field_value.clone()]);
+
+        // A row that omits the time index takes its constant default.
+        let constant = source_info(Some(ColumnDefaultConstraint::Value(DataValue::Timestamp(
+            Timestamp::new_millisecond(197_000),
+        ))));
+        let task = FlowMirrorTask::new(
+            &cache,
+            HashMap::from_iter([(1, constant.clone())]),
+            std::iter::once(1),
+        )
+        .await;
+        task.row_entry(&omitted).acknowledge();
+        assert_eq!(vec![(1, vec![197_000])], task.sink.take());
+
+        // An impure default is filled before the write, so the row carries the value.
+        let impure = source_info(Some(ColumnDefaultConstraint::Function("now()".into())));
+        let supplied = request(
+            vec![field.clone(), timestamp_column.clone()],
+            vec![
+                field_value.clone(),
+                timestamp_value(TimeUnit::Millisecond, 123_456_789),
+            ],
+        );
+        let task = FlowMirrorTask::new(
+            &cache,
+            HashMap::from_iter([(1, impure.clone())]),
+            std::iter::once(1),
+        )
+        .await;
+        task.row_entry(&supplied).acknowledge();
+        assert_eq!(vec![(1, vec![123_456_789])], task.sink.take());
+
+        // An explicit null is invalid rather than defaulted: only its notification is skipped.
+        let explicit_null = request(
+            vec![field.clone(), timestamp_column],
+            vec![field_value, Value::default()],
+        );
+        let task = FlowMirrorTask::new(
+            &cache,
+            HashMap::from_iter([(1, constant)]),
+            std::iter::once(1),
+        )
+        .await;
+        task.row_entry(&explicit_null).acknowledge();
+        assert!(task.sink.take().is_empty());
+
+        // A missing time index without a filled default is skipped as well.
+        for no_default in [source_info(None), impure] {
+            let task = FlowMirrorTask::new(
+                &cache,
+                HashMap::from_iter([(1, no_default)]),
+                std::iter::once(1),
+            )
+            .await;
+            task.row_entry(&omitted).acknowledge();
+            assert!(task.sink.take().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn do_request_marks_dirty_only_after_storage_ack() {
+        let _guard = lock_mirror_metrics().await;
+        let kv_backend = prepare_mocked_backend().await;
+        let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
+        let (datanode_tx, mut datanode_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (flownode_tx, mut flownode_rx) = tokio::sync::mpsc::unbounded_channel();
+        let node_manager = |fail_datanode| {
+            Arc::new(RecordingNodeManager {
+                datanode_dispatch: datanode_tx.clone(),
+                flownode_dispatch: flownode_tx.clone(),
+                gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                fail_flownode: false,
+                fail_datanode,
+                reject_region: None,
+                reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+                zero_ack: false,
+            })
+        };
+        let inserter_with = |node_manager: NodeManagerRef| {
+            let inserter = Inserter::new(
+                catalog::memory::MemoryCatalogManager::new(),
+                partition_manager.clone(),
+                node_manager.clone(),
+                Arc::new(new_table_flownode_set_cache(
+                    String::new(),
+                    Cache::new(10),
+                    kv_backend.clone(),
+                )),
+                true,
+            );
+            let dispatcher = Arc::new(
+                WriteDispatcher::new(node_manager, inserter.partition_manager.clone()).with_retry(
+                    WriteRetryOptions {
+                        max_retries: 0,
+                        initial_backoff: Duration::ZERO,
+                        max_backoff: Duration::ZERO,
+                        ..Default::default()
+                    },
+                    inserter.catalog_manager.clone(),
+                    Arc::new(DummyCacheInvalidator),
+                ),
+            );
+            inserter.with_write_dispatcher(dispatcher)
+        };
+        let inserter = inserter_with(node_manager(false));
+        let peer = flownode_peer();
+        cache_test_flow(
+            &inserter.table_flownode_set_cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, peer.clone())],
+            },
+        )
+        .await;
+        let mut info = new_test_table_info(1, "source", [1].into_iter());
+        info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+        info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
+        let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+        let make_request = || InstantAndNormalInsertRequests {
+            normal_requests: timestamp_inserts(1, &[-1, 3]),
+            instant_requests: RegionInsertRequests::default(),
+        };
+
+        // A persisted write marks the written timestamps dirty, without row payloads.
+        let output = inserter
+            .do_request(make_request(), &table_infos, &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(2)));
+        assert_eq!(2, datanode_rx.try_recv().unwrap());
+        let (notified_peer, notified) =
+            tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(peer.id, notified_peer.id);
+        assert_eq!(1, notified.requests.len());
+        assert_eq!(1, notified.requests[0].table_id);
+        assert_eq!(vec![-1, 3], notified.requests[0].timestamps);
+        assert!(notified.requests[0].time_ranges.is_empty());
+        // The spawned notification publishes its metrics before it hands its
+        // reservation back; wait for that so no update leaks past this test.
+        let pending = inserter.mirror_pending_rows.clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pending.load(Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the notification did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // A write the datanode rejected notifies nothing.
+        let failing = inserter_with(node_manager(true));
+        let error = failing
+            .do_request(make_request(), &table_infos, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::Unexpected);
+        assert_eq!(2, datanode_rx.try_recv().unwrap());
+        assert!(flownode_rx.try_recv().is_err());
+    }
+
+    /// Builds an inserter with the requested retry and storage acknowledgement behavior.
+    async fn ack_test_inserter(
+        kv_backend: &common_meta::kv_backend::KvBackendRef,
+        max_retries: usize,
+        reject_region: Option<u64>,
+        reject_entries: Vec<Vec<(usize, common_meta::error::Error)>>,
+        zero_ack: bool,
+    ) -> (
+        Inserter,
+        mpsc::UnboundedReceiver<usize>,
+        mpsc::UnboundedReceiver<(Peer, api::v1::flow::DirtyWindowRequests)>,
+    ) {
+        let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
+        let (datanode_tx, datanode_rx) = mpsc::unbounded_channel();
+        let (flownode_tx, flownode_rx) = mpsc::unbounded_channel();
+        let node_manager = Arc::new(RecordingNodeManager {
+            datanode_dispatch: datanode_tx,
+            flownode_dispatch: flownode_tx,
+            gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            fail_flownode: false,
+            fail_datanode: false,
+            reject_region,
+            reject_entries: Arc::new(std::sync::Mutex::new(reject_entries.into_iter().collect())),
+            zero_ack,
+        });
+        let inserter = Inserter::new(
+            catalog::memory::MemoryCatalogManager::new(),
+            partition_manager.clone(),
+            node_manager.clone(),
+            Arc::new(new_table_flownode_set_cache(
+                String::new(),
+                Cache::new(10),
+                kv_backend.clone(),
+            )),
+            true,
+        );
+        let dispatcher = Arc::new(
+            WriteDispatcher::new(node_manager, partition_manager).with_retry(
+                WriteRetryOptions {
+                    max_retries,
+                    initial_backoff: Duration::ZERO,
+                    max_backoff: Duration::ZERO,
+                    ..Default::default()
+                },
+                inserter.catalog_manager.clone(),
+                Arc::new(DummyCacheInvalidator),
+            ),
+        );
+        (
+            inserter.with_write_dispatcher(dispatcher),
+            datanode_rx,
+            flownode_rx,
+        )
+    }
+
+    async fn settle_flow_budget(inserter: &Inserter) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while inserter.mirror_pending_rows.load(Ordering::Relaxed) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the notification did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn entry_identity_marks_only_acknowledged_entries() {
+        let _guard = lock_mirror_metrics().await;
+        // Two entries of the SAME region in distinct windows: a region id cannot tell
+        // them apart, entry identity must.
+        let entries = || {
+            vec![
+                timestamp_insert(1, 1, &[10]),
+                timestamp_insert(1, 1, &[70_000]),
+            ]
+        };
+        let request = |entries: Vec<RegionInsertRequest>| InstantAndNormalInsertRequests {
+            normal_requests: RegionInsertRequests { requests: entries },
+            instant_requests: RegionInsertRequests::default(),
+        };
+
+        // Both stored: both windows are marked, in both modes.
+        for confirmed in [false, true] {
+            let kv_backend = prepare_mocked_backend().await;
+            let (inserter, mut datanode_rx, mut flownode_rx) =
+                ack_test_inserter(&kv_backend, 0, None, Vec::new(), false).await;
+            let peer = flownode_peer();
+            cache_test_flow(
+                &inserter.table_flownode_set_cache,
+                CreateFlow {
+                    flow_id: 1,
+                    source_table_ids: vec![1],
+                    partition_to_peer_mapping: vec![(0, peer)],
+                },
+            )
+            .await;
+            let mut info = new_test_table_info(1, "source", [1].into_iter());
+            info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+            info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
+            let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+            let ctx = Arc::new(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            ));
+            let ctx = if confirmed {
+                Arc::new(ctx.with_confirmed_writes())
+            } else {
+                ctx
+            };
+            inserter
+                .do_request(request(entries()), &table_infos, &ctx)
+                .await
+                .unwrap();
+            while datanode_rx.try_recv().is_ok() {}
+            let (_, notified) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(1, notified.requests.len(), "confirmed={confirmed}");
+            assert_eq!(1, notified.requests[0].table_id, "confirmed={confirmed}");
+            assert_eq!(
+                vec![10, 70_000],
+                notified.requests[0].timestamps,
+                "confirmed={confirmed}"
+            );
+            settle_flow_budget(&inserter).await;
+        }
+
+        // A rejected entry leaves only the other entry's window marked.
+        for max_retries in [0, 1] {
+            for confirmed in [false, true] {
+                for reject in [0, 1] {
+                    let kv_backend = prepare_mocked_backend().await;
+                    let (inserter, mut datanode_rx, mut flownode_rx) = ack_test_inserter(
+                        &kv_backend,
+                        max_retries,
+                        None,
+                        vec![vec![(
+                            reject,
+                            if max_retries > 0 {
+                                common_meta::error::Error::RetryLater {
+                                    source: common_error::ext::BoxedError::new(
+                                        common_meta::error::UnexpectedSnafu {
+                                            err_msg: "test entry rejection".to_string(),
+                                        }
+                                        .build(),
+                                    ),
+                                    clean_poisons: false,
+                                }
+                            } else {
+                                common_meta::error::UnexpectedSnafu {
+                                    err_msg: "test entry rejection".to_string(),
+                                }
+                                .build()
+                            },
+                        )]],
+                        false,
+                    )
+                    .await;
+                    cache_test_flow(
+                        &inserter.table_flownode_set_cache,
+                        CreateFlow {
+                            flow_id: 1,
+                            source_table_ids: vec![1],
+                            partition_to_peer_mapping: vec![(0, flownode_peer())],
+                        },
+                    )
+                    .await;
+                    let mut info = new_test_table_info(1, "source", [1].into_iter());
+                    info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+                    info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
+                    let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+                    let ctx = Arc::new(QueryContext::with(
+                        DEFAULT_CATALOG_NAME,
+                        DEFAULT_SCHEMA_NAME,
+                    ));
+                    let progress = ctx.write_progress().cloned();
+                    let ctx = if confirmed {
+                        Arc::new(ctx.with_confirmed_writes())
+                    } else {
+                        ctx
+                    };
+                    let result = inserter
+                        .do_request(request(entries()), &table_infos, &ctx)
+                        .await;
+                    let mut expected = vec![if reject == 0 { 70_000 } else { 10 }];
+                    if max_retries == 0 {
+                        if confirmed {
+                            let output = result.unwrap();
+                            assert!(matches!(output.data, OutputData::AffectedRows(1)));
+                            let progress = output.write_progress().await;
+                            assert_eq!(progress.affected_rows, 1);
+                            assert!(progress.error.is_some());
+                        } else {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.status_code(), StatusCode::Unexpected);
+                            assert_eq!(progress.unwrap().written(), 1);
+                        }
+                    } else {
+                        let output = result.unwrap();
+                        assert!(matches!(output.data, OutputData::AffectedRows(2)));
+                        if confirmed {
+                            let progress = output.write_progress().await;
+                            assert_eq!(progress.affected_rows, 2);
+                            assert!(progress.error.is_none());
+                        }
+                        expected.extend(expected.clone());
+                    }
+                    while datanode_rx.try_recv().is_ok() {}
+                    let (_, mut notified) =
+                        tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    notified.requests[0]
+                        .timestamps
+                        .sort_unstable_by_key(|timestamp| *timestamp);
+                    expected.sort_unstable();
+                    assert_eq!(
+                        expected, notified.requests[0].timestamps,
+                        "confirmed={confirmed}, retries={max_retries}, reject={reject}"
+                    );
+                    settle_flow_budget(&inserter).await;
+                }
+            }
+        }
+
+        // Confirmed writes of one region each: only the region storage kept is marked.
+        let kv_backend = prepare_mocked_backend().await;
+        let (inserter, mut datanode_rx, mut flownode_rx) = ack_test_inserter(
+            &kv_backend,
+            0,
+            Some(RegionId::new(1, 2).as_u64()),
+            Vec::new(),
+            false,
+        )
+        .await;
+        cache_test_flow(
+            &inserter.table_flownode_set_cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+        let mut info = new_test_table_info(1, "source", [1].into_iter());
+        info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+        info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
+        let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+        let ctx = Arc::new(
+            QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).with_confirmed_writes(),
+        );
+        let output = inserter
+            .do_request(
+                request(vec![
+                    timestamp_insert(1, 1, &[10]),
+                    timestamp_insert(1, 2, &[70_000]),
+                ]),
+                &table_infos,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+        while datanode_rx.try_recv().is_ok() {}
+        let (_, notified) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![10], notified.requests[0].timestamps);
+        settle_flow_budget(&inserter).await;
+    }
+
+    #[tokio::test]
+    async fn failed_write_notifies_nothing() {
+        let _guard = lock_mirror_metrics().await;
+        let kv_backend = prepare_mocked_backend().await;
+        let (inserter, _datanode_rx, mut flownode_rx) =
+            ack_test_inserter(&kv_backend, 0, None, Vec::new(), true).await;
+        cache_test_flow(
+            &inserter.table_flownode_set_cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+        let mut info = new_test_table_info(1, "source", [1].into_iter());
+        info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+        info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
+        let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+        let request = InstantAndNormalInsertRequests {
+            normal_requests: timestamp_inserts(1, &[10]),
+            instant_requests: RegionInsertRequests::default(),
+        };
+
+        for confirmed in [false, true] {
+            let ctx = Arc::new(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            ));
+            let ctx = if confirmed {
+                Arc::new(ctx.with_confirmed_writes())
+            } else {
+                ctx
+            };
+            let result = inserter
+                .do_request(request.clone(), &table_infos, &ctx)
+                .await;
+            if let Ok(output) = result {
+                // Storage acknowledged no rows, so nothing is persisted or marked.
+                assert!(
+                    matches!(output.data, OutputData::AffectedRows(0)),
+                    "confirmed={confirmed}"
+                );
+            }
+            assert!(flownode_rx.try_recv().is_err(), "confirmed={confirmed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mixed_sparse_write_notifies_the_acknowledged_group() {
+        use api::v1::helper::tag_column_schema;
+        use datatypes::schema::{ColumnDefaultConstraint, Schema};
+
+        let _guard = lock_mirror_metrics().await;
+        let kv_backend = prepare_mocked_backend().await;
+        // Row inserts of an unpartitioned table are split to region 0.
+        let rejected = RegionId::new(11, 0).as_u64();
+        let (inserter, mut datanode_rx, mut flownode_rx) =
+            ack_test_inserter(&kv_backend, 0, Some(rejected), Vec::new(), false).await;
+        cache_test_flow(
+            &inserter.table_flownode_set_cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![10, 11],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+
+        // A persisted sparse source and a dense table in one batch; the dense write is rejected.
+        let mut sparse = new_test_table_info(10, "sparse", std::iter::empty());
+        sparse.meta.engine = default_engine().into();
+        sparse.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                ConcreteDataType::uint64_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true)
+            .with_default_constraint(Some(ColumnDefaultConstraint::Function("now()".into())))
+            .unwrap(),
+        ]));
+        sparse.meta.column_ids = vec![ReservedColumnId::table_id(), ReservedColumnId::tsid(), 2];
+        sparse.meta.primary_key_indices = vec![0, 1];
+        sparse.meta.partition_key_indices.clear();
+        sparse.meta.options.extra_options.insert(
+            store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.into(),
+            "sparse".into(),
+        );
+        let mut dense = new_test_table_info(11, "dense", std::iter::empty());
+        dense.meta.engine = default_engine().into();
+        dense.meta.partition_key_indices.clear();
+
+        register_unpartitioned_table_route(&kv_backend, &sparse).await;
+        register_table_route(&kv_backend, &dense, 0).await;
+        let mut infos = HashMap::new();
+        let mut requests = RowInsertRequests::default();
+        for table in [sparse, dense] {
+            infos.insert(table.table_id(), Arc::new(table));
+        }
+        requests.inserts.push(RowInsertRequest {
+            table_name: "sparse".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    tag_column_schema(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, ColumnDataType::Uint32),
+                    tag_column_schema(DATA_SCHEMA_TSID_COLUMN_NAME, ColumnDataType::Uint64),
+                ],
+                rows: vec![Row {
+                    values: vec![ValueData::U32Value(1).into(), ValueData::U64Value(2).into()],
+                }],
+            }),
+        });
+        requests.inserts.push(RowInsertRequest {
+            table_name: "dense".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    field_column_schema("a", ColumnDataType::Int32),
+                    time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        ValueData::I32Value(1).into(),
+                        ValueData::TimestampMillisecondValue(70_000).into(),
+                    ],
+                }],
+            }),
+        });
+
+        let error = inserter
+            .dispatch_direct_sparse_row_inserts(
+                requests,
+                infos,
+                HashSet::new(),
+                false,
+                &QueryContext::arc(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::Unexpected, "{error}");
+        // The sparse group was stored, so only its flow is marked.
+        assert_eq!(1, datanode_rx.try_recv().unwrap());
+        let (_, notified) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(1, notified.requests.len());
+        assert_eq!(10, notified.requests[0].table_id);
+        assert_eq!(1, notified.requests[0].timestamps.len());
+        assert!(notified.requests[0].time_ranges.is_empty());
+        settle_flow_budget(&inserter).await;
+        assert!(flownode_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dirty_marker_extracts_only_subscribed_tables() {
+        let cache_backend = prepare_mocked_backend().await;
+        let cache = Arc::new(new_table_flownode_set_cache(
+            String::new(),
+            Cache::new(10),
+            cache_backend,
+        ));
+        cache_test_flow(
+            &cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+        let requests = [timestamp_insert(1, 0, &[10]), timestamp_insert(2, 0, &[20])];
+        let table_infos =
+            HashMap::from_iter([(1, source_table_info(1)), (2, source_table_info(2))]);
+        let task = FlowMirrorTask::new(
+            &cache,
+            table_infos,
+            requests
+                .iter()
+                .map(|request| RegionId::from_u64(request.region_id).table_id()),
+        )
+        .await;
+        assert_eq!(vec![1], task.subscribed_tables());
+        // The unsubscribed table contributes no markers even though its rows are valid.
+        for request in &requests {
+            task.row_entry(request).acknowledge();
+        }
+        assert_eq!(vec![(1, vec![10])], task.sink.take());
+    }
+
+    #[tokio::test]
+    async fn dirty_marker_rejects_non_timestamp_values() {
+        use datatypes::schema::SchemaBuilder;
+
+        let mut info = new_test_table_info(1, "source", [1].into_iter());
+        info.meta.schema = Arc::new(
+            SchemaBuilder::try_from_columns(vec![
+                ColumnSchema::new("a", ConcreteDataType::int32_datatype(), true),
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+            ])
+            .unwrap()
+            .build()
+            .unwrap(),
+        );
+        let rows = |value: Value| Rows {
+            schema: vec![
+                field_column_schema("a", ColumnDataType::Int32),
+                time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+            ],
+            rows: vec![Row {
+                values: vec![ValueData::I32Value(1).into(), value],
+            }],
+        };
+        // A list without its datatype extension must be a preparation error, not a panic.
+        for value in [
+            ValueData::ListValue(api::v1::ListValue { items: vec![] }).into(),
+            ValueData::StringValue("not a timestamp".to_string()).into(),
+            Value::default(),
+        ] {
+            let error = row_timestamps(&rows(value), &info.meta.schema).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("has a null or non-timestamp value"),
+                "unexpected: {error}"
+            );
+        }
+        assert_eq!(
+            vec![42],
+            row_timestamps(
+                &rows(ValueData::TimestampMillisecondValue(42).into()),
+                &info.meta.schema
+            )
+            .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -6008,24 +7397,20 @@ mod tests {
         let pending = Arc::new(AtomicU64::new(MAX_MIRROR_PENDING_ROWS as u64));
         let dropped_before = crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get();
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
-        let num_rows = 100;
+        let num_timestamps = 100;
 
-        let task = FlowMirrorTask {
-            requests: mirror_requests(&flownode_peer(), num_rows),
-        };
-        // The budget is already full, so nothing may be spawned for this batch.
-        task.detach(
+        // The budget is already full, so nothing may be spawned for this notification.
+        notify_flows(
+            dirty_window_requests(&flownode_peer(), num_timestamps),
             Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
             pending.clone(),
-            false,
-        )
-        .unwrap();
+        );
 
         assert_eq!(
-            num_rows as u64,
+            num_timestamps as u64,
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get() - dropped_before
         );
-        // The dropped batch must not leak its reservation.
+        // The dropped notification must not leak its reservation.
         assert_eq!(
             MAX_MIRROR_PENDING_ROWS as u64,
             pending.load(Ordering::Relaxed)
@@ -6035,40 +7420,11 @@ mod tests {
         assert_eq!(
             gauge_before,
             crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get(),
-            "a dropped batch must not change the pending gauge"
-        );
-
-        let task = FlowMirrorTask {
-            requests: mirror_requests(&flownode_peer(), num_rows),
-        };
-        let error = task
-            .detach(
-                Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
-                pending.clone(),
-                true,
-            )
-            .err()
-            .unwrap();
-        use common_error::ext::{ErrorExt, RetryHint};
-        use common_error::status_code::StatusCode;
-        assert_eq!(error.status_code(), StatusCode::RateLimited);
-        assert_eq!(error.retry_hint(), RetryHint::Retryable);
-        assert_eq!(
-            crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
-            dropped_before + num_rows as u64,
-            "rejected instant rows are not successful best-effort drops"
-        );
-        assert_eq!(
-            MAX_MIRROR_PENDING_ROWS as u64,
-            pending.load(Ordering::Relaxed)
-        );
-        assert_eq!(
-            gauge_before,
-            crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get()
+            "a dropped notification must not change the pending gauge"
         );
     }
 
-    /// A source table mapped to several flownodes clones its requests per peer,
+    /// A source table mapped to several flownodes clones its markers per peer,
     /// so the reservation must cover every clone and each spawned task must hand
     /// back exactly its own share; otherwise the shared budget drifts.
     #[tokio::test]
@@ -6082,11 +7438,10 @@ mod tests {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let node_manager = Arc::new(MockFlownodeManager::new(GatedFlownodeHandler {
             gate: gate.clone(),
-            affected_rows: per_peer_rows as u64,
         }));
 
-        let mut requests = mirror_requests(&flownode_peer(), per_peer_rows);
-        requests.extend(mirror_requests(
+        let mut requests = dirty_window_requests(&flownode_peer(), per_peer_rows);
+        requests.extend(dirty_window_requests(
             &Peer {
                 id: 2,
                 addr: "127.0.0.1:4002".to_string(),
@@ -6095,12 +7450,10 @@ mod tests {
         ));
 
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
-        FlowMirrorTask { requests }
-            .detach(node_manager, pending.clone(), false)
-            .unwrap();
+        notify_flows(requests, node_manager, pending.clone());
 
         // Both per-peer payloads are counted, so the budget is exactly full
-        // instead of over-reserved by the duplicated rows.
+        // instead of over-reserved by the duplicated markers.
         assert_eq!(
             MAX_MIRROR_PENDING_ROWS as u64,
             pending.load(Ordering::Relaxed)
@@ -6145,14 +7498,16 @@ mod tests {
             flownode_dispatch: flownode_tx,
             gates,
             fail_flownode: false,
+            fail_datanode: false,
+            reject_region: None,
+            reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+            zero_ack: false,
         });
         let pending = Arc::new(AtomicU64::new(MAX_MIRROR_PENDING_ROWS as u64 - 20));
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
-        let mut requests = mirror_requests(&peer1, 10);
-        requests.extend(mirror_requests(&peer2, 10));
-        let task = FlowMirrorTask { requests };
-        task.detach(node_manager.clone(), pending.clone(), false)
-            .unwrap();
+        let mut requests = dirty_window_requests(&peer1, 10);
+        requests.extend(dirty_window_requests(&peer2, 10));
+        notify_flows(requests, node_manager.clone(), pending.clone());
         let (first, _) = tokio::time::timeout(Duration::from_secs(10), flownode_rx.recv())
             .await
             .unwrap()
@@ -6182,11 +7537,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let dropped_before = crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get();
-        FlowMirrorTask {
-            requests: mirror_requests(&peer1, 11),
-        }
-        .detach(node_manager, pending.clone(), false)
-        .unwrap();
+        notify_flows(
+            dirty_window_requests(&peer1, 11),
+            node_manager,
+            pending.clone(),
+        );
         assert_eq!(
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get(),
             dropped_before + 11
@@ -6214,14 +7569,18 @@ mod tests {
             flownode_dispatch: flownode_tx,
             gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             fail_flownode: true,
+            fail_datanode: false,
+            reject_region: None,
+            reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+            zero_ack: false,
         });
         let pending = Arc::new(AtomicU64::new(0));
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
-        FlowMirrorTask {
-            requests: mirror_requests(&flownode_peer(), 5),
-        }
-        .detach(node_manager, pending.clone(), false)
-        .unwrap();
+        notify_flows(
+            dirty_window_requests(&flownode_peer(), 5),
+            node_manager,
+            pending.clone(),
+        );
         let (peer, _) = tokio::time::timeout(Duration::from_secs(10), flownode_rx.recv())
             .await
             .unwrap()
@@ -6246,16 +7605,11 @@ mod tests {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let node_manager = Arc::new(MockFlownodeManager::new(GatedFlownodeHandler {
             gate: gate.clone(),
-            affected_rows: 7,
         }));
 
-        // A batch without rows short-circuits and leaves the budget untouched.
+        // A notification without markers short-circuits and leaves the budget untouched.
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
-        FlowMirrorTask {
-            requests: HashMap::new(),
-        }
-        .detach(node_manager.clone(), pending.clone(), false)
-        .unwrap();
+        notify_flows(HashMap::new(), node_manager.clone(), pending.clone());
         assert_eq!(0, pending.load(Ordering::Relaxed));
         assert_eq!(
             gauge_before,
@@ -6266,11 +7620,11 @@ mod tests {
         let dropped_before = crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get();
         let num_rows = 7;
 
-        FlowMirrorTask {
-            requests: mirror_requests(&flownode_peer(), num_rows),
-        }
-        .detach(node_manager, pending.clone(), false)
-        .unwrap();
+        notify_flows(
+            dirty_window_requests(&flownode_peer(), num_rows),
+            node_manager,
+            pending.clone(),
+        );
 
         // The spawned task is still waiting on the gated flownode, so the
         // reservation made by `detach` is the value observable here.
@@ -6278,7 +7632,7 @@ mod tests {
         assert_eq!(
             num_rows as i64,
             crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get() - gauge_before,
-            "the pending gauge must track the pending rows"
+            "the pending gauge must track the pending timestamps"
         );
         assert_eq!(
             dropped_before,
@@ -6337,7 +7691,7 @@ mod tests {
     ) -> (
         Inserter,
         mpsc::UnboundedReceiver<usize>,
-        mpsc::UnboundedReceiver<(Peer, RegionInsertRequests)>,
+        mpsc::UnboundedReceiver<(Peer, api::v1::flow::DirtyWindowRequests)>,
     ) {
         let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
         let (datanode_tx, datanode_rx) = mpsc::unbounded_channel();
@@ -6347,6 +7701,10 @@ mod tests {
             flownode_dispatch: flownode_tx,
             gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             fail_flownode: false,
+            fail_datanode: false,
+            reject_region: None,
+            reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+            zero_ack: false,
         });
         let inserter = Inserter::new(
             catalog::memory::MemoryCatalogManager::new(),
@@ -6372,7 +7730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mixed_sparse_write_preserves_instant_flow_default() {
+    async fn test_mixed_sparse_write_marks_only_the_persisted_source() {
         use api::v1::helper::tag_column_schema;
         use common_time::ttl::TimeToLive;
         use datatypes::schema::{ColumnDefaultConstraint, Schema};
@@ -6443,21 +7801,17 @@ mod tests {
             .unwrap();
         assert!(matches!(output.data, OutputData::AffectedRows(1)));
         assert_eq!(datanode_rx.try_recv().unwrap(), 1);
-        let (_, mirrored) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+        let (_, notified) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        let timestamps = mirrored
-            .requests
-            .into_iter()
-            .map(|request| {
-                let table_id = RegionId::from(request.region_id).table_id();
-                let rows = request.rows.unwrap();
-                let has_timestamp = rows.schema.iter().any(|column| column.column_name == "ts");
-                (table_id, has_timestamp)
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(timestamps, BTreeMap::from([(10, true), (11, false)]));
+        // The instant table is discarded instead of stored, so only the persisted
+        // sparse source is marked dirty, with the impure default filled before it.
+        assert_eq!(1, notified.requests.len());
+        let marker = &notified.requests[0];
+        assert_eq!(10, marker.table_id);
+        assert_eq!(1, marker.timestamps.len());
+        assert!(marker.time_ranges.is_empty());
         drop(inserter);
         assert!(
             tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
@@ -6468,7 +7822,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_exemplar_flow_mirror_and_instant_ttl_bypass() {
+    async fn test_exemplar_dirty_marker_and_instant_ttl_bypass() {
         let _guard = lock_mirror_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let (inserter, mut datanode_rx, mut flownode_rx) = recording_inserter(&kv_backend).await;
@@ -6517,7 +7871,8 @@ mod tests {
         }
         assert!(flownode_rx.try_recv().is_err());
 
-        // Normal subscribed exemplar table bypasses batcher, mirrors to flownode, and writes datanode.
+        // A persisted subscribed exemplar table bypasses the batcher, marks its
+        // timestamps dirty, and writes the datanode.
         let normal_dest = make_exemplar_table(10, false);
         register_unpartitioned_table_route(&kv_backend, &normal_dest).await;
         let output = inserter
@@ -6532,12 +7887,17 @@ mod tests {
             .unwrap();
         assert!(matches!(output.data, OutputData::AffectedRows(1)));
         assert_eq!(datanode_rx.try_recv().unwrap(), 1);
-        tokio::time::timeout(std::time::Duration::from_secs(5), flownode_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, notified) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), flownode_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(1, notified.requests.len());
+        assert_eq!(10, notified.requests[0].table_id);
+        assert_eq!(vec![1_000], notified.requests[0].timestamps);
+        assert!(notified.requests[0].time_ranges.is_empty());
 
-        // Instant-TTL exemplar table mirrors to flownode and skips datanode storage.
+        // An instant-TTL exemplar table skips datanode storage and is never notified.
         let instant_dest = make_exemplar_table(11, true);
         register_unpartitioned_table_route(&kv_backend, &instant_dest).await;
         let output = inserter
@@ -6546,10 +7906,7 @@ mod tests {
             .unwrap();
         assert!(matches!(output.data, OutputData::AffectedRows(0)));
         assert!(datanode_rx.try_recv().is_err());
-        tokio::time::timeout(std::time::Duration::from_secs(5), flownode_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(flownode_rx.try_recv().is_err());
 
         drop(inserter);
         assert!(

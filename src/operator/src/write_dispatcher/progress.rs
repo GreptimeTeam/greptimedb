@@ -26,7 +26,8 @@ use prometheus::Histogram;
 use tokio_util::sync::CancellationToken;
 
 use crate::write_dispatcher::{
-    RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer, write_region_id,
+    EntryNotification, RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer,
+    write_region_id,
 };
 
 /// A region payload and its original-input indices, in payload row order.
@@ -40,6 +41,7 @@ pub struct TrackedWrite {
 struct TrackedBatch {
     request: RegionRequest,
     owners: Vec<Vec<usize>>,
+    notifications: Vec<Option<Arc<dyn EntryNotification>>>,
 }
 
 impl WriteDispatcher {
@@ -61,6 +63,17 @@ impl WriteDispatcher {
         &self,
         requests: Vec<TrackedWrite>,
         inputs: usize,
+    ) -> (Vec<RoutedWrite>, Vec<WriteProgress>) {
+        self.prepare_tracked_with(requests, inputs, Vec::new())
+            .await
+    }
+
+    /// Resolves routes and keeps one optional notification per tracked entry.
+    pub(crate) async fn prepare_tracked_with(
+        &self,
+        requests: Vec<TrackedWrite>,
+        inputs: usize,
+        notifications: Vec<Option<Arc<dyn EntryNotification>>>,
     ) -> (Vec<RoutedWrite>, Vec<WriteProgress>) {
         let mut progress = vec![WriteProgress::default(); inputs];
         if requests
@@ -99,13 +112,14 @@ impl WriteDispatcher {
             }
         };
         let mut pending = Vec::with_capacity(requests.len());
-        for (write, region) in requests.into_iter().zip(regions) {
+        for (index, (write, region)) in requests.into_iter().zip(regions).enumerate() {
             match get_peer(&peers, region) {
                 Ok(peer) => pending.push(RoutedWrite {
                     peer,
                     request: Arc::new(write.request),
                     attribution: WriteAttribution::default(),
                     owners: Some(write.owners),
+                    notification: notifications.get(index).cloned().flatten(),
                 }),
                 Err(error) => record_failure(&mut progress, &write.owners, error),
             }
@@ -234,17 +248,37 @@ impl WriteDispatcher {
     ) -> (Vec<usize>, WriteAttempt) {
         let owners = write.owners.take().unwrap_or_default();
         let mut attempt = if let Some(retry) = &self.retry {
-            retry.send(write, histogram).await
+            // The retry path validates the response before acknowledging its marker.
+            let notification = write.notification.clone();
+            let attempt = retry.send(write, histogram).await;
+            if let WriteAttempt::Success(response) = &attempt
+                && response.affected_rows == owners.len()
+                && let Some(notification) = notification
+                && notification.expected_rows() == owners.len()
+            {
+                notification.acknowledge();
+            }
+            attempt
         } else {
             let _timer = histogram.map(Histogram::start_timer);
             let datanode = self.node_manager.datanode(&write.peer).await;
-            match datanode.handle(write.request).await {
+            let attempt = match datanode.handle(write.request).await {
                 Ok(response) => WriteAttempt::Success(response),
                 Err(error) => WriteAttempt::Failed {
                     error,
                     request: None,
                 },
+            };
+            // One tracked write is one entry: storage must acknowledge exactly its
+            // rows before its markers are reported.
+            if let WriteAttempt::Success(response) = &attempt
+                && response.affected_rows == owners.len()
+                && let Some(notification) = &write.notification
+                && notification.expected_rows() == owners.len()
+            {
+                notification.acknowledge();
             }
+            attempt
         };
         if let WriteAttempt::Failed {
             request: Some(write),
@@ -270,6 +304,7 @@ impl WriteDispatcher {
                 continue;
             }
             let owners = write.owners.unwrap_or_default();
+            let notification = write.notification;
             let mut request = match Arc::try_unwrap(write.request) {
                 Ok(request) => request,
                 Err(_) => {
@@ -295,10 +330,12 @@ impl WriteDispatcher {
             {
                 existing.requests.append(&mut next.requests);
                 batch.owners.push(owners);
+                batch.notifications.push(notification);
             } else {
                 batches.push(TrackedBatch {
                     request,
                     owners: vec![owners],
+                    notifications: vec![notification],
                 });
             }
         }
@@ -310,6 +347,7 @@ impl WriteDispatcher {
                     batch.owners,
                     histogram,
                     None,
+                    batch.notifications,
                 )
             })
         }));

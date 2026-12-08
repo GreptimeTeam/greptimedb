@@ -41,7 +41,7 @@ use store_api::storage::{ColumnId, RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result, SplitDeleteSnafu, SplitInsertSnafu};
-use crate::write_dispatcher::{WriteAttribution, write_row_count};
+use crate::write_dispatcher::{EntryNotification, WriteAttribution, write_row_count};
 
 /// Loads table routing rules and converts rows to region write requests.
 pub struct Partitioner<'a> {
@@ -110,39 +110,66 @@ impl TablePartitioner {
         table_info: &TableInfo,
         attribution: WriteAttribution,
     ) -> Result<Vec<(RegionRequest, WriteAttribution)>> {
+        self.rebuild_attributed_write_with_notification(request, table_info, attribution, None)
+            .map(|requests| {
+                requests
+                    .into_iter()
+                    .map(|(request, attribution, _)| (request, attribution))
+                    .collect()
+            })
+    }
+
+    pub(crate) fn rebuild_attributed_write_with_notification(
+        &self,
+        request: RegionRequest,
+        table_info: &TableInfo,
+        attribution: WriteAttribution,
+        notification: Option<&Arc<dyn EntryNotification>>,
+    ) -> Result<
+        Vec<(
+            RegionRequest,
+            WriteAttribution,
+            Option<Arc<dyn EntryNotification>>,
+        )>,
+    > {
         if !attribution.is_tracked() {
             return Ok(self
-                .rebuild_write_requests(request, table_info)?
+                .rebuild_write_requests_with_notification(request, table_info, notification)?
                 .into_iter()
-                .map(|request| (request, WriteAttribution::default()))
+                .map(|(request, notification)| (request, WriteAttribution::default(), notification))
                 .collect());
         }
         let RegionRequest { header, body } = request;
         if let Some(Body::BulkInsert(bulk)) = body {
             return Ok(self
-                .rebuild_bulk_insert_request(bulk, table_info, attribution)?
+                .rebuild_bulk_insert_request(bulk, table_info, attribution, notification)?
                 .into_iter()
-                .map(|(body, attribution)| {
+                .map(|(body, attribution, notification)| {
                     (
                         RegionRequest {
                             header: header.clone(),
                             body: Some(body),
                         },
                         attribution,
+                        notification,
                     )
                 })
                 .collect());
         }
-        self.rebuild_write_requests(RegionRequest { header, body }, table_info)?
-            .into_iter()
-            .map(|request| {
-                let attribution = attribution
-                    .for_rows(write_row_count(&request))
-                    .map_err(BoxedError::new)
-                    .context(error::ExternalSnafu)?;
-                Ok((request, attribution))
-            })
-            .collect()
+        self.rebuild_write_requests_with_notification(
+            RegionRequest { header, body },
+            table_info,
+            notification,
+        )?
+        .into_iter()
+        .map(|(request, notification)| {
+            let attribution = attribution
+                .for_rows(write_row_count(&request))
+                .map_err(BoxedError::new)
+                .context(error::ExternalSnafu)?;
+            Ok((request, attribution, notification))
+        })
+        .collect()
     }
 
     pub fn partition_attributed_bulk_requests(
@@ -203,11 +230,33 @@ impl TablePartitioner {
         table_info: &TableInfo,
         owners: Option<Vec<usize>>,
     ) -> Result<Vec<(RegionRequest, Option<Vec<usize>>)>> {
+        self.rebuild_tracked_write_requests_with_notification(request, table_info, owners, None)
+            .map(|requests| {
+                requests
+                    .into_iter()
+                    .map(|(request, owners, _)| (request, owners))
+                    .collect()
+            })
+    }
+
+    pub(crate) fn rebuild_tracked_write_requests_with_notification(
+        &self,
+        request: RegionRequest,
+        table_info: &TableInfo,
+        owners: Option<Vec<usize>>,
+        notification: Option<&Arc<dyn EntryNotification>>,
+    ) -> Result<
+        Vec<(
+            RegionRequest,
+            Option<Vec<usize>>,
+            Option<Arc<dyn EntryNotification>>,
+        )>,
+    > {
         let Some(owners) = owners else {
             return Ok(self
-                .rebuild_write_requests(request, table_info)?
+                .rebuild_write_requests_with_notification(request, table_info, notification)?
                 .into_iter()
-                .map(|request| (request, None))
+                .map(|(request, notification)| (request, None, notification))
                 .collect());
         };
         let RegionRequest { header, body } = request;
@@ -220,6 +269,7 @@ impl TablePartitioner {
                         body: Some(Body::BulkInsert(bulk)),
                     },
                     Some(owners),
+                    notification.cloned(),
                 )]);
             }
             let bulk_insert_request::Body::ArrowIpc(ipc) =
@@ -237,18 +287,26 @@ impl TablePartitioner {
                 .rule
                 .split_record_batch(routing.as_ref().unwrap_or(&batch))
                 .context(SplitInsertSnafu)?;
+            let notifications =
+                notification.and_then(|notification| notification.rebuild_bulk(&batch, &masks));
             return self
                 .build_tracked_bulk_insert_requests(batch, masks, owners, Some(ipc), bulk.skip_wal)
                 .map(|requests| {
                     requests
                         .into_iter()
                         .map(|(request, owners)| {
+                            let notification = notifications.as_ref().and_then(|notifications| {
+                                notifications
+                                    .get(&RegionId::from_u64(request.region_id).region_number())
+                                    .cloned()
+                            });
                             (
                                 RegionRequest {
                                     header: header.clone(),
                                     body: Some(Body::BulkInsert(request)),
                                 },
                                 Some(owners),
+                                notification,
                             )
                         })
                         .collect()
@@ -263,26 +321,30 @@ impl TablePartitioner {
                 violated: "Mixed row ownership requires Arrow batching"
             }
         );
-        self.rebuild_write_requests(RegionRequest { header, body }, table_info)?
-            .into_iter()
-            .map(|request| {
-                let count = match &request.body {
-                    Some(Body::Inserts(inserts)) => inserts
-                        .requests
-                        .iter()
-                        .filter_map(|r| r.rows.as_ref())
-                        .map(|r| r.rows.len())
-                        .sum(),
-                    _ => {
-                        return error::UnexpectedSnafu {
-                            violated: "Unsupported tracked write",
-                        }
-                        .fail();
+        self.rebuild_write_requests_with_notification(
+            RegionRequest { header, body },
+            table_info,
+            notification,
+        )?
+        .into_iter()
+        .map(|(request, notification)| {
+            let count = match &request.body {
+                Some(Body::Inserts(inserts)) => inserts
+                    .requests
+                    .iter()
+                    .filter_map(|r| r.rows.as_ref())
+                    .map(|r| r.rows.len())
+                    .sum(),
+                _ => {
+                    return error::UnexpectedSnafu {
+                        violated: "Unsupported tracked write",
                     }
-                };
-                Ok((request, Some(vec![owner; count])))
-            })
-            .collect()
+                    .fail();
+                }
+            };
+            Ok((request, Some(vec![owner; count]), notification))
+        })
+        .collect()
     }
 
     pub(crate) fn partition_tracked_bulk_insert_requests(
@@ -371,17 +433,52 @@ impl TablePartitioner {
         request: RegionRequest,
         table_info: &TableInfo,
     ) -> Result<Vec<RegionRequest>> {
+        self.rebuild_write_requests_with_notification(request, table_info, None)
+            .map(|requests| requests.into_iter().map(|(request, _)| request).collect())
+    }
+
+    fn rebuild_write_requests_with_notification(
+        &self,
+        request: RegionRequest,
+        table_info: &TableInfo,
+        notification: Option<&Arc<dyn EntryNotification>>,
+    ) -> Result<Vec<(RegionRequest, Option<Arc<dyn EntryNotification>>)>> {
         let RegionRequest { header, body } = request;
         let bodies = match body.context(error::UnexpectedSnafu {
             violated: "Cannot rebuild a request without a body",
         })? {
-            Body::Inserts(inserts) => self.rebuild_insert_requests(inserts)?,
-            Body::Deletes(deletes) => self.rebuild_delete_requests(deletes)?,
-            Body::BulkInsert(bulk) => self
-                .rebuild_bulk_insert_request(bulk, table_info, WriteAttribution::default())?
+            Body::Inserts(inserts) => self
+                .rebuild_insert_requests(inserts)?
                 .into_iter()
-                .map(|(body, _)| body)
+                .map(|body| {
+                    let notification = notification.and_then(|notification| {
+                        notification.rebuilt(&RegionRequest {
+                            header: None,
+                            body: Some(body.clone()),
+                        })
+                    });
+                    (body, notification)
+                })
                 .collect(),
+            Body::Deletes(deletes) => self
+                .rebuild_delete_requests(deletes)?
+                .into_iter()
+                .map(|body| {
+                    let notification = notification.and_then(|notification| {
+                        notification.rebuilt(&RegionRequest {
+                            header: None,
+                            body: Some(body.clone()),
+                        })
+                    });
+                    (body, notification)
+                })
+                .collect(),
+            Body::BulkInsert(bulk) => self.rebuild_bulk_insert_request(
+                bulk,
+                table_info,
+                WriteAttribution::default(),
+                notification,
+            )?,
             _ => {
                 return error::UnexpectedSnafu {
                     violated: "Only writes can be rebuilt",
@@ -391,9 +488,14 @@ impl TablePartitioner {
         };
         Ok(bodies
             .into_iter()
-            .map(|body| RegionRequest {
-                header: header.clone(),
-                body: Some(body),
+            .map(|(body, notification)| {
+                (
+                    RegionRequest {
+                        header: header.clone(),
+                        body: Some(body),
+                    },
+                    notification,
+                )
             })
             .collect())
     }
@@ -441,6 +543,17 @@ impl TablePartitioner {
     ) -> Result<Vec<BulkInsertRequest>> {
         let masks = self.split_bulk_batch(&batch)?;
         self.build_bulk_insert_requests(batch, masks, original_ipc, skip_wal)
+    }
+
+    /// Masks selecting each destination region's rows, as used for bulk inserts.
+    ///
+    /// Callers that need per-region data besides the request payload (a Flow
+    /// dirty-window notification) use the exact mask storage rows are split by.
+    pub(crate) fn bulk_insert_masks(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<HashMap<RegionNumber, RegionMask>> {
+        self.split_bulk_batch(batch)
     }
 
     fn split_bulk_batch(&self, batch: &RecordBatch) -> Result<HashMap<RegionNumber, RegionMask>> {
@@ -546,10 +659,15 @@ impl TablePartitioner {
         bulk: BulkInsertRequest,
         table_info: &TableInfo,
         attribution: WriteAttribution,
-    ) -> Result<Vec<(Body, WriteAttribution)>> {
+        notification: Option<&Arc<dyn EntryNotification>>,
+    ) -> Result<Vec<(Body, WriteAttribution, Option<Arc<dyn EntryNotification>>)>> {
         let region_id = RegionId::from_u64(bulk.region_id);
         if self.is_partition_expr_unchanged(region_id, bulk.partition_expr_version) {
-            return Ok(vec![(Body::BulkInsert(bulk), attribution)]);
+            return Ok(vec![(
+                Body::BulkInsert(bulk),
+                attribution,
+                notification.cloned(),
+            )]);
         }
         let bulk_insert_request::Body::ArrowIpc(ipc) =
             bulk.body.context(error::UnexpectedSnafu {
@@ -564,6 +682,8 @@ impl TablePartitioner {
             .rule
             .split_record_batch(routing_batch.as_ref().unwrap_or(&batch))
             .context(SplitInsertSnafu)?;
+        let notifications =
+            notification.and_then(|notification| notification.rebuild_bulk(&batch, &masks));
         let writes = if attribution.is_tracked() {
             self.build_attributed_bulk_requests(
                 batch,
@@ -580,7 +700,14 @@ impl TablePartitioner {
         };
         Ok(writes
             .into_iter()
-            .map(|(request, attribution)| (Body::BulkInsert(request), attribution))
+            .map(|(request, attribution)| {
+                let notification = notifications.as_ref().and_then(|notifications| {
+                    notifications
+                        .get(&RegionId::from_u64(request.region_id).region_number())
+                        .cloned()
+                });
+                (Body::BulkInsert(request), attribution, notification)
+            })
             .collect())
     }
 
