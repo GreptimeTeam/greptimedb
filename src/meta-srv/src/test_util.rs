@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use api::v1::meta::DatanodeWorkloads;
 use api::v1::meta::heartbeat_request::NodeWorkloads;
 use common_meta::cluster::{DatanodeStatus, NodeInfo, NodeInfoKey, NodeStatus, Role};
 use common_meta::kv_backend::memory::MemoryKvBackend;
+use common_meta::leadership_notifier::LeadershipChangeListener;
 use common_meta::peer::Peer;
 use common_meta::rpc::router::{Region, RegionRoute};
 use common_time::util as time_util;
@@ -130,5 +132,38 @@ pub(crate) async fn put_datanodes(meta_peer_client: &MetaPeerClientRef, datanode
             ..Default::default()
         };
         backend.put(put_request).await.unwrap();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingLeadershipListener {
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+}
+
+impl RecordingLeadershipListener {
+    pub(crate) fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl LeadershipChangeListener for RecordingLeadershipListener {
+    fn name(&self) -> &str {
+        "RecordingLeadershipListener"
+    }
+
+    async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
