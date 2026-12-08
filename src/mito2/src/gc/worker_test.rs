@@ -901,6 +901,7 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
         .into_iter()
         .filter(|entry| location::parse_narthex_file_id(entry.path()).is_some())
         .collect();
+    assert_eq!(entries.len(), paths.len() + 2);
     let removed = RemovedFile::Narthex(id);
     let orphan = RemovedFile::Narthex(orphan_id);
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
