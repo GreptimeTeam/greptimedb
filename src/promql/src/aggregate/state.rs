@@ -199,20 +199,31 @@ impl FloatAggregator {
                 });
                 continue;
             }
-            for (&block, block_states) in &group.blocks {
-                for (offset, point) in block_states.chunks_exact(point_words).enumerate() {
-                    if !point.chunks_exact(words).any(|state| state_seen(state, op)) {
-                        continue;
-                    }
-                    let position = block * BLOCK_POINTS + offset;
-                    if position >= grid_len {
-                        return Err(DataFusionError::Execution(format!(
-                            "aggregate state point {position} exceeds a grid of {grid_len}"
-                        )));
-                    }
-                    extend_spans(&mut spans, position);
-                    for (field, state) in point.chunks_exact(words).enumerate() {
-                        states[field].push(state_partial(state, op).map(StatePayload::Float));
+            if width == 1 {
+                let export = match words {
+                    1 => export_single_field::<1>,
+                    2 => export_single_field::<2>,
+                    3 => export_single_field::<3>,
+                    5 => export_single_field::<5>,
+                    _ => unreachable!("unsupported aggregate state width"),
+                };
+                export(&group, op, grid_len, &mut spans, &mut states[0])?;
+            } else {
+                for (&block, block_states) in &group.blocks {
+                    for (offset, point) in block_states.chunks_exact(point_words).enumerate() {
+                        if !point.chunks_exact(words).any(|state| state_seen(state, op)) {
+                            continue;
+                        }
+                        let position = block * BLOCK_POINTS + offset;
+                        if position >= grid_len {
+                            return Err(DataFusionError::Execution(format!(
+                                "aggregate state point {position} exceeds a grid of {grid_len}"
+                            )));
+                        }
+                        extend_spans(&mut spans, position);
+                        for (field, state) in point.chunks_exact(words).enumerate() {
+                            states[field].push(state_partial(state, op).map(StatePayload::Float));
+                        }
                     }
                 }
             }
@@ -265,9 +276,56 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     )
 }
 
+/// Emits one span per contiguous run of single-field states.
+fn export_single_field<const WORDS: usize>(
+    group: &Group,
+    op: AggregateOp,
+    grid_len: usize,
+    spans: &mut Vec<GridSpan>,
+    states: &mut Vec<Option<StatePayload>>,
+) -> Result<()> {
+    let mut run = 0..0;
+    for (&block, block_states) in &group.blocks {
+        let (points, _) = block_states.as_chunks::<WORDS>();
+        for (offset, point) in points.iter().enumerate() {
+            if point[WORDS - 1] == 0.0 {
+                continue;
+            }
+            let position = block * BLOCK_POINTS + offset;
+            if position >= grid_len {
+                return Err(DataFusionError::Execution(format!(
+                    "aggregate state point {position} exceeds a grid of {grid_len}"
+                )));
+            }
+            if run.end != position {
+                if !run.is_empty() {
+                    spans.push(GridSpan::new(run.start, run.len()));
+                }
+                run.start = position;
+            }
+            run.end = position + 1;
+            states.push(Some(StatePayload::Float(state_partial_value(point, op))));
+        }
+    }
+    if !run.is_empty() {
+        spans.push(GridSpan::new(run.start, run.len()));
+    }
+    Ok(())
+}
+
 /// The number of points of `group` that carry a float state.
 fn seen_points(group: &Group, width: usize, op: AggregateOp) -> usize {
     let words = op.state_words();
+    if width == 1 {
+        return group.blocks.values().fold(0usize, |count, states| {
+            count.saturating_add(
+                states
+                    .chunks_exact(words)
+                    .filter(|point| point[words - 1] != 0.0)
+                    .count(),
+            )
+        });
+    }
     let point_words = width.saturating_mul(words);
     group.blocks.values().fold(0usize, |count, states| {
         count.saturating_add(
@@ -862,10 +920,11 @@ fn state_at(
 /// The exported form of the state in `words`, or `None` if it has seen no sample. Components the
 /// op does not keep stay at their defaults.
 fn state_partial(words: &[f64], op: AggregateOp) -> Option<AccumulatorState> {
-    if !state_seen(words, op) {
-        return None;
-    }
-    Some(match op {
+    state_seen(words, op).then(|| state_partial_value(words, op))
+}
+
+fn state_partial_value(words: &[f64], op: AggregateOp) -> AccumulatorState {
+    match op {
         AggregateOp::Sum => AccumulatorState {
             value: words[0],
             compensation: words[1],
@@ -893,7 +952,7 @@ fn state_partial(words: &[f64], op: AggregateOp) -> Option<AccumulatorState> {
             count: words[2],
             ..Default::default()
         },
-    })
+    }
 }
 
 impl<'a> FloatState<'a> {
