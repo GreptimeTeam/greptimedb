@@ -44,8 +44,8 @@ use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result}
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
-    FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps, SamplesBatch,
-    SamplesFormatReader, SamplesReadRequest,
+    DeferredPutSequence, FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection,
+    SampleTimeView, SampleTimestamps, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
@@ -632,6 +632,7 @@ impl SamplesReader {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
+            let allow_float_put = allow_float_put && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond);
             let samples = samples_meta(&handle)?;
             // One decoder and one scratch per stream, reused by every block. The decoder holds
             // the only zstd context this stream builds, and the scratch keeps its containers
@@ -828,7 +829,7 @@ impl SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids, &projection, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids, &projection, allow_float_put, group.areas(), &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
@@ -1316,6 +1317,16 @@ fn block_payload_columns<'a>(
         })
 }
 
+/// The block cannot need a cross-source sequence when its stored time span is disjoint.
+fn can_omit_sequence(block: &Block, request: &SamplesReadRequest, allow_float_put: bool) -> bool {
+    allow_float_put
+        && block.columns[2].payload.encoding == 6
+        && request
+            .sequence_ties
+            .as_ref()
+            .is_some_and(|ties| !ties.may_tie(block.min, block.max))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_block(
     reader: &PartArea,
@@ -1336,6 +1347,8 @@ async fn read_block(
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || projection.contains(&2);
+    let omit_sequence =
+        projection.contains(&3) && can_omit_sequence(block, request, allow_float_put);
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
         .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
@@ -1371,7 +1384,20 @@ async fn read_block(
     // cannot add output rows, so no per-row term is needed for identity at all.
     let key_bytes =
         std::mem::size_of::<ExactSeriesKey>() + block.key.length as usize + BUFFER_ALIGNMENT;
-    let bytes = payload_bytes
+    let sequence_payload = block.columns[1].payload;
+    let retained_sequence = if allow_float_put
+        && !omit_sequence
+        && request.defer_sequences
+        && sequence_payload.encoding == 4
+        && sequence_payload.compression == 1
+    {
+        sequence_payload.stored as usize
+            + std::mem::size_of::<DeferredPutSequence>()
+            + 3 * BUFFER_ALIGNMENT
+    } else {
+        0
+    };
+    let bytes = payload_bytes + retained_sequence
         + block.rows as usize * (32 * (projection.len() + 1) + std::mem::size_of::<usize>())
         + key_bytes
         // Each projected column also retains one array header and one allocation rounded up to
@@ -1391,6 +1417,10 @@ async fn read_block(
             result = reservation.try_grow(bytes);
         }
         result.context(crate::error::ScanMemoryExhaustedSnafu)?;
+    }
+    // Keep the full projection's reservation. The Arrow path can still fetch the sequence.
+    if omit_sequence {
+        columns.retain(|column| column.role != 2);
     }
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
@@ -1476,9 +1506,8 @@ async fn read_block(
         )
         .await?;
     }
-    let decode_started = Instant::now();
+    let mut decode_started = Instant::now();
     if allow_float_put
-        && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond)
         && times
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
@@ -1508,19 +1537,65 @@ async fn read_block(
             "invalid constant sample operation",
         )?;
         if operation[0] == api::v1::OpType::Put as u8 {
-            let column = &block.columns[1];
-            let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+            let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
             let start = selected.start;
             let len = selected.len();
-            let sequence = if column.payload.encoding == 3 {
-                PutSequence::Constant(u64::from_le_bytes(
-                    sequence
-                        .try_into()
-                        .map_err(|_| invalid("invalid constant sample sequence"))?,
-                ))
+            let sequence_column = &block.columns[1];
+            let sequence = if omit_sequence
+                || request.sequence_ties.as_ref().is_some_and(|ties| {
+                    !ties.may_tie(
+                        time.view().timestamp(start),
+                        time.view().timestamp(selected.end - 1),
+                    )
+                }) {
+                if omit_sequence {
+                    *metrics
+                        .counts
+                        .entry("float_put_sequence_ranges_omitted")
+                        .or_default() += 1;
+                }
+                *metrics
+                    .counts
+                    .entry("float_put_sequences_elided")
+                    .or_default() += 1;
+                PutSequence::Constant(0)
+            } else if retained_sequence != 0 {
+                *metrics
+                    .counts
+                    .entry("float_put_sequences_deferred")
+                    .or_default() += 1;
+                let payload = sequence_column.payload;
+                let bytes = scratch
+                    .buffers
+                    .get(&payload.offset)
+                    .ok_or_else(|| invalid("missing prefetched sample column"))?;
+                // Retaining a slice would pin the entire shared read-ahead allocation.
+                let bytes = bytes::Bytes::copy_from_slice(bytes);
+                let reserved_bytes = retained_sequence
+                    + payload.decoded as usize
+                    + rows * std::mem::size_of::<u64>();
+                PutSequence::Deferred(Arc::new(DeferredPutSequence::new(
+                    reserved_bytes,
+                    move || {
+                        let mut decoder = codec::PayloadDecoder::default();
+                        let sequence = payload.unpack_with_decoder(&bytes, &mut decoder)?;
+                        let values = codec::decode_numbers(sequence, payload.encoding, rows)?;
+                        Ok(ScalarBuffer::from(values).slice(start, len))
+                    },
+                )))
             } else {
-                let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
-                PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
+                let column = sequence_column;
+                let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+                if column.payload.encoding == 3 {
+                    PutSequence::Constant(u64::from_le_bytes(
+                        sequence
+                            .try_into()
+                            .map_err(|_| invalid("invalid constant sample sequence"))?,
+                    ))
+                } else {
+                    let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
+                    PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
+                }
             };
             let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
             let values = decode_nonnull_float_column(
@@ -1529,9 +1604,7 @@ async fn read_block(
                 rows,
                 selected.clone(),
             )?;
-            let time = times
-                .ok_or_else(|| invalid("missing decoded sample time"))?
-                .slice(selected);
+            let time = time.slice(selected);
             *metrics.counts.entry("float_put_blocks").or_default() += 1;
             metrics.add_elapsed("columnar_decode", decode_started.elapsed());
             return Ok(Some((
@@ -1543,6 +1616,20 @@ async fn read_block(
                 reservation,
             )));
         }
+    }
+    if omit_sequence {
+        // Deletes, repeated timestamps, or other shapes that need Arrow retain their sequences.
+        metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+        decoder.release();
+        fetch_columns(
+            reader,
+            &[&block.columns[1]],
+            &mut scratch.buffers,
+            reservation.as_ref(),
+            metrics,
+        )
+        .await?;
+        decode_started = Instant::now();
     }
     scratch.arrays.clear();
     // Visit columns in physical order, regardless of requested output order.
@@ -1965,6 +2052,7 @@ async fn prefetch_blocks(
     request: &SamplesReadRequest,
     ids: Option<&BTreeSet<MetricSeriesId>>,
     projection: &[usize],
+    allow_float_put: bool,
     areas: Areas,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
@@ -1981,6 +2069,7 @@ async fn prefetch_blocks(
         }
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
+        let omit_sequence = can_omit_sequence(block, request, allow_float_put);
         // A boundary block keeps the per-block plan for timestamp pruning.
         let selected = block_payload_columns(
             block,
@@ -1994,16 +2083,20 @@ async fn prefetch_blocks(
         let first = ranges.len();
         let mut stored = 0;
         let mut decoded = 0;
+        let mut charged_ranges = 0;
         for column in selected {
             column
                 .payload
                 .validate(areas.payload_start, areas.payload_end, false)?;
             let range = column.payload.offset..column.payload.end()?;
-            next_size.push(range.clone());
             block_size.push(range.clone());
-            ranges.push(range);
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
+            charged_ranges += 1;
+            if !omit_sequence || column.role != 2 {
+                next_size.push(range.clone());
+                ranges.push(range);
+            }
         }
         if next_size.bytes > MAX_READ_BYTES as usize {
             ranges.truncate(first);
@@ -2018,7 +2111,7 @@ async fn prefetch_blocks(
                     block_size.bytes,
                     stored,
                     decoded,
-                    ranges.len() - first,
+                    charged_ranges,
                 ),
             });
         }
@@ -2097,9 +2190,9 @@ mod tests {
         assert_eq!(prefetched.end, 11);
         assert!(prefetched.buffers.is_empty());
         assert_eq!(current[&3], b"full".as_slice());
-}
+    }
 
-#[test]
+    #[test]
     fn resident_key_reuses_exact_carried_key_and_checks_frame_bounds() {
         let id = MetricSeriesId {
             table_id: 1,

@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
@@ -76,6 +76,11 @@ pub(crate) struct SamplesReadRequest {
     /// Exact selection. A block whose key is absent here is never read, even when its
     /// coarse `(table_id, tsid)` is present.
     pub(crate) keys: Option<Arc<SampleKeySelection>>,
+    /// Inclusive timestamp spans where multiple inputs may contain versions of one sample.
+    /// Absent when the complete set of inputs or their timestamp bounds is unknown.
+    pub(crate) sequence_ties: Option<Arc<SequenceTieRanges>>,
+    /// The raw merge resolves compressed sequences when live inputs can tie.
+    pub(crate) defer_sequences: bool,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
@@ -102,6 +107,57 @@ impl SampleKeySelection {
 
     pub(crate) fn ids(&self) -> &BTreeSet<MetricSeriesId> {
         &self.ids
+    }
+}
+
+/// Non-overlapping, ordered spans where at least two input ranges overlap, in the
+/// stored timestamp unit. The raw LastRow merge compares sequences only on timestamp ties.
+#[derive(Debug)]
+pub(crate) struct SequenceTieRanges {
+    overlaps: Vec<(i64, i64)>,
+}
+
+impl SequenceTieRanges {
+    pub(crate) fn try_from_sources(
+        ranges: impl IntoIterator<Item = Option<(i64, i64)>>,
+    ) -> Option<Self> {
+        let mut events = Vec::new();
+        for range in ranges {
+            let (start, end) = range?;
+            if start > end {
+                return None;
+            }
+            // Starts sort ahead of ends at the same timestamp: both bounds are inclusive.
+            events.push((start, false));
+            events.push((end, true));
+        }
+        events.sort_unstable();
+        let mut overlaps = Vec::new();
+        let mut active = 0usize;
+        let mut overlap_start = 0;
+        for (timestamp, closes) in events {
+            if closes {
+                if active == 2 {
+                    overlaps.push((overlap_start, timestamp));
+                }
+                active -= 1;
+            } else {
+                active += 1;
+                if active == 2 {
+                    overlap_start = timestamp;
+                }
+            }
+        }
+        Some(Self { overlaps })
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.overlaps.capacity() * std::mem::size_of::<(i64, i64)>()
+    }
+
+    pub(crate) fn may_tie(&self, start: i64, end: i64) -> bool {
+        let index = self.overlaps.partition_point(|range| range.1 < start);
+        self.overlaps.get(index).is_some_and(|range| range.0 <= end)
     }
 }
 
@@ -152,6 +208,40 @@ impl std::ops::Deref for SamplesBatch {
 pub(crate) enum PutSequence {
     Constant(u64),
     PerRow(ScalarBuffer<u64>),
+    Deferred(Arc<DeferredPutSequence>),
+}
+
+/// Compressed sequence data owned by one live merge input. Reserve the encoded
+/// data and decoded workspace before handing the block to the raw merge.
+pub(crate) struct DeferredPutSequence {
+    decode: Box<dyn Fn() -> Result<ScalarBuffer<u64>> + Send + Sync>,
+    values: OnceLock<ScalarBuffer<u64>>,
+    pub(crate) reserved_bytes: usize,
+}
+
+impl DeferredPutSequence {
+    pub(crate) fn new(
+        reserved_bytes: usize,
+        decode: impl Fn() -> Result<ScalarBuffer<u64>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            decode: Box::new(decode),
+            values: OnceLock::new(),
+            reserved_bytes,
+        }
+    }
+
+    /// Called by the merge stream when a second cursor might tie with this one.
+    pub(crate) fn resolve(&self) -> Result<bool> {
+        if self.values.get().is_none() {
+            return Ok(self.values.set((self.decode)()?).is_ok());
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn values(&self) -> Option<&ScalarBuffer<u64>> {
+        self.values.get()
+    }
 }
 
 /// One ordered range of timestamps decoded from a regular sample block.
@@ -391,6 +481,26 @@ fn invalid(reason: impl Into<String>) -> crate::error::Error {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sequence_tie_ranges_keep_closed_bounds_and_require_known_sources() {
+        let ties = super::SequenceTieRanges::try_from_sources([
+            Some((i64::MIN, -2)),
+            Some((-5, 8)),
+            Some((-2, -2)),
+            Some((9, 10)),
+            Some((11, i64::MAX)),
+            Some((i64::MAX, i64::MAX)),
+        ])
+        .unwrap();
+        assert!(ties.may_tie(-10, -5));
+        assert!(ties.may_tie(-2, -2));
+        assert!(ties.may_tie(i64::MAX, i64::MAX));
+        assert!(!ties.may_tie(i64::MIN, -6));
+        assert!(!ties.may_tie(-1, i64::MAX - 1));
+        assert!(super::SequenceTieRanges::try_from_sources([Some((0, 1)), None]).is_none());
+        assert!(super::SequenceTieRanges::try_from_sources([Some((2, 1))]).is_none());
+    }
     use datatypes::arrow::datatypes::{DataType, Schema};
     use datatypes::prelude::DataType as _;
     use store_api::codec::PrimaryKeyEncoding;

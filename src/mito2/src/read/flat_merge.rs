@@ -41,7 +41,7 @@ use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::memtable::BoxedRecordBatchIterator;
 use crate::metrics::READ_STAGE_ELAPSED;
 use crate::read::BoxedRecordBatchStream;
-use crate::series_index::format::SampleTimestamps;
+use crate::series_index::format::{DeferredPutSequence, SampleTimestamps};
 use crate::sst::parquet::flat_format::{
     primary_key_column_index, sequence_column_index, time_index_column_index,
 };
@@ -616,6 +616,7 @@ impl SortKeys {
 enum SortSequence {
     Array(UInt64Array),
     Constant(SequenceNumber),
+    Deferred(Arc<DeferredPutSequence>),
 }
 
 /// Columns used for merge ordering.
@@ -728,6 +729,9 @@ impl SortColumns {
         match &self.sequence {
             SortSequence::Array(values) => values.value(index),
             SortSequence::Constant(value) => *value,
+            SortSequence::Deferred(sequence) => sequence
+                .values()
+                .expect("overlapping raw merge cursors resolve sequences before comparison")[index],
         }
     }
 

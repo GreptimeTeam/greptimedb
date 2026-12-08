@@ -202,6 +202,7 @@ pub(crate) async fn open_sources(
         samples.push(PreparedSamplesSource {
             reader,
             clips_time_range: true,
+            file_time_range: Some(file.time_range()),
         });
     }
     let mut seen = BTreeSet::new();
@@ -226,6 +227,7 @@ pub(crate) async fn open_sources(
                 samples.push(PreparedSamplesSource {
                     reader,
                     clips_time_range: false,
+                    file_time_range: None,
                 });
             }
         }

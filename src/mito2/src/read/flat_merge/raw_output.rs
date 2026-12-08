@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use async_stream::try_stream;
 use datatypes::arrow::array::{
-    Array, Float64Array, TimestampMillisecondArray, UInt8Array, UInt64Array,
+    Array, BinaryArray, Float64Array, TimestampMillisecondArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow::{
@@ -33,12 +33,17 @@ use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::TryStreamExt;
 
 use crate::error::{InvalidRecordBatchSnafu, Result};
+use crate::metrics::COLUMNAR_READ_COUNT;
 use crate::read::dedup::DedupMetrics;
 use crate::read::flat_merge::{
     GenericNode, MergeAlgo, MergeMetrics, RowCursor, SortColumns, SortKeys, SortSequence,
 };
 use crate::read::scan_util::PartitionMetrics;
-use crate::series_index::format::{FloatPutBlock, PutSequence, SampleTimeView, SampleTimestamps};
+use crate::series_index::format::{
+    DeferredPutSequence, FloatPutBlock, PutSequence, SampleTimeView, SampleTimestamps,
+};
+use crate::sst::parquet::flat_format::{primary_key_column_index, time_index_column_index};
+use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray};
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -87,6 +92,101 @@ impl RawInput {
             Self::Flat(batch) | Self::Dense { batch, .. } => batch.num_rows(),
             Self::FloatPut { block, .. } => block.time.len(),
         }
+    }
+
+    fn unresolved_sequence(&self) -> Option<&DeferredPutSequence> {
+        if let Self::FloatPut { block, .. } = self
+            && let PutSequence::Deferred(sequence) = &block.sequence
+            && sequence.values().is_none()
+        {
+            return Some(sequence);
+        }
+        None
+    }
+
+    fn uniform_bounds(&self) -> Result<Option<(&Buffer, i64, i64)>> {
+        let (key, timestamps) = match self {
+            Self::Flat(_) => return Ok(None),
+            Self::Dense {
+                batch,
+                key,
+                columns,
+            } => {
+                let time = batch
+                    .column(columns[1])
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .ok_or_else(|| invalid("invalid raw merge timestamp"))?;
+                (key, SampleTimeView::Explicit(time.values().as_ref()))
+            }
+            Self::FloatPut { key, block } => (key, block.time.view()),
+        };
+        if timestamps.len() == 0 {
+            return Err(invalid("empty raw merge input"));
+        }
+        Ok(Some((
+            key,
+            timestamps.timestamp(0),
+            timestamps.timestamp(timestamps.len() - 1),
+        )))
+    }
+
+    /// Resolves the new block and any live peer that can compare a sequence with it.
+    /// A pair of cursors can acquire a new tie only when one loads a new block.
+    fn resolve_sequences(&self, active: &[Option<Self>]) -> Result<u64> {
+        let mut resolved = 0;
+        if let Some(incoming) = self.unresolved_sequence() {
+            // A deferred sequence belongs to one exact series. Compute its bounds once, and
+            // only inspect the peer's sequence after its key and time could tie.
+            let bounds = self.uniform_bounds()?;
+            let mut incoming = Some(incoming);
+            for peer in active.iter().flatten() {
+                if let Some((key, first, last)) = bounds
+                    && !peer.may_tie(key, first, last)?
+                {
+                    continue;
+                }
+                if let Some(sequence) = incoming.take() {
+                    resolved += u64::from(sequence.resolve()?);
+                }
+                if let Some(sequence) = peer.unresolved_sequence() {
+                    resolved += u64::from(sequence.resolve()?);
+                }
+            }
+        } else {
+            for peer in active.iter().flatten() {
+                let Some(sequence) = peer.unresolved_sequence() else {
+                    continue;
+                };
+                if let Some((key, first, last)) = peer.uniform_bounds()?
+                    && !self.may_tie(key, first, last)?
+                {
+                    continue;
+                }
+                resolved += u64::from(sequence.resolve()?);
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn may_tie(&self, key: &Buffer, first: i64, last: i64) -> Result<bool> {
+        let other = match self {
+            Self::Flat(batch) => {
+                return Ok(flat_may_contain_key_time(
+                    batch,
+                    key.as_slice(),
+                    first,
+                    last,
+                ));
+            }
+            Self::Dense { key, .. } | Self::FloatPut { key, .. } => key,
+        };
+        if other != key {
+            return Ok(false);
+        }
+        Ok(self
+            .uniform_bounds()?
+            .is_none_or(|(_, low, high)| first <= high && low <= last))
     }
 
     fn float_rows(&self) -> Result<FloatRows<'_>> {
@@ -168,6 +268,7 @@ impl RawInput {
                     PutSequence::PerRow(values) => {
                         SortSequence::Array(UInt64Array::new(values.clone(), None))
                     }
+                    PutSequence::Deferred(sequence) => SortSequence::Deferred(sequence.clone()),
                 },
                 #[cfg(test)]
                 primary_key_lookups: Cell::new(0),
@@ -176,12 +277,74 @@ impl RawInput {
     }
 }
 
+/// A flat input is ordered by exact key and then time, even when its dictionary
+/// stores keys in a different order. A surviving candidate must have a row in the
+/// inclusive interval `[(key, first), (key, last)]`.
+fn flat_may_contain_key_time(batch: &RecordBatch, key: &[u8], first: i64, last: i64) -> bool {
+    let columns = batch.num_columns();
+    if columns < FIXED_POS_COLUMN_NUM {
+        return true;
+    }
+    let Some(indices) = batch
+        .column(primary_key_column_index(columns))
+        .as_any()
+        .downcast_ref::<PrimaryKeyArray>()
+    else {
+        return true;
+    };
+    let Some(keys) = indices.values().as_any().downcast_ref::<BinaryArray>() else {
+        return true;
+    };
+    let Some(times) = batch
+        .column(time_index_column_index(columns))
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+    else {
+        return true;
+    };
+    if indices.null_count() != 0 || keys.null_count() != 0 || times.null_count() != 0 {
+        return true;
+    }
+
+    let at = |row| {
+        (
+            keys.value(indices.keys().value(row) as usize),
+            times.value(row),
+        )
+    };
+    let low = (key, first);
+    let high = (key, last);
+    let rows = batch.num_rows();
+    if rows == 0 || at(0) > high || at(rows - 1) < low {
+        return false;
+    }
+    let (mut left, mut right) = (0, rows);
+    while left < right {
+        let mid = left + (right - left) / 2;
+        if at(mid) < low {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    left < rows && at(left) <= high
+}
+
 type RawNode = GenericNode<RawInputStream>;
 
-async fn advance(node: &mut RawNode) -> Result<Option<RawInput>> {
+async fn advance(
+    node: &mut RawNode,
+    active: &[Option<RawInput>],
+    has_deferred_sequences: &mut bool,
+    metrics: &mut RawMergeMetrics,
+) -> Result<Option<RawInput>> {
     node.cursor = None;
     while let Some(page) = node.iter.try_next().await? {
         if page.num_rows() != 0 {
+            *has_deferred_sequences |= page.unresolved_sequence().is_some();
+            if *has_deferred_sequences {
+                metrics.sequence_decodes += page.resolve_sequences(active)?;
+            }
             node.cursor = Some(RowCursor::new(page.sort_columns()?));
             return Ok(Some(page));
         }
@@ -262,10 +425,11 @@ pub(crate) fn merge_raw_float(
         let mut metrics = RawMergeMetrics::new(partition_metrics);
         let batch_size = batch_size.max(1);
         let mut current_inputs: Vec<_> = (0..inputs.len()).map(|_| None).collect();
+        let mut has_deferred_sequences = false;
         let mut nodes = Vec::with_capacity(inputs.len());
         for (node_index, iter) in inputs.into_iter().enumerate() {
             let mut node = RawNode { node_index, iter, cursor: None };
-            let batch = advance(&mut node).await?;
+            let batch = advance(&mut node, &current_inputs, &mut has_deferred_sequences, &mut metrics).await?;
             if batch.is_some() {
                 current_inputs[node_index] = batch;
                 nodes.push(node);
@@ -347,7 +511,7 @@ pub(crate) fn merge_raw_float(
                 let mut node = algo.pop_hot_for_batch_transition().ok_or_else(|| invalid("missing raw merge winner"))?;
                 current_inputs[source_id] = None;
                 node.cursor = None;
-                current_inputs[source_id] = advance(&mut node).await?;
+                current_inputs[source_id] = advance(&mut node, &current_inputs, &mut has_deferred_sequences, &mut metrics).await?;
                 algo.reheap_after_batch_transition(node);
             } else {
                 let cursor = algo.hottest_mut().and_then(|node| node.cursor.as_mut()).ok_or_else(|| invalid("missing raw merge cursor"))?;
@@ -370,6 +534,7 @@ struct RawMergeMetrics {
     started: Option<Instant>,
     merge: MergeMetrics,
     dedup: DedupMetrics,
+    sequence_decodes: u64,
 }
 
 impl RawMergeMetrics {
@@ -379,6 +544,7 @@ impl RawMergeMetrics {
             partition,
             merge: MergeMetrics::default(),
             dedup: DedupMetrics::default(),
+            sequence_decodes: 0,
         }
     }
 
@@ -396,6 +562,11 @@ impl RawMergeMetrics {
 impl Drop for RawMergeMetrics {
     fn drop(&mut self) {
         self.pause();
+        if self.sequence_decodes != 0 {
+            COLUMNAR_READ_COUNT
+                .with_label_values(&["float_put_sequences_resolved"])
+                .inc_by(self.sequence_decodes);
+        }
         if let Some(partition) = &self.partition {
             partition.merge_metrics_reporter().report(&mut self.merge);
             partition.dedup_metrics_reporter().report(&mut self.dedup);
@@ -456,8 +627,8 @@ mod tests {
     use std::sync::Arc;
 
     use datatypes::arrow::array::{
-        ArrayRef, BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
-        UInt8Array, UInt32Array, UInt64Array,
+        ArrayRef, DictionaryArray, Float64Array, TimestampMillisecondArray, UInt8Array,
+        UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::arrow::record_batch::RecordBatch;
@@ -505,6 +676,140 @@ mod tests {
         };
         assert_eq!(values.values().as_ref(), &[10.0, 21.0, 30.0]);
         assert!(output[0].is_last);
+    }
+
+    #[tokio::test]
+    async fn defers_sequences_until_a_later_block_can_tie() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let block = |key: &[u8],
+                     time: Vec<i64>,
+                     values: Vec<f64>,
+                     seq: [u64; 2],
+                     decodes: &Arc<AtomicUsize>| {
+            let decodes = decodes.clone();
+            RawInput::FloatPut {
+                key: Buffer::from(key.to_vec()),
+                block: FloatPutBlock {
+                    time: SampleTimestamps::Explicit(time.into()),
+                    values: values.into(),
+                    sequence: PutSequence::Deferred(Arc::new(DeferredPutSequence::new(
+                        128,
+                        move || {
+                            decodes.fetch_add(1, Ordering::Relaxed);
+                            Ok(ScalarBuffer::from(seq.to_vec()))
+                        },
+                    ))),
+                },
+            }
+        };
+        let before_tie = Arc::new(AtomicUsize::new(0));
+        let arrives_later = Arc::new(AtomicUsize::new(0));
+        let already_live = Arc::new(AtomicUsize::new(0));
+        let another_key = Arc::new(AtomicUsize::new(0));
+        let inputs: Vec<RawInputStream> = [
+            vec![
+                block(b"a", vec![1, 2], vec![1.0, 2.0], [2, 2], &before_tie),
+                block(b"a", vec![3, 5], vec![30.0, 50.0], [9, 2], &arrives_later),
+            ],
+            vec![block(
+                b"a",
+                vec![3, 6],
+                vec![3.0, 6.0],
+                [5, 7],
+                &already_live,
+            )],
+            vec![block(
+                b"z",
+                vec![3, 6],
+                vec![300.0, 600.0],
+                [10, 10],
+                &another_key,
+            )],
+        ]
+        .into_iter()
+        .map(|blocks| Box::pin(stream::iter(blocks.into_iter().map(Ok))) as RawInputStream)
+        .collect();
+        let chunks = merge_raw_float(inputs, 1024, None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].time.as_buffer().as_ref(), &[1, 2, 3, 5, 6]);
+        let Some(DenseSamplesRef::Float(values)) = chunks[0].fields.get(0).unwrap().dense() else {
+            panic!("expected float values");
+        };
+        assert_eq!(values.values().as_ref(), &[1.0, 2.0, 30.0, 50.0, 6.0]);
+        assert_eq!(before_tie.load(Ordering::Relaxed), 0);
+        assert_eq!(another_key.load(Ordering::Relaxed), 0);
+        assert_eq!(arrives_later.load(Ordering::Relaxed), 1);
+        assert_eq!(already_live.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn resolves_deferred_sequences_only_for_matching_flat_rows() {
+        let dictionary = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(vec![1, 2, 2, 0]),
+            Arc::new(BinaryArray::from_iter_values([b"z", b"a", b"c"])),
+        )
+        .unwrap();
+        let flat = RecordBatch::try_from_iter([
+            (
+                "value",
+                Arc::new(Float64Array::from(vec![9.0, 3.0, 7.0, 1.0])) as ArrayRef,
+            ),
+            (
+                "time",
+                Arc::new(TimestampMillisecondArray::from(vec![9, 3, 7, 1])),
+            ),
+            ("key", Arc::new(dictionary)),
+            ("sequence", Arc::new(UInt64Array::from(vec![1; 4]))),
+            (
+                "operation",
+                Arc::new(UInt8Array::from(vec![api::v1::OpType::Put as u8; 4])),
+            ),
+        ])
+        .unwrap();
+        let deferred = |key: &[u8], time: Vec<i64>, values: Vec<f64>| {
+            let sequence = Arc::new(DeferredPutSequence::new(128, || {
+                Ok(ScalarBuffer::from(vec![10; 2]))
+            }));
+            let input = RawInput::FloatPut {
+                key: Buffer::from(key.to_vec()),
+                block: FloatPutBlock {
+                    time: SampleTimestamps::Explicit(time.into()),
+                    values: values.into(),
+                    sequence: PutSequence::Deferred(sequence.clone()),
+                },
+            };
+            (input, sequence)
+        };
+        let (other_time, other_time_seq) = deferred(b"a", vec![1, 7], vec![1.0, 7.0]);
+        let (matching_row, matching_seq) = deferred(b"c", vec![3, 5], vec![30.0, 50.0]);
+        let (absent_key, absent_key_seq) = deferred(b"d", vec![3, 7], vec![300.0, 700.0]);
+        // The flat batch begins after the deferred cursors are already live.
+        let inputs: Vec<RawInputStream> =
+            [other_time, matching_row, absent_key, RawInput::Flat(flat)]
+                .into_iter()
+                .map(|page| Box::pin(stream::iter([Ok(page)])) as RawInputStream)
+                .collect();
+        let chunks = merge_raw_float(inputs, 1024, None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert!(other_time_seq.values().is_none());
+        assert!(absent_key_seq.values().is_none());
+        assert!(matching_seq.values().is_some());
+        let chunk = chunks
+            .iter()
+            .find(|chunk| chunk.primary_key.as_slice() == b"c")
+            .unwrap();
+        assert_eq!(chunk.time.as_ref(), &[3, 5, 7]);
+        let Some(DenseSamplesRef::Float(values)) = chunk.fields.get(0).unwrap().dense() else {
+            panic!("expected float samples");
+        };
+        assert_eq!(values.values().as_ref(), &[30.0, 50.0, 7.0]);
     }
 
     #[rstest::rstest]

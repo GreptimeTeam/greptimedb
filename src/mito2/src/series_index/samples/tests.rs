@@ -816,7 +816,7 @@ async fn float_put_matches_generic_float_reads(
     #[case] per_row_sequence: bool,
     #[case] irregular_timestamps: bool,
 ) {
-    use crate::series_index::format::PutSequence;
+    use crate::series_index::format::{PutSequence, SequenceTieRanges};
 
     let store = store();
     let metadata = metadata();
@@ -861,7 +861,7 @@ async fn float_put_matches_generic_float_reads(
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let mut scalar = reader.read_for_merge(request, true).unwrap();
+    let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
     let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
         panic!("expected a float Put block");
     };
@@ -894,8 +894,97 @@ async fn float_put_matches_generic_float_reads(
                     .eq(expected.iter().map(|row| row.3))
             );
         }
+        PutSequence::Deferred(_) => panic!("sequence deferral was disabled"),
     }
     assert!(scalar.try_next().await.unwrap().is_none());
+
+    if per_row_sequence {
+        let last = expected.last().unwrap().2;
+        for (other_start, elided) in [(last, false), (last + 1, true)] {
+            let mut request = request.clone();
+            request.sequence_ties = Some(Arc::new(
+                SequenceTieRanges::try_from_sources([
+                    Some((rows[0].2, rows.last().unwrap().2)),
+                    Some((other_start, other_start)),
+                ])
+                .unwrap(),
+            ));
+            let mut stream = reader.read_for_merge(request, true).unwrap();
+            let Some(MergeSamples::FloatPut { block, .. }) = stream.try_next().await.unwrap()
+            else {
+                panic!("expected a float Put block");
+            };
+            assert_eq!(
+                (0..block.time.len())
+                    .map(|i| block.time.view().timestamp(i))
+                    .collect::<Vec<_>>(),
+                expected.iter().map(|row| row.2).collect::<Vec<_>>()
+            );
+            match block.sequence {
+                PutSequence::Constant(0) => assert!(elided),
+                PutSequence::PerRow(sequence) => {
+                    assert!(!elided);
+                    assert!(
+                        sequence
+                            .iter()
+                            .copied()
+                            .eq(expected.iter().map(|row| row.3))
+                    );
+                }
+                _ => panic!("unexpected sample sequence encoding"),
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::deletes(false, api::v1::OpType::Delete as u8)]
+#[case::repeated_times(true, api::v1::OpType::Put as u8)]
+#[tokio::test]
+async fn fetches_omitted_sequence_when_typed_put_falls_back(
+    #[case] duplicate_timestamps: bool,
+    #[case] operation: u8,
+) {
+    use crate::series_index::format::SequenceTieRanges;
+
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = (0..32)
+        .map(|index| {
+            let timestamp = if duplicate_timestamps {
+                index / 2
+            } else {
+                index
+            };
+            (
+                1,
+                7,
+                timestamp,
+                (32 - index) as u64,
+                operation,
+                Some((index as f64).to_bits()),
+            )
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let last = rows.last().unwrap().2;
+    let mut request = full_request();
+    request.sequence_ties = Some(Arc::new(
+        SequenceTieRanges::try_from_sources([Some((0, last)), Some((last + 1, last + 1))]).unwrap(),
+    ));
+    let mut stream = reader.read_for_merge(request, true).unwrap();
+    let mut output = Vec::new();
+    while let Some(item) = stream.try_next().await.unwrap() {
+        let MergeSamples::Batch(batch) = item else {
+            panic!("the sequence must be present on the Arrow path");
+        };
+        output.push(batch);
+    }
+    assert_eq!(collect_rows(&output), rows);
 }
 
 #[test]
@@ -913,6 +1002,66 @@ fn constant_operation_arrays_share_buffers() {
     assert!(codec::decode_operations(&[1], 6, MAX_ROWS + 1).is_err());
     assert!(codec::decode_operations(&[], 6, 1).is_err());
     assert!(codec::decode_operations(&[0, 2], 7, 2).is_err());
+}
+
+#[tokio::test]
+async fn deferred_float_put_sequences_match_a_clipped_read() {
+    use crate::series_index::format::PutSequence;
+
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = (0..200)
+        .map(|index| {
+            (
+                1,
+                7,
+                i64::from(index),
+                index as u64 + 1,
+                api::v1::OpType::Put as u8,
+                Some(f64::from(index).to_bits()),
+            )
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].columns[1].payload.compression, 1);
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut request = full_request();
+    request.start = Some(41);
+    request.end = Some(87);
+    let eager = reader
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    request.defer_sequences = true;
+    let mut stream = reader.read_for_merge(request, true).unwrap();
+    let Some(MergeSamples::FloatPut { block, .. }) = stream.try_next().await.unwrap() else {
+        panic!("expected a float Put block");
+    };
+    let PutSequence::Deferred(sequence) = block.sequence else {
+        panic!("expected compressed sequences to be deferred");
+    };
+    assert!(sequence.values().is_none());
+    assert!(sequence.resolve().unwrap());
+    assert!(!sequence.resolve().unwrap());
+    assert!(
+        sequence
+            .values()
+            .unwrap()
+            .iter()
+            .copied()
+            .eq(collect_rows(&eager).iter().map(|row| row.3))
+    );
+    assert!(stream.try_next().await.unwrap().is_none());
 }
 
 #[tokio::test]
