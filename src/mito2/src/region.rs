@@ -3595,7 +3595,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let dir = crate::sst::location::narthex_file_dir(
+        let dir = crate::sst::location::narthex_samples_dir(
             &region.access_layer.build_region_dir(region.region_id),
             id,
         );

@@ -43,9 +43,14 @@ pub fn index_dir(region_dir: &str) -> String {
     util::join_dir(region_dir, "index")
 }
 
-/// Directory containing one authoritative narthex artifact.
-pub(crate) fn narthex_file_dir(region_dir: &str, file_id: FileId) -> String {
+/// Directory containing one authoritative Narthex samples artifact.
+pub(crate) fn narthex_samples_dir(region_dir: &str, file_id: FileId) -> String {
     util::join_dir(region_dir, &file_id.to_string())
+}
+
+/// Directory containing one authoritative Narthex series index.
+pub(crate) fn narthex_series_index_dir(region_dir: &str, file_id: FileId) -> String {
+    util::join_dir(&index_dir(region_dir), &file_id.to_string())
 }
 
 /// Object-store path of a part in a Narthex file directory.
@@ -207,11 +212,11 @@ mod tests {
     #[test]
     fn test_narthex_locations() {
         let id = FileId::random();
-        let dir = narthex_file_dir("table/region/", id);
+        let dir = narthex_samples_dir("table/region/", id);
         assert_eq!(dir, format!("table/region/{id}/"));
         {
             assert!(is_narthex_file_dir(&dir));
-            for name in ["part-0.samples", "part-0.series"] {
+            for name in ["part-0.samples"] {
                 let path = format!("{dir}{name}");
                 assert_eq!(parse_narthex_file_id(&path), Some(id));
             }

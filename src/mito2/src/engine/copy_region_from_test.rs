@@ -869,7 +869,7 @@ async fn test_narthex_copy_and_remap(
             );
         }
         for file in before.all_files() {
-            let dir = crate::sst::location::narthex_file_dir(&to, file.file_id);
+            let dir = file.narthex_dir(&to).unwrap();
             assert!(
                 !store.exists(&dir).await.unwrap(),
                 "partial copy leaked {dir}"
@@ -951,7 +951,7 @@ async fn test_narthex_copy_and_remap(
     let physical_owner = if remap { source } else { target };
     for meta in after.all_files() {
         assert_eq!(meta.region_id, physical_owner);
-        let prefix = crate::sst::location::narthex_file_dir(
+        let prefix = crate::sst::location::narthex_samples_dir(
             &destination.access_layer.build_region_dir(physical_owner),
             meta.file_id,
         );

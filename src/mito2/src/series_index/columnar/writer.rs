@@ -82,7 +82,7 @@ impl ColumnarWriter {
         region_dir: &str,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
-        let prefix = crate::sst::location::narthex_file_dir(region_dir, file.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(region_dir, file.file_id);
         require(
             prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
             "invalid narthex series prefix",

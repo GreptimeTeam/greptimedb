@@ -292,7 +292,7 @@ async fn build(
     batches: &[RecordBatch],
 ) -> FileHandle {
     let file_id = FileId::random();
-    let prefix = location::narthex_file_dir(REGION_DIR, file_id);
+    let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
     let mut writer = format
         .writer(meta.clone(), store.clone(), &prefix, file_id, file_id)
         .unwrap();
@@ -316,7 +316,7 @@ async fn upload_memory_part(
     region_id: RegionId,
     part: &super::bulk::NarthexBulkPart,
 ) -> FileHandle {
-    let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
+    let prefix = location::narthex_samples_dir(REGION_DIR, part.file_id());
     part.upload(store, &prefix, region_id, None).await.unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
@@ -451,7 +451,7 @@ async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
     let source = sample_part_path(&handle, 0);
     let other_dir = "other-region/";
     let target = location::narthex_part_path(
-        &location::narthex_file_dir(other_dir, handle.meta_ref().file_id),
+        &location::narthex_samples_dir(other_dir, handle.meta_ref().file_id),
         0,
         "samples",
     );
@@ -500,12 +500,12 @@ async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
 }
 
 fn sample_part_path(handle: &FileHandle, part: u32) -> String {
-    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    let prefix = location::narthex_samples_dir(REGION_DIR, handle.meta_ref().file_id);
     location::narthex_part_path(&prefix, part as usize, "samples")
 }
 
 async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
-    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    let prefix = location::narthex_samples_dir(REGION_DIR, handle.meta_ref().file_id);
     let mut result: Option<Manifest> = None;
     for (index, part) in sample_parts(handle).iter().enumerate() {
         let path = location::narthex_part_path(&prefix, index, "samples");
@@ -3154,7 +3154,7 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
             ..Default::default()
         };
         let file_id = FileId::random();
-        let prefix = location::narthex_file_dir(REGION_DIR, file_id);
+        let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
         let mut writer = writer::SamplesWriter::new(
             format.clone(),
             m.clone(),
