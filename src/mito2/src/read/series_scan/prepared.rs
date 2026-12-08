@@ -947,7 +947,7 @@ impl ColumnarPreparedSource {
                                     format::PutSequence::Constant(_) => 0,
                                     format::PutSequence::PerRow(values) => values.inner().capacity(),
                                 };
-                                let bytes = block.time.inner().capacity()
+                                let bytes = block.time.buffer_capacity()
                                     .saturating_add(block.values.inner().capacity())
                                     .saturating_add(sequence_bytes);
                                 reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
