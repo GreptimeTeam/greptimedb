@@ -42,14 +42,14 @@ ORDER BY target_type, target_json;
 +------------+-------------+------------------------------------------------------+----------------+
 | index_type | target_type | target_json                                          | has_index_data |
 +------------+-------------+------------------------------------------------------+----------------+
-| inverted   | column      | {"column":2}                                         | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["absent"]}}         | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["bytes"]}}          | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["duration"]}}       | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["service","name"]}} | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["service.name"]}}   | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["status"]}}         | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["success"]}}        | true           |
+| inverted   | column      | {"column":3}                                         | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["absent"]}}         | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["bytes"]}}          | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["duration"]}}       | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["service","name"]}} | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["service.name"]}}   | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["status"]}}         | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["success"]}}        | true           |
 +------------+-------------+------------------------------------------------------+----------------+
 
 -- Each flushed SST gets its own set of indexes.
@@ -95,14 +95,14 @@ ORDER BY target_type, target_json;
 +------------+-------------+------------------------------------------------------+----------------+
 | index_type | target_type | target_json                                          | has_index_data |
 +------------+-------------+------------------------------------------------------+----------------+
-| inverted   | column      | {"column":2}                                         | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["absent"]}}         | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["bytes"]}}          | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["duration"]}}       | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["service","name"]}} | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["service.name"]}}   | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["status"]}}         | true           |
-| inverted   | json_path   | {"json_path":{"column":1,"path":["success"]}}        | true           |
+| inverted   | column      | {"column":3}                                         | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["absent"]}}         | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["bytes"]}}          | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["duration"]}}       | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["service","name"]}} | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["service.name"]}}   | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["status"]}}         | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["success"]}}        | true           |
 +------------+-------------+------------------------------------------------------+----------------+
 
 SELECT COUNT(*) FROM json2_index_write;
@@ -144,7 +144,7 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables WHERE table_nam
 +------------+-------------+---------------------------------------------+----------------+
 | index_type | target_type | target_json                                 | has_index_file |
 +------------+-------------+---------------------------------------------+----------------+
-| inverted   | json_path   | {"json_path":{"column":1,"path":["value"]}} | true           |
+| inverted   | json_path   | {"json_path":{"column":2,"path":["value"]}} | true           |
 +------------+-------------+---------------------------------------------+----------------+
 
 DROP TABLE json2_index_only;
