@@ -372,6 +372,8 @@ mod tests {
             step: None,
             candidate_session_sql: Vec::new(),
             base_session_sql: Vec::new(),
+            candidate_require_plan_contains: Vec::new(),
+            base_require_plan_contains: Vec::new(),
             require_region_statistics: false,
             warmup: 0,
             iterations: 1,
