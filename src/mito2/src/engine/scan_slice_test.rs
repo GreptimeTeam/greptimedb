@@ -46,9 +46,9 @@ pub(crate) fn shard_identity(lo: &str, hi: &str) -> String {
     shard(lo, hi).as_json_str().unwrap()
 }
 
-/// The cursor of the shard `tag_0 in [lo, hi)` consumed up to `seq`.
-pub(crate) fn shard_cursor(lo: &str, hi: &str, seq: u64) -> CursorShard {
-    CursorShard::new(Some(shard_identity(lo, hi)), seq)
+/// The cursor of the shard `tag_0 in [lo, hi)` of `creator`'s numbers, consumed up to `seq`.
+pub(crate) fn shard_cursor(creator: RegionId, lo: &str, hi: &str, seq: u64) -> CursorShard {
+    CursorShard::new(creator.as_u64(), Some(shard_identity(lo, hi)), seq)
 }
 
 /// A physical-sequence read of `region` filtered by the shards of `creator`'s domain, bounded by
@@ -238,7 +238,10 @@ async fn test_shard_scan_splits_own_file_rows_by_their_expression() {
         region,
         shard_scan(
             region,
-            vec![shard_cursor("0", "5", 5), shard_cursor("5", "9", 2)],
+            vec![
+                shard_cursor(region, "0", "5", 5),
+                shard_cursor(region, "5", "9", 2),
+            ],
             1,
             20,
         ),
@@ -298,7 +301,10 @@ async fn test_shard_scan_reads_the_shard_column_without_projecting_it() {
 
     let mut request = shard_scan(
         region,
-        vec![shard_cursor("0", "5", 5), shard_cursor("5", "9", 2)],
+        vec![
+            shard_cursor(region, "0", "5", 5),
+            shard_cursor(region, "5", "9", 2),
+        ],
         1,
         20,
     );
@@ -320,10 +326,11 @@ async fn test_shard_scan_keeps_a_row_owed_by_any_selecting_shard() {
     let mut env = TestEnv::with_prefix("test_shard_scan_any_selecting_shard").await;
     let engine = env.create_engine(MitoConfig::default()).await;
 
+    let region = RegionId::new(1, 1);
     let shards = || {
         vec![
-            shard_cursor("0", "9", 0).with_until(3),
-            shard_cursor("0", "9", 4).with_until(8),
+            shard_cursor(region, "0", "9", 0).with_until(3),
+            shard_cursor(region, "0", "9", 4).with_until(8),
         ]
     };
     let expected = vec![
@@ -336,7 +343,6 @@ async fn test_shard_scan_keeps_a_row_owed_by_any_selecting_shard() {
         (7000, 8),
     ];
 
-    let region = RegionId::new(1, 1);
     let schema = create_region_in_domain(&engine, region, &shard("0", "9")).await;
     test_util::put_rows(
         &engine,
@@ -371,10 +377,11 @@ async fn test_shard_scan_keeps_a_row_matching_two_overlapping_expressions() {
     let mut env = TestEnv::with_prefix("test_shard_scan_overlapping_expressions").await;
     let engine = env.create_engine(MitoConfig::default()).await;
 
+    let region = RegionId::new(1, 1);
     let shards = || {
         vec![
-            shard_cursor("0", "8", 1).with_until(3),
-            shard_cursor("5", "9", 0).with_until(4),
+            shard_cursor(region, "0", "8", 1).with_until(3),
+            shard_cursor(region, "5", "9", 0).with_until(4),
         ]
     };
     let all_rows = vec![
@@ -389,7 +396,6 @@ async fn test_shard_scan_keeps_a_row_matching_two_overlapping_expressions() {
     ];
     let expected = vec![(0, 1), (1000, 2), (2000, 3), (3000, 4)];
 
-    let region = RegionId::new(1, 1);
     let schema = create_region_in_domain(&engine, region, &shard("0", "9")).await;
     test_util::put_rows(
         &engine,
@@ -409,7 +415,10 @@ async fn test_shard_scan_keeps_a_row_matching_two_overlapping_expressions() {
         region,
         shard_scan(
             region,
-            vec![shard_cursor("0", "8", 0), shard_cursor("5", "9", 0)],
+            vec![
+                shard_cursor(region, "0", "8", 0),
+                shard_cursor(region, "5", "9", 0),
+            ],
             0,
             20,
         ),

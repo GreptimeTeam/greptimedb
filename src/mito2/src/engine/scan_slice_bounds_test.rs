@@ -60,7 +60,7 @@ async fn test_shard_scan_drops_rows_above_the_shard_upper_bound() {
         region,
         shard_scan(
             region,
-            vec![CursorShard::whole_domain(1).with_until(3)],
+            vec![CursorShard::whole_domain(region.as_u64(), 1).with_until(3)],
             0,
             20,
         ),
@@ -88,7 +88,12 @@ async fn test_shard_scan_reads_above_the_cursor_without_an_upper_bound() {
     let rows = scan_row_sequences(
         &engine,
         region,
-        shard_scan(region, vec![CursorShard::whole_domain(1)], 0, 20),
+        shard_scan(
+            region,
+            vec![CursorShard::whole_domain(region.as_u64(), 1)],
+            0,
+            20,
+        ),
     )
     .await;
     assert_eq!(
@@ -118,8 +123,8 @@ async fn test_shard_scan_bounds_each_shard_by_its_own_upper_bound() {
         shard_scan(
             region,
             vec![
-                shard_cursor("0", "5", 2).with_until(3),
-                shard_cursor("5", "9", 2).with_until(9),
+                shard_cursor(region, "0", "5", 2).with_until(3),
+                shard_cursor(region, "5", "9", 2).with_until(9),
             ],
             1,
             20,
@@ -154,7 +159,7 @@ async fn test_shard_scan_whole_domain_shard_bounds_the_file() {
         region,
         shard_scan(
             region,
-            vec![CursorShard::whole_domain(1).with_until(3)],
+            vec![CursorShard::whole_domain(region.as_u64(), 1).with_until(3)],
             0,
             10,
         ),
@@ -185,7 +190,7 @@ async fn test_shard_scan_caps_own_upper_bound_by_the_snapshot() {
         region,
         shard_scan(
             region,
-            vec![CursorShard::whole_domain(1).with_until(6)],
+            vec![CursorShard::whole_domain(region.as_u64(), 1).with_until(6)],
             0,
             4,
         ),
@@ -214,7 +219,7 @@ async fn test_shard_scan_rejects_a_request_floor_above_a_shard_floor() {
     let err = scan_error(
         &engine,
         region,
-        shard_scan(region, vec![shard_cursor("0", "5", 2)], 5, 10),
+        shard_scan(region, vec![shard_cursor(region, "0", "5", 2)], 5, 10),
     )
     .await;
     assert!(
@@ -239,7 +244,7 @@ async fn test_shard_scan_rejects_an_inverted_shard_bound() {
         region,
         shard_scan(
             region,
-            vec![CursorShard::whole_domain(3).with_until(2)],
+            vec![CursorShard::whole_domain(region.as_u64(), 3).with_until(2)],
             0,
             10,
         ),
@@ -264,8 +269,8 @@ async fn scan_whole_domain_with_a_partial_shard(
         shard_scan(
             region,
             vec![
-                shard_cursor("0", "5", 5),
-                CursorShard::whole_domain(1).with_until(3),
+                shard_cursor(region, "0", "5", 5),
+                CursorShard::whole_domain(region.as_u64(), 1).with_until(3),
             ],
             0,
             10,
@@ -278,8 +283,8 @@ async fn scan_whole_domain_with_a_partial_shard(
         shard_scan(
             region,
             vec![
-                shard_cursor("0", "5", 2),
-                CursorShard::whole_domain(1).with_until(3),
+                shard_cursor(region, "0", "5", 2),
+                CursorShard::whole_domain(region.as_u64(), 1).with_until(3),
             ],
             0,
             10,

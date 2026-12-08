@@ -230,8 +230,11 @@ async fn reported_range(
 
 /// Two cursors, 0 and 1, on the same stated domain: the row each shard owes still comes from its
 /// own lower bound.
-fn cursor_shards(lo: &str, hi: &str) -> Vec<CursorShard> {
-    vec![shard_cursor(lo, hi, 0), shard_cursor(lo, hi, 1)]
+fn cursor_shards(creator: RegionId, lo: &str, hi: &str) -> Vec<CursorShard> {
+    vec![
+        shard_cursor(creator, lo, hi, 0),
+        shard_cursor(creator, lo, hi, 1),
+    ]
 }
 
 /// Creates the target region of a repartition in `partition_expr`, returning its schema.
@@ -334,7 +337,10 @@ async fn test_shard_scan_fails_when_no_shard_selects_a_row() {
         region,
         shard_scan(
             region,
-            vec![shard_cursor("0", "5", 5), shard_cursor("5", "9", 2)],
+            vec![
+                shard_cursor(region, "0", "5", 5),
+                shard_cursor(region, "5", "9", 2),
+            ],
             1,
             20,
         ),
@@ -344,7 +350,10 @@ async fn test_shard_scan_fails_when_no_shard_selects_a_row() {
         panic!("shards that leave the region's whole domain uncovered must fail the read: {err}");
     };
     assert_eq!(
-        BTreeMap::from([(region.as_u64(), vec![CursorShard::whole_domain(0)])]),
+        BTreeMap::from([(
+            region.as_u64(),
+            vec![CursorShard::whole_domain(region.as_u64(), 0)]
+        )]),
         *discovered,
         "the refusal states the whole domain an unpartitioned region reads"
     );
@@ -366,10 +375,15 @@ async fn test_shard_scan_fails_for_adopted_rows_without_a_creator_cursor() {
 
     // The only cursor this read states belongs to the holder, which allocated none of the file's
     // numbers.
-    let mut request = shard_scan(target, vec![CursorShard::whole_domain(0)], 0, 10);
+    let mut request = shard_scan(
+        target,
+        vec![CursorShard::whole_domain(target.as_u64(), 0)],
+        0,
+        10,
+    );
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([(
         target.as_u64(),
-        vec![CursorShard::whole_domain(0)],
+        vec![CursorShard::whole_domain(target.as_u64(), 0)],
     )])));
     let err = scan_open_error(&engine, target, request).await;
     assert!(
@@ -382,8 +396,14 @@ async fn test_shard_scan_fails_for_adopted_rows_without_a_creator_cursor() {
     };
     assert_eq!(
         BTreeMap::from([
-            (target.as_u64(), vec![CursorShard::whole_domain(0)]),
-            (source.as_u64(), vec![CursorShard::whole_domain(0)]),
+            (
+                target.as_u64(),
+                vec![CursorShard::whole_domain(target.as_u64(), 0)]
+            ),
+            (
+                source.as_u64(),
+                vec![CursorShard::whole_domain(source.as_u64(), 0)]
+            ),
         ]),
         *discovered,
         "the refusal states the creator whose data the holder inherited, and the holder itself"
@@ -410,9 +430,14 @@ async fn test_shard_scan_reads_the_creator_numbers_not_the_barrier() {
         &engine,
         target,
         with_own_shard(
-            shard_scan(source, vec![CursorShard::whole_domain(0)], 0, 10),
+            shard_scan(
+                source,
+                vec![CursorShard::whole_domain(source.as_u64(), 0)],
+                0,
+                10,
+            ),
             target,
-            vec![CursorShard::whole_domain(0)],
+            vec![CursorShard::whole_domain(target.as_u64(), 0)],
         ),
     )
     .await;
@@ -427,9 +452,14 @@ async fn test_shard_scan_reads_the_creator_numbers_not_the_barrier() {
         &engine,
         target,
         with_own_shard(
-            shard_scan(source, vec![CursorShard::whole_domain(2)], 0, 10),
+            shard_scan(
+                source,
+                vec![CursorShard::whole_domain(source.as_u64(), 2)],
+                0,
+                10,
+            ),
             target,
-            vec![CursorShard::whole_domain(0)],
+            vec![CursorShard::whole_domain(target.as_u64(), 0)],
         ),
     )
     .await;
@@ -477,8 +507,12 @@ async fn test_shard_scan_fails_on_an_unreadable_shard_expression() {
         creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
             region.as_u64(),
             vec![
-                CursorShard::new(Some("not-a-partition-expression".to_string()), 5),
-                CursorShard::new(Some("neither-is-this".to_string()), 5),
+                CursorShard::new(
+                    region.as_u64(),
+                    Some("not-a-partition-expression".to_string()),
+                    5,
+                ),
+                CursorShard::new(region.as_u64(), Some("neither-is-this".to_string()), 5),
             ],
         )]))),
         ..Default::default()
@@ -513,12 +547,12 @@ async fn test_shard_scan_does_not_cap_adopted_rows_by_the_holder_snapshot() {
         with_own_shard(
             shard_scan(
                 source,
-                vec![CursorShard::whole_domain(1).with_until(6)],
+                vec![CursorShard::whole_domain(source.as_u64(), 1).with_until(6)],
                 0,
                 4,
             ),
             target,
-            vec![CursorShard::whole_domain(0)],
+            vec![CursorShard::whole_domain(target.as_u64(), 0)],
         ),
     )
     .await;
@@ -551,7 +585,7 @@ async fn test_shard_scan_refuses_an_adopted_file_without_original_numbers() {
         creator_cursor_shards: Some(Arc::new(BTreeMap::new())),
         ..shard_scan(
             source,
-            vec![CursorShard::whole_domain(0).with_until(2)],
+            vec![CursorShard::whole_domain(source.as_u64(), 0).with_until(2)],
             0,
             2,
         )
@@ -565,8 +599,14 @@ async fn test_shard_scan_refuses_an_adopted_file_without_original_numbers() {
     };
     assert_eq!(
         BTreeMap::from([
-            (target.as_u64(), vec![CursorShard::whole_domain(0)]),
-            (source.as_u64(), vec![CursorShard::whole_domain(0)]),
+            (
+                target.as_u64(),
+                vec![CursorShard::whole_domain(target.as_u64(), 0)]
+            ),
+            (
+                source.as_u64(),
+                vec![CursorShard::whole_domain(source.as_u64(), 0)]
+            ),
         ]),
         *discovered,
         "the refusal states the holder's own whole domain and the adopted creator's"
@@ -579,12 +619,12 @@ async fn test_shard_scan_refuses_an_adopted_file_without_original_numbers() {
         with_own_shard(
             shard_scan(
                 source,
-                vec![CursorShard::whole_domain(0).with_until(2)],
+                vec![CursorShard::whole_domain(source.as_u64(), 0).with_until(2)],
                 0,
                 2,
             ),
             target,
-            vec![CursorShard::whole_domain(0)],
+            vec![CursorShard::whole_domain(target.as_u64(), 0)],
         ),
     )
     .await;
@@ -664,7 +704,12 @@ async fn test_shard_scan_refuses_a_local_file_without_original_numbers() {
     let err = scan_error(
         &engine,
         region,
-        shard_scan(region, vec![CursorShard::whole_domain(3)], 3, 20),
+        shard_scan(
+            region,
+            vec![CursorShard::whole_domain(region.as_u64(), 3)],
+            3,
+            20,
+        ),
     )
     .await;
     assert!(
@@ -706,7 +751,10 @@ async fn test_shard_scan_refuses_an_unattributed_row_inside_the_union_of_the_ran
         region,
         shard_scan(
             region,
-            vec![shard_cursor("0", "5", 5), shard_cursor("5", "9", 0)],
+            vec![
+                shard_cursor(region, "0", "5", 5),
+                shard_cursor(region, "5", "9", 0),
+            ],
             0,
             20,
         ),
@@ -751,13 +799,13 @@ async fn test_shard_scan_exempts_the_rows_the_region_filter_excludes() {
         &engine,
         target,
         source,
-        shard_scan(source, cursor_shards("0", "5"), 0, 10),
+        shard_scan(source, cursor_shards(source, "0", "5"), 0, 10),
     )
     .await;
     let shards = |domain: String| {
         vec![
-            CursorShard::new(Some(domain.clone()), 0),
-            CursorShard::new(Some(domain), 1),
+            CursorShard::new(source.as_u64(), Some(domain.clone()), 0),
+            CursorShard::new(source.as_u64(), Some(domain), 1),
         ]
     };
     let rows = scan_row_sequences(
@@ -766,7 +814,7 @@ async fn test_shard_scan_exempts_the_rows_the_region_filter_excludes() {
         with_own_shard(
             shard_scan(source, shards(target_range.clone()), 0, 10),
             target,
-            vec![shard_cursor("0", "5", 0)],
+            vec![shard_cursor(target, "0", "5", 0)],
         ),
     )
     .await;
@@ -783,7 +831,7 @@ async fn test_shard_scan_exempts_the_rows_the_region_filter_excludes() {
         &engine,
         sibling,
         source,
-        shard_scan(source, cursor_shards("0", "6"), 0, 10),
+        shard_scan(source, cursor_shards(source, "0", "6"), 0, 10),
     )
     .await;
     let err = scan_error(
@@ -792,7 +840,7 @@ async fn test_shard_scan_exempts_the_rows_the_region_filter_excludes() {
         with_own_shard(
             shard_scan(source, shards(sibling_range), 0, 10),
             sibling,
-            vec![shard_cursor("0", "9", 0)],
+            vec![shard_cursor(sibling, "0", "9", 0)],
         ),
     )
     .await;
@@ -824,16 +872,21 @@ async fn test_shard_scan_keeps_the_region_filter_for_an_identity_without_an_expr
         &engine,
         target,
         source,
-        shard_scan(source, vec![shard_cursor("0", "5", 0)], 0, 10),
+        shard_scan(source, vec![shard_cursor(source, "0", "5", 0)], 0, 10),
     )
     .await;
     let rows = scan_row_sequences(
         &engine,
         target,
         with_own_shard(
-            shard_scan(source, vec![CursorShard::new(Some(held_range), 0)], 0, 10),
+            shard_scan(
+                source,
+                vec![CursorShard::new(source.as_u64(), Some(held_range), 0)],
+                0,
+                10,
+            ),
             target,
-            vec![shard_cursor("0", "5", 0)],
+            vec![shard_cursor(target, "0", "5", 0)],
         ),
     )
     .await;
@@ -842,8 +895,8 @@ async fn test_shard_scan_keeps_the_region_filter_for_an_identity_without_an_expr
     // The same cursor stating no expression at all, which selects the creator's whole domain and
     // so claims rows this holder never delivers.
     for identity in [
-        CursorShard::whole_domain(0),
-        CursorShard::new(Some(String::new()), 0),
+        CursorShard::whole_domain(source.as_u64(), 0),
+        CursorShard::new(source.as_u64(), Some(String::new()), 0),
     ] {
         let err = scan_error(
             &engine,
@@ -851,7 +904,7 @@ async fn test_shard_scan_keeps_the_region_filter_for_an_identity_without_an_expr
             with_own_shard(
                 shard_scan(source, vec![identity], 0, 10),
                 target,
-                vec![shard_cursor("0", "5", 0)],
+                vec![shard_cursor(target, "0", "5", 0)],
             ),
         )
         .await;
@@ -892,7 +945,10 @@ async fn test_shard_scan_refuses_a_shard_map_without_a_shard() {
         panic!("an empty creator group states no shard, so the read must refuse: {err}");
     };
     assert_eq!(
-        BTreeMap::from([(region.as_u64(), vec![CursorShard::whole_domain(0)])]),
+        BTreeMap::from([(
+            region.as_u64(),
+            vec![CursorShard::whole_domain(region.as_u64(), 0)]
+        )]),
         *discovered,
         "the refusal states the whole domain an unpartitioned region reads"
     );
@@ -978,7 +1034,7 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let err = scan_open_error(
         &engine,
         left,
-        shard_scan(source, vec![shard_cursor("0", "5", 0)], 0, 10),
+        shard_scan(source, vec![shard_cursor(source, "0", "5", 0)], 0, 10),
     )
     .await;
     let Error::ShardLayoutMismatch { discovered, .. } = err else {
@@ -994,11 +1050,19 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
         BTreeMap::from([
             (
                 left.as_u64(),
-                vec![CursorShard::new(Some(shard_identity("0", "5")), 0)]
+                vec![CursorShard::new(
+                    left.as_u64(),
+                    Some(shard_identity("0", "5")),
+                    0
+                )]
             ),
             (
                 source.as_u64(),
-                vec![CursorShard::new(Some(left_range_identity.clone()), 0)]
+                vec![CursorShard::new(
+                    source.as_u64(),
+                    Some(left_range_identity.clone()),
+                    0
+                )]
             ),
         ]),
         *discovered,
@@ -1015,7 +1079,12 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let err = scan_open_error(
         &engine,
         right,
-        shard_scan(right, vec![CursorShard::whole_domain(0)], 0, 10),
+        shard_scan(
+            right,
+            vec![CursorShard::whole_domain(right.as_u64(), 0)],
+            0,
+            10,
+        ),
     )
     .await;
     let Error::ShardLayoutMismatch { discovered, .. } = err else {
@@ -1027,11 +1096,19 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
         BTreeMap::from([
             (
                 right.as_u64(),
-                vec![CursorShard::new(Some(shard_identity("5", "9")), 0)]
+                vec![CursorShard::new(
+                    right.as_u64(),
+                    Some(shard_identity("5", "9")),
+                    0
+                )]
             ),
             (
                 source.as_u64(),
-                vec![CursorShard::new(Some(right_range_identity.clone()), 0)]
+                vec![CursorShard::new(
+                    source.as_u64(),
+                    Some(right_range_identity.clone()),
+                    0
+                )]
             ),
         ]),
         *discovered,
@@ -1053,12 +1130,12 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
         with_own_shard(
             shard_scan(
                 source,
-                vec![CursorShard::new(Some(left_reported), 0)],
+                vec![CursorShard::new(source.as_u64(), Some(left_reported), 0)],
                 0,
                 10,
             ),
             left,
-            vec![shard_cursor("0", "5", 0)],
+            vec![shard_cursor(left, "0", "5", 0)],
         ),
     )
     .await;
@@ -1073,12 +1150,12 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
         with_own_shard(
             shard_scan(
                 source,
-                vec![CursorShard::new(Some(right_reported), 0)],
+                vec![CursorShard::new(source.as_u64(), Some(right_reported), 0)],
                 0,
                 10,
             ),
             right,
-            vec![shard_cursor("5", "9", 0)],
+            vec![shard_cursor(right, "5", "9", 0)],
         ),
     )
     .await;
@@ -1117,7 +1194,7 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
     let err = scan_open_error(
         &engine,
         holder,
-        shard_scan(source, vec![shard_cursor("0", "5", 0)], 0, 10),
+        shard_scan(source, vec![shard_cursor(source, "0", "5", 0)], 0, 10),
     )
     .await;
     let Error::ShardLayoutMismatch { discovered, .. } = err else {
@@ -1125,8 +1202,14 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
     };
     assert_eq!(
         BTreeMap::from([
-            (holder.as_u64(), vec![CursorShard::whole_domain(0)]),
-            (source.as_u64(), vec![CursorShard::new(Some(domain), 0)]),
+            (
+                holder.as_u64(),
+                vec![CursorShard::whole_domain(holder.as_u64(), 0)]
+            ),
+            (
+                source.as_u64(),
+                vec![CursorShard::new(source.as_u64(), Some(domain), 0)]
+            ),
         ]),
         *discovered,
         "the refusal states the layout the holder holds, not the one it was dispatched"
@@ -1138,9 +1221,9 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
         &engine,
         holder,
         with_own_shard(
-            shard_scan(source, vec![shard_cursor("0", "9", 2)], 0, 10),
+            shard_scan(source, vec![shard_cursor(source, "0", "9", 2)], 0, 10),
             holder,
-            vec![CursorShard::whole_domain(0)],
+            vec![CursorShard::whole_domain(holder.as_u64(), 0)],
         ),
     )
     .await;
@@ -1177,7 +1260,7 @@ async fn test_shard_scan_refuses_a_dispatch_of_the_previous_routing() {
     let err = scan_open_error(
         &engine,
         region,
-        shard_scan(region, vec![shard_cursor("0", "9", 0)], 0, 10),
+        shard_scan(region, vec![shard_cursor(region, "0", "9", 0)], 0, 10),
     )
     .await;
     let Error::ShardLayoutMismatch { discovered, .. } = err else {
@@ -1186,7 +1269,11 @@ async fn test_shard_scan_refuses_a_dispatch_of_the_previous_routing() {
     assert_eq!(
         BTreeMap::from([(
             region.as_u64(),
-            vec![CursorShard::new(Some(shard_identity("0", "5")), 0)]
+            vec![CursorShard::new(
+                region.as_u64(),
+                Some(shard_identity("0", "5")),
+                0
+            )]
         )]),
         *discovered,
         "the layout states the domain the region writes in, never the one the dispatch names"
@@ -1231,9 +1318,12 @@ async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
         BTreeMap::from([
             (
                 source.as_u64(),
-                vec![CursorShard::new(Some(domain.clone()), 0)]
+                vec![CursorShard::new(source.as_u64(), Some(domain.clone()), 0)]
             ),
-            (holder.as_u64(), vec![CursorShard::new(Some(domain), 0)]),
+            (
+                holder.as_u64(),
+                vec![CursorShard::new(holder.as_u64(), Some(domain), 0)]
+            ),
         ]),
         *discovered,
         "the refusal states the inherited domain and the holder's own one"
@@ -1243,8 +1333,8 @@ async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
     // the creator's cursor stays consumed, and the holder's own rows start from its own cursor.
     let mut request = shard_scan(holder, Vec::new(), 0, 1000);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
-        (source.as_u64(), vec![shard_cursor("0", "9", 1)]),
-        (holder.as_u64(), vec![shard_cursor("0", "9", 0)]),
+        (source.as_u64(), vec![shard_cursor(source, "0", "9", 1)]),
+        (holder.as_u64(), vec![shard_cursor(holder, "0", "9", 0)]),
     ])));
     let rows = scan_row_sequences(&engine, holder, request).await;
     assert_eq!(
@@ -1275,7 +1365,7 @@ async fn test_shard_scan_refuses_a_read_out_creator_whose_file_is_gone() {
         holder,
         shard_scan(
             source,
-            vec![CursorShard::whole_domain(3).with_until(3)],
+            vec![CursorShard::whole_domain(source.as_u64(), 3).with_until(3)],
             0,
             10,
         ),
@@ -1285,7 +1375,10 @@ async fn test_shard_scan_refuses_a_read_out_creator_whose_file_is_gone() {
         panic!("a creator this region no longer holds must be refused, not skipped: {err}");
     };
     assert_eq!(
-        BTreeMap::from([(holder.as_u64(), vec![CursorShard::whole_domain(0)])]),
+        BTreeMap::from([(
+            holder.as_u64(),
+            vec![CursorShard::whole_domain(holder.as_u64(), 0)]
+        )]),
         *discovered,
         "only the creator whose file is gone leaves the layout; the holder's own domain stays"
     );
@@ -1320,7 +1413,7 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     let err = scan_error(
         &engine,
         merged,
-        shard_scan(first, vec![shard_cursor("0", "5", 0)], 0, 20),
+        shard_scan(first, vec![shard_cursor(first, "0", "5", 0)], 0, 20),
     )
     .await;
     let Error::ShardLayoutMismatch { discovered, .. } = err else {
@@ -1328,14 +1421,25 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     };
     assert_eq!(
         BTreeMap::from([
-            (merged.as_u64(), vec![CursorShard::whole_domain(0)]),
+            (
+                merged.as_u64(),
+                vec![CursorShard::whole_domain(merged.as_u64(), 0)]
+            ),
             (
                 first.as_u64(),
-                vec![CursorShard::new(Some(first_domain.clone()), 0)]
+                vec![CursorShard::new(
+                    first.as_u64(),
+                    Some(first_domain.clone()),
+                    0
+                )]
             ),
             (
                 second.as_u64(),
-                vec![CursorShard::new(Some(second_domain.clone()), 0)]
+                vec![CursorShard::new(
+                    second.as_u64(),
+                    Some(second_domain.clone()),
+                    0
+                )]
             ),
         ]),
         *discovered,
@@ -1343,11 +1447,14 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     );
 
     // Corrected, the holder reads the rows of both creators.
-    let mut request = shard_scan(first, vec![shard_cursor("0", "5", 0)], 0, 20);
+    let mut request = shard_scan(first, vec![shard_cursor(first, "0", "5", 0)], 0, 20);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
-        (merged.as_u64(), vec![CursorShard::whole_domain(0)]),
-        (first.as_u64(), vec![shard_cursor("0", "5", 0)]),
-        (second.as_u64(), vec![shard_cursor("5", "9", 0)]),
+        (
+            merged.as_u64(),
+            vec![CursorShard::whole_domain(merged.as_u64(), 0)],
+        ),
+        (first.as_u64(), vec![shard_cursor(first, "0", "5", 0)]),
+        (second.as_u64(), vec![shard_cursor(second, "5", "9", 0)]),
     ])));
     let rows = scan_row_sequences(&engine, merged, request).await;
     assert_eq!(
@@ -1384,7 +1491,7 @@ async fn test_shard_scan_refuses_the_regions_own_rows_without_a_cursor() {
         region,
         shard_scan(
             RegionId::new(1, 2),
-            vec![CursorShard::whole_domain(0)],
+            vec![CursorShard::whole_domain(RegionId::new(1, 2).as_u64(), 0)],
             0,
             20,
         ),
@@ -1418,12 +1525,12 @@ async fn test_shard_scan_ignores_a_creator_whose_shards_are_read_out() {
     let request = with_own_shard(
         shard_scan(
             source,
-            vec![CursorShard::whole_domain(3).with_until(3)],
+            vec![CursorShard::whole_domain(source.as_u64(), 3).with_until(3)],
             0,
             10,
         ),
         target,
-        vec![CursorShard::whole_domain(0)],
+        vec![CursorShard::whole_domain(target.as_u64(), 0)],
     );
     let rows = scan_row_sequences(&engine, target, request).await;
     assert!(

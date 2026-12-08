@@ -3051,8 +3051,18 @@ mod tests {
         let expected = Arc::new(expected);
 
         for (cursors, expected_rows) in [
-            (vec![CursorShard::whole_domain(0)], 5),
-            (vec![CursorShard::new(Some(String::new()), 0)], 5),
+            (
+                vec![CursorShard::whole_domain(source.region_id.as_u64(), 0)],
+                5,
+            ),
+            (
+                vec![CursorShard::new(
+                    source.region_id.as_u64(),
+                    Some(String::new()),
+                    0,
+                )],
+                5,
+            ),
         ] {
             // No predicate: the region filter of the reader is the only statement about the
             // file's value domains.

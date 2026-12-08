@@ -46,9 +46,9 @@ pub enum TimeSeriesDistribution {
     PerSeries,
 }
 
-/// One slice of a sequence-domain cursor: the partition expression selecting a region's value
-/// domain, the last sequence consumed inside it, and — when the producer can state it — the
-/// last sequence the slice's delta covers.
+/// One slice of a sequence-domain cursor: the region that allocated the numbers it bounds, the
+/// partition expression selecting a region's value domain, the last sequence consumed inside it,
+/// and — when the producer can state it — the last sequence the slice's delta covers.
 ///
 /// The pair bounds the rows one read owes on the slice: `seq < number <= until`. The upper end
 /// matters because a row's number belongs to the domain of the region that allocated it, and a
@@ -57,6 +57,10 @@ pub enum TimeSeriesDistribution {
 /// part of it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CursorShard {
+    /// The region that allocated the sequence numbers this slice bounds. Every slice states it on
+    /// its own: one read holds slices of several creators, and a slice is never attributed to the
+    /// region that happens to execute the read.
+    pub creator: u64,
     /// Identity (`PartitionExpr::as_json_str()`) of the expression selecting this slice's value
     /// domain, or `None` for the creator region's complete value domain.
     pub partition_expr: Option<String>,
@@ -76,9 +80,10 @@ pub struct CursorShard {
 pub type CreatorCursorShards = Arc<BTreeMap<u64, Vec<CursorShard>>>;
 
 impl CursorShard {
-    /// Creates a slice whose delta is unbounded above.
-    pub fn new(partition_expr: Option<String>, seq: SequenceNumber) -> Self {
+    /// Creates a slice of `creator`'s numbers whose delta is unbounded above.
+    pub fn new(creator: u64, partition_expr: Option<String>, seq: SequenceNumber) -> Self {
         Self {
+            creator,
             partition_expr,
             seq,
             until: None,
@@ -86,9 +91,10 @@ impl CursorShard {
     }
 
     /// Creates the slice covering a region's complete value domain, which is what a
-    /// region-keyed cursor states.
-    pub fn whole_domain(seq: SequenceNumber) -> Self {
-        Self::new(None, seq)
+    /// region-keyed cursor states. The region that states it allocated the numbers, so it is its
+    /// own creator.
+    pub fn whole_domain(creator: u64, seq: SequenceNumber) -> Self {
+        Self::new(creator, None, seq)
     }
 
     /// Returns this slice with `until` as the inclusive upper bound of its delta

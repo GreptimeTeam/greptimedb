@@ -62,7 +62,7 @@ async fn test_shard_scan_does_not_replay_a_legacy_cached_range() {
 
     // The same filter and range, decided per shard: the rows 2 and 3 were consumed by the shard
     // the remaining rows belong to, so the cached legacy answer must not be replayed.
-    let mut exact = shard_scan(region, vec![shard_cursor("0", "5", 3)], 1, 20);
+    let mut exact = shard_scan(region, vec![shard_cursor(region, "0", "5", 3)], 1, 20);
     tag_filtered(&mut exact);
     let rows = scan_row_sequences(&engine, region, exact).await;
     assert_eq!(
@@ -90,7 +90,7 @@ async fn test_shard_scan_does_not_fill_the_range_cache() {
     put_two_shards(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
-    let mut exact = shard_scan(region, vec![shard_cursor("0", "5", 3)], 1, 20);
+    let mut exact = shard_scan(region, vec![shard_cursor(region, "0", "5", 3)], 1, 20);
     tag_filtered(&mut exact);
     let rows = scan_row_sequences(&engine, region, exact).await;
     assert_eq!(vec![(3000, 4), (4000, 5)], rows);
