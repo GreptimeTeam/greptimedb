@@ -1194,6 +1194,36 @@ mod test {
                 .map(|e| unparser.expr_to_sql(e).unwrap().to_string());
             assert_eq!(expected_filter_expr, to_sql.as_deref());
         }
+
+        // The time index name must reach the predicate verbatim: `col()` parses
+        // `Tag.X` into the qualified column `tag."x"`, which no plan can bind.
+        let mut dirty = DirtyTimeWindows::default();
+        dirty.add_window(Timestamp::new_second(0), Some(Timestamp::new_second(300)));
+        let filter_expr = dirty
+            .gen_filter_exprs(
+                "Tag.X",
+                None,
+                chrono::Duration::seconds(5 * 60),
+                dirty.max_filter_num_per_query,
+                0,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .expr;
+
+        let mut columns = std::collections::HashSet::new();
+        datafusion_expr::utils::expr_to_columns(&filter_expr, &mut columns).unwrap();
+        let columns = columns.into_iter().collect::<Vec<_>>();
+        assert_eq!(1, columns.len(), "{columns:?}");
+        assert_eq!("Tag.X", columns[0].name);
+        assert_eq!(None, columns[0].relation);
+
+        let unparser = datafusion::sql::unparser::Unparser::default();
+        assert_eq!(
+            r#"(("Tag.X" >= CAST('1970-01-01 00:00:00' AS TIMESTAMP)) AND ("Tag.X" < CAST('1970-01-01 00:05:00' AS TIMESTAMP)))"#,
+            unparser.expr_to_sql(&filter_expr).unwrap().to_string()
+        );
     }
 
     #[test]
