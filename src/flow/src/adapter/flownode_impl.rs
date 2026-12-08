@@ -155,6 +155,11 @@ impl FlownodeEngine {
         self.batching_engine.clone()
     }
 
+    /// The flownode's own query engine, i.e. the one its flow SQL runs on.
+    pub fn query_engine(&self) -> query::QueryEngineRef {
+        self.batching_engine.query_engine()
+    }
+
     pub async fn set_state_report_handler(&self, handler: StateReportHandler) {
         *self.state_report_handler.write().await = Some(handler);
     }

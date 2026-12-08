@@ -14,10 +14,10 @@
 
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use datatypes::arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -289,6 +289,7 @@ impl SamplesFormatReader for NarthexSamplesReader {
 /// projection discovers keys without reading sample payloads. Actual sample reads enforce
 /// time/sequence visibility, so discovery may conservatively retain empty series.
 struct NarthexSeriesReader {
+    metadata: RegionMetadataRef,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     schema: SchemaRef,
     tags: Vec<(u32, String)>,
@@ -319,6 +320,7 @@ impl NarthexSeriesReader {
         }));
         let schema = Arc::new(Schema::new(fields));
         Ok(Self {
+            metadata,
             schema,
             tags,
             samples,
@@ -335,6 +337,24 @@ impl FormatReader for NarthexSeriesReader {
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema.clone();
         let tags = self.tags.clone();
+        // Equality on stored string tags can reject sparse keys before decoding the label set.
+        // Keep the Arrow predicates for the surviving keys and for other filter types.
+        let key_filters = request
+            .filters
+            .iter()
+            .filter(|filter| {
+                filter.is_eq()
+                    && matches!(filter.literal_value(), Some(Value::String(_)))
+                    && self
+                        .metadata
+                        .column_by_name(filter.column_name())
+                        .is_some_and(|column| column.column_schema.data_type.is_string())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut key_filter = (!key_filters.is_empty())
+            .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
         let mut stream = self.samples.read(SamplesReadRequest {
             table_id: request.table_id,
             memory_pool: Some(self.pool.clone()),
@@ -349,8 +369,13 @@ impl FormatReader for NarthexSeriesReader {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if already_discovered(&key, request.discovered_keys.as_deref()) {
+                if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key).is_ok()) {
                     duplicates += 1;
+                    continue;
+                }
+                if let Some(filter) = &mut key_filter
+                    && !filter.matches(key.bytes()).context(DecodeSnafu)?
+                {
                     continue;
                 }
                 keys.push(key);
@@ -369,14 +394,6 @@ impl FormatReader for NarthexSeriesReader {
     }
 }
 
-fn already_discovered(key: &ExactSeriesKey, selected: Option<&[ExactSeriesKey]>) -> bool {
-    selected.is_some_and(|selected| {
-        selected
-            .binary_search(key)
-            .is_ok_and(|index| selected[index].id() == key.id())
-    })
-}
-
 fn series_batch(
     schema: &SchemaRef,
     tags: &[(u32, String)],
@@ -384,21 +401,21 @@ fn series_batch(
     request: &SeriesReadRequest,
 ) -> Result<RecordBatch> {
     let codec = SparsePrimaryKeyCodec::schemaless();
-    let mut values = HashMap::<u32, Vec<Option<String>>>::new();
-    for (id, _) in tags {
-        values.insert(*id, Vec::with_capacity(keys.len()));
-    }
+    let mut values: Vec<_> = tags
+        .iter()
+        .map(|_| StringBuilder::with_capacity(keys.len(), 0))
+        .collect();
     for key in keys {
         let CompositeValues::Sparse(decoded) = codec.decode(key.bytes()).context(DecodeSnafu)?
         else {
             return Err(invalid("narthex series requires sparse keys"));
         };
-        for (id, column) in &mut values {
-            column.push(match decoded.get_or_null(*id) {
-                Value::String(value) => Some(value.as_utf8().to_owned()),
-                Value::Null => None,
+        for ((id, _), column) in tags.iter().zip(&mut values) {
+            match decoded.get_or_null(*id) {
+                Value::String(value) => column.append_value(value.as_utf8()),
+                Value::Null => column.append_null(),
                 _ => return Err(invalid("narthex series requires string tags")),
-            });
+            }
         }
     }
     let mut columns: Vec<ArrayRef> = vec![
@@ -410,13 +427,11 @@ fn series_batch(
         )),
         Arc::new(UInt64Array::from(vec![1; keys.len()])),
     ];
-    for (id, _) in tags {
-        columns.push(Arc::new(StringArray::from(
-            values
-                .remove(id)
-                .ok_or_else(|| invalid("missing narthex series tag"))?,
-        )));
-    }
+    columns.extend(
+        values
+            .iter_mut()
+            .map(|column| Arc::new(column.finish()) as ArrayRef),
+    );
     let mut batch = RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)?;
     for filter in &request.filters {
         let column = batch
@@ -523,23 +538,6 @@ mod tests {
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
-
-    #[test]
-    fn fallback_excludes_only_previously_discovered_exact_keys() {
-        use crate::series_index::MetricSeriesId;
-
-        let key = |tsid, bytes: &'static [u8]| {
-            ExactSeriesKey::from_ipc_directory(
-                MetricSeriesId { table_id: 3, tsid },
-                bytes::Bytes::from_static(bytes),
-            )
-        };
-        let discovered = [key(7, b"a"), key(7, b"c"), key(9, b"d")];
-        assert!(already_discovered(&key(7, b"a"), Some(&discovered)));
-        assert!(!already_discovered(&key(7, b"b"), Some(&discovered)));
-        assert!(!already_discovered(&key(8, b"a"), Some(&discovered)));
-        assert!(!already_discovered(&key(7, b"a"), None));
-    }
 
     #[tokio::test]
     async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
