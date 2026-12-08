@@ -924,14 +924,16 @@ impl ParquetReaderBuilder {
         // Compute skip_fields once for all pruning operations
         let skip_fields = self.pre_filter_mode.skip_fields();
 
-        let mut output = self.row_groups_by_minmax(
-            read_format,
-            parquet_meta,
-            row_group_size,
-            num_rows as usize,
-            metrics,
-            skip_fields,
-        );
+        let mut output = self
+            .row_groups_by_minmax(
+                read_format,
+                parquet_meta,
+                row_group_size,
+                num_rows as usize,
+                metrics,
+                skip_fields,
+            )
+            .await;
         if output.is_empty() {
             return output;
         }
@@ -1018,10 +1020,7 @@ impl ParquetReaderBuilder {
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
             // Fast path: return early if the result is in the cache.
-            let cached = self
-                .cache_strategy
-                .index_result_cache()
-                .and_then(|cache| cache.get(&predicate_key, self.file_handle.file_id().file_id()));
+            let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
@@ -1060,7 +1059,8 @@ impl ParquetReaderBuilder {
                 output,
                 metrics,
                 INDEX_TYPE_FULLTEXT,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
@@ -1102,10 +1102,7 @@ impl ParquetReaderBuilder {
             };
 
             // Fast path: return early if the result is in the cache.
-            let cached = self.cache_strategy.index_result_cache().and_then(|cache| {
-                let file_id = self.file_handle.file_id().file_id();
-                cache.get(&plan.predicate_key, file_id)
-            });
+            let cached = self.get_cached_index_result(&plan.predicate_key).await;
 
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
@@ -1160,7 +1157,8 @@ impl ParquetReaderBuilder {
                 output,
                 metrics,
                 INDEX_TYPE_INVERTED,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
@@ -1194,10 +1192,7 @@ impl ParquetReaderBuilder {
             };
             let predicate_key = PredicateKey::new_bloom(compatible_predicates.clone());
             // Fast path: return early if the result is in the cache.
-            let cached = self.cache_strategy.index_result_cache().and_then(|cache| {
-                let file_id = self.file_handle.file_id().file_id();
-                cache.get(&predicate_key, file_id)
-            });
+            let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
@@ -1252,7 +1247,8 @@ impl ParquetReaderBuilder {
                 output,
                 metrics,
                 INDEX_TYPE_BLOOM,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
@@ -1285,10 +1281,7 @@ impl ParquetReaderBuilder {
             };
             let predicate_key = PredicateKey::new_fulltext(requests.clone());
             // Fast path: return early if the result is in the cache.
-            let cached = self
-                .cache_strategy
-                .index_result_cache()
-                .and_then(|cache| cache.get(&predicate_key, self.file_handle.file_id().file_id()));
+            let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
@@ -1344,14 +1337,15 @@ impl ParquetReaderBuilder {
                 output,
                 metrics,
                 INDEX_TYPE_FULLTEXT,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
     }
 
     /// Computes row groups selection after min-max pruning.
-    fn row_groups_by_minmax(
+    async fn row_groups_by_minmax(
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
@@ -1393,7 +1387,7 @@ impl ParquetReaderBuilder {
         if let Some(index_result_cache) = index_result_cache
             && let Some(predicate_key) = cached_minmax_key.as_ref()
         {
-            if let Some(result) = index_result_cache.get(predicate_key, file_id) {
+            if let Some(result) = index_result_cache.get(predicate_key, file_id).await {
                 metrics.minmax_cache_hit += 1;
                 let num_row_groups = parquet_meta.num_row_groups();
                 metrics.rg_minmax_filtered +=
@@ -1437,13 +1431,25 @@ impl ParquetReaderBuilder {
         if let Some(index_result_cache) = index_result_cache
             && let Some(predicate_key) = cached_minmax_key
         {
-            index_result_cache.put(predicate_key, file_id, Arc::new(output.clone()));
+            index_result_cache
+                .put(predicate_key, file_id, Arc::new(output.clone()))
+                .await;
         }
 
         output
     }
 
-    fn apply_index_result_and_update_cache(
+    async fn get_cached_index_result(
+        &self,
+        predicate_key: &PredicateKey,
+    ) -> Option<Arc<RowGroupSelection>> {
+        self.cache_strategy
+            .index_result_cache()?
+            .get(predicate_key, self.file_handle.file_id().file_id())
+            .await
+    }
+
+    async fn apply_index_result_and_update_cache(
         &self,
         predicate_key: &PredicateKey,
         file_id: FileId,
@@ -1455,7 +1461,9 @@ impl ParquetReaderBuilder {
         apply_selection_and_update_metrics(output, &result, metrics, index_type);
 
         if let Some(index_result_cache) = &self.cache_strategy.index_result_cache() {
-            index_result_cache.put(predicate_key.clone(), file_id, Arc::new(result));
+            index_result_cache
+                .put(predicate_key.clone(), file_id, Arc::new(result))
+                .await;
         }
     }
 }
@@ -2564,7 +2572,6 @@ mod tests {
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
-    use common_function::scalars::udf::create_udf;
     use common_recordbatch::ext::RecordBatchExt;
     use common_recordbatch::filter::batch_filter;
     use datafusion::arrow::datatypes::DataType;
@@ -3760,7 +3767,7 @@ mod tests {
     #[test]
     fn test_skip_prefilter_for_json_get() -> WhateverResult<()> {
         fn json_get_expr(base: Expr, path: &str) -> Expr {
-            let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+            let json_get = JsonGetWithType::udf();
             Expr::ScalarFunction(ScalarFunction::new_udf(json_get, vec![base, lit(path)]))
         }
 
@@ -4035,14 +4042,16 @@ mod tests {
         let row_group_size = parquet_meta.row_group(0).num_rows() as usize;
         let total_row_count = parquet_meta.file_metadata().num_rows() as usize;
         let mut metrics = ReaderFilterMetrics::default();
-        let selection = builder.row_groups_by_minmax(
-            &read_format,
-            &parquet_meta,
-            row_group_size,
-            total_row_count,
-            &mut metrics,
-            false,
-        );
+        let selection = builder
+            .row_groups_by_minmax(
+                &read_format,
+                &parquet_meta,
+                row_group_size,
+                total_row_count,
+                &mut metrics,
+                false,
+            )
+            .await;
 
         assert!(!selection.is_empty());
     }

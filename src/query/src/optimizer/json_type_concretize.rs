@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
-use datafusion::datasource::{DefaultTableSource, TableProvider};
+use datafusion::datasource::{DefaultTableSource, TableProvider, provider_as_source};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Result, plan_datafusion_err, plan_err};
-use datafusion_expr::{Expr, LogicalPlan};
+use datafusion_common::{Column, Result, plan_datafusion_err, plan_err};
+use datafusion_expr::{Expr, LogicalPlan, TableScan};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
@@ -46,121 +46,157 @@ impl OptimizerRule for JsonTypeConcretizeRule {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let json_types = deduce_json_types(&plan)?;
-        if json_types.is_empty() {
-            return Ok(Transformed::no(plan));
-        }
-
-        plan.transform_down(|plan| match &plan {
-            LogicalPlan::TableScan(table_scan) => {
-                let Some(source) = table_scan.source.downcast_ref::<DefaultTableSource>() else {
-                    return Ok(Transformed::no(plan));
-                };
-
-                if apply_json_type_hint(source.table_provider.as_ref(), &json_types) {
-                    Ok(Transformed::yes(plan))
-                } else {
-                    Ok(Transformed::no(plan))
-                }
-            }
-            _ => Ok(Transformed::no(plan)),
-        })
+        let hints = plan
+            .schema()
+            .iter()
+            .filter(|(_, field)| is_json2_extension_type(field))
+            .map(|field| (Column::from(field), JsonNativeType::Variant))
+            .collect();
+        rewrite_json_scans(plan, hints)
     }
 }
 
-// FIXME: `json_types` is keyed only by unqualified column name. In joins with
-// same-named JSON2 columns, a hint deduced from one scan can be applied to
-// another scan. Carry the originating relation/scan when deducing hints.
-/// Applies JSON type hints to providers that can carry scan request hints.
-///
-/// Returns `true` if at least one JSON2 hint is retained and written to the provider.
-fn apply_json_type_hint(
-    provider: &dyn TableProvider,
-    json_types: &HashMap<String, JsonNativeType>,
-) -> bool {
-    let schema = provider.schema();
-    let json_types = json_types
-        .iter()
-        .filter(|(column, _)| {
-            schema
-                .fields()
-                .iter()
-                .any(|field| field.name() == *column && is_json2_extension_type(field))
-        })
-        .map(|(column, json_type)| (column.clone(), json_type.clone()))
-        .collect::<HashMap<_, _>>();
-
-    if json_types.is_empty() {
-        return false;
-    }
-
-    if let Some(adapter) = (provider as &dyn Any).downcast_ref::<DummyTableProvider>() {
-        adapter.with_json_type_hint(json_types);
-        return true;
-    }
-
-    if let Some(adapter) = (provider as &dyn Any).downcast_ref::<DfTableProviderAdapter>() {
-        adapter.with_json_type_hint(json_types);
-        return true;
-    }
-
-    false
-}
-
-pub(crate) fn deduce_json_types(plan: &LogicalPlan) -> Result<HashMap<String, JsonNativeType>> {
-    let mut json_types = HashMap::<String, JsonNativeType>::new();
-    // JSON2 columns in the final output must retain their complete values even when
-    // predicates or other expressions access only specific paths.
-    // For example, `SELECT j FROM t WHERE json_get(j, 'a') = 1`.
-    plan.schema()
-        .fields()
-        .iter()
-        .filter(|field| is_json2_extension_type(field))
-        .for_each(|field| {
-            json_types.insert(field.name().clone(), JsonNativeType::Variant);
-        });
-
-    plan.apply(|plan| {
-        for expr in plan.expressions() {
-            // Optimizer-generated projections may keep the JSON root only so later json_get
-            // expressions can access another path. A same-name pass-through does not require the
-            // complete root by itself; any real whole-column consumer above it is visited
-            // separately, and a whole root in the final output is captured from the plan schema.
-            if matches!(plan, LogicalPlan::Projection(_)) && is_same_name_column_projection(&expr) {
+/// Pass each input only the hints for its output columns. Aliases and unions
+/// preserve field positions but can change their names or qualifiers.
+fn rewrite_json_scans(
+    plan: LogicalPlan,
+    mut hints: HashMap<Column, JsonNativeType>,
+) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::Projection(projection) = &plan {
+        // Translate pass-through columns, including renames, into the input schema.
+        let mut output_hints = std::mem::take(&mut hints);
+        for (field, expr) in projection.schema.iter().zip(&projection.expr) {
+            let Some(column) = projected_column(expr) else {
+                collect_expr_hints(expr, &mut hints)?;
                 continue;
-            }
-            expr.apply(|expr| {
-                if let Some((column, json_type)) = deduce_json_type(expr)? {
-                    json_types.entry(column).or_default().merge(&json_type);
-                    Ok(TreeNodeRecursion::Jump)
-                } else {
-                    Ok(TreeNodeRecursion::Continue)
-                }
-            })?;
+            };
+            let Some(hint) = output_hints.remove(&Column::from(field)) else {
+                continue;
+            };
+            merge_column_hint(&mut hints, column, hint);
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(json_types)
+    } else {
+        plan.apply_expressions(|expr| collect_expr_hints(expr, &mut hints))?;
+    }
+
+    if let LogicalPlan::TableScan(scan) = plan {
+        return apply_json_type_hint(scan, hints);
+    }
+
+    let positional_schema = match &plan {
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Union(_) => Some(Arc::clone(plan.schema())),
+        _ => None,
+    };
+    plan.map_children(|input| {
+        let output = positional_schema.as_ref().unwrap_or_else(|| input.schema());
+        let mut input_hints = HashMap::<Column, JsonNativeType>::new();
+        for (column, hint) in &hints {
+            if let Some(index) = output.maybe_index_of_column(column) {
+                let field = input.schema().qualified_field(index);
+                if is_json2_extension_type(field.1) {
+                    input_hints
+                        .entry(Column::from(field))
+                        .or_default()
+                        .merge(hint);
+                }
+            }
+        }
+        rewrite_json_scans(input, input_hints)
+    })
 }
 
-fn is_same_name_column_projection(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column(_) => true,
-        Expr::Alias(alias) => {
-            matches!(alias.expr.as_ref(), Expr::Column(column) if column.name == alias.name)
+/// Give each hinted scan its own request, including when a self-join shares a provider.
+fn apply_json_type_hint(
+    mut scan: TableScan,
+    hints: HashMap<Column, JsonNativeType>,
+) -> Result<Transformed<LogicalPlan>> {
+    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+        return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+    };
+    let schema = source.table_provider.schema();
+    let mut json_types = HashMap::<String, JsonNativeType>::new();
+    for (column, hint) in hints {
+        if schema
+            .field_with_name(&column.name)
+            .is_ok_and(is_json2_extension_type)
+        {
+            json_types.entry(column.name).or_default().merge(&hint);
         }
-        _ => false,
+    }
+    if json_types.is_empty() {
+        return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+    }
+
+    let provider: Arc<dyn TableProvider> =
+        if let Some(adapter) = source.table_provider.downcast_ref::<DummyTableProvider>() {
+            let adapter = adapter.clone_for_scan();
+            adapter.with_json_type_hint(json_types);
+            Arc::new(adapter)
+        } else if let Some(adapter) = source
+            .table_provider
+            .downcast_ref::<DfTableProviderAdapter>()
+        {
+            let adapter = adapter.clone_for_scan()?;
+            adapter.with_json_type_hint(json_types);
+            Arc::new(adapter)
+        } else {
+            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+        };
+    scan.source = provider_as_source(provider);
+    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+}
+
+fn collect_expr_hints(
+    expr: &Expr,
+    hints: &mut HashMap<Column, JsonNativeType>,
+) -> Result<TreeNodeRecursion> {
+    expr.apply(|expr| {
+        if let Some((column, json_type)) = deduce_json_type(expr)? {
+            merge_column_hint(hints, column, json_type);
+            Ok(TreeNodeRecursion::Jump)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    Ok(TreeNodeRecursion::Continue)
+}
+
+fn merge_column_hint(
+    hints: &mut HashMap<Column, JsonNativeType>,
+    column: &Column,
+    hint: JsonNativeType,
+) {
+    if let Some(existing) = hints.get_mut(column) {
+        existing.merge(&hint);
+    } else {
+        hints.insert(column.clone(), hint);
     }
 }
 
-fn deduce_json_type(expr: &Expr) -> Result<Option<(String, JsonNativeType)>> {
+fn projected_column(expr: &Expr) -> Option<&Column> {
+    match expr {
+        Expr::Column(column) => Some(column),
+        Expr::Alias(alias) => projected_column(&alias.expr),
+        _ => None,
+    }
+}
+
+fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
     let f = match expr {
         Expr::ScalarFunction(f) if f.name().eq_ignore_ascii_case(JsonGetWithType::NAME) => f,
-        Expr::Column(c) => return Ok(Some((c.name.clone(), JsonNativeType::Variant))),
+        Expr::Column(c) => return Ok(Some((c, JsonNativeType::Variant))),
         _ => return Ok(None),
     };
 
     let Some(Expr::Column(column)) = f.args.first() else {
+        // Pushing a projection into a UNION's NULL branch leaves no column to hint.
+        if f.args
+            .first()
+            .and_then(Expr::as_literal)
+            .is_some_and(|value| value.is_null())
+        {
+            return Ok(None);
+        }
         return plan_err!(
             "First argument of {} is expected to be a column expr, actual: {:?}",
             JsonGetWithType::NAME,
@@ -184,7 +220,7 @@ fn deduce_json_type(expr: &Expr) -> Result<Option<(String, JsonNativeType)>> {
         .iter()
         .all(|segment| matches!(segment, Path::Root))
     {
-        return Ok(Some((column.name.clone(), JsonNativeType::String)));
+        return Ok(Some((column, JsonNativeType::String)));
     }
 
     let with_type = f
@@ -205,14 +241,14 @@ fn deduce_json_type(expr: &Expr) -> Result<Option<(String, JsonNativeType)>> {
             Path::DotField(name) | Path::ColonField(name) | Path::ObjectField(name) => name,
             // A full JSONPath expression can select arrays or use filters/wildcards.
             // Keep the entire value when an object projection cannot represent it.
-            _ => return Ok(Some((column.name.clone(), JsonNativeType::Variant))),
+            _ => return Ok(Some((column, JsonNativeType::Variant))),
         };
         let mut object = JsonObjectType::new();
         object.insert(name.into_owned(), root);
         root = JsonNativeType::Object(object);
     }
 
-    Ok(Some((column.name.clone(), root)))
+    Ok(Some((column, root)))
 }
 
 /// Returns the literal JSON path argument of a `json_get` call.
@@ -231,7 +267,6 @@ mod tests {
 
     use api::v1::SemanticType;
     use arrow_schema::DataType;
-    use common_function::scalars::udf::create_udf;
     use datafusion::datasource::provider_as_source;
     use datafusion::functions_aggregate::expr_fn::count;
     use datafusion_common::{Column, ScalarValue};
@@ -248,7 +283,7 @@ mod tests {
     use crate::optimizer::test_util::{MetaRegionEngine, mock_table_provider};
 
     fn json_get_expr(base: Expr, path: Expr, with_type: Option<DataType>) -> Result<Expr> {
-        let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+        let json_get = JsonGetWithType::udf();
         let mut args = vec![base, path];
         if let Some(with_type) = with_type {
             let with_type = ScalarValue::try_new_null(&with_type)?;
@@ -316,6 +351,74 @@ mod tests {
         Ok((provider, plan))
     }
 
+    fn scan_hints(plan: LogicalPlan) -> Result<Vec<HashMap<String, JsonNativeType>>> {
+        let rewritten = JsonTypeConcretizeRule.rewrite(plan, &OptimizerContext::default())?;
+        let mut hints = Vec::new();
+        rewritten.data.apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Some(source) = scan.source.downcast_ref::<DefaultTableSource>()
+                && let Some(provider) = source.table_provider.downcast_ref::<DummyTableProvider>()
+            {
+                hints.push(provider.scan_request().json_type_hint);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(hints)
+    }
+
+    #[test]
+    fn test_self_join_scan_hints() -> Result<()> {
+        let (provider, scan) = build_json2_scan()?;
+        let left = scan.build()?;
+        let right = LogicalPlanBuilder::from(left.clone()).alias("r")?.build()?;
+        let join = LogicalPlanBuilder::from(left)
+            .alias("l")?
+            .cross_join(right)?;
+        let left_path = json_get_expr(col("l.j"), path_expr("a"), Some(DataType::Int64))?;
+        let right_path = json_get_expr(col("r.j"), path_expr("a"), None)?;
+        let expected = |ty| {
+            HashMap::from([(
+                "j".to_string(),
+                JsonNativeType::Object(JsonObjectType::from([("a".to_string(), ty)])),
+            )])
+        };
+        let one_side = join.clone().project(vec![left_path.clone()])?.build()?;
+        assert_eq!(
+            scan_hints(one_side)?,
+            vec![expected(JsonNativeType::i64()), HashMap::new()]
+        );
+        let both = join
+            .project(vec![left_path.alias("x"), right_path.alias("y")])?
+            .build()?;
+        assert_eq!(
+            scan_hints(both)?,
+            vec![
+                expected(JsonNativeType::i64()),
+                expected(JsonNativeType::String)
+            ]
+        );
+        assert!(provider.scan_request().json_type_hint.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_union_scan_hints_follow_renamed_columns() -> Result<()> {
+        let (_, scan) = build_json2_scan()?;
+        let left = scan.clone().project(vec![col("j").alias("payload")])?;
+        let right = scan.project(vec![col("j").alias("other")])?.build()?;
+        let expr = json_get_expr(col("payload"), path_expr("x"), Some(DataType::Int64))?;
+        let plan = left.union(right)?.project(vec![expr])?.build()?;
+        let hint = HashMap::from([(
+            "j".to_string(),
+            JsonNativeType::Object(JsonObjectType::from([(
+                "x".to_string(),
+                JsonNativeType::i64(),
+            )])),
+        )]);
+        assert_eq!(scan_hints(plan)?, vec![hint.clone(), hint]);
+        Ok(())
+    }
+
     #[test]
     fn test_json_type_concretize_rule_rewrite() -> Result<()> {
         let exprs = vec![
@@ -323,13 +426,9 @@ mod tests {
             json_get_expr(col("j"), path_expr("a.c"), None)?.alias("ac"),
             json_get_expr(col("j"), path_expr("d"), Some(DataType::Boolean))?.alias("d"),
         ];
-        let (provider, plan) = build_json2_plan(exprs)?;
+        let (_, plan) = build_json2_plan(exprs)?;
 
-        assert!(
-            JsonTypeConcretizeRule
-                .rewrite(plan, &OptimizerContext::default())?
-                .transformed
-        );
+        let hints = scan_hints(plan)?;
 
         let expected = JsonNativeType::Object(JsonObjectType::from([
             (
@@ -342,9 +441,8 @@ mod tests {
             ("d".to_string(), JsonNativeType::Bool),
         ]));
 
-        let request = provider.scan_request();
-        assert_eq!(1, request.json_type_hint.len());
-        assert_eq!(Some(&expected), request.json_type_hint.get("j"));
+        assert_eq!(1, hints[0].len());
+        assert_eq!(Some(&expected), hints[0].get("j"));
         Ok(())
     }
 
@@ -354,17 +452,12 @@ mod tests {
             ["a.b", r#"$."a"."b""#, r#"["a"]["b"]"#],
             [r#"$."a.b"."c.d""#, r#"["a.b"]["c.d"]"#, r#"$."a.b"["c.d"]"#],
         ] {
-            let deduce = |path| {
-                deduce_json_type(&json_get_expr(
-                    col("j"),
-                    path_expr(path),
-                    Some(DataType::Int64),
-                )?)
-            };
-            let expected = deduce(paths[0])?;
-            assert!(!matches!(expected, Some((_, JsonNativeType::Variant))));
+            let make_expr = |path| json_get_expr(col("j"), path_expr(path), Some(DataType::Int64));
+            let first = make_expr(paths[0])?;
+            let expected = deduce_json_type(&first)?;
+            assert!(matches!(expected, Some((_, JsonNativeType::Object(_)))));
             for path in &paths[1..] {
-                assert_eq!(deduce(path)?, expected);
+                assert_eq!(deduce_json_type(&make_expr(path)?)?, expected);
             }
         }
         Ok(())
@@ -390,7 +483,7 @@ mod tests {
         ] {
             let expr = json_get_expr(col("j"), path_expr(path), Some(DataType::Int64))?;
             assert_eq!(
-                Some(("j".to_string(), JsonNativeType::Variant)),
+                Some((&Column::new_unqualified("j"), JsonNativeType::Variant)),
                 deduce_json_type(&expr)?,
                 "{path}"
             );
@@ -404,22 +497,15 @@ mod tests {
             json_get_expr(col("j"), path_expr("a"), Some(DataType::Int64))?.alias("a_num"),
             json_get_expr(col("j"), path_expr("a.b"), Some(DataType::Boolean))?.alias("a_obj"),
         ];
-        let (provider, plan) = build_json2_plan(exprs)?;
+        let (_, plan) = build_json2_plan(exprs)?;
 
-        assert!(
-            JsonTypeConcretizeRule
-                .rewrite(plan, &OptimizerContext::default())?
-                .transformed
-        );
+        let hints = scan_hints(plan)?;
 
         let expected = JsonNativeType::Object(JsonObjectType::from([(
             "a".to_string(),
             JsonNativeType::Variant,
         )]));
-        assert_eq!(
-            Some(&expected),
-            provider.scan_request().json_type_hint.get("j")
-        );
+        assert_eq!(Some(&expected), hints[0].get("j"));
         Ok(())
     }
 
@@ -454,23 +540,19 @@ mod tests {
     #[test]
     fn test_allow_json2_path_use_in_intermediate_plan() -> Result<()> {
         let json_get = json_get_expr(col("j"), path_expr("a"), Some(DataType::Int64))?;
-        let (provider, plan) = build_json2_scan()?;
+        let (_, plan) = build_json2_scan()?;
         let plan = plan
             .aggregate(vec![json_get], Vec::<Expr>::new())?
             .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
             .build()?;
 
-        assert!(
-            JsonTypeConcretizeRule
-                .rewrite(plan, &OptimizerContext::default())?
-                .transformed
-        );
+        let hints = scan_hints(plan)?;
         assert_eq!(
             Some(&JsonNativeType::Object(JsonObjectType::from([(
                 "a".to_string(),
                 JsonNativeType::i64(),
             )]))),
-            provider.scan_request().json_type_hint.get("j")
+            hints[0].get("j")
         );
         Ok(())
     }
@@ -478,19 +560,15 @@ mod tests {
     #[test]
     fn test_allow_json2_projection_by_path() -> Result<()> {
         let expr = json_get_expr(col("j"), path_expr("a"), Some(DataType::Int64))?;
-        let (provider, plan) = build_json2_plan(vec![expr])?;
+        let (_, plan) = build_json2_plan(vec![expr])?;
 
-        assert!(
-            JsonTypeConcretizeRule
-                .rewrite(plan, &OptimizerContext::default())?
-                .transformed
-        );
+        let hints = scan_hints(plan)?;
         assert_eq!(
             Some(&JsonNativeType::Object(JsonObjectType::from([(
                 "a".to_string(),
                 JsonNativeType::i64(),
             )]))),
-            provider.scan_request().json_type_hint.get("j")
+            hints[0].get("j")
         );
         Ok(())
     }
@@ -499,18 +577,11 @@ mod tests {
     fn test_allow_json2_filter_with_root_projection() -> Result<()> {
         let predicate =
             json_get_expr(col("j"), path_expr("a"), Some(DataType::Int64))?.eq(lit(1_i64));
-        let (provider, plan) = build_json2_scan()?;
+        let (_, plan) = build_json2_scan()?;
         let plan = plan.filter(predicate)?.build()?;
 
-        assert!(
-            JsonTypeConcretizeRule
-                .rewrite(plan, &OptimizerContext::default())?
-                .transformed
-        );
-        assert_eq!(
-            Some(&JsonNativeType::Variant),
-            provider.scan_request().json_type_hint.get("j")
-        );
+        let hints = scan_hints(plan)?;
+        assert_eq!(Some(&JsonNativeType::Variant), hints[0].get("j"));
         Ok(())
     }
 
@@ -563,7 +634,7 @@ mod tests {
             )])),
         )]));
 
-        assert_eq!(Some(("k0".to_string(), expected)), deduced);
+        assert_eq!(Some((&Column::new_unqualified("k0"), expected)), deduced);
         Ok(())
     }
 }

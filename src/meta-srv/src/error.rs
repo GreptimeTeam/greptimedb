@@ -377,6 +377,18 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Leader {} of region {} may hold rows its candidate cannot recover from the WAL",
+        peer_id,
+        region_id
+    ))]
+    LeaderHoldsSkipWalWrites {
+        region_id: RegionId,
+        peer_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to downgrade region leader, region: {}", region_id))]
     DowngradeLeader {
         region_id: RegionId,
@@ -1079,7 +1091,9 @@ impl ErrorExt for Error {
             | Error::PeerUnavailable { .. }
             | Error::PusherNotFound { .. } => StatusCode::Unexpected,
             Error::MailboxTimeout { .. } | Error::ExceededDeadline { .. } => StatusCode::Cancelled,
-            Error::RepartitionPendingTails { .. } => StatusCode::RegionNotReady,
+            Error::RepartitionPendingTails { .. } | Error::LeaderHoldsSkipWalWrites { .. } => {
+                StatusCode::RegionNotReady
+            }
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }

@@ -138,7 +138,7 @@ async fn key_longer_than_one_page_round_trips() {
     let selection = exact(&meta, &[label.as_str(), "z"], 1, 7);
     assert_eq!(selection.bytes(), key.as_slice());
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(BTreeSet::from([selection.clone()]));
+    query.keys = Some(Arc::new(BTreeSet::from([selection.clone()])));
     let batches = reader
         .read(query)
         .unwrap()
@@ -147,6 +147,10 @@ async fn key_longer_than_one_page_round_trips() {
         .unwrap();
     // Both rows belong to one exact series, so they come back as one batch carrying that key.
     assert_eq!(vec![(1, 7, 100), (1, 7, 200)], collect_times(&batches));
+    assert_eq!(
+        selection.bytes().as_ptr(),
+        batches[0].key().bytes().as_ptr()
+    );
     assert_eq!(vec![selection], exact_keys(&batches));
     // The stored key is the writer's key byte for byte.
     let (_, trailer, page, bytes) = root_page(&store, &handle).await;
@@ -198,7 +202,7 @@ async fn many_fields_round_trip_a_key_past_the_old_ceiling() {
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let selection = exact(&meta, &[label.as_str(), "z"], 3, 11);
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(BTreeSet::from([selection.clone()]));
+    query.keys = Some(Arc::new(BTreeSet::from([selection.clone()])));
     let batches = reader
         .read(query)
         .unwrap()
@@ -346,7 +350,7 @@ async fn colliding_series_keep_their_own_exact_keys() {
         (partner_key.clone(), vec![(1, 7, 100), (1, 7, 200)]),
     ] {
         let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-        query.keys = Some(BTreeSet::from([selection.clone()]));
+        query.keys = Some(Arc::new(BTreeSet::from([selection.clone()])));
         let batches = reader
             .read(query)
             .unwrap()
@@ -354,6 +358,10 @@ async fn colliding_series_keep_their_own_exact_keys() {
             .await
             .unwrap();
         assert_eq!(expected, collect_times(&batches));
+        assert_eq!(
+            selection.bytes().as_ptr(),
+            batches[0].key().bytes().as_ptr()
+        );
         assert_eq!(vec![selection], exact_keys(&batches));
     }
     // One copy per series: two references, in block order, and the area holds both keys.
@@ -460,10 +468,10 @@ async fn key_reads_are_merged_per_page() {
     assert_eq!(reads, 2, "one directory and one compressed frame");
     let all_bytes = bytes;
     let mut query = request(&[TABLE_ID_COLUMN]);
-    query.keys = Some(BTreeSet::from([
+    query.keys = Some(Arc::new(BTreeSet::from([
         exact(&meta, &["a", "b"], 1, 0),
         exact(&meta, &["a", "b"], 1, 259),
-    ]));
+    ])));
     let (reads, bytes, rows) = key_area_traffic(&store, &format, &handle, query).await;
     assert_eq!(2, rows);
     assert_eq!(reads, 2);
@@ -1432,11 +1440,9 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
         .map(|suffix| new_sparse_primary_key(&[&format!("{common}{suffix}"), "z"], &meta, 1, 7))
         .collect();
     let input = keyed_batch(&meta, &keys, &[20, 10], false);
-    let handle = build(&format, &store, meta, &[input]).await;
-    let batches = format
-        .reader(store, handle)
-        .await
-        .unwrap()
+    let handle = build(&format, &store, meta.clone(), &[input]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let batches = reader
         .read(request(&["ts"]))
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -1446,4 +1452,16 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
     for (batch, key) in batches.iter().zip(keys) {
         assert_eq!(batch.key().bytes(), key);
     }
+
+    let selected = exact(&meta, &[&format!("{common}b"), "z"], 1, 7);
+    let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
+    query.keys = Some(Arc::new(BTreeSet::from([selected.clone()])));
+    let batches = reader
+        .read(query)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(vec![(1, 7, 10)], collect_times(&batches));
+    assert_eq!(selected.bytes().as_ptr(), batches[0].key().bytes().as_ptr());
 }

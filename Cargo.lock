@@ -1657,7 +1657,7 @@ dependencies = [
  "maybe-owned",
  "rustix 1.0.7",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -2284,7 +2284,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -2860,6 +2860,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "common-relational"
+version = "1.4.0-alpha.0"
+dependencies = [
+ "datatypes",
+]
+
+[[package]]
 name = "common-runtime"
 version = "1.4.0-alpha.0"
 dependencies = [
@@ -2903,7 +2910,7 @@ dependencies = [
  "common-base",
  "common-error",
  "common-macro",
- "datasketches 0.7.0",
+ "datasketches 0.7.1",
  "hyperloglogplus",
  "ref-cast",
  "snafu 0.8.6",
@@ -3792,7 +3799,7 @@ checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 [[package]]
 name = "datafusion"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -3844,7 +3851,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -3868,7 +3875,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -3891,7 +3898,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-ipc 59.2.0",
@@ -3917,7 +3924,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "futures",
  "log",
@@ -3927,7 +3934,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-compression",
@@ -3963,7 +3970,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-ipc 59.2.0",
@@ -3987,7 +3994,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -4010,7 +4017,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -4033,7 +4040,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -4065,12 +4072,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 
 [[package]]
 name = "datafusion-execution"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-buffer 59.2.0",
@@ -4095,7 +4102,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -4119,7 +4126,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4130,7 +4137,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-buffer 59.2.0",
@@ -4161,7 +4168,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4181,7 +4188,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4192,7 +4199,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-ord 59.2.0",
@@ -4216,7 +4223,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "async-trait",
@@ -4231,7 +4238,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4247,7 +4254,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -4256,7 +4263,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -4266,7 +4273,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "chrono",
@@ -4314,7 +4321,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
@@ -4337,7 +4344,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4351,7 +4358,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "chrono",
@@ -4368,7 +4375,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4387,7 +4394,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "arrow-data 59.2.0",
@@ -4424,7 +4431,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-catalog",
@@ -4450,7 +4457,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4460,7 +4467,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -4470,7 +4477,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "datafusion-common",
@@ -4485,7 +4492,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow-schema 59.2.0",
  "async-trait",
@@ -4499,7 +4506,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "arrow 59.2.0",
  "bigdecimal 0.4.8",
@@ -4518,7 +4525,7 @@ dependencies = [
 [[package]]
 name = "datafusion-substrait"
 version = "55.1.0"
-source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=638a77fb504e86f85ef6053c552bbee1ed814fb9#638a77fb504e86f85ef6053c552bbee1ed814fb9"
+source = "git+https://github.com/GreptimeTeam/datafusion.git?rev=3b867ce549509e2a22c182e0ac7777196010d4a5#3b867ce549509e2a22c182e0ac7777196010d4a5"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -4614,8 +4621,8 @@ checksum = "c286de4e81ea2590afc24d754e0f83810c566f50a1388fa75ebd57928c0d9745"
 
 [[package]]
 name = "datasketches"
-version = "0.7.0"
-source = "git+https://github.com/apache/datasketches-rust.git?rev=8ea78996c96150d104c50c98617343dd004de178#8ea78996c96150d104c50c98617343dd004de178"
+version = "0.7.1"
+source = "git+https://github.com/apache/datasketches-rust.git?rev=5143a1bff920fb59e1c6e59534560c33e4d5ea91#5143a1bff920fb59e1c6e59534560c33e4d5ea91"
 
 [[package]]
 name = "datatypes"
@@ -5548,7 +5555,6 @@ dependencies = [
  "datafusion-physical-expr",
  "datatypes",
  "futures",
- "get-size2",
  "greptime-proto",
  "hostname 0.4.1",
  "humantime-serde",
@@ -6097,12 +6103,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "get-size2"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5034f0cabe33ffe2b0c193e283568fb0ebe93fe93f05b424ed1b751d2cf42b"
-
-[[package]]
 name = "getopts"
 version = "0.2.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6198,7 +6198,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=8aa45418597636516410c0c892dbd0269754a02c#8aa45418597636516410c0c892dbd0269754a02c"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=67dcc5efc2a87756401b7ad852cc59e340e5bf9f#67dcc5efc2a87756401b7ad852cc59e340e5bf9f"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -6810,7 +6810,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.4",
+ "socket2 0.5.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -9390,7 +9390,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10266,6 +10266,7 @@ dependencies = [
  "common-meta",
  "common-query",
  "common-recordbatch",
+ "common-relational",
  "common-runtime",
  "common-sql",
  "common-stat",
@@ -11678,7 +11679,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6c3320f9abac597dcbc668774ef006702672474aad53c6d596b62e487b40b1"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "once_cell",
@@ -11726,7 +11727,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -11739,7 +11740,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9120690fafc389a67ba3803df527d0ec9cbbc9cc45e4cc20b332996dfb672425"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -12348,6 +12349,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "recursive"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12504,14 +12518,19 @@ name = "relational-engine"
 version = "1.4.0-alpha.0"
 dependencies = [
  "api",
+ "async-stream",
  "async-trait",
  "common-catalog",
+ "common-decimal",
  "common-error",
  "common-macro",
+ "common-recordbatch",
+ "common-relational",
  "common-telemetry",
  "common-test-util",
  "common-time",
  "datatypes",
+ "mysql_async",
  "object-store",
  "serde",
  "serde_json",
@@ -12733,6 +12752,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2 0.4.11",
  "http 1.5.0",
  "http-body 1.0.1",
  "http-body-util",
@@ -13255,7 +13275,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13819,6 +13839,7 @@ dependencies = [
  "query",
  "quoted-string",
  "rand 0.9.4",
+ "rcgen",
  "regex",
  "reqwest 0.13.4",
  "rust-embed",
@@ -13850,6 +13871,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-util",
+ "toml 0.8.23",
  "tonic 0.14.2",
  "tonic-reflection",
  "tonic-web",
@@ -13879,6 +13901,7 @@ dependencies = [
  "common-telemetry",
  "common-time",
  "datafusion-common",
+ "datafusion-execution",
  "derive_builder 0.20.2",
  "derive_more",
  "prost 0.14.1",
@@ -14177,7 +14200,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14747,7 +14770,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15373,7 +15396,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.0.7",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -17133,7 +17156,7 @@ version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf221c93e13a30d793f7645a0e7762c55d169dbb0a49671918a2319d289b10bb"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -17772,6 +17795,15 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

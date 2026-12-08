@@ -64,7 +64,7 @@ use crate::native::plan::{
     NativeExpr, NativeNode, NativeTree, NativeType, ParameterizedOp, unifies_its_own_contributions,
 };
 use crate::native::state::{StateChunk, state_bytes};
-use crate::range_eval::RangeEvaluator;
+use crate::range_eval::{RangeEvaluator, is_delta_temporality};
 use crate::raw_time::RawTimeUnit;
 use crate::select::{self, SortOrder};
 use crate::vector_match::{
@@ -650,7 +650,9 @@ impl InstantRuntime {
             );
         }
         let row = fields.saturating_mul(
-            std::mem::size_of::<Option<GridSample>>() + std::mem::size_of::<RowCursor<'_>>(),
+            std::mem::size_of::<Option<GridSample>>()
+                + std::mem::size_of::<RowCursor<'_>>()
+                + std::mem::size_of::<Option<i64>>(),
         );
         axis.saturating_add(layout)
             .saturating_add(selection)
@@ -849,7 +851,15 @@ impl InstantRuntime {
                         .ok_or_else(|| missing_row(index as usize))?,
                 )?);
             }
+            let mut delta = DeltaStarts::default();
+            if self.reports_delta_starts(&metric) {
+                delta.read(&row);
+            }
+            let sample_ms = i128::from(time[index as usize]);
             for position in 0..grid_len {
+                let reported_ms =
+                    i128::from(spec.start_ms) + position as i128 * i128::from(spec.step_ms);
+                delta.shift(&mut row, reported_ms - sample_ms)?;
                 self.push_row(position, &row)?;
             }
             return match self.output.finish(metric.clone())? {
@@ -876,12 +886,43 @@ impl InstantRuntime {
         if !self.selection.value.reports_samples() {
             return self.project(&metric, time, &fields, &indices, &timestamps);
         }
+        if let [field] = fields.as_slice()
+            && let Some(DenseSamplesRef::Float(values)) = field.dense()
+            && values.null_count() == 0
+        {
+            if indices.is_empty() {
+                return no_row_chunk(&self.answer, metric);
+            }
+            let values = indices
+                .iter()
+                .map(|&index| {
+                    let index = index as usize;
+                    values
+                        .values()
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| missing_row(index))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let spans = timestamps
+                .chunk_by(|&left, &right| left.checked_add(spec.step_ms) == Some(right))
+                .map(|run| Ok(GridSpan::new(grid_position(&grid, run[0])?, run.len())))
+                .collect::<Result<Vec<_>>>()?;
+            let time =
+                TimeAxis::from_grid_spans(grid, spans).map_err(crate::grid_series::external)?;
+            let fields = SeriesFields::one(Samples::from_float(Float64Array::from(values)));
+            let series = Series::try_new(&self.schema, metric, time, fields)
+                .map_err(crate::grid_series::external)?;
+            return EvaluatedChunk::try_new(series, true);
+        }
         self.output.begin_series();
         let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
         // `GridSample` is not `Clone`, so the row is filled slot by slot rather than from one
         // value.
         let mut row: Vec<Option<GridSample>> = (0..fields.len()).map(|_| None).collect();
         let mut read: Option<usize> = None;
+        let delta_series = self.reports_delta_starts(&metric);
+        let mut delta = DeltaStarts::default();
         for (index, timestamp) in indices.iter().zip(&timestamps) {
             let index = *index as usize;
             let position = grid_position(&grid, *timestamp)?;
@@ -892,7 +933,11 @@ impl InstantRuntime {
                     *slot = owned(sample)?;
                 }
                 read = Some(index);
+                if delta_series {
+                    delta.read(&row);
+                }
             }
+            delta.shift(&mut row, i128::from(*timestamp) - i128::from(time[index]))?;
             self.push_row(position, &row)?;
         }
         match self.output.finish(metric.clone())? {
@@ -912,6 +957,13 @@ impl InstantRuntime {
         } else {
             self.output.push_samples(position, row)
         }
+    }
+
+    /// Whether the selection moves the starts of `metric`'s histograms with their reported time; see
+    /// [`DeltaStarts`]. Only the statement root's rows do: inside an expression the start feeds reset
+    /// detection, which reads the stored one.
+    fn reports_delta_starts(&self, metric: &SeriesLabels) -> bool {
+        self.selection.value == InstantValue::Row && is_delta_temporality(metric)
     }
 
     /// The labels this selection reports a series under: `timestamp(x)` drops the metric name.
@@ -951,6 +1003,52 @@ impl InstantRuntime {
             Some(series) => EvaluatedChunk::try_new(series, true),
             None => no_row_chunk(&self.answer, self.output_metric(metric)?),
         }
+    }
+}
+
+/// The stored start timestamps of a row selected from an OTLP delta series.
+///
+/// A delta sample counts what happened between its start and its own time, and a root instant
+/// selection reports it at the evaluation time, so the start moves with it and the reported sample
+/// keeps its duration. A start of zero states none and stays.
+///
+/// One buffer serves a whole series and is filled only for rows holding a histogram with a known
+/// start, so scalar delta series never allocate it.
+#[derive(Default)]
+struct DeltaStarts(Vec<Option<i64>>);
+
+impl DeltaStarts {
+    /// Records the stored starts of `row`, the source row just read.
+    fn read(&mut self, row: &[Option<GridSample>]) {
+        self.0.clear();
+        if row.iter().any(|slot| known_start(slot).is_some()) {
+            self.0.extend(row.iter().map(known_start));
+        }
+    }
+
+    /// Sets the starts of `row` to the stored ones moved by `shift_ms`, the reported time minus
+    /// the sample's own.
+    fn shift(&self, row: &mut [Option<GridSample>], shift_ms: i128) -> Result<()> {
+        for (slot, stored) in row.iter_mut().zip(&self.0) {
+            if let (Some(GridSample::Histogram(histogram)), Some(stored)) = (slot, stored) {
+                let start = i128::from(*stored) + shift_ms;
+                histogram.start_timestamp = Some(i64::try_from(start).map_err(|_| {
+                    DataFusionError::Execution(
+                        "the start timestamp of a reported delta histogram overflows".to_string(),
+                    )
+                })?);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn known_start(slot: &Option<GridSample>) -> Option<i64> {
+    match slot {
+        Some(GridSample::Histogram(histogram)) => {
+            histogram.start_timestamp.filter(|&start| start != 0)
+        }
+        _ => None,
     }
 }
 
@@ -5465,11 +5563,20 @@ fn valid_values(chunk: &EvaluatedChunk) -> usize {
         .series
         .fields
         .iter()
-        .map(|field| {
-            field
+        .flat_map(Samples::segments)
+        .map(|segment| match segment.dense() {
+            Some(DenseSamplesRef::Float(values)) => values.len() - values.null_count(),
+            Some(DenseSamplesRef::Histogram(histograms)) => {
+                histograms.len() - histograms.indices().null_count()
+            }
+            Some(DenseSamplesRef::Mixed(mixed)) => {
+                mixed.len() - mixed.floats().null_count() + mixed.len()
+                    - mixed.histograms().indices().null_count()
+            }
+            None => segment
                 .iter()
                 .filter(|sample| !matches!(sample, SampleRef::Missing))
-                .count()
+                .count(),
         })
         .sum()
 }

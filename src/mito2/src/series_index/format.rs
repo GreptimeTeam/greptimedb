@@ -20,9 +20,10 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use datatypes::arrow::buffer::ScalarBuffer;
 use datatypes::arrow::datatypes::{Field, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::consts::ReservedColumnId;
 
@@ -70,8 +71,8 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) page_batches: bool,
     /// Exact selection. A block whose key is absent here is never read, even when its
     /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
-    /// from these keys.
-    pub(crate) keys: Option<BTreeSet<ExactSeriesKey>>,
+    /// from these keys, so the selection cannot disagree with itself.
+    pub(crate) keys: Option<Arc<BTreeSet<ExactSeriesKey>>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
@@ -119,6 +120,28 @@ impl std::ops::Deref for SamplesBatch {
     }
 }
 
+/// Sequences needed to order Put rows that overlap another input.
+pub(crate) enum PutSequence {
+    Constant(u64),
+    PerRow(ScalarBuffer<u64>),
+}
+
+/// Strictly increasing millisecond timestamps and non-null Float64 Put values.
+pub(crate) struct FloatPutBlock {
+    pub(crate) time: ScalarBuffer<i64>,
+    pub(crate) values: ScalarBuffer<f64>,
+    pub(crate) sequence: PutSequence,
+}
+
+/// Arrow batches or a float Put block for one exact series key.
+pub(crate) enum MergeSamples {
+    Batch(SamplesBatch),
+    FloatPut {
+        key: ExactSeriesKey,
+        block: FloatPutBlock,
+    },
+}
+
 pub(crate) trait SamplesFormatReader: Send + Sync {
     fn supports_page_batches(&self) -> bool {
         false
@@ -127,6 +150,15 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
+
+    /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
+    fn read_for_merge(
+        &self,
+        request: SamplesReadRequest,
+        _allow_float_put: bool,
+    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+        Ok(Box::pin(self.read(request)?.map_ok(MergeSamples::Batch)))
+    }
 }
 
 /// Reads a column ID from an artifact schema field.

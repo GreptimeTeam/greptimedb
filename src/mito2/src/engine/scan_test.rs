@@ -28,11 +28,11 @@ use common_error::status_code::StatusCode;
 use common_recordbatch::{DfRecordBatch, RecordBatches};
 use common_test_util::flight::encode_to_flight_data;
 use common_time::Timestamp;
-use datafusion::physical_plan::VerboseDisplay;
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, lit as physical_lit,
 };
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::{VerboseDisplay, displayable};
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Operator, col, lit};
 use datatypes::arrow::array::{
@@ -63,6 +63,7 @@ use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
     FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
+use table::table::scan::RegionScanExec;
 
 use crate::config::MitoConfig;
 use crate::error::Error;
@@ -835,6 +836,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         .create_engine(MitoConfig {
             num_workers: 1,
             experimental_enable_series_index: true,
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
             experimental_series_index_bucket_width: Duration::from_secs(10),
             experimental_series_index_min_files: 100,
             schedule_compaction_after_edit: false,
@@ -846,13 +848,6 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     let table_dir = request.table_dir.clone();
     engine
         .handle_request(id, RegionRequest::Create(request))
-        .await?;
-    // Opening a region wakes periodic maintenance on this worker.
-    let other = RegionId::new(1234, 1);
-    let other_request = sparse_metric_create_request("narthex");
-    let other_dir = other_request.table_dir.clone();
-    engine
-        .handle_request(other, RegionRequest::Create(other_request))
         .await?;
     let region = engine.get_region(id).unwrap();
     let pause = engine.pause_compaction(id).await?;
@@ -935,6 +930,10 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         Ok(sort_batches_and_print(&rows, &["ts"]))
     };
     let discovery = scan().await?;
+    // Drain the flush wakes before publishing the inputs for the manual merges.
+    engine
+        .handle_request(id, build_series_index_request())
+        .await?;
     let neighbor = seed.series_indexes_to_add[0].clone();
     let watermark = seed
         .series_indexes_to_add
@@ -972,20 +971,9 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     drop(pinned_reader);
     for expected in [5, 2] {
         reads.lock().unwrap().clear();
-        if expected == 5 {
-            engine
-                .handle_request(id, build_series_index_request())
-                .await?;
-        } else {
-            reopen_region(&engine, other, other_dir.clone(), true, HashMap::new()).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while region.version().ssts.series_indexes().len() != expected {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("periodic reconciliation did not compact the remaining inputs");
-        }
+        engine
+            .handle_request(id, build_series_index_request())
+            .await?;
         assert_eq!(expected, region.version().ssts.series_indexes().len());
         let paths = reads.lock().unwrap();
         assert!(paths.iter().any(|p| p.ends_with(".series")));
@@ -2938,6 +2926,78 @@ async fn test_max_concurrent_scan_files_with_format(flat_format: bool, estimated
         let error = scanner.check_scan_limit().unwrap_err();
         assert_eq!(StatusCode::RateLimited, error.status_code());
     }
+}
+
+#[tokio::test]
+async fn test_scan_tree_render() -> Result<(), Box<dyn std::error::Error>> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for (id, append_mode, distribution, expected) in [
+        (
+            1,
+            false,
+            None,
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│          SeqScan          │
+│                           │
+│       partitions: 1       │
+│      region: 1(0, 1)      │
+└───────────────────────────┘
+",
+        ),
+        (
+            2,
+            true,
+            None,
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│       UnorderedScan       │
+│                           │
+│       partitions: 1       │
+│      region: 2(0, 2)      │
+└───────────────────────────┘
+",
+        ),
+        (
+            3,
+            false,
+            Some(TimeSeriesDistribution::PerSeries),
+            "\
+┌───────────────────────────┐
+│       RegionScanExec      │
+│    --------------------   │
+│         SeriesScan        │
+│                           │
+│        mode: legacy       │
+│       partitions: 1       │
+│      region: 3(0, 3)      │
+└───────────────────────────┘
+",
+        ),
+    ] {
+        let region_id = RegionId::new(0, id);
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", &append_mode.to_string())
+            .build();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+
+        let request = ScanRequest {
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.handle_query(region_id, request.clone()).await?;
+        let plan = RegionScanExec::new(scanner, request, None)?;
+        let tree = displayable(&plan).tree_render().to_string();
+        assert_eq!(expected, tree, "Expected:\n{expected}Actual:\n{tree}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -6555,7 +6615,6 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
     use common_query::series_frame::{series_frame_ordering, unpack_raw_series};
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
-    use table::table::scan::RegionScanExec;
     let native_scanner = engine
         .handle_query(region_id, request.clone())
         .await
@@ -7430,7 +7489,6 @@ async fn test_mito_raw_series_int64_predicate_uses_original_precision() {
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
     use datatypes::series::SeriesOrdering;
-    use table::table::scan::RegionScanExec;
     let native_request = ScanRequest {
         projection: Some(vec![2, 3]),
         filters: vec![
@@ -7763,7 +7821,6 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
     // wrappers installed after planning must be caught at execute time.
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
-    use table::table::scan::RegionScanExec;
     let dynamic_request = ScanRequest {
         distribution: Some(TimeSeriesDistribution::PerSeries),
         preserve_pk_dictionary_encoding: true,

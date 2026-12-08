@@ -394,7 +394,17 @@ impl HeartbeatTask {
                     _ = &mut sleep => {
                         // Read opening first so a completed open is covered by either snapshot.
                         let opening_regions = region_server_clone.opening_regions();
-                        let region_stats = Self::load_region_stats(&region_server_clone);
+                        let region_server = region_server_clone.clone();
+                        let region_stats = match common_runtime::spawn_blocking_hb(move || {
+                            Self::load_region_stats(&region_server)
+                        }).await {
+                            Ok(stats) => stats,
+                            Err(e) => {
+                                error!(e; "Failed to collect region statistics for heartbeat");
+                                sleep.as_mut().reset(Instant::now() + Duration::from_millis(interval));
+                                continue;
+                            }
+                        };
                         let opening_regions = if opening_regions.is_empty() {
                             Vec::new()
                         } else {

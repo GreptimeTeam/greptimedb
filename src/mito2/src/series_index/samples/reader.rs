@@ -15,18 +15,21 @@
 //! Lazy, selective sample reads with independent traversal and pinned lifetimes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
     ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt32Array, UInt64Array, new_null_array,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
+    UInt64Array, new_null_array,
 };
+use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::arrow::compute::{cast, take};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use object_store::ObjectStore;
 use snafu::ResultExt;
@@ -39,14 +42,17 @@ use crate::cache::columnar::{
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
-use crate::series_index::format::{SamplesBatch, SamplesFormatReader, SamplesReadRequest};
+use crate::series_index::format::{
+    FloatPutBlock, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+};
 use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    Manifest, MetricSeriesId, TimestampUnit, codec, histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit, codec,
+    histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -68,14 +74,46 @@ fn samples_meta(handle: &FileHandle) -> Result<&NarthexSamplesMeta> {
 
 fn decode_float_column(
     bytes: &[u8],
+    encoding: u16,
     rows: usize,
     nulls: u32,
-    selected: impl Iterator<Item = usize>,
+    selected: Range<usize>,
 ) -> Result<ArrayRef> {
+    if nulls == 0 {
+        return Ok(Arc::new(Float64Array::new(
+            decode_nonnull_float_column(bytes, encoding, rows, selected)?,
+            None,
+        )));
+    }
+    require(
+        encoding != SHUFFLED_FLOAT64_ENCODING,
+        "shuffled samples float chunk has nulls",
+    )?;
+    if encoding != FLOAT64_ENCODING {
+        return Err(unsupported("samples Float64 encoding"));
+    }
     let values = codec::decode_float(bytes, rows, nulls)?;
     Ok(Arc::new(Float64Array::from_iter(
         selected.map(|i| values[i].map(f64::from_bits)),
     )))
+}
+
+fn decode_nonnull_float_column(
+    bytes: &[u8],
+    encoding: u16,
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<ScalarBuffer<f64>> {
+    match encoding {
+        SHUFFLED_FLOAT64_ENCODING => {
+            Ok(codec::decode_shuffled_float(bytes, rows, selected)?.into())
+        }
+        FLOAT64_ENCODING => Ok(
+            ScalarBuffer::from(codec::decode_nonnull_float(bytes, rows)?)
+                .slice(selected.start, selected.len()),
+        ),
+        _ => Err(unsupported("samples Float64 encoding")),
+    }
 }
 
 impl NarthexBulkPart {
@@ -139,13 +177,13 @@ impl NarthexBulkPart {
                             payload.encoding,
                             rows,
                         )?))),
-                        3 => Ok(Arc::new(UInt8Array::from(codec::decode_operations(
+                        3 => Ok(Arc::new(codec::decode_operations(
                             &bytes,
                             payload.encoding,
                             rows,
-                        )?))),
+                        )?)),
                         _ if *ty == DataType::Float64 => {
-                            decode_float_column(&bytes, rows, col.nulls, 0..rows)
+                            decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
                         }
                         _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
                     }
@@ -378,6 +416,23 @@ impl SamplesFormatReader for SamplesReader {
         &self,
         request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
+        Ok(Box::pin(self.read_for_merge(request, false)?.and_then(
+            |output| async move {
+                match output {
+                    MergeSamples::Batch(batch) => Ok(batch),
+                    MergeSamples::FloatPut { .. } => {
+                        Err(invalid("unexpected typed Put merge output"))
+                    }
+                }
+            },
+        )))
+    }
+
+    fn read_for_merge(
+        &self,
+        request: SamplesReadRequest,
+        allow_float_put: bool,
+    ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
         let schema = self.schema();
         let mut projection = Vec::new();
         let mut seen = HashSet::new();
@@ -520,7 +575,7 @@ impl SamplesFormatReader for SamplesReader {
                             None => None,
                         };
                         for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
-                            yield batch;
+                            yield MergeSamples::Batch(batch);
                         }
                     }
                 }
@@ -600,7 +655,10 @@ impl SamplesFormatReader for SamplesReader {
                     // `KeyRef` is the cache key; its fields are readable, so the map needs no
                     // ordering or hashing of the reference type itself.
                     let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
-                    let mut frames = GroupKeyReader::default();
+                    let mut frames = GroupKeyReader {
+                        selection: request.keys.as_deref(),
+                        ..Default::default()
+                    };
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
                             let Some(child) = children.next() else { break; };
@@ -699,24 +757,26 @@ impl SamplesFormatReader for SamplesReader {
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
-                                read_block(&payload, block, &manifest, &request, buffers_consumer.as_ref(), &projection, &field_ids, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
+                                read_block(&payload, block, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &field_ids, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                // The key is copied only now: `read_block` has just reserved the
-                                // bytes the batch retains, so the clone is paid for before it
-                                // happens instead of being allocated first and charged after.
+                                // `read_block` reserves the key bytes the batch can retain
+                                // after the group or selection is released.
                                 let key = group_keys
                                     .get(&key_id)
                                     .ok_or_else(|| invalid("missing sample key"))?
                                     .as_ref().clone();
                                 *metrics.counts.entry("batches").or_default() += 1;
-                                *metrics.counts.entry("output_rows").or_default() += batch.num_rows() as u64;
-                                // The block's key is emitted once, not once per row.
-                                yield SamplesBatch::Series { batch, key };
+                                let (rows, output) = match batch {
+                                    DecodedBlock::Arrow(batch) => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key })),
+                                    DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { key, block }),
+                                };
+                                *metrics.counts.entry("output_rows").or_default() += rows as u64;
+                                yield output;
                             }
                             previous = Some(order); adjacent = true;
                         }
@@ -806,12 +866,13 @@ pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize
 }
 
 #[derive(Default)]
-struct GroupKeyReader {
+struct GroupKeyReader<'a> {
+    selection: Option<&'a BTreeSet<ExactSeriesKey>>,
     offsets: Vec<u64>,
     cached: Option<(usize, bytes::Bytes)>,
 }
 
-impl GroupKeyReader {
+impl GroupKeyReader<'_> {
     async fn load_directory(
         &mut self,
         reader: &PartArea,
@@ -920,9 +981,7 @@ impl GroupKeyReader {
             }
             if matching.is_none() {
                 if !spans_frames {
-                    return ExactSeriesKey::from_prevalidated_sparse_key(slice)
-                        .map(Arc::new)
-                        .ok_or_else(|| invalid("truncated sample key prefix"));
+                    return self.reuse_or_decode_key(slice).map(Arc::new);
                 }
                 if consumed == 0 {
                     assembled.reserve_exact(assembly_bytes);
@@ -935,12 +994,20 @@ impl GroupKeyReader {
         if let Some(prior) = matching {
             return Ok(Arc::clone(prior));
         }
-        let key = ExactSeriesKey::from_prevalidated_sparse_key(&assembled)
-            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        let key = self.reuse_or_decode_key(&assembled)?;
         if let Some(pool) = pool {
             pool.shrink(length);
         }
         Ok(Arc::new(key))
+    }
+
+    fn reuse_or_decode_key(&self, bytes: &[u8]) -> Result<ExactSeriesKey> {
+        // The complete stored key determines whether it shares discovery's identity.
+        if let Some(key) = self.selection.and_then(|keys| keys.get(bytes)) {
+            return Ok(key.clone());
+        }
+        ExactSeriesKey::from_prevalidated_sparse_key(bytes)
+            .ok_or_else(|| invalid("truncated sample key prefix"))
     }
 }
 
@@ -1016,7 +1083,10 @@ fn load_column_chunk<'a>(
         1 => matches!(column.payload.encoding, 1 | 2),
         2 => matches!(column.payload.encoding, 3 | 4),
         3 => matches!(column.payload.encoding, 6 | 7),
-        4 => matches!(column.payload.encoding, 5 | histogram::ENCODING),
+        4 => matches!(
+            column.payload.encoding,
+            FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
+        ),
         _ => false,
     };
     if !allowed {
@@ -1065,8 +1135,6 @@ struct ReadScratch {
     merged: Vec<std::ops::Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
     buffers: HashMap<u64, bytes::Bytes>,
-    /// Row indices this block keeps.
-    selected: Vec<usize>,
     /// Projection indices in physical order.
     sorted: Vec<usize>,
     /// Projected arrays waiting for the batch's column order.
@@ -1090,7 +1158,6 @@ impl ReadScratch {
         self.ranges.clear();
         self.merged.clear();
         self.buffers.clear();
-        self.selected.clear();
         self.sorted.clear();
         self.arrays.clear();
     }
@@ -1104,12 +1171,18 @@ fn timestamp_array(values: impl Iterator<Item = i64>, unit: TimestampUnit) -> Ar
         TimestampUnit::Nanosecond => Arc::new(TimestampNanosecondArray::from_iter_values(values)),
     }
 }
+enum DecodedBlock {
+    Arrow(RecordBatch),
+    FloatPut(FloatPutBlock),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_block(
     reader: &PartArea,
     block: &Block,
     manifest: &Manifest,
     request: &SamplesReadRequest,
+    allow_float_put: bool,
     buffers_consumer: Option<&MemoryConsumer>,
     projection: &[usize],
     field_ids: &HashSet<u32>,
@@ -1118,7 +1191,7 @@ async fn read_block(
     scratch: &mut ReadScratch,
     decoder: &mut codec::PayloadDecoder,
     metrics: &mut ColumnarReadMetrics,
-) -> Result<Option<(RecordBatch, Option<MemoryReservation>)>> {
+) -> Result<Option<(DecodedBlock, Option<MemoryReservation>)>> {
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || projection.contains(&2);
@@ -1176,7 +1249,7 @@ async fn read_block(
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
     for column in &columns {
-        if let Some(bytes) = prefetched.buffers.get(&column.payload.offset) {
+        if let Some(bytes) = prefetched.get(column.payload.offset) {
             scratch.buffers.insert(column.payload.offset, bytes.clone());
         }
     }
@@ -1200,9 +1273,8 @@ async fn read_block(
         .await?;
     }
     let decode_started = Instant::now();
-    scratch.selected.clear();
-    scratch.selected.reserve(block.rows as usize);
-    scratch.selected.extend(0..block.rows as usize);
+    let rows = block.rows as usize;
+    let mut selected = 0..rows;
     let mut times = None;
     if needs_time {
         let column = &block.columns[0];
@@ -1216,13 +1288,15 @@ async fn read_block(
                 && values.last().map(|v| *v as i64) == Some(block.max),
             "sample timestamp bounds mismatch",
         )?;
-        scratch.selected.retain(|&i| {
-            request
-                .start
-                .is_none_or(|start| (values[i] as i64) >= start)
-                && request.end.is_none_or(|end| (values[i] as i64) < end)
-        });
-        if scratch.selected.is_empty() {
+        if boundary {
+            if let Some(start) = request.start {
+                selected.start = values.partition_point(|&time| (time as i64) < start);
+            }
+            if let Some(end) = request.end {
+                selected.end = values.partition_point(|&time| (time as i64) < end);
+            }
+        }
+        if selected.is_empty() {
             metrics.add_elapsed("columnar_decode", decode_started.elapsed());
             return Ok(None);
         }
@@ -1247,6 +1321,72 @@ async fn read_block(
         .await?;
     }
     let decode_started = Instant::now();
+    if allow_float_put
+        && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond)
+        && times.as_ref().is_some_and(|time| {
+            if block.columns[0].payload.encoding == 1 {
+                rows == 1 || block.min < block.max
+            } else {
+                time.windows(2).all(|pair| pair[0] != pair[1])
+            }
+        })
+        && block.columns[2].payload.encoding == 6
+        && projection.contains(&2)
+        && projection.contains(&3)
+        && projection.contains(&4)
+        && field_ids.len() == 1
+        && let Some(field) = manifest
+            .fields
+            .iter()
+            .find(|field| field_ids.contains(&field.column_id))
+        && !field.is_histogram()
+        && let Some(value) = block.columns.iter().find(|c| {
+            c.role == 4
+                && c.id == field.column_id
+                && c.nulls == 0
+                && matches!(
+                    c.payload.encoding,
+                    FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
+                )
+        })
+    {
+        let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
+        require(
+            operation.len() == 1 && operation[0] <= 1,
+            "invalid constant sample operation",
+        )?;
+        if operation[0] == api::v1::OpType::Put as u8 {
+            let column = &block.columns[1];
+            let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+            let start = selected.start;
+            let len = selected.len();
+            let sequence = if column.payload.encoding == 3 {
+                PutSequence::Constant(u64::from_le_bytes(
+                    sequence
+                        .try_into()
+                        .map_err(|_| invalid("invalid constant sample sequence"))?,
+                ))
+            } else {
+                let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
+                PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
+            };
+            let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
+            let values =
+                decode_nonnull_float_column(payload, value.payload.encoding, rows, selected)?;
+            let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
+            let time = ScalarBuffer::from(Buffer::from_vec(time)).slice(start, len);
+            *metrics.counts.entry("float_put_blocks").or_default() += 1;
+            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            return Ok(Some((
+                DecodedBlock::FloatPut(FloatPutBlock {
+                    time,
+                    values,
+                    sequence,
+                }),
+                reservation,
+            )));
+        }
+    }
     scratch.arrays.clear();
     // Visit columns in physical order, regardless of requested output order.
     scratch.sorted.clear();
@@ -1255,7 +1395,6 @@ async fn read_block(
     // The exact key column is never projected: it is returned with the batch instead,
     // so a block of any row count carries one key in total.
     for &index in scratch.sorted.iter() {
-        let selected = &scratch.selected;
         let array: ArrayRef = if index == 0 {
             Arc::new(UInt32Array::from(vec![block.id.table_id; selected.len()]))
         } else if index == 1 {
@@ -1267,7 +1406,7 @@ async fn read_block(
                         .as_ref()
                         .ok_or_else(|| invalid("missing decoded sample time"))?;
                     timestamp_array(
-                        selected.iter().map(|&i| values[i] as i64),
+                        values[selected.clone()].iter().map(|&value| value as i64),
                         manifest.timestamp.unit,
                     )
                 }
@@ -1285,8 +1424,9 @@ async fn read_block(
                             "unordered sample sequences",
                         )?;
                     }
-                    Arc::new(UInt64Array::from_iter_values(
-                        selected.iter().map(|&i| values[i]),
+                    Arc::new(UInt64Array::new(
+                        ScalarBuffer::from(values).slice(selected.start, selected.len()),
+                        None,
                     ))
                 }
                 4 => {
@@ -1296,9 +1436,8 @@ async fn read_block(
                         column.payload.encoding,
                         block.rows as usize,
                     )?;
-                    Arc::new(UInt8Array::from_iter_values(
-                        selected.iter().map(|&i| values[i]),
-                    ))
+                    // Sorted timestamps and half-open time clipping leave a contiguous slice.
+                    Arc::new(values.slice(selected.start, selected.len()))
                 }
                 field => {
                     let field = manifest
@@ -1348,7 +1487,7 @@ async fn read_block(
                                     take(
                                         &array,
                                         &UInt32Array::from_iter_values(
-                                            selected.iter().map(|&i| i as u32),
+                                            selected.clone().map(|i| i as u32),
                                         ),
                                         None,
                                     )
@@ -1362,9 +1501,10 @@ async fn read_block(
                     } else if let Some(column) = column {
                         decode_float_column(
                             load_column_chunk(&scratch.buffers, column, decoder)?,
+                            column.payload.encoding,
                             block.rows as usize,
                             column.nulls,
-                            selected.iter().copied(),
+                            selected.clone(),
                         )?
                     } else {
                         Arc::new(Float64Array::from(vec![None::<f64>; selected.len()]))
@@ -1386,11 +1526,11 @@ async fn read_block(
     let batch = RecordBatch::try_new_with_options(
         schema,
         output,
-        &RecordBatchOptions::new().with_row_count(Some(scratch.selected.len())),
+        &RecordBatchOptions::new().with_row_count(Some(selected.len())),
     )
     .context(NewRecordBatchSnafu)?;
     metrics.add_elapsed("columnar_decode", decode_started.elapsed());
-    Ok(Some((batch, reservation)))
+    Ok(Some((DecodedBlock::Arrow(batch), reservation)))
 }
 
 /// Fetch selected ranges with bounded gap coalescing and shared-buffer slices.
@@ -1552,7 +1692,7 @@ fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std:
 /// block's slices are copied out first. The block's own reservation already covers them.
 fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
     for (offset, bytes) in buffers.iter_mut() {
-        if prefetched.buffers.contains_key(offset) {
+        if prefetched.get(*offset).is_some() {
             *bytes = bytes::Bytes::copy_from_slice(bytes);
         }
     }
@@ -1567,8 +1707,28 @@ fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u
 #[derive(Default)]
 struct PrefetchedBlocks {
     end: usize,
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: Vec<(u64, bytes::Bytes)>,
+    next: usize,
     _reservation: Option<MemoryReservation>,
+}
+
+impl PrefetchedBlocks {
+    fn get(&mut self, offset: u64) -> Option<&bytes::Bytes> {
+        let next = self.next;
+        let index = if self
+            .buffers
+            .get(next)
+            .is_some_and(|entry| entry.0 == offset)
+        {
+            next
+        } else {
+            self.buffers
+                .binary_search_by_key(&offset, |entry| entry.0)
+                .ok()?
+        };
+        self.next = index + 1;
+        Some(&self.buffers[index].1)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1656,18 +1816,26 @@ async fn prefetch_blocks(
             ..Default::default()
         });
     }
-    let mut buffers = HashMap::new();
-    fetch_columns(
-        reader,
-        &columns,
-        &mut buffers,
-        reservation.as_ref(),
-        metrics,
-    )
-    .await?;
+    // The leaf validates nonempty payloads in offset order across its blocks.
+    // Selecting projected columns retains that order.
+    let ranges = columns
+        .into_iter()
+        .map(|column| Ok(column.payload.offset..column.payload.end()?))
+        .collect::<Result<Vec<_>>>()?;
+    let fetched = if ranges.is_empty() {
+        Vec::new()
+    } else {
+        fetch_ranges(reader, &ranges, reservation.as_ref(), metrics).await?
+    };
+    let buffers = ranges
+        .into_iter()
+        .map(|range| range.start)
+        .zip(fetched)
+        .collect();
     Ok(PrefetchedBlocks {
         end,
         buffers,
+        next: 0,
         _reservation: reservation,
     })
 }
@@ -1708,7 +1876,6 @@ mod tests {
         scratch
             .buffers
             .insert(0, bytes::Bytes::from_static(b"payload"));
-        scratch.selected.extend([0, 1, 2]);
         scratch.sorted.extend([1, 2, 5]);
         scratch
             .arrays
@@ -1716,7 +1883,6 @@ mod tests {
         let ranges = scratch.ranges.capacity();
         let merged = scratch.merged.capacity();
         let buffers = scratch.buffers.capacity();
-        let selected = scratch.selected.capacity();
         let sorted = scratch.sorted.capacity();
 
         scratch.release();
@@ -1724,7 +1890,6 @@ mod tests {
         assert!(scratch.ranges.is_empty() && scratch.ranges.capacity() == ranges);
         assert!(scratch.merged.is_empty() && scratch.merged.capacity() == merged);
         assert!(scratch.buffers.is_empty() && scratch.buffers.capacity() == buffers);
-        assert!(scratch.selected.is_empty() && scratch.selected.capacity() == selected);
         assert!(scratch.sorted.is_empty() && scratch.sorted.capacity() == sorted);
         assert!(scratch.arrays.is_empty());
     }

@@ -366,7 +366,6 @@ mod tests {
     use common_function::scalars::json::json_get::JsonGetWithType;
     use common_function::scalars::matches::MatchesFunction;
     use common_function::scalars::matches_term::MatchesTermFunction;
-    use common_function::scalars::udf::create_udf;
     use datafusion::functions::string::lower;
     use datafusion_common::Column;
     use datafusion_expr::expr::{Like, ScalarFunction};
@@ -472,10 +471,7 @@ mod tests {
         if let Some(ty) = ty {
             args.push(Expr::Literal(ty, None));
         }
-        Expr::ScalarFunction(ScalarFunction::new_udf(
-            Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
-            args,
-        ))
+        Expr::ScalarFunction(ScalarFunction::new_udf(JsonGetWithType::udf(), args))
     }
 
     fn mock_metadata() -> RegionMetadata {

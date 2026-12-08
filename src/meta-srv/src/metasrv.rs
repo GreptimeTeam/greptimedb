@@ -528,7 +528,7 @@ pub struct SelectorFactoryContext {
 pub trait SelectorFactory: Send + Sync {
     fn build(&self, ctx: SelectorFactoryContext) -> SelectorRef;
 
-    /// Builds the resolver shared by allocation and failover callers.
+    /// Builds the optional affinity resolver used by placement flows.
     ///
     /// The accessor includes last-known records of inactive source nodes; discovery
     /// is the shared scheduling-aware view of active nodes.

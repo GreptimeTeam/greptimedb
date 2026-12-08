@@ -466,14 +466,6 @@ impl MetasrvBuilder {
         let region_migration_manager = Arc::new(region_migration_manager);
         region_migration_manager.try_start()?;
 
-        let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
-            procedure_manager.clone(),
-            table_metadata_manager.clone(),
-            node_scheduling_manager.clone(),
-            region_migration_manager.clone(),
-            selector_ctx.clone(),
-        ));
-        drain_datanode_manager.try_start()?;
         let affinity_resolver = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<SelectorFactoryRef>())
@@ -483,6 +475,16 @@ impl MetasrvBuilder {
                     selector_ctx.peer_discovery.clone(),
                 )
             });
+        let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
+            procedure_manager.clone(),
+            table_metadata_manager.clone(),
+            node_scheduling_manager.clone(),
+            region_migration_manager.clone(),
+            selector_ctx.clone(),
+            selector.clone(),
+            affinity_resolver.clone(),
+        ));
+        drain_datanode_manager.try_start()?;
         let region_supervisor_selector = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<RegionStatAwareSelectorRef>());
