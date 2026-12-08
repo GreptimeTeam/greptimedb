@@ -51,7 +51,7 @@ use snafu::{IntoError, ResultExt};
 pub use statistics::{Statistics, TimerGuard};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{ColumnId, FileId, RegionId};
+use store_api::storage::{FileId, RegionId};
 use strum::IntoStaticStr;
 use tokio::sync::mpsc::Sender;
 
@@ -168,9 +168,8 @@ pub(crate) fn trigger_index_background_download(
 /// One index successfully written into the enclosing Puffin file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedEntry {
-    /// Indexed column. `None` is reserved for file-level built-in indexes, such as
-    /// JSON-path-only indexes; these appear only in `available_indexes`.
-    pub column_id: Option<ColumnId>,
+    /// Column or JSON path indexed by the creator.
+    pub target: IndexTarget,
     /// Registered index identity.
     pub kind: crate::sst::index::kind::IndexKind,
     /// Fulltext bloom version published in column metadata. Extension format
@@ -189,9 +188,9 @@ impl CompletedEntry {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.column_id.is_none() && !self.kind.is_builtin() {
+        if !self.kind.is_builtin() && matches!(self.target, IndexTarget::JsonPath(_)) {
             return InvalidConfigSnafu {
-                reason: "extension index completion requires a column id".to_string(),
+                reason: "extension indexes do not yet support JSON path targets".to_string(),
             }
             .fail();
         }
@@ -227,19 +226,27 @@ impl IndexOutput {
 
     /// Builds column metadata, rejecting values that cannot be represented on disk.
     pub fn build_indexes(&self) -> Result<Vec<ColumnIndexMetadata>> {
-        let mut map: BTreeMap<ColumnId, ColumnIndexMetadata> = BTreeMap::new();
+        let mut map = BTreeMap::new();
         for kind in self.build_available_indexes() {
             for entry in self
                 .entries
                 .iter()
                 .filter(|entry| entry.kind.index_type() == kind)
             {
-                let Some(column_id) = entry.column_id else {
-                    continue;
+                let (column_id, json_path) = match &entry.target {
+                    IndexTarget::ColumnId(id) => (*id, None),
+                    IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
                 };
-                let metadata = map.entry(column_id).or_default();
-                metadata.column_id = column_id;
-                metadata.created_indexes.push(kind);
+                let metadata =
+                    map.entry((column_id, json_path))
+                        .or_insert_with(|| ColumnIndexMetadata {
+                            column_id,
+                            json_path: json_path.map(<[_]>::to_vec),
+                            ..Default::default()
+                        });
+                if !metadata.created_indexes.contains(&kind) {
+                    metadata.created_indexes.push(kind);
+                }
                 if kind == IndexType::FulltextIndex {
                     metadata.fulltext_bloom_version = entry.fulltext_bloom_version()?;
                 }
@@ -1211,7 +1218,8 @@ impl IndexBuildTask {
             if (existing_column || legacy_kind)
                 && !output.entries.iter().any(|completed| {
                     completed.kind == entry.kind
-                        && (legacy_kind || completed.column_id == Some(entry.column_id))
+                        && (legacy_kind
+                            || completed.target == IndexTarget::ColumnId(entry.column_id))
                 })
             {
                 warn!(
@@ -2534,13 +2542,13 @@ mod tests {
                 return Err(provider_test_error());
             }
             let mut entries = vec![CompletedEntry {
-                column_id: Some(0),
+                target: IndexTarget::ColumnId(0),
                 kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
                 format_version: 2,
             }];
             if self.0 == ProviderFailure::CompletePair {
                 entries.push(CompletedEntry {
-                    column_id: Some(1),
+                    target: IndexTarget::ColumnId(1),
                     ..entries[0].clone()
                 });
             }
@@ -2939,10 +2947,11 @@ mod tests {
     }
 
     #[test]
-    fn test_file_level_completion_preserves_json_only_index() {
+    fn test_completion_preserves_json_only_index() {
+        let path = vec!["name".to_string()];
         let output = IndexOutput {
             entries: vec![CompletedEntry {
-                column_id: None,
+                target: IndexTarget::new_json_path(1, path.clone()).unwrap(),
                 kind: kind::IndexKind::Inverted,
                 format_version: 0,
             }],
@@ -2952,7 +2961,15 @@ mod tests {
             output.build_available_indexes().as_slice(),
             &[IndexType::InvertedIndex]
         );
-        assert!(output.build_indexes().unwrap().is_empty());
+        assert_eq!(
+            output.build_indexes().unwrap(),
+            vec![ColumnIndexMetadata {
+                column_id: 1,
+                json_path: Some(path),
+                created_indexes: smallvec![IndexType::InvertedIndex],
+                ..Default::default()
+            }]
+        );
     }
 
     #[test]
@@ -2972,7 +2989,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(position, kind)| CompletedEntry {
-                column_id: Some(if position == 6 { 2 } else { 1 }),
+                target: IndexTarget::ColumnId(if position == 6 { 2 } else { 1 }),
                 kind,
                 format_version: 0,
             })
@@ -3007,22 +3024,22 @@ mod tests {
         let output = IndexOutput {
             entries: vec![
                 CompletedEntry {
-                    column_id: Some(2),
+                    target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Bloom,
                     format_version: 0,
                 },
                 CompletedEntry {
-                    column_id: Some(2),
+                    target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Fulltext,
                     format_version: u32::from(FULLTEXT_BLOOM_VERSION),
                 },
                 CompletedEntry {
-                    column_id: Some(2),
+                    target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Inverted,
                     format_version: 0,
                 },
                 CompletedEntry {
-                    column_id: Some(3),
+                    target: IndexTarget::ColumnId(3),
                     kind: IndexKind::Fulltext,
                     format_version: 0,
                 },
@@ -3044,11 +3061,13 @@ mod tests {
             vec![
                 ColumnIndexMetadata {
                     column_id: 2,
+                    json_path: None,
                     created_indexes: expected_kinds.into(),
                     fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
                 },
                 ColumnIndexMetadata {
                     column_id: 3,
+                    json_path: None,
                     created_indexes: vec![IndexType::FulltextIndex].into(),
                     fulltext_bloom_version: 0,
                 },
@@ -3060,7 +3079,7 @@ mod tests {
     fn test_build_indexes_rejects_unrepresentable_fulltext_version() {
         let mut output = IndexOutput {
             entries: vec![CompletedEntry {
-                column_id: Some(7),
+                target: IndexTarget::ColumnId(7),
                 kind: kind::IndexKind::Fulltext,
                 format_version: u8::MAX.into(),
             }],
@@ -3082,7 +3101,7 @@ mod tests {
     #[test]
     fn test_completed_entry_validation() {
         let mut entry = CompletedEntry {
-            column_id: Some(1),
+            target: IndexTarget::ColumnId(1),
             kind: kind::IndexKind::Fulltext,
             format_version: u8::MAX.into(),
         };
@@ -3091,7 +3110,7 @@ mod tests {
         assert!(entry.validate().is_err());
         entry.kind = kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll);
         assert!(entry.validate().is_ok()); // Extension versions belong to Puffin.
-        entry.column_id = None;
+        entry.target = IndexTarget::new_json_path(1, vec!["name".to_string()]).unwrap();
         assert!(entry.validate().is_err());
     }
 
@@ -4136,6 +4155,7 @@ mod tests {
                 .indexes
                 .push(crate::sst::file::ColumnIndexMetadata {
                     column_id: metadata.column_metadatas[0].column_id,
+                    json_path: None,
                     created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],
                     fulltext_bloom_version: 0,
                 });

@@ -14,6 +14,7 @@
 
 //! Planning and creator adapter for the fulltext index.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -28,7 +29,7 @@ use crate::sst::file::FileMeta;
 use crate::sst::index::fulltext_index;
 use crate::sst::index::fulltext_index::creator::{FulltextIndexer, FulltextTarget};
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, column_target_id, normalize_entries, target_column_id,
+    builtin_is_current, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
@@ -143,29 +144,16 @@ impl IndexCreator for FulltextIndexer {
         &mut self,
         writer: &mut SstPuffinWriter,
     ) -> Result<Vec<CompletedEntry>, BoxedError> {
-        let mut columns: Vec<_> = Self::indexed_targets(self)
-            .filter_map(column_target_id)
-            .map(Some)
-            .collect();
-        let bloom_columns: Vec<_> = self
-            .bloom_indexed_targets()
-            .filter_map(column_target_id)
-            .collect();
         let (_, bytes) = Self::finish(self, writer).await.map_err(BoxedError::new)?;
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        if columns.is_empty() {
-            columns.push(None);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        Ok(columns
-            .into_iter()
-            .map(|column_id| CompletedEntry {
-                column_id,
+        let bloom_targets: HashSet<_> = self.bloom_indexed_targets().collect();
+        Ok(Self::indexed_targets(self)
+            .map(|target| CompletedEntry {
+                target: target.clone(),
                 kind: IndexKind::Fulltext,
-                format_version: if column_id.is_some_and(|id| bloom_columns.contains(&id)) {
+                format_version: if bloom_targets.contains(target) {
                     u32::from(fulltext_index::FULLTEXT_BLOOM_VERSION)
                 } else {
                     0

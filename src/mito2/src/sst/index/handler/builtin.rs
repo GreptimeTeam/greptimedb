@@ -71,13 +71,6 @@ fn target_column_id(target: &IndexTarget) -> store_api::storage::ColumnId {
     }
 }
 
-fn column_target_id(target: &IndexTarget) -> Option<store_api::storage::ColumnId> {
-    match target {
-        IndexTarget::ColumnId(id) => Some(*id),
-        IndexTarget::JsonPath(_) => None,
-    }
-}
-
 fn normalize_entries(entries: &mut Vec<PlanEntry>) {
     entries.sort_by_key(|entry| (entry.column_id, entry.format_version));
     entries.dedup_by(|a, b| {

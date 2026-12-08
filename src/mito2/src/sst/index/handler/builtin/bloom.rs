@@ -27,7 +27,7 @@ use crate::read::Batch;
 use crate::sst::file::FileMeta;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, column_target_id, normalize_entries, target_column_id,
+    builtin_is_current, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
@@ -130,23 +130,15 @@ impl IndexCreator for BloomFilterIndexer {
         &mut self,
         writer: &mut SstPuffinWriter,
     ) -> Result<Vec<CompletedEntry>, BoxedError> {
-        let mut columns: Vec<_> = Self::indexed_targets(self)
-            .filter_map(column_target_id)
-            .map(Some)
-            .collect();
+        let targets: Vec<_> = Self::indexed_targets(self).cloned().collect();
         let (_, bytes) = Self::finish(self, writer).await.map_err(BoxedError::new)?;
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        if columns.is_empty() {
-            columns.push(None);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        Ok(columns
+        Ok(targets
             .into_iter()
-            .map(|column_id| CompletedEntry {
-                column_id,
+            .map(|target| CompletedEntry {
+                target,
                 kind: IndexKind::Bloom,
                 format_version: 0,
             })
