@@ -14,8 +14,6 @@
 
 pub mod cached_kv;
 
-use std::sync::LazyLock;
-
 use api::v1::meta::{
     BatchDeleteRequest as PbBatchDeleteRequest, BatchDeleteResponse as PbBatchDeleteResponse,
     BatchGetRequest as PbBatchGetRequest, BatchGetResponse as PbBatchGetResponse,
@@ -26,11 +24,10 @@ use api::v1::meta::{
     PutResponse as PbPutResponse, RangeRequest as PbRangeRequest, RangeResponse as PbRangeResponse,
     ResponseHeader, store_server,
 };
-use common_meta::key::table_route::TableRouteKey;
 use common_meta::kv_backend::KvBackend;
 use common_meta::rpc::store::{
     BatchDeleteRequest, BatchGetRequest, BatchPutRequest, CompareAndPutRequest, DeleteRangeRequest,
-    PutRequest, RangeRequest,
+    PutRequest,
 };
 use snafu::ResultExt;
 use tonic::{Request, Response};
@@ -43,22 +40,15 @@ use crate::service::GrpcResult;
 #[async_trait::async_trait]
 impl store_server::Store for Metasrv {
     async fn range(&self, req: Request<PbRangeRequest>) -> GrpcResult<PbRangeResponse> {
-        static TABLE_ROUTE_PREFIX: LazyLock<Vec<u8>> = LazyLock::new(TableRouteKey::range_prefix);
-
-        let req: RangeRequest = req.into_inner().into();
-        let backend: &dyn KvBackend<Error = _> = if req.range_end.is_empty()
-            && !req.keys_only
-            && req.key.starts_with(&TABLE_ROUTE_PREFIX)
-        {
-            self.leader_cached_kv_backend().as_ref()
-        } else {
-            self.kv_backend().as_ref()
-        };
+        let backend = self.leader_cached_kv_backend();
         let _timer = METRIC_META_KV_REQUEST_ELAPSED
             .with_label_values(&[backend.name(), "range"])
             .start_timer();
 
-        let res = backend.range(req).await.context(error::KvBackendSnafu)?;
+        let res = backend
+            .range(req.into_inner().into())
+            .await
+            .context(error::KvBackendSnafu)?;
 
         let res = res.to_proto_resp(ResponseHeader::success());
         Ok(Response::new(res))
@@ -193,8 +183,6 @@ mod tests {
 
     use api::v1::meta::store_server::Store;
     use api::v1::meta::*;
-    use common_meta::key::MetadataKey;
-    use common_meta::key::table_route::TableRouteKey;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::rpc::store::RangeResponse as KvRangeResponse;
@@ -224,8 +212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_route_point_read_uses_leader_cache() {
-        let key = TableRouteKey::new(1024).to_bytes();
+    async fn test_range_uses_leader_cache_for_point_reads() {
         let reads = Arc::new(AtomicUsize::new(0));
         let backend = MockKvBackendBuilder::default()
             .range_fn(Arc::new({
@@ -252,47 +239,37 @@ mod tests {
             .build()
             .await
             .unwrap();
-        for _ in 0..2 {
-            let req = RangeRequest {
-                key: key.clone(),
-                ..Default::default()
-            };
-            let response = metasrv
-                .range(req.into_request())
-                .await
-                .unwrap()
-                .into_inner();
-            assert_eq!(response.kvs.len(), 1);
-            assert_eq!(response.kvs[0].key, key);
-            assert_eq!(response.kvs[0].value, b"route");
-        }
-        assert_eq!(reads.load(Ordering::Relaxed), 1);
-
-        for req in [
-            RangeRequest {
-                key: key.clone(),
-                keys_only: true,
-                ..Default::default()
-            },
-            RangeRequest {
-                key: key.clone(),
-                range_end: vec![0],
-                ..Default::default()
-            },
-            RangeRequest {
-                key: b"__table_info/1024".to_vec(),
-                ..Default::default()
-            },
-        ] {
-            for _ in 0..2 {
-                let before = reads.load(Ordering::Relaxed);
+        for key in [b"__table_route/1024".as_slice(), b"arbitrary-key"] {
+            let before = reads.load(Ordering::Relaxed);
+            for keys_only in [true, false, true] {
+                let req = RangeRequest {
+                    key: key.to_vec(),
+                    keys_only,
+                    ..Default::default()
+                };
                 let response = metasrv
-                    .range(req.clone().into_request())
+                    .range(req.into_request())
                     .await
                     .unwrap()
                     .into_inner();
+                assert_eq!(response.kvs.len(), 1);
+                assert_eq!(response.kvs[0].key, key);
+                assert_eq!(
+                    response.kvs[0].value,
+                    if keys_only { b"".as_slice() } else { b"route" }
+                );
                 assert_eq!(reads.load(Ordering::Relaxed), before + 1);
-                assert_eq!(response.kvs[0].value.is_empty(), req.keys_only);
+            }
+
+            for _ in 0..2 {
+                let before = reads.load(Ordering::Relaxed);
+                let req = RangeRequest {
+                    key: key.to_vec(),
+                    range_end: vec![0],
+                    ..Default::default()
+                };
+                metasrv.range(req.into_request()).await.unwrap();
+                assert_eq!(reads.load(Ordering::Relaxed), before + 1);
             }
         }
     }

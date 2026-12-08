@@ -197,12 +197,13 @@ impl KvBackend for LeaderCachedKvBackend {
 
         let ver = self.get_version();
 
-        let res = self
+        let keys_only = req.keys_only;
+        let mut res = self
             .store
             .range(RangeRequest {
-                // ignores `keys_only`
+                // Cache the full value even when the caller only needs the key.
                 keys_only: false,
-                ..req.clone()
+                ..req
             })
             .await?;
         if !res.kvs.is_empty() {
@@ -219,7 +220,12 @@ impl KvBackend for LeaderCachedKvBackend {
             }
         }
 
-        return Ok(res);
+        if keys_only {
+            for kv in &mut res.kvs {
+                kv.value.clear();
+            }
+        }
+        Ok(res)
     }
 
     async fn put(&self, req: PutRequest) -> Result<PutResponse> {
