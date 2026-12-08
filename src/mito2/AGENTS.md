@@ -211,7 +211,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   its listing of this node's WAL returns, which misses entries an `enqueued` WAL has not yet
   uploaded. A change to Follower reports the last entry id only once the provider's durability
   barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the object store WAL, once
-  the entries through it are uploaded.
+  the entries through it are uploaded. A change to Follower or DowngradingLeader whose reply
+  nobody awaits is dropped when the worker picks it up or, unless a pending reload refuses it
+  first, under the manifest lock.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened
@@ -256,9 +258,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   key. Execution success or failure must not rewrite waiting ages. TWCS discovery
   must not mutate scheduler state.
 - Compaction admission is engine-wide (`compaction/scheduler/coordinator.rs`),
-  but pick/DDL state remains worker-owned. Repick only after every batch unit's
-  `Released`; FIFO submission is not admission and pipeline children share the
-  parent unit's slot. Keep service accounting across batches until region unload.
+  for local work; pick/DDL state remains worker-owned. Regular remote TWCS submits
+  one job per independent unit (`scheduler/remote.rs`), with the Datanode guarding
+  and publishing its manifest edit. Repick only after every unit's `Released`,
+  including per-unit local fallback. FIFO submission is not admission, and pipeline
+  children share the parent unit's slot. Keep service accounting across batches until region unload.
 - In flat batches, equal `__primary_key` dictionary keys imply the same series, but
   not the reverse: `wrap_pk_binary_to_dict` gives every row its own key. Compare key
   bytes when grouping rows by series.
