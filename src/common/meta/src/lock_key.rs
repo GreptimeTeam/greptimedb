@@ -14,7 +14,7 @@
 
 use std::fmt::Display;
 
-use common_catalog::{format_full_table_name, format_schema_name};
+use common_catalog::format_schema_name;
 use common_procedure::StringKey;
 use store_api::storage::{RegionId, TableId};
 
@@ -96,7 +96,10 @@ pub enum TableNameLock {
 
 impl TableNameLock {
     pub fn new(catalog: &str, schema: &str, table: &str) -> Self {
-        Self::Write(format_full_table_name(catalog, schema, table))
+        // Join with `/`, the one character DDL rejects inside a name component, so the
+        // joined key is unambiguous. A `.` is a legal character in a component
+        // (`NAME_PATTERN_REG`), so `.`-joined names of different tables can collide.
+        Self::Write(format!("{catalog}/{schema}/{table}"))
     }
 }
 
@@ -302,7 +305,7 @@ mod tests {
         let string_key: StringKey = TableNameLock::new("foo", "bar", "baz").into();
         assert_eq!(
             string_key,
-            StringKey::Exclusive(format!("{}/{}", TABLE_NAME_LOCK_PREFIX, "foo.bar.baz"))
+            StringKey::Exclusive(format!("{}/{}", TABLE_NAME_LOCK_PREFIX, "foo/bar/baz"))
         );
         // The flow name lock
         let string_key: StringKey = FlowNameLock::new("foo", "baz").into();
@@ -344,6 +347,41 @@ mod tests {
         assert_eq!(
             string_key,
             StringKey::Exclusive(format!("{}/{}", REMOTE_WAL_LOCK_PREFIX, "foo"))
+        );
+    }
+
+    fn table_name_lock_key(catalog: &str, schema: &str, table: &str) -> String {
+        let key: StringKey = TableNameLock::new(catalog, schema, table).into();
+        key.as_string().clone()
+    }
+
+    #[test]
+    fn test_table_name_lock_distinguishes_dotted_components() {
+        assert_eq!(
+            table_name_lock_key("a", "b.c", "d"),
+            "__table_name_lock/a/b.c/d"
+        );
+        assert_eq!(
+            table_name_lock_key("a.b", "c", "d"),
+            "__table_name_lock/a.b/c/d"
+        );
+        assert_eq!(
+            table_name_lock_key("greptime", "b.c", "d"),
+            "__table_name_lock/greptime/b.c/d"
+        );
+        assert_eq!(
+            table_name_lock_key("greptime", "b", "c.d"),
+            "__table_name_lock/greptime/b/c.d"
+        );
+    }
+
+    #[test]
+    fn test_table_name_lock_accepts_slash_in_component() {
+        // The lock key is not a persisted key, so it does not validate names.
+        // DDL rejects names containing `/` before reaching the meta procedure.
+        assert_eq!(
+            table_name_lock_key("a", "b/c", "d"),
+            "__table_name_lock/a/b/c/d"
         );
     }
 }
