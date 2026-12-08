@@ -639,24 +639,6 @@ pub struct Metasrv {
 }
 
 impl Metasrv {
-    fn add_leader_only_listeners(&self, notifier: &mut LeadershipChangeNotifier) {
-        if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
-            notifier.add_listener(region_supervisor_ticker.clone() as _);
-        }
-        if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
-            notifier.add_listener(wal_prune_ticker.clone() as _);
-        }
-        if let Some(region_flush_ticker) = &self.region_flush_ticker {
-            notifier.add_listener(region_flush_ticker.clone() as _);
-        }
-        if let Some(gc_ticker) = &self.gc_ticker {
-            notifier.add_listener(gc_ticker.clone() as _);
-        }
-        if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
-            customizer.customize(notifier);
-        }
-    }
-
     pub(crate) async fn ensure_repartition_gc_enabled(&self) -> Result<()> {
         self.repartition_gc_requirement_manager
             .ensure_gc_enabled(self.options.gc.enable, &self.procedure_manager)
@@ -810,6 +792,24 @@ impl Metasrv {
         info!("Metasrv started");
 
         Ok(())
+    }
+
+    fn add_leader_only_listeners(&self, notifier: &mut LeadershipChangeNotifier) {
+        if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
+            notifier.add_listener(region_supervisor_ticker.clone() as _);
+        }
+        if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
+            notifier.add_listener(wal_prune_ticker.clone() as _);
+        }
+        if let Some(region_flush_ticker) = &self.region_flush_ticker {
+            notifier.add_listener(region_flush_ticker.clone() as _);
+        }
+        if let Some(gc_ticker) = &self.gc_ticker {
+            notifier.add_listener(gc_ticker.clone() as _);
+        }
+        if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
+            customizer.customize(notifier);
+        }
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -1100,9 +1100,10 @@ mod tests {
         use crate::procedure::wal_prune::manager::WalPruneTicker;
         use crate::region::flush_trigger::RegionFlushTicker;
 
+        #[derive(Default)]
         struct RecordingListener {
-            starts: Arc<AtomicUsize>,
-            stops: Arc<AtomicUsize>,
+            starts: AtomicUsize,
+            stops: AtomicUsize,
         }
 
         #[async_trait::async_trait]
@@ -1151,31 +1152,30 @@ mod tests {
         let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
         let gc_ticker = metasrv.gc_ticker.clone().unwrap();
 
-        let starts = Arc::new(AtomicUsize::new(0));
-        let stops = Arc::new(AtomicUsize::new(0));
+        let listener = Arc::new(RecordingListener::default());
         let customizer: LeadershipChangeNotifierCustomizerRef =
             Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
-        customizer.add_listener(Arc::new(RecordingListener {
-            starts: starts.clone(),
-            stops: stops.clone(),
-        }));
-        metasrv.plugins().insert(customizer);
+        customizer.add_listener(listener.clone());
+        metasrv.plugins().insert(customizer.clone());
 
         assert!(!region_supervisor_ticker.has_tick_handle());
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-        assert_eq!(starts.load(Ordering::SeqCst), 0);
-        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
 
         metasrv.try_start().await.unwrap();
+
+        let late_listener = Arc::new(RecordingListener::default());
+        customizer.add_listener(late_listener.clone());
 
         assert!(region_supervisor_ticker.has_tick_handle());
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_some());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_some());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
-        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
 
         metasrv.shutdown().await.unwrap();
 
@@ -1183,12 +1183,15 @@ mod tests {
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
-        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(late_listener.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(late_listener.stops.load(Ordering::SeqCst), 0);
 
         metasrv.shutdown().await.unwrap();
 
-        assert_eq!(starts.load(Ordering::SeqCst), 1);
-        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(late_listener.stops.load(Ordering::SeqCst), 0);
     }
 }

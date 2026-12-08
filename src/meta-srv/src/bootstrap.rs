@@ -142,26 +142,48 @@ impl MetasrvInstance {
 
         let (tx, rx) = mpsc::channel::<()>(1);
 
-        self.signal_sender = Some(tx);
-
         // Start gRPC server with admin services for backward compatibility
-        let mut router = router(self.metasrv.clone());
-        if let Some(configurator) = self
-            .metasrv
-            .plugins()
-            .get::<GrpcRouterConfiguratorRef<()>>()
-        {
-            router = configurator
-                .configure_grpc_router(router, ())
-                .await
-                .context(OtherSnafu)?;
+        let grpc_start = async {
+            let mut router = router(self.metasrv.clone());
+            if let Some(configurator) = self
+                .metasrv
+                .plugins()
+                .get::<GrpcRouterConfiguratorRef<()>>()
+            {
+                router = configurator
+                    .configure_grpc_router(router, ())
+                    .await
+                    .context(OtherSnafu)?;
+            }
+
+            let (serve_state_tx, serve_state_rx) = oneshot::channel();
+
+            let socket_addr = bootstrap_metasrv_with_router(
+                &self.opts.grpc.bind_addr,
+                router,
+                serve_state_tx,
+                rx,
+            )
+            .await?;
+
+            Ok((socket_addr, serve_state_rx))
         }
+        .await;
 
-        let (serve_state_tx, serve_state_rx) = oneshot::channel();
+        let (socket_addr, serve_state_rx) = match grpc_start {
+            Ok(started) => started,
+            Err(err) => {
+                if let Err(shutdown_err) = self.metasrv.shutdown().await {
+                    common_telemetry::error!(
+                        shutdown_err;
+                        "Failed to shut down metasrv after gRPC startup failure"
+                    );
+                }
+                return Err(err);
+            }
+        };
 
-        let socket_addr =
-            bootstrap_metasrv_with_router(&self.opts.grpc.bind_addr, router, serve_state_tx, rx)
-                .await?;
+        self.signal_sender = Some(tx);
         self.bind_addr = Some(socket_addr);
 
         *self.serve_state.lock().await = Some(serve_state_rx);
@@ -174,21 +196,38 @@ impl MetasrvInstance {
         {
             common_telemetry::error!(err; "Metasrv start failed")
         }
-        if let Some(signal) = &self.signal_sender {
-            signal
+        let mut first_err = None;
+        if let Some(signal) = &self.signal_sender
+            && let Err(err) = signal
                 .send(())
                 .await
-                .context(error::SendShutdownSignalSnafu)?;
+                .context(error::SendShutdownSignalSnafu)
+        {
+            first_err = Some(err);
         }
-        self.metasrv.shutdown().await?;
-
-        if let Some(http_server) = self.http_server.as_ref().right() {
-            http_server
+        if let Err(err) = self.metasrv.shutdown().await {
+            if first_err.is_some() {
+                common_telemetry::error!(err; "Failed to shut down metasrv");
+            } else {
+                first_err = Some(err);
+            }
+        }
+        if let Some(http_server) = self.http_server.as_ref().right()
+            && let Err(err) = http_server
                 .shutdown()
                 .await
                 .context(error::ShutdownServerSnafu {
                     server: http_server.name(),
-                })?;
+                })
+        {
+            if first_err.is_some() {
+                common_telemetry::error!(err; "Failed to shut down HTTP server");
+            } else {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -589,5 +628,120 @@ mod tests {
         assert_eq!(StatusCode::NO_CONTENT, response.status());
         instance.shutdown().await?;
         Ok(())
+    }
+
+    #[derive(Default)]
+    struct RecordingLeadershipListener {
+        starts: std::sync::atomic::AtomicUsize,
+        stops: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl common_meta::leadership_notifier::LeadershipChangeListener for RecordingLeadershipListener {
+        fn name(&self) -> &str {
+            "RecordingLeadershipListener"
+        }
+
+        async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_metasrv_instance_stops_listeners_when_grpc_bind_fails() {
+        use common_meta::leadership_notifier::{
+            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeNotifierCustomizerRef,
+        };
+
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+
+        let mut opts = MetasrvOptions {
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        opts.grpc.bind_addr = occupied_addr.to_string();
+        opts.http.addr = "127.0.0.1:0".to_string();
+        opts.gc.enable = true;
+
+        let listener = Arc::new(RecordingLeadershipListener::default());
+        let customizer: LeadershipChangeNotifierCustomizerRef =
+            Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
+        customizer.add_listener(listener.clone());
+        let plugins = Plugins::new();
+        plugins.insert(customizer);
+
+        let metasrv = MetasrvBuilder::new()
+            .options(opts)
+            .plugins(plugins)
+            .build()
+            .await
+            .unwrap();
+        let gc_ticker = metasrv.gc_ticker().unwrap();
+        let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
+
+        let err = instance.start().await.unwrap_err();
+        assert!(matches!(err, error::Error::TcpBind { .. }));
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+
+        instance.shutdown().await.unwrap();
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn test_metasrv_instance_shutdown_stops_listeners_when_grpc_signal_channel_closed() {
+        use common_meta::leadership_notifier::{
+            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeNotifierCustomizerRef,
+        };
+
+        let mut opts = MetasrvOptions {
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        opts.grpc.bind_addr = "127.0.0.1:0".to_string();
+        opts.http.addr = "127.0.0.1:0".to_string();
+        opts.gc.enable = true;
+
+        let listener = Arc::new(RecordingLeadershipListener::default());
+        let customizer: LeadershipChangeNotifierCustomizerRef =
+            Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
+        customizer.add_listener(listener.clone());
+        let plugins = Plugins::new();
+        plugins.insert(customizer);
+
+        let metasrv = MetasrvBuilder::new()
+            .options(opts)
+            .plugins(plugins)
+            .build()
+            .await
+            .unwrap();
+        let gc_ticker = metasrv.gc_ticker().unwrap();
+        let mut instance = MetasrvInstance::new(metasrv).await.unwrap();
+
+        instance.start().await.unwrap();
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
+
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        if let Some(old_tx) = instance.signal_sender.replace(closed_tx) {
+            let _ = old_tx.send(()).await;
+        }
+
+        let err = instance.shutdown().await.unwrap_err();
+        assert!(matches!(err, error::Error::SendShutdownSignal { .. }));
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
     }
 }
