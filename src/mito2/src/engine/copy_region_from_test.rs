@@ -26,7 +26,11 @@ use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
 use crate::error::Error;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::test_util::{
+    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, put_rows, rows_schema,
+};
 
 /// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
 /// numbers inside them: the copy states nothing about the numbering it carries.
@@ -648,19 +652,29 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
             .all(|meta| !meta.preserve_row_sequence),
         "copied files must have the preserve_row_sequence marker cleared"
     );
+    // The source-domain hint is replaced — not kept — by the target's own barrier, so
+    // the copied rows are virtualized at that barrier and the file is never skipped as
+    // "proven disjoint" under a source-domain bound.
+    let target_boundary = target_manifest
+        .files
+        .values()
+        .next()
+        .expect("published file")
+        .sequence
+        .expect("the edit assigns a barrier")
+        .get();
     assert!(
         target_manifest
             .files
             .values()
-            .all(|meta| meta.sequence.is_none()),
-        "copied files must have their source-domain sequence hint cleared"
+            .all(|meta| meta.sequence.map(|sequence| sequence.get()) == Some(target_boundary)),
+        "copied files must carry the target's backfilled barrier"
     );
 
-    // An exact sequence-range request intersecting the copied rows' sequences
-    // (rows 3..=7 in the source domain) must fail closed with
-    // `SequenceRangeUnsupported` instead of replaying source-domain rows.
-    let err = engine
-        .scanner(
+    // An exact sequence-range request above the target barrier therefore excludes the
+    // copied rows instead of replaying them as target-domain sequences.
+    let stream = engine
+        .scan_to_stream(
             target_region_id,
             ScanRequest {
                 memtable_min_sequence: Some(2),
@@ -670,13 +684,13 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
             },
         )
         .await
-        .err()
-        .expect("expected sequence-range unsupported error");
-    assert!(
-        matches!(err, Error::SequenceRangeUnsupported { .. }),
-        "unexpected err: {err}"
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    assert_eq!(
+        0,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        "copied rows are virtualized at the target barrier and stay out of (2, 7]"
     );
-    assert_eq!(err.status_code(), StatusCode::Unsupported);
 
     // Sanity: the source region keeps the marker and still serves the same
     // exact range with its own row-level sequences (3..=7, 5 rows).
@@ -894,12 +908,13 @@ async fn test_narthex_copy_and_remap(
     let destination = engine.get_region(target).unwrap();
     let after = destination.manifest_ctx.manifest().await;
     assert_eq!(after.files.len(), 2);
-    assert_eq!(after.committed_sequence, if remap { Some(1) } else { None });
+    // The publish stamps the files at the admission barrier it allocates, one above the
+    // region's own last sequence: `1` for a copy into a fresh region, `2` when the staged
+    // apply of a repartition took `1` first. The barrier is the committed watermark too.
+    let barrier = if remap { 2 } else { 1 };
+    assert_eq!(after.committed_sequence, Some(barrier));
     for file in after.files.values() {
-        assert_eq!(
-            file.sequence.map(|s| s.get()),
-            if remap { Some(1) } else { None }
-        );
+        assert_eq!(file.sequence.map(|s| s.get()), Some(barrier));
         assert!(!file.preserve_row_sequence);
         assert!(matches!(file.format, FileFormat::NarthexSamples(_)));
         assert_eq!(file.is_effective_target_sequence_trusted(target), remap);
@@ -980,12 +995,16 @@ async fn test_narthex_copy_and_remap(
         request.options.clone(),
     )
     .await;
+    // The repartition's rows are virtualized at the barrier the publish allocated above the
+    // staged apply's admission, so they are in `(1, 2]`. A copy keeps them at its own barrier,
+    // which the exact range refuses to place in any target-domain window.
+    let (min_sequence, max_sequence) = if remap { (1, 2) } else { (0, 1) };
     let exact = engine
         .scan_to_stream(
             target,
             ScanRequest {
-                memtable_min_sequence: Some(0),
-                memtable_max_sequence: Some(1),
+                memtable_min_sequence: Some(min_sequence),
+                memtable_max_sequence: Some(max_sequence),
                 exact_sequence_range: true,
                 ..Default::default()
             },
@@ -1037,8 +1056,8 @@ async fn test_narthex_copy_and_remap(
             .scan_to_stream(
                 target,
                 ScanRequest {
-                    memtable_min_sequence: remap.then_some(0),
-                    memtable_max_sequence: remap.then_some(1),
+                    memtable_min_sequence: remap.then_some(1),
+                    memtable_max_sequence: remap.then_some(2),
                     exact_sequence_range: remap,
                     ..Default::default()
                 },
@@ -1088,13 +1107,14 @@ async fn test_narthex_copy_and_remap(
             .handle_request(target, put("api", 7, 99.0))
             .await
             .unwrap();
+        // The write is numbered above the barrier the publish allocated (2).
         assert_eq!(
             engine
                 .get_region(target)
                 .unwrap()
                 .version_control
                 .committed_sequence(),
-            2
+            3
         );
         for compact in [false, true] {
             if compact {
@@ -1307,4 +1327,573 @@ async fn test_region_storage_format_admission(
     assert!(after.files.is_empty());
     assert!(after.series_indexes.is_empty());
     assert_eq!(sequence, region.version_control.current().last_sequence);
+}
+
+async fn wait_until_region_state(region: &MitoRegionRef, state: RegionLeaderState) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while region.state() != RegionRoleState::Leader(state) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("region did not reach the expected state in time");
+}
+
+/// A copy moves the objects of the source region with the target region writable: it must not
+/// stall the region's writes. The publish window — and with it the admission barrier
+/// `B = last_sequence + 1` — is opened only where the copied files are applied, so a write
+/// admitted while the copy runs gets a sequence of its own, below `B`.
+///
+/// A mock copy stalls the physical copy so the write lands inside it deterministically: the
+/// copy is in progress (the test asserts it has not finished) and the region is still writable.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_copy_region_from_does_not_block_writes() {
+    common_telemetry::init_default_ut_logging();
+
+    let mock_layer = MockLayerBuilder::default()
+        .copy_interceptor(Arc::new(|_, _, _| {
+            // Stall only the physical copy: it is what a publish window must not cover.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            None
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::with_prefix("copy-region-from-writable")
+        .await
+        .with_mock_layer(mock_layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let source_region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(source_region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        source_region_id,
+        Rows {
+            schema: column_schemas.clone(),
+            rows: build_rows(0, 5),
+        },
+    )
+    .await;
+    engine
+        .handle_request(
+            source_region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let target_region_id = RegionId::new(1, 2);
+    engine
+        .handle_request(target_region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let target = engine.get_region(target_region_id).unwrap();
+    let last_sequence_before_copy = target.version_control.current().last_sequence;
+
+    let copy_engine = engine.clone();
+    let copy_task = tokio::spawn(async move {
+        copy_engine
+            .copy_region_from(
+                target_region_id,
+                MitoCopyRegionFromRequest {
+                    source_region_id,
+                    parallelism: 1,
+                },
+            )
+            .await
+    });
+    // The copy is now copying the file: it must still be running, and the region writable.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !copy_task.is_finished(),
+        "the mock layer must keep the copy in its file copying phase"
+    );
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Writable),
+        target.state(),
+        "a copy in progress must leave the region writable"
+    );
+
+    // A write submitted while the copy copies its files is admitted, not queued behind it.
+    let write_rows = Rows {
+        schema: column_schemas.clone(),
+        rows: build_rows(5, 7),
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        put_rows(&engine, target_region_id, write_rows),
+    )
+    .await
+    .expect("a write must be admitted while the copy runs");
+    let admitted_sequence = target.version_control.current().last_sequence;
+    assert!(
+        admitted_sequence > last_sequence_before_copy,
+        "the write admitted during the copy must be attributed a sequence, \
+         last_sequence_before_copy: {last_sequence_before_copy}, last_sequence: {admitted_sequence}"
+    );
+
+    copy_task.await.unwrap().unwrap();
+
+    let published = target.manifest_ctx.manifest().await;
+    let boundary = published
+        .files
+        .values()
+        .next()
+        .and_then(|meta| meta.sequence.map(|sequence| sequence.get()))
+        .expect("the copy must publish its files at a barrier");
+    assert_eq!(
+        admitted_sequence + 1,
+        boundary,
+        "the barrier must be allocated at publish time, above the write the copy admitted"
+    );
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Writable),
+        target.state(),
+        "the copy publish window must be released after the publish"
+    );
+}
+
+/// The publish window of a copy guards the files it publishes, not the copy: the loop opens it
+/// only when the copied files are applied, so the barrier is above every sequence already
+/// attributed to a row, and a write submitted after it was allocated is admitted only once the
+/// copied files are visible.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_copy_region_from_write_after_barrier_waits_for_files() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env = TestEnv::with_prefix("copy-region-from-window").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+
+    let source_region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(source_region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        source_region_id,
+        Rows {
+            schema: column_schemas.clone(),
+            rows: build_rows(0, 5),
+        },
+    )
+    .await;
+    engine
+        .handle_request(
+            source_region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let target_region_id = RegionId::new(1, 2);
+    engine
+        .handle_request(target_region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let target = engine.get_region(target_region_id).unwrap();
+    let last_sequence_before_copy = target.version_control.current().last_sequence;
+
+    // Holding the manifest write lock stalls the publish of the copied files, which the worker
+    // loop spawns after it opened the window. The copy itself needs no manifest lock: it can
+    // only reach the window after it copied the files, with the region writable.
+    let manifest_guard = target.manifest_ctx.manifest_manager.write().await;
+    let copy_engine = engine.clone();
+    let copy_task = tokio::spawn(async move {
+        copy_engine
+            .copy_region_from(
+                target_region_id,
+                MitoCopyRegionFromRequest {
+                    source_region_id,
+                    parallelism: 1,
+                },
+            )
+            .await
+    });
+    wait_until_region_state(&target, RegionLeaderState::Editing).await;
+    // The published version needs no manifest lock, which this test holds: the copied files
+    // are not visible yet, the barrier is allocated but nothing is attributed to a row.
+    assert!(
+        target
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .all(|level| level.files.is_empty()),
+        "the window must be open before the copied files are visible"
+    );
+    assert_eq!(
+        last_sequence_before_copy,
+        target.version_control.current().last_sequence,
+        "allocating the barrier must not attribute a sequence"
+    );
+
+    // A write submitted now is admitted only after the copied files became visible.
+    let write_engine = engine.clone();
+    let write_rows = Rows {
+        schema: column_schemas.clone(),
+        rows: build_rows(5, 7),
+    };
+    let write_task =
+        tokio::spawn(async move { put_rows(&write_engine, target_region_id, write_rows).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !write_task.is_finished(),
+        "a write submitted after the barrier was allocated must wait for the copied files"
+    );
+    assert_eq!(
+        last_sequence_before_copy,
+        target.version_control.current().last_sequence,
+        "a queued write must not allocate a sequence while the window is open"
+    );
+
+    // Releasing the lock publishes the copied files, which closes the window and admits the
+    // write it queued.
+    drop(manifest_guard);
+    copy_task.await.unwrap().unwrap();
+    write_task.await.unwrap();
+
+    let boundary = last_sequence_before_copy + 1;
+    assert_eq!(
+        Some(boundary),
+        target
+            .manifest_ctx
+            .manifest()
+            .await
+            .files
+            .values()
+            .next()
+            .and_then(|meta| meta.sequence.map(|sequence| sequence.get())),
+        "the copied files must be published at the barrier allocated in the window"
+    );
+    assert!(
+        target.version_control.current().last_sequence > boundary,
+        "the queued write must be admitted above the published barrier, last_sequence: {}, boundary: {boundary}",
+        target.version_control.current().last_sequence
+    );
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Writable),
+        target.state(),
+        "the copy publish window must be released after the publish"
+    );
+}
+
+/// Creates a source region holding one flushed file of rows `0..5` and an empty target region.
+/// Returns the schema and both region ids of the pair.
+async fn create_copy_pair(
+    engine: &crate::engine::MitoEngine,
+) -> (Vec<api::v1::ColumnSchema>, RegionId, RegionId) {
+    let source_region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(source_region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        engine,
+        source_region_id,
+        Rows {
+            schema: column_schemas.clone(),
+            rows: build_rows(0, 5),
+        },
+    )
+    .await;
+    engine
+        .handle_request(
+            source_region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let target_region_id = RegionId::new(1, 2);
+    engine
+        .handle_request(target_region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    (column_schemas, source_region_id, target_region_id)
+}
+
+/// The admission barrier of a copy must be above the committed watermark the manifest records, not
+/// just above the in-memory `last_sequence` of the version.
+///
+/// A tail replay commits the watermark its replayed rows carry before the worker applies the edit,
+/// so the manifest can record a committed sequence the version has not taken yet. A barrier
+/// allocated from the version alone would fall under rows the region has already committed, and a
+/// reader whose committed watermark reached it would prune the copied files as already consumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_copy_region_from_barrier_above_manifest_commit() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env = TestEnv::with_prefix("copy-region-from-manifest-barrier").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let (_schema, source_region_id, target_region_id) = create_copy_pair(&engine).await;
+
+    let target = engine.get_region(target_region_id).unwrap();
+    let last_sequence_before_copy = target.version_control.current().last_sequence;
+    // What a replay of the pending tails commits: rows the region already owns sit above the
+    // in-memory `last_sequence`, because the worker has not applied their edit yet.
+    let replayed_watermark = last_sequence_before_copy + 10;
+    let replayed_edit = RegionEdit {
+        files_to_add: vec![],
+        files_to_remove: vec![],
+        timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+        compaction_time_window: None,
+        flushed_entry_id: None,
+        flushed_sequence: None,
+        committed_sequence: Some(replayed_watermark),
+        ..Default::default()
+    };
+    target
+        .manifest_ctx
+        .update_manifest(
+            RegionLeaderState::Writable,
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(replayed_edit)),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_sequence_before_copy,
+        target.version_control.current().last_sequence,
+        "the replayed edit is committed but not applied to the version yet"
+    );
+
+    engine
+        .copy_region_from(
+            target_region_id,
+            MitoCopyRegionFromRequest {
+                source_region_id,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let barrier = target
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .values()
+        .next()
+        .and_then(|meta| meta.sequence.map(|sequence| sequence.get()))
+        .expect("the copy must publish its files at a barrier");
+    assert_eq!(
+        replayed_watermark + 1,
+        barrier,
+        "the barrier must be above the committed watermark the manifest records, \
+         last_sequence_before_copy: {last_sequence_before_copy}"
+    );
+    assert_eq!(
+        replayed_watermark + 1,
+        target.version_control.current().committed_sequence,
+        "the copied files are virtualized above the replayed rows"
+    );
+}
+
+/// A copy publish whose manifest write may have landed without being applied fences the region
+/// instead of leaving it writable.
+///
+/// The manifest then holds the copied files at the barrier while the version does not, so a write
+/// admitted afterwards would be attributed a sequence at or below a committed one. The reload that
+/// follows recovers the published layout, and writes resume strictly above the barrier.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_copy_region_from_uncertain_publish_fences_region() {
+    common_telemetry::init_default_ut_logging();
+
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::with_prefix("copy-region-from-uncertain-publish")
+        .await
+        .with_mock_layer(faults.layer());
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let (schema, source_region_id, target_region_id) = create_copy_pair(&engine).await;
+
+    let target = engine.get_region(target_region_id).unwrap();
+    let last_sequence_before_copy = target.version_control.current().last_sequence;
+    // The delta write lands but reports an error, like a lost response.
+    faults.lose_next_response();
+    let err = engine
+        .copy_region_from(
+            target_region_id,
+            MitoCopyRegionFromRequest {
+                source_region_id,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.may_have_persisted_manifest_update(),
+        "the test must inject an uncertain manifest write, got: {err}"
+    );
+    assert_eq!(
+        RegionRoleState::Follower,
+        target.state(),
+        "a region whose copy publish may have landed must not stay writable"
+    );
+    assert_eq!(
+        last_sequence_before_copy,
+        target.version_control.current().last_sequence,
+        "the failed publish must not apply anything to the version"
+    );
+
+    // The worker reloads the fenced region from the manifest, which holds the copied files.
+    let reloaded = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let region = engine.get_region(target_region_id).unwrap();
+            if !region
+                .version()
+                .ssts
+                .levels()
+                .iter()
+                .all(|l| l.files.is_empty())
+            {
+                return region;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the fenced region must be reloaded with the copied files, not left stale");
+    let barrier = reloaded
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .filter_map(|file| file.meta_ref().sequence.map(|sequence| sequence.get()))
+        .next()
+        .expect("the reloaded region must see the copied files at their barrier");
+    assert!(
+        barrier > last_sequence_before_copy,
+        "the published barrier must be above the boundary the copy allocated at, barrier: {barrier}, \
+         last_sequence_before_copy: {last_sequence_before_copy}"
+    );
+    // A reloaded region serves nothing until the route promotes it again, which is what a lease
+    // does on a real node.
+    engine
+        .set_region_role(target_region_id, RegionRole::Leader)
+        .unwrap();
+    put_rows(
+        &engine,
+        target_region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows(5, 7),
+        },
+    )
+    .await;
+    assert!(
+        reloaded.version_control.current().last_sequence > barrier,
+        "a write after the reload must be attributed a sequence above the published barrier, \
+         last_sequence: {}, barrier: {barrier}",
+        reloaded.version_control.current().last_sequence
+    );
+}
+
+/// The copy window keeps the writes it stalled behind an ordered drain, which the notification of
+/// the release drops together with admitting them.
+///
+/// The drain is registered when the loop opens the window and removed only by that notification, so
+/// the test also proves it does not outlive the window: a drain left behind would stall every later
+/// write of the region. The write the window stalled must be attributed a sequence below the one a
+/// write submitted after the window closed obtains.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_copy_region_from_releases_the_write_drain() {
+    common_telemetry::init_default_ut_logging();
+
+    let mut env = TestEnv::with_prefix("copy-region-from-drain").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let (schema, source_region_id, target_region_id) = create_copy_pair(&engine).await;
+
+    let target = engine.get_region(target_region_id).unwrap();
+    let last_sequence_before_copy = target.version_control.current().last_sequence;
+
+    // Holding the manifest write lock stalls the publish after the loop opened the window.
+    let manifest_guard = target.manifest_ctx.manifest_manager.write().await;
+    let copy_engine = engine.clone();
+    let copy_task = tokio::spawn(async move {
+        copy_engine
+            .copy_region_from(
+                target_region_id,
+                MitoCopyRegionFromRequest {
+                    source_region_id,
+                    parallelism: 1,
+                },
+            )
+            .await
+    });
+    wait_until_region_state(&target, RegionLeaderState::Editing).await;
+
+    let stalled_engine = engine.clone();
+    let stalled_schema = schema.clone();
+    let stalled_write = tokio::spawn(async move {
+        put_rows(
+            &stalled_engine,
+            target_region_id,
+            Rows {
+                schema: stalled_schema,
+                rows: build_rows(5, 6),
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !stalled_write.is_finished(),
+        "a write submitted inside the window must stall behind it"
+    );
+
+    drop(manifest_guard);
+    copy_task.await.unwrap().unwrap();
+    stalled_write.await.unwrap();
+    let stalled_sequence = target.version_control.current().last_sequence;
+
+    // A write submitted after the window closed is admitted without waiting for a drain that
+    // outlived it.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        put_rows(
+            &engine,
+            target_region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: build_rows(6, 7),
+            },
+        ),
+    )
+    .await
+    .expect("a write after the copy must not wait for a drain that outlived the window");
+    assert!(
+        target.version_control.current().last_sequence > stalled_sequence,
+        "the write after the window must be attributed a sequence above the stalled one, \
+         stalled: {stalled_sequence}, last_sequence: {}",
+        target.version_control.current().last_sequence
+    );
+    assert!(
+        stalled_sequence > last_sequence_before_copy,
+        "the stalled write must be admitted above the published barrier, stalled: {stalled_sequence}, \
+         last_sequence_before_copy: {last_sequence_before_copy}"
+    );
 }

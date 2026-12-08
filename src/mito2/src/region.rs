@@ -57,9 +57,10 @@ use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
-    EndStagingSnafu, Error, FlushableRegionStateSnafu, InvalidPartitionExprSnafu, RegionBusySnafu,
-    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    EndStagingPendingSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
+    InvalidPartitionExprSnafu, InvalidRequestSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
+    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
+    RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -163,6 +164,14 @@ impl RegionRoleState {
     pub(crate) fn in_staging_session(self) -> bool {
         self == Self::Leader(RegionLeaderState::Staging)
             || self == Self::Leader(RegionLeaderState::EndingStaging)
+    }
+
+    /// Returns whether a region in this state admits ordinary writes.
+    pub(crate) fn admits_writes(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(RegionLeaderState::Writable | RegionLeaderState::Staging)
+        )
     }
 
     pub(crate) fn as_str(&self) -> &'static str {
@@ -683,6 +692,78 @@ impl MitoRegion {
         self.compare_exchange_state(expect, RegionRoleState::Leader(RegionLeaderState::Editing))
     }
 
+    /// Opens the `Editing` window a background publication holds while it allocates its
+    /// boundary, persists it and makes it visible. While it is open the worker loop queues
+    /// writes and edits, so the boundary is allocated above every sequence already attributed
+    /// to a row.
+    ///
+    /// **Call this from the worker loop.** Only the loop can prove that no write context is in
+    /// flight when the window opens.
+    pub(crate) fn begin_publish_window(&self, expect: RegionLeaderState) -> Result<()> {
+        self.manifest_ctx
+            .open_staging_window(self.region_id, expect, RegionLeaderState::Editing)
+            .map(|_| ())
+    }
+
+    /// Closes the `Editing` window opened by [`Self::begin_publish_window`], or the
+    /// `EndingStaging` window of a staging exit (see [`Self::begin_ending_staging`]) that
+    /// failed before it published.
+    ///
+    /// `next` is `Writable` once the layout is visible, or the pre-window state when the
+    /// publication failed and nothing was published. The caller must let the worker loop
+    /// admit the writes it queued (see `BackgroundNotify::EditingWindowClosed`). A staging
+    /// exit that publishes releases through [`Self::publish_staged_manifests`] instead, which
+    /// also degrades the region by the result of its commit.
+    pub(crate) fn end_publish_window(&self, next: RegionLeaderState) -> Result<()> {
+        self.manifest_ctx.end_publish_window(self.region_id, next)
+    }
+
+    /// Returns the admission barrier a publication installs rows this region did not write at:
+    /// one above every sequence the region may already have committed.
+    ///
+    /// It reads the committed watermark of the manifest as well as the in-memory version. Another
+    /// task, a tail replay, raises the manifest's watermark before the worker applies its edit to
+    /// the version, so the in-memory `last_sequence` alone can sit below it. A barrier allocated
+    /// from that would fall under rows the region has already committed, and a reader whose
+    /// committed watermark reached the barrier would prune the published files as consumed.
+    ///
+    /// The manifest lock serializes the read with those commits: one that passed its state check
+    /// before the caller's publish window opened holds the lock already and is visible here, and
+    /// one that starts after the window opened finds the region in it and stays busy (see
+    /// [`ManifestContext::update_manifest_for_tails`]).
+    ///
+    /// **Call this inside the publish window** (see [`Self::begin_publish_window`]): the writes
+    /// the window stalls are admitted after the publish, so none of them is attributed a sequence
+    /// at or below the barrier.
+    pub(crate) async fn admission_barrier(&self) -> Result<SequenceNumber> {
+        let manifest = self.manifest_ctx.manifest().await;
+        let committed = manifest.committed_sequence.unwrap_or_default();
+        self.version_control
+            .current()
+            .last_sequence
+            .max(committed)
+            .checked_add(1)
+            .context(InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "Region sequence exhausted",
+            })
+    }
+
+    /// Opens the window of a staging exit (see [`ManifestContext::begin_ending_staging`]).
+    ///
+    /// The region becomes `EndingStaging` until the exit publishes the staged layout and
+    /// releases the window through [`Self::publish_staged_manifests`]: the boundary it
+    /// allocates is above every sequence already attributed to a row, and the writes the loop
+    /// stalls meanwhile are drained in order once the layout is visible.
+    ///
+    /// **Call this from the worker loop.** Only the loop can prove that no write context is in
+    /// flight when the window opens.
+    pub(crate) fn begin_ending_staging(&self) -> Result<()> {
+        self.manifest_ctx
+            .begin_ending_staging(self.region_id)
+            .map(|_| ())
+    }
+
     /// Sets the staging state.
     ///
     /// You should call this method in the worker loop.
@@ -711,7 +792,10 @@ impl MitoRegion {
     /// Exits the staging state back to writable.
     ///
     /// You should call this method in the worker loop.
-    /// Transitions from Staging to Writable state.
+    /// Transitions from Staging to Writable state, unless the region
+    /// [waits for a retry of its end-of-staging commit](Self::staging_end_pending): that exit
+    /// fails with [EndStagingPending](crate::error::Error::EndStagingPending) and the region
+    /// stays `Staging`, which is where the payload a retry publishes is kept.
     pub fn exit_staging(&self) -> Result<()> {
         self.manifest_ctx.exit_staging(
             self.region_id,
@@ -739,6 +823,7 @@ impl MitoRegion {
             .is_ok();
         if aborted {
             self.manifest_ctx.clear_staging_partition_info();
+            self.manifest_ctx.forget_publish_window_opened_at();
         }
     }
 
@@ -750,6 +835,58 @@ impl MitoRegion {
     pub(crate) async fn set_role_state_gracefully(
         &self,
         state: SettableRegionRoleState,
+        drain_stalled_writes: impl Future<Output = ()>,
+    ) -> Result<()> {
+        self.set_role_state_gracefully_impl(state, false, drain_stalled_writes)
+            .await
+    }
+
+    /// Same as [`Self::set_role_state_gracefully`] for a worker-loop caller that already
+    /// opened the publish window of a staging exit (see [`Self::begin_publish_window`]).
+    pub(crate) async fn set_role_state_gracefully_in_publish_window(
+        &self,
+        state: SettableRegionRoleState,
+    ) -> Result<()> {
+        // The window is already open, so the publish releases it and the caller admits the
+        // writes it queued: there is nothing to drain here.
+        self.set_role_state_gracefully_impl(state, true, async {})
+            .await
+    }
+
+    async fn set_role_state_gracefully_impl(
+        &self,
+        state: SettableRegionRoleState,
+        window_open: bool,
+        drain_stalled_writes: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let result = self
+            .set_role_state_gracefully_locked(state, window_open, drain_stalled_writes)
+            .await;
+        if window_open
+            && result.is_err()
+            && matches!(
+                self.state(),
+                RegionRoleState::Leader(
+                    RegionLeaderState::EndingStaging | RegionLeaderState::Editing
+                )
+            )
+        {
+            // The publish never ran, so the staged layout is still pending: never leave
+            // writes queued behind a window nobody will release.
+            if let Err(e) = self.end_publish_window(RegionLeaderState::Staging) {
+                error!(
+                    e;
+                    "Failed to release the publish window of region {}", self.region_id
+                );
+            }
+        }
+        result
+    }
+
+    async fn set_role_state_gracefully_locked(
+        &self,
+        state: SettableRegionRoleState,
+        window_open: bool,
         drain_stalled_writes: impl Future<Output = ()>,
     ) -> Result<()> {
         let mut manager: RwLockWriteGuard<'_, RegionManifestManager> =
@@ -779,6 +916,15 @@ impl MitoRegion {
                         let pending = self.end_staging(manager, drain_stalled_writes).await?;
                         manager = self.manifest_ctx.manifest_manager.write().await;
                         pending
+                    }
+                    RegionRoleState::Leader(
+                        RegionLeaderState::EndingStaging | RegionLeaderState::Editing,
+                    ) if window_open => {
+                        info!(
+                            "Exiting staging mode for region {} inside its publish window",
+                            self.region_id
+                        );
+                        self.exit_staging_on_success_in_window(&mut manager).await?
                     }
                     RegionRoleState::Leader(RegionLeaderState::Writable) => {
                         // Already in desired state - no-op
@@ -830,7 +976,9 @@ impl MitoRegion {
                             "Exiting staging and demoting region {} to follower",
                             self.region_id
                         );
-                        self.exit_staging()?;
+                        // Straight to the follower, so a region that waits for the retry of its
+                        // end-of-staging commit never passes through a state that admits writes
+                        // (see `ManifestContext::exit_staging`).
                         self.set_role(RegionRole::Follower);
                         wait_for_checkpoint = true;
                     }
@@ -857,7 +1005,7 @@ impl MitoRegion {
                             "Exiting staging and entering downgrade for region {}",
                             self.region_id
                         );
-                        self.exit_staging()?;
+                        // Straight to the downgrade, for the same reason as the follower above.
                         self.set_role(RegionRole::DowngradingLeader);
                         wait_for_checkpoint = true;
                     }
@@ -1381,7 +1529,11 @@ impl MitoRegion {
 
     /// Clears the staging directory after staging ended, unless the region was closed (it may be
     /// open again by now) or a new staging has begun.
-    async fn clear_ended_staging(&self) {
+    ///
+    /// This is the only clear of a finished staging session: the publish that ends staging no
+    /// longer clears under the manifest lock, so a session is cleared once, after the writes it
+    /// stalled were drained.
+    pub(crate) async fn clear_ended_staging(&self) {
         let mut manager = self.manifest_ctx.manifest_manager.write().await;
         if manager.is_stopped() || self.is_enter_staging() || self.in_staging_session() {
             return;
@@ -1393,11 +1545,23 @@ impl MitoRegion {
 
     /// Commits the staged edits as one manifest version and ends staging.
     ///
-    /// The caller must hold the manifest write lock and pass it via `manager`. The commit runs in
-    /// [RegionLeaderState::EndingStaging], which stalls writes and holds role changes back (see
-    /// [ManifestContext::leave_ending_staging] for the state it leaves for). If the region stays
-    /// staging, its staged edits are kept for a retry and the error is retryable; otherwise they
-    /// are dropped.
+    /// The caller must hold the manifest write lock and pass it via `manager`. The publish runs
+    /// in the window of a staging exit, [`RegionLeaderState::EndingStaging`] (see
+    /// [`Self::begin_ending_staging`]): it stalls writes, ignores role changes until it releases
+    /// the window, and the writes it stalls are registered with the worker as an ordered drain
+    /// (see `stalled_requests::add_staging_drain`), so they are admitted in order once the
+    /// layout is visible. The release goes to `Writable` once the staged layout is visible, or
+    /// back to `Staging` when nothing was published, so the staged edits are kept for a retry and
+    /// the error is retryable. A failure that ends the region's leadership releases it to
+    /// `Follower` or `Downgrading` instead (see [`Self::publish_staged_manifests`]).
+    ///
+    /// [`RegionLeaderState::Editing`] is accepted only because a caller may have taken the plain
+    /// publication window in between (see [`Self::begin_publish_window`]); it stalls and drains
+    /// writes the same way the copy window does.
+    ///
+    /// A caller outside the worker loop opens the window itself, while the worker loop opens
+    /// it first and then calls [`Self::exit_staging_on_success_in_window`], so that the
+    /// boundary it allocates is above every sequence already attributed to a row.
     ///
     /// Returns `Ok(None)` when there was nothing to commit.
     ///
@@ -1407,23 +1571,127 @@ impl MitoRegion {
         &self,
         manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
     ) -> Result<Option<PendingManifestHook>> {
+        match self.manifest_ctx.current_state() {
+            RegionRoleState::Leader(RegionLeaderState::Staging) => {
+                // No window is open, so this caller is not the worker loop: it opens the
+                // window itself before publishing.
+                self.begin_ending_staging()?;
+            }
+            // `EndingStaging` is the window the worker loop opened for this exit;
+            // `Editing` is one a caller opened in between and is published just the same.
+            RegionRoleState::Leader(
+                RegionLeaderState::EndingStaging | RegionLeaderState::Editing,
+            ) => {}
+            current_state => {
+                return RegionStateSnafu {
+                    region_id: self.region_id,
+                    state: current_state,
+                    expect: RegionRoleState::Leader(RegionLeaderState::Staging),
+                }
+                .fail();
+            }
+        }
+        self.publish_staged_manifests(manager).await
+    }
+
+    /// Publishes the staged layout inside a publish window the worker loop already
+    /// opened (see [`Self::begin_publish_window`]).
+    ///
+    /// The caller must hold the manifest write lock and pass it via `manager`, and must
+    /// have opened the window before acquiring it.
+    pub(crate) async fn exit_staging_on_success_in_window(
+        &self,
+        manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
+    ) -> Result<Option<PendingManifestHook>> {
         let current_state = self.manifest_ctx.current_state();
         ensure!(
-            current_state == RegionRoleState::Leader(RegionLeaderState::Staging),
+            matches!(
+                current_state,
+                RegionRoleState::Leader(
+                    RegionLeaderState::EndingStaging | RegionLeaderState::Editing
+                )
+            ),
             RegionStateSnafu {
                 region_id: self.region_id,
                 state: current_state,
-                expect: RegionRoleState::Leader(RegionLeaderState::Staging),
+                expect: RegionRoleState::Leader(RegionLeaderState::EndingStaging),
             }
         );
+        self.publish_staged_manifests(manager).await
+    }
 
-        let Some(staged_actions) = manager.staged_actions() else {
-            info!(
-                "No staged actions for region {}, exiting staging mode without changes",
-                self.region_id
-            );
-            self.exit_staging()?;
-            return Ok(None);
+    /// Merges the staged actions and publishes the merged layout at the boundary `B`, then
+    /// releases the publish window.
+    ///
+    /// On success the window goes to `Writable` and the queued writes allocate `B + 1` or later.
+    /// On failure the region returns to `Staging` and keeps the staged edits, unless the failure
+    /// ends its leadership (conflict, expired lease, downgrade) — then the window goes to
+    /// `Follower` or `Downgrading` (see [`ManifestContext::leave_ending_staging`]).
+    async fn publish_staged_manifests(
+        &self,
+        manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
+    ) -> Result<Option<PendingManifestHook>> {
+        let result = self.publish_staged_manifests_locked(manager).await;
+        // Releasing the window and leaving staging are one step here: the state the release
+        // decides from the result is the state the region keeps.
+        let next_state = self.manifest_ctx.leave_ending_staging(
+            self.region_id,
+            self.manifest_ctx.take_publish_window_opened_at(),
+            &result,
+        );
+        if next_state != RegionRoleState::Leader(RegionLeaderState::Staging) {
+            // Only a retry of the end commit publishes the staged actions: the staged layout
+            // left with staging. The listings gate on the state and do not rely on this.
+            manager.unset_staging_manifest();
+            // The frozen payload left with the staged actions (a commit that landed, or one that
+            // no longer can), so the write gate follows the region state again.
+            self.manifest_ctx.set_staging_end_pending(false);
+        }
+        match result {
+            // The region stays staging and keeps its staged edits, so publishing them can be
+            // retried. The checks that reject the exit itself are not retryable: they reject
+            // the staged layout, not a write that may land later.
+            //
+            // An end of staging refused for a Leader lease the region still awaits is neither:
+            // the exit itself is fine, the region may just not own the region yet, and the
+            // caller retries it once the lease arrives. It is surfaced as it is — as the callers
+            // that check the lease before opening the window see it (see
+            // [`ManifestContext::ensure_leader_lease_or_downgrading`]) — so the caller can tell
+            // the missing lease from a rejected layout.
+            Err(e)
+                if next_state == RegionRoleState::Leader(RegionLeaderState::Staging)
+                    && !matches!(
+                        e,
+                        Error::Unexpected { .. } | Error::RegionLeaseNotReceived { .. }
+                    ) =>
+            {
+                Err(Arc::new(e)).context(EndStagingSnafu {
+                    region_id: self.region_id,
+                })
+            }
+            result => result,
+        }
+    }
+
+    async fn publish_staged_manifests_locked(
+        &self,
+        manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
+    ) -> Result<Option<PendingManifestHook>> {
+        // A staging region stages its actions in memory and writes nothing, so the staged
+        // actions are the ones recorded while the region was `Staging`. The window state is
+        // `EndingStaging` (or `Editing` when a caller took the plain window in between), neither
+        // of which stages anything, which is why they are asked for unconditionally.
+        let staged_actions = match manager.staged_actions() {
+            Some(actions) => actions.clone(),
+            None => {
+                info!(
+                    "No staged actions for region {}, exiting staging mode without changes",
+                    self.region_id
+                );
+                // Even if nothing is staged, the region still exits staging mode: the window
+                // release in `publish_staged_manifests` does that.
+                return Ok(None);
+            }
         };
         let expect_change = staged_actions.actions.iter().any(|a| a.is_change());
         let expect_partition_expr_change = staged_actions
@@ -1450,9 +1718,19 @@ impl MitoRegion {
             }
         );
 
-        if let Some(RegionMetaAction::Change(change)) =
-            staged_actions.actions.iter().find(|a| a.is_change())
-        {
+        // The partition-expr action is applied through the committed payload below; the staging
+        // exit reads neither it nor the merged edit's origin to decide anything here.
+        //
+        // The metadata and partition actions are taken before the split consumes the staged list,
+        // so the list is not cloned just to keep them.
+        let mut persisted_actions = RegionMetaActionList::default();
+        for action in staged_actions.actions.iter() {
+            if !action.is_edit() {
+                persisted_actions.actions.push(action.clone());
+            }
+        }
+        let (_, merged_change, mut merged_edit) = staged_actions.split_region_change_and_edit();
+        if let Some(change) = &merged_change {
             // In staging exit we only allow metadata-only updates. A `Change`
             // action is accepted only when column definitions are unchanged;
             // otherwise it is treated as a schema change and rejected.
@@ -1465,49 +1743,108 @@ impl MitoRegion {
             );
         }
 
+        // A region that still awaits its Leader lease owns nothing yet: it allocates no
+        // boundary and persists nothing, and `leave_ending_staging` returns it to `Staging` for
+        // a retry unless a downgrade began or the deadline passed.
         self.manifest_ctx
             .ensure_leader_lease_or_downgrading(self.region_id)?;
-        let ending_started_at = self.manifest_ctx.begin_ending_staging(self.region_id)?;
-        let mut result = self.manifest_ctx.commit_staged_locked(manager).await;
-        if let Ok((pending, committed)) = &mut result {
+
+        // Allocate the holder's admission `B = last_sequence + 1` before persisting, and write a
+        // committed watermark of at least `B` into the merged edit, so the manifest and the
+        // in-memory `Version` agree. The publish window, opened in the worker loop before `B` is
+        // allocated, is what makes `B` sit above every sequence already attributed to a row.
+        //
+        // The re-mark must keep `FileMeta::substituted_up_to` verbatim: a repartition rewrites no
+        // bytes. The in-memory `last_sequence` is deliberately **not** advanced here — the edit
+        // raises it to `B` when it is applied, so a failed write cannot leave an advanced
+        // allocation behind. A frozen payload is re-sent as it is, so a retry publishes no second
+        // admission.
+        let retried = manager.staged_attempt_pending();
+        if retried {
             info!(
-                "Successfully committed staged manifests for region {}, new version: {}",
-                self.region_id,
-                pending.version()
+                "Retrying the end commit of region {} with the payload it already sent",
+                self.region_id
             );
-            // Apply the committed changes to in-memory version control
-            let (staged_partition_expr_change, staged_change, staged_edit) =
-                std::mem::take(committed).split_region_change_and_edit();
-            if let Some(change) = staged_partition_expr_change {
-                let mut new_metadata = self.version().metadata.as_ref().clone();
-                new_metadata.set_partition_expr(change.partition_expr);
-                self.version_control.alter_metadata(new_metadata.into());
+        } else {
+            let boundary = self
+                .version_control
+                .current()
+                .last_sequence
+                .checked_add(1)
+                .context(InvalidRequestSnafu {
+                    region_id: self.region_id,
+                    reason: "Region sequence exhausted",
+                })?;
+            merged_edit.committed_sequence = Some(
+                merged_edit
+                    .committed_sequence
+                    .map_or(boundary, |committed| committed.max(boundary)),
+            );
+            // Re-mark every file this publish makes visible at `B`: a stale barrier below `B`
+            // would let file-level pruning skip data that only becomes visible now.
+            // `preserve_row_sequence` is judged by **ownership**: only a file that changed hands
+            // is cleared, so a file that never left keeps serving the region's exact `(C, H]`
+            // read.
+            for file in &mut merged_edit.files_to_add {
+                file.sequence = std::num::NonZeroU64::new(boundary);
+                if file.region_id != self.region_id {
+                    file.preserve_row_sequence = false;
+                }
             }
-            if let Some(change) = staged_change {
-                self.version_control.alter_metadata(change.metadata);
-            }
-            self.version_control
-                .apply_edit(Some(staged_edit), &[], self.file_purger.clone());
-        }
-        let result = result.map(|(pending, _)| pending);
-        let next_state =
-            self.manifest_ctx
-                .leave_ending_staging(self.region_id, ending_started_at, &result);
-        if next_state != RegionRoleState::Leader(RegionLeaderState::Staging) {
-            // Only a retry commits the staged actions. The listings gate on the state and do not
-            // rely on this.
-            manager.unset_staging_manifest();
         }
 
-        match result {
-            // A retry of the request commits the kept edits.
-            Err(e) if next_state == RegionRoleState::Leader(RegionLeaderState::Staging) => {
-                Err(Arc::new(e)).context(EndStagingSnafu {
-                    region_id: self.region_id,
-                })
-            }
-            result => result.map(Some),
+        // Persist the **final merged edit exactly once**: the metadata and partition actions keep
+        // their order and every original edit is dropped. The manifest builder inserts files by
+        // id, so leaving an original edit in the list would overwrite the barrier this publish
+        // establishes (and the reopened region would disagree with the in-memory version).
+        persisted_actions
+            .actions
+            .push(RegionMetaAction::Edit(merged_edit));
+        if !retried {
+            // The merged payload becomes the staged one: it is what the commit persists and
+            // what a retry re-sends, and no other edit may join it until it is committed as
+            // one version (`stage` refuses them while the attempt is kept).
+            manager.replace_staged_actions(persisted_actions);
         }
+        let commit = self.manifest_ctx.commit_staged_locked(manager).await;
+        // Keep the write gate in step with the payload: a commit that may have landed keeps its
+        // bytes for a retry, and the boundary it carries is what the retry publishes, so ordinary
+        // writes stay refused until that retry completes or the staged actions are dropped.
+        self.manifest_ctx
+            .set_staging_end_pending(manager.staged_attempt_pending());
+        let (pending, committed) = commit?;
+        let new_version = pending.version();
+        info!(
+            "Successfully submitted merged staged manifests for region {}, new version: {}",
+            self.region_id, new_version
+        );
+
+        // Apply the committed changes to in-memory version control as one publish.
+        // The partition expression, the metadata and the merged edit land in the
+        // same `Version`, so a concurrent scan cannot pair the new partition
+        // expression with the previous file set or edit boundary.
+        let (committed_partition_expr_change, committed_change, committed_edit) =
+            committed.split_region_change_and_edit();
+        let new_metadata = if let Some(change) = committed_partition_expr_change {
+            let mut new_metadata = self.version().metadata.as_ref().clone();
+            new_metadata.set_partition_expr(change.partition_expr);
+            Some(new_metadata.into())
+        } else {
+            committed_change.map(|change| change.metadata)
+        };
+        self.version_control.apply_edit_with_metadata(
+            new_metadata,
+            Some(committed_edit),
+            &[],
+            self.file_purger.clone(),
+        );
+
+        // The staging directory is cleared once the caller dropped the lock and the writes the
+        // window stalled were drained (see `end_staging` and `clear_ended_staging`): clearing it
+        // here would list and delete it twice, and hold the lock for the slower clear.
+
+        // Return the hook payload; the caller invokes the hook after dropping the lock.
+        Ok(Some(pending))
     }
 
     pub fn expected_partition_expr_version(&self) -> u64 {
@@ -1537,6 +1874,17 @@ impl MitoRegion {
                 )
             })
             .unwrap_or(false)
+    }
+
+    /// Returns whether the region waits for a retry of its end-of-staging commit that may already
+    /// have landed.
+    ///
+    /// While it does, ordinary and bulk writes are refused rather than admitted: the region is
+    /// still `Staging` (the exit failed) but its frozen payload already fixes the boundary `B` it
+    /// publishes, so a write attributed a sequence at or below `B` could reach a reader as
+    /// `C >= B` before the published files are visible, and a later reader would prune them.
+    pub(crate) fn staging_end_pending(&self) -> bool {
+        self.manifest_ctx.staging_end_pending()
     }
 }
 
@@ -1669,6 +2017,25 @@ pub(crate) struct ManifestContext {
     /// During the staging mode, the region metadata in [`VersionControlRef`] is not updated,
     /// so we need to store the partition info separately.
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
+    /// Whether the region waits for a retry of its end-of-staging commit.
+    ///
+    /// The end commit may have landed without the region learning its version, and the payload
+    /// it wrote freezes the boundary `B` it publishes. Until that commit completes, a write that
+    /// is attributed a sequence at or below `B` would let a reader report `C >= B` before the
+    /// published files are visible, and a later reader prunes them as already consumed. The
+    /// write gate therefore refuses such writes (see `MitoRegion::staging_end_pending`), which
+    /// the worker reads here instead of under the manifest lock it cannot take.
+    ///
+    /// It is set only while the payload a retry publishes is kept, and only a commit of that
+    /// payload or a reload clears it: the gate above, [`Self::exit_staging`] and [`Self::set_role`]
+    /// keep a region that waits for the retry out of the states that admit writes, since the
+    /// boundary the landed payload fixes may already be committed.
+    staging_end_pending: AtomicBool,
+    /// Whether a region that left staging while [`Self::staging_end_pending`] was set waits for a
+    /// reload, which is what reconciles its version with the manifest the end commit may have
+    /// written. Kept apart from [`PromotionFence::reload_pending`], which a promotion refuses
+    /// while it holds that lock.
+    staged_exit_reload_pending: AtomicBool,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
     /// Cancelled once the region is stopped, see [MitoRegion::stop].
@@ -1695,17 +2062,38 @@ impl ManifestContext {
                 catching_up: false,
                 stopped: false,
                 promoted_by: None,
+                window_opened_at: None,
             }),
             catchup_promoted_at: AtomicU64::new(0),
             replay_publication_uncertain: AtomicBool::new(false),
             leader_deadline: Deadline::default(),
             node_lease,
             staging_partition_info: Mutex::new(None),
+            staging_end_pending: AtomicBool::new(false),
+            staged_exit_reload_pending: AtomicBool::new(false),
             hook,
             stopped: CancellationToken::new(),
             #[cfg(test)]
             writable_notifications: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Records whether the region waits for a retry of its end-of-staging commit, whose payload
+    /// may already have landed (see [`Self::staging_end_pending`]).
+    ///
+    /// The caller must keep it in step with the manifest manager: it is set after a commit that
+    /// kept its bytes to retry, and cleared when those bytes are committed or dropped.
+    pub(crate) fn set_staging_end_pending(&self, pending: bool) {
+        self.staging_end_pending.store(pending, Ordering::Release);
+    }
+
+    /// Returns whether a retry of the end-of-staging commit is pending.
+    ///
+    /// While it is, the region still stages writes but no longer knows whether the boundary its
+    /// frozen payload publishes is durable, so ordinary writes are refused instead of being
+    /// attributed a sequence at or below it.
+    pub(crate) fn staging_end_pending(&self) -> bool {
+        self.staging_end_pending.load(Ordering::Acquire)
     }
 
     /// Returns the region hook if one is registered.
@@ -1727,11 +2115,23 @@ impl ManifestContext {
         *self.staging_partition_info.lock().unwrap() = None;
     }
 
+    /// Leaves the staging state for `next_state`.
+    ///
+    /// A region that [waits for the retry of its end-of-staging commit](Self::staging_end_pending)
+    /// does not leave staging for a state that admits writes: the boundary that commit fixes may
+    /// already be in the manifest while this instance's version does not hold the files it
+    /// publishes, so a write admitted now would be attributed a sequence at or below it. The
+    /// region stays `Staging`, which is where the payload a retry publishes is kept; leaving for
+    /// `Follower` or `Downgrading` is allowed, since neither admits writes.
     pub(crate) fn exit_staging(
         &self,
         region_id: RegionId,
         next_state: RegionRoleState,
     ) -> Result<()> {
+        ensure!(
+            !(self.staging_end_pending() && next_state.admits_writes()),
+            EndStagingPendingSnafu { region_id }
+        );
         self.state
             .compare_exchange(
                 RegionRoleState::Leader(RegionLeaderState::Staging),
@@ -1754,31 +2154,88 @@ impl ManifestContext {
     ///
     /// It holds the lock of [Self::begin_downgrade], so a downgrade either has left staging
     /// already, or begins after the returned instant.
+    ///
+    /// This is the window of a staging exit: the exit publishes the staged layout at a new
+    /// boundary, so the worker loop opens it before the publish and the worker stalls, in
+    /// `EndingStaging`, the writes that must be drained in order once the layout is visible
+    /// (see `stalled_requests::add_staging_drain` and the `StagingEnded` notification). It is
+    /// released through [Self::leave_ending_staging]. A publication that does not end staging
+    /// — a copy, a staging apply — opens [RegionLeaderState::Editing] instead (see
+    /// [MitoRegion::begin_publish_window]), which the worker stalls the same way.
     pub(crate) fn begin_ending_staging(&self, region_id: RegionId) -> Result<Instant> {
-        let _fence = self.promotion_fence.lock().unwrap();
+        self.open_staging_window(
+            region_id,
+            RegionLeaderState::Staging,
+            RegionLeaderState::EndingStaging,
+        )
+    }
+
+    /// Opens the window in which the region publishes a new sequence boundary: `expect` becomes
+    /// the stall state `window`, and the instant it opened is returned and kept for
+    /// [Self::leave_ending_staging], which reads it back when it releases the window.
+    ///
+    /// It holds the lock of [Self::begin_downgrade], so a downgrade either has left staging
+    /// already, or begins after the returned instant.
+    fn open_staging_window(
+        &self,
+        region_id: RegionId,
+        expect: RegionLeaderState,
+        window: RegionLeaderState,
+    ) -> Result<Instant> {
+        let mut fence = self.promotion_fence.lock().unwrap();
         self.state
             .compare_exchange(
-                RegionRoleState::Leader(RegionLeaderState::Staging),
-                RegionRoleState::Leader(RegionLeaderState::EndingStaging),
+                RegionRoleState::Leader(expect),
+                RegionRoleState::Leader(window),
             )
             .map_err(|actual| {
                 RegionStateSnafu {
                     region_id,
                     state: actual,
-                    expect: RegionRoleState::Leader(RegionLeaderState::Staging),
+                    expect: RegionRoleState::Leader(expect),
                 }
                 .build()
             })?;
-        Ok(Instant::now())
+        let opened_at = Instant::now();
+        fence.window_opened_at = Some(opened_at);
+        Ok(opened_at)
     }
 
-    /// Leaves [RegionLeaderState::EndingStaging], entered at `ending_started_at`, after the end
-    /// commit returned `result`. Returns the state the region leaves it for, which is in order:
+    /// Returns when the open window opened, and forgets it, for the publication that releases
+    /// it.
+    ///
+    /// The worker loop opens the window and a background task releases it, so the instant is
+    /// kept here instead of being threaded through the calls in between. A window nobody opened
+    /// counts as one that opens now, so no downgrade wins over its release.
+    pub(crate) fn take_publish_window_opened_at(&self) -> Instant {
+        self.promotion_fence
+            .lock()
+            .unwrap()
+            .window_opened_at
+            .take()
+            .unwrap_or_else(Instant::now)
+    }
+
+    /// Forgets when the open window opened, for a release that does not degrade by the result of
+    /// a commit (see [`Self::end_publish_window`] and [`MitoRegion::abort_staging`]).
+    fn forget_publish_window_opened_at(&self) {
+        self.promotion_fence.lock().unwrap().window_opened_at = None;
+    }
+
+    /// Leaves the window opened at `ending_started_at` — [RegionLeaderState::EndingStaging] for
+    /// a staging exit that entered it, [RegionLeaderState::Editing] for a publication that took
+    /// the worker's publish window — after the end commit returned `result`. Returns the state
+    /// the region leaves it for, which is in order:
     /// - Follower if the commit conflicted with another writer or failed on an expired lease;
     /// - Downgrading if a downgrade began meanwhile;
     /// - Follower if the Leader lease has expired;
     /// - Writable if the commit succeeded;
     /// - Staging otherwise, keeping the staging partition info for a retry.
+    ///
+    /// This is the release of the `Editing` window too: the publication that persists a new
+    /// sequence boundary releases the window to the state this returns, which is what lets it
+    /// degrade to the states a failed end of staging requires (see
+    /// [`MitoRegion::publish_staged_manifests`]).
     pub(crate) fn leave_ending_staging<T>(
         &self,
         region_id: RegionId,
@@ -1798,8 +2255,27 @@ impl ManifestContext {
             Ok(_) => RegionRoleState::Leader(RegionLeaderState::Writable),
             Err(_) => RegionRoleState::Leader(RegionLeaderState::Staging),
         };
-        // Role changes leave a region that is ending staging alone.
-        self.state.store(next_state);
+        // Role changes leave a region that is ending staging alone, and the worker stalls them
+        // for a region in its publish window, so the decision applies. A state that changed
+        // anyway (a fenced instance) keeps what it has.
+        let next_state = match self.state.fetch_update(|state| {
+            matches!(
+                state,
+                RegionRoleState::Leader(
+                    RegionLeaderState::EndingStaging | RegionLeaderState::Editing
+                )
+            )
+            .then_some(next_state)
+        }) {
+            Ok(_) => next_state,
+            Err(actual) => {
+                warn!(
+                    "Region {} left its end-of-staging window for {:?} concurrently, keeping it",
+                    region_id, actual
+                );
+                actual
+            }
+        };
         if next_state != RegionRoleState::Leader(RegionLeaderState::Staging) {
             self.clear_staging_partition_info();
         }
@@ -1808,6 +2284,46 @@ impl ManifestContext {
             region_id, next_state
         );
         next_state
+    }
+
+    /// Closes the publish window opened by [`MitoRegion::begin_publish_window`] or the
+    /// end-of-staging window opened by [`MitoRegion::begin_ending_staging`] (see
+    /// [Self::leave_ending_staging] for the staging exit that publishes, which also degrades
+    /// the region by its result).
+    ///
+    /// The staging partition info is only dropped when the region becomes writable:
+    /// that means the staged layout is visible, so the staging information is obsolete.
+    /// Returning to `Staging` keeps it, because the staged layout is still pending.
+    pub(crate) fn end_publish_window(
+        &self,
+        region_id: RegionId,
+        next: RegionLeaderState,
+    ) -> Result<()> {
+        self.state
+            .fetch_update(|state| {
+                matches!(
+                    state,
+                    RegionRoleState::Leader(
+                        RegionLeaderState::EndingStaging | RegionLeaderState::Editing
+                    )
+                )
+                .then_some(RegionRoleState::Leader(next))
+            })
+            .map_err(|actual| {
+                RegionStateSnafu {
+                    region_id,
+                    state: actual,
+                    expect: RegionRoleState::Leader(RegionLeaderState::Editing),
+                }
+                .build()
+            })?;
+        // The release of a window that only restores the role state forgets when it opened, so
+        // the mark keeps meaning "a window is open" (see [`PromotionFence`]).
+        self.forget_publish_window_opened_at();
+        if next == RegionLeaderState::Writable {
+            self.clear_staging_partition_info();
+        }
+        Ok(())
     }
 
     pub(crate) async fn manifest_version(&self) -> ManifestVersion {
@@ -2360,6 +2876,10 @@ impl ManifestContext {
     /// Commits the staged actions of `manager` as one version under a caller-held write lock.
     /// Returns a [`PendingManifestHook`] to [`fire`](PendingManifestHook::fire) after dropping
     /// the lock, and the committed actions.
+    ///
+    /// The staged actions are the merged payload of the exit (see
+    /// [`RegionManifestManager::replace_staged_actions`]) and, when an attempt may have been
+    /// written, [`RegionManifestManager::commit_staged`] re-sends the same bytes.
     pub(crate) async fn commit_staged_locked(
         &self,
         manager: &mut RegionManifestManager,
@@ -2444,9 +2964,21 @@ impl ManifestContext {
         warn!("Region {region_id} is fenced until it is reloaded");
     }
 
-    /// Returns whether the region waits for a reload, see [Self::fence_for_reload].
+    /// Marks a region that left staging while its end-of-staging commit was pending as waiting
+    /// for a reload: nothing retries that commit outside `Staging`, so reopening the region is
+    /// what recovers the layout the manifest may already hold (see [`Self::staging_end_pending`]).
+    /// The worker reloads a follower that waits for one, see `maybe_reload_region`.
+    fn request_reload(&self, region_id: RegionId) {
+        self.staged_exit_reload_pending
+            .store(true, Ordering::Release);
+        warn!("Region {region_id} waits for a reload: its end-of-staging commit may have landed");
+    }
+
+    /// Returns whether the region waits for a reload, see [Self::fence_for_reload] and
+    /// [Self::request_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
+            || self.staged_exit_reload_pending.load(Ordering::Acquire)
     }
 
     /// Returns whether a catchup runs on this instance, see [Self::begin_catchup]. An instance a
@@ -2748,7 +3280,11 @@ impl ManifestContext {
         region_id: RegionId,
         by_catchup: bool,
     ) -> Promotion {
-        if fence.reload_pending || fence.stopped {
+        // The caller holds the fence, so a staged exit's reload mark is read without it.
+        if fence.reload_pending
+            || fence.stopped
+            || self.staged_exit_reload_pending.load(Ordering::Acquire)
+        {
             return Promotion {
                 promoted: false,
                 replaced: None,
@@ -2847,9 +3383,14 @@ impl ManifestContext {
         next_role: RegionRole,
         region_id: RegionId,
     ) -> Option<RegionRoleState> {
+        // A region that waits for the retry of its end-of-staging commit stays out of the states
+        // that admit writes: the boundary that commit fixes may already be in the manifest, and
+        // only reopening the region reconciles its version with it.
+        let staged_exit_pending = self.staging_end_pending();
         let updated = self
             .state
             .fetch_update(|current| match next_state(current, next_role) {
+                RoleTransition::To(next) if staged_exit_pending && next.admits_writes() => None,
                 RoleTransition::To(next) => Some(next),
                 RoleTransition::Keep | RoleTransition::Refuse => None,
             });
@@ -2869,8 +3410,16 @@ impl ManifestContext {
                 Some(previous)
             }
             Err(current) => {
+                // A staging region keeps the payload its exit retries, so its refused promotion
+                // is expected until that retry completes.
+                let keeps_retry = staged_exit_pending
+                    && current == RegionRoleState::Leader(RegionLeaderState::Staging);
                 match next_state(current, next_role) {
-                    RoleTransition::Refuse => warn!(
+                    RoleTransition::Refuse if !keeps_retry => warn!(
+                        "Failed to convert region {} to {}, current role state: {:?}",
+                        region_id, next_role, current
+                    ),
+                    RoleTransition::To(_) if staged_exit_pending => warn!(
                         "Failed to convert region {} to {}, current role state: {:?}",
                         region_id, next_role, current
                     ),
@@ -2879,6 +3428,12 @@ impl ManifestContext {
                         region_id
                     ),
                     _ => {}
+                }
+                if staged_exit_pending && !keeps_retry {
+                    // Nothing retries the end commit of a region that is no longer staging, so the
+                    // reload the worker starts from this mark is what recovers the layout the
+                    // commit may have published.
+                    self.request_reload(region_id);
                 }
                 None
             }
@@ -2928,6 +3483,17 @@ struct PromotionFence {
     /// [ManifestContext::begin_catchup] reads it only while the region awaits that promotion's
     /// Leader lease.
     promoted_by: Option<u64>,
+    /// When the publish window the region holds opened (see
+    /// [`ManifestContext::open_staging_window`]), `Some` exactly while it is open.
+    ///
+    /// The release compares it with [`Self::downgrade_started_at`], so a downgrade that begins
+    /// during the window wins over the publication's result. It is kept under this lock because
+    /// opening the window and beginning a downgrade are the two events that must not interleave.
+    /// Every release clears it: the publication that leaves staging through
+    /// [`ManifestContext::leave_ending_staging`] takes it, and the ones that only restore the
+    /// role state forget it (see [`ManifestContext::end_publish_window`] and
+    /// [`MitoRegion::abort_staging`]).
+    window_opened_at: Option<Instant>,
 }
 
 /// Whether a catchup that began on a region repeats the catchup whose promotion's Leader lease
@@ -4195,6 +4761,86 @@ mod tests {
         );
     }
 
+    /// The staging exit re-marks the files it makes visible at the holder's admission, but the
+    /// `preserve_row_sequence` marker is judged by **ownership**: a file that stayed in the
+    /// region it already belonged to keeps its marker, and a file adopted from another region
+    /// has it cleared.
+    #[tokio::test]
+    async fn test_end_staging_keeps_the_marker_of_a_file_it_already_owned() {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let local_region_id = region.region_id;
+        let adopted_region_id = RegionId::new(1, 2);
+
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        region.set_staging(&mut manager).await.unwrap();
+        let mut edit = empty_edit();
+        let local_file_id = FileId::random();
+        edit.files_to_add.push(super::FileMeta {
+            region_id: local_region_id,
+            file_id: local_file_id,
+            preserve_row_sequence: true,
+            ..Default::default()
+        });
+        let adopted_file_id = FileId::random();
+        edit.files_to_add.push(super::FileMeta {
+            region_id: adopted_region_id,
+            file_id: adopted_file_id,
+            preserve_row_sequence: true,
+            ..Default::default()
+        });
+        for action in [
+            RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
+                partition_expr: Some("expr_a".to_string()),
+            }),
+            RegionMetaAction::Edit(edit),
+        ] {
+            manager
+                .update(RegionMetaActionList::with_action(action), true)
+                .await
+                .unwrap();
+        }
+        let staged_sequence = region.version_control.current().last_sequence + 1;
+        region.version_control.update_last_sequence(staged_sequence);
+        let admission = staged_sequence + 1;
+
+        region.end_staging_locked(&mut manager).await.unwrap();
+        drop(manager);
+
+        let version = region.version();
+        let files = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .map(|file| file.meta_ref().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(2, files.len());
+
+        let local = files
+            .iter()
+            .find(|file| file.file_id == local_file_id)
+            .expect("local file published");
+        // The barrier is re-stamped for every file the publish makes visible.
+        assert_eq!(
+            Some(admission),
+            local.sequence.map(|sequence| sequence.get())
+        );
+        // The numbers in it are this region's, so the marker survives the publish.
+        assert!(local.preserve_row_sequence);
+
+        let adopted = files
+            .iter()
+            .find(|file| file.file_id == adopted_file_id)
+            .expect("adopted file published");
+        assert_eq!(
+            Some(admission),
+            adopted.sequence.map(|sequence| sequence.get())
+        );
+        // Its rows were numbered elsewhere: the creator's cursor attributes them.
+        assert!(!adopted.preserve_row_sequence);
+    }
+
     #[tokio::test]
     async fn test_end_staging_change_with_same_columns_success() {
         let env = SchedulerEnv::new().await;
@@ -4344,6 +4990,56 @@ mod tests {
         let _hook_payload = region.end_staging_locked(&mut manager).await.unwrap();
 
         assert!(!manager.manifest().files.contains_key(&late_file.file_id));
+    }
+
+    /// The publish that ends staging leaves the session's staging directory to the release: the
+    /// clear happens once, after the manifest lock and the drain, and not again under the lock.
+    #[tokio::test]
+    async fn test_end_staging_leaves_the_staging_dir_to_the_release() {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        region.set_staging(&mut manager).await.unwrap();
+        // A delta an older version left in the session's staging directory.
+        let object_store = region.access_layer.object_store().clone();
+        let stale_delta = format!(
+            "{}{}",
+            staging_manifest_path(manager.store().manifest_dir()),
+            delta_file(7)
+        );
+        object_store
+            .write(
+                &stale_delta,
+                RegionMetaActionList::new(vec![]).encode().unwrap(),
+            )
+            .await
+            .unwrap();
+        manager
+            .update(
+                RegionMetaActionList::new(vec![
+                    RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
+                        partition_expr: Some("expr_a".to_string()),
+                    }),
+                    RegionMetaAction::Edit(empty_edit()),
+                ]),
+                true,
+            )
+            .await
+            .unwrap();
+
+        region.end_staging_locked(&mut manager).await.unwrap();
+        assert!(
+            object_store.exists(&stale_delta).await.unwrap(),
+            "the publish must not clear the staging directory under the manifest lock"
+        );
+
+        drop(manager);
+        region.clear_ended_staging().await;
+        assert!(
+            !object_store.exists(&stale_delta).await.unwrap(),
+            "the release clears the staging directory once"
+        );
     }
 
     #[tokio::test]

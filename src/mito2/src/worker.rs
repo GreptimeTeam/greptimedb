@@ -1870,7 +1870,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             BackgroundNotify::RegionEdit(req) => self.handle_region_edit_result(req).await,
             BackgroundNotify::CopyRegionFromFinished(req) => {
-                self.handle_copy_region_from_finished(req).await
+                self.handle_copy_region_from_finished(req)
+            }
+            BackgroundNotify::ExitStaging(req) => self.handle_exit_staging_request(req),
+            BackgroundNotify::EditingWindowClosed => {
+                self.handle_editing_window_closed(region_id).await
             }
             BackgroundNotify::RegionFenced => {}
             BackgroundNotify::RegionReloaded { old, result } => {
@@ -1928,6 +1932,29 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
+    /// Admits the writes queued by a publish window that has been released.
+    ///
+    /// The window has already restored the region role state (writable when the publish
+    /// is visible, staging when it failed), so the queued writes and the region edits
+    /// queued behind the window can be handled now.
+    ///
+    /// A window opened for a publication that installs files or allocates a boundary registers
+    /// its writes as an ordered drain (see `stalled_requests::add_staging_drain`), which this
+    /// drops and drains in the same turn of the loop: a write that the release admitted after
+    /// the window closed stalls behind the drain until here, so it cannot overtake a write the
+    /// window stalled earlier.
+    async fn handle_editing_window_closed(&mut self, region_id: RegionId) {
+        if self.regions.get_region(region_id).is_none() {
+            self.stalled_requests.remove_staging_drain(&region_id);
+            self.fail_region_stalled_requests_as_not_found(&region_id);
+            self.reject_region_requests_as_not_found(region_id);
+            return;
+        }
+        self.stalled_requests.remove_staging_drain(&region_id);
+        self.handle_region_stalled_requests(&region_id, false).await;
+        self.dispatch_pending_region_requests(region_id).await;
+    }
+
     /// Handles `set_region_role_gracefully`.
     async fn set_role_state_gracefully(
         &mut self,
@@ -1947,6 +1974,25 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region.manifest_ctx.begin_downgrade(region_id);
                 self.cancel_tail_replay(region_id);
             }
+            // A staging exit published from here reassigns which rows the region owns, so
+            // it must hold the publish window: open it now, in the loop, where no write
+            // context is in flight. The background task then publishes inside the opened
+            // window and every write the loop handles meanwhile is queued until the new
+            // layout is visible. The exit opens `EndingStaging` rather than the plain
+            // `Editing` publication window, so the writes it stalled are drained in order
+            // (see `drain_ended_staging`).
+            let publish_window =
+                if region_role_state == SettableRegionRoleState::Leader && region.is_staging() {
+                    if let Err(e) = region.begin_ending_staging() {
+                        let _ = sender.send(SetRegionRoleStateResponse::invalid_transition(
+                            BoxedError::new(e),
+                        ));
+                        return;
+                    }
+                    true
+                } else {
+                    false
+                };
             #[cfg(feature = "hdfs-object-store")]
             let sweep_older_than = self.config.gc.unknown_file_lingering_time;
             #[cfg(feature = "hdfs-object-store")]
@@ -1959,10 +2005,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
-                let result = region
-                    .set_role_state_gracefully(region_role_state, drain)
-                    .await
-                    .map(|()| region.version_control.current().last_entry_id);
+                let result = if publish_window {
+                    let result = region
+                        .set_role_state_gracefully_in_publish_window(region_role_state)
+                        .await;
+                    // The publish released the window: drain the writes the loop stalled in
+                    // it before admitting later ones, so nothing overtakes them.
+                    drain.await;
+                    // The publish that ends staging leaves the staging directory to this point,
+                    // where neither the manifest lock nor the drain waits for it. A publish that
+                    // failed keeps the region staging, which the clear skips.
+                    region.clear_ended_staging().await;
+                    result.map(|()| region.version_control.current().last_entry_id)
+                } else {
+                    region
+                        .set_role_state_gracefully(region_role_state, drain)
+                        .await
+                        .map(|()| region.version_control.current().last_entry_id)
+                };
                 if let Err(e) = &result {
                     error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
                 }
@@ -2083,6 +2143,31 @@ impl<S> RegionWorkerLoop<S> {
         let _ = self.flush_sender.send(());
         // Marks the receiver in current worker as seen so the loop won't be waked up immediately.
         self.flush_receiver.borrow_and_update();
+    }
+}
+
+/// Asks the worker loop to admit the writes a released publish window queued.
+///
+/// A publish window (see `MitoRegion::begin_publish_window`) turns ordinary writes into
+/// stalled requests. The background task that releases the window cannot admit them
+/// itself, so it sends this notification: the worker loop then handles the stalled
+/// requests of the region, which is where the sequence ordering between the publish and
+/// the queued writes is decided.
+pub(crate) async fn resume_queued_writes(
+    sender: &Sender<WorkerRequestWithTime>,
+    region_id: RegionId,
+) {
+    if let Err(e) = sender
+        .send(WorkerRequestWithTime::new(WorkerRequest::Background {
+            region_id,
+            notify: BackgroundNotify::EditingWindowClosed,
+        }))
+        .await
+    {
+        warn!(
+            "Failed to send the editing window closed notification to the worker, region_id: {}, error: {}",
+            region_id, e
+        );
     }
 }
 

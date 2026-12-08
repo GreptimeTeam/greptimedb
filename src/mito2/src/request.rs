@@ -1273,6 +1273,11 @@ pub(crate) enum BackgroundNotify {
     },
     /// The catchup again of a region that awaited its Leader lease has finished.
     CaughtUpAgain(CaughtUpAgain),
+    /// The staging edit of a region landed: open the publish window in the worker loop
+    /// and publish the staged layout in the background.
+    ExitStaging(ExitStagingRequest),
+    /// A publish window that queued ordinary writes was released: admit them again.
+    EditingWindowClosed,
     /// A catchup committed the handover of a region, whose edit the worker applies.
     HandedOver(HandedOver),
     /// The region became writable and may have pending tails to replay, or work due once it is a
@@ -1320,6 +1325,13 @@ pub(crate) enum BackgroundNotify {
     },
 }
 
+/// Notifies that the staged layout of a region must be published.
+#[derive(Debug)]
+pub(crate) struct ExitStagingRequest {
+    pub(crate) region_id: RegionId,
+    pub(crate) sender: OptionOutputTx,
+}
+
 impl BackgroundNotify {
     /// Whether the worker dispatches pending requests after handling this notification.
     ///
@@ -1353,6 +1365,11 @@ impl BackgroundNotify {
             | Self::RegionReloaded { .. }
             | Self::CaughtUpAgain(_)
             | Self::HandedOver(_)
+            // The publish window opens and publishes in the background; the writes it
+            // queues are admitted by the `EditingWindowClosed` it sends when it ends.
+            | Self::ExitStaging(_)
+            // Admits the queued writes itself, then dispatches.
+            | Self::EditingWindowClosed
             | Self::RegionBecameWritable
             | Self::LeaderLeaseWaitEnded
             | Self::BackfillDeferred { .. }
@@ -1569,8 +1586,12 @@ pub(crate) struct EnterStagingResult {
 pub(crate) struct CopyRegionFromFinished {
     /// Region id.
     pub(crate) region_id: RegionId,
-    /// Region edit to apply.
-    pub(crate) edit: RegionEdit,
+    /// The files the copy installed in the target's storage, remapped to the target but
+    /// without their sequence: the worker loop stamps the admission barrier on them when it
+    /// opens the publish window, so no barrier is allocated while the copy runs.
+    pub(crate) files_to_add: Vec<FileMeta>,
+    /// Ids of all files of the source region. They are the response of the copy.
+    pub(crate) source_file_ids: Vec<FileId>,
     /// Result sender.
     pub(crate) sender: Sender<Result<MitoCopyRegionFromResponse>>,
 }

@@ -1,9 +1,6 @@
 name: Fuzz Test
 description: 'Run one or more fuzz targets against the prepared service'
 inputs:
-  working-directory:
-    description: "GreptimeDB checkout containing tests-fuzz, relative to the workspace"
-    default: '.'
   targets:
     description: "Newline-separated fuzz targets to test"
     required: true
@@ -33,7 +30,6 @@ runs:
   steps:
     - name: Prepare Fuzz Corpus
       id: corpus
-      working-directory: ${{ inputs.working-directory }}
       shell: bash
       env:
         FUZZ_TARGETS: ${{ inputs.targets }}
@@ -64,7 +60,6 @@ runs:
 
     - name: Run Fuzz Tests
       id: run-fuzz
-      working-directory: ${{ inputs.working-directory }}
       shell: bash
       env:
         FUZZ_TARGETS: ${{ inputs.targets }}
@@ -75,6 +70,7 @@ runs:
         FUZZ_COLLECT_CLUSTER_ARTIFACTS: ${{ inputs.collect-cluster-artifacts }}
         FUZZ_ARTIFACT_ROOT: ${{ inputs.artifact-root }}
         FUZZ_BIN_DIR: ${{ inputs.prebuilt-binaries-dir }}
+        FUZZ_CORPUS_ROOT: ${{ github.workspace }}/tests-fuzz/corpus
       run: .github/scripts/run-fuzz-targets.sh
 
     - name: Save Fuzz Corpus

@@ -314,14 +314,11 @@ test_invalid_configuration_fails_before_cargo() {
 prepare_corpus_fixture() {
   local targets="$1"
   local output="$2"
-  local workspace="${fixture}/workspace with spaces"
-  mkdir -p "${workspace}/greptimedb"
   set +e
-  (
-    cd "${workspace}/greptimedb"
-    GITHUB_WORKSPACE="${workspace}" GITHUB_OUTPUT="${output}" FUZZ_TARGETS="${targets}" \
-      bash "${PREPARE_CORPUS}"
-  ) >"${fixture}/prepare.log" 2>&1
+  FUZZ_TARGETS="${targets}" \
+    GITHUB_WORKSPACE="${fixture}/workspace with spaces" \
+    GITHUB_OUTPUT="${output}" \
+    bash "${PREPARE_CORPUS}" >"${fixture}/prepare.log" 2>&1
   prepare_status=$?
   set -e
 }
@@ -335,11 +332,11 @@ test_corpus_cache_identity_and_paths() {
   cmp -s "${fixture}/first-output" "${fixture}/second-output" || \
     fail "cache identity depends on target order, duplicates, or line endings"
   assert_eq \
-    "${fixture}/workspace with spaces/greptimedb/tests-fuzz/corpus/fuzz_create_table"$'\n'"${fixture}/workspace with spaces/greptimedb/tests-fuzz/corpus/fuzz_insert" \
+    "${fixture}/workspace with spaces/tests-fuzz/corpus/fuzz_create_table"$'\n'"${fixture}/workspace with spaces/tests-fuzz/corpus/fuzz_insert" \
     "$(sed '1,2d; $d' "${fixture}/first-output")" "selected corpus cache paths"
-  [[ -d "${fixture}/workspace with spaces/greptimedb/tests-fuzz/corpus/fuzz_insert" ]] || \
+  [[ -d "${fixture}/workspace with spaces/tests-fuzz/corpus/fuzz_insert" ]] || \
     fail "corpus directory not created"
-  [[ ! -e "${fixture}/workspace with spaces/greptimedb/tests-fuzz/corpus/fuzz_alter_table" ]] || \
+  [[ ! -e "${fixture}/workspace with spaces/tests-fuzz/corpus/fuzz_alter_table" ]] || \
     fail "unselected corpus directory created"
 
   GITHUB_SHA=another-revision prepare_corpus_fixture $'fuzz_create_table\nfuzz_insert' "${fixture}/new-revision-output"
@@ -359,7 +356,7 @@ test_corpus_preparation_rejects_invalid_targets_before_writing() {
     prepare_corpus_fixture "${targets}" "${fixture}/output"
     assert_eq 2 "${prepare_status}" "invalid corpus target status"
     [[ ! -e "${fixture}/output" ]] || fail "invalid targets wrote cache outputs"
-    [[ ! -e "${fixture}/workspace with spaces/greptimedb/tests-fuzz" ]] || fail "invalid targets created directories"
+    [[ ! -e "${fixture}/workspace with spaces" ]] || fail "invalid targets created directories"
     cleanup_fixture
   done
 }
