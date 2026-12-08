@@ -29,10 +29,10 @@
 //! neither run is the other's oracle.
 //!
 //! The Partial fold can run inside the region's scan when that region owns complete series. The
-//! frontend Final reads the state through a `SeriesRepartitionExec` that gathers each group's
-//! contributions. When the Partial stays above the region boundary, it reads raw frames through
-//! its own router. The two query engines install the same [`PhysicalPlanWrapper`], so the assertions
-//! inspect executed plans and read metrics after draining the result stream.
+//! frontend Final reads one state partition directly or uses a `SeriesRepartitionExec` to gather
+//! each group's contributions. A frontend Partial reads raw frames through its own router. The two
+//! query engines install the same [`PhysicalPlanWrapper`], so the assertions inspect executed plans
+//! and read metrics after draining the result stream.
 //!
 //! Two tables carry the queries. [`COUNTER_TABLE`] holds the same five series in the same four
 //! persisted files and one memtable range as [`GAUGE_TABLE`], but its samples are a counter's, so
@@ -1788,32 +1788,36 @@ fn assert_finalize_routes_partial_state(
         "{context}: Final node must have one input:\n{plan}"
     );
     let input = through_cooperative(children[0]);
-    assert!(
-        input.is::<SeriesRepartitionExec>(),
-        "{context}: the {stage} Final must route the Partial state through `SeriesRepartitionExec`, \
-         got `{}`:\n{plan}",
-        input.name()
-    );
-    let repartition = input
-        .downcast_ref::<SeriesRepartitionExec>()
-        .expect("the Final's input is a SeriesRepartitionExec");
-    assert_eq!(
-        owners,
-        repartition.outputs(),
-        "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
-    );
+    let partial = if let Some(repartition) = input.downcast_ref::<SeriesRepartitionExec>() {
+        assert_eq!(
+            owners,
+            repartition.outputs(),
+            "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
+        );
+        assert!(
+            matches!(
+                repartition.routing_policy(),
+                SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+            ),
+            "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
+            repartition.routing_policy()
+        );
+        let routed = repartition.children();
+        let [source] = routed.as_slice() else {
+            panic!("{context}: the state router must have one input:\n{plan}");
+        };
+        through_cooperative(source)
+    } else {
+        assert!(
+            expect_single_owner && input.is::<MergeScanExec>(),
+            "{context}: the {stage} Final must route state or read a single merge scan:\n{plan}"
+        );
+        input
+    };
     assert_eq!(
         owners,
         input.properties().output_partitioning().partition_count(),
-        "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
-    );
-    assert!(
-        matches!(
-            repartition.routing_policy(),
-            SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
-        ),
-        "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
-        repartition.routing_policy()
+        "{context}: the Final input must declare {owners} partition(s):\n{plan}"
     );
     assert_eq!(
         owners,
@@ -1823,13 +1827,6 @@ fn assert_finalize_routes_partial_state(
             .partition_count(),
         "{context}: the {stage} Final must have {owners} partition(s):\n{plan}"
     );
-    let routed = repartition.children();
-    assert_eq!(
-        1,
-        routed.len(),
-        "{context}: the state router must have one input:\n{plan}"
-    );
-    let partial = through_cooperative(routed[0]);
     if partial.is::<MergeScanExec>() {
         assert_eq!(
             partial.schema(),
@@ -1850,8 +1847,8 @@ fn assert_finalize_routes_partial_state(
     }
     assert_eq!(
         producer.schema(),
-        repartition.schema(),
-        "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
+        input.schema(),
+        "{context}: the Final input must preserve the Partial state-frame schema:\n{plan}"
     );
 
     let producer_schema = producer.schema();
