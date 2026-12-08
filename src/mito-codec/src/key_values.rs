@@ -106,21 +106,10 @@ pub fn decoded_columns<'a>(
     rows: &Rows,
     primary_key_encoding: PrimaryKeyEncoding,
 ) -> Vec<(usize, Option<&'a ColumnMetadata>)> {
-    let helper = SparseReadRowHelper::new(metadata, rows, primary_key_encoding);
-    let is_sparse = primary_key_encoding == PrimaryKeyEncoding::Sparse;
-    let encoded_key = is_sparse.then_some(None);
-    let key_columns = (!is_sparse)
-        .then(|| metadata.primary_key_columns().map(Some))
+    read_order(metadata, rows, primary_key_encoding)
+        .columns
         .into_iter()
-        .flatten();
-    // The same order as `SparseReadRowHelper::indices`.
-    encoded_key
-        .into_iter()
-        .chain(key_columns)
-        .chain([Some(metadata.time_index_column())])
-        .chain(metadata.field_columns().map(Some))
-        .zip(helper.indices)
-        .filter_map(|(region_column, index)| Some((index?, region_column)))
+        .filter_map(|(index, region_column)| Some((index?, region_column)))
         .collect()
 }
 
@@ -220,10 +209,12 @@ impl KeyValue<'_> {
 /// Decodes a value of rows that mito2 already validated: `WriteRequest::new` converts every column
 /// type, which checks its type extension, and decodes every list and struct value once, whatever
 /// the primary key encoding. WAL replay gives each decoded column of entries written by older
-/// releases the region column's type, and decodes their list and struct values once.
+/// releases the region column's type, and decodes their list and struct values once. Mutations
+/// built from a bulk part (`BulkPart::to_mutation`) take each column type, with its extension, from
+/// the region and each value from an array of that type.
 fn decode_validated_value<'a>(value: &'a api::v1::Value, column: &'a ColumnSchema) -> ValueRef<'a> {
     api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).expect(
-        "column types and list/struct values are validated by WriteRequest::new and WAL replay",
+        "values are validated by WriteRequest::new or WAL replay, or come from a region-typed bulk part",
     )
 }
 
@@ -249,77 +240,101 @@ impl SparseReadRowHelper {
         rows: &Rows,
         primary_key_encoding: PrimaryKeyEncoding,
     ) -> SparseReadRowHelper {
-        if primary_key_encoding == PrimaryKeyEncoding::Sparse {
-            // A sparse row contains the encoded key, timestamp, and any supplied fields.
-            // Use positional indices only when the region also has a single field.
-            if rows.schema.len() == 3
-                && metadata.column_metadatas.len() == metadata.primary_key.len() + 2
-            {
-                return SparseReadRowHelper {
-                    indices: vec![Some(0), Some(1), Some(2)],
-                    num_primary_key_column: 1,
-                };
-            }
+        let order = read_order(metadata, rows, primary_key_encoding);
+        SparseReadRowHelper {
+            indices: order.columns.into_iter().map(|(index, _)| index).collect(),
+            num_primary_key_column: order.num_primary_key_column,
+        }
+    }
+}
 
-            let mut indices = Vec::with_capacity(rows.schema.len());
-            let name_to_index: HashMap<_, _> = rows
-                .schema
-                .iter()
-                .enumerate()
-                .map(|(index, col)| (&col.column_name, index))
-                .collect();
-            indices.extend(
-                rows.schema[0..2]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| Some(index)),
-            );
-            // Iterate columns and find field columns.
-            for column in metadata.field_columns() {
-                // Get index in request for each field column.
-                let index = name_to_index.get(&column.column_schema.name);
-                indices.push(index.copied());
-            }
-            return SparseReadRowHelper {
-                indices,
+/// The order in which [KeyValue] reads the columns of `rows`.
+struct ReadOrder<'a> {
+    /// Index in `rows.schema` (if supplied) and region column (`None` for the encoded primary key
+    /// of sparse rows) of each primary key column, then the timestamp, then each field column.
+    columns: Vec<(Option<usize>, Option<&'a ColumnMetadata>)>,
+    /// Number of primary key columns.
+    num_primary_key_column: usize,
+}
+
+/// Returns the order in which [KeyValue] reads the columns of `rows` for a region.
+///
+/// # Panics
+/// Time index column must exist.
+fn read_order<'a>(
+    metadata: &'a RegionMetadata,
+    rows: &Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> ReadOrder<'a> {
+    let time_index = metadata.time_index_column();
+    if primary_key_encoding == PrimaryKeyEncoding::Sparse {
+        // A sparse row contains the encoded key, timestamp, and any supplied fields.
+        // Use positional indices only when the region also has a single field.
+        if rows.schema.len() == 3
+            && metadata.column_metadatas.len() == metadata.primary_key.len() + 2
+        {
+            // Safety: the region has exactly one field column.
+            let field = metadata.field_columns().next().unwrap();
+            return ReadOrder {
+                columns: vec![
+                    (Some(0), None),
+                    (Some(1), Some(time_index)),
+                    (Some(2), Some(field)),
+                ],
                 num_primary_key_column: 1,
             };
         }
-        // Build a name to index mapping for rows.
-        let name_to_index: HashMap<_, _> = rows
-            .schema
-            .iter()
-            .enumerate()
-            .map(|(index, col)| (&col.column_name, index))
-            .collect();
-        let mut indices = Vec::with_capacity(metadata.column_metadatas.len());
 
-        // Get primary key indices.
-        for pk_column_id in &metadata.primary_key {
-            // Safety: Id comes from primary key.
-            let column = metadata.column_by_id(*pk_column_id).unwrap();
-            let index = name_to_index.get(&column.column_schema.name);
-            indices.push(index.copied());
-        }
-        // Get timestamp index.
-        // Safety: time index must exist
-        let ts_index = name_to_index
-            .get(&metadata.time_index_column().column_schema.name)
-            .unwrap();
-        indices.push(Some(*ts_index));
-
-        // Iterate columns and find field columns.
-        for column in metadata.field_columns() {
-            // Get index in request for each field column.
-            let index = name_to_index.get(&column.column_schema.name);
-            indices.push(index.copied());
-        }
-
-        SparseReadRowHelper {
-            indices,
-            num_primary_key_column: metadata.primary_key.len(),
-        }
+        let name_to_index = name_to_index(rows);
+        let mut columns = Vec::with_capacity(metadata.field_columns().count() + 2);
+        columns.push((Some(0), None));
+        columns.push((Some(1), Some(time_index)));
+        // Get index in request for each field column.
+        columns.extend(metadata.field_columns().map(|column| {
+            (
+                name_to_index.get(&column.column_schema.name).copied(),
+                Some(column),
+            )
+        }));
+        return ReadOrder {
+            columns,
+            num_primary_key_column: 1,
+        };
     }
+
+    let name_to_index = name_to_index(rows);
+    let mut columns = Vec::with_capacity(metadata.column_metadatas.len());
+    // Get primary key indices.
+    columns.extend(metadata.primary_key_columns().map(|column| {
+        (
+            name_to_index.get(&column.column_schema.name).copied(),
+            Some(column),
+        )
+    }));
+    // Get timestamp index.
+    // Safety: time index must exist
+    let ts_index = name_to_index.get(&time_index.column_schema.name).unwrap();
+    columns.push((Some(*ts_index), Some(time_index)));
+    // Get index in request for each field column.
+    columns.extend(metadata.field_columns().map(|column| {
+        (
+            name_to_index.get(&column.column_schema.name).copied(),
+            Some(column),
+        )
+    }));
+
+    ReadOrder {
+        columns,
+        num_primary_key_column: metadata.primary_key.len(),
+    }
+}
+
+fn name_to_index(rows: &Rows) -> HashMap<&String, usize> {
+    rows.schema
+        .iter()
+        .enumerate()
+        .map(|(index, col)| (&col.column_name, index))
+        .collect()
 }
 
 #[cfg(test)]
