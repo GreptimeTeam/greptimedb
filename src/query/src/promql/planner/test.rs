@@ -2829,12 +2829,66 @@ async fn native_empty_discovery_declines_a_field_operator_it_cannot_apply() {
     }
 }
 
+/// A `__name__` matcher other than `=` is refused, with the answer the existing planner gives it.
+///
+/// Such a matcher names every table `__name__` can be, and discovery enumerates only the metric
+/// engine's, so a plain table it names is invisible and the discovered answer would be empty for
+/// data that exists.
+#[tokio::test]
+async fn native_non_equal_name_matcher_is_refused_like_the_existing_planner() {
+    for (query, matcher_op) in [
+        (r#"{__name__=~"test"}"#, "=~"),
+        (r#"{__name__!="test", job="api"}"#, "!="),
+        (r#"{__name__!~"test", job="api"}"#, "!~"),
+    ] {
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            metric_discovery_provider(&["alpha_total", "beta_total"]).await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("a name matcher discovery cannot answer was planned natively");
+        assert!(
+            matches!(
+                &error,
+                crate::promql::error::Error::UnsupportedMatcherOp {
+                    matcher_op: op,
+                    matcher,
+                    ..
+                } if op == matcher_op && matcher == METRIC_NAME
+            ),
+            "`{query}`: {error:?}"
+        );
+        assert_eq!(
+            StatusCode::InvalidArguments,
+            error.status_code(),
+            "`{query}`"
+        );
+        assert_eq!(
+            format!("Matcher operator {matcher_op} is not supported for {METRIC_NAME}"),
+            error.to_string(),
+            "`{query}`"
+        );
+    }
+
+    // An exact name keeps the table it names, which is the one the fixture holds.
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__="alpha_total"}"#,
+        true,
+        metric_discovery_provider(&["alpha_total", "beta_total"]).await,
+    )
+    .await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+}
+
 /// A zero-match discovery selector is a real input even when another selector reads a metric.
 #[tokio::test]
 async fn native_zero_match_discovery_with_real_selector_binds_both_inputs() {
     for (query, empty_index) in [
-        (r#"{__name__=~"no_such_metric_.+"} or alpha_total"#, 0),
-        (r#"alpha_total or {__name__=~"no_such_metric_.+"}"#, 1),
+        (r#"{job="no_such_job"} or alpha_total"#, 0),
+        (r#"alpha_total or {job="no_such_job"}"#, 1),
     ] {
         // A Prometheus response asks for the per-row name column; a caller's own plan does not, and
         // this test is about the shape the response path gets.
@@ -3324,7 +3378,7 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
         None,
     )
     .await;
-    let query = r#"wide_total + on(tag_0) ({__name__=~"no_such_metric_.+"} or narrow_total)"#;
+    let query = r#"wide_total + on(tag_0) ({job="no_such_job"} or narrow_total)"#;
     let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
     let fused = find_fused_series(&plan)
         .unwrap_or_else(|| panic!("`{query}` did not take the native route: {plan:?}"));

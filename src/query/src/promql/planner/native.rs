@@ -82,7 +82,7 @@ use store_api::region_engine::RawLabelSource;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
     DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
-    UnsupportedExprSnafu,
+    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu,
 };
 use crate::promql::native_compile::{
     InfoInput, bind_evaluated_binary, bind_evaluated_broadcast, compile_selectors_with_grid,
@@ -1194,6 +1194,24 @@ impl PromPlanner {
                 // A nameless selector enumerates the schema's logical metric tables, one scan each,
                 // unioned into one input.
                 if discovers_metric_name(selector) {
+                    // A name matcher other than `=` needs discovery over everything `__name__` can
+                    // be, and discovery enumerates only the metric engine's tables, so a plain
+                    // table the name matches stays invisible. Answering an empty result for data
+                    // that exists would be worse than refusing: the existing planner refuses such
+                    // a matcher, and this route keeps that answer until discovery covers plain
+                    // tables (#10772).
+                    if let Some(matcher) = alternatives
+                        .shared
+                        .find_matchers(METRIC_NAME)
+                        .into_iter()
+                        .find(|matcher| !matches!(&matcher.op, MatchOp::Equal))
+                    {
+                        return UnsupportedMatcherOpSnafu {
+                            matcher_op: matcher.op.to_string(),
+                            matcher: METRIC_NAME,
+                        }
+                        .fail();
+                    }
                     let name_matchers = alternatives.shared.find_matchers(METRIC_NAME);
                     let mut ordinary_matchers = alternatives.shared.clone();
                     ordinary_matchers
