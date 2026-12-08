@@ -42,7 +42,7 @@ use common_meta::cache::{
 };
 use common_meta::cache_invalidator::{CacheInvalidator, CacheInvalidatorRef, Context};
 use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
-use common_meta::error::{Result, UnexpectedSnafu};
+use common_meta::error::{Error as MetaError, Result, UnexpectedSnafu};
 use common_meta::instruction::CacheIdent;
 use common_meta::key::TableMetadataManager;
 use common_meta::key::table_route::{TableRouteManager, TableRouteValue};
@@ -62,6 +62,7 @@ use datatypes::value::{self, ValueRef};
 use mito_codec::row_converter::sparse;
 use mito_codec::row_converter::{PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use partition::cache::PartitionInfoCacheRef;
+use partition::error::Error as PartitionError;
 use partition::expr::{self, Operand, PartitionExpr, RestrictedOp};
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
 use store_api::metric_engine_consts;
@@ -195,12 +196,18 @@ impl RecordingRegionService {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OldTableAction {
+    Rename,
+    Drop,
+}
+
 #[derive(Default)]
 struct RecordingCacheInvalidator {
     calls: Mutex<Vec<Vec<CacheIdent>>>,
     inner: Option<CacheInvalidatorRef>,
     route_update: Mutex<Option<(KvBackendRef, TableRouteValue)>>,
-    rename_and_recreate: Mutex<Option<KvBackendRef>>,
+    reuse_name: Mutex<Option<(KvBackendRef, OldTableAction)>>,
     cancellation: Option<CancellationToken>,
 }
 
@@ -216,21 +223,35 @@ impl CacheInvalidator for RecordingCacheInvalidator {
             let (txn, _) = storage.build_update_txn(1, &current, &updated)?;
             assert!(backend.txn(txn).await?.succeeded);
         }
-        let rename_and_recreate = self.rename_and_recreate.lock().unwrap().take();
-        if let Some(backend) = rename_and_recreate {
+        let reuse_name = self.reuse_name.lock().unwrap().take();
+        if let Some((backend, action)) = reuse_name {
             let metadata = TableMetadataManager::new(backend);
             let current = metadata.table_info_manager().get(1).await?.unwrap();
-            metadata
-                .rename_table(&current, "renamed_table".to_string())
-                .await?;
-            let mut replacement = current.table_info.clone();
-            replacement.ident.table_id = 42;
             let route = metadata
                 .table_route_manager()
                 .table_route_storage()
                 .get_with_raw_bytes(1)
                 .await?
                 .unwrap();
+            match action {
+                OldTableAction::Rename => {
+                    metadata
+                        .rename_table(&current, "renamed_table".to_string())
+                        .await?;
+                }
+                OldTableAction::Drop => {
+                    let name = table::table_name::TableName::new(
+                        &current.table_info.catalog_name,
+                        &current.table_info.schema_name,
+                        &current.table_info.name,
+                    );
+                    metadata
+                        .delete_table_metadata(1, &name, &route, &HashMap::new(), None)
+                        .await?;
+                }
+            }
+            let mut replacement = current.table_info.clone();
+            replacement.ident.table_id = 42;
             let mut routes = route.region_routes().unwrap().clone();
             for route in &mut routes {
                 route.region.id = RegionId::new(42, route.region.id.region_number());
@@ -394,6 +415,13 @@ fn create_routing_caches(
         registry,
         catalog_manager,
     )
+}
+
+fn partition_error(error: &MetaError) -> &PartitionError {
+    let MetaError::External { source, .. } = error else {
+        panic!("Expected a partition error, got {error:?}");
+    };
+    source.as_any().downcast_ref().unwrap()
 }
 
 async fn update_table_leader(backend: &KvBackendRef, peer: &Peer) {
@@ -1530,19 +1558,33 @@ fn build_sparse_bulk_request(
 
 #[tokio::test]
 async fn test_write_retry_restores_changed_partition_tags_for_failed_regions() {
+    check_write_retry_with_partition_tag_change(true).await;
+}
+
+#[tokio::test]
+async fn test_write_retry_stops_when_cached_schema_lacks_new_partition_tag() {
+    check_write_retry_with_partition_tag_change(false).await;
+}
+
+async fn check_write_retry_with_partition_tag_change(zone_in_cached_schema: bool) {
     let old_server = RegionTestServer::start().await;
     let new_server = RegionTestServer::start().await;
     old_server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
     let backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
     let metadata = TableMetadataManager::new(backend.clone());
     let mut table_info = test_util::new_test_table_info(1, "physical", [1, 2].into_iter());
-    table_info.meta.schema = Arc::new(schema::Schema::new(vec![
-        schema::ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
-        schema::ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true),
-    ]));
-    table_info.meta.primary_key_indices = vec![0, 1];
+    let host = schema::ColumnSchema::new("host", ConcreteDataType::string_datatype(), true);
+    let zone = schema::ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true);
+    let mut columns = vec![host.clone()];
+    table_info.meta.primary_key_indices = vec![0];
+    table_info.meta.column_ids = vec![10];
+    if zone_in_cached_schema {
+        columns.push(zone.clone());
+        table_info.meta.primary_key_indices.push(1);
+        table_info.meta.column_ids.push(20);
+    }
+    table_info.meta.schema = Arc::new(schema::Schema::new(columns));
     table_info.meta.partition_key_indices = vec![0];
-    table_info.meta.column_ids = vec![10, 20];
     table_info.meta.options.extra_options.insert(
         metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
         String::new(),
@@ -1586,6 +1628,9 @@ async fn test_write_retry_restores_changed_partition_tags_for_failed_regions() {
         .unwrap();
     let current_info = metadata.table_info_manager().get(1).await.unwrap().unwrap();
     let mut updated_info = current_info.table_info.clone();
+    updated_info.meta.schema = Arc::new(schema::Schema::new(vec![host, zone]));
+    updated_info.meta.primary_key_indices = vec![0, 1];
+    updated_info.meta.column_ids = vec![10, 20];
     updated_info.meta.partition_key_indices = vec![1];
     metadata
         .update_table_info(&current_info, None, updated_info)
@@ -1622,12 +1667,23 @@ async fn test_write_retry_restores_changed_partition_tags_for_failed_regions() {
     let (successful, _) = build_sparse_bulk_request(1, old_versions[&1], &[("a", "west")]);
     let (failed, batch) =
         build_sparse_bulk_request(2, old_versions[&2], &[("z", "east"), ("z", "west")]);
-    dispatcher.dispatch(vec![successful, failed]).await.unwrap();
+    let result = dispatcher.dispatch(vec![successful, failed]).await;
     let counts = HashMap::from([
         (RegionId::new(1, 1).as_u64(), 1),
         (RegionId::new(1, 2).as_u64(), 1),
     ]);
     assert_eq!(old_server.attempt_counts(), counts);
+    if !zone_in_cached_schema {
+        let error = result.unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            matches!(partition_error(&error), PartitionError::UndefinedColumn { column, .. } if column == "zone"),
+            "{error}"
+        );
+        assert!(new_server.attempt_counts().is_empty());
+        return;
+    }
+    result.unwrap();
     assert_eq!(new_server.attempt_counts(), counts);
     assert_eq!(
         *invalidator.calls.lock().unwrap(),
@@ -2145,13 +2201,23 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
 
 #[tokio::test]
 async fn test_write_retry_keeps_original_table_id_when_name_is_reused() {
+    check_write_retry_when_name_is_reused(OldTableAction::Rename).await;
+}
+
+#[tokio::test]
+async fn test_write_retry_stops_when_dropped_table_name_is_reused() {
+    check_write_retry_when_name_is_reused(OldTableAction::Drop).await;
+}
+
+async fn check_write_retry_when_name_is_reused(action: OldTableAction) {
     let server = RegionTestServer::start().await;
     server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
     let backend = test_util::prepare_mocked_backend().await;
     test_util::create_partition_rule_manager(backend.clone()).await;
     update_table_leader(&backend, &server.peer).await;
-    let (partition_manager, _, registry, catalog_manager) = create_routing_caches(backend.clone());
-    // Prime both name-keyed caches with the old identity before the concurrent rename.
+    let (partition_manager, infos, registry, catalog_manager) =
+        create_routing_caches(backend.clone());
+    // Prime both name-keyed caches with the old identity before the name is reused.
     let original = catalog_manager
         .table("greptime", "public", "table_1", None)
         .await
@@ -2160,7 +2226,7 @@ async fn test_write_retry_keeps_original_table_id_when_name_is_reused() {
     assert_eq!(original.table_info().table_id(), 1);
     let invalidator = Arc::new(RecordingCacheInvalidator {
         inner: Some(registry),
-        rename_and_recreate: Mutex::new(Some(backend)),
+        reuse_name: Mutex::new(Some((backend.clone(), action))),
         ..Default::default()
     });
     let dispatcher = WriteDispatcher::new(Arc::new(NodeClients::default()), partition_manager)
@@ -2172,16 +2238,45 @@ async fn test_write_retry_keeps_original_table_id_when_name_is_reused() {
             Some(0),
             &[20],
         )])
-        .await
-        .unwrap();
-    assert_eq!(response.affected_rows, 1);
+        .await;
     let attempts = server.attempt_counts();
-    assert_eq!(attempts.values().sum::<usize>(), 2);
-    assert!(
-        attempts
-            .keys()
-            .all(|id| RegionId::from(*id).table_id() == 1)
-    );
+    match action {
+        OldTableAction::Rename => {
+            assert_eq!(response.unwrap().affected_rows, 1);
+            assert_eq!(attempts.values().sum::<usize>(), 2);
+            assert!(
+                attempts
+                    .keys()
+                    .all(|id| RegionId::from(*id).table_id() == 1)
+            );
+        }
+        OldTableAction::Drop => {
+            let error = response.unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::TableNotFound);
+            assert!(
+                matches!(
+                    partition_error(&error),
+                    PartitionError::TableRouteNotFound { table_id: 1, .. }
+                ),
+                "{error}"
+            );
+            assert_eq!(attempts, HashMap::from([(RegionId::new(1, 2).as_u64(), 1)]));
+            assert!(Arc::ptr_eq(
+                &original.table_info(),
+                &infos.get(1).await.unwrap().unwrap()
+            ));
+        }
+    }
+    let metadata = TableMetadataManager::new(backend);
+    let binding = metadata
+        .table_name_manager()
+        .get(common_meta::key::table_name::TableNameKey::new(
+            "greptime", "public", "table_1",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.table_id(), 42);
     // A route refresh leaves the name-keyed TableCache entry intact.
     let cached = catalog_manager
         .table("greptime", "public", "table_1", None)

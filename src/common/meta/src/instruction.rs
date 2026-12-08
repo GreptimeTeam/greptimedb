@@ -426,7 +426,8 @@ pub enum CacheIdent {
     FlowNodeAddressChange(u64),
     FlowName(FlowName),
     TableId(TableId),
-    /// Refreshes routing and derived partition information for this table.
+    /// Refreshes routing and derived partition information for this table locally.
+    /// Only broadcast this variant once all recipients support it.
     TableRoute(TableId),
     TableName(TableName),
     SchemaName(SchemaName),

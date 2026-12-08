@@ -365,7 +365,8 @@ impl TablePartitioner {
     ///
     /// Takes ownership so row payloads can move into their new regions. Requests whose
     /// region and partition version still match retain their original payloads.
-    /// The table metadata comes from the same refresh that created this partitioner.
+    /// Use the same TableInfo that was used to build this partitioner. A route refresh
+    /// can update the partition expressions while retaining the cached table schema.
     pub(crate) fn rebuild_write_requests(
         &self,
         request: RegionRequest,

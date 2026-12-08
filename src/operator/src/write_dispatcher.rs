@@ -610,7 +610,8 @@ impl WriteRetry {
             .map(|region| region.table_id())
             .collect::<HashSet<_>>()
         {
-            // A prepared write stays bound to the table ID in its region request.
+            // Refresh routing by the original ID. Schema changes invalidate TableInfo
+            // separately; rebuilding fails if a route needs a column absent from it.
             let table_info = self
                 .catalog_manager
                 .table_info_by_id(table_id)
