@@ -13052,21 +13052,19 @@ async fn native_promql_metric_same_logical_table_offset_pair_matches_legacy() {
     assert_eq!(native_rows, legacy_rows);
 }
 
-/// Whether a Final fused node routes its aggregate state through the series repartitioner.
+/// Whether a frontend Final reads partial aggregate state.
 fn holds_split_merge(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> bool {
+    use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
+
     let mut stack = vec![plan.clone()];
     while let Some(node) = stack.pop() {
-        let display = datafusion::physical_plan::displayable(node.as_ref())
-            .one_line()
-            .to_string();
-        if node.name() == "FusedSeriesExec" && display.contains(" final") {
-            let mut descendants = node.children().into_iter().cloned().collect::<Vec<_>>();
-            while let Some(child) = descendants.pop() {
-                if child.name() == "SeriesRepartitionExec" {
-                    return true;
-                }
-                descendants.extend(child.children().into_iter().cloned());
-            }
+        if node.name() == "FusedSeriesExec"
+            && node.children().iter().any(|child| {
+                SeriesFrameDeclaration::parse(child.schema().as_ref())
+                    .is_ok_and(|frame| frame.content() == FrameContent::AggregateState)
+            })
+        {
+            return true;
         }
         stack.extend(node.children().into_iter().cloned());
     }
@@ -17093,7 +17091,15 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
             ReportedName::Nothing,
         );
         let root = observer.root_plan();
-        let fused = fused_nodes(&root);
+        assert!(
+            holds_split_merge(&root),
+            "`{query}` must finalize in the frontend"
+        );
+        let fused = observer
+            .all_plans()
+            .iter()
+            .flat_map(fused_nodes)
+            .collect::<Vec<_>>();
         assert_eq!(
             2,
             fused.len(),
