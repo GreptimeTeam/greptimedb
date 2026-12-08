@@ -108,7 +108,9 @@ async fn test_copy_region_from_drops_the_row_sequence_proof() {
     let err = scan_error(
         &engine,
         target_id,
-        piece_scan(source_id, vec![CursorShard::whole_domain(0)], 0, 10),
+        // The copy relabels the file under the target's own creator id, so the piece the target
+        // holds is its own and the dispatch states it as such; the bytes still carry no proof.
+        piece_scan(target_id, vec![CursorShard::whole_domain(0)], 0, 10),
     )
     .await;
     assert!(
