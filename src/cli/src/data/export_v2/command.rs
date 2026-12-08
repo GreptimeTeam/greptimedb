@@ -31,15 +31,15 @@ use crate::data::export_v2::coordinator::{ExportDataOptions, export_data};
 use crate::data::export_v2::error::{
     ChunkTimeWindowRequiresBoundsSnafu, DatabaseSnafu, IoSnafu, ManifestVersionMismatchSnafu,
     MetricExportRequiresParquetSnafu, Result, ResumeConfigMismatchSnafu,
-    SchemaOnlyArgsNotAllowedSnafu, SchemaOnlyModeMismatchSnafu, SnapshotVerifyFailedSnafu,
-    UnexpectedValueTypeSnafu,
+    SchemaOnlyArgsNotAllowedSnafu, SchemaOnlyModeMismatchSnafu, SchemaPathCollisionSnafu,
+    SnapshotVerifyFailedSnafu, UnexpectedValueTypeSnafu,
 };
 use crate::data::export_v2::extractor::SchemaExtractor;
 use crate::data::export_v2::manifest::{
     ChunkMeta, ChunkStatus, DataFormat, MANIFEST_FILE, MANIFEST_VERSION, Manifest, TimeRange,
 };
-use crate::data::export_v2::schema::{DDL_DIR, SCHEMA_DIR, SCHEMAS_FILE};
-use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema};
+use crate::data::export_v2::schema::{DDL_DIR, SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
+use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema, encode_path_segment};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
 use crate::data::schema_export::append_schema_ddl;
 use crate::data::snapshot_storage::{
@@ -528,6 +528,10 @@ impl ExportCreate {
                     return Ok(());
                 }
 
+                // A snapshot created before this check may already hold colliding
+                // schemas; refuse to keep writing into their shared directories.
+                ensure_distinct_export_paths(&manifest.schemas)?;
+
                 let progress = build_progress_reporter(self.config.progress);
                 export_data(
                     self.storage.as_ref(),
@@ -551,11 +555,20 @@ impl ExportCreate {
         let extractor = SchemaExtractor::new(&self.database_client, &self.config.catalog);
         let schema_snapshot = extractor.extract(self.config.schemas.as_deref()).await?;
 
+        self.create_snapshot(schema_snapshot).await
+    }
+
+    /// Writes the snapshot artifacts for the extracted schemas.
+    ///
+    /// Path collisions are rejected before the first write, so a rejected export
+    /// leaves no partial output behind.
+    async fn create_snapshot(&self, schema_snapshot: SchemaSnapshot) -> Result<()> {
         let schema_names: Vec<String> = schema_snapshot
             .schemas
             .iter()
             .map(|s| s.name.clone())
             .collect();
+        ensure_distinct_export_paths(&schema_names)?;
         info!("Exporting schemas: {:?}", schema_names);
 
         // 3. Create manifest
@@ -729,6 +742,40 @@ fn require_metric_export_format(format: DataFormat) -> Result<()> {
         return MetricExportRequiresParquetSnafu.fail();
     }
     Ok(())
+}
+
+/// Rejects two distinct schemas whose export paths differ only by ASCII case.
+///
+/// Every per-schema export path embeds `encode_path_segment(schema)` verbatim, so
+/// `Prod` and `prod` own the same DDL file and data directories on the
+/// case-insensitive filesystems of macOS and Windows.
+fn ensure_distinct_export_paths(schemas: &[String]) -> Result<()> {
+    let mut collisions = Vec::new();
+    for (index, schema) in schemas.iter().enumerate() {
+        let segment = encode_path_segment(schema);
+        for other in &schemas[index + 1..] {
+            if segment.eq_ignore_ascii_case(&encode_path_segment(other)) {
+                collisions.push(format!(
+                    "'{}' and '{}' both write '{}' and 'data/{}/<chunk>/'",
+                    schema,
+                    other,
+                    ddl_path_for_schema(schema).to_ascii_lowercase(),
+                    segment.to_ascii_lowercase(),
+                ));
+            }
+        }
+    }
+
+    if collisions.is_empty() {
+        return Ok(());
+    }
+    SchemaPathCollisionSnafu {
+        details: format!(
+            "{} on a case-insensitive filesystem; export these schemas separately",
+            collisions.join("; ")
+        ),
+    }
+    .fail()
 }
 
 fn validate_resume_config(manifest: &Manifest, config: &ExportConfig) -> Result<()> {
@@ -2753,5 +2800,255 @@ mod tests {
         }
 
         manifest
+    }
+
+    /// Minimal SQL endpoint for export tests, so a full export needs no server.
+    struct StubSqlServer {
+        addr: String,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for StubSqlServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    impl StubSqlServer {
+        async fn start(available: Vec<&'static str>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let available = available.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncWriteExt;
+
+                        let Some(sql) = read_sql_request(&mut stream).await else {
+                            return;
+                        };
+                        let body = stub_sql_response(&sql, &available).to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            Self { addr, handle }
+        }
+    }
+
+    async fn read_sql_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(header_end) = buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            {
+                break header_end;
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buffer.len() < header_end + content_length {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+
+        let body = String::from_utf8_lossy(&buffer[header_end..]).to_string();
+        url::form_urlencoded::parse(body.as_bytes())
+            .find(|(key, _)| key.as_ref() == "sql")
+            .map(|(_, sql)| sql.into_owned())
+    }
+
+    fn records_output(columns: &[&str], rows: Vec<Vec<serde_json::Value>>) -> serde_json::Value {
+        let total_rows = rows.len();
+        serde_json::json!({
+            "records": {
+                "schema": {
+                    "column_schemas": columns
+                        .iter()
+                        .map(|name| serde_json::json!({"name": name, "data_type": "String"}))
+                        .collect::<Vec<_>>(),
+                },
+                "rows": rows,
+                "total_rows": total_rows,
+            }
+        })
+    }
+
+    fn stub_sql_response(sql: &str, available: &[&str]) -> serde_json::Value {
+        let outputs = if sql.contains("SELECT schema_name, options") {
+            let schema = sql
+                .split("schema_name = '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or_default();
+            vec![records_output(
+                &["schema_name", "options"],
+                vec![vec![serde_json::json!(schema), serde_json::json!("")]],
+            )]
+        } else if sql.contains("FROM information_schema.schemata") {
+            vec![records_output(
+                &["schema_name"],
+                available
+                    .iter()
+                    .map(|name| vec![serde_json::json!(name)])
+                    .collect(),
+            )]
+        } else if sql.contains("information_schema.columns") {
+            vec![records_output(&["table_name"], vec![])]
+        } else if sql.contains("information_schema.tables") {
+            vec![records_output(&["table_name", "table_type"], vec![])]
+        } else if sql.contains("SHOW CREATE") {
+            sql.split(';')
+                .filter(|statement| !statement.trim().is_empty())
+                .map(|_| {
+                    records_output(
+                        &["name", "create"],
+                        vec![vec![
+                            serde_json::json!("object"),
+                            serde_json::json!("CREATE DATABASE object;"),
+                        ]],
+                    )
+                })
+                .collect()
+        } else {
+            return serde_json::json!({ "error": format!("unexpected sql: {sql}") });
+        };
+
+        serde_json::json!({ "execution_time_ms": 0, "output": outputs })
+    }
+
+    fn export_create_for_test(
+        addr: &str,
+        root: &std::path::Path,
+        schemas: &[&str],
+    ) -> ExportCreate {
+        let storage_config = ObjectStoreConfig::default();
+        let snapshot_uri = Url::from_directory_path(root).unwrap().to_string();
+        ExportCreate {
+            config: ExportConfig {
+                catalog: "greptime".to_string(),
+                schemas: Some(schemas.iter().map(|schema| schema.to_string()).collect()),
+                schema_only: true,
+                format: DataFormat::Parquet,
+                packed: false,
+                force: false,
+                time_range: TimeRange::unbounded(),
+                chunk_time_window: None,
+                parallelism: 1,
+                chunk_parallelism: 1,
+                progress: ProgressMode::Auto,
+                snapshot_uri: snapshot_uri.clone(),
+                storage_config: storage_config.clone(),
+            },
+            storage: Box::new(OpenDalStorage::from_uri(&snapshot_uri, &storage_config).unwrap()),
+            database_client: DatabaseClient::new(
+                addr.to_string(),
+                "greptime".to_string(),
+                None,
+                Duration::from_secs(30),
+                None,
+                true,
+            ),
+        }
+    }
+
+    #[test]
+    fn test_ensure_distinct_export_paths_only_rejects_cross_schema_case_conflicts() {
+        assert!(ensure_distinct_export_paths(&["prod".to_string(), "prod2".to_string()]).is_ok());
+        assert!(ensure_distinct_export_paths(&["Prod".to_string()]).is_ok());
+
+        let error = ensure_distinct_export_paths(&["Prod".to_string(), "prod".to_string()])
+            .expect_err("two schemas folding to one path must be rejected")
+            .to_string();
+        assert!(error.contains("'Prod'"), "{error}");
+        assert!(error.contains("'prod'"), "{error}");
+        assert!(error.contains("'schema/ddl/prod.sql'"), "{error}");
+    }
+
+    #[test]
+    fn test_planned_export_paths_keep_schema_case() {
+        // The planners keep both spellings; only the guard rejects the pair.
+        assert_eq!(ddl_path_for_schema("Prod"), "schema/ddl/Prod.sql");
+        assert_eq!(ddl_path_for_schema("prod"), "schema/ddl/prod.sql");
+        assert_eq!(data_dir_for_schema_chunk("Prod", 1), "data/Prod/1/");
+        assert_eq!(data_dir_for_schema_chunk("prod", 1), "data/prod/1/");
+        assert!(ddl_path_for_schema("Prod").eq_ignore_ascii_case(&ddl_path_for_schema("prod")));
+    }
+
+    #[tokio::test]
+    async fn test_export_create_rejects_ascii_case_colliding_schemas_before_writing() {
+        let server = StubSqlServer::start(vec!["Prod", "prod"]).await;
+        let root = tempdir().unwrap();
+        let export = export_create_for_test(&server.addr, root.path(), &["Prod", "prod"]);
+
+        let error = export
+            .run()
+            .await
+            .expect_err("Prod and prod must not share one snapshot")
+            .to_string();
+
+        assert!(error.contains("'Prod'"), "{error}");
+        assert!(error.contains("'prod'"), "{error}");
+        assert!(error.contains("'schema/ddl/prod.sql'"), "{error}");
+        assert!(error.contains("export these schemas separately"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            0,
+            "a rejected export must leave no files behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_export_create_allows_schemas_differing_by_more_than_case() {
+        let server = StubSqlServer::start(vec!["prod", "prod2"]).await;
+        let root = tempdir().unwrap();
+        let export = export_create_for_test(&server.addr, root.path(), &["prod", "prod2"]);
+
+        export
+            .run()
+            .await
+            .expect("prod and prod2 do not share a path");
+
+        assert!(root.path().join("schema/ddl/prod.sql").exists());
+        assert!(root.path().join("schema/ddl/prod2.sql").exists());
+        assert!(root.path().join("manifest.json").exists());
+    }
+
+    #[tokio::test]
+    async fn test_export_create_allows_single_mixed_case_schema() {
+        let server = StubSqlServer::start(vec!["Prod"]).await;
+        let root = tempdir().unwrap();
+        let export = export_create_for_test(&server.addr, root.path(), &["Prod"]);
+
+        export
+            .run()
+            .await
+            .expect("a schema's own case is no collision");
+
+        assert!(root.path().join("schema/ddl/Prod.sql").exists());
     }
 }

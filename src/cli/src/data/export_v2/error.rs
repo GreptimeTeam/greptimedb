@@ -40,6 +40,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Schema paths collide: {}", details))]
+    SchemaPathCollision {
+        details: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Unsupported storage scheme: {}", scheme))]
     UnsupportedScheme {
         scheme: String,
@@ -225,6 +232,7 @@ impl ErrorExt for Error {
         match self {
             Error::MetricExportRequiresParquet { .. }
             | Error::InvalidUri { .. }
+            | Error::SchemaPathCollision { .. }
             | Error::UnsupportedScheme { .. }
             | Error::SchemaOnlyModeMismatch { .. }
             | Error::ResumeConfigMismatch { .. }
