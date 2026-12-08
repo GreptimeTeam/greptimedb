@@ -19,6 +19,30 @@ insert/delete routing.
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
 | Flow | `src/operator/src/flow.rs`, `src/operator/src/statement/ddl.rs` | Flow requests and internal mode selection |
+| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence |
+
+## Write queue foundation
+
+`src/operator/src/write_queue.rs` declares `ledger`, `state` and `settlement`.
+This is a foundation layer only: there is no queue store, replay runtime,
+worker, transport submission or frontend wiring, and the queue is not
+operational. Higher layers may depend on these modules; these modules must not
+depend on record, completion or admission ownership. The conservative memory
+accounting model (what is included and excluded, and why it estimates rather
+than measures RSS) is documented once in `src/operator/src/write_queue.rs`;
+type docs describe only their own invariant and ownership.
+
+Tests live in the module that owns the behavior (`ledger.rs`, `state.rs`,
+`settlement.rs`). Only lifecycle tests that genuinely span layers belong in
+`src/operator/src/write_queue/tests.rs`.
+
+The budget uses `parking_lot::Mutex` rather than `std::sync::Mutex`. Internal
+locks participate in retained-memory accounting, and `std::sync::Mutex` has
+Darwin/macOS lazy-allocation behavior that can invalidate the intended
+estimate. `parking_lot::Mutex` avoids that lazy allocation and the poisoning
+paths, keeping the account consistent across platforms. This is a
+cross-platform accounting-correctness choice, not style, and the estimate is
+still not an exact measure of allocator consumption.
 
 ## Change coupling
 

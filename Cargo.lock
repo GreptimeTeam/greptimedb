@@ -10279,6 +10279,7 @@ dependencies = [
  "moka",
  "mysql_async",
  "object-store",
+ "parking_lot 0.12.4",
  "partition",
  "path-slash",
  "percent-encoding",
