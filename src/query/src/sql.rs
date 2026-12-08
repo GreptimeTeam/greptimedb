@@ -1829,16 +1829,21 @@ mod test {
             exec_show_create_column(output, 1)
         };
 
-        assert_eq!(ddl("mydb"), "CREATE DATABASE IF NOT EXISTS mydb");
-        for (name, expected) in [
-            ("mydb", "mydb"),
-            ("Sales.EU", "Sales.EU"),
-            ("Sales\"EU", "Sales\"EU"),
+        for (name, rendered) in [
+            ("mydb", "CREATE DATABASE IF NOT EXISTS mydb"),
+            ("null", r#"CREATE DATABASE IF NOT EXISTS "null""#),
+            ("select", r#"CREATE DATABASE IF NOT EXISTS "select""#),
+            ("interval", r#"CREATE DATABASE IF NOT EXISTS "interval""#),
+            ("Sales.EU", r#"CREATE DATABASE IF NOT EXISTS "Sales.EU""#),
+            ("Sales\"EU", r#"CREATE DATABASE IF NOT EXISTS "Sales""EU""#),
         ] {
-            let Statement::CreateDatabase(create) = parse_statement(&ddl(name)) else {
+            let ddl = ddl(name);
+            assert_eq!(ddl, rendered, "name: {name}");
+
+            let Statement::CreateDatabase(create) = parse_statement(&ddl) else {
                 panic!("expected CREATE DATABASE for {name}");
             };
-            assert_eq!(object_name_parts(&create.name), [expected]);
+            assert_eq!(object_name_parts(&create.name), [name]);
         }
     }
 
@@ -1852,9 +1857,17 @@ mod test {
             exec_show_create_column(output, 1)
         };
 
-        assert!(ddl("out_num_cnt").contains("SINK TO public.out_num_cnt"));
-        for table in ["out_num_cnt", "Roll.Up"] {
-            let Statement::CreateFlow(create) = parse_statement(&ddl(table)) else {
+        for (table, rendered_sink) in [
+            ("out_num_cnt", "SINK TO public.out_num_cnt"),
+            ("null", r#"SINK TO public."null""#),
+            ("select", r#"SINK TO public."select""#),
+            ("interval", r#"SINK TO public."interval""#),
+            ("Roll.Up", r#"SINK TO public."Roll.Up""#),
+        ] {
+            let ddl = ddl(table);
+            assert!(ddl.contains(rendered_sink), "table: {table}, got: {ddl}");
+
+            let Statement::CreateFlow(create) = parse_statement(&ddl) else {
                 panic!("expected CREATE FLOW for {table}");
             };
             assert_eq!(object_name_parts(&create.flow_name), ["my_flow"]);

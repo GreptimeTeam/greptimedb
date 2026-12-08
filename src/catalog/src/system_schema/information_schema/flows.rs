@@ -521,15 +521,30 @@ mod tests {
             InformationSchemaFlows::generate_show_create_flow(&flow_info).unwrap()
         };
 
-        let plain = sql_of("my_flow", "out_num_cnt");
-        assert!(
-            plain.contains("CREATE FLOW IF NOT EXISTS my_flow"),
-            "{plain}"
-        );
-        assert!(plain.contains("SINK TO public.out_num_cnt"), "{plain}");
-
-        for (flow_name, sink_table) in [("my_flow", "out_num_cnt"), ("DailyFlow", "Roll.Up")] {
+        for (flow_name, sink_table, rendered) in [
+            (
+                "my_flow",
+                "out_num_cnt",
+                "CREATE FLOW IF NOT EXISTS my_flow\nSINK TO public.out_num_cnt",
+            ),
+            (
+                "null",
+                "select",
+                "CREATE FLOW IF NOT EXISTS \"null\"\nSINK TO public.\"select\"",
+            ),
+            (
+                "interval",
+                "interval",
+                "CREATE FLOW IF NOT EXISTS \"interval\"\nSINK TO public.\"interval\"",
+            ),
+            (
+                "DailyFlow",
+                "Roll.Up",
+                "CREATE FLOW IF NOT EXISTS \"DailyFlow\"\nSINK TO public.\"Roll.Up\"",
+            ),
+        ] {
             let sql = sql_of(flow_name, sink_table);
+            assert!(sql.starts_with(rendered), "got: {sql}");
             let stmts = ParserContext::create_with_dialect(
                 &sql,
                 &GreptimeDbDialect {},

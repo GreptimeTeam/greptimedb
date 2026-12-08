@@ -41,6 +41,10 @@ use datafusion::physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
 use sqlparser::ast::Ident;
+use sqlparser::keywords::{
+    Keyword, RESERVED_FOR_COLUMN_ALIAS, RESERVED_FOR_IDENTIFIER, RESERVED_FOR_TABLE_ALIAS,
+};
+use sqlparser::tokenizer::Token;
 use sqlparser_derive::{Visit, VisitMut};
 
 /// new Output struct with output data(previously Output) and output meta
@@ -282,17 +286,32 @@ pub enum AddColumnLocation {
 }
 
 /// Renders a stored name so that re-parsing it yields the same name: plain
-/// lowercase identifiers stay bare, anything else is delimited.
+/// lowercase identifiers that the grammar still reads as a name stay bare,
+/// anything else is delimited.
 pub fn ident_for_name(quote: char, name: &str) -> Ident {
     let mut chars = name.chars();
     let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
 
-    if plain {
+    if plain && !is_reserved_name(name) {
         Ident::new(name)
     } else {
         Ident::with_quote(quote, name)
     }
+}
+
+/// Shape alone is not enough: `null`/`true`/`false` are literals, and the
+/// parser's reserved lists cover words it will not read as a bare name.
+fn is_reserved_name(name: &str) -> bool {
+    let keyword = match Token::make_word(name, None) {
+        Token::Word(word) => word.keyword,
+        _ => return false,
+    };
+
+    matches!(keyword, Keyword::NULL | Keyword::TRUE | Keyword::FALSE)
+        || RESERVED_FOR_TABLE_ALIAS.contains(&keyword)
+        || RESERVED_FOR_COLUMN_ALIAS.contains(&keyword)
+        || RESERVED_FOR_IDENTIFIER.contains(&keyword)
 }
 
 impl Display for AddColumnLocation {
@@ -323,3 +342,35 @@ impl From<&AddColumnLocation> for Location {
 
 pub type OutputRows = usize;
 pub type OutputCost = usize;
+
+#[cfg(test)]
+mod tests {
+    use super::ident_for_name;
+
+    #[test]
+    fn test_ident_for_name_delimits_only_what_must_be_delimited() {
+        for (name, expected) in [
+            ("", "\"\""),
+            ("_", "_"),
+            ("_1", "_1"),
+            ("a_b", "a_b"),
+            ("A", "\"A\""),
+            ("a.b", "\"a.b\""),
+            (r#"a"b"#, r#""a""b""#),
+            ("null", "\"null\""),
+            ("select", "\"select\""),
+            ("true", "\"true\""),
+            ("interval", "\"interval\""),
+            ("0a", "\"0a\""),
+            ("数据库", "\"数据库\""),
+            // `time` is a keyword but not reserved in identifier position.
+            ("time", "time"),
+        ] {
+            assert_eq!(
+                ident_for_name('"', name).to_string(),
+                expected,
+                "name: {name}"
+            );
+        }
+    }
+}
