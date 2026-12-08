@@ -106,13 +106,17 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
             step >= 0 && (rows != 1 || step == 0),
             "invalid sample timestamp step",
         )?;
-        let mut last = first as i64;
-        for _ in 1..rows {
-            last = last
-                .checked_add(step)
-                .ok_or_else(|| super::invalid("sample timestamp overflow"))?;
-            values.push(last as u64);
-        }
+        let first_timestamp = first as i64;
+        let last_timestamp = i128::from(first_timestamp) + i128::from(step) * (rows - 1) as i128;
+        require(
+            last_timestamp <= i128::from(i64::MAX),
+            "sample timestamp overflow",
+        )?;
+        let mut last = first_timestamp;
+        values.extend((1..rows).map(|_| {
+            last = last.wrapping_add(step);
+            last as u64
+        }));
     } else if encoding == 3 {
         values.resize(rows, first);
     } else {
@@ -134,7 +138,7 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
         }
     }
     c.end()?;
-    if encoding <= 2 {
+    if encoding == 2 {
         require(
             values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
             "unordered sample timestamps",
@@ -154,22 +158,6 @@ pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
                 .map(|value| value.to_le_bytes()[byte]),
         );
     }
-}
-
-/// Gathers Float64 values in selection order, including sparse selections.
-pub(super) fn gather_shuffled_float(
-    bytes: &[u8],
-    rows: usize,
-    selected: impl Iterator<Item = usize>,
-) -> Result<Vec<f64>> {
-    require(
-        (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
-        "invalid shuffled samples float body",
-    )?;
-    let planes: [&[u8]; 8] = std::array::from_fn(|byte| &bytes[byte * rows..(byte + 1) * rows]);
-    Ok(selected
-        .map(|row| f64::from_le_bytes(std::array::from_fn(|byte| planes[byte][row])))
-        .collect())
 }
 
 /// Reconstructs a contiguous range of Float64 values from the byte planes.

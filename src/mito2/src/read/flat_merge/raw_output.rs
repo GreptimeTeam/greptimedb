@@ -38,6 +38,7 @@ use crate::read::flat_merge::{
     GenericNode, MergeAlgo, MergeMetrics, RowCursor, SortColumns, SortKeys, SortSequence,
 };
 use crate::read::scan_util::PartitionMetrics;
+use crate::series_index::format::{FloatPutBlock, PutSequence};
 
 fn invalid(reason: impl Into<String>) -> crate::error::Error {
     InvalidRecordBatchSnafu {
@@ -56,11 +57,9 @@ pub(crate) enum RawInput {
         /// Sample value, time, sequence and operation slots in the projection.
         columns: [usize; 4],
     },
-    ScalarPut {
+    FloatPut {
         key: Buffer,
-        time: ScalarBuffer<i64>,
-        values: ScalarBuffer<f64>,
-        sequence: u64,
+        block: FloatPutBlock,
     },
 }
 
@@ -76,7 +75,7 @@ impl RawInput {
     pub(crate) fn into_flat(self) -> Result<RecordBatch> {
         match self {
             Self::Flat(batch) => Ok(batch),
-            Self::Dense { .. } | Self::ScalarPut { .. } => InvalidRecordBatchSnafu {
+            Self::Dense { .. } | Self::FloatPut { .. } => InvalidRecordBatchSnafu {
                 reason: "typed samples require raw merge output".to_string(),
             }
             .fail(),
@@ -86,7 +85,7 @@ impl RawInput {
     fn num_rows(&self) -> usize {
         match self {
             Self::Flat(batch) | Self::Dense { batch, .. } => batch.num_rows(),
-            Self::ScalarPut { time, .. } => time.len(),
+            Self::FloatPut { block, .. } => block.time.len(),
         }
     }
 
@@ -94,10 +93,10 @@ impl RawInput {
         let (batch, columns) = match self {
             Self::Flat(batch) => (batch, [0, 1, 3, 4]),
             Self::Dense { batch, columns, .. } => (batch, *columns),
-            Self::ScalarPut { time, values, .. } => {
+            Self::FloatPut { block, .. } => {
                 return Ok(FloatRows {
-                    time,
-                    values,
+                    time: &block.time,
+                    values: &block.values,
                     nullable_values: None,
                     operations: None,
                 });
@@ -161,15 +160,15 @@ impl RawInput {
                     primary_key_lookups: Cell::new(0),
                 })
             }
-            Self::ScalarPut {
-                key,
-                time,
-                sequence,
-                ..
-            } => Ok(SortColumns {
+            Self::FloatPut { key, block } => Ok(SortColumns {
                 keys: SortKeys::Uniform(key.clone()),
-                timestamp: Int64Array::new(time.clone(), None),
-                sequence: SortSequence::Constant(*sequence),
+                timestamp: Int64Array::new(block.time.clone(), None),
+                sequence: match &block.sequence {
+                    PutSequence::Constant(sequence) => SortSequence::Constant(*sequence),
+                    PutSequence::PerRow(values) => {
+                        SortSequence::Array(UInt64Array::new(values.clone(), None))
+                    }
+                },
                 #[cfg(test)]
                 primary_key_lookups: Cell::new(0),
             }),
@@ -470,16 +469,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn scalar_put_wins_timestamp_ties_by_sequence() {
-        let block = |time, values, sequence| RawInput::ScalarPut {
+    async fn float_put_wins_timestamp_ties_by_sequence() {
+        let block = |time: Vec<i64>, values: Vec<f64>, sequence| RawInput::FloatPut {
             key: Buffer::from(b"series".to_vec()),
-            time: ScalarBuffer::from(time),
-            values: ScalarBuffer::from(values),
-            sequence,
+            block: FloatPutBlock {
+                time: time.into(),
+                values: values.into(),
+                sequence,
+            },
         };
         let inputs: Vec<RawInputStream> = [
-            block(vec![1, 2], vec![10.0, 20.0], 4),
-            block(vec![2, 3], vec![21.0, 30.0], 6),
+            block(vec![1, 2], vec![10.0, 20.0], PutSequence::Constant(4)),
+            block(
+                vec![2, 3],
+                vec![21.0, 30.0],
+                PutSequence::PerRow(vec![6, 3].into()),
+            ),
         ]
         .into_iter()
         .map(|page| Box::pin(stream::iter([Ok(page)])) as RawInputStream)
