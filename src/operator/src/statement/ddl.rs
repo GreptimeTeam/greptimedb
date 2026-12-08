@@ -2795,6 +2795,10 @@ pub fn verify_alter(
         }
     }
 
+    table_info
+        .check_sparse_mito_alter_tag_defaults(&request.alter_kind)
+        .context(error::TableSnafu)?;
+
     let new_meta = table_info
         .meta
         .builder_with_alter_kind(table_name, &request.alter_kind)
@@ -2894,6 +2898,9 @@ pub fn create_table_info(
         meta,
         table_type: TableType::Base,
     };
+    table_info
+        .check_sparse_mito_tag_defaults()
+        .context(error::TableSnafu)?;
     Ok(table_info)
 }
 
@@ -4137,6 +4144,19 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         }
     }
 
+    fn alter_expr_from_sql(sql: &str) -> AlterTableExpr {
+        let result =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap();
+
+        match result.into_iter().next().unwrap() {
+            Statement::AlterTable(alter) => {
+                expr_helper::to_alter_table_expr(alter, &QueryContext::arc()).unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn test_validate_new_table_partition_columns() {
         let create_table = CreateTableExpr {
@@ -4335,6 +4355,161 @@ WITH ('repartition.column.hint' = ' host ')",
         assert_eq!(
             common_error::ext::ErrorExt::status_code(&err),
             common_error::status_code::StatusCode::InvalidArguments
+        );
+    }
+
+    #[test]
+    fn test_create_table_info_rejects_sparse_mito_tag_default() {
+        let expr = create_expr_from_sql(
+            "CREATE TABLE sparse_default (
+                __table_id INT UNSIGNED NOT NULL,
+                __tsid BIGINT UNSIGNED NOT NULL,
+                host STRING DEFAULT 'a',
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (__table_id, __tsid, host)
+            ) WITH ('primary_key_encoding'='sparse')",
+        );
+
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert_eq!(
+            common_error::ext::ErrorExt::status_code(&err),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
+        let msg = common_error::ext::ErrorExt::output_msg(&err);
+        assert!(msg.contains("Non-NULL default"), "{msg}");
+        assert!(msg.contains("host"), "{msg}");
+    }
+
+    #[test]
+    fn test_create_table_info_allows_sparse_mito_null_and_non_key_defaults() {
+        for tag in ["host STRING", "host STRING DEFAULT NULL"] {
+            let expr = create_expr_from_sql(&format!(
+                "CREATE TABLE sparse_default (
+                    __table_id INT UNSIGNED NOT NULL,
+                    __tsid BIGINT UNSIGNED NOT NULL,
+                    {tag},
+                    val DOUBLE DEFAULT 1.0,
+                    ts TIMESTAMP TIME INDEX,
+                    PRIMARY KEY (__table_id, __tsid, host)
+                ) WITH ('primary_key_encoding'='SpArSe')"
+            ));
+            create_table_info(&expr, vec![]).unwrap();
+        }
+
+        // Metric-engine tables keep their tag defaults.
+        let expr = create_expr_from_sql(
+            "CREATE TABLE metric_default (
+                host STRING DEFAULT 'unknown',
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (host)
+            ) ENGINE = metric WITH ('on_physical_table'='metric_phy')",
+        );
+        create_table_info(&expr, vec![]).unwrap();
+    }
+
+    #[test]
+    fn test_verify_alter_rejects_sparse_mito_tag_default_changes() {
+        let create = create_expr_from_sql(
+            "CREATE TABLE sparse_alter (
+                __table_id INT UNSIGNED NOT NULL,
+                __tsid BIGINT UNSIGNED NOT NULL,
+                host STRING,
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (__table_id, __tsid, host)
+            ) WITH ('primary_key_encoding'='sparse')",
+        );
+        let table_info = Arc::new(create_table_info(&create, vec![]).unwrap());
+
+        let err = verify_alter(
+            1,
+            table_info.clone(),
+            alter_expr_from_sql(
+                "ALTER TABLE sparse_alter ADD COLUMN site STRING DEFAULT 'east' PRIMARY KEY",
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("Non-NULL default"),
+            "{err:?}"
+        );
+
+        let err = verify_alter(
+            1,
+            table_info.clone(),
+            alter_expr_from_sql("ALTER TABLE sparse_alter MODIFY COLUMN host SET DEFAULT 'east'"),
+        )
+        .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("Non-NULL default"),
+            "{err:?}"
+        );
+
+        for alter in [
+            "ALTER TABLE sparse_alter ADD COLUMN site STRING PRIMARY KEY",
+            "ALTER TABLE sparse_alter ADD COLUMN site STRING DEFAULT NULL PRIMARY KEY",
+            "ALTER TABLE sparse_alter ADD COLUMN note INT DEFAULT 1",
+            "ALTER TABLE sparse_alter MODIFY COLUMN host SET DEFAULT NULL",
+        ] {
+            assert!(
+                verify_alter(1, table_info.clone(), alter_expr_from_sql(alter)).unwrap(),
+                "{alter}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_alter_allows_unrelated_change_on_legacy_sparse_table() {
+        let create = create_expr_from_sql(
+            "CREATE TABLE legacy_sparse (
+                host STRING DEFAULT 'a',
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (host)
+            )",
+        );
+        let mut table_info = create_table_info(&create, vec![]).unwrap();
+        table_info.meta.options.extra_options.insert(
+            store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
+            "sparse".to_string(),
+        );
+        let table_info = Arc::new(table_info);
+
+        assert!(
+            verify_alter(
+                1,
+                table_info.clone(),
+                alter_expr_from_sql("ALTER TABLE legacy_sparse ADD COLUMN note INT DEFAULT 1"),
+            )
+            .unwrap()
+        );
+        assert!(
+            verify_alter(
+                1,
+                table_info.clone(),
+                alter_expr_from_sql(
+                    "ALTER TABLE legacy_sparse MODIFY COLUMN host SET DEFAULT NULL",
+                ),
+            )
+            .unwrap()
+        );
+        assert!(
+            !verify_alter(
+                1,
+                table_info.clone(),
+                alter_expr_from_sql(
+                    "ALTER TABLE legacy_sparse ADD COLUMN IF NOT EXISTS host STRING DEFAULT 'b' PRIMARY KEY",
+                ),
+            )
+            .unwrap()
+        );
+        let err = verify_alter(
+            1,
+            table_info,
+            alter_expr_from_sql("ALTER TABLE legacy_sparse MODIFY COLUMN host SET DEFAULT 'b'"),
+        )
+        .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("Non-NULL default"),
+            "{err:?}"
         );
     }
 

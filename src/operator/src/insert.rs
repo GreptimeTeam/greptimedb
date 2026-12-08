@@ -4728,6 +4728,7 @@ mod tests {
         catalog: &str,
         schema: &str,
         extra_tags: &[&str],
+        tag_default: Option<&str>,
         instant: bool,
     ) -> TableInfoRef {
         use common_query::prelude::greptime_exemplar_labels;
@@ -4765,11 +4766,19 @@ mod tests {
             ),
         ];
         for &tag in extra_tags {
-            columns.push(ColumnSchema::new(
+            let mut column = ColumnSchema::new(
                 tag,
                 datatypes::data_type::ConcreteDataType::string_datatype(),
                 true,
-            ));
+            );
+            if let Some(default) = tag_default {
+                column = column
+                    .with_default_constraint(Some(ColumnDefaultConstraint::Value(
+                        datatypes::value::Value::from(default),
+                    )))
+                    .unwrap();
+            }
+            columns.push(column);
         }
         let pk_len = columns.len();
         columns.push(
@@ -5439,7 +5448,8 @@ mod tests {
             // Exemplar batch WCU metering.
             meter.attempts.lock().unwrap().clear();
             meter.reject.store(false, Ordering::Relaxed);
-            let exemplar_info = test_exemplar_table_info(11, CATALOG, "target_db", &[], false);
+            let exemplar_info =
+                test_exemplar_table_info(11, CATALOG, "target_db", &[], None, false);
             register_unpartitioned_table_route(&kv_backend, &exemplar_info).await;
             let ex_batch = ExemplarBatch::try_new(vec![
                 Exemplar {
@@ -5538,6 +5548,20 @@ mod tests {
                 .map(String::as_str)
         );
         assert!(!table_options.contains_key("compaction.unknown"));
+    }
+
+    #[test]
+    fn test_validate_exemplar_table_rejects_legacy_tag_default() {
+        let info = test_exemplar_table_info(
+            12,
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            &["site"],
+            Some("east"),
+            false,
+        );
+        let err = validate_exemplar_table(&info).unwrap_err();
+        assert!(err.to_string().contains("non-NULL defaults"), "{err:?}");
     }
 
     #[test]
@@ -8002,6 +8026,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
                 &["job"],
+                None,
                 instant,
             )
         };

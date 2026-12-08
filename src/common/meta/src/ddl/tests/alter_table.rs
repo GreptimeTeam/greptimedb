@@ -32,16 +32,18 @@ use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::ColumnSchema;
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
+use datatypes::value::Value;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
-    MANIFEST_INFO_EXTENSION_KEY, TABLE_COLUMN_METADATA_EXTENSION_KEY,
+    MANIFEST_INFO_EXTENSION_KEY, PRIMARY_KEY_ENCODING, TABLE_COLUMN_METADATA_EXTENSION_KEY,
 };
 use store_api::region_engine::RegionManifestInfo;
 use store_api::storage::RegionId;
 use table::requests::{SKIP_WAL_KEY, TTL_KEY};
 use tokio::sync::mpsc::{self};
 
+use crate::ddl::DdlContext;
 use crate::ddl::alter_table::{AlterTableProcedure, RegionRouteChanged};
 use crate::ddl::test_util::alter_table::TestAlterTableExprBuilder;
 use crate::ddl::test_util::create_table::test_create_table_task;
@@ -61,7 +63,7 @@ use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::AlterTableTask;
-use crate::rpc::router::{Region, RegionRoute};
+use crate::rpc::router::{Region, RegionRoute, region_distribution};
 use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
 fn prepare_table_route(table_id: u32) -> TableRouteValue {
@@ -102,6 +104,88 @@ fn test_rename_alter_table_task(table_name: &str, new_table_name: &str) -> Alter
 
     AlterTableTask {
         alter_table: builder.into(),
+    }
+}
+
+/// Builds `ALTER TABLE ... ADD COLUMN <column_name> STRING DEFAULT 'east'`
+/// where the new column is a tag.
+fn sparse_tag_default_alter_task(table_name: &str, column_name: &str) -> AlterTableTask {
+    AlterTableTask {
+        alter_table: AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::AddColumns(AddColumns {
+                add_columns: vec![AddColumn {
+                    column_def: Some(PbColumnDef {
+                        name: column_name.to_string(),
+                        data_type: ColumnDataType::String as i32,
+                        semantic_type: SemanticType::Tag as i32,
+                        is_nullable: true,
+                        default_constraint: ColumnDefaultConstraint::Value(Value::String(
+                            "east".into(),
+                        ))
+                        .try_into()
+                        .unwrap(),
+                        ..Default::default()
+                    }),
+                    location: None,
+                    add_if_not_exists: false,
+                }],
+            })),
+        },
+    }
+}
+
+/// Creates a sparse Mito table from `test_create_table_task` and returns its route.
+async fn create_sparse_test_table(
+    ddl_context: &DdlContext,
+    table_name: &str,
+    table_id: u32,
+) -> TableRouteValue {
+    let mut create_task = test_create_table_task(table_name, table_id);
+    create_task
+        .table_info
+        .meta
+        .options
+        .extra_options
+        .insert(PRIMARY_KEY_ENCODING.to_string(), "sparse".to_string());
+    let table_route = prepare_table_route(table_id);
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_task.table_info.clone(),
+            table_route.clone(),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    table_route
+}
+
+#[tokio::test]
+async fn test_on_prepare_rejects_sparse_tag_default() {
+    common_telemetry::init_default_ut_logging();
+    let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let table_name = "sparse_prepare";
+    let table_id = 1024;
+    create_sparse_test_table(&ddl_context, table_name, table_id).await;
+
+    let mut procedure = AlterTableProcedure::new(
+        table_id,
+        sparse_tag_default_alter_task(table_name, "site"),
+        ddl_context,
+    )
+    .unwrap();
+
+    // The procedure lock is held when `on_prepare` runs, so the check sees the
+    // table info as it exists at lock time.
+    let error = procedure.on_prepare().await.unwrap_err();
+    match error {
+        Error::Table { source, .. } => {
+            assert!(source.to_string().contains("Non-NULL default"), "{source}");
+        }
+        _ => panic!("unexpected error: {error:?}"),
     }
 }
 
@@ -542,6 +626,71 @@ async fn test_on_update_metadata_add_columns() {
     );
     assert_column_name(&table_info, &["ts", "host", "cpu", "my_tag3"]);
     assert_eq!(table_info.meta.column_ids, vec![0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn test_on_update_metadata_resumes_sparse_tag_default_alter() {
+    common_telemetry::init_default_ut_logging();
+    let node_manager = Arc::new(MockDatanodeManager::new(()));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_name = "sparse_recovery";
+    let table_id = 1024;
+
+    // A sparse Mito table that doesn't have the new tag yet.
+    let table_route = create_sparse_test_table(&ddl_context, table_name, table_id).await;
+
+    // An old metasrv accepted this non-NULL tag default on a sparse table,
+    // altered the regions, and persisted the procedure at `UpdateMetadata`
+    // before updating the catalog.
+    let alter_task = sparse_tag_default_alter_task(table_name, "site");
+
+    // Resumes the persisted state with `new_table_info` unset, forcing the
+    // procedure to rebuild it. The catalog update must complete even though the
+    // new tag carries a non-NULL default.
+    let table_info_value = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let region_distribution = region_distribution(table_route.region_routes().unwrap());
+    let persisted = serde_json::json!({
+        "state": "UpdateMetadata",
+        "task": serde_json::to_value(&alter_task).unwrap(),
+        "table_id": table_id,
+        "table_info_value": serde_json::to_value(&table_info_value).unwrap(),
+        "region_distribution": serde_json::to_value(&region_distribution).unwrap(),
+    });
+    let mut procedure = AlterTableProcedure::from_json(
+        &serde_json::to_string(&persisted).unwrap(),
+        ddl_context.clone(),
+    )
+    .unwrap();
+
+    procedure.on_update_metadata().await.unwrap();
+
+    let table_info = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner()
+        .table_info;
+    assert_column_name(&table_info, &["ts", "host", "cpu", "site"]);
+    let site = table_info
+        .meta
+        .schema
+        .column_schema_by_name("site")
+        .unwrap();
+    assert_eq!(
+        Some(&ColumnDefaultConstraint::Value(Value::String(
+            "east".into()
+        ))),
+        site.default_constraint()
+    );
 }
 
 #[tokio::test]
