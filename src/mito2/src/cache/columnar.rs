@@ -47,6 +47,10 @@ pub(crate) enum MetadataIdentity {
     SamplesTails(crate::sst::file::RegionFileId),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
+    SamplesIpcMetadata {
+        part: MetadataPart,
+        range: std::ops::Range<u64>,
+    },
     SeriesPage {
         part: MetadataPart,
         reference: series::PageReference,
@@ -67,6 +71,7 @@ pub(crate) enum NarthexMetadata {
     SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
+    SamplesIpcMetadata(Arc<bytes::Bytes>),
     SeriesPage(Arc<series::Page>),
     SamplesPage(Arc<samples::Page>),
 }
@@ -95,6 +100,7 @@ metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
 metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
+metadata_value!(bytes::Bytes, SamplesIpcMetadata);
 metadata_value!(series::Page, SeriesPage);
 metadata_value!(samples::Page, SamplesPage);
 

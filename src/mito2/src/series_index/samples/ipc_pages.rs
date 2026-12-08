@@ -35,7 +35,7 @@ use mito_codec::row_converter::sparse::{MAX_SPARSE_KEY_BYTES, read_prevalidated_
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
-use crate::cache::columnar::ObjectReader;
+use crate::cache::columnar::{self, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader};
 use crate::error::{OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
@@ -331,6 +331,42 @@ pub(super) fn record_group_io(metrics: &mut ColumnarReadMetrics, bytes: usize, s
     metrics.add_elapsed("ipc_group_range_wall", started.elapsed());
 }
 
+/// Reads a directory or compressed key range from the existing per-generation cache.
+async fn read_ipc_metadata(
+    cache: &MetadataCache,
+    part: &MetadataPart,
+    reader: &ObjectReader,
+    range: Range<u64>,
+    key_bytes: u64,
+) -> Result<Bytes> {
+    let identity = MetadataIdentity::SamplesIpcMetadata {
+        part: part.clone(),
+        range: range.clone(),
+    };
+    let reader = reader.clone();
+    let bytes = columnar::load(Some(cache), identity, Bytes::len, move || {
+        let range = range.clone();
+        async move {
+            let started = Instant::now();
+            let expected = range.end - range.start;
+            let bytes = reader.read(range).await.context(OpenDalSnafu)?;
+            require(
+                bytes.len() as u64 == expected,
+                "truncated IPC metadata window",
+            )?;
+            let mut metrics = ColumnarReadMetrics::default();
+            record_group_io(&mut metrics, bytes.len(), started);
+            if key_bytes != 0 {
+                *metrics.bytes.entry("fetched").or_default() += key_bytes;
+                *metrics.counts.entry("payload_reads").or_default() += 1;
+            }
+            Ok(bytes)
+        }
+    })
+    .await?;
+    Ok(bytes.as_ref().clone())
+}
+
 struct ReadChunk {
     rows: Range<usize>,
     first: usize,
@@ -350,6 +386,7 @@ impl Decoder {
         &mut self,
         reader: &ObjectReader,
         group: &Group,
+        cache: Option<(&MetadataCache, &MetadataPart)>,
         prefetched: Option<Bytes>,
         request: &SamplesReadRequest,
         ids: Option<&BTreeSet<MetricSeriesId>>,
@@ -363,9 +400,13 @@ impl Decoder {
         let directory_started = Instant::now();
         let reference = &group.root.payload;
         let end = reference.end()?;
-        let needs_samples = projection.iter().any(|&column| column >= 2)
-            || request.start.is_some()
-            || request.end.is_some();
+        let clip_time = request
+            .start
+            .is_some_and(|start| start > group.root.bounds.min)
+            || request.end.is_some_and(|end| end <= group.root.bounds.max);
+        // Series discovery can use only the directory and keys when the request contains the
+        // group's entire timestamp range.
+        let needs_samples = clip_time || projection.iter().any(|&column| column >= 2);
         let start = if needs_samples {
             group.start
         } else {
@@ -382,9 +423,14 @@ impl Decoder {
                         .nth(3)
                         .is_some()
                 }));
-        let whole = (full_scan || selected_group)
-            && request.start.is_none()
-            && request.end.is_none()
+        let whole_table_metadata = !needs_samples
+            && ids.is_none()
+            && request.table_id.is_some_and(|table| {
+                group.root.bounds.first.table_id == table
+                    && group.root.bounds.last.table_id == table
+            });
+        let whole = (full_scan || selected_group || whole_table_metadata)
+            && !clip_time
             && end
                 .checked_sub(start)
                 .is_some_and(|size| size <= MAX_COALESCED_GROUP);
@@ -396,8 +442,19 @@ impl Decoder {
             0
         };
         reserve_scan(reservation, window_bytes + reference.decoded as usize)?;
+        // A coalesced window is metadata only when the query needs no sample payload.
+        let cached_metadata = cache.filter(|_| !whole || !needs_samples);
         let window = if let Some(bytes) = prefetched {
             bytes
+        } else if let Some((cache, part)) = cached_metadata {
+            read_ipc_metadata(
+                cache,
+                part,
+                reader,
+                window_start..end,
+                reference.offset - window_start,
+            )
+            .await?
         } else {
             let read_started = Instant::now();
             let window = reader.read(window_start..end).await.context(OpenDalSnafu)?;
@@ -411,7 +468,7 @@ impl Decoder {
             window.len() as u64 == end - window_start,
             "truncated IPC directory window",
         )?;
-        if whole {
+        if whole && cached_metadata.is_none() {
             *metrics.bytes.entry("fetched").or_default() += reference.offset - start;
         }
         let directory = window.slice((reference.offset - window_start) as usize..);
@@ -547,7 +604,7 @@ impl Decoder {
             )?;
             Some(batch)
         };
-        let time = if request.start.is_some() || request.end.is_some() {
+        let time = if clip_time {
             Some(
                 datatypes::timestamp::timestamp_array_to_primitive(
                     batch
@@ -668,14 +725,26 @@ impl Decoder {
                         end = next.range.end;
                     }
                     key_range = range.start..end;
-                    key_window = reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
-                    require(
-                        key_window.len() as u64 == key_range.end - key_range.start,
-                        "truncated IPC key window",
-                    )?;
-                    *metrics.bytes.entry("fetched").or_default() += key_window.len() as u64;
-                    *metrics.counts.entry("payload_reads").or_default() += 1;
-                    record_group_io(metrics, key_window.len(), key_started);
+                    key_window = if !needs_samples && let Some((cache, part)) = cache {
+                        read_ipc_metadata(
+                            cache,
+                            part,
+                            reader,
+                            key_range.clone(),
+                            key_range.end - key_range.start,
+                        )
+                        .await?
+                    } else {
+                        let bytes = reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
+                        require(
+                            bytes.len() as u64 == key_range.end - key_range.start,
+                            "truncated IPC key window",
+                        )?;
+                        *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
+                        *metrics.counts.entry("payload_reads").or_default() += 1;
+                        record_group_io(metrics, bytes.len(), key_started);
+                        bytes
+                    };
                 }
                 key_window.slice(
                     (range.start - key_range.start) as usize
