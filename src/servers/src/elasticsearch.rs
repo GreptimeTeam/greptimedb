@@ -22,7 +22,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum_extra::TypedHeader;
 use common_error::ext::ErrorExt;
-use common_query::{Output, OutputData};
 use common_telemetry::{debug, error};
 use headers::ContentType;
 use once_cell::sync::Lazy;
@@ -289,6 +288,14 @@ enum BulkActionOutcome {
     Failed { status: StatusCode, reason: String },
 }
 
+/// The confirmed storage result of one produced batch.
+enum BatchWriteOutcome {
+    /// Storage reported the rows as written.
+    Written,
+    /// The write failed, before or after it was accepted.
+    Failed { status: StatusCode, reason: String },
+}
+
 /// Runs the pipeline for every action, writes the batches they produce and reports one
 /// outcome per action.
 ///
@@ -339,11 +346,31 @@ async fn ingest_bulk_actions(
 
     // Checks every batch before inserting any of them, so a rejected request leaves
     // nothing written and stays a request-level error.
-    let results = if batches.is_empty() {
+    let raw_results = if batches.is_empty() {
         Vec::new()
     } else {
         handler.insert_all(batches).await?
     };
+
+    // A batch insert can return before storage confirms it when the table batches
+    // writes: the completion then carries the outcome. Wait for it, so a document
+    // whose write fails later is reported failed instead of created.
+    let mut results = Vec::with_capacity(raw_results.len());
+    for result in raw_results {
+        results.push(match result {
+            Ok(output) => match output.write_progress().await.into_result() {
+                Ok(_) => BatchWriteOutcome::Written,
+                Err(e) => BatchWriteOutcome::Failed {
+                    status: status_code_to_http_status(&e.status_code()),
+                    reason: e.to_string(),
+                },
+            },
+            Err(e) => BatchWriteOutcome::Failed {
+                status: status_code_to_http_status(&e.status_code()),
+                reason: e.to_string(),
+            },
+        });
+    }
 
     let outcomes = outcomes
         .into_iter()
@@ -354,22 +381,24 @@ async fn ingest_bulk_actions(
             }
             // An action that produced no rows (filtered out by the pipeline) wrote
             // everything it had to write.
-            match owned
-                .iter()
-                .copied()
-                .find(|index| !results.get(*index).is_some_and(wrote_rows))
-            {
+            match owned.iter().copied().find(|index| {
+                !results
+                    .get(*index)
+                    .is_some_and(BatchWriteOutcome::is_written)
+            }) {
                 None => BulkActionOutcome::Created,
                 // An action whose rows only partly succeed must not be reported as
                 // created: its caller has to see the failure.
-                Some(index) => BulkActionOutcome::Failed {
-                    status: match results.get(index) {
-                        Some(Err(e)) => status_code_to_http_status(&e.status_code()),
-                        _ => StatusCode::INTERNAL_SERVER_ERROR,
-                    },
-                    reason: match results.get(index) {
-                        Some(Err(e)) => e.to_string(),
-                        _ => "the write did not report the rows it stored".to_string(),
+                Some(index) => match results.get(index) {
+                    Some(BatchWriteOutcome::Failed { status, reason }) => {
+                        BulkActionOutcome::Failed {
+                            status: *status,
+                            reason: reason.clone(),
+                        }
+                    }
+                    _ => BulkActionOutcome::Failed {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        reason: "the write did not report the rows it stored".to_string(),
                     },
                 },
             }
@@ -378,15 +407,10 @@ async fn ingest_bulk_actions(
     Ok(outcomes)
 }
 
-/// Whether a batch write reported storing its rows.
-fn wrote_rows(result: &ServersResult<Output>) -> bool {
-    matches!(
-        result,
-        Ok(Output {
-            data: OutputData::AffectedRows(_),
-            ..
-        })
-    )
+impl BatchWriteOutcome {
+    fn is_written(&self) -> bool {
+        matches!(self, BatchWriteOutcome::Written)
+    }
 }
 
 // It will generate the following response when write _bulk request to GreptimeDB successfully:
@@ -612,7 +636,8 @@ mod tests {
 
     use api::v1::RowInsertRequests;
     use async_trait::async_trait;
-    use common_query::Output;
+    use common_error::ext::BoxedError;
+    use common_query::{Output, WriteCompletion};
     use datatypes::timestamp::TimestampNanosecond;
     use pipeline::{Pipeline, PipelineInfo, PipelineOptions, PipelineVersion};
     use session::context::QueryContextRef;
@@ -630,6 +655,9 @@ mod tests {
         options: PipelineOptions,
         /// Indexes of the batches whose insert fails; every other batch succeeds.
         failing_batches: Vec<usize>,
+        /// Indexes of the batches whose insert is accepted but whose storage result
+        /// fails later, as the table batcher reports it.
+        late_failing_batches: Vec<usize>,
         /// Number of batches handed to `insert_all`, so a test can check that the
         /// documents of one request are still written in one call.
         batches_inserted: AtomicUsize,
@@ -637,9 +665,14 @@ mod tests {
 
     impl MockPipelineHandler {
         fn new(failing_batches: &[usize]) -> Self {
+            Self::with_late_failures(failing_batches, &[])
+        }
+
+        fn with_late_failures(failing_batches: &[usize], late_failing_batches: &[usize]) -> Self {
             Self {
                 options: PipelineOptions::default(),
                 failing_batches: failing_batches.to_vec(),
+                late_failing_batches: late_failing_batches.to_vec(),
                 batches_inserted: AtomicUsize::new(0),
             }
         }
@@ -670,6 +703,19 @@ mod tests {
                             reason: "column age expect type Int64, given: STRING".to_string(),
                             location: Location::default(),
                         })
+                    } else if self.late_failing_batches.contains(&index) {
+                        // The insert was accepted with affected rows, but storage
+                        // reports the failure through its write completion.
+                        let mut output = Output::new_with_affected_rows(1);
+                        output
+                            .meta
+                            .write_completions
+                            .push(WriteCompletion::new(async move {
+                                Err(BoxedError::new(ServersError::Internal {
+                                    err_msg: "region is unavailable".to_string(),
+                                }))
+                            }));
+                        Ok(output)
                     } else {
                         Ok(Output::new_with_affected_rows(1))
                     }
@@ -805,6 +851,24 @@ mod tests {
         assert!(items[1]["create"]["error"]["reason"].is_string());
         // The documents of one request are still written by one call.
         assert_eq!(2, handler.batches_inserted.load(Ordering::Relaxed));
+    }
+
+    /// A write that storage only rejects after the insert returned must not be
+    /// reported as created: Elasticsearch clients would keep a document that never
+    /// committed. See the `pending_rows_batcher` path in #10473.
+    #[tokio::test]
+    async fn test_bulk_insert_reports_a_late_storage_failure() {
+        let payload = "{\"create\":{\"_index\":\"test\",\"_id\":\"1\"}}\n{\"age\":30}\n{\"create\":{\"_index\":\"test\",\"_id\":\"2\"}}\n{\"age\":31}";
+        let handler = Arc::new(MockPipelineHandler::with_late_failures(&[], &[1]));
+        let (status, body) = bulk_request(handler, payload).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!(Some(true), body["errors"].as_bool());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(2, items.len());
+        assert_eq!(Some(201), items[0]["create"]["status"].as_u64());
+        assert_eq!(Some(500), items[1]["create"]["status"].as_u64());
+        assert!(items[1]["create"]["error"]["reason"].is_string());
     }
 
     /// The successful path is unchanged: one `201` item per document.
