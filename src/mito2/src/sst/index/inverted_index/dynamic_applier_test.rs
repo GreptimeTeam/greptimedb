@@ -2500,7 +2500,7 @@ async fn test_dynamic_index_measurement() {
         "note: rows_static/rows_dyn are per-step deltas of one selection and are not comparable across arms; the differential result rows are the correctness check"
     );
     println!(
-        "note: index-warm measures every case; cold repeats all membership cases, because a cold run re-reads every index blob per arm"
+        "note: index-warm shares one cache; fresh-cache uses a new cache manager per mode/layout, but the baseline and arms still share it"
     );
 
     for spread in [false, true] {
@@ -2547,7 +2547,7 @@ async fn test_dynamic_index_measurement() {
         );
 
         let cases = measure_cases();
-        for (mode, warm_cache) in [("index-warm", Some(test_cache())), ("cold", None)] {
+        for (mode, warm_cache) in [("index-warm", Some(test_cache())), ("fresh-cache", None)] {
             let cache = match &warm_cache {
                 Some(cache) => cache.clone(),
                 None => test_cache(),
