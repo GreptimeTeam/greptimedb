@@ -113,7 +113,7 @@ impl PayloadDecoder {
     /// buffer survives, so consecutive blocks of one stream still share it.
     pub(crate) fn release(&mut self) {
         self.context = None;
-        self.output.clear();
+        self.output.truncate(RELEASED_OUTPUT_BYTES);
         self.output.shrink_to(RELEASED_OUTPUT_BYTES);
     }
 
@@ -156,25 +156,20 @@ impl PayloadDecoder {
                         self.context.insert(created)
                     }
                 };
-                // Reset even after a previous corrupt, truncated, or oversized frame.
-                context
-                    .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
-                    .map_err(|e| invalid(format!("series decoder reset: {e}")))?;
-                self.output.clear();
-                // The bounded, validated metadata length controls the allocation,
-                // never the frame's claimed size. One extra byte detects overflow.
-                self.output
-                    .try_reserve_exact(decoded + 1)
-                    .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
-                zstd::stream::read::Decoder::with_context(bytes, context)
-                    .take(decoded as u64 + 1)
-                    .read_to_end(&mut self.output)
+                // The validated metadata length bounds the destination, even if the reused
+                // allocation is larger or the frame declares a different decoded size.
+                if decoded > self.output.len() {
+                    self.output
+                        .try_reserve_exact(decoded - self.output.len())
+                        .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
+                    self.output.resize(decoded, 0);
+                }
+                let output = &mut self.output[..decoded];
+                let written = context
+                    .decompress(output, bytes)
                     .map_err(|e| invalid(format!("series decompression: {e}")))?;
-                require(
-                    self.output.len() == decoded,
-                    "series decoded length mismatch",
-                )?;
-                Ok(&self.output)
+                require(written == decoded, "series decoded length mismatch")?;
+                Ok(output)
             }
             id => Err(unsupported(format!("series compression {id}"))),
         }

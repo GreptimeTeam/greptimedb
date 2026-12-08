@@ -655,6 +655,12 @@ fn frozen_shuffled_float_byte_planes() {
         decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
         bits
     );
+    let clipped = codec::decode_shuffled_float(&bytes, bits.len(), 1..bits.len() - 1).unwrap();
+    assert_eq!(
+        clipped.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        bits[1..bits.len() - 1],
+    );
+    assert!(codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len() + 1).is_err());
     assert!(codec::decode_shuffled_float(&bytes[1..], bits.len(), 0..bits.len()).is_err());
     assert!(codec::decode_shuffled_float(&encoded, bits.len(), 0..bits.len()).is_err());
 }
