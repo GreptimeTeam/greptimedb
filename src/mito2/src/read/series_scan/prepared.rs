@@ -694,14 +694,11 @@ impl ColumnarPreparedSource {
             if !batch_output && input.snapshot_sequence.is_none() && input.sequence_range.is_none()
             {
                 let unit = metadata.time_index_type().unit();
-                SequenceTieRanges::try_from_sources(samples.iter().map(|source| {
-                    let (first, last) = source.file_time_range?;
-                    Some((
-                        first.convert_to_ceil(unit)?.value(),
-                        last.convert_to(unit)?.value(),
-                    ))
-                }))
-                .filter(|ties| reservation.try_grow(ties.retained_bytes()).is_ok())
+                SequenceTieRanges::try_from_file_ranges(
+                    samples.iter().map(|source| source.file_time_range),
+                    unit,
+                    &reservation,
+                )
                 .map(Arc::new)
             } else {
                 None

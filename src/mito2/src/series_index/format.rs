@@ -90,10 +90,22 @@ pub(crate) struct SequenceTieRanges {
 }
 
 impl SequenceTieRanges {
+    pub(crate) fn allocation_bytes(sources: usize) -> Option<usize> {
+        let events = sources
+            .checked_mul(2)?
+            .checked_mul(std::mem::size_of::<(i64, bool)>())?;
+        let overlaps = sources.checked_mul(std::mem::size_of::<(i64, i64)>())?;
+        events
+            .checked_add(overlaps)?
+            .checked_add(std::mem::size_of::<Self>())
+    }
+
     pub(crate) fn try_from_sources(
-        ranges: impl IntoIterator<Item = Option<(i64, i64)>>,
+        ranges: impl IntoIterator<Item = Option<(i64, i64)>, IntoIter: ExactSizeIterator>,
     ) -> Option<Self> {
-        let mut events = Vec::new();
+        let ranges = ranges.into_iter();
+        let sources = ranges.len();
+        let mut events = Vec::with_capacity(sources.checked_mul(2)?);
         for range in ranges {
             let (start, end) = range?;
             if start > end {
@@ -104,7 +116,7 @@ impl SequenceTieRanges {
             events.push((end, true));
         }
         events.sort_unstable();
-        let mut overlaps = Vec::new();
+        let mut overlaps = Vec::with_capacity(sources);
         let mut active = 0usize;
         let mut overlap_start = 0;
         for (timestamp, closes) in events {
@@ -121,6 +133,25 @@ impl SequenceTieRanges {
             }
         }
         Some(Self { overlaps })
+    }
+
+    pub(crate) fn try_from_file_ranges(
+        ranges: impl IntoIterator<
+            Item = Option<(common_time::Timestamp, common_time::Timestamp)>,
+            IntoIter: ExactSizeIterator,
+        >,
+        unit: common_time::timestamp::TimeUnit,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+    ) -> Option<Self> {
+        let ranges = ranges.into_iter();
+        let bytes = Self::allocation_bytes(ranges.len())?;
+        reservation.try_grow(bytes).ok()?;
+        let ties = Self::try_from_sources(ranges.map(|range| {
+            let (first, last) = range?;
+            (first.unit() == unit && last.unit() == unit).then_some((first.value(), last.value()))
+        }));
+        reservation.shrink(bytes - ties.as_ref().map_or(0, Self::retained_bytes));
+        ties
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -363,5 +394,49 @@ mod tests {
         let mut reordered = fields.clone();
         reordered[index..].reverse();
         validate(reordered).unwrap();
+    }
+    #[test]
+    fn sequence_elision_requires_matching_units_and_a_scan_reservation() {
+        use std::sync::Arc;
+
+        use common_time::Timestamp;
+        use common_time::timestamp::TimeUnit;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let reservation = MemoryConsumer::new("ties").register(&pool);
+        let millis = Some((Timestamp::new_millisecond(1), Timestamp::new_millisecond(2)));
+        let micros = Some((
+            Timestamp::new_microsecond(1500),
+            Timestamp::new_microsecond(2500),
+        ));
+        assert!(
+            super::SequenceTieRanges::try_from_file_ranges(
+                [millis, micros],
+                TimeUnit::Millisecond,
+                &reservation
+            )
+            .is_none()
+        );
+        assert_eq!(reservation.size(), 0);
+        let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        let small = MemoryConsumer::new("ties").register(&small_pool);
+        assert!(
+            super::SequenceTieRanges::try_from_file_ranges(
+                [millis, millis],
+                TimeUnit::Millisecond,
+                &small
+            )
+            .is_none()
+        );
+        assert_eq!(small.size(), 0);
+        let ties = super::SequenceTieRanges::try_from_file_ranges(
+            [millis, millis],
+            TimeUnit::Millisecond,
+            &reservation,
+        )
+        .unwrap();
+        assert!(ties.may_tie(1, 1));
+        assert_eq!(reservation.size(), ties.retained_bytes());
     }
 }
