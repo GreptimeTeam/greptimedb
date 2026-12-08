@@ -70,11 +70,35 @@ pub(crate) struct SamplesReadRequest {
     /// Allow the reader to return multiple series with an Arrow key dictionary.
     pub(crate) page_batches: bool,
     /// Exact selection. A block whose key is absent here is never read, even when its
-    /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
-    /// from these keys, so the selection cannot disagree with itself.
-    pub(crate) keys: Option<Arc<BTreeSet<ExactSeriesKey>>>,
+    /// coarse `(table_id, tsid)` is present.
+    pub(crate) keys: Option<Arc<SampleKeySelection>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+}
+
+/// The exact and coarse keys a query shares among its sample readers.
+#[derive(Debug)]
+pub(crate) struct SampleKeySelection {
+    keys: BTreeSet<ExactSeriesKey>,
+    ids: BTreeSet<MetricSeriesId>,
+}
+
+impl FromIterator<ExactSeriesKey> for SampleKeySelection {
+    fn from_iter<T: IntoIterator<Item = ExactSeriesKey>>(keys: T) -> Self {
+        let keys: BTreeSet<_> = keys.into_iter().collect();
+        let ids = keys.iter().map(ExactSeriesKey::id).collect();
+        Self { keys, ids }
+    }
+}
+
+impl SampleKeySelection {
+    pub(crate) fn keys(&self) -> &BTreeSet<ExactSeriesKey> {
+        &self.keys
+    }
+
+    pub(crate) fn ids(&self) -> &BTreeSet<MetricSeriesId> {
+        &self.ids
+    }
 }
 
 /// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
