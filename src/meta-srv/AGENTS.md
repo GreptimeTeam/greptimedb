@@ -89,14 +89,15 @@ provider is configured; retain the cross-entry-point rejection/state tests.
   `cache_invalidator.rs` and the heartbeat publish handler.
 - **Affinity**: `common-meta/affinity.rs` defines requirements, matching, batch
   resolution, and the query allocation-context provider. The selector factory
-  optionally supplies a resolver shared by DDL allocation and the region
-  supervisor; without one, allocation skips source lookup. DDL configurators can
-  install a query provider before procedure loaders are registered. Repartition
-  and failover resolve source requirements before selection. Each selector allows
-  one unconstrained retry on candidate shortage when its context permits it.
-  Failover always permits this retry and continues without affinity when source
-  resolution fails or returns no requirements; DDL/repartition retain their own
-  policy. Candidate discovery errors still propagate. Procedure state is unchanged.
+  optionally supplies a resolver shared by DDL allocation, failover, and
+  automatic datanode drain. DDL configurators can install a query provider
+  before procedure loaders are registered. Repartition, failover, and automatic
+  drain resolve source requirements before selection. Selectors allow one
+  unconstrained retry on candidate shortage when permitted. Failover and
+  automatic drain always permit the retry and continue without affinity when
+  source requirements are unavailable or their lookup fails. DDL and
+  repartition keep their configured policy. Candidate discovery errors follow
+  each procedure's error handling. Affinity stays out of persisted state.
 - **Selector stats fields**: keep `selector/` implementations in sync with the
   stats they consume.
 

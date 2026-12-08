@@ -87,6 +87,44 @@ fn builder_rejects_invalid_rows() {
 }
 
 #[test]
+fn float_column_skips_missing_rows_and_keeps_grid_order() {
+    let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 8)).unwrap();
+    builder.push_float_column(&[1], &[None]).unwrap();
+    assert!(builder.push(1, &[Some(1.0)]).is_err());
+    assert!(
+        builder
+            .push_float_column(&[4, 3], &[Some(4.0), None])
+            .is_err()
+    );
+    builder
+        .push_float_column(&[2, 4, 6], &[Some(-0.0), None, Some(6.0)])
+        .unwrap();
+    builder.push(7, &[Some(7.0)]).unwrap();
+    let series = builder.finish(metric(0)).unwrap().unwrap();
+    assert_eq!(
+        series
+            .time
+            .positions()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>(),
+        vec![2, 6, 7],
+    );
+    let values: Vec<_> = series
+        .fields
+        .get(0)
+        .unwrap()
+        .iter()
+        .map(|sample| {
+            let SampleRef::Float(value) = sample else {
+                panic!("expected a float");
+            };
+            value.to_bits()
+        })
+        .collect();
+    assert_eq!(values, [-0.0_f64, 6.0, 7.0].map(f64::to_bits));
+}
+
+#[test]
 fn merge_treats_empty_label_values_as_absent() {
     let schema = grid_schema(1, 2);
     let labels = |host: Option<&str>| {

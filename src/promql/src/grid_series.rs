@@ -206,6 +206,54 @@ impl GridSeriesBuilder {
         Ok(())
     }
 
+    /// Appends a single float field at strictly increasing absolute grid positions.
+    /// Missing values advance the cursor without retaining a row.
+    pub(crate) fn push_float_column(
+        &mut self,
+        indices: &[usize],
+        values: &[Option<f64>],
+    ) -> Result<()> {
+        if self.schema.fields.len() != 1 || values.len() != indices.len() {
+            return Err(DataFusionError::Execution(
+                "float column length or field count does not match grid series".to_string(),
+            ));
+        }
+        let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
+            return Ok(());
+        };
+        if first < self.next
+            || last >= self.grid.spec().len as usize
+            || !indices.is_sorted_by(|a, b| a < b)
+        {
+            return Err(DataFusionError::Execution(
+                "float column indices must increase within the grid".to_string(),
+            ));
+        }
+        self.next = last + 1;
+        if self.fields.is_empty() {
+            if values.iter().all(Option::is_none) {
+                return Ok(());
+            }
+            self.fields.push(FieldBuilder::new(0));
+        }
+        let field = &mut self.fields[0];
+        let previous = self.indices.len();
+        for (&index, &value) in indices.iter().zip(values) {
+            if let Some(value) = value {
+                self.indices.push(index);
+                field.values.push(value);
+            }
+        }
+        let appended = self.indices.len() - previous;
+        field.nulls.append_n_non_nulls(appended);
+        if let Some(histograms) = &mut field.histograms {
+            histograms
+                .indices
+                .resize(histograms.indices.len() + appended, None);
+        }
+        Ok(())
+    }
+
     /// Like [`GridSeriesBuilder::push`], with native histogram values.
     pub(crate) fn push_samples(
         &mut self,
