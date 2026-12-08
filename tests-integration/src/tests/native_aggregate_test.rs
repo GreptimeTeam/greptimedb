@@ -28,18 +28,11 @@
 //! existing planner builds. Both are compared with expectations worked out from the fixture, so
 //! neither run is the other's oracle.
 //!
-//! The native run plans two trees, and both are checked in the plans the engines really executed.
-//! Both halves of the split live in the frontend one: the Partial `FusedSeriesExec` reads the
-//! regions' raw frames through a `SeriesRepartitionExec` that routes whole series by their stored key
-//! out to the four partitions the execution was asked for - or, for a per-series segment the
-//! analyzer accepts instead, the region's `SeriesScanExec` itself, which is already that wide - and
-//! the Final `FusedSeriesExec` above it reads that state through a second `SeriesRepartitionExec`
-//! that gathers each group's contributions where they are folded. The raw `SeriesScanExec` behind the
-//! producer's merge is in the separately captured region physical plan. The fused node publishes the
-//! values it folded from them; the metric is read after the result stream was drained, the only point
-//! at which it is complete. Both trees are checked independently through [`PhysicalPlanWrapper`],
-//! which both query engines install, so what is checked is the plan that ran rather than a re-plan
-//! made for an `EXPLAIN`.
+//! The Partial fold can run inside the region's scan when that region owns complete series. The
+//! frontend Final reads the state through a `SeriesRepartitionExec` that gathers each group's
+//! contributions. When the Partial stays above the region boundary, it reads raw frames through
+//! its own router. The two query engines install the same [`PhysicalPlanWrapper`], so the assertions
+//! inspect executed plans and read metrics after draining the result stream.
 //!
 //! Two tables carry the queries. [`COUNTER_TABLE`] holds the same five series in the same four
 //! persisted files and one memtable range as [`GAUGE_TABLE`], but its samples are a counter's, so
@@ -99,6 +92,7 @@ use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
 use table::table::scan::SeriesScanExec;
 
+use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
 
 /// The per-request key that turns the native route on for one query. The planner's own constant is
@@ -252,10 +246,7 @@ impl PhysicalPlanWrapper for NativePlanObserver {
     }
 }
 
-/// The native nodes one query's captured plans hold: Partial producers and Final merges. Both halves
-/// of a split aggregate are planned in the frontend tree above the region boundary, so a Final reads
-/// the Partial producer itself through its own state router; [`assert_finalize_routes_partial_state`]
-/// matches the two by identity, and the producer's typed state-frame schema is checked separately.
+/// The native fused nodes and Final merges in the frontend and region plans for one query.
 #[derive(Default)]
 struct NativeCapture {
     fused: Vec<Arc<dyn ExecutionPlan>>,
@@ -1629,16 +1620,6 @@ fn through_cooperative(node: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan>
     }
 }
 
-/// Asserts the frontend Final folds the Partial producer's state through its own state router.
-///
-/// A split aggregate exports one `Partial` state per group per owner, and the `Final` half finishes
-/// every group's contributions where they meet, so the Final's physical planning routes its state
-/// input: to a single owner when it folds one group or one histogram's bounds
-/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. Both
-/// halves of the split are planned in the frontend, and the region boundary is planned under the
-/// producer, so the Final's router reads the captured Partial producer itself - not a region merge
-/// scan - and the producer keeps the width its raw-frame router gave it. The router re-declares the
-/// Partial state frame and routes canonical labels, never raw keys.
 /// Whether `node` reads the series scan itself: its only input is the region-local scan or the
 /// raw-frame router that widens it to the owner width.
 ///
@@ -1787,6 +1768,7 @@ fn answering_fused<'a>(capture: &'a NativeCapture, context: &str) -> &'a Arc<dyn
         })
 }
 
+/// Checks that the Final routes the Partial state, including state exported by a region.
 fn assert_finalize_routes_partial_state(
     finalize: &Arc<dyn ExecutionPlan>,
     producer: &Arc<dyn ExecutionPlan>,
@@ -1848,22 +1830,24 @@ fn assert_finalize_routes_partial_state(
         "{context}: the state router must have one input:\n{plan}"
     );
     let partial = through_cooperative(routed[0]);
-    assert!(
-        partial.is::<FusedSeriesExec>(),
-        "{context}: the {stage} Final's state router must read the Partial producer itself, got \
-         `{}`:\n{plan}",
-        partial.name()
-    );
-    assert!(
-        Arc::ptr_eq(partial, producer),
-        "{context}: the {stage} Final must fold the captured Partial producer, not a node from \
-         another tree:\n{plan}"
-    );
-    assert_eq!(
-        SCAN_PARTITIONS,
-        partial.properties().output_partitioning().partition_count(),
-        "{context}: the Partial producer must fold on the {SCAN_PARTITIONS} scan partitions:\n{plan}"
-    );
+    if partial.is::<MergeScanExec>() {
+        assert_eq!(
+            partial.schema(),
+            producer.schema(),
+            "{context}: the region scan must export the captured Partial state:\n{plan}"
+        );
+    } else {
+        assert!(
+            Arc::ptr_eq(partial, producer),
+            "{context}: the state router must read the captured frontend Partial, got `{}`:\n{plan}",
+            partial.name()
+        );
+        assert_eq!(
+            SCAN_PARTITIONS,
+            partial.properties().output_partitioning().partition_count(),
+            "{context}: the frontend Partial must fold on the {SCAN_PARTITIONS} scan partitions:\n{plan}"
+        );
+    }
     assert_eq!(
         producer.schema(),
         repartition.schema(),
@@ -2623,6 +2607,88 @@ async fn native_aggregate_clamp_executes_on_both_routes() {
         true,
         &format!("native `{query}`"),
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_aggregate_merges_partial_state_from_two_regions() {
+    common_telemetry::init_default_ut_logging();
+    let observer = Arc::new(NativePlanObserver::default());
+    let plugins = Plugins::new();
+    plugins.insert(Arc::clone(&observer) as PhysicalPlanWrapperRef);
+    let datanode_observer = Arc::clone(&observer);
+    let cluster = GreptimeDbClusterBuilder::new("native_aggregate_region_state")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .with_frontend_plugins(plugins)
+        .with_datanode_plugins(move |_| {
+            let plugins = Plugins::new();
+            plugins.insert(Arc::clone(&datanode_observer) as PhysicalPlanWrapperRef);
+            plugins
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance();
+    let table = "native_region_counters";
+    execute_sql(
+        instance,
+        &format!(
+            "CREATE TABLE {table} (ts TIMESTAMP(3) TIME INDEX, job STRING, instance STRING, \
+             v DOUBLE, PRIMARY KEY (job, instance)) \
+             PARTITION ON COLUMNS (instance) (instance < 'm', instance >= 'm')"
+        ),
+    )
+    .await;
+    let first = COUNTER_FIRST_SECS * 1000;
+    let second = (COUNTER_FIRST_SECS + COUNTER_STEP_SECS) * 1000;
+    execute_sql(
+        instance,
+        &format!(
+            "INSERT INTO {table} (ts, job, instance, v) VALUES \
+             ({first}, 'api', 'a', 0), ({second}, 'api', 'a', 120), \
+             ({first}, 'api', 'z', 0), ({second}, 'api', 'z', 240), \
+             ({first}, 'db', 'a', 0), ({second}, 'db', 'a', 60), \
+             ({first}, 'db', 'z', 0), ({second}, 'db', 'z', 120)"
+        ),
+    )
+    .await;
+    let rate = format!("rate({table}[5m])");
+    for (promql, rows, single_owner) in [
+        (format!("sum by (job) ({rate})"), 2, false),
+        (format!("avg by (job) ({rate})"), 2, false),
+        (format!("stddev by (job) ({rate})"), 2, false),
+        (format!("topk(1, sum by (job) ({rate}))"), 1, true),
+    ] {
+        let (legacy, _) = run_query(instance, &promql, false, &observer).await;
+        let (native, capture) = run_query(instance, &promql, true, &observer).await;
+        assert_eq!(legacy.rows.len(), rows, "`{promql}`");
+        assert_rows(&native.rows, &legacy.rows, &promql);
+
+        let [finalize] = capture.finalize.as_slice() else {
+            panic!("`{promql}` must have one Final fold");
+        };
+        assert_eq!(
+            capture.fused.len(),
+            2,
+            "`{promql}` must run two Partial folds"
+        );
+        for partial in &capture.fused {
+            let children = partial.children();
+            let [source] = children.as_slice() else {
+                panic!("`{promql}` Partial must have one input");
+            };
+            assert!(
+                through_cooperative(source).is::<SeriesScanExec>(),
+                "`{promql}`"
+            );
+            assert_finalize_routes_partial_state(finalize, partial, single_owner, &promql);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

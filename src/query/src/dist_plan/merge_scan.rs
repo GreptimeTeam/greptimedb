@@ -680,9 +680,7 @@ impl MergeScanExec {
         let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>() else {
             return Ok(None);
         };
-        if source.merges_label_sets()
-            || series_frame_ordering(self.arrow_schema.as_ref())? == SeriesOrdering::Interleaved
-        {
+        if series_frame_ordering(self.arrow_schema.as_ref())? == SeriesOrdering::Interleaved {
             return Ok(None);
         }
         let inputs = extension.node.inputs();

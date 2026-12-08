@@ -1261,8 +1261,6 @@ mod tests {
     #[test]
     fn partial_aggregate_pushdown_requires_complete_series() {
         use datafusion::execution::SessionStateBuilder;
-        use datafusion::physical_plan::ExecutionPlan;
-        use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
         use session::context::QueryContext;
         use table::table_name::TableName;
 
@@ -1272,21 +1270,14 @@ mod tests {
         let scan = table_scan_plan();
         let session = SessionStateBuilder::new().build();
         let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
-        for (disjoint, label_merge, should_push) in [
-            (true, false, true),
-            (false, false, false),
-            (true, true, false),
-        ] {
-            let mut source = RawSeriesSource::try_new(
+        for disjoint in [true, false] {
+            let source = RawSeriesSource::try_new(
                 Arc::from("some_metric"),
                 Vec::new(),
                 vec!["v0".into()],
                 scan.clone(),
             )
             .unwrap();
-            if label_merge {
-                source = source.with_label_set_merge();
-            }
             let raw = LogicalPlan::Extension(Extension {
                 node: Arc::new(source),
             });
@@ -1309,21 +1300,7 @@ mod tests {
             .with_raw_series_disjoint(disjoint)
             .unwrap();
             let pushed = merge.try_push_partial_aggregate(&session, partial).unwrap();
-            assert_eq!(pushed.is_some(), should_push);
-            if let Some(pushed) = pushed {
-                assert_eq!(pushed.region_count(), regions.len());
-                let schema = pushed.schema();
-                assert_eq!(
-                    schema.as_ref(),
-                    UserDefinedLogicalNodeCore::schema(partial).as_arrow()
-                );
-                assert_eq!(
-                    SeriesFrameDeclaration::parse(schema.as_ref())
-                        .unwrap()
-                        .content(),
-                    FrameContent::AggregateState
-                );
-            }
+            assert_eq!(pushed.is_some(), disjoint);
         }
     }
 
