@@ -30,8 +30,8 @@ use futures::{StreamExt, TryStreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
-    ScannerProperties, StatisticsSplit,
+    MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
+    RegionScannerRef, ScannerProperties, StatisticsSplit,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
@@ -142,6 +142,10 @@ impl SeqScan {
             ranges,
             self.stream_ctx.query_start,
         ));
+        part.properties = part
+            .properties
+            .with_total_rows_is_exact(false)
+            .with_metadata_aggr_stats(None);
         part.properties
             .set_logical_region(self.properties.is_logical_region());
         if let Some(region_id) = self.properties.query_load_region_id() {
@@ -678,14 +682,23 @@ impl RegionScanner for SeqScan {
         "SeqScan"
     }
 
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        self.statistics_split.as_ref().map(|plan| &plan.stats)
+    }
+
     fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
         if self.properties.distinguish_partition_range {
             return None;
         }
+        let residual =
+            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
         let plan = self.statistics_split.take()?;
         Some(StatisticsSplit {
-            exact_rows: plan.exact_rows,
-            residual: self.residual_scanner(&plan.remaining_file_indices)?,
+            stats: plan.stats,
+            residual,
         })
     }
 

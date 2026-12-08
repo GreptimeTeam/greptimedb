@@ -170,7 +170,7 @@ async fn test_apply_staging_manifest_preserves_metadata_aggr_evidence(
     let handle = &version.ssts.levels()[0].files[&source_file.file_id];
     assert_eq!(imported.as_ref(), handle.meta_ref());
     let request = ScanRequest {
-        metadata_aggr_hint: true,
+        metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
         ..Default::default()
     };
     let scan = engine.handle_query(target, request.clone()).await.unwrap();

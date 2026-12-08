@@ -16,7 +16,9 @@ use std::collections::HashSet;
 
 use api::v1::SemanticType;
 use arrow_schema::SortOptions;
-use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, is_builtin_count_or_state};
+use common_function::aggrs::aggr_wrapper::{
+    aggr_state_func_name, classify_builtin_stat_aggr, get_aggr_func,
+};
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::datasource::DefaultTableSource;
@@ -30,7 +32,9 @@ use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
-use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{
+    ColumnStatFlags, MetadataAggrHint, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
+};
 
 use crate::dummy_catalog::DummyTableProvider;
 
@@ -70,9 +74,10 @@ impl ScanHintRule {
         plan.rewrite_with_subqueries(&mut rewriter)
     }
 
-    /// Limits metadata preparation to an ungrouped COUNT directly over a scan.
-    /// The cloned provider keeps the hint local to this use-site. Residual
-    /// filters, joins, limits and computed projections are deliberately excluded.
+    /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
+    /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan. The cloned
+    /// provider keeps the hint local to this use-site. Residual filters,
+    /// joins, limits and computed projections are deliberately excluded.
     fn set_metadata_aggr_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Aggregate(mut aggregate) = plan else {
             return Ok(Transformed::no(plan));
@@ -81,7 +86,7 @@ impl ScanHintRule {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         };
         if !aggregate.group_expr.is_empty()
-            || aggregate.aggr_expr.len() != 1
+            || aggregate.aggr_expr.is_empty()
             || scan.fetch.is_some()
         {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
@@ -95,30 +100,61 @@ impl ScanHintRule {
         if !provider.needs_metadata_aggr_hint() {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
-        let expr = match &aggregate.aggr_expr[0] {
-            Expr::Alias(alias) => alias.expr.as_ref(),
-            expr => expr,
-        };
-        let Expr::AggregateFunction(function) = expr else {
-            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
-        };
         let metadata = provider.region_metadata();
-        let time_index = &metadata.time_index_column().column_schema.name;
-        let count_all_rows = match function.params.args.as_slice() {
-            [Expr::Column(column)] => &column.name == time_index,
-            [Expr::Literal(value, _)] => !value.is_null(),
-            _ => false,
-        };
-        if !is_builtin_count_or_state(&function.func)
-            || function.params.distinct
-            || function.params.filter.is_some()
-            || !function.params.order_by.is_empty()
-            || !count_all_rows
-        {
+        let time_index = metadata.time_index_column();
+        let time_index_name = &time_index.column_schema.name;
+        let mut hint = MetadataAggrHint::default();
+        for expr in &aggregate.aggr_expr {
+            let Some(function) = get_aggr_func(expr) else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            };
+            if function.params.distinct
+                || function.params.filter.is_some()
+                || !function.params.order_by.is_empty()
+            {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            }
+            match classify_builtin_stat_aggr(&function.func) {
+                Some(StatAggrKind::Count) => {
+                    let count_all_rows = match function.params.args.as_slice() {
+                        [] => true,
+                        [Expr::Column(column)] => &column.name == time_index_name,
+                        [Expr::Literal(value, _)] => !value.is_null(),
+                        _ => false,
+                    };
+                    if !count_all_rows {
+                        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                    }
+                    hint = hint.with_exact_rows(true);
+                }
+                Some(StatAggrKind::Min) => {
+                    let is_time_index = matches!(
+                        function.params.args.as_slice(),
+                        [Expr::Column(column)] if &column.name == time_index_name
+                    );
+                    if !is_time_index {
+                        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                    }
+                    hint = hint.with_column(time_index.column_id, ColumnStatFlags::min());
+                }
+                Some(StatAggrKind::Max) => {
+                    let is_time_index = matches!(
+                        function.params.args.as_slice(),
+                        [Expr::Column(column)] if &column.name == time_index_name
+                    );
+                    if !is_time_index {
+                        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+                    }
+                    hint = hint.with_column(time_index.column_id, ColumnStatFlags::max());
+                }
+                None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+            }
+        }
+        if hint.is_empty() {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
         let provider = provider.clone_for_scan();
-        provider.with_metadata_aggr_hint();
+        provider.with_metadata_aggr_hint(hint);
         let mut scan = scan.clone();
         scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
         aggregate.input = std::sync::Arc::new(LogicalPlan::TableScan(scan));
@@ -848,8 +884,11 @@ mod test {
                 .build()
                 .unwrap();
             let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-            assert_eq!(scan_requests(&rewritten)[0].metadata_aggr_hint, expected);
-            assert!(!provider.scan_request().metadata_aggr_hint);
+            assert_eq!(
+                scan_requests(&rewritten)[0].metadata_aggr_hint.is_some(),
+                expected
+            );
+            assert!(provider.scan_request().metadata_aggr_hint.is_none());
             assert!(!ScanHintRule::optimize(rewritten).unwrap().transformed);
         }
         let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
@@ -860,7 +899,7 @@ mod test {
             .build()
             .unwrap();
         let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-        assert!(!scan_requests(&rewritten)[0].metadata_aggr_hint);
+        assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
         let plan = LogicalPlanBuilder::from(scan_plan(provider, "t"))
             .filter(col("v0").gt(lit(1.0)))
             .unwrap()
@@ -869,7 +908,117 @@ mod test {
             .build()
             .unwrap();
         let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-        assert!(!scan_requests(&rewritten)[0].metadata_aggr_hint);
+        assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
+    }
+
+    #[test]
+    fn metadata_aggr_hint_supports_min_max_ts_and_multi_aggregates() {
+        use common_function::aggrs::aggr_wrapper::StateWrapper;
+        use datafusion::functions_aggregate::expr_fn::{count, max, min};
+        use datafusion::functions_aggregate::min_max::min_udaf;
+        use datafusion_expr::{AggregateUDF, Volatility, create_udaf};
+
+        let region_id = RegionId::new(1, 1);
+        let metadata = mock_table_provider(region_id).region_metadata();
+        let ts_id = metadata.time_index_column().column_id;
+        let provider = Arc::new(DummyTableProvider::new(
+            region_id,
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name("mito")),
+            metadata,
+        ));
+
+        let ts_type = DataType::Timestamp(TimeUnit::Millisecond, None);
+        let user_min = create_udaf(
+            "min",
+            vec![ts_type.clone()],
+            Arc::new(ts_type.clone()),
+            Volatility::Immutable,
+            Arc::new(|_| unreachable!("a logical hint does not instantiate the function")),
+            Arc::new(vec![ts_type]),
+        );
+        let builtin_min_state =
+            AggregateUDF::from(StateWrapper::new(min_udaf().as_ref().clone()).unwrap());
+        let builtin_max_state =
+            AggregateUDF::from(StateWrapper::new(max_udaf().as_ref().clone()).unwrap());
+        let user_min_state = AggregateUDF::from(StateWrapper::new(user_min.clone()).unwrap());
+
+        let min_max_flags = ColumnStatFlags::min().union(ColumnStatFlags::max());
+        for (exprs, expected) in [
+            (
+                vec![min(col("ts")).alias("min_ts")],
+                Some(MetadataAggrHint::default().with_column(ts_id, ColumnStatFlags::min())),
+            ),
+            (
+                vec![max(col("ts"))],
+                Some(MetadataAggrHint::default().with_column(ts_id, ColumnStatFlags::max())),
+            ),
+            (
+                vec![
+                    count(lit(1i64)),
+                    min(col("ts")).alias("a"),
+                    max(col("ts")).alias("b"),
+                    min(col("ts")).alias("dup"),
+                ],
+                Some(MetadataAggrHint::row_count().with_column(ts_id, min_max_flags)),
+            ),
+            (
+                vec![
+                    builtin_min_state.call(vec![col("ts")]),
+                    builtin_max_state.call(vec![col("ts")]),
+                ],
+                Some(MetadataAggrHint::default().with_column(ts_id, min_max_flags)),
+            ),
+            // Non-time columns and mixed unsupported aggregates must fail closed.
+            (vec![min(col("v0"))], None),
+            (vec![max(col("k0"))], None),
+            (vec![min(col("ts")), max(col("v0"))], None),
+            (vec![user_min.call(vec![col("ts")])], None),
+            (vec![user_min_state.call(vec![col("ts")])], None),
+        ] {
+            let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .aggregate(Vec::<Expr>::new(), exprs)
+                .unwrap()
+                .build()
+                .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert_eq!(scan_requests(&rewritten)[0].metadata_aggr_hint, expected);
+            assert!(provider.scan_request().metadata_aggr_hint.is_none());
+        }
+
+        // Distinct, FILTER, and ORDER BY on MIN/MAX must also be rejected.
+        let distinct_min = Expr::AggregateFunction(AggregateFunction::new_udf(
+            min_udaf(),
+            vec![col("ts")],
+            true,
+            None,
+            vec![],
+            None,
+        ));
+        let filtered_min = Expr::AggregateFunction(AggregateFunction::new_udf(
+            min_udaf(),
+            vec![col("ts")],
+            false,
+            Some(Box::new(col("k0").eq(lit("a")))),
+            vec![],
+            None,
+        ));
+        let ordered_max = Expr::AggregateFunction(AggregateFunction::new_udf(
+            max_udaf(),
+            vec![col("ts")],
+            false,
+            None,
+            vec![Sort::new(col("ts"), true, true)],
+            None,
+        ));
+        for aggr in [distinct_min, filtered_min, ordered_max] {
+            let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
+                .aggregate(Vec::<Expr>::new(), vec![aggr])
+                .unwrap()
+                .build()
+                .unwrap();
+            let rewritten = ScanHintRule::optimize(plan).unwrap().data;
+            assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
+        }
     }
 
     #[test]
