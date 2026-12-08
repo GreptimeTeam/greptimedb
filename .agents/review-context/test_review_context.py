@@ -140,17 +140,35 @@ class CodexLoginCopyTest(TempDir):
 
 
 class OpenTest(TempDir):
-    def test_why_is_withheld_when_head_changed_since_prepare(self):
-        workdir = self.tmp
-        body = "### Why this approach\n\nbecause\n"
-        rc.save_state(workdir, {"pr": 1, "head": "a" * 40, "mode": "full", "login": "me", "prefix": "p",
-                                "body_sha256": rc.body_digest(body)})
-        with mock.patch.object(rc, "private_raw", side_effect=[b"# Phase 1: blind review\n\nx\n", None]), \
+    HEAD = "a" * 40
+    SEEN = "### Why this approach\n\nseen by the blind review\n"
+    EDITED = "### Why this approach\n\nedited afterwards\n"
+
+    def open(self, mode, current_head, current_body):
+        # State as written by a `prepare` rerun after the edit: it already
+        # carries the current digest, so only the record can tell.
+        rc.save_state(self.tmp, {"pr": 1, "head": self.HEAD, "mode": mode, "login": "me", "prefix": "p",
+                                 "body_sha256": rc.body_digest(current_body)})
+        record = (f"---\npr: 1\nhead: {self.HEAD}\nbody_sha256: {rc.body_digest(self.SEEN)}\n---\n\n"
+                  "# Phase 1: blind review\n\nx\n")
+        if mode != "full":
+            (self.tmp / "review.md").write_text(record)
+        with mock.patch.object(rc, "private_raw", side_effect=[record.encode(), None]), \
              mock.patch.object(rc, "private_list", return_value=[]), \
-             mock.patch.object(rc, "pr_info", return_value={"headRefOid": "b" * 40, "body": body}):
+             mock.patch.object(rc, "pr_info", return_value={"headRefOid": current_head, "body": current_body}):
             with contextlib.redirect_stdout(io.StringIO()):
-                rc.cmd_open(mock.Mock(workdir=str(workdir)))
-        self.assertFalse((workdir / "private" / "why.md").exists())
+                rc.cmd_open(mock.Mock(workdir=str(self.tmp)))
+        why = self.tmp / "private" / "why.md"
+        return why.read_text() if why.exists() else None
+
+    def test_releases_the_section_the_recorded_review_saw(self):
+        for mode in ("full", "blind-only"):
+            self.assertEqual(self.open(mode, self.HEAD, self.SEEN), "seen by the blind review\n")
+
+    def test_withholds_after_a_description_edit_or_new_head(self):
+        for mode in ("full", "blind-only"):
+            self.assertIsNone(self.open(mode, self.HEAD, self.EDITED))
+            self.assertIsNone(self.open(mode, "b" * 40, self.SEEN))
 
 
 class SessionTest(TempDir):

@@ -105,23 +105,18 @@ review and ignores any newer local draft.
 
 ## Step 3: Compare
 
-In `full` mode:
-
 ```
 python3 $S open --workdir <workdir>
 ```
 
-It prints `rationale` (the published rationale, if any) and `why` (the PR
-description's "Why this approach" section, if any). Read
+It prints `rationale` (the published rationale, in `full` mode, if any) and
+`why` (the PR description's "Why this approach" section, if any). Read
 `references/phase2-compare.md` and follow it with whichever exists. If neither
 exists, skip to Step 4. If `rationale_head` differs from `reviewed_head`, the
 author republished for a newer head; say so in the comparison. `why_status` is
-set when the PR head or description changed after `prepare`; the section is
-then withheld, so say so, or run a new review round.
-
-In `blind-only` mode, after `record-blind`, read the "Why this approach"
-section of the PR description with `gh pr view <n>` if it has one, and compare
-as in `references/phase2-compare.md` without recording.
+set when the PR head or description differs from the one the recorded blind
+review saw; the section is then withheld, so say so, or run a new review round.
+Do not read the section from GitHub yourself.
 
 ## Step 4: Verify
 

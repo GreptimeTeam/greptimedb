@@ -664,7 +664,8 @@ def cmd_prepare(args):
         "mode": mode,
         "login": gh_login(),
         "prefix": args.prefix,
-        # `open` releases the withheld section only from this same description.
+        # The description `pr.md` came from; `record-blind` persists it so
+        # `open` releases the withheld section only from this same version.
         "body_sha256": body_digest(info["body"]),
     }
     if args.incremental:
@@ -855,8 +856,8 @@ def cmd_record_blind(args):
     blind = (workdir / "blind.md").read_text(encoding="utf-8")
     check_blind(blind)
     content = (
-        f"---\npr: {state['pr']}\nhead: {state['head']}\nreviewer: {state['login']}\n"
-        f"blind_isolation: {args.isolation}\nblind_recorded_at: {now()}\n---\n\n"
+        f"---\npr: {state['pr']}\nhead: {state['head']}\nbody_sha256: {state['body_sha256']}\n"
+        f"reviewer: {state['login']}\nblind_isolation: {args.isolation}\nblind_recorded_at: {now()}\n---\n\n"
         f"# Phase 1: blind review\n\n{blind.strip()}\n"
     )
     if args.isolation == "none":
@@ -882,29 +883,35 @@ def cmd_record_blind(args):
 def cmd_open(args):
     workdir = Path(args.workdir)
     state = load_state(workdir)
-    if state["mode"] != "full":
-        raise Abort(f"no access to {PRIVATE}; this review stops after the blind phase")
+    full = state["mode"] == "full"
     pr_dir = f"{state['prefix']}/{state['pr']}"
-    # The review recorded in the private repo is the gate, not local state, so
-    # re-running `prepare` for the same head can resume here.
-    review = private_raw(f"{pr_dir}/{review_rel(state)}")
+    # The recorded review is the gate and the reference, not local state or a
+    # later local draft: re-running `prepare` for the same head resumes here.
+    if full:
+        review = private_raw(f"{pr_dir}/{review_rel(state)}")
+        review = review.decode("utf-8") if review is not None else None
+    else:
+        local = workdir / "review.md"
+        review = local.read_text(encoding="utf-8") if local.is_file() else None
     if review is None:
         raise Abort("record the blind review for the current head first (`record-blind`)")
-    # The recorded text, not a later local draft for the same head, is what
-    # phase two compares against.
-    (workdir / "blind.md").write_text(phase_one(review.decode("utf-8")) + "\n", encoding="utf-8")
+    (workdir / "blind.md").write_text(phase_one(review) + "\n", encoding="utf-8")
     private = workdir / "private"
     private.mkdir(exist_ok=True)
+    # Release the public reasoning only from the description the recorded
+    # review saw. Records without a digest predate this check.
+    recorded, _ = split_front_matter(review)
     info = pr_info(state["pr"])
     why, why_status = None, None
-    if info["headRefOid"] != state["head"] or body_digest(info["body"]) != state["body_sha256"]:
-        why_status = "PR head or description changed since prepare; its \"Why this approach\" is not released"
+    if info["headRefOid"] != state["head"] or body_digest(info["body"]) != recorded.get("body_sha256"):
+        why_status = ("the PR head or description differs from the one the recorded blind review saw; "
+                      "its \"Why this approach\" is not released")
     else:
         _, why = split_why(info["body"] or "")
         if why:
             (private / "why.md").write_text(why + "\n", encoding="utf-8")
-    rationale = private_raw(f"{pr_dir}/rationale.md")
-    files = [p[len(pr_dir) + 1:] for p in private_list(pr_dir)]
+    rationale = private_raw(f"{pr_dir}/rationale.md") if full else None
+    files = [p[len(pr_dir) + 1:] for p in private_list(pr_dir)] if full else []
     rationale_head = None
     if rationale is not None:
         (private / "rationale.md").write_bytes(rationale)
@@ -1009,7 +1016,7 @@ def main():
     p.add_argument("--isolation", choices=ISOLATION_MODES, required=True)
     p.set_defaults(func=cmd_record_blind)
 
-    p = sub.add_parser("open", help="download the rationale after the blind review is recorded")
+    p = sub.add_parser("open", help="release the rationale and the withheld section after the blind review is recorded")
     p.add_argument("--workdir", required=True)
     p.set_defaults(func=cmd_open)
 
