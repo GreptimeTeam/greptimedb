@@ -954,10 +954,10 @@ impl CatchupFinish {
             // Finalize leadership: persist backfilled metadata.
             let drain = drain_ended_staging(&self.worker_sender, region_id);
             match region
-                .set_role_state_gracefully(SettableRegionRoleState::Leader, drain)
+                .set_role_state_gracefully(SettableRegionRoleState::Leader, drain, || false)
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     #[cfg(feature = "hdfs-object-store")]
                     temp_file_sweeper::spawn_region_sweep(
                         region.access_layer(),
