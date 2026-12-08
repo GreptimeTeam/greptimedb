@@ -42,9 +42,8 @@ pub type EntryId = u64;
 /// The first-round outcome retained for a queue candidate.
 ///
 /// This is evidence about the original RPC attempt only. It informs replay
-/// routing and is not a replay-stage settlement: nothing here maps to
-/// [`FinalSettlement`](crate::write_queue::FinalSettlement), and PR1, which
-/// submits no replay, never promotes these states into one.
+/// routing and is not a replay-stage settlement: no state here maps to or is
+/// promoted into a [`FinalSettlement`](crate::write_queue::FinalSettlement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstRoundDisposition {
     /// The request was definitely submitted and failed with a retryable error.
@@ -163,19 +162,18 @@ pub enum RecordCharge {
         /// caller supplies one number, so the ledger does not split it: it is
         /// charged with the retained-request handle, the longer-lived owner,
         /// because that owner can keep the request allocation alive after the
-        /// record is settled. This is conservative: record-only portions stay
-        /// charged until the last request handle drops even though that memory
-        /// is already freed, so the ledger may reject with
+        /// record is settled. Record-only portions therefore stay charged
+        /// until the last request handle drops even though that memory is
+        /// already freed, so the ledger may reject with
         /// [`RejectReason::FullBytes`](crate::write_queue::RejectReason::FullBytes)
-        /// earlier than the actual retained bytes require. Splitting the
-        /// aggregate by ownership is a later optimization; releasing part of
-        /// it early could release a request-owned charge while the request is
-        /// still reachable.
+        /// earlier than the actual retained bytes require. Releasing part of
+        /// the aggregate early could release a request-owned charge while the
+        /// request is still reachable.
         ///
         /// The estimate is caller-provided and unverified: under-reporting can
-        /// let retained memory exceed the byte budget. PR1 itself constructs
-        /// no `RecordInit` outside tests, so the integration that does must
-        /// supply a complete estimate; PR1 cannot prove completeness.
+        /// let retained memory exceed the byte budget, and the ledger cannot
+        /// prove completeness. Supplying a complete estimate is the caller's
+        /// responsibility.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Each guard
         /// must belong to the admitting ledger. The reservation that created
@@ -223,7 +221,7 @@ impl RecordCharge {
 /// only borrows the retained allocation; a caller that deep-copies a
 /// `RegionRequest` (for example to give a transport a distinct buffer) creates
 /// memory owned by that caller, outside this charge. Transport-layer and
-/// replay-time copies are outside PR1's accounting and must be bounded by the
+/// replay-time copies are outside this accounting and must be bounded by the
 /// component that creates them.
 pub struct RetainedRequest {
     /// Declared before the charge so the last clone drops the request
@@ -477,14 +475,9 @@ impl Record {
 
     /// Returns the drop-fallback settlement for a record.
     ///
-    /// PR1 submits no replay, so the fallback is always
-    /// [`FinalSettlement::ReplayNotSent`]; the record's first-round
-    /// disposition is never promoted into it. The value takes no record on
+    /// Always [`FinalSettlement::ReplayNotSent`]. The value takes no record on
     /// purpose: it stays valid when settlement is interrupted after the record
-    /// has been released. [`FinalSettlement`] documents the replay-stage
-    /// semantics, and
-    /// [`AdmittedRecord`](crate::write_queue::AdmittedRecord) documents the
-    /// replay-submission evidence PR4b must derive this fallback from.
+    /// has been released.
     pub(crate) fn implicit_settlement() -> FinalSettlement {
         FinalSettlement::ReplayNotSent
     }

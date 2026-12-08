@@ -17,10 +17,9 @@
 /// It describes what the queue did when it replayed the write, not the
 /// original first-round RPC. A first-round submission that was never observed,
 /// or that failed retryably, is first-round evidence and does not by itself
-/// determine this value. PR1 executes and submits no replay, so PR1 can only
-/// derive [`Self::ReplayNotSent`] on its own; the other variants are published
-/// by an explicit owner settlement and will be derived from replay-submission
-/// evidence once PR4b records it.
+/// determine this value. The queue does not execute or submit a replay, so the
+/// only settlement it derives on its own is [`Self::ReplayNotSent`]; the other
+/// variants are published by an explicit owner settlement.
 ///
 /// A record has one settlement: once recorded, it is what every waiter
 /// observes. Variants are declared in precedence order: when several facts
@@ -61,8 +60,7 @@ pub enum FinalSettlement {
     /// first-round disposition and is not promoted into this settlement. In
     /// particular, a first round that may have been submitted without a
     /// resolved outcome is not [`Self::IssueUnknown`] unless a replay attempt
-    /// may have been submitted. PR1 publishes this variant for every drop
-    /// fallback because PR1 submits no replay.
+    /// may have been submitted. Every drop fallback publishes this variant.
     ReplayNotSent,
 }
 
@@ -91,9 +89,9 @@ pub struct SettlementEvidence {
     pub observed_failure: bool,
 }
 
-/// Derives the settlement from the evidence using the RFC precedence:
-/// applied, then issue unknown, then stale target, then observed failure, and
-/// replay-not-sent when no fact is set.
+/// Derives the settlement from the evidence in precedence order: applied, then
+/// issue unknown, then stale target, then observed failure, and replay-not-sent
+/// when no fact is set.
 pub fn final_settlement(evidence: SettlementEvidence) -> FinalSettlement {
     if evidence.applied {
         FinalSettlement::Applied

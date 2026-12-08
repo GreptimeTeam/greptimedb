@@ -722,8 +722,8 @@ fn test_admission_structurally_accepts_single_region_insert_request() {
 
 #[test]
 fn test_admission_structurally_accepts_single_target_delete_request() {
-    // Structural validation only. RFC V1 does not admit Delete requests to the
-    // production retry queue, so this does not assert production eligibility.
+    // Structural validation only. Delete requests are not part of the
+    // production retry scope, so this does not assert production eligibility.
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -744,8 +744,8 @@ fn test_admission_structurally_accepts_single_target_delete_request() {
 
 #[test]
 fn test_admission_structurally_accepts_single_target_bulk_insert_request() {
-    // Structural validation only. RFC V1 does not admit BulkInsert requests to
-    // the production retry queue, so this does not assert production eligibility.
+    // Structural validation only. BulkInsert requests are not part of the
+    // production retry scope, so this does not assert production eligibility.
     let ledger = MemoryLedger::new(u64::MAX, 10);
     let admission = Admission::new(ledger.clone());
 
@@ -1154,9 +1154,8 @@ async fn test_drop_settles_replay_not_sent_and_keeps_completion_charges_until_ha
     drop(admitted);
 
     // Dropping without an explicit settlement publishes the replay-stage
-    // default. PR1 submits no replay, so waiters resolve as ReplayNotSent
-    // instead of timing out, even though the fixture's first round failed
-    // retryably.
+    // default, so waiters resolve as ReplayNotSent instead of timing out, even
+    // though the fixture's first round failed retryably.
     assert_eq!(
         completion.wait(Instant::now() + TEST_WAKE_DEADLINE).await,
         CompletionWait::Settled(FinalSettlement::ReplayNotSent)
@@ -1230,9 +1229,9 @@ async fn test_drop_fallback_settles_replay_not_sent_for_every_first_round_dispos
         drop(admitted);
 
         // First-round evidence, including an unresolved submission, describes a
-        // different stage than the replay settlement. PR1 submits no replay, so
-        // every disposition yields ReplayNotSent; IssueUnknown is reserved for
-        // a replay attempt that may have been submitted.
+        // different stage than the replay settlement, so every disposition
+        // yields ReplayNotSent; IssueUnknown is reserved for a replay attempt
+        // that may have been submitted.
         let deadline = Instant::now() + TEST_WAKE_DEADLINE;
         assert_eq!(
             completion.wait(deadline).await,

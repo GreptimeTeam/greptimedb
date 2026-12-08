@@ -156,13 +156,12 @@ pub enum RejectReason {
 /// spans, the policy string, the `first_peer.addr` buffer) stay charged while
 /// a request handle outlives the record, even though that memory is already
 /// freed. Allocation sizes are layout estimates and do not model allocator
-/// rounding. The ledger can
-/// therefore reject with [`RejectReason::FullBytes`] earlier than the actual
-/// retained bytes require, reducing usable queue capacity while handles
-/// outlive records. PR1 keeps this direction because the caller supplies one
-/// aggregate and releasing part of it early could release a request-owned
-/// charge while the request allocation is still reachable; splitting the
-/// aggregate by ownership is a later optimization.
+/// rounding. The ledger can therefore reject with
+/// [`RejectReason::FullBytes`] earlier than the actual retained bytes require,
+/// reducing usable queue capacity while handles outlive records. The caller
+/// supplies one aggregate, so the ledger cannot split it by ownership:
+/// releasing part of the aggregate early could release a request-owned charge
+/// while the request allocation is still reachable.
 ///
 /// Accounting failures are permanent. A release that exceeds what the ledger
 /// retained records a violation and saturates the affected counter. After

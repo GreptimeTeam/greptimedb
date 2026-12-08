@@ -30,34 +30,29 @@ use crate::write_queue::state::{QueueState, QueueStateError};
 ///
 /// [`Self::admit`] is the only path that accepts a [`Record`] and reserves its
 /// ledger charges. It is the admission linearization point, not the
-/// queue-store publication point: PR1 provides admission primitives only, and
-/// acceptance does not insert the record into the queue store or make it
-/// replay-eligible. Clones share one queue state, ledger and entry-id counter.
-/// Independently constructed admissions have separate entry-id counters even
-/// when they share one ledger.
+/// queue-store publication point: acceptance does not insert the record into
+/// the queue store or make it replay-eligible. Clones share one queue state,
+/// ledger and entry-id counter. Independently constructed admissions have
+/// separate entry-id counters even when they share one ledger.
 ///
-/// # PR3a store-insertion contract
+/// # Queue-store integration
 ///
-/// The queue store is added by PR3a. Acceptance and insertion are separate
-/// operations in PR1, so PR3a must not insert a record through an independent
-/// path after [`Self::admit`] returns. The component that owns the queue store
-/// must coordinate, in one ordered path per record, admission acceptance,
-/// entry-id/FIFO ordering, store insertion, the shutdown admission barrier and
-/// draining. That path must preserve all of the following:
+/// The component that owns the queue store coordinates admission, store
+/// insertion, FIFO ordering and shutdown draining in one ordered path per
+/// record:
 ///
-/// - Store insertion and the shutdown admission barrier are coordinated so no
-///   record accepted before the drain boundary is inserted after it. Draining
-///   must not observe an empty store and finish while an accepted record is
-///   still waiting to be inserted.
+/// - No record accepted before the shutdown drain boundary may be inserted
+///   after it.
+/// - Draining must not observe an empty store and finish while an accepted
+///   record is still waiting to be inserted.
 /// - FIFO order follows actual store-insertion order, not [`EntryId`]
 ///   allocation order; entry-id order is not a publication order.
-/// - A record is not replay-eligible until insertion succeeds. Admission
-///   acceptance alone only reserves resources and returns an
-///   [`AdmittedRecord`].
-/// - If insertion fails or is refused by the barrier, the owner releases the
-///   admitted record; dropping it publishes
-///   [`FinalSettlement::ReplayNotSent`] (PR1 submits no replay), so no waiter
-///   is left unresolved.
+/// - Admission acceptance alone does not make a record replay-eligible.
+///   Insertion must succeed first.
+/// - If insertion fails or is refused by shutdown, the owner releases the
+///   admitted record. Dropping an unsettled record publishes a terminal
+///   settlement (see [`AdmittedRecord`]), so no completion observer is left
+///   unresolved.
 #[derive(Clone)]
 pub struct Admission {
     inner: Arc<AdmissionInner>,
@@ -67,31 +62,20 @@ pub struct Admission {
 /// owned by its caller.
 ///
 /// Acceptance reserves ledger charges, allocates the entry id and creates the
-/// completion entry. It does not insert the record into the queue store; see
-/// [`Admission`] for the PR3a insertion contract.
+/// completion entry. It does not insert the record into the queue store or
+/// make it replay-eligible; see [`Admission`].
 ///
 /// Dropping this value publishes [`FinalSettlement::ReplayNotSent`] unless
 /// [`Self::settle`] already published the owner's outcome; both paths cannot
-/// publish. PR1 executes and submits no replay, so the replay-stage settlement
-/// is always "no replay sent". The record's first-round disposition describes
-/// an earlier stage and is never promoted into the replay settlement: an
-/// unknown first round does not become [`FinalSettlement::IssueUnknown`], and
-/// an observed retryable first-round failure does not become
-/// [`FinalSettlement::ObservedFailure`]. All
+/// publish. The record's first-round disposition describes an earlier stage
+/// and never determines the settlement; [`FinalSettlement`] documents the
+/// distinction. All
 /// [`FirstRoundDisposition`](crate::write_queue::FirstRoundDisposition) states
 /// stay recorded on the record for replay routing.
 ///
 /// Record-owned resources are released before the terminal state is published;
 /// [`Self::settle`] documents the release order and the panic-safety boundary,
 /// including the case where completion publication itself panics.
-///
-/// PR4b must derive the drop fallback from replay-submission evidence: a drop
-/// settles as [`FinalSettlement::ReplayNotSent`] only when no replay was sent
-/// (or is definitely unsubmitted), as [`FinalSettlement::IssueUnknown`] when a
-/// replay may have been submitted without a resolved outcome, and as the
-/// resolved replay outcome otherwise. It must not settle as
-/// [`FinalSettlement::IssueUnknown`] merely because settlement happened
-/// through `Drop`, nor derive any replay settlement from first-round evidence.
 ///
 /// A request handle cloned from [`Self::retained_request`] keeps the request
 /// allocation, the caller's exclusive estimate and the per-request overhead
@@ -174,16 +158,16 @@ impl Admission {
 
     /// Atomically charges the ledger, allocates the entry id and accepts the
     /// record. Acceptance only reserves resources: the record is not inserted
-    /// into the queue store and is not replay-eligible until PR3a performs
-    /// that insertion under the contract documented on [`Admission`].
+    /// into the queue store and is not replay-eligible until the queue owner
+    /// inserts it under the contract documented on [`Admission`].
     ///
-    /// This method performs structural validation, resource accounting and
-    /// admission acceptance only. It does not decide whether a request is
-    /// eligible for the production retry queue under RFC V1: Delete, BulkInsert
-    /// and tracked/confirmed writes remain outside that scope even when their
-    /// structure is accepted here. The whole-call eligibility preflight is
-    /// owned by Task 2 and must run before the first write RPC; only calls that
-    /// pass it may reach this boundary.
+    /// This method performs structural validation and resource accounting; it
+    /// does not check whether the write is eligible for the production retry
+    /// queue. Eligibility must be determined for the entire write call before
+    /// its first write RPC, and only eligible calls may reach admission.
+    /// Structural acceptance — including of Delete, BulkInsert and tracked or
+    /// confirmed writes when their request matches the record — does not imply
+    /// production retry eligibility.
     ///
     /// The retry window starts at acceptance, and the completion entry and its
     /// observer already exist when this method returns. See [`Admission`] for
@@ -400,11 +384,10 @@ impl Drop for AdmittedRecord {
             // An explicit settlement already published the terminal state.
             return;
         };
-        // PR1 submits no replay, so the replay-stage settlement is
-        // `ReplayNotSent` regardless of the first-round disposition and even
-        // when the record is already gone (an interrupted `settle`). The
-        // first-round disposition describes an earlier stage and is not replay
-        // evidence, so it is not consulted here.
+        // The drop fallback is `ReplayNotSent` regardless of the first-round
+        // disposition and even when the record is already gone (an interrupted
+        // `settle`). The first-round disposition describes an earlier stage and
+        // is not replay evidence, so it is not consulted here.
         let settlement = Record::implicit_settlement();
         // Record-owned resources are released before the terminal state is
         // published. This path cannot panic under the ledger's invariants: the

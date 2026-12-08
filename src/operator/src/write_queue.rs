@@ -21,14 +21,15 @@
 //! state, the request handle, and the completion entry. Each is released with
 //! its last owner; the owning types document the exact lifetimes.
 //!
-//! Admission acceptance is distinct from queue-store insertion: PR1 provides
-//! the admission primitives, while PR3a inserts accepted records under the
-//! contract documented on [`Admission`].
+//! Admission acceptance is distinct from queue-store insertion. Acceptance
+//! reserves resources and returns an [`AdmittedRecord`]; a record becomes part
+//! of the queue and replay-eligible only when the component that owns the
+//! queue store inserts it under the contract documented on [`Admission`].
 //!
-//! PR1 executes and submits no replay. Dropping an admitted record publishes
-//! [`FinalSettlement::ReplayNotSent`], which describes the replay stage only;
-//! the record's first-round disposition is separate evidence. Byte accounting
-//! is a conservative estimate; see [`RecordCharge`].
+//! Dropping an admitted record publishes [`FinalSettlement::ReplayNotSent`],
+//! which describes the replay stage only; the record's first-round disposition
+//! is separate evidence. Byte accounting is a conservative estimate; see
+//! [`RecordCharge`].
 
 mod admission;
 mod completion;
