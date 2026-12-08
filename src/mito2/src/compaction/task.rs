@@ -38,7 +38,7 @@ use crate::schedule::CancellableTaskState;
 use crate::sst::file::UncommittedSsts;
 use crate::worker::WorkerListener;
 
-/// One local atomic unit. The scheduler owns request waiters and sibling units.
+/// One atomic compaction unit. The region scheduler owns request waiters and sibling units.
 pub(crate) struct CompactionTask {
     pub(crate) state: CancellableTaskState,
     pub(crate) execution: CompactionExecution,
@@ -76,7 +76,7 @@ impl CompactionTask {
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| Err(self.panic_to_error(payload.as_ref())));
-        self.complete(result, start).await;
+        self.complete(result, start, "local").await;
     }
 
     /// Acquires the unit's memory budget and merges on the compaction runtime.
@@ -168,7 +168,12 @@ impl CompactionTask {
     }
 
     /// Cleans up and reports a terminal result before task exit.
-    async fn complete(&self, result: Result<RegionEdit>, start: std::time::Instant) {
+    pub(crate) async fn complete(
+        &self,
+        result: Result<RegionEdit>,
+        start: std::time::Instant,
+        location: &'static str,
+    ) {
         if let Err(err) = &result {
             if !matches!(err, error::Error::CompactionCancelled { .. }) {
                 COMPACTION_FAILURE_COUNT.inc();
@@ -195,7 +200,7 @@ impl CompactionTask {
         // This keeps the execution slot and inputs alive through worker apply.
         if receiver.await.is_ok() && succeeded {
             crate::metrics::COMPACTION_ELAPSED_TOTAL
-                .with_label_values(&["local"])
+                .with_label_values(&[location])
                 .observe(start.elapsed().as_secs_f64());
         }
     }

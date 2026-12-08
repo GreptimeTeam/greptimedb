@@ -87,21 +87,41 @@ fn builder_rejects_invalid_rows() {
 }
 
 #[test]
-fn grid_builder_coalesces_runs_across_handouts() {
+fn float_column_skips_missing_rows_and_keeps_grid_order() {
     let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 8)).unwrap();
-    for (index, value) in [None, Some(1.0), Some(2.0), Some(3.0), None]
-        .into_iter()
-        .enumerate()
-    {
-        builder.push(index, &[value]).unwrap();
-    }
-    let dense = builder.take_buffered(metric(0)).unwrap().unwrap();
-    assert!(matches!(&dense.time, TimeAxis::Grid(range) if range.start() == 1 && range.len() == 3));
-    for (index, value) in [(5, Some(5.0)), (6, None), (7, Some(7.0))] {
-        builder.push(index, &[value]).unwrap();
-    }
-    let sparse = builder.finish(metric(0)).unwrap().unwrap();
-    assert!(sparse.time.positions().map(|(index, _)| index).eq([5, 7]));
+    builder.push_float_column(&[1], &[None]).unwrap();
+    assert!(builder.push(1, &[Some(1.0)]).is_err());
+    assert!(
+        builder
+            .push_float_column(&[4, 3], &[Some(4.0), None])
+            .is_err()
+    );
+    builder
+        .push_float_column(&[2, 4, 6], &[Some(-0.0), None, Some(6.0)])
+        .unwrap();
+    builder.push(7, &[Some(7.0)]).unwrap();
+    let series = builder.finish(metric(0)).unwrap().unwrap();
+    assert_eq!(
+        series
+            .time
+            .positions()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>(),
+        vec![2, 6, 7],
+    );
+    let values: Vec<_> = series
+        .fields
+        .get(0)
+        .unwrap()
+        .iter()
+        .map(|sample| {
+            let SampleRef::Float(value) = sample else {
+                panic!("expected a float");
+            };
+            value.to_bits()
+        })
+        .collect();
+    assert_eq!(values, [-0.0_f64, 6.0, 7.0].map(f64::to_bits));
 }
 
 #[test]

@@ -474,7 +474,13 @@ fn extrapolated_rate_of(
         // Same additions in the same order as scanning the window for resets.
         result = resets.fold(result, |result, previous_value| result + previous_value);
     }
-    let zero_point = (is_counter && result > 0.0 && first >= 0.0).then(|| first / result);
+    // With at least two gaps, a nonnegative sampled span bounds the extrapolated start gap.
+    // If the first value is at least the increase, extrapolating to zero cannot shorten that gap.
+    let zero_point = (is_counter
+        && result > 0.0
+        && first >= 0.0
+        && !(first >= result && samples_minus_one >= 2 && last_t.wrapping_sub(first_t) >= 0))
+        .then(|| first / result);
     let factor = extrapolation_factor(
         ExtrapolationSpan {
             // A float sample carries no start timestamp, so both intervals start at the first
@@ -728,7 +734,7 @@ impl std::hash::Hash for RangeFunction {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtrapolationSpan, extrapolation_factor};
+    use super::{ExtrapolationSpan, extrapolated_rate_of, extrapolation_factor};
 
     #[derive(Clone, Copy, Debug)]
     struct Window {
@@ -776,6 +782,47 @@ mod tests {
                 self.zero_point,
             )
         }
+    }
+
+    #[test]
+    fn counter_start_extrapolation_keeps_close_zero_points() {
+        let increase = |first, last, gaps| {
+            extrapolated_rate_of(
+                (0, 1_000),
+                (first, last),
+                gaps,
+                std::iter::empty(),
+                1_000,
+                2_050,
+                (true, false),
+            )
+        };
+        // A two-sample window can extrapolate more than one sampled span to its start.
+        assert_eq!(increase(1.0, 2.0, 1), Some(2.0));
+        assert_eq!(increase(1.0, 2.0, 2), Some(1.25));
+        assert_eq!(increase(0.0, 1.0, 2), Some(1.0));
+
+        let wrapped = Window {
+            sampled_from: i64::MIN,
+            average_from: i64::MIN,
+            last: i64::MAX,
+            samples_minus_one: 2,
+            eval_ts: i64::MAX,
+            range_ms: 2,
+            is_counter: true,
+            is_rate: false,
+            zero_point: Some(1.0),
+        };
+        let increased = extrapolated_rate_of(
+            (wrapped.average_from, wrapped.last),
+            (1.0, 2.0),
+            wrapped.samples_minus_one,
+            std::iter::empty(),
+            wrapped.eval_ts,
+            wrapped.range_ms,
+            (true, false),
+        );
+        assert_eq!(increased, Some(wrapped.as_float()));
     }
 
     #[test]

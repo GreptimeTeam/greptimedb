@@ -105,13 +105,17 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
             step >= 0 && (rows != 1 || step == 0),
             "invalid sample timestamp step",
         )?;
-        let mut last = first as i64;
-        for _ in 1..rows {
-            last = last
-                .checked_add(step)
-                .ok_or_else(|| super::invalid("sample timestamp overflow"))?;
-            values.push(last as u64);
-        }
+        let first_timestamp = first as i64;
+        let last_timestamp = i128::from(first_timestamp) + i128::from(step) * (rows - 1) as i128;
+        require(
+            last_timestamp <= i128::from(i64::MAX),
+            "sample timestamp overflow",
+        )?;
+        let mut last = first_timestamp;
+        values.extend((1..rows).map(|_| {
+            last = last.wrapping_add(step);
+            last as u64
+        }));
     } else if encoding == 3 {
         values.resize(rows, first);
     } else {
@@ -133,7 +137,7 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
         }
     }
     c.end()?;
-    if encoding <= 2 {
+    if encoding == 2 {
         require(
             values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
             "unordered sample timestamps",
