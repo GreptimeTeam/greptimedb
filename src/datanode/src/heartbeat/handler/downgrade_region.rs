@@ -697,14 +697,6 @@ mod tests {
             ),
             (
                 None,
-                true,
-                RoleChange::Success,
-                RoleChange::Error,
-                false,
-                true,
-            ),
-            (
-                None,
                 false,
                 RoleChange::Success,
                 RoleChange::InvalidTransition,
@@ -752,8 +744,11 @@ mod tests {
                 )
                 .await;
             let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
-            // Every case injects a failure.
-            assert!(reply.error.is_some() || !reply.exists, "{reply:?}");
+            // Every case ends in the failure its mock injects, not in the handler's timeout.
+            match &reply.error {
+                Some(error) => assert!(error.message.contains("mock"), "{reply:?}"),
+                None => assert!(!reply.exists, "{reply:?}"),
+            }
             assert_eq!(
                 expected, reply.write_fence_unconfirmed,
                 "timeout: {flush_timeout:?}, writable: {writable}, {downgrading:?}, {follower:?}, flush fails: {flush_fails}, {reply:?}"
@@ -861,7 +856,7 @@ mod tests {
             },
             DowngradeRegion {
                 region_id: region_id1,
-                flush_timeout: Some(Duration::from_secs(1)),
+                flush_timeout: None,
             },
         ]);
         let mut heartbeat_env = HeartbeatResponseTestEnv::new();

@@ -391,9 +391,9 @@ impl DowngradeLeaderRegion {
     /// Refused (the leader may still accept writes):
     /// - Retries without counting towards `optimistic_retry` until the leader region lease
     ///   deadline as it stands when this method starts; a missing deadline has passed.
-    /// - Once an attempt is refused, a later attempt that observes no reply is refused: no message
-    ///   id, no stream, or the mailbox reporting the stream closed. The operation budget check
-    ///   still comes first.
+    /// - Once an attempt is refused, a later attempt that ends in NextSequence, PusherNotFound,
+    ///   PushMessage or MailboxChannelClosed is refused too; a mailbox timeout is still retried as
+    ///   usual. The operation budget check comes first.
     ///
     /// Abort:
     /// - ExceededDeadline
