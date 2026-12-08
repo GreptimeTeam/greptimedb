@@ -52,6 +52,7 @@ Mito2 data region. Queries against a physical region pass straight through.
 
 - Entry: `MetricEngine` in `src/metric-engine/src/engine.rs`, built via `try_new(mito, config)`.
 - `MetricEngine::put_regions_batch` returns each physical group's outcome with its input indices; a failed group does not stop other groups.
+- `MetricEngine::index_snapshot` reads the physical data region. Logical regions return `Unsupported`.
 - Trait: `impl RegionEngine for MetricEngine` (name = `"metric"`).
 - Depends on `mito2`, `store-api`, and `mito-codec` (sparse primary key codec).
 
@@ -64,9 +65,11 @@ Mito2 data region. Queries against a physical region pass straight through.
 - **Physical column rules** (`engine/alter/`): ordinary metric fields stay on
   logical tables; shared physical field adds are only for the native histogram
   Struct field.
-- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names no source
-  and so takes no WAL tail, which is why `flush_region` (`engine/flush.rs`) flushes the metadata
-  region in full on a downgrade. Change the two together.
+- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names the source;
+  where the manifest is published conditionally (object store WAL with write leases), a
+  metadata-path region replays the source's tail before it is writable (see mito2), and a source WAL
+  range that cannot be read blocks that catchup. `flush_region` (`engine/flush.rs`) flushes the
+  metadata region in full on a downgrade. Change the two together.
 
 ## Testing
 

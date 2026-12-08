@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use api::v1::SemanticType;
+use async_stream::try_stream;
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::SimpleFilterEvaluator;
@@ -34,6 +35,7 @@ use common_telemetry::tracing::Instrument;
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_plan::DisplayFormatType;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
@@ -52,20 +54,24 @@ use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
-use store_api::region_engine::{PartitionRange, RegionScannerRef, ScannerProperties};
+use store_api::region_engine::{
+    PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
+};
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
     TimeSeriesRowSelector,
 };
-use table::predicate::{Predicate, build_time_range_predicate, extract_time_range_from_expr};
+use table::predicate::{
+    Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
+};
 use tokio::sync::{Semaphore, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
     RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
 };
 #[cfg(feature = "enterprise")]
@@ -77,6 +83,7 @@ use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
+use crate::read::scan_util::PartitionMetricsList;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
 use crate::read::stream::ScanBatchStream;
@@ -175,7 +182,7 @@ impl Scanner {
 
     /// Sets the target partitions for the scanner. It can controls the parallelism of the scanner.
     pub(crate) fn set_target_partitions(&mut self, target_partitions: usize) {
-        use store_api::region_engine::{PrepareRequest, RegionScanner};
+        use store_api::region_engine::PrepareRequest;
 
         let request = PrepareRequest::default().with_target_partitions(target_partitions);
         match self {
@@ -1035,8 +1042,6 @@ pub struct ScanInput {
     pub(crate) compaction_read_parallelism: usize,
     /// Compaction-only JSON2 physical rewrite targets.
     json2_rewrite_targets: Json2RewriteTargets,
-    /// Override for footer page-index loading. `None` uses the reader default.
-    page_index_policy: Option<parquet::file::metadata::PageIndexPolicy>,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
     #[cfg(feature = "enterprise")]
@@ -1078,7 +1083,6 @@ impl ScanInput {
             exact_num_rows: None,
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
-            page_index_policy: self.page_index_policy,
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
             read_cols: self.read_cols.clone(),
@@ -1128,7 +1132,6 @@ impl ScanInput {
                 exact_num_rows: None,
                 row_preserving_request: true,
                 statistics_split: None,
-                page_index_policy: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
                 mapper: Arc::new(mapper),
@@ -1270,15 +1273,15 @@ impl ScanInputBuilder {
                 _ => false,
             };
 
-            // Route time-only exprs that the legacy extractor recognizes into
-            // `time_only_exprs` so the implication walker
-            // (`implied_time_range_from_exprs`, called below) can attempt to drop
-            // them from the cache key when the partition's `FileTimeRange` is fully
-            // covered, then stringify them into the fingerprint's `time_filters`
-            // bucket. Time-only exprs that the extractor doesn't recognize stay in
-            // `filters` and never get stripped — conservatively correct.
+            // `date_bin`/`date_trunc` are recognized by the derive extractor but
+            // skipped by this one. They stay in `filters` (the fingerprint) because
+            // `implied_time_range_from_exprs` cannot use them, and putting them in
+            // `time_only_exprs` would make the walker return `None` and prevent it
+            // from stripping sibling plain time bounds. Other shapes, including
+            // `OR`, keep the previous `time_only_exprs` routing.
             if is_time_only
-                && extract_time_range_from_expr(&time_index_name, ts_col_unit, expr).is_some()
+                && extract_time_range_without_bucketing(&time_index_name, ts_col_unit, expr)
+                    .is_some()
             {
                 time_only_exprs.push(expr);
             } else {
@@ -1358,16 +1361,6 @@ impl ScanInputBuilder {
 
     pub(crate) fn with_files(mut self, files: Vec<FileHandle>) -> Self {
         self.input.files = files;
-        self
-    }
-
-    /// Selects footer page-index loading for maintenance readers.
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn with_page_index_policy(
-        mut self,
-        policy: parquet::file::metadata::PageIndexPolicy,
-    ) -> Self {
-        self.input.page_index_policy = Some(policy);
         self
     }
 
@@ -1744,10 +1737,6 @@ impl ScanInput {
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
         let reader = reader.batch_size(self.batch_size);
-        let reader = match self.page_index_policy {
-            Some(policy) => reader.page_index_policy(policy),
-            None => reader,
-        };
         let reader = if !self.compaction && may_build_selective_row_selection {
             reader.deferred_optional_page_index()
         } else {
@@ -1819,9 +1808,16 @@ impl ScanInput {
         let sources = sources
             .into_iter()
             .map(|source| {
-                let (sender, receiver) = mpsc::channel(channel_size);
-                self.spawn_flat_scan_task(source, semaphore.clone(), sender);
-                let stream = Box::pin(ReceiverStream::new(receiver));
+                let (sender, mut receiver) = mpsc::channel(channel_size);
+                let task = self.spawn_flat_scan_task(source, semaphore.clone(), sender);
+                // The channel also closes when the task panics, so check how the
+                // task ended before reporting the end of the source.
+                let stream = try_stream! {
+                    while let Some(batch) = receiver.recv().await {
+                        yield batch?;
+                    }
+                    task.await.context(JoinSnafu)?;
+                };
                 Box::pin(stream) as _
             })
             .collect();
@@ -1838,7 +1834,7 @@ impl ScanInput {
         mut input: BoxedRecordBatchStream,
         semaphore: Arc<Semaphore>,
         sender: mpsc::Sender<Result<RecordBatch>>,
-    ) {
+    ) -> JoinHandle<()> {
         let region_id = self.region_metadata().region_id;
         let span = tracing::info_span!(
             "ScanInput::parallel_scan_task",
@@ -1884,7 +1880,7 @@ impl ScanInput {
                 }
             }
             .instrument(span),
-        );
+        )
     }
 
     /// Whether this read path preserves the ordinary row visibility semantics.
@@ -2329,8 +2325,42 @@ impl StreamContext {
             .collect()
     }
 
+    /// Formats a region scanner for an EXPLAIN plan.
+    pub(crate) fn format_scan(
+        &self,
+        scanner: &dyn RegionScanner,
+        metrics: &PartitionMetricsList,
+        mode: Option<&str>,
+        format: DisplayFormatType,
+        f: &mut fmt::Formatter,
+    ) -> fmt::Result {
+        let name = scanner.name();
+        let region = self.input.mapper.metadata().region_id;
+        match format {
+            DisplayFormatType::TreeRender => {
+                let partitions = scanner.properties().num_partitions();
+                write!(f, "{name}\nregion={region}\npartitions={partitions}")?;
+                if let Some(mode) = mode {
+                    write!(f, "\nmode={mode}")?;
+                }
+            }
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                let verbose = matches!(format, DisplayFormatType::Verbose);
+                write!(f, "{name}: region={region}, ")?;
+                self.format_for_explain(verbose, f)?;
+                if let Some(mode) = mode {
+                    write!(f, r#", "mode":"{mode}""#)?;
+                }
+                if verbose {
+                    metrics.format_verbose_metrics(f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Format the context for explain.
-    pub(crate) fn format_for_explain(&self, verbose: bool, f: &mut fmt::Formatter) -> fmt::Result {
+    fn format_for_explain(&self, verbose: bool, f: &mut fmt::Formatter) -> fmt::Result {
         let (mut num_mem_ranges, mut num_file_ranges, mut num_other_ranges) = (0, 0, 0);
         for range_meta in &self.ranges {
             for idx in &range_meta.row_group_indices {
@@ -3143,6 +3173,37 @@ mod tests {
         assert_eq!(
             input.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_scan_fingerprint_keeps_date_trunc_and_plain_bound_separate() {
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let date_trunc =
+            datafusion::functions::datetime::date_trunc().call(vec![lit("day"), col("ts")]);
+        let input = new_scan_input(
+            metadata,
+            vec![
+                date_trunc.gt_eq(ts_lit(1000)),
+                col("ts").gt_eq(ts_lit(2000)),
+                col("k0").eq(lit("foo")),
+            ],
+        )
+        .await
+        .build();
+
+        let fingerprint = input.scan_fingerprint().unwrap();
+        // The implication walker cannot use `date_trunc`, so it stays in the
+        // fingerprint and must not disable stripping of the sibling plain bound.
+        assert!(
+            fingerprint
+                .filters()
+                .iter()
+                .any(|filter| filter.contains("date_trunc"))
+        );
+        assert_eq!(
+            vec![col("ts").gt_eq(ts_lit(2000)).to_string()],
+            fingerprint.time_filters().to_vec()
         );
     }
 
@@ -3989,6 +4050,48 @@ mod tests {
             )
             .build();
         assert!(exact_sequence_range(&request, &version).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_parallel_flat_source_reports_panic_instead_of_end() {
+        use datatypes::arrow::array::Int64Array;
+
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+        let env = SchedulerEnv::new().await;
+        let input = ScanInput::builder(env.access_layer.clone(), mapper).build();
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "v",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+        let complete = futures::stream::iter([Ok(batch.clone())]).boxed();
+        let panicking = futures::stream::iter([Ok(batch)])
+            .chain(futures::stream::once(async { panic!("source panicked") }))
+            .boxed();
+
+        let streams = input
+            .create_parallel_flat_sources(vec![complete, panicking], Arc::new(Semaphore::new(2)), 1)
+            .unwrap();
+        let mut results = Vec::new();
+        for stream in streams {
+            let items: Vec<_> = stream.collect().await;
+            results.push(items);
+        }
+
+        assert_eq!(1, results[0].len());
+        assert!(results[0][0].is_ok());
+        // A truncated source must never look like a complete one.
+        assert_eq!(2, results[1].len());
+        assert!(results[1][0].is_ok());
+        assert!(
+            matches!(results[1][1], Err(crate::error::Error::Join { .. })),
+            "{:?}",
+            results[1][1]
+        );
     }
 
     #[tokio::test]

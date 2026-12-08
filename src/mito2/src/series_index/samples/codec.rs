@@ -105,13 +105,17 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
             step >= 0 && (rows != 1 || step == 0),
             "invalid sample timestamp step",
         )?;
-        let mut last = first as i64;
-        for _ in 1..rows {
-            last = last
-                .checked_add(step)
-                .ok_or_else(|| super::invalid("sample timestamp overflow"))?;
-            values.push(last as u64);
-        }
+        let first_timestamp = first as i64;
+        let last_timestamp = i128::from(first_timestamp) + i128::from(step) * (rows - 1) as i128;
+        require(
+            last_timestamp <= i128::from(i64::MAX),
+            "sample timestamp overflow",
+        )?;
+        let mut last = first_timestamp;
+        values.extend((1..rows).map(|_| {
+            last = last.wrapping_add(step);
+            last as u64
+        }));
     } else if encoding == 3 {
         values.resize(rows, first);
     } else {
@@ -133,13 +137,42 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
         }
     }
     c.end()?;
-    if encoding <= 2 {
+    if encoding == 2 {
         require(
             values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
             "unordered sample timestamps",
         )?;
     }
     Ok(values)
+}
+
+/// Appends a null-free block as eight consecutive byte planes in little-endian order.
+pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
+    out.reserve(values.len() * 8);
+    for byte in 0..8 {
+        out.extend(
+            values
+                .iter()
+                .flatten()
+                .map(|value| value.to_le_bytes()[byte]),
+        );
+    }
+}
+
+/// Reconstructs the selected Float64 values from the byte planes.
+pub(crate) fn decode_shuffled_float(
+    bytes: &[u8],
+    rows: usize,
+    selected: impl Iterator<Item = usize>,
+) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
+        "invalid shuffled samples float body",
+    )?;
+    let planes: [&[u8]; 8] = std::array::from_fn(|byte| &bytes[byte * rows..(byte + 1) * rows]);
+    Ok(selected
+        .map(|row| f64::from_le_bytes(std::array::from_fn(|byte| planes[byte][row])))
+        .collect())
 }
 
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {
@@ -229,6 +262,29 @@ pub(super) fn decode_xor(bytes: &[u8], rows: usize, nulls: usize) -> Result<Vec<
     c.end()?;
     Ok(out)
 }
+/// Decodes the existing XOR body for a value block with no nulls.
+pub(super) fn decode_nonnull_float(bytes: &[u8], rows: usize) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid samples value count",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    require(cursor.u8()? == 0, "invalid null-free sample validity")?;
+    let mut value = cursor.u64()?;
+    require(
+        rows - 1 <= cursor.remaining(),
+        "sample float count exceeds bytes",
+    )?;
+    let mut values = Vec::with_capacity(rows);
+    values.push(f64::from_bits(value));
+    for _ in 1..rows {
+        value ^= cursor.varint()?;
+        values.push(f64::from_bits(value));
+    }
+    cursor.end()?;
+    Ok(values)
+}
+
 #[cfg(test)]
 pub(super) fn encode_operations(values: &[u8]) -> (u16, Vec<u8>) {
     let mut out = Vec::new();

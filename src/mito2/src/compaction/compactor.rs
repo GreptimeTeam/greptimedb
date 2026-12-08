@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod remote_publication;
+
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -26,8 +28,9 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use object_store::manager::ObjectStoreManagerRef;
 use partition::expr::PartitionExpr;
+pub(crate) use remote_publication::RemotePublication;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
@@ -56,7 +59,7 @@ use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
 use crate::sst::file::{
-    self, FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+    FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
 };
 use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
 use crate::sst::file_purger::LocalFilePurger;
@@ -125,6 +128,8 @@ pub struct CompactionRegion {
     pub(crate) current_version: CompactionVersion,
     pub(crate) file_purger: Option<Arc<LocalFilePurger>>,
     pub(crate) ttl: Option<TimeToLive>,
+    /// Datanode-side publication permit for an independently submitted remote unit.
+    pub(crate) remote_publication: Option<RemotePublication>,
 
     /// Controls the parallelism of this compaction task. Default is 1.
     ///
@@ -193,10 +198,19 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
 #[cfg(test)]
 pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
     let env = crate::test_util::scheduler_util::SchedulerEnv::new().await;
-    let metadata = crate::test_util::memtable_util::metadata_for_test();
+    test_compaction_region_in(&env).await
+}
+
+/// Keeps the manifest's backing store alive for tests that also publish an edit.
+#[cfg(test)]
+pub(crate) async fn test_compaction_region_in(
+    env: &crate::test_util::scheduler_util::SchedulerEnv,
+) -> CompactionRegion {
+    let mut metadata = crate::test_util::memtable_util::metadata_for_test();
+    Arc::make_mut(&mut metadata).region_id = RegionId::new(1, 1);
     let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
     CompactionRegion {
-        region_id: RegionId::new(1, 1),
+        region_id: metadata.region_id,
         region_options: RegionOptions::default(),
         engine_config: Arc::new(MitoConfig::default()),
         region_metadata: metadata.clone(),
@@ -212,6 +226,7 @@ pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
         },
         file_purger: None,
         ttl: None,
+        remote_publication: None,
         max_parallelism: 1,
         plugins: Plugins::new(),
     }
@@ -391,6 +406,7 @@ impl CompactionRegionOpener {
             current_version,
             file_purger: Some(file_purger),
             ttl: Some(ttl),
+            remote_publication: None,
             max_parallelism: req.max_parallelism,
             plugins: req.plugins.clone(),
         })
@@ -422,13 +438,15 @@ impl CompactionRegion {
         }
     }
 
-    /// Fires [`RegionHook::on_sst_files_written`] for the freshly-merged SST
-    /// files in `merge_output`. Shared by both compaction paths, it must run
-    /// before this unit's [`Compactor::update_manifest`] so its committed edit
-    /// can be associated with the SST metadata reported here.
+    /// Reports newly written SSTs before publication. For an independently submitted
+    /// remote unit, [`Compactor::update_manifest`] does this after validating and
+    /// claiming the result, rather than trusting this preliminary callback.
     pub async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
+        if self.remote_publication.is_some() {
+            return;
+        }
         invoke_sst_hook(
-            &self.plugins,
+            self.plugins.get(),
             self.region_id,
             &self.region_metadata,
             merge_output,
@@ -438,12 +456,12 @@ impl CompactionRegion {
 }
 
 async fn invoke_sst_hook(
-    plugins: &Plugins,
+    hook: Option<RegionHookRef>,
     region_id: RegionId,
     metadata: &RegionMetadataRef,
     merge_output: &MergeOutput,
 ) {
-    let Some(hook) = plugins.get::<RegionHookRef>() else {
+    let Some(hook) = hook else {
         return;
     };
 
@@ -533,7 +551,7 @@ impl CompactionContext {
     /// Reports this unit's output metadata before publishing its manifest edit.
     pub(crate) async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
         invoke_sst_hook(
-            &self.plugins,
+            self.plugins.get(),
             self.region_id,
             &self.region_metadata,
             merge_output,
@@ -546,19 +564,7 @@ impl CompactionContext {
         &self,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let edit = RegionEdit {
-            files_to_add: merge_output.files_to_add,
-            files_to_remove: merge_output.files_to_remove,
-            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-            compaction_time_window: merge_output
-                .compaction_time_window
-                .map(|seconds| Duration::from_secs(seconds as u64)),
-            flushed_entry_id: None,
-            flushed_sequence: None,
-            committed_sequence: None,
-            ..Default::default()
-        };
-
+        let edit = merge_output.into_region_edit();
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let manifest_version = self
             .manifest_ctx
@@ -628,6 +634,18 @@ pub struct MergeOutput {
 }
 
 impl MergeOutput {
+    fn into_region_edit(self) -> RegionEdit {
+        RegionEdit {
+            files_to_add: self.files_to_add,
+            files_to_remove: self.files_to_remove,
+            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+            compaction_time_window: self
+                .compaction_time_window
+                .map(|seconds| Duration::from_secs(seconds as u64)),
+            ..Default::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files_to_add.is_empty() && self.files_to_remove.is_empty()
     }
@@ -755,21 +773,6 @@ fn reusable_index_inputs(
         .flat_map(|output| output.inputs.iter())
 }
 
-fn validate_region_compaction_output(region_id: RegionId, output: &CompactionOutput) -> Result<()> {
-    ensure!(
-        output.output_level < file::LEVEL_SHARED
-            && output
-                .inputs
-                .iter()
-                .all(|file| file.level() < file::LEVEL_SHARED),
-        error::InvalidRequestSnafu {
-            region_id,
-            reason: "Region compaction cannot consume or produce shared SSTs",
-        }
-    );
-    Ok(())
-}
-
 #[async_trait::async_trait]
 impl SstMerger for DefaultSstMerger {
     async fn merge_single_output(
@@ -810,7 +813,6 @@ impl DefaultSstMerger {
         cancellation: CancellationToken,
     ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
         let region_id = context.region_id;
-        validate_region_compaction_output(region_id, &output)?;
         let index_options = context.version_options.index_options.clone();
         let append_mode = context.version_options.append_mode;
         let merge_mode = context.version_options.merge_mode();
@@ -925,7 +927,6 @@ impl DefaultSstMerger {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
                 },
             )
             .await?;
@@ -1106,19 +1107,6 @@ where
         compaction_region: &CompactionRegion,
         mut picker_output: PickerOutput,
     ) -> Result<MergeOutput> {
-        for output in &picker_output.outputs {
-            validate_region_compaction_output(compaction_region.region_id, output)?;
-        }
-        ensure!(
-            picker_output
-                .expired_ssts
-                .iter()
-                .all(|file| file.level() < file::LEVEL_SHARED),
-            error::InvalidRequestSnafu {
-                region_id: compaction_region.region_id,
-                reason: "Region compaction cannot expire shared SSTs",
-            }
-        );
         let internal_parallelism = compaction_region.max_parallelism.max(1);
         let compaction_time_window = picker_output.time_window_size;
         let region_id = compaction_region.region_id;
@@ -1260,6 +1248,9 @@ where
         compaction_region: &CompactionRegion,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
+        if let Some(publication) = &compaction_region.remote_publication {
+            return publication.publish(compaction_region, merge_output).await;
+        }
         CompactionContext::try_from(compaction_region)?
             .update_manifest(merge_output)
             .await
@@ -1951,6 +1942,7 @@ mod tests {
             current_version: version.into(),
             file_purger: None,
             ttl: None,
+            remote_publication: None,
             max_parallelism: 2,
             plugins: common_base::Plugins::new(),
         };

@@ -34,6 +34,7 @@ use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
+use tokio::time::Instant;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
@@ -119,26 +120,11 @@ where
 
 /// Type to store SST level.
 pub type Level = u8;
-/// Shared inputs owned by table compaction, not a deeper region-compaction level.
-/// This sentinel is persisted; L0=0 and L1=1 retain their original meanings, and
-/// taking the maximum value keeps every future ordinary level below it.
-pub const LEVEL_SHARED: Level = Level::MAX;
-/// Storage slot that holds shared references inside the fixed level array.
-pub(crate) const SHARED_LEVEL_SLOT: usize = 2;
-/// Number of level storage slots: L0, L1 and the shared slot.
-pub(crate) const LEVEL_SLOT_COUNT: usize = SHARED_LEVEL_SLOT + 1;
-
-/// Maps a persisted level to its storage slot, if the level is representable.
-pub(crate) const fn level_slot(level: Level) -> Option<usize> {
-    match level {
-        0 | 1 => Some(level as usize),
-        LEVEL_SHARED => Some(SHARED_LEVEL_SLOT),
-        _ => None,
-    }
-}
+/// Maximum level of SSTs.
+pub const MAX_LEVEL: Level = 2;
 
 pub(crate) const fn is_supported_level(level: Level) -> bool {
-    level <= 1 || (cfg!(feature = "enterprise") && level == LEVEL_SHARED)
+    level < MAX_LEVEL
 }
 
 fn deserialize_level<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Level, D::Error> {
@@ -293,12 +279,33 @@ pub struct WindowSequence {
 impl WindowSequence {
     /// Every fixed window touched by the inclusive SST bounds, including pre-epoch timestamps.
     pub(crate) fn starts(range: FileTimeRange, width: i64) -> impl Iterator<Item = i64> {
+        Self::starts_rotated(range, width, None)
+    }
+
+    /// Visits the windows after the cursor first, then wraps to the start of the range.
+    pub(crate) fn starts_rotated(
+        range: FileTimeRange,
+        width: i64,
+        after: Option<i64>,
+    ) -> impl Iterator<Item = i64> {
         let first = range.0.split().0.div_euclid(width);
         let last = range.1.split().0.div_euclid(width);
-        (first..=last).filter_map(move |n| {
-            n.checked_mul(width)
-                .filter(|s| s.checked_add(width).is_some())
-        })
+        let after = after.map(|start| start.div_euclid(width));
+        let (suffix, prefix) = match after {
+            Some(cursor) => (
+                cursor.checked_add(1).map(|next| first.max(next)..=last),
+                Some(first..=last.min(cursor)),
+            ),
+            None => (Some(first..=last), None),
+        };
+        suffix
+            .into_iter()
+            .flatten()
+            .chain(prefix.into_iter().flatten())
+            .filter_map(move |n| {
+                n.checked_mul(width)
+                    .filter(|s| s.checked_add(width).is_some())
+            })
     }
 
     pub(crate) fn intersects(&self, range: FileTimeRange) -> bool {
@@ -964,6 +971,16 @@ impl FileHandle {
         }
     }
 
+    /// Advances the metadata used for final purge without changing this view.
+    ///
+    /// A removed file can be recorded with index metadata newer than this handle's
+    /// view, for example when an async index build republished it after a compaction
+    /// pick. Final purge must include that index generation; older metadata never
+    /// replaces newer metadata.
+    pub(crate) fn advance_cleanup_metadata(&self, meta: &FileMeta) {
+        self.inner.lifetime.advance(meta);
+    }
+
     /// Returns the region id of the file.
     pub fn region_id(&self) -> RegionId {
         self.inner.meta.region_id
@@ -1010,6 +1027,11 @@ impl FileHandle {
 
     pub fn compacting(&self) -> bool {
         self.inner.compacting.load(Ordering::Relaxed)
+    }
+
+    /// Returns when this logical reference to a sample SST became visible.
+    pub(crate) fn samples_opened_at(&self) -> Option<Instant> {
+        self.inner.lifetime.samples_opened_at
     }
 
     pub fn set_compacting(&self, compacting: bool) {
@@ -1192,6 +1214,8 @@ impl FileHandleInner {
         // Normalize expressions while metadata is still exclusively owned.
         let meta = Self::register_metadata(meta, file_ref_manager.as_deref());
         let lifetime = Arc::new(SstLifetime {
+            samples_opened_at: matches!(meta.format, FileFormat::NarthexSamples(_))
+                .then(Instant::now),
             meta: Mutex::new(meta.clone()),
             deleted: AtomicBool::new(false),
             file_purger,
@@ -1242,12 +1266,24 @@ impl FileHandleInner {
 /// Physical deletion must wait for readers of every index metadata version.
 /// Independent logical references (for example, copied regions) do not share this guard.
 struct SstLifetime {
+    /// Runtime age of this reference, preserved across index metadata updates.
+    samples_opened_at: Option<Instant>,
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.
     meta: Mutex<FileMetaRef>,
     deleted: AtomicBool,
     file_purger: FilePurgerRef,
     /// Tracks each metadata view's readers independently for object-store index GC.
     file_ref_manager: Option<FileReferenceManagerRef>,
+}
+
+impl SstLifetime {
+    /// Keeps the metadata used for final purge at least as new as `meta`.
+    fn advance(&self, meta: &FileMeta) {
+        let mut current = self.meta.lock().unwrap();
+        if meta.index_version >= current.index_version {
+            *current = meta.clone().into();
+        }
+    }
 }
 
 impl Drop for SstLifetime {

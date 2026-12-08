@@ -194,6 +194,8 @@ const FLOAT64_TYPE: &str = "float64";
 const NATIVE_HISTOGRAM_TYPE: &str = "native_histogram";
 /// Sample column encoding ID of a nullable Float64 field.
 const FLOAT64_ENCODING: u16 = 5;
+/// Sample column encoding ID for Float64 bits stored in eight byte planes.
+const SHUFFLED_FLOAT64_ENCODING: u16 = 9;
 impl ValueColumn {
     fn new(column: &store_api::metadata::ColumnMetadata) -> Result<Self> {
         let data_type = &column.column_schema.data_type;
@@ -218,7 +220,7 @@ impl ValueColumn {
         self.data_type == NATIVE_HISTOGRAM_TYPE
     }
 
-    /// The only column encoding a chunk of this field may carry.
+    /// The default column encoding for this field type.
     fn encoding(&self) -> Result<u16> {
         match self.data_type.as_str() {
             FLOAT64_TYPE => Ok(FLOAT64_ENCODING),

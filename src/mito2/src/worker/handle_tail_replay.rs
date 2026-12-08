@@ -28,7 +28,7 @@ use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
 };
 use crate::region::{
-    MitoRegionRef, RegionLeaderState, RegionRoleState, TailPublication, TailsEditor,
+    MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState, TailPublication, TailsEditor,
 };
 use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
@@ -53,7 +53,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let state = CancellableTaskState::new();
         self.tail_replays
             .insert(region_id, (region.clone(), state.clone()));
-        let task = TailReplayTask {
+        let task = self.tail_replay_task(region, state);
+        common_runtime::spawn_global(task.run());
+    }
+
+    /// Returns a replay of the WAL tails of `region` on this node that `state` cancels.
+    pub(crate) fn tail_replay_task(
+        &self,
+        region: MitoRegionRef,
+        state: CancellableTaskState,
+    ) -> TailReplayTask<S> {
+        TailReplayTask {
             sst_writer: self.tail_replay_limits.new_sst_writer(
                 &region,
                 self.config.clone(),
@@ -66,8 +76,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             request_sender: self.sender.clone(),
             limits: self.tail_replay_limits.clone(),
             state,
-        };
-        common_runtime::spawn_global(task.run());
+        }
     }
 
     /// Cancels the tail replay of the region. The replay still reports its end.
@@ -233,14 +242,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             info!("Region {region_id} no longer records the published tails, skipping their edit");
             return;
         }
-        // A truncate uses the last entry id, which must not be below the flushed entry id.
-        if let Some(flushed_entry_id) = edit.flushed_entry_id
-            && flushed_entry_id > region.version_control.current().last_entry_id
-        {
-            region.version_control.set_entry_id(flushed_entry_id);
-        }
+        raise_last_entry_id(region, &edit);
         let file_metas = edit.files_to_add.clone();
-        region.apply_published_edit(edit, &[]).await;
+        self.apply_published_edit(region, edit, &[]).await;
         if self.config.index.build_mode == IndexBuildMode::Async && !file_metas.is_empty() {
             self.handle_rebuild_index(
                 BuildIndexRequest {
@@ -270,6 +274,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.tail_replays.remove(&region_id);
         self.listener.on_tail_replay_ended(region_id);
         self.maybe_replay_tails(region_id);
+    }
+}
+
+/// Raises the last entry id of `region` to the flushed entry id of `edit`, which adds rows replayed
+/// from the WAL, before the edit applies: a truncate uses the last entry id, which must not be
+/// below the flushed entry id.
+pub(crate) fn raise_last_entry_id(region: &MitoRegion, edit: &RegionEdit) {
+    if let Some(flushed_entry_id) = edit.flushed_entry_id
+        && flushed_entry_id > region.version_control.current().last_entry_id
+    {
+        region.version_control.set_entry_id(flushed_entry_id);
     }
 }
 
