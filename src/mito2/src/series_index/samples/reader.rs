@@ -1043,8 +1043,6 @@ fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSer
             .is_some_and(|id| *id <= last)
     })
 }
-/// Lists the physical positions that overlap this request. The decoded page size bounds
-/// the output, so selection can use one stream-local buffer without a heap allocation.
 
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
