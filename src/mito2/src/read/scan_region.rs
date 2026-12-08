@@ -96,7 +96,7 @@ use crate::read::stream::ScanBatchStream;
 use crate::read::unordered_scan::UnorderedScan;
 use crate::read::{BoxedRecordBatchStream, RecordBatch};
 use crate::region::options::MergeMode;
-use crate::region::version::VersionRef;
+use crate::region::version::{Version, VersionRef};
 use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierBuilder, BloomFilterIndexApplierRef,
@@ -613,13 +613,12 @@ impl ScanRegion {
     ///
     /// `None` states the whole value domain, which is what an unpartitioned region or a
     /// whole-domain file states.
-    fn held_piece_layout(&self) -> BTreeMap<u64, Vec<PieceDomain>> {
-        let own = self.region_id().as_u64();
-        let own_domain = self.region_piece_domain();
+    fn held_piece_layout(version: &Version) -> BTreeMap<u64, Vec<PieceDomain>> {
+        let own = version.metadata.region_id.as_u64();
+        let own_domain = Self::region_piece_domain(version);
         let mut held: BTreeMap<u64, Vec<PieceDomain>> = BTreeMap::new();
         held.entry(own).or_default().push(own_domain.clone());
-        for file in self
-            .version
+        for file in version
             .ssts
             .levels()
             .iter()
@@ -639,10 +638,10 @@ impl ScanRegion {
     }
 
     /// The value domain this region routes and writes its own rows in, as its metadata states it.
-    fn region_piece_domain(&self) -> PieceDomain {
+    fn region_piece_domain(version: &Version) -> PieceDomain {
         // A metadata expression this build cannot read back is not a domain to compare with: the
         // read fails when the layout is stated rather than reading under a domain nobody proved.
-        crate::region::parse_partition_expr(self.version.metadata.partition_expr.as_deref())
+        crate::region::parse_partition_expr(version.metadata.partition_expr.as_deref())
             .ok()
             .flatten()
     }
@@ -654,9 +653,9 @@ impl ScanRegion {
     /// not how far a read of it has come, so every entry states 0. A domain a creator holds no
     /// row in any more is no part of the layout: this states where the data is, not what a
     /// previous shape left behind.
-    fn discovered_piece_layout(&self) -> CreatorCursorShards {
+    fn discovered_piece_layout(version: &Version) -> CreatorCursorShards {
         Arc::new(
-            self.held_piece_layout()
+            Self::held_piece_layout(version)
                 .into_iter()
                 .map(|(creator, domains)| {
                     let shards = piece_domain_identities(&domains)
@@ -692,61 +691,73 @@ impl ScanRegion {
     /// the refusal names the layout this region holds, which is what the caller corrects the next
     /// round with. That includes a creator whose pieces are all read out: it is still a piece the
     /// caller states, and its absence from the data held is as much a disagreement as any other.
-    fn validate_piece_layout(&self) -> Result<()> {
-        if !self.request.read_row_sequence {
+    fn validate_piece_layout(request: &ScanRequest, version: &Version) -> Result<()> {
+        if !request.read_row_sequence {
             return Ok(());
         }
-        let Some(stated) = self.request.creator_cursor_shards.as_ref() else {
+        let Some(stated) = request.creator_cursor_shards.as_ref() else {
             // No dispatch at all: `exact_creator_cursor_shards` refuses it, and there is no
             // stated layout to disagree with.
             return Ok(());
         };
-        let held = self.held_piece_layout();
+        let held = Self::held_piece_layout(version);
         let mut creators: BTreeSet<u64> = held.keys().copied().collect();
         creators.extend(stated.keys().copied());
 
         for creator in creators {
             let actual = held.get(&creator).map(Vec::as_slice).unwrap_or_default();
             let Some(shards) = stated.get(&creator) else {
-                return self.refuse_layout(format!(
-                    "it reads rows of region {creator}, but the request states no piece of \
+                return Self::refuse_layout(
+                    version,
+                    format!(
+                        "it reads rows of region {creator}, but the request states no piece of \
                          that region: a piece read that omits a creator it holds cannot tell \
                          which rows of it the caller already consumed"
-                ));
+                    ),
+                );
             };
             if shards.is_empty() {
-                return self.refuse_layout(format!(
-                    "it reads rows of region {creator}, but the request states no piece of it \
-                     (an empty creator group): a piece read that names no piece of a region it \
-                     holds cannot tell which rows of it the caller already consumed"
-                ));
+                return Self::refuse_layout(
+                    version,
+                    format!(
+                        "it reads rows of region {creator}, but the request states no piece of it \
+                         (an empty creator group): a piece read that names no piece of a region it \
+                         holds cannot tell which rows of it the caller already consumed"
+                    ),
+                );
             }
             if actual.is_empty() {
-                return self.refuse_layout(format!(
-                    "the request states a piece of region {creator}, which this region reads no \
-                     row of: a piece of a creator whose data is not here has nothing to read"
-                ));
+                return Self::refuse_layout(
+                    version,
+                    format!(
+                        "the request states a piece of region {creator}, which this region reads no \
+                         row of: a piece of a creator whose data is not here has nothing to read"
+                    ),
+                );
             }
             let stated_domains = piece_domain_set(shards)?;
             if piece_domain_sets_equal(&stated_domains, actual) {
                 continue;
             }
-            return self.refuse_layout(format!(
-                "the request states {} for region {creator}, but this region reads {}: the two \
-                 must be the same value domains before a row is read",
-                describe_piece_domains(&stated_domains),
-                describe_piece_domains(actual)
-            ));
+            return Self::refuse_layout(
+                version,
+                format!(
+                    "the request states {} for region {creator}, but this region reads {}: the two \
+                     must be the same value domains before a row is read",
+                    describe_piece_domains(&stated_domains),
+                    describe_piece_domains(actual)
+                ),
+            );
         }
         Ok(())
     }
 
     /// Fails the round with the layout this region holds.
-    fn refuse_layout(&self, reason: String) -> Result<()> {
+    fn refuse_layout(version: &Version, reason: String) -> Result<()> {
         PieceLayoutMismatchSnafu {
-            region_id: self.region_id(),
+            region_id: version.metadata.region_id,
             reason,
-            discovered: self.discovered_piece_layout(),
+            discovered: Self::discovered_piece_layout(version),
         }
         .fail()
     }
@@ -766,7 +777,6 @@ impl ScanRegion {
             }
             .fail();
         }
-        self.validate_piece_layout()?;
         // Only SeqScan consumes a split. Other scanners can still use a
         // full count when every source is covered.
         let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
@@ -2988,6 +2998,11 @@ pub(crate) fn exact_sequence_range(
     request: &ScanRequest,
     version: &crate::region::version::Version,
 ) -> Result<(Vec<FileHandle>, Option<SequenceRange>)> {
+    // The dispatch names the layout the caller expects to read, so it is checked against the
+    // same snapshot the files are selected from before any file capability is: the refusal
+    // states the layout this region actually holds, which is what repairs a dispatch, while a
+    // per-file proof failure cannot.
+    ScanRegion::validate_piece_layout(request, version)?;
     if request.skip_sst_files {
         return Ok((Vec::new(), None));
     }

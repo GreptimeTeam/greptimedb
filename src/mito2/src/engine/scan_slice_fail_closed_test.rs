@@ -544,6 +544,34 @@ async fn test_piece_scan_refuses_an_adopted_file_without_original_numbers() {
     create_target(&engine, target).await;
     adopt_file(&engine, target, source_file).await;
 
+    // A dispatch that names no piece at all is refused for the layout it does not state,
+    // before file selection: the refusal reports every domain this holder reads, which is
+    // what repairs the next dispatch, while a file-proof error names no piece to repair.
+    let empty_dispatch = ScanRequest {
+        creator_cursor_shards: Some(Arc::new(BTreeMap::new())),
+        ..piece_scan(
+            source,
+            vec![CursorShard::whole_domain(0).with_until(2)],
+            0,
+            2,
+        )
+    };
+    let err = scan_open_error(&engine, target, empty_dispatch).await;
+    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+        panic!(
+            "an empty dispatch must be refused for the layout it does not describe, not for a \
+             file that cannot prove its numbers: {err}"
+        );
+    };
+    assert_eq!(
+        BTreeMap::from([
+            (target.as_u64(), vec![CursorShard::whole_domain(0)]),
+            (source.as_u64(), vec![CursorShard::whole_domain(0)]),
+        ]),
+        *discovered,
+        "the refusal states the holder's own whole domain and the adopted creator's"
+    );
+
     // The creator consumed nothing at or below 0, and its delta owes nothing above 2.
     let err = scan_error(
         &engine,
