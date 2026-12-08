@@ -363,11 +363,16 @@ impl FormatReader for NarthexSeriesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
+            let mut duplicates = 0;
             while let Some(samples) = stream.try_next().await? {
                 let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
+                if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key).is_ok()) {
+                    duplicates += 1;
+                    continue;
+                }
                 if let Some(filter) = &mut key_filter
                     && !filter.matches(key.bytes()).context(DecodeSnafu)?
                 {
@@ -380,6 +385,11 @@ impl FormatReader for NarthexSeriesReader {
                 }
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
+            if duplicates != 0 {
+                crate::metrics::COLUMNAR_READ_COUNT
+                    .with_label_values(&["prepare_fallback_duplicate_keys"])
+                    .inc_by(duplicates);
+            }
         }))
     }
 }
