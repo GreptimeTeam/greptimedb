@@ -22,13 +22,14 @@ use store_api::storage::{CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
     create_region, legacy_scan, scan_error, scan_open_error, scan_row_sequences, shard,
-    shard_cursor, shard_identity, shard_scan, with_own_shard,
+    shard_cursor, shard_identity, shard_scan, with_own_shard, withdraw_row_sequence_proof,
 };
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::sst::file::RowSequenceProvenance;
 use crate::test_util;
 use crate::test_util::{CreateRequestBuilder, TestEnv};
 
@@ -42,6 +43,18 @@ async fn build_source_file(
     engine: &MitoEngine,
     source: RegionId,
     num_rows: usize,
+) -> crate::sst::file::FileMeta {
+    build_source_file_at(engine, source, "1", 0, num_rows).await
+}
+
+/// [`build_source_file`] with the series and the time window of the rows chosen by the caller: the
+/// rows are timestamped at one-second steps from `start` up to `end`.
+async fn build_source_file_at(
+    engine: &MitoEngine,
+    source: RegionId,
+    key: &str,
+    start: usize,
+    end: usize,
 ) -> crate::sst::file::FileMeta {
     let request = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
@@ -57,7 +70,7 @@ async fn build_source_file(
         source,
         Rows {
             schema,
-            rows: test_util::build_rows_for_key("1", 0, num_rows, 0),
+            rows: test_util::build_rows_for_key(key, start, end, 0),
         },
     )
     .await;
@@ -147,20 +160,38 @@ fn only_file(engine: &MitoEngine, region: RegionId) -> crate::sst::file::FileMet
 
 /// Adopts `source_file` into `target` the way a repartition publishes it: the bytes stay
 /// source-owned and the holder re-marks the handle at its own admission barrier.
-///
-/// The edit takes the copy-reference lane the production copy path uses: it keeps whatever proof
-/// the source's flush stated, while an external edit would drop it.
 async fn adopt_file(
     engine: &MitoEngine,
     target: RegionId,
     source_file: crate::sst::file::FileMeta,
 ) {
-    let provenance = source_file.row_sequence_provenance;
+    adopt_files(engine, target, vec![source_file]).await;
+}
+
+/// [`adopt_file`] for the files one repartition publishes together, which is how one partition of
+/// the holder ends up reading files of more than one creator.
+///
+/// The edit takes the copy-reference lane the production copy path uses: it keeps whatever proof
+/// the sources' flushes stated, while an external edit would drop it.
+async fn adopt_files(
+    engine: &MitoEngine,
+    target: RegionId,
+    source_files: Vec<crate::sst::file::FileMeta>,
+) {
+    let provenances = source_files
+        .iter()
+        .map(|file| {
+            (
+                crate::sst::file::RegionFileId::new(file.region_id, file.file_id),
+                file.row_sequence_provenance,
+            )
+        })
+        .collect::<Vec<_>>();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut request = RegionEditRequest::new(
         target,
         RegionEdit {
-            files_to_add: vec![source_file],
+            files_to_add: source_files,
             ..Default::default()
         },
         false,
@@ -175,11 +206,35 @@ async fn adopt_file(
         .unwrap();
     rx.await.unwrap().unwrap();
 
-    assert_eq!(
-        provenance,
-        only_file(engine, target).row_sequence_provenance,
-        "the holder keeps exactly the proof the source states, and states none of its own"
-    );
+    let admitted = engine
+        .get_region(target)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .map(|file| (file.file_id(), file.meta_ref().row_sequence_provenance))
+        .collect::<Vec<_>>();
+    for provenance in provenances {
+        assert!(
+            admitted.contains(&provenance),
+            "the holder keeps exactly the proof each source states, and states none of its own"
+        );
+    }
+}
+
+/// States the proof a substitution leaves on `file`: every number above `cut` is original, and the
+/// rows at or below it may carry a substituted one.
+///
+/// Admission keeps a proof for an object the region already shows, so adopting the file's bytes
+/// into another region leaves the statement in place.
+fn with_substituted_cut(
+    mut file: crate::sst::file::FileMeta,
+    cut: u64,
+) -> crate::sst::file::FileMeta {
+    file.row_sequence_provenance = Some(RowSequenceProvenance::substituted_up_to(cut));
+    file
 }
 
 /// Creates the target region of a repartition, with the same preserved-sequence option.
@@ -577,6 +632,9 @@ async fn test_shard_scan_refuses_an_adopted_file_without_original_numbers() {
     let source_file = build_unproved_source_file(&engine, source, 3).await;
     create_target(&engine, target).await;
     adopt_file(&engine, target, source_file).await;
+    // Withdraw the cut a uniform-sequence flush of this build states, so the file carries no
+    // proof at all: the bytes a legacy import leaves behind.
+    withdraw_row_sequence_proof(&engine, target);
 
     // A dispatch that names no shard at all is refused for the layout it does not state,
     // before file selection: the refusal reports every domain this holder reads, which is
@@ -698,6 +756,9 @@ async fn test_shard_scan_refuses_a_local_file_without_original_numbers() {
         !file.has_original_row_sequences(),
         "the file written before the option was enabled carries no allocator numbering"
     );
+    // Withdraw the cut a uniform-sequence flush of this build states, so the file carries no
+    // proof at all: the bytes a pre-option flush leaves behind.
+    withdraw_row_sequence_proof(&engine, region);
 
     // The cursor reads as "everything the file holds is consumed", which is exactly the
     // conclusion an unproved file cannot support.
@@ -1536,5 +1597,93 @@ async fn test_shard_scan_ignores_a_creator_whose_shards_are_read_out() {
     assert!(
         rows.is_empty(),
         "a creator whose shards are read out delivers no row again"
+    );
+}
+
+/// An adopted file keeps the proof its bytes arrived with, so a holder holding a substituted file
+/// refuses the exact read: one partition reads files of two creators, and one bound covering
+/// either of them leaves no way to say which of its rows a cursor already consumed. The refusal
+/// names the file, and an ordinary read of the same holder still delivers every adopted row.
+#[tokio::test]
+async fn test_exact_read_refuses_an_adopted_file_that_states_a_cut() {
+    let mut env = TestEnv::with_prefix("test_exact_read_refuses_adopted_cut").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let left = RegionId::new(1, 2);
+    let right = RegionId::new(1, 3);
+    let target = RegionId::new(1, 1);
+
+    // Two creators' flushed files, both proving a cut of 2: the rows they numbered 1 and 2 may
+    // carry a substituted number and the row they numbered 3 does not. Each creator's rows sit in
+    // a different one-minute window, so which file the refusal names is observable.
+    let left_file = build_source_file(&engine, left, 3).await;
+    let right_file = build_source_file_at(&engine, right, "2", 61, 64).await;
+    // What a refusal of either file must name: the file itself and the window it covers.
+    let named_files = [&left_file, &right_file].map(|file| {
+        (
+            file.file_id.to_string(),
+            format!("[{:?}, {:?}]", file.time_range.0, file.time_range.1),
+        )
+    });
+    create_target(&engine, target).await;
+    adopt_files(
+        &engine,
+        target,
+        vec![
+            with_substituted_cut(left_file, 2),
+            with_substituted_cut(right_file, 2),
+        ],
+    )
+    .await;
+
+    // Every domain this holder reads: its own, which it writes in even while it holds no row of
+    // it, and the whole domain of each adopted creator.
+    let mut request = piece_scan(target, Vec::new(), 0, 20);
+    request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
+        (
+            target.as_u64(),
+            vec![CursorShard::whole_domain(target.as_u64(), 0)],
+        ),
+        (
+            left.as_u64(),
+            vec![CursorShard::whole_domain(left.as_u64(), 0)],
+        ),
+        (
+            right.as_u64(),
+            vec![CursorShard::whole_domain(right.as_u64(), 0)],
+        ),
+    ])));
+    let err = scan_error(&engine, target, request).await;
+    let Error::SequenceRangeUnsupported { reason, .. } = &err else {
+        panic!("an exact read of a substituted adopted file must be refused, got {err}");
+    };
+    // The refusal names one of the two adopted files, whichever the selection reached first, with
+    // the window that file covers: a caller learns what it could not read exactly.
+    let named: Vec<&(String, String)> = named_files
+        .iter()
+        .filter(|(file_id, _)| reason.contains(file_id))
+        .collect();
+    assert_eq!(
+        1,
+        named.len(),
+        "the refusal names exactly the file it could not serve: {reason}"
+    );
+    let (_, window) = named[0];
+    assert!(
+        reason.contains("up to 2") && reason.contains(window.as_str()),
+        "the refusal states the bound and the window ({window}): {reason}"
+    );
+
+    // The ordinary read virtualizes no number and refuses nothing, so it still sees every adopted
+    // row.
+    let mut seen = scan_row_sequences(&engine, target, ScanRequest::default())
+        .await
+        .into_iter()
+        .map(|(timestamp, _)| timestamp)
+        .collect::<Vec<_>>();
+    seen.sort_unstable();
+    assert_eq!(
+        vec![0, 1_000, 2_000, 61_000, 62_000, 63_000],
+        seen,
+        "the ordinary read still sees every adopted row"
     );
 }
