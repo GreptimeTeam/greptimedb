@@ -1921,14 +1921,7 @@ impl Inserter {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let request = RowInsertRequest {
-            table_name: table_info.name.clone(),
-            rows: Some(Rows {
-                schema,
-                rows: Vec::new(),
-            }),
-        };
-        let Some(alter_expr) = self.get_alter_table_expr_on_demand(&request, &table, ctx, true)?
+        let Some(alter_expr) = self.get_alter_table_expr_on_demand(&schema, &table, ctx, true)?
         else {
             return Ok(table);
         };
@@ -2049,24 +2042,29 @@ impl Inserter {
                     if table_info.is_ttl_instant_table() {
                         instant_table_ids.insert(table_info.table_id());
                     }
+                    let rows = req
+                        .rows
+                        .as_mut()
+                        .with_context(|| InvalidInsertRequestSnafu {
+                            reason: format!("missing rows for table `{}`", req.table_name),
+                        })?;
                     // Metric path: an existing destination table keeps its
                     // own time index unit (it may be bound to another
                     // physical table than the one selected by this request).
                     if matches!(auto_create_table_type, AutoCreateTableType::Logical(_))
-                        && let Some(rows) = req.rows.as_mut()
                         && let Some(target_unit) = table_time_index_unit(&table)
                     {
                         convert_rows_time_unit(rows, target_unit)?;
                     }
                     accommodate_existing_table_schema(
-                        req,
+                        &mut rows.schema,
                         &table,
                         accommodate_existing_schema,
                         is_single_value,
                     )?;
                     if auto_create_allowed
                         && let Some(alter_expr) = self.get_alter_table_expr_on_demand(
-                            req,
+                            &rows.schema,
                             &table,
                             ctx,
                             auto_create_table_type.alter_existing(),
@@ -2166,7 +2164,9 @@ impl Inserter {
                 }
             }
 
-            AutoCreateTableType::Trace { .. } if !create_tables.is_empty() => {
+            AutoCreateTableType::Trace { .. }
+                if auto_create_disabled_reason.is_none() || !create_tables.is_empty() =>
+            {
                 let trace_table_name = ctx
                     .extension(TRACE_TABLE_NAME_SESSION_KEY)
                     .unwrap_or(TRACE_TABLE_NAME);
@@ -2305,22 +2305,27 @@ impl Inserter {
                 .context(TableNotFoundSnafu {
                     table_name: &req.table_name,
                 })?;
+            let rows = req
+                .rows
+                .as_mut()
+                .with_context(|| InvalidInsertRequestSnafu {
+                    reason: format!("missing rows for table `{}`", req.table_name),
+                })?;
             // Metric path: convert the rows once, to the unit of the table that
             // exists after the CREATE.
             if matches!(auto_create_table_type, AutoCreateTableType::Logical(_))
-                && let Some(rows) = req.rows.as_mut()
                 && let Some(target_unit) = table_time_index_unit(table)
             {
                 convert_rows_time_unit(rows, target_unit)?;
             }
             accommodate_existing_table_schema(
-                req,
+                &mut rows.schema,
                 table,
                 accommodate_existing_schema,
                 is_single_value,
             )?;
             if let Some(alter_expr) = self.get_alter_table_expr_on_demand(
-                req,
+                &rows.schema,
                 table,
                 ctx,
                 auto_create_table_type.alter_existing(),
@@ -2554,12 +2559,13 @@ impl Inserter {
         Ok(create_table_expr)
     }
 
-    /// Returns an alter table expression for columns in `req` that are missing
-    /// from `table`. Call [`accommodate_existing_table_schema`] first when the
-    /// caller needs existing-table sample-kind validation or column renaming.
+    /// Returns an alter table expression for columns in `request_schema` that
+    /// are missing from `table`. Call [`accommodate_existing_table_schema`]
+    /// first when the caller needs existing-table sample-kind validation or
+    /// column renaming.
     fn get_alter_table_expr_on_demand(
         &self,
-        req: &RowInsertRequest,
+        request_schema: &[ColumnSchema],
         table: &TableRef,
         ctx: &QueryContextRef,
         alter_existing: bool,
@@ -2578,10 +2584,7 @@ impl Inserter {
             return Ok(None);
         }
 
-        let Some(rows) = req.rows.as_ref() else {
-            return Ok(None);
-        };
-        let column_exprs = ColumnExpr::from_column_schemas(rows.schema.as_slice());
+        let column_exprs = ColumnExpr::from_column_schemas(request_schema);
         let Some(add_columns) =
             expr_helper::extract_add_columns_expr(&table.schema(), column_exprs)?
         else {
@@ -2691,36 +2694,46 @@ impl Inserter {
 }
 
 /// Validates an existing table's sample-field kind and renames timestamp or
-/// single-value columns in `req` to match `table`'s existing schema.
+/// single-value columns in `request_schema` to match `table`'s existing schema.
 ///
 /// Runs even when automatic table creation/alteration is disabled because
-/// neither check mutates table metadata.
+/// neither check mutates table metadata. System-defined DDL-reserved tables
+/// keep their canonical column names untouched.
 fn accommodate_existing_table_schema(
-    req: &mut RowInsertRequest,
+    request_schema: &mut [ColumnSchema],
     table: &TableRef,
     accommodate_existing_schema: bool,
     is_single_value: bool,
 ) -> Result<()> {
-    if !is_single_value && !accommodate_existing_schema {
+    let table_info = table.table_info();
+    if is_ddl_reserved_table(&table_info.schema_name, &table_info.name) {
         return Ok(());
     }
-    let Some(rows) = req.rows.as_mut() else {
-        return Ok(());
-    };
 
-    if is_single_value {
-        let request_is_native_histogram = request_is_native_histogram(&rows.schema);
-        let table_is_native_histogram = table_is_native_histogram(table);
+    let field_col_name = if is_single_value {
+        let (request_single_field, has_multiple_request_fields) =
+            single_request_field_column(request_schema);
+        let request_is_native_histogram =
+            request_single_field.is_some_and(is_native_histogram_request_column);
+        let table_single_field = single_table_field_column(table);
+        let table_is_native_histogram = table_single_field
+            .as_ref()
+            .is_some_and(|col| is_native_histogram_value_type(&col.data_type));
         ensure!(
             request_is_native_histogram == table_is_native_histogram,
             InvalidInsertRequestSnafu {
                 reason: format!(
                     "Table `{}` cannot mix native histogram and float sample fields",
-                    table.table_info().name
+                    table_info.name
                 ),
             }
         );
-    }
+        (!has_multiple_request_fields)
+            .then(|| table_single_field.map(|col| col.name))
+            .flatten()
+    } else {
+        None
+    };
 
     if !accommodate_existing_schema {
         return Ok(());
@@ -2728,22 +2741,7 @@ fn accommodate_existing_table_schema(
 
     let table_schema = table.schema();
     let ts_col_name = table_schema.timestamp_column().map(|c| c.name.as_str());
-    let request_field_count = rows
-        .schema
-        .iter()
-        .filter(|col| col.semantic_type == SemanticType::Field as i32)
-        .count();
-    let mut field_col_name = None;
-    if is_single_value && request_field_count <= 1 {
-        let mut fields = table.field_columns();
-        if let Some(first) = fields.next()
-            && fields.next().is_none()
-        {
-            field_col_name = Some(first.name);
-        }
-    }
-
-    for col in &mut rows.schema {
+    for col in request_schema {
         match col.semantic_type {
             x if x == SemanticType::Timestamp as i32 => {
                 if let Some(ts_name) = ts_col_name
@@ -2792,20 +2790,35 @@ fn merge_alter_table_expr(alter_tables: &mut Vec<AlterTableExpr>, alter_expr: Al
     }
 }
 
-fn request_is_native_histogram(request_schema: &[ColumnSchema]) -> bool {
+/// Returns the single field column in `request_schema`, if there is exactly
+/// one, along with whether the request contains more than one field column.
+fn single_request_field_column(request_schema: &[ColumnSchema]) -> (Option<&ColumnSchema>, bool) {
     let mut fields = request_schema
         .iter()
         .filter(|col| col.semantic_type == SemanticType::Field as i32);
-    let Some(col) = fields.next() else {
-        return false;
+    let Some(first) = fields.next() else {
+        return (None, false);
     };
+    if fields.next().is_some() {
+        (None, true)
+    } else {
+        (Some(first), false)
+    }
+}
 
-    fields.next().is_none()
-        && api::helper::is_column_type_value_eq(
-            col.datatype,
-            col.datatype_extension.clone(),
-            native_histogram_value_type(),
-        )
+fn is_native_histogram_request_column(col: &ColumnSchema) -> bool {
+    api::helper::is_column_type_value_eq(
+        col.datatype,
+        col.datatype_extension.clone(),
+        native_histogram_value_type(),
+    )
+}
+
+#[cfg(test)]
+fn request_is_native_histogram(request_schema: &[ColumnSchema]) -> bool {
+    single_request_field_column(request_schema)
+        .0
+        .is_some_and(is_native_histogram_request_column)
 }
 
 /// Returns the table's time index unit, if any. A metric table without a
@@ -2898,13 +2911,16 @@ fn convert_timestamp_value_data(
     Ok(api::helper::to_grpc_value(datatypes::value::Value::Timestamp(converted)).value_data)
 }
 
-fn table_is_native_histogram(table: &TableRef) -> bool {
+fn single_table_field_column(table: &TableRef) -> Option<datatypes::schema::ColumnSchema> {
     let mut fields = table.field_columns();
-    let Some(col) = fields.next() else {
-        return false;
-    };
+    let first = fields.next()?;
+    fields.next().is_none().then_some(first)
+}
 
-    fields.next().is_none() && is_native_histogram_value_type(&col.data_type)
+#[cfg(test)]
+fn table_is_native_histogram(table: &TableRef) -> bool {
+    single_table_field_column(table)
+        .is_some_and(|col| is_native_histogram_value_type(&col.data_type))
 }
 
 fn validate_column_count_match(requests: &RowInsertRequests) -> Result<()> {
@@ -3863,13 +3879,24 @@ mod tests {
         // Do not apply an absent-table plan to a table that appeared concurrently.
         assert!(
             inserter
-                .get_alter_table_expr_on_demand(&req, &table, &ctx, false)
+                .get_alter_table_expr_on_demand(
+                    &req.rows.as_ref().unwrap().schema,
+                    &table,
+                    &ctx,
+                    false
+                )
                 .unwrap()
                 .is_none()
         );
-        accommodate_existing_table_schema(&mut req, &table, true, true).unwrap();
+        accommodate_existing_table_schema(
+            &mut req.rows.as_mut().unwrap().schema,
+            &table,
+            true,
+            true,
+        )
+        .unwrap();
         let alter_expr = inserter
-            .get_alter_table_expr_on_demand(&req, &table, &ctx, true)
+            .get_alter_table_expr_on_demand(&req.rows.as_ref().unwrap().schema, &table, &ctx, true)
             .unwrap();
         assert!(alter_expr.is_none());
 
@@ -3882,24 +3909,18 @@ mod tests {
             ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
                 .unwrap()
                 .into_parts();
-        let mut histogram_req = RowInsertRequest {
-            table_name: "test_table".to_string(),
-            rows: Some(Rows {
-                schema: vec![
-                    time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
-                    api::v1::ColumnSchema {
-                        column_name: greptime_native_histogram().to_string(),
-                        datatype: datatype as i32,
-                        semantic_type: SemanticType::Field as i32,
-                        datatype_extension,
-                        options: None,
-                    },
-                ],
-                rows: vec![],
-            }),
-        };
-        let error =
-            accommodate_existing_table_schema(&mut histogram_req, &table, false, true).unwrap_err();
+        let mut histogram_schema = vec![
+            time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+            api::v1::ColumnSchema {
+                column_name: greptime_native_histogram().to_string(),
+                datatype: datatype as i32,
+                semantic_type: SemanticType::Field as i32,
+                datatype_extension,
+                options: None,
+            },
+        ];
+        let error = accommodate_existing_table_schema(&mut histogram_schema, &table, false, true)
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -3911,18 +3932,12 @@ mod tests {
             greptime_native_histogram(),
             native_histogram_value_type().clone(),
         );
-        let mut sample_req = RowInsertRequest {
-            table_name: "test_table".to_string(),
-            rows: Some(Rows {
-                schema: vec![
-                    time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
-                    field_column_schema(greptime_value(), ColumnDataType::Float64),
-                ],
-                rows: vec![],
-            }),
-        };
+        let mut sample_schema = vec![
+            time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+            field_column_schema(greptime_value(), ColumnDataType::Float64),
+        ];
         let error =
-            accommodate_existing_table_schema(&mut sample_req, &histogram_table, false, true)
+            accommodate_existing_table_schema(&mut sample_schema, &histogram_table, false, true)
                 .unwrap_err();
         assert!(
             error
@@ -6514,8 +6529,15 @@ mod tests {
             _ctx: common_meta::procedure_executor::ExecutorContext,
             request: common_meta::rpc::ddl::SubmitDdlTaskRequest,
         ) -> common_meta::error::Result<common_meta::rpc::ddl::SubmitDdlTaskResponse> {
+            let table_ids = match &request.task {
+                common_meta::rpc::ddl::DdlTask::CreateTable(_) => vec![50],
+                _ => Vec::new(),
+            };
             self.requests.lock().unwrap().push(request);
-            Ok(common_meta::rpc::ddl::SubmitDdlTaskResponse::default())
+            Ok(common_meta::rpc::ddl::SubmitDdlTaskResponse {
+                table_ids,
+                ..Default::default()
+            })
         }
 
         async fn migrate_region(
@@ -6559,6 +6581,7 @@ mod tests {
         Arc<Inserter>,
         StatementExecutor,
         Arc<RecordingDdlProcedureExecutor>,
+        Arc<catalog::memory::MemoryCatalogManager>,
         common_meta::kv_backend::KvBackendRef,
     ) {
         let catalog = catalog::memory::MemoryCatalogManager::with_default_setup();
@@ -6599,7 +6622,7 @@ mod tests {
         .query_engine();
         let procedure_executor = Arc::new(RecordingDdlProcedureExecutor::default());
         let statement_executor = StatementExecutor::new(
-            catalog,
+            catalog.clone(),
             query_engine,
             procedure_executor.clone(),
             kv_backend.clone(),
@@ -6611,11 +6634,17 @@ mod tests {
             common_datasource::object_store::LocalFileAccess::default(),
             common_datasource::object_store::RemoteStorageAccess::unrestricted(),
         );
-        (inserter, statement_executor, procedure_executor, kv_backend)
+        (
+            inserter,
+            statement_executor,
+            procedure_executor,
+            catalog,
+            kv_backend,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_custom_table_ref(
+    fn make_custom_table_ref_with_options(
         table_id: TableId,
         schema_name: &str,
         table_name: &str,
@@ -6624,6 +6653,7 @@ mod tests {
         ts_unit: TimeUnit,
         fields: &[(&str, ConcreteDataType)],
         tags: &[&str],
+        extra_options: &[(&str, &str)],
     ) -> TableRef {
         let mut columns = vec![
             ColumnSchema::new(
@@ -6651,13 +6681,19 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
+        let mut options = table::requests::TableOptions::default();
+        for (key, value) in extra_options {
+            options
+                .extra_options
+                .insert((*key).to_string(), (*value).to_string());
+        }
         let meta = TableMetaBuilder::empty()
             .schema(Arc::new(schema))
             .primary_key_indices(primary_key_indices)
             .value_indices(value_indices)
             .engine(engine)
             .next_column_id(0)
-            .options(Default::default())
+            .options(options)
             .created_on(Default::default())
             .build()
             .unwrap();
@@ -6679,6 +6715,30 @@ mod tests {
             table::metadata::FilterPushDownType::Unsupported,
             Arc::new(DummyDataSource),
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_custom_table_ref(
+        table_id: TableId,
+        schema_name: &str,
+        table_name: &str,
+        engine: &str,
+        ts_name: &str,
+        ts_unit: TimeUnit,
+        fields: &[(&str, ConcreteDataType)],
+        tags: &[&str],
+    ) -> TableRef {
+        make_custom_table_ref_with_options(
+            table_id,
+            schema_name,
+            table_name,
+            engine,
+            ts_name,
+            ts_unit,
+            fields,
+            tags,
+            &[],
+        )
     }
 
     fn disabled_auto_create_ctx(schema: &str, disabled_by_config: bool) -> QueryContextRef {
@@ -6786,13 +6846,10 @@ mod tests {
                 "mito",
                 "ts",
                 TimeUnit::Millisecond,
-                &[
-                    ("usage", ConcreteDataType::float64_datatype()),
-                    ("idle", ConcreteDataType::float64_datatype()),
-                ],
+                &[("usage", ConcreteDataType::float64_datatype())],
                 &["host"],
             );
-            let (inserter, executor, ddl, _kv_backend) = make_ddl_test_harness(
+            let (inserter, executor, ddl, _catalog, _kv_backend) = make_ddl_test_harness(
                 &[&cpu_table, &metric_table, &influx_table],
                 !disabled_by_config,
             )
@@ -6847,8 +6904,9 @@ mod tests {
             );
             rows_to_record_batch(rows, &result.table_infos[&11]).unwrap();
 
-            // Multi-field write (InfluxDB LastNonNull) renames only the time index column.
-            let mut influx_reqs = RowInsertRequests {
+            // InfluxDB LastNonNull (`is_single_value = false`) renames only the time index column,
+            // never redirecting a distinct field into a one-field destination table.
+            let make_influx_reqs = |field_name: &str| RowInsertRequests {
                 inserts: vec![RowInsertRequest {
                     table_name: "cpu_influx".to_string(),
                     rows: Some(Rows {
@@ -6857,7 +6915,7 @@ mod tests {
                                 greptime_timestamp(),
                                 ColumnDataType::TimestampMillisecond,
                             ),
-                            field_column_schema("usage", ColumnDataType::Float64),
+                            field_column_schema(field_name, ColumnDataType::Float64),
                             api::v1::helper::tag_column_schema("host", ColumnDataType::String),
                         ],
                         rows: vec![Row {
@@ -6876,6 +6934,7 @@ mod tests {
                     }),
                 }],
             };
+            let mut influx_reqs = make_influx_reqs("usage");
             let result = inserter
                 .create_or_alter_tables_on_demand(
                     &mut influx_reqs,
@@ -6893,6 +6952,29 @@ mod tests {
             let names: Vec<_> = rows.schema.iter().map(|c| c.column_name.as_str()).collect();
             assert_eq!(names, vec!["ts", "usage", "host"]);
             rows_to_record_batch(rows, &result.table_infos[&12]).unwrap();
+
+            let mut unknown_field_influx = make_influx_reqs("idle");
+            let result = inserter
+                .create_or_alter_tables_on_demand(
+                    &mut unknown_field_influx,
+                    &ctx,
+                    AutoCreateTableType::LastNonNull,
+                    &executor,
+                    true,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(ddl.requests.lock().unwrap().is_empty());
+            let rows = unknown_field_influx.inserts[0].rows.as_ref().unwrap();
+            let names: Vec<_> = rows.schema.iter().map(|c| c.column_name.as_str()).collect();
+            assert_eq!(names, vec!["ts", "idle", "host"]);
+            let err = rows_to_record_batch(rows, &result.table_infos[&12]).unwrap_err();
+            assert!(
+                err.to_string().contains("Unknown input column idle"),
+                "{err}"
+            );
         }
     }
 
@@ -6919,7 +7001,7 @@ mod tests {
                 &[("hist_val", native_histogram_value_type().clone())],
                 &[],
             );
-            let (inserter, executor, ddl, _kv_backend) =
+            let (inserter, executor, ddl, _catalog, _kv_backend) =
                 make_ddl_test_harness(&[&float_table, &hist_table], !disabled_by_config).await;
             let ctx = disabled_auto_create_ctx(DEFAULT_SCHEMA_NAME, disabled_by_config);
 
@@ -7012,10 +7094,39 @@ mod tests {
             &[("val", ConcreteDataType::float64_datatype())],
             &["host"],
         );
-        let (inserter, executor, ddl, kv_backend) =
+        let (inserter, executor, ddl, _catalog, kv_backend) =
             make_ddl_test_harness(&[&exempt_table, &non_exempt_table], false).await;
         register_unpartitioned_table_route(&kv_backend, &exempt_table.table_info()).await;
         let ctx = disabled_auto_create_ctx(DEFAULT_PRIVATE_SCHEMA_NAME, true);
+
+        let assert_exempt_alter_and_schema = |exempt_req: &RowInsertRequest| {
+            let submitted = ddl.requests.lock().unwrap();
+            assert_eq!(submitted.len(), 1);
+            match &submitted[0].task {
+                common_meta::rpc::ddl::DdlTask::AlterTable(task) => {
+                    assert_eq!(task.alter_table.table_name, DEFAULT_EVENTS_TABLE_NAME);
+                    let Some(Kind::AddColumns(add)) = &task.alter_table.kind else {
+                        panic!("expected AddColumns, got {:?}", task.alter_table.kind);
+                    };
+                    let added: Vec<_> = add
+                        .add_columns
+                        .iter()
+                        .map(|c| c.column_def.as_ref().unwrap().name.as_str())
+                        .collect();
+                    assert_eq!(added, vec!["exempt_tag"]);
+                }
+                other => panic!("expected AlterTable for exempt table, got {other:?}"),
+            }
+            let exempt_names: Vec<_> = exempt_req
+                .rows
+                .as_ref()
+                .unwrap()
+                .schema
+                .iter()
+                .map(|c| c.column_name.as_str())
+                .collect();
+            assert_eq!(exempt_names, vec!["ts", "val", "exempt_tag"]);
+        };
 
         // Mixed batch: exempt table gets auto-altered for its new tag, while the non-exempt
         // table accommodates `greptime_timestamp`/`greptime_value` -> `ts`/`val` without DDL.
@@ -7037,16 +7148,7 @@ mod tests {
             )
             .await
             .unwrap();
-        {
-            let submitted = ddl.requests.lock().unwrap();
-            assert_eq!(submitted.len(), 1);
-            match &submitted[0].task {
-                common_meta::rpc::ddl::DdlTask::AlterTable(task) => {
-                    assert_eq!(task.alter_table.table_name, DEFAULT_EVENTS_TABLE_NAME);
-                }
-                other => panic!("expected AlterTable for exempt table, got {other:?}"),
-            }
-        }
+        assert_exempt_alter_and_schema(&reqs.inserts[0]);
         let non_exempt_rows = reqs.inserts[1].rows.as_ref().unwrap();
         let names: Vec<_> = non_exempt_rows
             .schema
@@ -7082,16 +7184,7 @@ mod tests {
             )
             .await
             .unwrap();
-        {
-            let submitted = ddl.requests.lock().unwrap();
-            assert_eq!(submitted.len(), 1);
-            match &submitted[0].task {
-                common_meta::rpc::ddl::DdlTask::AlterTable(task) => {
-                    assert_eq!(task.alter_table.table_name, DEFAULT_EVENTS_TABLE_NAME);
-                }
-                other => panic!("expected AlterTable for exempt table, got {other:?}"),
-            }
-        }
+        assert_exempt_alter_and_schema(&extra_tag_reqs.inserts[0]);
         let non_exempt_rows = extra_tag_reqs.inserts[1].rows.as_ref().unwrap();
         let names: Vec<_> = non_exempt_rows
             .schema
@@ -7188,7 +7281,7 @@ mod tests {
                 ],
                 &[],
             );
-            let (inserter, executor, ddl, _kv_backend) =
+            let (inserter, executor, ddl, _catalog, _kv_backend) =
                 make_ddl_test_harness(&[&cpu_table, &multi_field_table], !disabled_by_config).await;
             let ctx = disabled_auto_create_ctx(DEFAULT_SCHEMA_NAME, disabled_by_config);
 
@@ -7278,5 +7371,277 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_reserved_table_keeps_canonical_schema_when_absent_and_present() {
+        let (inserter, executor, ddl, catalog, kv_backend) =
+            make_ddl_test_harness(&[], false).await;
+        common_meta::key::TableMetadataManager::new(kv_backend)
+            .schema_manager()
+            .create(
+                common_meta::key::schema_name::SchemaNameKey::new(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_PRIVATE_SCHEMA_NAME,
+                ),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let make_reserved_reqs = || RowInsertRequests {
+            inserts: vec![RowInsertRequest {
+                table_name: common_catalog::consts::SEMANTIC_RELATIONSHIPS_DECLARED_TABLE_NAME
+                    .to_string(),
+                rows: Some(Rows {
+                    schema: vec![
+                        time_index_column_schema(
+                            greptime_timestamp(),
+                            ColumnDataType::TimestampMillisecond,
+                        ),
+                        field_column_schema("confidence", ColumnDataType::Float64),
+                    ],
+                    rows: vec![Row {
+                        values: vec![
+                            Value {
+                                value_data: Some(ValueData::TimestampMillisecondValue(1_000)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::F64Value(0.9)),
+                            },
+                        ],
+                    }],
+                }),
+            }],
+        };
+
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_PRIVATE_SCHEMA_NAME,
+        ));
+
+        // First write when canonical reserved table is absent: creates canonically without renaming.
+        let mut absent_reqs = make_reserved_reqs();
+        let result = inserter
+            .create_or_alter_tables_on_demand(
+                &mut absent_reqs,
+                &ctx,
+                AutoCreateTableType::LastNonNull,
+                &executor,
+                true,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ddl.requests.lock().unwrap().len(), 1);
+        let absent_names: Vec<_> = absent_reqs.inserts[0]
+            .rows
+            .as_ref()
+            .unwrap()
+            .schema
+            .iter()
+            .map(|c| c.column_name.as_str())
+            .collect();
+        assert_eq!(absent_names, vec![greptime_timestamp(), "confidence"]);
+        let created_info = result.table_infos[&50].clone();
+        assert_eq!(
+            created_info
+                .meta
+                .schema
+                .timestamp_column()
+                .unwrap()
+                .name
+                .as_str(),
+            common_catalog::consts::OBSERVED_AT_COLUMN
+        );
+
+        // Retry with the canonical table present: must keep identical input column names and issue no DDL.
+        catalog
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: created_info.catalog_name.clone(),
+                schema: created_info.schema_name.clone(),
+                table_name: created_info.name.clone(),
+                table_id: created_info.table_id(),
+                table: table::dist_table::DistTable::table(created_info),
+            })
+            .unwrap();
+        ddl.requests.lock().unwrap().clear();
+
+        let mut present_reqs = make_reserved_reqs();
+        inserter
+            .create_or_alter_tables_on_demand(
+                &mut present_reqs,
+                &ctx,
+                AutoCreateTableType::LastNonNull,
+                &executor,
+                true,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(ddl.requests.lock().unwrap().is_empty());
+        let present_names: Vec<_> = present_reqs.inserts[0]
+            .rows
+            .as_ref()
+            .unwrap()
+            .schema
+            .iter()
+            .map(|c| c.column_name.as_str())
+            .collect();
+        assert_eq!(present_names, absent_names);
+    }
+
+    #[tokio::test]
+    async fn test_existing_trace_table_malformed_partition_hint() {
+        let trace_table = make_custom_table_ref(
+            60,
+            DEFAULT_SCHEMA_NAME,
+            TRACE_TABLE_NAME,
+            "mito",
+            "timestamp",
+            TimeUnit::Nanosecond,
+            &[("span_name", ConcreteDataType::string_datatype())],
+            &[],
+        );
+        let make_trace_reqs = || RowInsertRequests {
+            inserts: vec![RowInsertRequest {
+                table_name: TRACE_TABLE_NAME.to_string(),
+                rows: Some(Rows {
+                    schema: vec![
+                        time_index_column_schema("timestamp", ColumnDataType::TimestampNanosecond),
+                        field_column_schema("span_name", ColumnDataType::String),
+                        field_column_schema("extra_attr", ColumnDataType::String),
+                    ],
+                    rows: vec![Row {
+                        values: vec![
+                            Value {
+                                value_data: Some(ValueData::TimestampNanosecondValue(1_000)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::StringValue("op".to_string())),
+                            },
+                            Value {
+                                value_data: Some(ValueData::StringValue("v".to_string())),
+                            },
+                        ],
+                    }],
+                }),
+            }],
+        };
+
+        // Enabled write rejects malformed `trace_table_partitions` before executing pending ALTERs.
+        let (inserter, executor, ddl, _catalog, kv_backend) =
+            make_ddl_test_harness(&[&trace_table], true).await;
+        register_unpartitioned_table_route(&kv_backend, &trace_table.table_info()).await;
+        let mut enabled_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        enabled_ctx.set_extension(TRACE_TABLE_PARTITIONS_HINT_KEY, "abc");
+        let enabled_ctx = Arc::new(enabled_ctx);
+        let err = inserter
+            .create_or_alter_tables_on_demand(
+                &mut make_trace_reqs(),
+                &enabled_ctx,
+                AutoCreateTableType::Trace {
+                    alter_existing: true,
+                },
+                &executor,
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse trace_table_partitions: abc"),
+            "{err}"
+        );
+        assert!(ddl.requests.lock().unwrap().is_empty());
+
+        // Disabled write (by config or hint) retains previous behavior and does not parse the hint.
+        for disabled_by_config in [true, false] {
+            let (inserter, executor, ddl, _catalog, _kv_backend) =
+                make_ddl_test_harness(&[&trace_table], !disabled_by_config).await;
+            let mut ctx = disabled_auto_create_ctx(DEFAULT_SCHEMA_NAME, disabled_by_config).fork();
+            ctx.set_extension(TRACE_TABLE_PARTITIONS_HINT_KEY, "abc");
+            let ctx = Arc::new(ctx);
+            inserter
+                .create_or_alter_tables_on_demand(
+                    &mut make_trace_reqs(),
+                    &ctx,
+                    AutoCreateTableType::Trace {
+                        alter_existing: true,
+                    },
+                    &executor,
+                    false,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(ddl.requests.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_otlp_preflight_disabled_auto_create_accommodates_custom_metric_columns() {
+        // Put `new_tag` on `phy` only so the rejected batch can fail only if logical auto-alter
+        // stays disabled in OTLP preflight.
+        let phy = make_custom_table_ref_with_options(
+            70,
+            DEFAULT_SCHEMA_NAME,
+            "phy",
+            METRIC_ENGINE_NAME,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("val", ConcreteDataType::float64_datatype())],
+            &["host", "new_tag"],
+            &[(PHYSICAL_TABLE_METADATA_KEY, "true")],
+        );
+        let cpu = make_custom_table_ref_with_options(
+            71,
+            DEFAULT_SCHEMA_NAME,
+            "cpu",
+            METRIC_ENGINE_NAME,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("val", ConcreteDataType::float64_datatype())],
+            &["host"],
+            &[(LOGICAL_TABLE_METADATA_KEY, "phy")],
+        );
+        let (inserter, _executor, _ddl, _catalog, _kv_backend) =
+            make_ddl_test_harness(&[&phy, &cpu], false).await;
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+
+        let mut batches = vec![
+            prom_float_request("cpu", &[("host", "h1")]),
+            prom_float_request("cpu", &[("new_tag", "v")]),
+        ];
+        let preflight = inserter
+            .validate_and_normalize_otlp_metrics(&mut batches, &ctx, true, "phy")
+            .await
+            .unwrap();
+        assert_eq!(preflight.rejections[0], vec![None]);
+        let names: Vec<_> = batches[0]
+            .rows
+            .as_ref()
+            .unwrap()
+            .schema
+            .iter()
+            .map(|c| c.column_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ts", "val", "host"]);
+        assert!(
+            preflight.rejections[1][0]
+                .as_deref()
+                .is_some_and(|msg| msg.contains("unknown column `new_tag`")),
+            "{:?}",
+            preflight.rejections[1]
+        );
     }
 }
