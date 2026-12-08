@@ -273,6 +273,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to set KLL index option"))]
+    SetKllOption {
+        source: datatypes::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to set COMPRESSION option"))]
     SetCompressionOption {
         source: datatypes::error::Error,
@@ -388,7 +395,9 @@ impl ErrorExt for Error {
 
             PermissionDenied { .. } => StatusCode::PermissionDenied,
             SetFulltextOption { .. } | SetSkippingIndexOption { .. } => StatusCode::Unexpected,
-            SetCompressionOption { source, .. } => source.status_code(),
+            SetKllOption { source, .. } | SetCompressionOption { source, .. } => {
+                source.status_code()
+            }
         }
     }
 

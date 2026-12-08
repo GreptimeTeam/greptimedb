@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
-enterprise = []
+enterprise = ["datatypes/enterprise"]
 
 [dependencies]
 api.workspace = true

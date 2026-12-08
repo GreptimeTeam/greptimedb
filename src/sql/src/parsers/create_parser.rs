@@ -931,6 +931,53 @@ impl<'a> ParserContext<'a> {
         // parse index options in column definition
         let mut is_extension_declared = false;
 
+        #[cfg(feature = "enterprise")]
+        if let Token::Word(word) = parser.peek_token().token
+            && word.value.eq_ignore_ascii_case("KLL")
+        {
+            parser.next_token();
+            parser
+                .expect_keyword(Keyword::INDEX)
+                .context(error::SyntaxSnafu)?;
+            ensure!(
+                column_extensions.kll_capacity.is_none(),
+                InvalidColumnOptionSnafu {
+                    name: column_name.to_string(),
+                    msg: "duplicated KLL INDEX"
+                }
+            );
+            let mut capacity = None;
+            for option in parser
+                .parse_options(Keyword::WITH)
+                .context(error::SyntaxSnafu)?
+            {
+                let (key, value) = parse_option_string(option)?;
+                ensure!(
+                    key == "capacity" && capacity.is_none(),
+                    InvalidColumnOptionSnafu {
+                        name: column_name.to_string(),
+                        msg: format!("unexpected or repeated KLL INDEX option: {key}")
+                    }
+                );
+                capacity = Some(
+                    value
+                        .as_string()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .with_context(|| InvalidColumnOptionSnafu {
+                            name: column_name.to_string(),
+                            msg: "KLL capacity must be an unsigned 16-bit integer",
+                        })?,
+                );
+            }
+            let mut options = datatypes::schema::KllOptions::default();
+            if let Some(capacity) = capacity {
+                options.capacity = capacity;
+            }
+            options.validate().context(error::SetKllOptionSnafu)?;
+            column_extensions.kll_capacity = Some(options.capacity);
+            is_extension_declared = true;
+        }
+
         // skipping index
         if let Token::Word(word) = parser.peek_token().token
             && word.value.eq_ignore_ascii_case(SKIPPING)
@@ -2927,6 +2974,44 @@ ENGINE=mito";
                 );
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_kll_index_declaration() {
+        let parse = |clause: &str| {
+            ParserContext::create_with_dialect(
+                &format!("CREATE TABLE demo (ts TIMESTAMP TIME INDEX, host STRING {clause})"),
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+        };
+        for (clause, capacity) in [("KLL INDEX", 64), ("kll index WITH(capacity=128)", 128)] {
+            let statements = parse(clause).unwrap();
+            let Statement::CreateTable(table) = &statements[0] else {
+                panic!("expected CREATE TABLE")
+            };
+            assert_eq!(table.columns[1].extensions.kll_capacity.unwrap(), capacity);
+            let rendered = table.to_string();
+            assert_eq!(
+                ParserContext::create_with_dialect(
+                    &rendered,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default()
+                )
+                .unwrap()[0]
+                    .to_string(),
+                rendered
+            );
+        }
+        for clause in [
+            "KLL INDEX WITH(capacity=7)",
+            "KLL INDEX WITH(capacity='abc')",
+            "KLL INDEX WITH(foo=1)",
+            "KLL INDEX KLL INDEX",
+        ] {
+            assert!(parse(clause).is_err(), "{clause}");
         }
     }
 

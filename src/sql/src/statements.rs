@@ -150,6 +150,13 @@ fn build_column_schema(
             .context(SetSkippingIndexOptionSnafu)?;
     }
 
+    #[cfg(feature = "enterprise")]
+    if let Some(capacity) = column.extensions.kll_capacity {
+        column_schema
+            .set_kll_options(&datatypes::schema::KllOptions { capacity })
+            .context(error::SetKllOptionSnafu)?;
+    }
+
     if let Some(options) = column.extensions.build_compression_options()? {
         column_schema = column_schema
             .with_compression_options(options)

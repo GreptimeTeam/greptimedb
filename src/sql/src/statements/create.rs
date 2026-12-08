@@ -155,6 +155,8 @@ pub struct ColumnExtensions {
 
     /// Fulltext index options.
     pub fulltext_index_options: Option<OptionMap>,
+    /// KLL quantile sketch parameters.
+    pub kll_capacity: Option<u16>,
     /// Skipping index options.
     pub skipping_index_options: Option<OptionMap>,
     /// Inverted index options.
@@ -313,6 +315,10 @@ impl Column {
         }
         for option in &self.column_def.options {
             write!(f, " {option}")?;
+        }
+
+        if let Some(capacity) = self.extensions.kll_capacity {
+            write!(f, " KLL INDEX WITH(capacity={capacity})")?;
         }
 
         for (kind, options) in [

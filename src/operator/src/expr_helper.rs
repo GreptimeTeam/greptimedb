@@ -546,6 +546,10 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
 
         // Handle column extensions (fulltext, inverted index, skipping index)
         let mut extensions = ColumnExtensions::default();
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.kll_options() {
+            extensions.kll_capacity = Some(options.capacity);
+        }
 
         // Add fulltext index options if present
         if let Ok(Some(opt)) = column_schema.fulltext_options()

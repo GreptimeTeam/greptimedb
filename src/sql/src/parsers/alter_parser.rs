@@ -408,6 +408,7 @@ impl ParserContext<'_> {
         ensure!(
             column.extensions.fulltext_index_options.is_none()
                 && column.extensions.skipping_index_options.is_none()
+                && column.extensions.kll_capacity.is_none()
                 && column.extensions.inverted_index_options.is_none()
                 && !column
                     .options()
