@@ -260,6 +260,11 @@ impl RegionSupervisorTicker {
             info!("The initialization loop is stopped.");
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_tick_handle(&self) -> bool {
+        self.tick_handle.lock().unwrap().is_some()
+    }
 }
 
 impl Drop for RegionSupervisorTicker {

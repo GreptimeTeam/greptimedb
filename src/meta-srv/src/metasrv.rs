@@ -609,6 +609,7 @@ pub struct Metasrv {
     flow_selector: SelectorRef,
     handler_group: RwLock<Option<HeartbeatHandlerGroupRef>>,
     handler_group_builder: Mutex<Option<HeartbeatHandlerGroupBuilder>>,
+    leadership_change_notifier: Mutex<Option<LeadershipChangeNotifier>>,
     election: Option<ElectionRef>,
     procedure_manager: ProcedureManagerRef,
     mailbox: MailboxRef,
@@ -638,6 +639,24 @@ pub struct Metasrv {
 }
 
 impl Metasrv {
+    fn add_leader_only_listeners(&self, notifier: &mut LeadershipChangeNotifier) {
+        if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
+            notifier.add_listener(region_supervisor_ticker.clone() as _);
+        }
+        if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
+            notifier.add_listener(wal_prune_ticker.clone() as _);
+        }
+        if let Some(region_flush_ticker) = &self.region_flush_ticker {
+            notifier.add_listener(region_flush_ticker.clone() as _);
+        }
+        if let Some(gc_ticker) = &self.gc_ticker {
+            notifier.add_listener(gc_ticker.clone() as _);
+        }
+        if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
+            customizer.customize(notifier);
+        }
+    }
+
     pub(crate) async fn ensure_repartition_gc_enabled(&self) -> Result<()> {
         self.repartition_gc_requirement_manager
             .ensure_gc_enabled(self.options.gc.enable, &self.procedure_manager)
@@ -692,21 +711,7 @@ impl Metasrv {
             leadership_change_notifier
                 .add_listener(Arc::new(ProcedureManagerListenerAdapter(procedure_manager)));
             leadership_change_notifier.add_listener(self.node_expiry_listener.clone());
-            if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
-                leadership_change_notifier.add_listener(region_supervisor_ticker.clone() as _);
-            }
-            if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
-                leadership_change_notifier.add_listener(wal_prune_ticker.clone() as _);
-            }
-            if let Some(region_flush_trigger) = &self.region_flush_ticker {
-                leadership_change_notifier.add_listener(region_flush_trigger.clone() as _);
-            }
-            if let Some(gc_ticker) = &self.gc_ticker {
-                leadership_change_notifier.add_listener(gc_ticker.clone() as _);
-            }
-            if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
-                customizer.customize(&mut leadership_change_notifier);
-            }
+            self.add_leader_only_listeners(&mut leadership_change_notifier);
 
             let state_handler = MetaStateHandler {
                 greptimedb_telemetry_task,
@@ -795,6 +800,11 @@ impl Metasrv {
                 .await
                 .context(StartProcedureManagerSnafu)?;
             self.node_expiry_listener.start();
+
+            let mut leadership_change_notifier = LeadershipChangeNotifier::default();
+            self.add_leader_only_listeners(&mut leadership_change_notifier);
+            leadership_change_notifier.notify_on_leader_start().await;
+            *self.leadership_change_notifier.lock().unwrap() = Some(leadership_change_notifier);
         }
 
         info!("Metasrv started");
@@ -810,6 +820,11 @@ impl Metasrv {
         {
             warn!("Metasrv already stopped");
             return Ok(());
+        }
+
+        let leadership_change_notifier = self.leadership_change_notifier.lock().unwrap().take();
+        if let Some(leadership_change_notifier) = leadership_change_notifier {
+            leadership_change_notifier.notify_on_leader_stop().await;
         }
 
         self.node_expiry_listener.stop();
@@ -1071,5 +1086,109 @@ mod tests {
         );
         assert!(selected.event_types.allows("create_database"));
         assert!(!selected.event_types.allows("drop_database"));
+    }
+
+    #[tokio::test]
+    async fn test_metasrv_starts_and_stops_leadership_listeners_without_election() {
+        use std::sync::atomic::AtomicUsize;
+
+        use common_meta::leadership_notifier::{
+            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeListener,
+        };
+
+        use crate::metasrv::builder::MetasrvBuilder;
+        use crate::procedure::wal_prune::manager::WalPruneTicker;
+        use crate::region::flush_trigger::RegionFlushTicker;
+
+        struct RecordingListener {
+            starts: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl LeadershipChangeListener for RecordingListener {
+            fn name(&self) -> &str {
+                "RecordingListener"
+            }
+
+            async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut options = MetasrvOptions {
+            enable_region_failover: true,
+            allow_region_failover_on_local_wal: true,
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        options.gc.enable = true;
+
+        let mut metasrv = MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+        assert!(metasrv.election().is_none());
+
+        let (wal_prune_tx, _wal_prune_rx) = tokio::sync::mpsc::channel(8);
+        let wal_prune_ticker = Arc::new(WalPruneTicker::new(Duration::from_secs(60), wal_prune_tx));
+        metasrv.wal_prune_ticker = Some(wal_prune_ticker.clone());
+
+        let (region_flush_tx, _region_flush_rx) = tokio::sync::mpsc::channel(8);
+        let region_flush_ticker = Arc::new(RegionFlushTicker::new(
+            Duration::from_secs(60),
+            region_flush_tx,
+        ));
+        metasrv.region_flush_ticker = Some(region_flush_ticker.clone());
+
+        let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
+        let gc_ticker = metasrv.gc_ticker.clone().unwrap();
+
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let customizer: LeadershipChangeNotifierCustomizerRef =
+            Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
+        customizer.add_listener(Arc::new(RecordingListener {
+            starts: starts.clone(),
+            stops: stops.clone(),
+        }));
+        metasrv.plugins().insert(customizer);
+
+        assert!(!region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+        metasrv.try_start().await.unwrap();
+
+        assert!(region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_some());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_some());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+        metasrv.shutdown().await.unwrap();
+
+        assert!(!region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        metasrv.shutdown().await.unwrap();
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 }
