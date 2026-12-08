@@ -1,0 +1,11 @@
+{
+  "compaction.type": "twcs",
+  "compaction.twcs.active_window.trigger_file_num": "4",
+  "compaction.twcs.active_window.l1_merge_trigger": "16",
+  "compaction.twcs.inactive_window.trigger_file_num": "2",
+  "compaction.twcs.inactive_window.l1_merge_trigger": "8",
+  "compaction.twcs.time_window": null,
+  "compaction.twcs.max_output_file_size": null,
+  "compaction.twcs.remote_compaction": "false",
+  "compaction.twcs.fallback_to_local": "true"
+}
