@@ -128,7 +128,7 @@ pub(crate) fn start_worker(
         tokio::pin!(idle_timer);
 
         loop {
-            tokio::select! {
+            let trigger = tokio::select! {
                 cmd = rx.recv() => {
                     match cmd {
                         Some(WorkerCommand::Submit { table_batches, total_rows, ctx, response_tx, _permit, _completion }) => {
@@ -140,7 +140,7 @@ pub(crate) fn start_worker(
                                 total_rows,
                             );
                             let progress = ctx.write_progress().cloned();
-                            let pending_batch = batch.get_or_insert_with(||{
+                            let pending_batch = batch.get_or_insert_with(|| {
                                 PENDING_BATCHES.inc();
                                 PendingBatch::new(ctx)
                             });
@@ -154,41 +154,13 @@ pub(crate) fn start_worker(
                             pending_batch.inputs += 1;
                             PENDING_ROWS.add(total_rows as i64);
 
-                            if let Some(flush) = drain_batch(&mut batch, &mut pending_flush, Some(FlushTrigger::Submission)) {
-                                dispatch_flush(
-                                    flush,
-                                    &mut shutting_down,
-                                    &mut rx,
-                                    &mut shutdown_rx,
-                                    &partition_manager,
-                                    &write_dispatcher,
-                                    &catalog_manager,
-                                    &flow_notification_tx,
-                                    &flush_limiter,
-                                )
-                                .await;
-                            }
+                            Some(FlushTrigger::Submission)
                         }
-                        None => {
-                            if let Some(flush) = drain_batch(&mut batch, &mut pending_flush, None) {
-                                dispatch_flush(
-                                    flush,
-                                    &mut shutting_down,
-                                    &mut rx,
-                                    &mut shutdown_rx,
-                                    &partition_manager,
-                                    &write_dispatcher,
-                                    &catalog_manager,
-                                    &flow_notification_tx,
-                                    &flush_limiter,
-                                )
-                                .await;
-                            }
-                            break;
-                        }
+                        None => None,
                         #[cfg(test)]
                         Some(WorkerCommand::Ack { ack_tx }) => {
                             let _ = ack_tx.send(());
+                            continue;
                         }
                     }
                 }
@@ -200,39 +172,42 @@ pub(crate) fn start_worker(
                         idle_timer
                             .as_mut()
                             .reset(tokio::time::Instant::now() + worker_idle_timeout);
-                        continue;
+                    } else {
+                        debug!(
+                            "Closing idle pending rows worker due to timeout: catalog={}, schema={}, physical_table={}",
+                            key.catalog,
+                            key.schema,
+                            key.physical_table
+                        );
+                        // A sender holding a permit can still enqueue after close.
+                        rx.close();
                     }
-
-                    debug!(
-                        "Closing idle pending rows worker due to timeout: catalog={}, schema={}, physical_table={}",
-                        key.catalog,
-                        key.schema,
-                        key.physical_table
-                    );
-                    // Reject new sends immediately while continuing to drain any already-queued
-                    // or previously reserved submissions until `rx.recv()` returns `None`.
-                    rx.close();
+                    continue;
                 }
-                _ = pending_flush.wait_flush(), if !shutting_down => {
-                    if let Some(flush) = drain_batch(&mut batch, &mut pending_flush, Some(FlushTrigger::Deadline)) {
-                        dispatch_flush(
-                            flush,
-                            &mut shutting_down,
-                            &mut rx,
-                            &mut shutdown_rx,
-                            &partition_manager,
-                            &write_dispatcher,
-                            &catalog_manager,
-                            &flow_notification_tx,
-                            &flush_limiter,
-                        )
-                        .await;
-                    }
-                }
+                _ = pending_flush.wait_flush(), if !shutting_down => Some(FlushTrigger::Deadline),
                 _ = shutdown_rx.recv(), if !shutting_down => {
                     rx.close();
                     shutting_down = true;
+                    continue;
                 }
+            };
+
+            if let Some(flush) = drain_batch(&mut batch, &mut pending_flush, trigger) {
+                dispatch_flush(
+                    flush,
+                    &mut shutting_down,
+                    &mut rx,
+                    &mut shutdown_rx,
+                    &partition_manager,
+                    &write_dispatcher,
+                    &catalog_manager,
+                    &flow_notification_tx,
+                    &flush_limiter,
+                )
+                .await;
+            }
+            if trigger.is_none() {
+                break;
             }
         }
 
@@ -254,15 +229,15 @@ async fn dispatch_flush(
     flow_notification_tx: &FlowNotifier,
     flush_limiter: &FlushLimiter,
 ) {
+    let flush_task = batch::flush_batch_with_managers(
+        flush,
+        partition_manager.clone(),
+        write_dispatcher.clone(),
+        catalog_manager.clone(),
+        flow_notification_tx.clone(),
+    );
     if *shutting_down {
-        batch::flush_batch_with_managers(
-            flush,
-            partition_manager.clone(),
-            write_dispatcher.clone(),
-            catalog_manager.clone(),
-            flow_notification_tx.clone(),
-        )
-        .await;
+        flush_task.await;
         return;
     }
 
@@ -284,32 +259,12 @@ async fn dispatch_flush(
 
     match permit {
         Some(permit) => {
-            let partition_manager = partition_manager.clone();
-            let write_dispatcher = write_dispatcher.clone();
-            let catalog_manager = catalog_manager.clone();
-            let flow_notification_tx = flow_notification_tx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                batch::flush_batch_with_managers(
-                    flush,
-                    partition_manager,
-                    write_dispatcher,
-                    catalog_manager,
-                    flow_notification_tx,
-                )
-                .await;
+                flush_task.await;
             });
         }
-        None => {
-            batch::flush_batch_with_managers(
-                flush,
-                partition_manager.clone(),
-                write_dispatcher.clone(),
-                catalog_manager.clone(),
-                flow_notification_tx.clone(),
-            )
-            .await;
-        }
+        None => flush_task.await,
     }
 }
 
@@ -687,7 +642,6 @@ mod tests {
             permit.send(cmd);
             drop(worker_tx);
 
-            // Final flush on idle retirement must honor `flush_limiter`.
             assert!(
                 tokio::time::timeout(Duration::from_secs(1), &mut response_rx)
                     .await
@@ -727,91 +681,57 @@ mod tests {
     async fn test_worker_drains_reserved_submission_on_shutdown() {
         let flush_interval = Duration::from_secs(10);
         let worker_idle_timeout = Duration::from_secs(30);
+        let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
+            spawn_test_worker(flush_interval, worker_idle_timeout, 2, 3).await;
 
-        // Threshold-sized submission flushes inline while another reserved slot
-        // keeps `rx.recv()` from returning `None`.
-        {
-            let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
-                spawn_test_worker(flush_interval, worker_idle_timeout, 1, 2).await;
+        tokio::task::yield_now().await;
 
-            tokio::task::yield_now().await;
+        let _held_permit = flush_limiter.acquire().await.unwrap();
+        let permit1 = worker_tx.reserve().await.unwrap();
+        let permit2 = worker_tx.reserve().await.unwrap();
+        let permit3 = worker_tx.reserve().await.unwrap();
 
-            let _held_permit = flush_limiter.acquire().await.unwrap();
-            let permit1 = worker_tx.reserve().await.unwrap();
-            let permit2 = worker_tx.reserve().await.unwrap();
+        let _ = shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(1), worker_tx.closed())
+            .await
+            .expect("shutdown should close the worker channel before idle timeout");
 
-            let _ = shutdown.send(());
-            tokio::time::timeout(Duration::from_secs(1), worker_tx.closed())
+        let (threshold_cmd, threshold_rx) = mock_submit_command(2, 1000);
+        permit1.send(threshold_cmd);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), threshold_rx)
+            .await
+            .expect("shutdown threshold submission waited for channel drain or flush permit")
+            .expect("flush result channel closed without a result");
+        assert_missing_physical_table(result);
+
+        let (partial_cmd, mut partial_rx) = mock_submit_command(1, 2000);
+        permit2.send(partial_cmd);
+
+        assert!(
+            tokio::time::timeout(flush_interval + Duration::from_secs(1), &mut partial_rx)
                 .await
-                .expect("shutdown should close the worker channel before idle timeout");
+                .is_err(),
+            "shutdown should not run deadline flushes while draining"
+        );
 
-            let (cmd, response_rx) = mock_submit_command(1, 1000);
-            permit1.send(cmd);
+        drop(permit3);
+        drop(worker_tx);
+        let result = receive_mock_flush_result(
+            partial_rx,
+            "shutting-down worker dropped a sub-threshold submission",
+        )
+        .await;
+        assert_missing_physical_table(result);
 
-            let result = tokio::time::timeout(Duration::from_secs(1), response_rx)
-                .await
-                .expect("shutdown threshold submission waited for channel drain or flush permit")
-                .expect("flush result channel closed without a result");
-            assert_missing_physical_table(result);
-
-            drop(permit2);
-            drop(worker_tx);
-            tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
-                .await
-                .expect("worker did not exit after shutdown drain")
-                .unwrap();
-            assert!(
-                workers.is_empty().await,
-                "worker did not remove itself after draining and exiting on shutdown"
-            );
-        }
-
-        // Sub-threshold submission held across its flush deadline stays pending
-        // while draining (deadline flush disabled during shutdown), then flushes
-        // inline on `recv(None)` without waiting for a flush permit.
-        {
-            let (_key, workers, worker_tx, shutdown, flush_limiter, worker_handle) =
-                spawn_test_worker(flush_interval, worker_idle_timeout, 2, 2).await;
-
-            tokio::task::yield_now().await;
-
-            let _held_permit = flush_limiter.acquire().await.unwrap();
-            let permit1 = worker_tx.reserve().await.unwrap();
-            let permit2 = worker_tx.reserve().await.unwrap();
-
-            let _ = shutdown.send(());
-            tokio::time::timeout(Duration::from_secs(1), worker_tx.closed())
-                .await
-                .expect("shutdown should close the worker channel before idle timeout");
-
-            let (cmd, mut response_rx) = mock_submit_command(1, 1000);
-            permit1.send(cmd);
-
-            assert!(
-                tokio::time::timeout(flush_interval + Duration::from_secs(1), &mut response_rx)
-                    .await
-                    .is_err(),
-                "shutdown should not run deadline flushes while draining"
-            );
-
-            drop(permit2);
-            drop(worker_tx);
-            let result = receive_mock_flush_result(
-                response_rx,
-                "shutting-down worker dropped a sub-threshold submission",
-            )
-            .await;
-            assert_missing_physical_table(result);
-
-            tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
-                .await
-                .expect("worker did not exit after shutdown drain")
-                .unwrap();
-            assert!(
-                workers.is_empty().await,
-                "worker did not remove itself after draining and exiting on shutdown"
-            );
-        }
+        tokio::time::timeout(WORKER_TEST_TIMEOUT, worker_handle)
+            .await
+            .expect("worker did not exit after shutdown drain")
+            .unwrap();
+        assert!(
+            workers.is_empty().await,
+            "worker did not remove itself after draining and exiting on shutdown"
+        );
     }
 
     #[tokio::test(start_paused = true)]
