@@ -39,7 +39,7 @@ use promql::extension_plan::FieldKind;
 use promql::histogram_eval::{HistogramFunction, NativeHistogramFunction};
 use promql::info::InfoSelector;
 use promql::map::MathOp;
-use promql::map_label::LabelRewrite;
+use promql::map_label::{LabelRewrite, LabelRewriteError};
 use promql::map_time::DateFunction;
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
@@ -61,6 +61,7 @@ use promql_parser::parser::{
     VectorMatchCardinality, VectorMatchFillValues, VectorSelector, token,
 };
 
+use crate::promql::error::{FunctionInvalidArgumentSnafu, InvalidRegularExpressionSnafu};
 use crate::promql::label_values::signed_millis_since_epoch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2350,9 +2351,25 @@ fn label_rewrite<'a>(
         .collect::<Result<Vec<_>>>()?;
     let rewrite = match (name, strings.as_slice()) {
         ("label_replace", [dst, replacement, src, regex]) => {
-            LabelRewrite::replace(dst, replacement, src, regex)?
+            LabelRewrite::replace(dst, replacement, src, regex).map_err(|error| match error {
+                // The expression is the statement's own argument, so it is reported as the
+                // existing planner reports it and not as a planning failure.
+                LabelRewriteError::Expression { regex } => {
+                    DataFusionError::from(InvalidRegularExpressionSnafu { regex }.build())
+                }
+                other => other.into(),
+            })?
         }
-        ("label_join", [dst, separator, src @ ..]) => LabelRewrite::join(dst, separator, src)?,
+        ("label_join", [dst, separator, src @ ..]) => LabelRewrite::join(dst, separator, src)
+            .map_err(|error| match error {
+                LabelRewriteError::Source { .. } => DataFusionError::from(
+                    FunctionInvalidArgumentSnafu {
+                        fn_name: name.to_string(),
+                    }
+                    .build(),
+                ),
+                other => other.into(),
+            })?,
         _ => {
             return Err(not_implemented(&format!(
                 "a call to `{name}` with {} argument(s)",

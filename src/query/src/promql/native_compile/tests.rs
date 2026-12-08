@@ -4168,7 +4168,18 @@ fn an_invalid_label_replace_expression_fails_the_statement() {
         SeriesOrdering::KeyThenTime,
     )
     .unwrap_err();
-    assert!(matches!(error, DataFusionError::Plan(_)), "{error}");
+    // The compiler answers the planner's own error, so the statement keeps its `InvalidArguments`
+    // status instead of becoming a planning failure.
+    let DataFusionError::External(source) = &error else {
+        panic!("the refusal must carry the planner's error: {error}");
+    };
+    assert!(
+        matches!(
+            source.downcast_ref::<crate::promql::error::Error>(),
+            Some(crate::promql::error::Error::InvalidRegularExpression { regex, .. }) if regex == "("
+        ),
+        "{error}"
+    );
 }
 
 /// A multi-field row is one sample to `timestamp`, as in the existing planner.

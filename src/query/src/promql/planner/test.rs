@@ -4532,6 +4532,52 @@ async fn label_functions_reject_a_destination_label_that_names_a_value_field() {
     }
 }
 
+/// An argument `label_replace` or `label_join` refuses is the statement's own error: it keeps the
+/// `InvalidArguments` status and the wording the existing planner reports, instead of surfacing as
+/// an internal planning failure.
+#[tokio::test]
+async fn label_functions_report_a_refused_argument_as_an_invalid_argument() {
+    for (query, expected) in [
+        (
+            r#"label_replace(some_metric, "dst", "$1", "tag_0", "(")"#,
+            "Invalid regular expression in label_replace(): (",
+        ),
+        (
+            r#"label_join(some_metric, "dst", "-", "")"#,
+            "Invalid function argument for label_join",
+        ),
+    ] {
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            native_engine_provider(vec![]).await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("a refused argument fails the statement");
+        assert_eq!(error.to_string(), expected, "`{query}`");
+        assert_eq!(
+            error.status_code(),
+            StatusCode::InvalidArguments,
+            "`{query}`"
+        );
+    }
+
+    // The same route answers calls that hold a valid expression and valid label names.
+    for query in [
+        r#"label_replace(some_metric, "dst", "$1", "tag_0", "(.*)")"#,
+        r#"label_join(some_metric, "dst", "-", "tag_0")"#,
+    ] {
+        let plan = build_native_fused_plan(query, true).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` must still answer on the native route: {}",
+            plan.display_indent()
+        );
+    }
+}
+
 /// A label rewrite that collapses the partition column runs as a canonical boundary.
 ///
 /// The rewrite gives series from different regions one label set, so the pieces of that set have to

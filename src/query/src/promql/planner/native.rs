@@ -81,7 +81,7 @@ use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    DataFusionPlanningSnafu, Error, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
@@ -259,6 +259,23 @@ fn declined<T>(reason: &'static str) -> Option<T> {
 /// Takes the cause the last refusal recorded, if it recorded one.
 fn take_native_decline() -> Option<&'static str> {
     NATIVE_DECLINE.with(|record| record.replace(None))
+}
+
+/// The planner's error for a failure of the native compiler.
+///
+/// A statement's own arguments - an invalid `label_replace` expression, an empty `label_join`
+/// source - are its error rather than a planning failure, so the compiler carries them as
+/// [`Error`] and they are reported unchanged.
+fn native_compile_failure(error: DataFusionError) -> Error {
+    use snafu::IntoError;
+
+    match error {
+        DataFusionError::External(source) => match source.downcast::<Error>() {
+            Ok(error) => *error,
+            Err(source) => DataFusionPlanningSnafu.into_error(DataFusionError::External(source)),
+        },
+        error => DataFusionPlanningSnafu.into_error(error),
+    }
 }
 
 /// The refusal of a statement the route was offered and cannot plan, reported with `reason`.
@@ -912,7 +929,7 @@ impl PromPlanner {
             Err(DataFusionError::NotImplemented(_)) => {
                 return Ok(declined("scalar_operand_has_no_kernel"));
             }
-            Err(error) => return Err(error).context(DataFusionPlanningSnafu),
+            Err(error) => return Err(native_compile_failure(error)),
         };
         let evaluated = matches!(
             &tree.root().output,
@@ -1101,7 +1118,7 @@ impl PromPlanner {
                 Err(DataFusionError::NotImplemented(_)) => {
                     return Ok(declined("no_kernel_for_the_statement_shape"));
                 }
-                Err(error) => return Err(error).context(DataFusionPlanningSnafu),
+                Err(error) => return Err(native_compile_failure(error)),
             };
             // A frame consumer decodes series, and a composition binds a scalar side as the scalar
             // it is, so a scalar published as a frame could not be read.
@@ -1588,7 +1605,7 @@ impl PromPlanner {
             Err(DataFusionError::NotImplemented(_)) => {
                 return Ok(declined("no_kernel_for_the_statement_shape"));
             }
-            Err(e) => return Err(e).context(DataFusionPlanningSnafu),
+            Err(error) => return Err(native_compile_failure(error)),
         };
         // A range selector root drops rows stale in any field, so it does not also become stored
         // rows. Rows answer the statement; a frame is a binary operand and keeps reading samples.

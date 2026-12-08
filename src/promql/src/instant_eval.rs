@@ -20,7 +20,9 @@ use datafusion::error::{DataFusionError, Result};
 use datatypes::arrow::array::{Array, Float64Array};
 use datatypes::arrow::buffer::NullBuffer;
 use datatypes::series::SeriesLabels;
-use datatypes::series::samples::{DenseSamplesRef, SampleRef, Series, SeriesFields, SeriesSchema};
+use datatypes::series::samples::{
+    DenseSamplesRef, RowCursor, SampleRef, Series, SeriesFields, SeriesSchema,
+};
 
 use crate::grid_series::{GridSeriesBuilder, label_set, render_label_set};
 use crate::map::drop_metric_name;
@@ -39,9 +41,79 @@ fn row_read() {
     AXIS_ROWS_READ.with(|count| count.set(count.get() + 1));
 }
 
+/// What one source row holds: `NULL` fields are missing samples, not zero-valued ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowContent {
+    /// At least one field holds a sample.
+    Sample,
+    /// Every field is missing, so the row carries no sample at all.
+    Missing,
+    /// A field holds Prometheus' stale marker, which ends the lookback window at this row.
+    Stale,
+}
+
+/// Reads `row` of every field. The cursors must reach the rows in ascending order.
+fn row_content(samples: &mut [RowCursor<'_>], row: usize) -> Result<RowContent> {
+    let mut content = RowContent::Missing;
+    for field in samples {
+        let sample = field.try_at(row).ok_or_else(|| {
+            DataFusionError::Execution("series sample iterator ended before the time axis".into())
+        })?;
+        content = match sample {
+            SampleRef::Float(value) if is_prometheus_stale_nan(value) => RowContent::Stale,
+            SampleRef::Histogram(histogram) if is_prometheus_stale_nan(histogram.sum) => {
+                RowContent::Stale
+            }
+            SampleRef::Float(_) | SampleRef::Histogram(_) => match content {
+                RowContent::Stale => RowContent::Stale,
+                _ => RowContent::Sample,
+            },
+            SampleRef::Missing => content,
+        };
+    }
+    Ok(content)
+}
+
+/// The newest row below a point's candidate that holds a sample, and whether a stale marker follows
+/// it. Rows are folded once, in ascending order, and only when a point asks for one.
+#[derive(Default)]
+struct FallbackScan {
+    /// Rows before this one are folded into the fields below.
+    scanned: usize,
+    newest: Option<usize>,
+    stale_after: bool,
+}
+
+impl FallbackScan {
+    fn fold(&mut self, row: usize, content: RowContent) {
+        match content {
+            RowContent::Sample => {
+                self.newest = Some(row);
+                self.stale_after = false;
+            }
+            RowContent::Stale => self.stale_after = true,
+            RowContent::Missing => {}
+        }
+        self.scanned = row + 1;
+    }
+
+    /// The row a point elects when its candidate holds no sample: the newest row this scan holds,
+    /// provided no stale marker follows it and `in_window` accepts it. Otherwise the candidate
+    /// stands, as it did before a fallback existed.
+    fn elect(&self, candidate: usize, in_window: impl Fn(usize) -> bool) -> usize {
+        match self.newest {
+            // A stale marker after the newest sample ends the window at that marker, so the
+            // candidate stays what the point answers.
+            Some(row) if !self.stale_after && in_window(row) => row,
+            _ => candidate,
+        }
+    }
+}
+
 /// Selects the one source row an anchored instant reads, with the lookback, offset and staleness
 /// rules of [`select_instants`]: the last sample at or before `at_ms` (shifted by `offset_ms`) and
-/// not more than the lookback before it, unless a stale marker is the latest sample there.
+/// not more than the lookback before it, unless a stale marker is the latest sample there, or else
+/// the newest older row of that window that holds a sample.
 ///
 /// `None` means the anchor selects nothing.
 pub fn select_instant_at(
@@ -110,9 +182,11 @@ pub(crate) fn instant_candidate_span(
 ///
 /// Returns source row indices and evaluation timestamps from a complete source axis of
 /// non-decreasing milliseconds. Any provided field's stale marker suppresses selection; missing
-/// samples are not stale and remain selectable. Among rows sharing a millisecond, the last one is
-/// the candidate; a finer time index truncated to window times produces such rows
-/// ([`crate::raw_time`]).
+/// samples are not stale and remain selectable. A row whose fields are all missing holds no sample,
+/// so a point whose candidate is that row elects the newest older row of the same window that holds
+/// one, unless a stale marker follows that row; with no such row, the candidate stands. Among rows
+/// sharing a millisecond, the last one is the candidate; a finer time index truncated to window
+/// times produces such rows ([`crate::raw_time`]).
 ///
 /// Allocates 16 bytes per point of the `instant_candidate_span` and reserves none of it; callers
 /// grow their memory reservation before calling.
@@ -215,10 +289,14 @@ pub fn select_instants(
     } else {
         fields.iter().map(|field| field.cursor()).collect()
     };
+    // The rows a point falls back to are behind its candidate, which the cursors above cannot
+    // reach again, so the fallback reads them through their own cursors.
+    let mut fallback_cursors: Vec<_> = fields.iter().map(|field| field.cursor()).collect();
+    let mut fallback = FallbackScan::default();
     let mut indices = Vec::with_capacity(span.count as usize);
     let mut evaluation_timestamps = Vec::with_capacity(span.count as usize);
     let mut last_checked = None;
-    let mut current_stale = false;
+    let mut current_content = RowContent::Missing;
     let mut cursor = 0usize;
     for expected in (span.start..=span.end).step_by(step_ms as usize) {
         let source_expected = expected - offset_ms as i128;
@@ -234,33 +312,39 @@ pub fn select_instants(
         if candidate_ts != expected && candidate_ts <= lower {
             continue;
         }
-        let stale = if let Some(values) = dense_float {
-            values.is_valid(candidate) && is_prometheus_stale_nan(values.value(candidate))
+        let content = if let Some(values) = dense_float {
+            if !values.is_valid(candidate) {
+                RowContent::Missing
+            } else if is_prometheus_stale_nan(values.value(candidate)) {
+                RowContent::Stale
+            } else {
+                RowContent::Sample
+            }
         } else {
             // Only the selected row can suppress this point. Candidate rows never go backward;
-            // a repeated candidate can reuse the marker it read for the previous point.
+            // a repeated candidate can reuse the content it read for the previous point.
             if last_checked != Some(candidate) {
-                current_stale = false;
-                for samples in &mut sample_cursors {
-                    let sample = samples.try_at(candidate).ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "series sample iterator ended before the time axis".into(),
-                        )
-                    })?;
-                    current_stale |= match sample {
-                        SampleRef::Float(value) => is_prometheus_stale_nan(value),
-                        SampleRef::Histogram(histogram) => is_prometheus_stale_nan(histogram.sum),
-                        SampleRef::Missing => false,
-                    };
-                }
+                current_content = row_content(&mut sample_cursors, candidate)?;
                 last_checked = Some(candidate);
             }
-            current_stale
+            current_content
         };
-        if !stale {
-            indices.push(candidate as u64);
-            evaluation_timestamps.push(expected as i64);
-        }
+        let selected = match content {
+            RowContent::Stale => continue,
+            RowContent::Sample => candidate,
+            RowContent::Missing => {
+                for row in fallback.scanned..candidate {
+                    let content = row_content(&mut fallback_cursors, row)?;
+                    fallback.fold(row, content);
+                }
+                fallback.elect(candidate, |row| {
+                    let timestamp = timestamps[row] as i128 + offset_ms as i128;
+                    timestamp == expected || timestamp > lower
+                })
+            }
+        };
+        indices.push(selected as u64);
+        evaluation_timestamps.push(expected as i64);
     }
     Ok((indices, evaluation_timestamps))
 }
@@ -293,8 +377,9 @@ fn select_dense_instants(
     let mut indices = Vec::with_capacity(count);
     let mut evaluation_timestamps = Vec::with_capacity(count);
     let mut cursor = 0;
+    let mut fallback = FallbackScan::default();
     for expected in (start..=end).step_by(step_ms as usize) {
-        if let Some(selected) = input.select_row(expected, &mut cursor) {
+        if let Some(selected) = input.select_row(expected, &mut cursor, &mut fallback) {
             indices.push(selected as u64);
             // Shifting back recovers a point within the original evaluation span.
             evaluation_timestamps.push(expected + offset_ms);
@@ -314,19 +399,52 @@ struct DenseInstantInput<'a> {
 
 impl DenseInstantInput<'_> {
     #[inline]
-    fn select_row(&self, expected: i64, cursor: &mut usize) -> Option<usize> {
+    fn is_valid(&self, row: usize) -> bool {
+        self.nulls.is_none_or(|valid| valid.is_valid(row))
+    }
+
+    /// What `row` holds: `values[row]` says nothing where the row is null.
+    #[inline]
+    fn content(&self, row: usize) -> RowContent {
+        if !self.is_valid(row) {
+            RowContent::Missing
+        } else if is_prometheus_stale_nan(self.values[row]) {
+            RowContent::Stale
+        } else {
+            RowContent::Sample
+        }
+    }
+
+    #[inline]
+    fn select_row(
+        &self,
+        expected: i64,
+        cursor: &mut usize,
+        fallback: &mut FallbackScan,
+    ) -> Option<usize> {
         while *cursor < self.timestamps.len() && self.timestamps[*cursor] <= expected {
             row_read();
             *cursor += 1;
         }
         let candidate = cursor.checked_sub(1)?;
         let timestamp = self.timestamps[candidate];
-        if timestamp != expected && timestamp <= expected - self.lookback_ms {
+        let lower = expected - self.lookback_ms;
+        if timestamp != expected && timestamp <= lower {
             return None;
         }
-        let stale = is_prometheus_stale_nan(self.values[candidate])
-            && self.nulls.is_none_or(|valid| valid.is_valid(candidate));
-        (!stale).then_some(candidate)
+        match self.content(candidate) {
+            RowContent::Stale => None,
+            RowContent::Sample => Some(candidate),
+            RowContent::Missing => {
+                for row in fallback.scanned..candidate {
+                    let content = self.content(row);
+                    fallback.fold(row, content);
+                }
+                Some(fallback.elect(candidate, |row| {
+                    self.timestamps[row] == expected || self.timestamps[row] > lower
+                }))
+            }
+        }
     }
 
     /// A block can advance the cursor without the scalar selector when its rows are
@@ -352,13 +470,13 @@ impl DenseInstantInput<'_> {
         {
             return false;
         }
-        times
-            .iter()
-            .zip(&self.values[cursor..past])
-            .enumerate()
-            .fold(true, |regular, (i, (&time, &value))| {
-                regular & (time == first + i as i64 * step_ms) & !is_prometheus_stale_nan(value)
-            })
+        times.iter().enumerate().fold(true, |regular, (i, &time)| {
+            // A null row holds no sample, so a point that reaches it falls back to an older
+            // row instead of reading the row itself.
+            regular
+                & (time == first + i as i64 * step_ms)
+                & (self.content(cursor + i) == RowContent::Sample)
+        })
     }
 
     fn select_regular(
@@ -389,6 +507,7 @@ impl DenseInstantInput<'_> {
         let mut evaluation_timestamps = Vec::with_capacity(count);
         let mut points = grid.step_by(usize::try_from(step_ms).ok()?);
         let mut remaining = count;
+        let mut fallback = FallbackScan::default();
         while let Some(expected) = points.next() {
             let batch_len = remaining.min(INSTANT_BATCH);
             if batch_len == INSTANT_BATCH
@@ -405,7 +524,7 @@ impl DenseInstantInput<'_> {
             } else {
                 // A gap, duplicate timestamp or stale marker can invalidate this block alone.
                 for point in std::iter::once(expected).chain(points.by_ref().take(batch_len - 1)) {
-                    if let Some(selected) = self.select_row(point, &mut cursor) {
+                    if let Some(selected) = self.select_row(point, &mut cursor, &mut fallback) {
                         indices.push(selected as u64);
                         evaluation_timestamps.push(point + offset_ms);
                     }
