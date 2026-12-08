@@ -400,12 +400,8 @@ impl Decoder {
         let directory_started = Instant::now();
         let reference = &group.root.payload;
         let end = reference.end()?;
-        let clip_time = request
-            .start
-            .is_some_and(|start| start > group.root.bounds.min)
-            || request.end.is_some_and(|end| end <= group.root.bounds.max);
-        // Series discovery can use only the directory and keys when the request contains the
-        // group's entire timestamp range.
+        // A bounded read verifies each selected run against its sample timestamps.
+        let clip_time = request.start.is_some() || request.end.is_some();
         let needs_samples = clip_time || projection.iter().any(|&column| column >= 2);
         let start = if needs_samples {
             group.start

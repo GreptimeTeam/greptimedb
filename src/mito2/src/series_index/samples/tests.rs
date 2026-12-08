@@ -3090,6 +3090,7 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload(
         );
         let reads = reads.lock().unwrap();
         let reached_file = reads.iter().any(|(path, _)| path.ends_with(".samples"));
+        let clips_time = clips_time || (ipc_pages && (start.is_some() || end.is_some()));
         assert_eq!(reached_file, !cached || attempt == 0 || clips_time);
         let reached_payload = reads.iter().any(|(path, range)| {
             path.ends_with(".samples")
@@ -3106,7 +3107,7 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload(
             });
             assert_eq!(
                 reached_directory,
-                !cached || (attempt == 2 && !mixed_tables)
+                !cached || (attempt == 1 && !mixed_tables)
             );
         }
     }
