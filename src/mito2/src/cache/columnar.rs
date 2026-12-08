@@ -703,7 +703,7 @@ mod tests {
         let reader = ObjectReader::open(
             None,
             None,
-            FileType::Samples(Some(0)),
+            FileType::Samples(0),
             &store,
             "samples",
             128,
