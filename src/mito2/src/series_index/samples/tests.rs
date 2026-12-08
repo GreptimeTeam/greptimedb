@@ -2857,10 +2857,9 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     );
 }
 
-/// Reuse is per stream, never shared: a second stream over the same artifact builds its own
-/// decoder and scratch and returns the same rows.
+/// Streams own separate output scratch and reuse the decoding thread's context.
 #[tokio::test]
-async fn each_stream_owns_its_decoder_and_scratch() {
+async fn streams_reuse_the_thread_context_and_keep_separate_output_scratch() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -2889,8 +2888,7 @@ async fn each_stream_owns_its_decoder_and_scratch() {
     assert_eq!(2, first.len());
     assert_eq!(first.len(), second.len());
     assert_eq!(collect_rows(&first), collect_rows(&second));
-    // Two streams build two decoders and two scratches: one each, not one shared.
-    assert_eq!(contexts + 2, columnar_codec::contexts_built());
+    assert_eq!(contexts + 1, columnar_codec::contexts_built());
     assert_eq!(scratches + 2, reader::scratches_built());
 }
 
