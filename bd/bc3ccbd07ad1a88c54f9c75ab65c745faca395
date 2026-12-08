@@ -1,0 +1,29 @@
+src/meta-srv/src/service/store.rs
+  s_9e36172de667cc::t_01d54e95ae0af2 192,196-197,199-200,226-237,241,243-269,273,275,278,280,284,297
+  s_9e36172de667cc::t_711d12e0bc62b6 238-240
+  s_9e36172de667cc::t_9bc6913e291798 242
+  s_9e36172de667cc::t_4ee35f21b7da82 270-272
+  s_9e36172de667cc::t_8bce188011d5cf 274
+  s_9e36172de667cc::t_ee66ca7ce9c301 276-277
+  s_9e36172de667cc::t_89247e3936f632 279
+  s_9e36172de667cc::t_3afba87085586a 281-283
+  s_9e36172de667cc::t_8afbe9461e15e2 285-287,294-296
+  s_9e36172de667cc::t_103559d4e9af33 298-299
+  s_9e36172de667cc::t_b1924ff91628c9 17-18,29-30,46-56,58,61,288-293
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bdbc3ccbd07ad1a88c54f9c75ab65c745faca395",
+  "prompts": {},
+  "sessions": {
+    "s_9e36172de667cc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a253f2-b1d8-7da0-be39-4d4c6ec6e7e1",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
