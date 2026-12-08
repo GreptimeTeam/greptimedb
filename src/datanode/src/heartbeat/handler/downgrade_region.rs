@@ -47,7 +47,8 @@ impl DowngradeRegionsHandler {
 
         let region_server_moved = ctx.region_server.clone();
 
-        // Ignores flush request
+        // Ignores flush request. A follower already rejects writes, so a failed change below does
+        // not leave its write fence unconfirmed.
         if !writable {
             warn!(
                 "Region: {region_id} is not writable, flush_timeout: {:?}",
@@ -56,9 +57,14 @@ impl DowngradeRegionsHandler {
             return ctx.downgrade_to_follower_gracefully(region_id).await;
         }
 
-        // If flush_timeout is not set, directly convert region to follower.
+        // If flush_timeout is not set, directly convert region to follower. This change is then the
+        // one that fences the leader's writes.
         if flush_timeout.is_none() {
-            return ctx.downgrade_to_follower_gracefully(region_id).await;
+            let reply = ctx.downgrade_to_follower_gracefully(region_id).await;
+            return DowngradeRegionReply {
+                write_fence_unconfirmed: reply.error.is_some(),
+                ..reply
+            };
         }
 
         // Sets region to downgrading,
@@ -582,7 +588,7 @@ mod tests {
                 .contains("Failed to set region to readonly")
         );
         assert!(reply.last_entry_id.is_none());
-        assert!(!reply.write_fence_unconfirmed);
+        assert!(reply.write_fence_unconfirmed);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -620,27 +626,53 @@ mod tests {
     /// leader's writes fails; a later failure comes after the region stopped accepting writes.
     #[tokio::test]
     async fn test_downgrade_reports_unconfirmed_write_fence_only_if_fencing_change_fails() {
-        // Each case: whether the region is writable, how the changes to DowngradingLeader and
-        // to Follower end, whether the flush fails, and the flag the downgrade reports.
+        let timeout = Some(Duration::from_secs(1));
+        // Each case: the flush timeout, whether the region is writable, how the changes to
+        // DowngradingLeader and to Follower end, whether the flush fails, and the flag the
+        // downgrade reports. Without a flush timeout, the change to Follower fences the writes.
         let cases = [
             (
+                timeout,
                 true,
                 RoleChange::InvalidTransition,
                 RoleChange::Success,
                 false,
                 true,
             ),
-            (true, RoleChange::Error, RoleChange::Success, false, true),
             (
+                timeout,
+                true,
+                RoleChange::Error,
+                RoleChange::Success,
+                false,
+                true,
+            ),
+            (
+                timeout,
                 true,
                 RoleChange::NotFound,
                 RoleChange::Success,
                 false,
                 false,
             ),
-            (true, RoleChange::Success, RoleChange::Success, true, false),
-            (true, RoleChange::Success, RoleChange::Error, false, false),
             (
+                timeout,
+                true,
+                RoleChange::Success,
+                RoleChange::Success,
+                true,
+                false,
+            ),
+            (
+                timeout,
+                true,
+                RoleChange::Success,
+                RoleChange::Error,
+                false,
+                false,
+            ),
+            (
+                timeout,
                 true,
                 RoleChange::Success,
                 RoleChange::InvalidTransition,
@@ -648,14 +680,39 @@ mod tests {
                 false,
             ),
             (
+                timeout,
                 false,
                 RoleChange::Error,
                 RoleChange::InvalidTransition,
                 false,
                 false,
             ),
+            (
+                None,
+                true,
+                RoleChange::Success,
+                RoleChange::InvalidTransition,
+                false,
+                true,
+            ),
+            (
+                None,
+                true,
+                RoleChange::Success,
+                RoleChange::Error,
+                false,
+                true,
+            ),
+            (
+                None,
+                false,
+                RoleChange::Success,
+                RoleChange::InvalidTransition,
+                false,
+                false,
+            ),
         ];
-        for (writable, downgrading, follower, flush_fails, expected) in cases {
+        for (flush_timeout, writable, downgrading, follower, flush_fails, expected) in cases {
             let mock_region_server = mock_region_server();
             let region_id = RegionId::new(1024, 1);
             let (mock_engine, _) =
@@ -690,7 +747,7 @@ mod tests {
                     &handler_context,
                     vec![DowngradeRegion {
                         region_id,
-                        flush_timeout: Some(Duration::from_secs(1)),
+                        flush_timeout,
                     }],
                 )
                 .await;
@@ -699,7 +756,7 @@ mod tests {
             assert!(reply.error.is_some() || !reply.exists, "{reply:?}");
             assert_eq!(
                 expected, reply.write_fence_unconfirmed,
-                "writable: {writable}, {downgrading:?}, {follower:?}, flush fails: {flush_fails}, {reply:?}"
+                "timeout: {flush_timeout:?}, writable: {writable}, {downgrading:?}, {follower:?}, flush fails: {flush_fails}, {reply:?}"
             );
         }
     }
