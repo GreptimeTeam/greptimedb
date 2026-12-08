@@ -866,7 +866,7 @@ impl MergeScanExec {
                     header: Some(RegionRequestHeader {
                         tracing_context: tracing_context.to_w3c(),
                         dbname: dbname.clone(),
-                        query_context: Some((&region_query_ctx).into()),
+                        query_context: Some(region_query_ctx.into()),
                     }),
                     region_id,
                     plan: plan.clone(),
@@ -976,8 +976,8 @@ impl MergeScanExec {
                         .inspect_err(|_| record_merge_scan_schema_error())?;
                         advertised_schema = df_batch.schema_ref().clone();
                     }
-                    let batch =
-                        patch_batch_timezone(arrow_schema.clone(), df_batch.columns().to_vec())?;
+                    let (_, columns, _) = df_batch.into_parts();
+                    let batch = patch_batch_timezone(arrow_schema.clone(), columns)?;
                     metric.record_output_batch_rows(batch.num_rows());
                     if let Some(mut first_consume_timer) = first_consume_timer.take() {
                         first_consume_timer.stop();

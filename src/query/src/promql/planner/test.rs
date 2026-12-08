@@ -7465,6 +7465,42 @@ fn find_final_split(plan: &LogicalPlan) -> Option<&FusedSeries> {
     plan.inputs().into_iter().find_map(find_final_split)
 }
 
+#[tokio::test]
+async fn extrema_branch_folds_before_vector_matching_when_series_do_not_span_regions() {
+    let query = "sum by (tag_0) (some_metric * on (tag_0) group_left() \
+                 topk by (tag_0) (1, max by (tag_0) (other_metric)))";
+    let complete = build_native_fused_plan_with_provider(
+        query,
+        true,
+        native_two_table_provider(vec![0]).await,
+    )
+    .await;
+    let final_branch = find_final_split(&complete).unwrap_or_else(|| {
+        panic!("the max branch should be finalized before matching: {complete}")
+    });
+    let partial =
+        partial_below(final_branch).expect("the max branch should export aggregate state");
+    assert!(
+        matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. }
+            if op.kind == AggregateKind::Max && op.stage == AggregateStage::Partial),
+        "{complete}"
+    );
+    assert_eq!(
+        partial.binding().metric_name.as_deref(),
+        Some("other_metric")
+    );
+    assert!(matches!(partial.children(), [LogicalPlan::TableScan(_)]));
+
+    let fragmented = build_native_fused_plan_with_provider(
+        query,
+        true,
+        native_two_table_provider(vec![1]).await,
+    )
+    .await;
+    assert!(find_fused_series(&fragmented).is_some(), "{fragmented}");
+    assert!(find_final_split(&fragmented).is_none(), "{fragmented}");
+}
+
 /// The state-exporting producer directly below a final split node.
 fn partial_below(final_node: &FusedSeries) -> Option<&FusedSeries> {
     let [LogicalPlan::Extension(Extension { node })] = final_node.children() else {

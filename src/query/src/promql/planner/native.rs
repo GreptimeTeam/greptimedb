@@ -1847,7 +1847,8 @@ impl PromPlanner {
                     || prepared
                         .iter()
                         .any(|(scan, ..)| is_empty_discovered_input(scan))));
-        let any_split_series = prepared.iter().any(|input| input.6);
+        let split_series = prepared.iter().map(|input| input.6).collect::<Vec<_>>();
+        let any_split_series = split_series.iter().any(|&split| split);
         let bare_scans = prepared
             .iter()
             .map(|(scan, ..)| scan.clone())
@@ -2048,6 +2049,7 @@ impl PromPlanner {
                 &source_tags,
                 &bare_scans,
                 &per_source,
+                &split_series,
                 &grid,
                 &time,
                 &tags,
