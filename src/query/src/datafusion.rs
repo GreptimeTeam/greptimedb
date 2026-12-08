@@ -513,10 +513,17 @@ impl DatafusionQueryEngine {
         // merge stage is routed to the probe regions. The frontend runs
         // `Materialize(build)` and binds the batches into the data slot of `remote_input`.
         //
+        // Routing and pruning use the probe's merge scan input rather than the fragment: the
+        // fragment's shell (a filter above a projection, for instance) names the columns of the
+        // boundary, and pruning matches bare column names against the physical table. An
+        // ordinary `MergeScan` of the same side routes on this plan, so both plans read the same
+        // regions.
+        //
         // The stage takes no remote dynamic filter producer id: the join output holds columns of
         // both tables, so a region cannot tell which side a pushed filter names when both sides
         // share a column name, and resolving it by name would silently drop valid rows.
-        let outer = MaterializeBroadcastJoin::new(remote_input, build_materialize);
+        let outer = MaterializeBroadcastJoin::new(remote_input, build_materialize)
+            .with_probe_routing(probe.merge_scan.input().clone());
 
         struct Replace {
             original: Join,
@@ -917,22 +924,10 @@ impl DatafusionQueryEngine {
 
         common_telemetry::debug!("Create physical plan, input plan: {logical_plan}");
 
-        // The broadcast join rewrite reads its statistics from a query-local config extension.
-        // A plain `EXPLAIN` returns below, before the rewrite, so the statistics only shape the
-        // execution path.
-        if let Some(stats) = self.dist_join_stats(ctx, logical_plan).await {
-            ctx.state_mut()
-                .config_mut()
-                .options_mut()
-                .extensions
-                .insert(stats);
-        }
-
-        let state = ctx.state();
-
         // Plain `EXPLAIN` is planned by DataFusion from the logical plan as it is, so it
         // shows the distributed plan without the broadcast materialization.
         if let DfLogicalPlan::Explain(_) = logical_plan {
+            let state = ctx.state();
             return state
                 .create_physical_plan(logical_plan)
                 .await
@@ -942,12 +937,27 @@ impl DatafusionQueryEngine {
         // analyze first
         let analyzed_plan = {
             let _timer = metrics::ANALYZE_LOGICAL_ELAPSED.start_timer();
-            state.analyzer().execute_and_check(
+            ctx.state().analyzer().execute_and_check(
                 logical_plan.clone(),
-                state.config_options(),
+                ctx.state().config_options(),
                 |_, _| {},
             )?
         };
+
+        // The broadcast join rewrite reads its statistics from a query-local config extension.
+        // Plain `EXPLAIN` returned above, so it fetches nothing. The statistics are taken from
+        // the analyzed plan: analyzing decorrelates `EXISTS`/`IN` subqueries and moves the
+        // condition of a comma join into its join, so the candidate joins of those shapes are
+        // visible to the cost heuristic.
+        if let Some(stats) = self.dist_join_stats(ctx, &analyzed_plan).await {
+            ctx.state_mut()
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(stats);
+        }
+
+        let state = ctx.state();
 
         expr_depth::validate_plan(&analyzed_plan)?;
         logger.after_analyze = Some(analyzed_plan.clone());
@@ -3413,24 +3423,28 @@ mod tests {
     }
 
     /// The logical plan of `plan` as the engine plans it for execution: the distributed analyzer
-    /// runs first, then the optimizer, then the broadcast rewrite.
+    /// runs first, then the statistics of the broadcast rewrite are fetched from the analyzed
+    /// plan, then the optimizer, then the rewrite.
     async fn materialized_logical_plan(
         engine: &DatafusionQueryEngine,
         ctx: &mut QueryEngineContext,
         plan: &LogicalPlan,
     ) -> LogicalPlan {
-        let stats = engine.dist_join_stats(ctx, plan).await.unwrap();
-        ctx.state_mut()
-            .config_mut()
-            .options_mut()
-            .extensions
-            .insert(stats);
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
+            .unwrap();
+
+        if let Some(stats) = engine.dist_join_stats(ctx, &analyzed).await {
+            ctx.state_mut()
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(stats);
+        }
 
         let state = ctx.state();
-        let analyzed = state
-            .analyzer()
-            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
-            .unwrap();
         let optimized = state
             .optimizer()
             .optimize(analyzed, state, |_, _| {})
@@ -3511,14 +3525,20 @@ mod tests {
             "the remote join reads an empty data slot, got {} batches",
             slot.batches().len()
         );
+        // The stage routes on the probe's merge scan input, not on the fragment it ships.
+        assert!(
+            broadcast.probe_routing().is_some(),
+            "the stage routes on the probe side, got:\n{}",
+            broadcast.remote_input().display_indent()
+        );
         broadcast
     }
 
     /// The automatic path of the statistics of the materialized broadcast join rewrite: the
     /// engine resolves the candidate tables to their physical routes, fetches the region
     /// statistics of the query once, and the plan it executes for the same query then holds the
-    /// materialized broadcast join. A plain EXPLAIN is planned from the logical plan as it is, so
-    /// the rewrite stays in the execution-path plan.
+    /// materialized broadcast join. Plain `EXPLAIN` returns before the statistics are fetched, so
+    /// it neither reads them nor shows the rewrite.
     #[tokio::test]
     async fn test_dist_join_stats_from_physical_routes() {
         common_telemetry::init_default_ut_logging();
@@ -3549,11 +3569,16 @@ mod tests {
         assert_materialized_broadcast(&materialized);
         assert_eq!(2, calls.load(Ordering::SeqCst));
 
-        // Plain EXPLAIN stays on the analyzed distributed plan: it must not evaluate the
-        // build side nor show the materialization.
+        // Plain EXPLAIN stays on the analyzed distributed plan: it must not evaluate the build
+        // side, must not show the materialization, and, because it returns before the analyzed
+        // plan is priced, it must not fetch any statistics either.
         let explained = explain_logical_plan(query_engine, &mut ctx, &plan).await;
         assert!(!explained.contains("MaterializeBroadcastJoin"));
-        assert_eq!(3, calls.load(Ordering::SeqCst));
+        assert_eq!(
+            2,
+            calls.load(Ordering::SeqCst),
+            "plain EXPLAIN must not fetch the statistics of the rewrite"
+        );
     }
 
     /// The rewrite runs on the optimized plan, so the projection pruning of the optimizer has
@@ -3662,10 +3687,10 @@ mod tests {
         );
         assert_eq!(0, calls.load(Ordering::SeqCst));
 
-        // The same plan runs through the EXPLAIN path without the opt-in: no statistics are
-        // fetched either.
+        // Plain `EXPLAIN` returns before the analyzed plan is priced, so it fetches no
+        // statistics even with the opt-in.
         let mut ctx = query_engine
-            .engine_context(dist_join_query_ctx(false))
+            .engine_context(dist_join_query_ctx(true))
             .unwrap();
         explain_logical_plan(query_engine, &mut ctx, &plan).await;
         assert_eq!(0, calls.load(Ordering::SeqCst));
@@ -3718,7 +3743,11 @@ mod tests {
         assert!(!stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
 
         explain_logical_plan(query_engine, &mut ctx, &plan).await;
-        assert_eq!(2, calls.load(Ordering::SeqCst));
+        assert_eq!(
+            1,
+            calls.load(Ordering::SeqCst),
+            "a plain EXPLAIN must not price the plan again"
+        );
     }
 
     /// The broadcast build side is bounded while the plan is built: a build table at the bound is
@@ -4313,6 +4342,19 @@ mod tests {
                 .unwrap();
             let broadcast = assert_materialized_broadcast(&materialized);
 
+            // The build side never routes the stage: the probe's merge scan input does.
+            let routing = broadcast
+                .probe_routing()
+                .expect("the stage routes on the probe's merge scan input");
+            assert!(
+                routing
+                    .display_indent()
+                    .to_string()
+                    .contains("TableScan: probe"),
+                "the {name} routing plan is the probe side, got:\n{}",
+                routing.display_indent()
+            );
+
             let inputs = broadcast.build_input().inputs();
             let [build_local] = inputs.as_slice() else {
                 panic!("the {name} build side of the materialize stage has one input");
@@ -4442,6 +4484,16 @@ mod tests {
                 !other.contains("Filter: "),
                 "the {name} filter must not cross to the other boundary, got:\n{other}"
             );
+            // Routing never follows the shell: the probe keeps the regions an ordinary merge
+            // scan of the same side reads, whatever the fragment filters.
+            let routing = broadcast
+                .probe_routing()
+                .expect("the stage routes on the probe's merge scan input");
+            assert!(
+                !routing.display_indent().to_string().contains("Filter: "),
+                "the {name} shell must not become the routing plan, got:\n{}",
+                routing.display_indent()
+            );
         }
     }
 
@@ -4516,6 +4568,17 @@ mod tests {
             assert!(
                 !other.contains(&shell),
                 "the {name} alias must not cross to the other boundary, got:\n{other}"
+            );
+            let routing = broadcast
+                .probe_routing()
+                .expect("the stage routes on the probe's merge scan input");
+            assert!(
+                !routing
+                    .display_indent()
+                    .to_string()
+                    .contains("SubqueryAlias"),
+                "the {name} shell must not become the routing plan, got:\n{}",
+                routing.display_indent()
             );
         }
     }

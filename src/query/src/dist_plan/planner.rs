@@ -249,9 +249,20 @@ impl ExtensionPlanner for DistExtensionPlanner {
         if let Some(broadcast_join) = node.as_any().downcast_ref::<MaterializeBroadcastJoin>() {
             let remote_input = broadcast_join.remote_input();
             // `MaterializedInput` is a leaf, so the probe fragment is the only scan of the
-            // template. Routing and pruning only look at the probe fragment: a plan with two
-            // inputs clears the extracted predicates, which would disable region pruning.
-            let routing_plan = broadcast_join.probe_input().unwrap_or(remote_input);
+            // template: routing and pruning only look at the probe side, because a plan with two
+            // inputs clears the extracted predicates.
+            //
+            // The plan to route with is the probe's merge scan input, not the fragment the
+            // regions run: the fragment carries the shell of the probe side, whose predicates
+            // name the columns of the boundary (a filter on a renamed partition column, for
+            // instance), while pruning matches bare column names against the physical table and
+            // would keep the wrong regions. An ordinary `MergeScan` of the same side routes on
+            // exactly this plan, so the broadcast stage keeps the same region set.
+            let Some(routing_plan) = broadcast_join.probe_routing() else {
+                return Err(DataFusionError::Plan(
+                    "a materialized broadcast join has no probe routing plan".to_string(),
+                ));
+            };
             let Some(table_name) = Self::extract_full_table_name(routing_plan)? else {
                 return Err(DataFusionError::Plan(
                     "a materialized broadcast join has no region route table".to_string(),
@@ -1507,6 +1518,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
+    }
+
+    /// The shell of the probe fragment must not select the regions. The fragment is what the
+    /// regions run, so its predicates are written against the columns of the boundary: a filter
+    /// on a renamed partition column (`f.k = 7`, where the boundary's `k` is the physical
+    /// `other` of the review) is matched by bare name against the physical table, which would
+    /// read one region and silently drop the rows of the others. An ordinary `MergeScan` of the
+    /// same side routes on its own input, so the broadcast stage routes on the probe's merge scan
+    /// input and keeps the same, full region set.
+    #[tokio::test]
+    async fn broadcast_region_pruning_ignores_the_probe_shell() {
+        let (planner, probe, table_name) =
+            planner_and_plan(vec![0, 1], physical_partition_expressions()).await;
+        let LogicalPlan::Filter(filter) = &probe else {
+            panic!("the fixture filters the probe table")
+        };
+        // The routing plan of an ordinary `MergeScan`: the scan below, without the shell.
+        let routing_plan = filter.input.as_ref().clone();
+        let (routing_regions, _) = planner
+            .get_regions(&table_name, &routing_plan)
+            .await
+            .unwrap();
+        assert_all_logical_regions(routing_regions);
+
+        // The same predicate as the shell of the fragment keeps a single region.
+        let (fragment_regions, _) = planner.get_regions(&table_name, &probe).await.unwrap();
+        assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], fragment_regions);
+
+        let build = LogicalPlanBuilder::empty(true)
+            .project(vec![lit(1i64).alias("build_key")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let slot = MaterializedInput::new(build.schema().clone(), Vec::new()).into_logical_plan();
+        let template = LogicalPlanBuilder::from(slot)
+            .join_on(
+                probe.clone(),
+                JoinType::Inner,
+                vec![df_col("build_key").eq(df_col("logical.host"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let node = MaterializeBroadcastJoin::new(template, build).with_probe_routing(routing_plan);
+
+        // The stage keeps the whole route: routing on the fragment would drop the rows of the
+        // regions the shell's predicate excludes.
+        let routing = node
+            .probe_routing()
+            .expect("the stage carries the routing plan of the probe side");
+        let (regions, _) = planner.get_regions(&table_name, routing).await.unwrap();
+        assert_all_logical_regions(regions);
     }
 
     fn assert_all_logical_regions(mut regions: Vec<RegionId>) {

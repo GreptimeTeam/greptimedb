@@ -28,11 +28,14 @@
 //!
 //! - `remote_input` is the join template the regions run: its left input is a
 //!   [`MaterializedInput`] data slot, its right input is the probe fragment. The probe
-//!   fragment is the only table scan of `remote_input`, so it also selects the region
-//!   route of the merge stage.
+//!   fragment is the only table scan of `remote_input`.
 //! - `build_input` is the local child: a [`MaterializeLogicalPlan`] over the build side.
 //!   The frontend plans and executes it, binds the produced batches into the data slot,
 //!   and ships the plan with the data to the regions.
+//! - `probe_routing` is the plan the merge stage routes and prunes its regions with, when it
+//!   differs from the probe fragment: the fragment may carry a shell (a filter above a
+//!   renamed partition column, for instance) whose predicates an ordinary `MergeScan` never
+//!   routes on.
 //!
 //! The stage publishes no remote dynamic filters. Its output spans both joined tables, and a
 //! region remaps a pushed filter to its plan by unqualified column name, so a filter on a
@@ -59,6 +62,10 @@ pub struct MaterializeBroadcastJoin {
     ///
     /// [`Materialize`]: crate::dist_plan::MaterializeLogicalPlan
     build_input: LogicalPlan,
+    /// The plan the merge stage routes its regions with, when the probe fragment is not the
+    /// plan to prune on. It is the probe side's own merge scan input, i.e. what an ordinary
+    /// `MergeScan` routes with; the fragment stays what the regions run.
+    probe_routing: Option<Arc<LogicalPlan>>,
     /// Schema exposed to the local stage, i.e. the schema of `remote_input`.
     output_schema: DFSchemaRef,
 }
@@ -68,16 +75,21 @@ impl PartialOrd for MaterializeBroadcastJoin {
         let Self {
             remote_input,
             build_input,
+            probe_routing,
             output_schema,
         } = self;
         let Self {
             remote_input: other_remote_input,
             build_input: other_build_input,
+            probe_routing: other_probe_routing,
             output_schema: other_output_schema,
         } = other;
 
-        let ordering =
-            (remote_input, build_input).partial_cmp(&(other_remote_input, other_build_input));
+        let ordering = (remote_input, build_input, probe_routing).partial_cmp(&(
+            other_remote_input,
+            other_build_input,
+            other_probe_routing,
+        ));
         match ordering {
             Some(std::cmp::Ordering::Equal) if output_schema != other_output_schema => None,
             ordering => ordering,
@@ -141,7 +153,21 @@ impl MaterializeBroadcastJoin {
             output_schema: remote_input.schema().clone(),
             remote_input,
             build_input,
+            probe_routing: None,
         }
+    }
+
+    /// Routes the merge stage on `probe_routing` instead of on the probe fragment of the
+    /// template.
+    ///
+    /// The fragment is what the regions run, shell included, so its predicates name the
+    /// columns of the boundary rather than the columns of the table: a filter over a renamed
+    /// partition column must not select the regions, because pruning matches bare column names
+    /// and would keep the wrong ones. Pass the probe side's merge scan input to route exactly
+    /// as the ordinary `MergeScan` of that side does.
+    pub fn with_probe_routing(mut self, probe_routing: LogicalPlan) -> Self {
+        self.probe_routing = Some(Arc::new(probe_routing));
+        self
     }
 
     pub fn name() -> &'static str {
@@ -167,8 +193,8 @@ impl MaterializeBroadcastJoin {
 
     /// The probe fragment of the remote join: the plan the regions read for the probe side.
     ///
-    /// It is the only table scan of `remote_input`, so it selects the regions the stage runs on
-    /// and the partition predicates of the stage come from it.
+    /// It is the only table scan of `remote_input`. Routing uses [`Self::probe_routing`] when
+    /// the stage carries one, so the fragment only describes the rows the regions produce.
     pub fn probe_input(&self) -> Option<&LogicalPlan> {
         fn probe_of(plan: &LogicalPlan) -> Option<&LogicalPlan> {
             if let LogicalPlan::Join(join) = plan {
@@ -193,6 +219,12 @@ impl MaterializeBroadcastJoin {
         }
 
         probe_of(&self.remote_input)
+    }
+
+    /// The plan the merge stage selects its regions with: the probe side's merge scan input
+    /// when the stage was built from a distributed join, else the template's probe fragment.
+    pub fn probe_routing(&self) -> Option<&LogicalPlan> {
+        self.probe_routing.as_deref().or_else(|| self.probe_input())
     }
 }
 
@@ -293,5 +325,40 @@ mod tests {
             node.clone(),
             node.with_exprs_and_inputs(vec![], vec![]).unwrap()
         );
+    }
+
+    #[test]
+    fn probe_routing_overrides_the_probe_fragment() {
+        let probe = literal_plan("probe");
+        let slot = MaterializedInput::new(literal_plan("slot").schema().clone(), Vec::new())
+            .into_logical_plan();
+        let template = LogicalPlanBuilder::from(slot)
+            .join_on(
+                probe.clone(),
+                datafusion_expr::JoinType::Inner,
+                vec![col("slot").eq(col("probe"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let node = MaterializeBroadcastJoin::new(template, literal_plan("build"));
+        // Without a routing plan the stage routes on the fragment of the template.
+        assert_eq!(Some(&probe), node.probe_input());
+        assert_eq!(node.probe_input(), node.probe_routing());
+
+        let routing = literal_plan("probe_routing");
+        let routed = node.clone().with_probe_routing(routing.clone());
+        assert_eq!(Some(&routing), routed.probe_routing());
+        // The fragment the regions run is unchanged: only the route moves.
+        assert_eq!(node.probe_input(), routed.probe_input());
+        assert_eq!(node.remote_input(), routed.remote_input());
+        // The routing plan is part of the node's identity, so two stages that route
+        // differently are never treated as the same plan.
+        assert_ne!(node, routed);
+        let rebuilt = routed
+            .with_exprs_and_inputs(vec![], vec![routed.build_input().clone()])
+            .unwrap();
+        assert_eq!(routed, rebuilt);
+        assert_eq!(Some(&routing), rebuilt.probe_routing());
     }
 }
