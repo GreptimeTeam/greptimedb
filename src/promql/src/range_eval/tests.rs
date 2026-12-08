@@ -61,6 +61,22 @@ use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 type Row = (i64, Vec<Option<f64>>);
 
 #[test]
+fn expire_float_samples_at_timestamp_limits() {
+    let timestamps = [i64::MIN, -1, 0, i64::MAX];
+    for (bound, expired) in [
+        (i128::from(i64::MIN) - 1, 0),
+        (i128::from(i64::MIN), 1),
+        (-1, 2),
+        (0, 3),
+        (i128::from(i64::MAX) - 1, 3),
+        (i128::from(i64::MAX), 4),
+        (i128::from(i64::MAX) + 1, 4),
+    ] {
+        assert_eq!(super::expired_float_samples(&timestamps, bound), expired);
+    }
+}
+
+#[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
         let field = FieldSamples {

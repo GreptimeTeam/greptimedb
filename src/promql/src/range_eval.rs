@@ -338,13 +338,21 @@ fn accumulate(pending: &mut PendingBatch, index: usize, eval_ts: i64, fields: &[
 }
 
 fn expired_float_samples(timestamps: &[i64], lower: i128) -> usize {
+    // The range lower bound can extend beyond the stored timestamp domain.
+    let Ok(lower_in_domain) = i64::try_from(lower) else {
+        return if lower < i128::from(i64::MIN) {
+            0
+        } else {
+            timestamps.len()
+        };
+    };
     // Scrape-aligned steps usually advance by zero or one sample. Use binary
     // search when a step crosses more samples, including gaps or large steps.
     match timestamps {
         [] => 0,
-        [first, ..] if i128::from(*first) > lower => 0,
-        [_, second, rest @ ..] if i128::from(*second) <= lower => {
-            2 + rest.partition_point(|&timestamp| i128::from(timestamp) <= lower)
+        [first, ..] if *first > lower_in_domain => 0,
+        [_, second, rest @ ..] if *second <= lower_in_domain => {
+            2 + rest.partition_point(|&timestamp| timestamp <= lower_in_domain)
         }
         _ => 1,
     }
