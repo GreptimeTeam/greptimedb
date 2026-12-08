@@ -599,7 +599,7 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
         let file = version.ssts.levels()[0].files.values().next().unwrap();
         assert_eq!(file.meta_ref().file_id, encoded.file_id());
         let layer = &region.access_layer;
-        let prefix = crate::sst::location::narthex_file_dir(
+        let prefix = crate::sst::location::narthex_samples_dir(
             &layer.build_region_dir(region_id),
             encoded.file_id(),
         );
@@ -1251,6 +1251,8 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
         .find(|object| object.path.ends_with(".series"))
         .unwrap()
         .path;
+    let region_dir = region.access_layer.build_region_dir(region_id);
+    assert!(part.starts_with(&format!("{region_dir}index/{index_id}/")));
     series_reads.lock().unwrap().clear();
     let scan = async || -> WhateverResult<String> {
         let stream = engine

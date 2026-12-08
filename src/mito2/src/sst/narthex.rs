@@ -163,7 +163,7 @@ pub(crate) async fn write_samples(
             .before_create_narthex(RegionFileId::new(region_id, id))
             .await?;
     }
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(region_id), id);
+    let prefix = location::narthex_samples_dir(&layer.build_region_dir(region_id), id);
     let cache = request.cache_manager.write_cache();
     let store = cache.map_or_else(
         || layer.object_store().clone(),
@@ -309,7 +309,8 @@ pub(crate) async fn write_series(
         "build"
     };
     let id = FileId::random();
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(metadata.region_id), id);
+    let prefix =
+        location::narthex_series_index_dir(&layer.build_region_dir(metadata.region_id), id);
     let mut file = FileMeta {
         region_id: metadata.region_id,
         file_id: id,

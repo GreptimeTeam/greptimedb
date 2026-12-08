@@ -116,7 +116,7 @@ impl ColumnarSeriesFormat {
             metadata,
             store,
             file,
-            crate::sst::location::narthex_file_dir(&region_dir(), file.file_id),
+            crate::sst::location::narthex_series_index_dir(&region_dir(), file.file_id),
         )?)
     }
 
@@ -206,7 +206,7 @@ async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
     let mut manifest: Manifest =
         serde_json::from_slice(&store.read(&path.path).await.unwrap().to_bytes()).unwrap();
     manifest.prefix =
-        crate::sst::location::narthex_file_dir(&region_dir(), handle.meta_ref().file_id);
+        crate::sst::location::narthex_series_index_dir(&region_dir(), handle.meta_ref().file_id);
     manifest
 }
 fn request(names: &[&str]) -> SeriesReadRequest {
@@ -938,7 +938,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .collect();
     for drop_writer in [false, true] {
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let mut writer = format
             .writer(meta.clone(), store.clone(), &entry)
             .await
@@ -974,7 +974,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .unwrap();
     }
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
     writer.write(&batch(&keys, false, 0)).await.unwrap();
     assert!(writer.write(&batch(&keys, false, 0)).await.is_err());
@@ -1162,7 +1162,7 @@ async fn opendal_write_close_and_manifest_failures() {
             .build()
             .unwrap();
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let format = ColumnarSeriesFormat {
             block_rows: 1,
             ..Default::default()
@@ -1338,7 +1338,7 @@ async fn cancelled_finish_aborts_live_writer() {
     let store = store();
     let meta = metadata();
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let closing = Arc::new(tokio::sync::Notify::new());
     let observed = closing.clone();
     let layer = MockLayerBuilder::default()

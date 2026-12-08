@@ -193,8 +193,10 @@ mod tests {
             object_store::services::Fs::default().root(root.path().to_str().unwrap()),
         )
         .unwrap();
-        let dir =
-            crate::sst::location::narthex_file_dir("region/", store_api::storage::FileId::random());
+        let dir = crate::sst::location::narthex_series_index_dir(
+            "region/",
+            store_api::storage::FileId::random(),
+        );
         let mut outputs = Outputs {
             store: store.clone(),
             active: None,

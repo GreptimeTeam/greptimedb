@@ -1879,7 +1879,7 @@ async fn narthex_index_open_error_falls_back_to_samples() {
     let index = version.ssts.series_indexes().values().next().unwrap();
     let dir = region.access_layer.build_region_dir(id);
     *failed_path.lock().unwrap() = crate::sst::location::narthex_manifest_path(
-        &crate::sst::location::narthex_file_dir(&dir, index.meta_ref().file_id),
+        &crate::sst::location::narthex_series_index_dir(&dir, index.meta_ref().file_id),
     );
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())

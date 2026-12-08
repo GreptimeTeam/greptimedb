@@ -146,7 +146,7 @@ impl ColumnarReader {
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
             return Err(invalid("expected Narthex series file"));
         };
-        let prefix = location::narthex_file_dir(region_dir, file.file_id);
+        let prefix = location::narthex_series_index_dir(region_dir, file.file_id);
         let path = location::narthex_manifest_path(&prefix);
         let length = index.manifest_size;
         require(

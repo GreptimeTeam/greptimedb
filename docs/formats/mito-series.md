@@ -11,7 +11,7 @@ Region manifests serialize these roles as `narthex_samples` and
 
 ## Region manifest
 
-A series index owns `<region_dir>/<file_id>/manifest.json` and its
+A series index owns `<region_dir>/index/<file_id>/manifest.json` and its
 `part-<n>.series` objects. The region manifest records the manifest size and
 each part's `file_size` in part-ID order. The
 [samples layout](mito-samples.md) uses inline part tails.
@@ -57,9 +57,9 @@ from that identifier and from column-encoding and compression identifiers.
 One immutable artifact owns the following objects under a unique generation:
 
 ```text
-<region_dir>/<file_id>/manifest.json
-<region_dir>/<file_id>/part-0.series
-<region_dir>/<file_id>/part-1.series
+<region_dir>/index/<file_id>/manifest.json
+<region_dir>/index/<file_id>/part-0.series
+<region_dir>/index/<file_id>/part-1.series
 ...
 ```
 

@@ -645,17 +645,30 @@ impl FileMeta {
 
     /// Returns the authoritative object path, using the first part for Narthex samples.
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
+        let region_dir =
+            || location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
         match &self.format {
+            FileFormat::NarthexSamples(_) => {
+                let dir = location::narthex_samples_dir(&region_dir(), self.file_id);
+                location::narthex_part_path(&dir, 0, "samples")
+            }
+            FileFormat::NarthexSeriesIndex(_) => {
+                let dir = location::narthex_series_index_dir(&region_dir(), self.file_id);
+                location::narthex_manifest_path(&dir)
+            }
             FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
-            format => {
-                let region_dir =
-                    location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
-                let file_dir = location::narthex_file_dir(&region_dir, self.file_id);
-                if matches!(format, FileFormat::NarthexSamples(_)) {
-                    location::narthex_part_path(&file_dir, 0, "samples")
-                } else {
-                    location::narthex_manifest_path(&file_dir)
-                }
+        }
+    }
+
+    /// Resolves a Narthex artifact directory against the physical owner's region.
+    pub(crate) fn narthex_dir(&self, region_dir: &str) -> Option<String> {
+        match self.format {
+            FileFormat::Parquet => None,
+            FileFormat::NarthexSamples(_) => {
+                Some(location::narthex_samples_dir(region_dir, self.file_id))
+            }
+            FileFormat::NarthexSeriesIndex(_) => {
+                Some(location::narthex_series_index_dir(region_dir, self.file_id))
             }
         }
     }
@@ -666,6 +679,7 @@ impl FileMeta {
         region_dir: &str,
     ) -> Option<Vec<crate::series_index::artifact::ArtifactObject>> {
         use crate::series_index::artifact::ArtifactObject;
+        let dir = self.narthex_dir(region_dir)?;
         let part_object = |dir: &str, extension, id, file_size, tail_size| ArtifactObject {
             path: location::narthex_part_path(dir, id, extension),
             file_size,
@@ -673,20 +687,16 @@ impl FileMeta {
         };
         match &self.format {
             FileFormat::Parquet => None,
-            FileFormat::NarthexSamples(meta) => {
-                let dir = location::narthex_file_dir(region_dir, self.file_id);
-                Some(
-                    meta.parts
-                        .iter()
-                        .enumerate()
-                        .map(|(id, part)| {
-                            part_object(&dir, "samples", id, part.file_size, Some(part.tail_size))
-                        })
-                        .collect(),
-                )
-            }
+            FileFormat::NarthexSamples(meta) => Some(
+                meta.parts
+                    .iter()
+                    .enumerate()
+                    .map(|(id, part)| {
+                        part_object(&dir, "samples", id, part.file_size, Some(part.tail_size))
+                    })
+                    .collect(),
+            ),
             FileFormat::NarthexSeriesIndex(meta) => {
-                let dir = location::narthex_file_dir(region_dir, self.file_id);
                 let mut objects = Vec::with_capacity(meta.parts.len() + 1);
                 objects.extend(
                     meta.parts
@@ -1710,7 +1720,11 @@ mod tests {
                 ..Default::default()
             };
             assert!(meta.valid_inventory());
-            let dir = format!("owner/{}/", meta.file_id);
+            let dir = if manifest_size.is_some() {
+                format!("owner/index/{}/", meta.file_id)
+            } else {
+                format!("owner/{}/", meta.file_id)
+            };
             let objects = meta.narthex_objects("owner/").unwrap();
             let entries: Vec<_> = objects
                 .into_iter()

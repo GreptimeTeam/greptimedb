@@ -873,13 +873,19 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
     let layer = &env.region.access_layer;
     let id = FileId::random();
     let region_dir = layer.build_region_dir(region_id);
-    let prefix = location::narthex_file_dir(&region_dir, id);
+    let prefix = location::narthex_series_index_dir(&region_dir, id);
+    let orphan_id = FileId::random();
+    let orphan_dir = location::narthex_series_index_dir(&region_dir, orphan_id);
+    let orphan_manifest = location::narthex_manifest_path(&orphan_dir);
+    let samples_id = FileId::random();
+    let samples_dir = location::narthex_samples_dir(&region_dir, samples_id);
+    let samples_part = location::narthex_part_path(&samples_dir, 0, "samples");
     let paths = [
         format!("{prefix}manifest.json"),
         format!("{prefix}part-0"),
         format!("{prefix}part-1"),
     ];
-    for path in &paths {
+    for path in paths.iter().chain([&orphan_manifest, &samples_part]) {
         layer
             .object_store()
             .write(path, "narthex".as_bytes())
@@ -888,15 +894,15 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
     }
     let entries = env
         .worker
-        .list_from_object_store(region_id, 3)
+        .list_from_object_store(region_id, 5)
         .await
         .unwrap();
     let entries: Vec<_> = entries
         .into_iter()
-        .filter(|entry| crate::sst::location::parse_narthex_file_id(entry.path()) == Some(id))
+        .filter(|entry| location::parse_narthex_file_id(entry.path()).is_some())
         .collect();
-    assert_eq!(entries.len(), 3);
     let removed = RemovedFile::Narthex(id);
+    let orphan = RemovedFile::Narthex(orphan_id);
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
     for (manifest, readers) in [
         (HashMap::from([(id, None)]), HashSet::new()),
@@ -912,27 +918,88 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
             &HashSet::from([&removed]),
             threshold,
         );
-        assert!(delete.is_empty());
+        assert_eq!(
+            delete.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([orphan.clone(), RemovedFile::Narthex(samples_id)])
+        );
     }
-    let DeletableFiles { files: delete, .. } = env.worker.filter_deletable_files(
+    let DeletableFiles {
+        files,
+        narthex_parts,
+        ..
+    } = env.worker.filter_deletable_files(
         region_id,
         false,
         entries,
-        &HashMap::new(),
+        &HashMap::from([(id, None), (samples_id, None)]),
         &HashSet::new(),
         &HashSet::new(),
-        &HashSet::from([&removed]),
+        &HashSet::new(),
         threshold,
     );
-    assert_eq!(delete, vec![removed]);
+    assert_eq!(files, vec![orphan]);
     env.worker
-        .delete_files(region_id, &delete, &HashMap::new())
+        .delete_files(region_id, &files, &narthex_parts)
         .await
         .unwrap();
-    assert!(!layer.object_store().exists(&prefix).await.unwrap());
+    assert!(!layer.object_store().exists(&orphan_dir).await.unwrap());
+    assert!(layer.object_store().exists(&samples_part).await.unwrap());
     for path in paths {
-        assert!(!layer.object_store().exists(&path).await.unwrap());
+        assert!(layer.object_store().exists(&path).await.unwrap());
     }
+}
+
+#[tokio::test]
+async fn test_fast_gc_reclaims_narthex_generations_by_id() {
+    let env = IndexGcTestEnv::new(false).await;
+    let region_id = env.meta.region_id;
+    let layer = &env.region.access_layer;
+    let region_dir = layer.build_region_dir(region_id);
+    let samples_id = FileId::random();
+    let index_id = FileId::random();
+    let samples = location::narthex_part_path(
+        &location::narthex_samples_dir(&region_dir, samples_id),
+        0,
+        "samples",
+    );
+    let manifest =
+        location::narthex_manifest_path(&location::narthex_series_index_dir(&region_dir, index_id));
+    for path in [&samples, &manifest] {
+        layer
+            .object_store()
+            .write(path, b"partial".as_slice())
+            .await
+            .unwrap();
+    }
+    let expired = HashSet::from([
+        RemovedFile::Narthex(samples_id),
+        RemovedFile::Narthex(index_id),
+    ]);
+    let removed_files = BTreeMap::from([(Timestamp::new_millisecond(0), expired.clone())]);
+    let DeletableFiles {
+        files,
+        narthex_parts,
+        ..
+    } = env
+        .worker
+        .list_to_be_deleted_files(
+            region_id,
+            false,
+            &HashMap::new(),
+            &HashSet::new(),
+            removed_files,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(files.iter().cloned().collect::<HashSet<_>>(), expired);
+    assert!(narthex_parts.is_empty());
+    env.worker
+        .delete_files(region_id, &files, &narthex_parts)
+        .await
+        .unwrap();
+    assert!(!layer.object_store().exists(&samples).await.unwrap());
+    assert!(!layer.object_store().exists(&manifest).await.unwrap());
 }
 
 /// A full-listing pass reclaims a narthex artifact through the parts its own
@@ -944,7 +1011,10 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
     let region_id = env.meta.region_id;
     let store = env.region.access_layer.object_store();
     let id = FileId::random();
-    let dir = location::narthex_file_dir(&env.region.access_layer.build_region_dir(region_id), id);
+    let dir = location::narthex_series_index_dir(
+        &env.region.access_layer.build_region_dir(region_id),
+        id,
+    );
     let listed = [
         write_and_list_entry(store, &format!("{dir}manifest.json")).await,
         write_and_list_entry(store, &format!("{dir}part-0")).await,
@@ -1063,7 +1133,7 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
     .await;
     let store = region.access_layer.object_store();
     let id = FileId::random();
-    let dir = location::narthex_file_dir(&region.access_layer.build_region_dir(region_id), id);
+    let dir = location::narthex_samples_dir(&region.access_layer.build_region_dir(region_id), id);
     let judged = write_and_list_entry(store, &format!("{dir}part-0")).await;
     // Appended after the pass took its listing, so this pass never judges it.
     write_and_list_entry(store, &format!("{dir}part-1")).await;
@@ -1134,7 +1204,7 @@ async fn test_narthex_artifact_gc_keeps_unreferenced_subdirectory_of_live_artifa
     let live_id = FileId::random();
     // A UUID directory nothing references: not an artifact of its own.
     let nested_id = FileId::random();
-    let live_dir = location::narthex_file_dir(&region_dir, live_id);
+    let live_dir = location::narthex_samples_dir(&region_dir, live_id);
     let live_objects = [
         format!("{live_dir}manifest.json"),
         format!("{live_dir}part-0"),
@@ -1240,7 +1310,7 @@ async fn test_narthex_artifact_gc_requires_age_for_every_object() {
     let layer = &env.region.access_layer;
     let id = FileId::random();
     let prefix =
-        crate::sst::location::narthex_file_dir(&layer.build_region_dir(env.meta.region_id), id);
+        location::narthex_series_index_dir(&layer.build_region_dir(env.meta.region_id), id);
     let old = write_and_list_entry(layer.object_store(), &format!("{prefix}part-0")).await;
     // A missing timestamp must withhold the entire artifact even if another
     // part has a known, sufficiently old timestamp.
