@@ -51,11 +51,11 @@ status. -->
 
 ### Storage format or public API changes
 
-<!-- Delete this subsection if none. Otherwise keep the bold summary line,
-state which direction breaks, and fill every row of the matrix. Cite evidence
-per row: a test name, a manual check, or "not verified". Example summary:
-"SST metadata gains a new field. New versions read both layouts; versions
-before v1.4 cannot read the new layout." -->
+<!-- Delete this subsection if none. Otherwise keep the bold summary line and
+fill every row of the matrix. Cite evidence per row: a test name, a manual
+check, or "not verified", and state any row that does not hold. Example
+summary: "The region manifest gains an optional field. Older readers ignore it
+and newer readers default it, so both directions decode the same manifest." -->
 
 **Storage/API impact:**
 
