@@ -112,6 +112,19 @@ pub struct CompatibilitySidecar {
 /// `Arc<ChargeGuard>` wrapper allocation; the wrapper is not free. Cloning the
 /// `Arc` only increments its reference count and allocates nothing. The charge
 /// is counted once and released only when the last reference is dropped.
+///
+/// The reservation should cover every relevant heap allocation reachable
+/// through the shared owner, not only an obvious payload buffer. For example,
+/// a `bytes::Bytes::from_owner` payload keeps the owner value (and any `Vec`
+/// header it contains) in a separate `Box` next to the bytes buffer; both
+/// allocations are shared with every clone of the owner and both belong in the
+/// reservation.
+///
+/// Every owner that can reach the shared allocation must keep a clone for the
+/// whole time it can reach it, including owners outside the queue: admission
+/// only moves the guards attached to a record into that record's
+/// retained-request handle, so it cannot account for unrelated external
+/// owners.
 pub type SharedCharge = Arc<ChargeGuard>;
 
 /// The retained-charge estimate supplied when a record is constructed.
@@ -133,9 +146,10 @@ pub enum RecordCharge {
         /// `first_peer.addr` string buffer, the sidecar's column vector and
         /// the heap allocations inside each column schema, the planned
         /// policy's `engine` string, the row-attribution span vector, and the
-        /// backing buffer of the `shared` guard vector. It excludes every
-        /// allocation represented by a [`SharedCharge`], which is charged once
-        /// through that shared guard instead.
+        /// backing buffer of the `shared` guard vector (which moves with the
+        /// guards to the retained-request handle at admission). It excludes
+        /// every allocation represented by a [`SharedCharge`], which is
+        /// charged once through that shared guard instead.
         ///
         /// Estimate each dynamically sized buffer by its retained capacity,
         /// not by its current length: use `String::capacity` and
@@ -180,7 +194,23 @@ pub enum RecordCharge {
         /// the guard covers the shared backing allocation and its
         /// `Arc<ChargeGuard>` wrapper; the shared charge is counted once for
         /// all holders, not in `exclusive_bytes`, and is released by the last
-        /// reference. Cloning a guard does not allocate.
+        /// reference. Cloning a guard does not allocate. The reservation
+        /// should cover every relevant allocation reachable through the shared
+        /// owner, not only the payload buffer: a `Bytes::from_owner` payload,
+        /// for example, also owns a separate `Box` holding the owner value.
+        ///
+        /// Admission moves every shared guard into the retained-request handle
+        /// conservatively: it cannot tell which guards cover memory reachable
+        /// from the request, so a guard covering a record-only allocation also
+        /// stays charged until the last request handle drops, even though that
+        /// memory is freed with the record. This can make the ledger reject
+        /// with
+        /// [`RejectReason::FullBytes`](crate::write_queue::RejectReason::FullBytes)
+        /// earlier than the actual retained bytes require. Transferring a guard
+        /// into the handle protects the request path only: an owner outside the
+        /// queue that can still reach the shared allocation must hold its own
+        /// clone of the same `SharedCharge` for as long as it can reach it. The
+        /// API cannot enforce that, so it is the caller's responsibility.
         shared: Vec<SharedCharge>,
     },
     /// The caller cannot provide a safe estimate for the retained charge;
@@ -206,8 +236,43 @@ impl RecordCharge {
 /// the raw `Arc<RegionRequest>` is never exposed, so every owner of the
 /// request allocation also owns its charge. Cloning an `Arc<RetainedRequest>`
 /// shares one accounted allocation; dropping the last clone releases the
-/// request reference before the charge, so the ledger cannot release the
-/// request-owned charge while the request allocation is still retained.
+/// request reference, then the shared guards recorded with the record charge,
+/// and finally the charge, so the ledger cannot release a request-owned charge
+/// while the request allocation or an allocation its guards cover is still
+/// retained.
+///
+/// Holding this handle does not confer settlement ownership, and it cannot
+/// keep a settlement owner alive by itself.
+/// [`AdmittedRecord`](crate::write_queue::AdmittedRecord) is the settlement
+/// owner: it must remain alive and owned across the entire replay lifecycle,
+/// and its `settle` publishes the terminal result and consumes the owner
+/// instead of acquiring ownership. This core starts no replay from a retained
+/// request, and callers must not start one either; a future replay runtime
+/// must keep the owner through the invocation and settle an unresolved
+/// submission as
+/// [`FinalSettlement::IssueUnknown`](crate::write_queue::FinalSettlement::IssueUnknown).
+/// It must also design its own invocation/evidence guard so a worker panic,
+/// cancellation or exit cannot fall back to `ReplayNotSent`.
+///
+/// The charge here protects the retained request and the guards this handle
+/// holds. It does not cover independently allocated copies of the request.
+///
+/// Ref-counted handles that share an allocation with the retained request,
+/// such as `bytes::Bytes` clones, must not outlive this handle unless the
+/// caller also retains the corresponding
+/// [`SharedCharge`](crate::write_queue::SharedCharge). Such a handle does not
+/// allocate new backing storage; it keeps the shared allocation reachable, so
+/// that charge must stay alive until the last reachable handle is released.
+/// The `SharedCharge` must cover the shared allocation and any wrapper
+/// allocation the charge model includes.
+///
+/// Cloning the entire [`RegionRequest`] creates an independently owned
+/// request object and may allocate additional protobuf and nested buffers.
+/// Those allocations are outside this handle's charge and must be separately
+/// estimated and accounted for by the component creating the clone. Holding
+/// the original request's `SharedCharge` does not account for them. Any shared
+/// backing allocation the clone still references still requires its
+/// `SharedCharge` to remain alive.
 ///
 /// The charge covers the caller's exclusive estimate and the per-request
 /// overhead. The estimate includes the complete `Arc<RegionRequest>`
@@ -217,23 +282,61 @@ impl RecordCharge {
 /// request allocation. Record-owned overhead is released separately when the
 /// record is settled.
 ///
-/// The charge does not follow copies of the request data. [`Self::request`]
-/// only borrows the retained allocation; a caller that deep-copies a
-/// `RegionRequest` (for example to give a transport a distinct buffer) creates
-/// memory owned by that caller, outside this charge. Transport-layer and
-/// replay-time copies are outside this accounting and must be bounded by the
-/// component that creates them.
+/// # Transport contract
+///
+/// The replay transport must hold a clone of the `Arc<RetainedRequest>` for
+/// the whole asynchronous operation. That clone keeps the request allocation,
+/// the shared guards and the request-owned charge alive while the RPC is in
+/// flight. [`Self::request`] borrows the retained allocation, so encoding a
+/// borrowed request never copies the payload.
+///
+/// The downstream entry point is the `Datanode` trait object:
+/// `handle_request(&self, request: Arc<RegionRequest>)`. The generic
+/// `RegionRequester::handle<R: Borrow<RegionRequest>>` method that accepts a
+/// borrowed request is an inherent method of that concrete client; it is not
+/// reachable through a `DatanodeRef` trait object, so the trait-object path
+/// always takes an owned `Arc<RegionRequest>`.
+///
+/// Future replay integration must therefore bridge the two with an
+/// ownership-preserving adapter that:
+///
+/// - holds the `Arc<RetainedRequest>` across the whole RPC, so the charge
+///   cannot be released while the request is in flight;
+/// - obtains an `Arc<RegionRequest>` clone of the same allocation as the
+///   retained request (through queue-crate code, not by exposing the raw
+///   pointer) and passes that clone to `handle_request`;
+/// - keeps the clone confined to the adapter until the RPC completes. It must
+///   not escape to code that may outlive the handle, because the charge
+///   protects only allocations reachable through `Arc<RetainedRequest>`
+///   clones;
+/// - never deep-copies the `RegionRequest` to give the transport its own
+///   buffer. A deep copy allocates memory outside this charge, owned by
+///   whoever copied it; any such buffer, and any other allocation the
+///   transport adds, is the allocating component's responsibility to bound.
+///
+/// This adapter is not implemented in this queue core; it is part of future
+/// replay integration.
 pub struct RetainedRequest {
-    /// Declared before the charge so the last clone drops the request
-    /// reference before releasing the charge.
+    /// Declared before the charge and the shared guards so the last clone
+    /// drops the request reference before releasing them.
     request: Arc<RegionRequest>,
+    /// Every shared guard the record charge carried, moved here at admission.
+    /// Admission cannot distinguish request-reachable allocations from
+    /// record-only ones, so all guards stay charged while this handle exists,
+    /// even after the record is settled.
+    _shared: Vec<SharedCharge>,
     _request_charge: ChargeGuard,
 }
 
 impl RetainedRequest {
-    fn new(request: Arc<RegionRequest>, request_charge: ChargeGuard) -> Self {
+    fn new(
+        request: Arc<RegionRequest>,
+        shared: Vec<SharedCharge>,
+        request_charge: ChargeGuard,
+    ) -> Self {
         Self {
             request,
+            _shared: shared,
             _request_charge: request_charge,
         }
     }
@@ -249,6 +352,31 @@ impl RetainedRequest {
     }
 
     /// Returns the retained region request payload.
+    ///
+    /// The borrow does not take settlement ownership, and this handle does not
+    /// tell the queue whether an external caller used the request. This core
+    /// starts no replay from a retained request, and callers must not start
+    /// one; a future caller that sends it must keep the
+    /// [`AdmittedRecord`](crate::write_queue::AdmittedRecord) settlement owner
+    /// alive through the whole RPC and settle an unresolved submission as
+    /// [`FinalSettlement::IssueUnknown`](crate::write_queue::FinalSettlement::IssueUnknown);
+    /// `settle` publishes the result and consumes the owner, it does not
+    /// acquire ownership.
+    ///
+    /// Ref-counted handles derived from this borrow that share an allocation
+    /// with the retained request, such as `bytes::Bytes` clones, must not
+    /// outlive this `RetainedRequest` unless the caller also retains the
+    /// matching [`SharedCharge`](crate::write_queue::SharedCharge). The borrow
+    /// transfers no charge and grants no ownership, so an uncharged shared
+    /// handle that escapes can keep the shared allocation alive after its
+    /// charge is released.
+    ///
+    /// Cloning the entire [`RegionRequest`] creates independently owned
+    /// request state and may allocate new protobuf and nested buffers. Those
+    /// allocations are not covered by this handle or by the original
+    /// `SharedCharge`; the component that creates the clone must estimate and
+    /// account for them separately. Any shared backing allocation the clone
+    /// still references still requires its `SharedCharge` to remain alive.
     pub fn request(&self) -> &RegionRequest {
         &self.request
     }
@@ -328,6 +456,16 @@ pub struct RecordInit {
     /// The original materialized region request. Ownership is transferred to
     /// the record: the caller must not retain a clone, so the payload charge
     /// can follow the one retained request allocation.
+    ///
+    /// A caller that holds an `Arc<RegionRequest>` must move the same
+    /// allocation in with `Arc::try_unwrap`. When unwrapping fails because
+    /// another owner still holds the request, the candidate must fail closed
+    /// or be marked non-admissible; it must not fall back to
+    /// `RegionRequest::clone()`, which would create a second, uncharged
+    /// request allocation. The dispatcher's `RoutedWrite` retains its own
+    /// `Arc` after the first-round RPC and already uses `Arc::try_unwrap` on
+    /// several paths, so the first-failure hand-off should use the same
+    /// pattern.
     pub request: RegionRequest,
     /// Planning-time identity used to validate same-region replay.
     pub sidecar: CompatibilitySidecar,
@@ -418,9 +556,12 @@ impl Record {
         Ok(())
     }
 
-    /// Returns the current absolute deadline.
-    #[cfg(test)]
-    pub(crate) fn deadline(&self) -> Instant {
+    /// Returns the absolute retry deadline, derived from the admission instant
+    /// and the retry budget.
+    // Exercised by tests in this PR; the future replay adapter reads it in
+    // production. The lib-only build does not call it yet.
+    #[allow(dead_code)]
+    pub(crate) fn retry_deadline(&self) -> Instant {
         self.deadline
     }
 
@@ -453,6 +594,53 @@ impl Record {
         &self.sidecar
     }
 
+    // Read-only metadata accessors exercised by tests in this PR and used by
+    // the future replay adapter. The lib-only build does not call them yet.
+    // Copy-typed fields are returned by value; owned aggregates by reference,
+    // so no accessor clones or exposes internal state.
+
+    /// Returns the peer that received the original attempt.
+    #[allow(dead_code)]
+    pub(crate) fn first_peer(&self) -> &Peer {
+        &self.first_peer
+    }
+
+    /// Returns the ordinal of the original region attempt within the call.
+    #[allow(dead_code)]
+    pub(crate) fn first_round_ordinal(&self) -> u32 {
+        self.first_round_ordinal
+    }
+
+    /// Returns the slot of the original attempt within its peer batch.
+    #[allow(dead_code)]
+    pub(crate) fn peer_batch_slot(&self) -> u32 {
+        self.peer_batch_slot
+    }
+
+    /// Returns the immutable first-round outcome.
+    #[allow(dead_code)]
+    pub(crate) fn disposition(&self) -> FirstRoundDisposition {
+        self.disposition
+    }
+
+    /// Returns the retry hint observed during the first round.
+    #[allow(dead_code)]
+    pub(crate) fn retry_hint(&self) -> RetryHint {
+        self.retry_hint
+    }
+
+    /// Returns the row ownership retained for replay acknowledgement.
+    #[allow(dead_code)]
+    pub(crate) fn attribution(&self) -> &WriteAttribution {
+        &self.attribution
+    }
+
+    /// Returns the planning decisions replay must not recompute.
+    #[allow(dead_code)]
+    pub(crate) fn planned_policy(&self) -> &ReplayPolicy {
+        &self.planned_policy
+    }
+
     /// Returns the region targeted by the retained request.
     ///
     /// The request must be a single-entry insert or delete, or a bulk insert.
@@ -462,22 +650,60 @@ impl Record {
         write_region_id(&self.request).ok()
     }
 
-    /// Returns a retained-request handle that carries `request_charge`.
+    /// Returns a retained-request handle that carries `request_charge` and the
+    /// record's shared charges.
     ///
     /// This is the only way to obtain the request shared with replay. The raw
     /// `Arc<RegionRequest>` is never exposed, so no caller can retain the
     /// request allocation while the ledger releases its request-owned charge:
     /// cloning the returned handle keeps the request and the charge alive
-    /// together.
-    pub(crate) fn retain_request(&self, request_charge: ChargeGuard) -> RetainedRequest {
-        RetainedRequest::new(Arc::clone(&self.request), request_charge)
+    /// together. Every shared charge attached to the record moves to the
+    /// handle, including guards that cover only record-owned memory, because
+    /// admission cannot tell which allocations the request can still reach
+    /// after the record is settled.
+    pub(crate) fn retain_request(&mut self, request_charge: ChargeGuard) -> RetainedRequest {
+        RetainedRequest::new(
+            Arc::clone(&self.request),
+            self.take_shared_charges(),
+            request_charge,
+        )
     }
 
-    /// Returns the drop-fallback settlement for a record.
+    /// Moves the shared charges out of the record charge for
+    /// [`Self::retain_request`].
     ///
-    /// Always [`FinalSettlement::ReplayNotSent`]. The value takes no record on
-    /// purpose: it stays valid when settlement is interrupted after the record
-    /// has been released.
+    /// Moving rather than cloning keeps the record from releasing a shared
+    /// charge while the request handle can still reach the allocation it
+    /// covers.
+    fn take_shared_charges(&mut self) -> Vec<SharedCharge> {
+        match self.charge.as_mut() {
+            Some(RecordCharge::Estimated { shared, .. }) => std::mem::take(shared),
+            Some(RecordCharge::Unmeasurable) | None => Vec::new(),
+        }
+    }
+
+    /// Returns the drop-fallback settlement.
+    ///
+    /// Always [`FinalSettlement::ReplayNotSent`], without consulting replay
+    /// authorization, invocation state or submission. The queue core starts no
+    /// replay and tracks none of those facts, so it observed no submission.
+    ///
+    /// This is a caller contract, not a type-system guarantee: the retained
+    /// request is reachable through [`RetainedRequest`], so an external caller
+    /// could start a transport before the record is dropped. The core does not
+    /// replay from a retained request. A future replay path must keep the
+    /// settlement owner
+    /// ([`AdmittedRecord`](crate::write_queue::AdmittedRecord)) alive across
+    /// the whole lifecycle and settle from preserved invocation evidence:
+    /// once an invocation may have entered the may-submit phase, or an
+    /// abnormal exit leaves it unprovable whether it started, an unresolved
+    /// submission must settle as [`FinalSettlement::IssueUnknown`], never as
+    /// this variant. `settle` publishes the result and consumes the owner; it
+    /// does not acquire ownership. Authorization alone would not invalidate
+    /// the variant — an attempt reliably cancelled before its transport
+    /// invocation is still not sent — but this core cannot prove that for an
+    /// untracked attempt. The value takes no record on purpose: it stays valid
+    /// when settlement is interrupted after the record has been released.
     pub(crate) fn implicit_settlement() -> FinalSettlement {
         FinalSettlement::ReplayNotSent
     }
@@ -501,8 +727,12 @@ impl Record {
         self.entry_id = Some(entry_id);
     }
 
-    /// Removes the retained-charge estimate from the record. Dropping the
-    /// returned value releases the shared charges this record held.
+    /// Removes the retained-charge estimate from the record.
+    ///
+    /// Admission moves the shared charges to the retained-request handle, so a
+    /// settled record no longer holds them and dropping this value releases no
+    /// shared charge. A record that never reached admission still holds its
+    /// shared charges, which dropping the returned value releases.
     pub(crate) fn take_charge(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
@@ -575,16 +805,73 @@ mod tests {
     }
 
     #[test]
+    fn test_metadata_accessors_match_init() {
+        let first_peer = Peer {
+            id: 42,
+            addr: "10.0.0.7:4001".to_string(),
+        };
+        let sidecar = CompatibilitySidecar {
+            table: TableIdent {
+                table_id: 1024,
+                version: 5,
+            },
+            route_version: 11,
+            partition_expr_version: 13,
+            columns: Vec::new(),
+        };
+        let planned_policy = ReplayPolicy {
+            engine: "test-engine".to_string(),
+            append_mode: true,
+            instant_ttl: true,
+            primary_key_encoding: PrimaryKeyEncoding::Sparse,
+            flow_decision: FlowDecision::FlowSource,
+        };
+        let attribution = WriteAttribution::new(3, None);
+        let record = Record::new(RecordInit {
+            region_id: RegionId::new(1024, 7),
+            first_peer: first_peer.clone(),
+            first_round_ordinal: 7,
+            peer_batch_slot: 3,
+            disposition: FirstRoundDisposition::FirstRoundUnknown,
+            retry_hint: RetryHint::RetryAfterRouteRefresh,
+            attribution: attribution.clone(),
+            request: RegionRequest::default(),
+            sidecar: sidecar.clone(),
+            planned_policy: planned_policy.clone(),
+            retry_budget: Duration::from_secs(30),
+            charge: RecordCharge::Unmeasurable,
+        })
+        .unwrap();
+
+        assert_eq!(record.first_peer(), &first_peer);
+        assert_eq!(record.first_round_ordinal(), 7);
+        assert_eq!(record.peer_batch_slot(), 3);
+        assert_eq!(
+            record.disposition(),
+            FirstRoundDisposition::FirstRoundUnknown
+        );
+        assert_eq!(record.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+        // `WriteAttribution` is not `PartialEq`; compare its observable shape.
+        assert_eq!(record.attribution().row_count(), 3);
+        assert!(!record.attribution().is_tracked());
+        assert_eq!(record.sidecar(), &sidecar);
+        assert_eq!(record.planned_policy(), &planned_policy);
+        let now = Instant::now();
+        assert!(record.retry_deadline() > now);
+        assert!(record.retry_deadline() <= now + Duration::from_secs(30));
+    }
+
+    #[test]
     fn test_start_admission_window_overflow_leaves_window_unchanged() {
         let mut record = record();
         record.retry_budget = Duration::MAX;
-        let before = record.deadline();
+        let before = record.retry_deadline();
 
         assert_eq!(
             record.start_admission_window(Instant::now()),
             Err(RecordInitError::DeadlineOverflow)
         );
-        assert_eq!(record.deadline(), before);
+        assert_eq!(record.retry_deadline(), before);
     }
 
     #[test]

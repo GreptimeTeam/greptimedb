@@ -13,16 +13,19 @@
 // limitations under the License.
 
 use std::mem::{align_of, size_of};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use api::v1::ArrowIpc;
 use api::v1::region::region_request::Body;
 use api::v1::region::{
     BulkInsertRequest, DeleteRequest, DeleteRequests, InsertRequest, InsertRequests, RegionRequest,
+    bulk_insert_request,
 };
+use bytes::Bytes;
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use store_api::codec::PrimaryKeyEncoding;
@@ -199,6 +202,101 @@ fn bulk_insert_request(region_id: RegionId) -> RegionRequest {
     }
 }
 
+/// Builds a bulk-insert request carrying a real Arrow IPC payload.
+fn arrow_ipc_bulk_request(region_id: RegionId, payload: Bytes) -> RegionRequest {
+    RegionRequest {
+        header: None,
+        body: Some(Body::BulkInsert(BulkInsertRequest {
+            region_id: region_id.as_u64(),
+            partition_expr_version: None,
+            aligned_schema_version: None,
+            skip_wal: false,
+            body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
+                schema: Bytes::new(),
+                data_header: Bytes::new(),
+                payload,
+            })),
+        })),
+    }
+}
+
+/// Returns the Arrow IPC payload retained by a bulk-insert request.
+fn bulk_payload(request: &RegionRequest) -> &Bytes {
+    match request.body.as_ref() {
+        Some(Body::BulkInsert(bulk)) => match bulk.body.as_ref() {
+            Some(bulk_insert_request::Body::ArrowIpc(ipc)) => &ipc.payload,
+            _ => panic!("expected an Arrow IPC bulk-insert body"),
+        },
+        _ => panic!("expected a bulk-insert request"),
+    }
+}
+
+/// Drop probe for [`SharedPayloadOwner`].
+///
+/// A static avoids adding a heap allocation to the shared estimate: an
+/// `Arc<AtomicBool>` probe would itself be retained by the request and would
+/// have to be accounted for.
+static PAYLOAD_DROPPED: AtomicBool = AtomicBool::new(false);
+/// The real payload backing allocation with an observable destruction probe.
+///
+/// [`Bytes::from_owner`] drops the owner when the last clone of the resulting
+/// `Bytes` is dropped, so the probe flips exactly when the shared payload
+/// allocation is destroyed.
+struct SharedPayloadOwner {
+    data: Vec<u8>,
+}
+
+impl AsRef<[u8]> for SharedPayloadOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for SharedPayloadOwner {
+    fn drop(&mut self) {
+        PAYLOAD_DROPPED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Test layout model for the `bytes` 1.11.1 `Bytes::from_owner` wrapper.
+///
+/// `Bytes::from_owner` allocates a separate `Box<Owned<T>>` holding a
+/// reference count and the owner value. `Owned<T>` is private to the crate
+/// and is not a stable public ABI, so this mirrors its field order and
+/// `repr(C)` layout rather than depending on the real type. The owner value
+/// (including its `Vec` header) is stored inline here; the owned `Vec`'s
+/// backing buffer is a different allocation and must be estimated from its
+/// capacity. Allocator metadata and size-class rounding are outside the
+/// repository's accounting model.
+#[repr(C)]
+struct BytesOwnedModel<T> {
+    ref_cnt: AtomicUsize,
+    owner: T,
+}
+
+fn owned_wrapper_bytes<T>() -> u64 {
+    size_of::<BytesOwnedModel<T>>() as u64
+}
+
+/// Builds a record from the standard fixture with a custom request.
+fn record_with_request(charge: RecordCharge, request: RegionRequest) -> Record {
+    let mut init = record_init(charge, Duration::from_secs(60));
+    init.request = request;
+    Record::new(init).unwrap()
+}
+
+/// Exclusive dynamic bytes of the standard record fixture, excluding the
+/// request's `Arc` allocation and the shared-guard vector.
+///
+/// The fixture's attribution span vector and sidecar column vector are empty,
+/// so they allocate nothing. Both retained strings are built from literals, so
+/// their capacity equals their length.
+fn fixture_exclusive_bytes() -> u64 {
+    let init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+    (init.first_peer.addr.capacity() + init.planned_policy.engine.capacity()) as u64
+        + init.sidecar.columns.capacity() as u64 * size_of::<ColumnCompatibility>() as u64
+}
+
 fn shared_guard_vec(shared: &SharedCharge) -> Vec<SharedCharge> {
     vec![Arc::clone(shared)]
 }
@@ -339,7 +437,7 @@ fn test_admission_starts_retry_window() {
     let first_id = {
         let accepted = first.record();
         let after_admit = Instant::now();
-        let deadline = accepted.deadline();
+        let deadline = accepted.retry_deadline();
         // Acceptance restarts a full retry window.
         assert!(deadline > stale);
         assert!(deadline > after_admit + Duration::from_secs(59));
@@ -379,7 +477,7 @@ fn test_zero_retry_budget_closes_window_at_admission() {
     // A zero budget closes the window at acceptance: the deadline is not
     // after the moment admission returns.
     assert!(!record.is_before_deadline_at(Instant::now()));
-    assert!(record.deadline() <= Instant::now());
+    assert!(record.retry_deadline() <= Instant::now());
 }
 
 #[test]
@@ -967,11 +1065,12 @@ fn test_shared_charge_is_counted_once_and_released_after_last_record() {
     drop(shared);
     assert_eq!(ledger.retained_bytes(), 50 + first_total + second_total);
 
-    first.settle(FinalSettlement::Applied);
+    // This test executes no replay; settle with the no-replay outcome.
+    first.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 50 + second_total);
     assert_eq!(ledger.retained_records(), 1);
 
-    second.settle(FinalSettlement::Applied);
+    second.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1007,7 +1106,7 @@ fn test_admission_rejects_foreign_shared_charge_without_accounting_changes() {
 
     drop(local_charge);
     assert_eq!(ledger.retained_bytes(), 25 + total);
-    admitted.settle(FinalSettlement::Applied);
+    admitted.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 
@@ -1086,13 +1185,188 @@ fn test_shared_charge_and_vec_buffer_are_accounted_once() {
         "both records still hold the shared charge"
     );
 
-    first.settle(FinalSettlement::Applied);
+    // This test executes no replay; settle with the no-replay outcome.
+    first.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), shared_bytes + second_total);
     assert_eq!(ledger.retained_records(), 1);
 
-    second.settle(FinalSettlement::Applied);
+    second.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
+}
+
+#[test]
+fn test_shared_charge_stays_charged_while_retained_request_handle_exists() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    // One payload allocation shared by both records. The reservation covers
+    // the shared allocation and the Arc<ChargeGuard> wrapper.
+    let shared_bytes = 96 + test_arc_overhead::<ChargeGuard>();
+    let shared = Arc::new(ledger.reserve(shared_bytes).unwrap());
+    let shared_weak = Arc::downgrade(&shared);
+
+    // The guard-vector backing buffer is exclusive to each record, so each
+    // record adds it to its own exclusive estimate.
+    let first_guards = shared_guard_vec(&shared);
+    let first_buffer = shared_buffer_bytes(&first_guards);
+    let first = admission
+        .admit(record_with_shared(10 + first_buffer, first_guards))
+        .unwrap();
+    let second_guards = shared_guard_vec(&shared);
+    let second_buffer = shared_buffer_bytes(&second_guards);
+    let second = admission
+        .admit(record_with_shared(20 + second_buffer, second_guards))
+        .unwrap();
+    let first_charge = 10 + first_buffer + TEST_REQUEST_OVERHEAD;
+    let second_charge = 20 + second_buffer + TEST_REQUEST_OVERHEAD;
+    assert_eq!(
+        ledger.retained_bytes(),
+        shared_bytes
+            + expected_record_bytes(10 + first_buffer)
+            + expected_record_bytes(20 + second_buffer)
+    );
+
+    // Clone a retained handle from each record, then settle both records while
+    // the handles exist. This test executes no replay, so the settlement
+    // records the absence of a replay attempt rather than an observed outcome.
+    let first_request = first.retained_request();
+    let second_request = second.retained_request();
+    first.settle(FinalSettlement::ReplayNotSent);
+    second.settle(FinalSettlement::ReplayNotSent);
+    drop(shared);
+
+    // The records are gone, but each handle still reaches the shared
+    // allocation, so its charge stays accounted.
+    assert!(shared_weak.upgrade().is_some());
+    assert_eq!(
+        ledger.retained_bytes(),
+        shared_bytes + first_charge + second_charge
+    );
+    assert_eq!(ledger.retained_records(), 0);
+
+    // Dropping one handle releases only its own request charge; the other
+    // handle still holds the shared guard, so the shared allocation survives.
+    drop(first_request);
+    assert!(shared_weak.upgrade().is_some());
+    assert_eq!(ledger.retained_bytes(), shared_bytes + second_charge);
+
+    // The last handle destroys the shared allocation and releases its charge
+    // exactly once.
+    drop(second_request);
+    assert!(shared_weak.upgrade().is_none());
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
+}
+
+#[test]
+fn test_real_shared_payload_outlives_records_until_last_retained_handle() {
+    let ledger = MemoryLedger::new(u64::MAX, 10);
+    let admission = Admission::new(ledger.clone());
+
+    // One real bulk-insert payload allocation, referenced by both requests
+    // through `Bytes` clones of the same owner. The shared reservation covers
+    // every allocation reachable through the payload handle:
+    // - the payload `Vec` backing buffer, estimated by retained capacity;
+    // - the separate `Box<Owned<SharedPayloadOwner>>` wrapper that
+    //   `Bytes::from_owner` allocates (reference count plus inline owner);
+    // - the `Arc<ChargeGuard>` wrapper of the shared charge itself.
+    let data = vec![7u8; 128];
+    let payload_capacity = data.capacity() as u64;
+    let expected = data.clone();
+    PAYLOAD_DROPPED.store(false, Ordering::SeqCst);
+    let payload = Bytes::from_owner(SharedPayloadOwner { data });
+    let shared_bytes = payload_capacity
+        + owned_wrapper_bytes::<SharedPayloadOwner>()
+        + test_arc_overhead::<ChargeGuard>();
+    let shared = Arc::new(ledger.reserve(shared_bytes).unwrap());
+
+    let region_id = RegionId::new(TEST_TABLE_ID, 1);
+    let first_request = arrow_ipc_bulk_request(region_id, payload.clone());
+    let second_request = arrow_ipc_bulk_request(region_id, payload.clone());
+    drop(payload);
+
+    // Exclusive estimate per record, excluding the shared payload allocations
+    // (rendered through `shared`):
+    // - the complete `Arc<RegionRequest>` allocation, including the modeled
+    //   control block and the inline `RegionRequest` value;
+    // - the fixture's `first_peer.addr` and `ReplayPolicy.engine` strings,
+    //   plus its empty sidecar column vector and attribution spans;
+    // - the record's own `shared` guard vector backing buffer.
+    // The Arrow IPC schema and data header are `Bytes::new()` and allocate
+    // nothing. `Bytes::from_owner`'s `Owned` wrapper and the payload buffer it
+    // references are shared allocations rendered through `shared`, and cloning
+    // a `Bytes` handle is inline and allocation-free.
+    let base_exclusive = test_arc_overhead::<RegionRequest>() + fixture_exclusive_bytes();
+    let first_guards = shared_guard_vec(&shared);
+    let first_exclusive = base_exclusive + shared_buffer_bytes(&first_guards);
+    let first = admission
+        .admit(record_with_request(
+            RecordCharge::Estimated {
+                exclusive_bytes: first_exclusive,
+                shared: first_guards,
+            },
+            first_request,
+        ))
+        .unwrap();
+    let second_guards = shared_guard_vec(&shared);
+    let second_exclusive = base_exclusive + shared_buffer_bytes(&second_guards);
+    let second = admission
+        .admit(record_with_request(
+            RecordCharge::Estimated {
+                exclusive_bytes: second_exclusive,
+                shared: second_guards,
+            },
+            second_request,
+        ))
+        .unwrap();
+    assert_eq!(
+        ledger.retained_bytes(),
+        shared_bytes
+            + expected_record_bytes(first_exclusive)
+            + expected_record_bytes(second_exclusive)
+    );
+
+    let first_handle = first.retained_request();
+    let second_handle = second.retained_request();
+    first.settle(FinalSettlement::ReplayNotSent);
+    second.settle(FinalSettlement::ReplayNotSent);
+    drop(shared);
+
+    // Both retained requests still reach the same live backing allocation.
+    assert_eq!(bulk_payload(first_handle.request()).as_ref(), &expected[..]);
+    assert_eq!(
+        bulk_payload(second_handle.request()).as_ref(),
+        &expected[..]
+    );
+    assert_eq!(
+        bulk_payload(first_handle.request()).as_ptr(),
+        bulk_payload(second_handle.request()).as_ptr(),
+        "both requests reference one backing allocation"
+    );
+    assert!(!PAYLOAD_DROPPED.load(Ordering::SeqCst));
+    let first_charge = first_exclusive + TEST_REQUEST_OVERHEAD;
+    let second_charge = second_exclusive + TEST_REQUEST_OVERHEAD;
+    assert_eq!(
+        ledger.retained_bytes(),
+        shared_bytes + first_charge + second_charge
+    );
+    assert_eq!(ledger.retained_records(), 0);
+
+    // Dropping one handle releases its request charge; the other handle still
+    // keeps the shared payload and its charge alive.
+    drop(first_handle);
+    assert!(!PAYLOAD_DROPPED.load(Ordering::SeqCst));
+    assert_eq!(ledger.retained_bytes(), shared_bytes + second_charge);
+
+    // The last handle destroys the shared payload allocation and releases its
+    // charge exactly once.
+    drop(second_handle);
+    assert!(PAYLOAD_DROPPED.load(Ordering::SeqCst));
+    assert_eq!(ledger.retained_bytes(), 0);
+    assert_eq!(ledger.retained_records(), 0);
+    assert_eq!(ledger.invariant_violations(), 0);
 }
 
 #[test]
@@ -1113,7 +1387,7 @@ fn test_duplicate_shared_charge_arc_is_counted_once() {
     drop(shared);
     assert_eq!(ledger.retained_bytes(), 50 + total);
 
-    admitted.settle(FinalSettlement::Applied);
+    admitted.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1126,7 +1400,7 @@ fn test_completion_only_record_remains_counted_until_handle_drop() {
 
     let mut first = admission.admit(record(10)).unwrap();
     let completion = first.take_completion().unwrap();
-    first.settle(FinalSettlement::Applied);
+    first.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_records(), 1);
     assert_eq!(ledger.retained_bytes(), completion_bytes);
 
@@ -1226,19 +1500,43 @@ async fn test_drop_fallback_settles_replay_not_sent_for_every_first_round_dispos
             .unwrap();
         let completion = admitted.take_completion().unwrap();
 
+        // Register a waiter before the drop publishes, so this exercises the
+        // notification path, not only an observation after publication.
+        let deadline = Instant::now() + TEST_WAKE_DEADLINE;
+        let mut wait = Box::pin(completion.wait(deadline));
+        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake_flag));
+        let mut context = Context::from_waker(&waker);
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        // The waiter is registered and no settlement has been published yet,
+        // so the drop is the event that triggers the wake-up.
+        assert!(!wake_flag.0.load(Ordering::SeqCst));
+
+        // End the record through the real drop fallback: no replay invocation
+        // and no explicit settle.
         drop(admitted);
 
         // First-round evidence, including an unresolved submission, describes a
         // different stage than the replay settlement, so every disposition
         // yields ReplayNotSent; IssueUnknown is reserved for a replay attempt
-        // that may have been submitted.
-        let deadline = Instant::now() + TEST_WAKE_DEADLINE;
+        // that may have been submitted. The wake-up proves the fallback
+        // published and notified rather than leaving the waiter unresolved.
+        assert!(wake_flag.0.load(Ordering::SeqCst));
         assert_eq!(
-            completion.wait(deadline).await,
-            CompletionWait::Settled(FinalSettlement::ReplayNotSent),
+            wait.as_mut().poll(&mut context),
+            Poll::Ready(CompletionWait::Settled(FinalSettlement::ReplayNotSent)),
             "drop fallback for {disposition:?}"
         );
-        // A second observation sees the same single published settlement.
+        drop(wait);
+
+        // The drop released the record-owned charge and the request-owned
+        // resources. Only the completion entry, which also owns the record
+        // slot, remains charged while the observer handle is alive.
+        assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
+        assert_eq!(ledger.retained_records(), 1);
+
+        // A second observation sees the same single published settlement; the
+        // fallback published once and did not lose the notification.
         assert_eq!(
             completion.wait(deadline).await,
             CompletionWait::Settled(FinalSettlement::ReplayNotSent)
@@ -1297,8 +1595,10 @@ fn test_retained_request_lifecycle_keeps_only_request_owned_charges() {
 
     admitted.settle(FinalSettlement::IssueUnknown);
 
-    // The record-owned overhead, the completion entry and the record slot are
-    // released; the request allocation and its request-owned charge survive.
+    // The record-owned overhead is released. The request allocation and its
+    // request-owned charge survive under the retained handle, and the
+    // completion entry and record slot stay charged under the completion
+    // handle.
     assert_eq!(
         ledger.retained_bytes(),
         TEST_REQUEST_OVERHEAD + TEST_COMPLETION_OVERHEAD
@@ -1340,7 +1640,7 @@ fn test_retained_request_holds_exclusive_estimate_until_last_handle_drop() {
     // allocation, so it is charged with the request handle rather than
     // released with the record. The record-only portion of the estimate stays
     // conservatively charged until the last handle drops.
-    admitted.settle(FinalSettlement::Applied);
+    admitted.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(
         ledger.retained_bytes(),
         exclusive_bytes + TEST_REQUEST_OVERHEAD
@@ -1366,7 +1666,7 @@ fn test_handle_drop_keeps_entry_charge_until_record_drop() {
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
 
-    admitted.settle(FinalSettlement::Applied);
+    admitted.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }
@@ -1404,7 +1704,7 @@ fn test_exclusive_bytes_and_record_overhead_release_on_settlement() {
     assert_eq!(ledger.retained_records(), 1);
 
     let completion = admitted.take_completion().unwrap();
-    admitted.settle(FinalSettlement::Applied);
+    admitted.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), TEST_COMPLETION_OVERHEAD);
     assert_eq!(ledger.retained_records(), 1);
 
@@ -1422,7 +1722,7 @@ fn test_settle_releases_charges_with_attached_handle() {
     assert_eq!(ledger.retained_bytes(), expected_record_bytes(10));
     assert_eq!(ledger.retained_records(), 1);
 
-    admitted.settle(FinalSettlement::Applied);
+    admitted.settle(FinalSettlement::ReplayNotSent);
     assert_eq!(ledger.retained_bytes(), 0);
     assert_eq!(ledger.retained_records(), 0);
 }

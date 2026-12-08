@@ -60,7 +60,39 @@ pub enum FinalSettlement {
     /// first-round disposition and is not promoted into this settlement. In
     /// particular, a first round that may have been submitted without a
     /// resolved outcome is not [`Self::IssueUnknown`] unless a replay attempt
-    /// may have been submitted. Every drop fallback publishes this variant.
+    /// may have been submitted.
+    ///
+    /// This variant is valid only when the queue can prove that no replay was
+    /// submitted and that no submission uncertainty remains unresolved. It is
+    /// not tied to whether an attempt was authorized: an attempt that was
+    /// authorized and then reliably cancelled before its transport invocation
+    /// started was still not submitted.
+    ///
+    /// Authorization only lets a worker attempt a replay; it does not submit
+    /// one. The may-have-been-submitted point is when the invocation enters the
+    /// transport call boundary, or any later point after which "not submitted"
+    /// is no longer provable. An invocation that may have entered that phase
+    /// without a definite result is [`Self::IssueUnknown`]: the absence of a
+    /// confirmed submission result does not prove that nothing was sent. If a
+    /// worker panics, is cancelled, or exits after authorization and the
+    /// coordinator cannot prove whether the invocation started, it must retain
+    /// unresolved evidence rather than default to this variant.
+    ///
+    /// The current drop fallback publishes this variant unconditionally
+    /// because this queue core implements neither replay authorization nor a
+    /// replay coordinator and tracks no invocation phase. That is a temporary
+    /// boundary of the core, and it is a caller contract rather than a
+    /// type-system guarantee: the core hands out retained-request access, so a
+    /// caller could start an external transport without the core observing it.
+    /// This core starts no replay from a retained request, and callers must
+    /// not start one. A future replay path must keep the settlement owner
+    /// ([`AdmittedRecord`](crate::write_queue::AdmittedRecord)) alive across
+    /// the whole lifecycle, preserve the invocation evidence on every exit
+    /// path, and design its own invocation/evidence guard so panic,
+    /// cancellation or worker exit cannot reuse this fallback when it cannot
+    /// prove that no invocation started. `settle` publishes the terminal
+    /// result and consumes that owner; it is not an ownership-acquisition
+    /// call.
     ReplayNotSent,
 }
 
@@ -70,11 +102,22 @@ pub enum FinalSettlement {
 /// settlement of the first field that is set, and no set field derives
 /// [`FinalSettlement::ReplayNotSent`].
 ///
-/// The default leaves every fact unset, which describes "no replay submitted
-/// and no unresolved replay-submission evidence exists". It does not describe
-/// an unresolved replay-submission outcome; that must be recorded explicitly
-/// through [`Self::issue_unknown`]. None of these facts is first-round
-/// evidence.
+/// The default leaves every fact unset, which derives
+/// [`FinalSettlement::ReplayNotSent`]: a claim that no replay was submitted and
+/// that no submission uncertainty remains unresolved. It is not a
+/// representation of "no evidence recorded yet".
+///
+/// Authorization alone does not invalidate the claim: an attempt that was
+/// authorized and then reliably cancelled before its transport invocation
+/// started was never submitted. Once an invocation may have entered the
+/// may-submit phase, its unresolved outcome must be recorded through
+/// [`Self::issue_unknown`] rather than left unset, because the default would
+/// otherwise assert a proof the coordinator does not have. If the coordinator
+/// cannot prove whether the invocation started — for example after an abnormal
+/// worker exit — it must record unresolved evidence instead of leaving the
+/// default. This model has no separate "unknown, not yet recorded" state: a
+/// future replay coordinator must settle only after it can distinguish these
+/// cases. None of these facts is first-round evidence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettlementEvidence {
     /// A replay attempt was confirmed applied by the server.
@@ -92,6 +135,11 @@ pub struct SettlementEvidence {
 /// Derives the settlement from the evidence in precedence order: applied, then
 /// issue unknown, then stale target, then observed failure, and replay-not-sent
 /// when no fact is set.
+///
+/// The replay-not-sent result is a proof claim: it requires that no replay was
+/// submitted and that no submission uncertainty remains unresolved.
+/// Authorization alone does not invalidate it; see [`SettlementEvidence`] for
+/// how authorization, transport invocation and submission differ.
 pub fn final_settlement(evidence: SettlementEvidence) -> FinalSettlement {
     if evidence.applied {
         FinalSettlement::Applied

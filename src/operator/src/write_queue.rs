@@ -26,9 +26,46 @@
 //! of the queue and replay-eligible only when the component that owns the
 //! queue store inserts it under the contract documented on [`Admission`].
 //!
-//! Dropping an admitted record publishes [`FinalSettlement::ReplayNotSent`],
-//! which describes the replay stage only; the record's first-round disposition
-//! is separate evidence. Byte accounting is a conservative estimate; see
+//! Settlement separates four facts about the replay stage:
+//!
+//! - **Authorization**: the queue or coordinator allowed a worker to attempt
+//!   one replay.
+//! - **Invocation started**: the worker entered the transport call boundary.
+//! - **Submission uncertainty**: whether the request may have reached the
+//!   server.
+//! - **Outcome**: the server confirmed the request as applied, the replay
+//!   failed observably, or the result is unresolved.
+//!
+//! Authorization does not mean the request was submitted.
+//! [`FinalSettlement::ReplayNotSent`] is valid when the queue can prove that
+//! no replay was submitted and that no submission uncertainty remains
+//! unresolved; an authorized attempt that was reliably cancelled before its
+//! transport invocation started still qualifies. Once the invocation may have
+//! entered the may-submit phase and no definite result exists, the settlement
+//! is [`FinalSettlement::IssueUnknown`]: the absence of a confirmed submission
+//! result does not prove that nothing was sent. If a worker panics, is
+//! cancelled, or exits after authorization and the coordinator cannot prove
+//! whether the invocation started, it must retain unresolved evidence instead
+//! of defaulting to [`FinalSettlement::ReplayNotSent`].
+//!
+//! This core implements neither replay authorization nor a replay coordinator,
+//! and tracks no invocation phase. It never starts a replay itself, but it
+//! exposes retained-request access ([`AdmittedRecord::retained_request`] and
+//! [`RetainedRequest::request`]), so an external caller can start a transport
+//! before the record is dropped. Dropping an admitted record therefore
+//! publishes [`FinalSettlement::ReplayNotSent`] unconditionally as a caller
+//! contract, not as a type-system guarantee: the fallback means the queue
+//! observed no replay submission. This core starts no replay from a retained
+//! request, and callers must not start one. [`AdmittedRecord`] is the
+//! settlement owner; `settle` publishes the
+//! terminal result and consumes it, which is not ownership acquisition. A
+//! future replay path must keep that owner alive across the whole lifecycle and
+//! design an independent invocation/evidence guard so panic, cancellation or
+//! worker exit cannot publish [`FinalSettlement::ReplayNotSent`] when it cannot
+//! prove that no invocation started. That is a temporary boundary of the
+//! current core, not behavior a future replay runtime may reuse. The record's
+//! first-round disposition is separate evidence and never determines the
+//! settlement. Byte accounting is a conservative estimate; see
 //! [`RecordCharge`].
 
 mod admission;

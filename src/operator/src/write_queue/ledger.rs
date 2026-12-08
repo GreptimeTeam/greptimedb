@@ -89,9 +89,9 @@ pub(crate) const PER_COMPLETION_OVERHEAD: u64 = modeled_arc_control_block_size::
 /// object layout, not the allocator's rounded allocation size, and is not an
 /// exact allocator footprint. It covers only the `Arc<RetainedRequest>`
 /// allocation: the control block and the inline handle, which is a pointer to
-/// the `Arc<RegionRequest>` plus the charge guard. The `Arc<RegionRequest>`
-/// allocation the handle references is a separate allocation covered by the
-/// caller's `exclusive_bytes`, not by this constant.
+/// the `Arc<RegionRequest>`, the shared-guard vector and the charge guard. The
+/// `Arc<RegionRequest>` allocation the handle references is a separate
+/// allocation covered by the caller's `exclusive_bytes`, not by this constant.
 ///
 /// This charge is owned by the `RetainedRequest` and released only when the
 /// last retained-request handle is dropped. It carries the caller's
@@ -161,7 +161,25 @@ pub enum RejectReason {
 /// reducing usable queue capacity while handles outlive records. The caller
 /// supplies one aggregate, so the ledger cannot split it by ownership:
 /// releasing part of the aggregate early could release a request-owned charge
-/// while the request allocation is still reachable.
+/// while the request allocation is still reachable. Shared charges move with
+/// the retained-request handle and end with its last reference, so an
+/// allocation reachable from the request is never released while a handle can
+/// still reach it.
+///
+/// # Scope of the estimate
+///
+/// The charge covers the queue core's retained data: the inline
+/// [`AdmittedRecord`](crate::write_queue::AdmittedRecord) value, the
+/// `Arc<RetainedRequest>` allocation, the `Arc<RegionRequest>` allocation and
+/// its caller-estimated nested data, shared allocations represented by a
+/// [`SharedCharge`](crate::write_queue::SharedCharge), and the
+/// `Arc<CompletionEntry>` allocation with its completion and record-slot
+/// charges. It does not cover costs that a queue store, scheduler or worker
+/// layer adds later: container capacity and per-node overhead in a `VecDeque`
+/// or `HashMap` index, timer-heap entries, channel buffers, and per-task
+/// allocations. Those components must account for their own memory when they
+/// are added. This ledger must not reserve a fake per-record charge for
+/// storage that does not exist yet.
 ///
 /// Accounting failures are permanent. A release that exceeds what the ledger
 /// retained records a violation and saturates the affected counter. After

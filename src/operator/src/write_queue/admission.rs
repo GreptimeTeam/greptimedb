@@ -33,7 +33,9 @@ use crate::write_queue::state::{QueueState, QueueStateError};
 /// queue-store publication point: acceptance does not insert the record into
 /// the queue store or make it replay-eligible. Clones share one queue state,
 /// ledger and entry-id counter. Independently constructed admissions have
-/// separate entry-id counters even when they share one ledger.
+/// separate entry-id counters even when they share one ledger, so an
+/// [`EntryId`](crate::write_queue::record::EntryId) is unique only within one
+/// admission and its clones.
 ///
 /// # Queue-store integration
 ///
@@ -41,10 +43,18 @@ use crate::write_queue::state::{QueueState, QueueStateError};
 /// insertion, FIFO ordering and shutdown draining in one ordered path per
 /// record:
 ///
+/// - A queue store binds to exactly one [`Admission`] and its clones. If
+///   records from independently constructed admissions ever enter one store,
+///   the store key must include the admitting admission's namespace, because
+///   their entry ids may collide.
 /// - No record accepted before the shutdown drain boundary may be inserted
 ///   after it.
 /// - Draining must not observe an empty store and finish while an accepted
 ///   record is still waiting to be inserted.
+/// - [`Admission::transition`] to `Draining` only closes the admission gate.
+///   A later `Draining → Closed` transition does not prove the store is empty
+///   or drained. The owner must confirm both that the store has drained and
+///   that no accepted record is still waiting to be inserted before closing.
 /// - FIFO order follows actual store-insertion order, not [`EntryId`]
 ///   allocation order; entry-id order is not a publication order.
 /// - Admission acceptance alone does not make a record replay-eligible.
@@ -65,27 +75,67 @@ pub struct Admission {
 /// completion entry. It does not insert the record into the queue store or
 /// make it replay-eligible; see [`Admission`].
 ///
-/// Dropping this value publishes [`FinalSettlement::ReplayNotSent`] unless
-/// [`Self::settle`] already published the owner's outcome; both paths cannot
-/// publish. The record's first-round disposition describes an earlier stage
-/// and never determines the settlement; [`FinalSettlement`] documents the
-/// distinction. All
-/// [`FirstRoundDisposition`](crate::write_queue::FirstRoundDisposition) states
-/// stay recorded on the record for replay routing.
+/// Dropping this value publishes [`FinalSettlement::ReplayNotSent`]
+/// unconditionally unless [`Self::settle`] already published the owner's
+/// outcome; both paths cannot publish.
+///
+/// That fallback is a caller contract, not a type-system guarantee. The queue
+/// core itself never starts a replay and tracks no authorization, invocation
+/// phase or submission state, but it hands out request access:
+/// [`Self::retained_request`] returns a cloneable `Arc<RetainedRequest>` and
+/// [`RetainedRequest::request`] borrows the request. Any code holding that
+/// value can start a transport or clone the protobuf before this value is
+/// dropped, and the types cannot prove otherwise. The fallback therefore says
+/// "the queue observed no replay submission", not "no submission happened".
+///
+/// The contract on callers is:
+///
+/// - The core does not initiate replay; a write path that queues a record does
+///   not retry it yet.
+/// - This value is the current and only settlement owner. [`Self::settle`]
+///   consumes it and publishes the terminal result; it is not an
+///   ownership-acquisition call and must be called only after the outcome is
+///   known, never before an RPC starts to "reserve" ownership.
+/// - A replay path must keep this owner alive and owned for the entire replay
+///   lifecycle, including the RPC, because dropping it publishes the fallback.
+///   This core starts no replay from a retained request, and callers must not
+///   start one either. A future replay runtime must design an independent
+///   invocation/evidence lifecycle guard so a worker panic, cancellation or
+///   exit cannot accidentally publish [`FinalSettlement::ReplayNotSent`].
+/// - Once an invocation may have entered the transport boundary, or a worker
+///   panic/cancel/exit leaves it unprovable whether the invocation started,
+///   the final settlement must be [`FinalSettlement::IssueUnknown`]; the owner
+///   must not rely on this drop fallback or on a default
+///   [`SettlementEvidence`](crate::write_queue::SettlementEvidence).
+///
+/// Authorization alone would not invalidate the fallback: an attempt reliably
+/// cancelled before its transport invocation started is still not submitted.
+/// Its validity ends at the first unresolved invocation, which the core cannot
+/// observe. [`FinalSettlement`] documents the full contract.
+///
+/// The record's first-round disposition describes an earlier stage and never
+/// determines the settlement; [`FinalSettlement`] documents the distinction.
+/// All [`FirstRoundDisposition`](crate::write_queue::FirstRoundDisposition)
+/// states stay recorded on the record for replay routing.
 ///
 /// Record-owned resources are released before the terminal state is published;
 /// [`Self::settle`] documents the release order and the panic-safety boundary,
 /// including the case where completion publication itself panics.
 ///
 /// A request handle cloned from [`Self::retained_request`] keeps the request
-/// allocation, the caller's exclusive estimate and the per-request overhead
-/// charged even after settlement, so the ledger never releases a request-owned
-/// charge while a clone still reaches the request; the charge ends with the
-/// last handle. A completion handle taken from [`Self::take_completion`] keeps
-/// the completion entry alive, and the entry owns both the completion charge
-/// and the record-slot charge, so both stay accounted after this value is
-/// released.
-#[must_use = "dropping without settling publishes ReplayNotSent; call settle when the outcome is known"]
+/// allocation, the caller's exclusive estimate, the per-request overhead and
+/// the record's shared charges charged even after settlement, so the ledger
+/// never releases a request-owned charge while a clone still reaches the
+/// request; those charges end with the last handle. Admission transfers every
+/// [`SharedCharge`](crate::write_queue::SharedCharge) guard attached to the
+/// record's charge into that handle, not only guards covering allocations the
+/// request can reach: it cannot tell them apart, so a guard covering record-only
+/// memory is retained conservatively as well, and may keep the ledger near its
+/// byte bound after the record itself is released. A completion handle taken
+/// from [`Self::take_completion`] keeps the completion entry alive, and the
+/// entry owns both the completion charge and the record-slot charge, so both
+/// stay accounted after this value is released.
+#[must_use = "dropping without settling unconditionally publishes ReplayNotSent; call settle when the outcome is known"]
 pub struct AdmittedRecord {
     record: Option<Record>,
     /// Keeps the per-record overhead charged until the record is released.
@@ -148,7 +198,13 @@ impl Admission {
         Self::with_id_counter(ledger, Some(next_entry_id))
     }
 
-    /// Applies one queue lifecycle transition to the state shared by all clones.
+    /// Applies one queue lifecycle transition to the state shared by all
+    /// clones.
+    ///
+    /// `Draining → Closed` only closes the admission gate. It does not prove
+    /// the queue store has drained or that every accepted record reached the
+    /// store; the store owner is responsible for that check (see the
+    /// queue-store contract on [`Admission`]).
     pub fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
         let mut state = self.inner.state.lock();
         let next = state.queue.transition(next)?;
@@ -172,6 +228,16 @@ impl Admission {
     /// The retry window starts at acceptance, and the completion entry and its
     /// observer already exist when this method returns. See [`Admission`] for
     /// the admission-versus-insertion boundary.
+    ///
+    /// Admission moves the record's shared charges into the retained-request
+    /// handle. It cannot tell which shared allocation a request can still
+    /// reach, so a guard that covers only record-owned memory also stays
+    /// charged until the last request handle drops. That conservatism can make
+    /// the ledger reject with [`RejectReason::FullBytes`] earlier than the
+    /// actual retained bytes require. An owner outside the queue that can
+    /// still reach a shared allocation must hold its own clone of the same
+    /// [`SharedCharge`](crate::write_queue::SharedCharge); admission cannot
+    /// account for it.
     ///
     /// Rejection is atomic with respect to this admission: a rejected call
     /// commits none of the charges it would have reserved. A reservation is
@@ -243,9 +309,13 @@ impl Admission {
         } = charges;
         let entry = Arc::new(CompletionEntry::new(completion, record_slot));
         let handle = CompletionHandle::new(Arc::clone(&entry));
-        // Tie the request-owned charge to the retained request allocation:
-        // every clone of this handle keeps both the request and its charge
-        // alive. The record charge has a shorter, record-owned lifetime.
+        // Tie the request-owned charge and every shared charge attached to the
+        // record to the retained request allocation: every clone of this handle
+        // keeps the request and every charge it covers alive. Admission cannot
+        // distinguish request-reachable shared allocations from record-only
+        // ones, so it moves them all; the conservative cost is described on
+        // [`Admission::admit`]. The record charge has a shorter, record-owned
+        // lifetime.
         let payload = Arc::new(record.retain_request(request));
 
         record.assign_entry_id(entry_id);
@@ -278,7 +348,8 @@ impl AdmittedRecord {
     /// until this value and the handle are released. It does not take over
     /// settlement: [`Self::settle`] publishes an explicit outcome, and dropping
     /// this value publishes the [`FinalSettlement::ReplayNotSent`] default
-    /// instead.
+    /// unconditionally; the type-level documentation states when that default
+    /// is valid.
     pub fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }
@@ -290,8 +361,12 @@ impl AdmittedRecord {
     /// the record. A clone keeps the request allocation, the caller's exclusive
     /// estimate and the per-request overhead alive after settlement; the
     /// ledger releases that charge only once the last clone is dropped. The
-    /// per-record overhead is not part of this charge and is released when the
-    /// record is settled.
+    /// handle also owns every shared charge the record carried, including
+    /// guards that cover only record-owned memory, so all of them stay charged
+    /// until the last clone drops too. The per-record overhead is not part of
+    /// this charge and is released when the record is settled. The transport
+    /// contract is documented on
+    /// [`RetainedRequest`](crate::write_queue::RetainedRequest).
     pub fn retained_request(&self) -> Arc<RetainedRequest> {
         Arc::clone(
             self.payload
@@ -305,11 +380,12 @@ impl AdmittedRecord {
     /// the terminal completion state.
     ///
     /// The record is dropped before its [`RecordCharge`](crate::write_queue::record::RecordCharge)
-    /// so its request and sidecar references are released before shared charges.
+    /// and this value's request handle. The handle owns every shared charge the
+    /// record carried, and releases this value's request reference before them.
     /// This value's request handle is dropped before publication as well;
     /// request handles cloned from [`Self::retained_request`] keep the request
-    /// allocation and its request-owned charge alive independently, so this
-    /// method does not necessarily release the request charge.
+    /// allocation, its shared charges and its request-owned charge alive
+    /// independently, so this method does not necessarily release them.
     ///
     /// The completion entry owns both the completion charge and the record-slot
     /// charge, released with its last reference. A retained completion handle
@@ -332,10 +408,14 @@ impl AdmittedRecord {
     ///   of asserted; the ledger is already inconsistent in that case and the
     ///   normal reservation paths cannot produce it.
     ///
-    /// The completion entry's own publication is outside this guarantee: a
-    /// panic inside it would leave the terminal state unpublished. Its critical
-    /// section allocates nothing and runs no user callback; executor wake-ups
-    /// run after the lock is released.
+    /// Publication itself has two phases: the entry writes the terminal state
+    /// under its state lock, then releases the lock and wakes waiters. A panic
+    /// in the wake-up phase therefore does not unpublish the terminal state; a
+    /// later observer can still read it. `wait` registers for notification
+    /// before observing the state, so a settlement published before that
+    /// registration is not lost, and wake-up delivery is best-effort rather
+    /// than part of the published-state guarantee. The publishing critical
+    /// section allocates nothing and runs no user callback.
     ///
     /// Extract bounded metadata with [`Self::record`] before calling this method.
     pub fn settle(mut self, settlement: FinalSettlement) {
@@ -353,15 +433,17 @@ impl AdmittedRecord {
         let _ = entry.settle(settlement);
     }
 
-    /// Releases the record, its shared charges, its per-record overhead and
-    /// this value's request handle.
+    /// Releases the record, its per-record overhead and this value's request
+    /// handle.
     ///
-    /// The record is dropped first so its request and sidecar references are
-    /// released before shared charges. Shared charges may cover memory still
-    /// referenced by the record's request or sidecar, so they are released
-    /// after the record. The per-record overhead follows the record. The
-    /// request handle is released last; its request-owned charge is released
-    /// with the last clone.
+    /// The record is dropped first, releasing its request and sidecar
+    /// references. The per-record overhead follows the record. The request
+    /// handle is released last; admission moved every shared charge the record
+    /// carried into it, and its field order releases this value's request
+    /// reference before the shared guards and the request-owned charge. A
+    /// handle cloned with [`Self::retained_request`] keeps the request
+    /// allocation, the shared guards and the request-owned charge alive
+    /// independently.
     ///
     /// Every step takes its field out of `self` first, so a second call after
     /// an interrupted first attempt still releases whatever is left. That lets
@@ -384,10 +466,23 @@ impl Drop for AdmittedRecord {
             // An explicit settlement already published the terminal state.
             return;
         };
-        // The drop fallback is `ReplayNotSent` regardless of the first-round
-        // disposition and even when the record is already gone (an interrupted
-        // `settle`). The first-round disposition describes an earlier stage and
-        // is not replay evidence, so it is not consulted here.
+        // This fallback publishes `ReplayNotSent` unconditionally, regardless
+        // of the first-round disposition and even when the record is already
+        // gone (an interrupted `settle`). The core starts no replay and tracks
+        // no authorization, invocation phase or submission state, so it observed
+        // no submission. That is not a type-system guarantee: the retained
+        // request is reachable through `retained_request()`, so an external
+        // caller could start a transport before this drop. The fallback relies
+        // on the caller contract documented on the type: this core does not
+        // replay from a retained request, a future replay path must keep this
+        // owner alive across the whole lifecycle, and `settle` publishes the
+        // result instead of acquiring ownership. Once an invocation may have
+        // entered the may-submit phase, or an abnormal worker exit leaves it
+        // unprovable whether the invocation started, the owner must preserve
+        // unresolved evidence and settle `IssueUnknown` instead of relying on
+        // this path.
+        // The first-round disposition describes an earlier stage and is not
+        // replay evidence, so it is not consulted here.
         let settlement = Record::implicit_settlement();
         // Record-owned resources are released before the terminal state is
         // published. This path cannot panic under the ledger's invariants: the
