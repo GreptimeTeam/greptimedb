@@ -457,8 +457,9 @@ impl MetricEngineInner {
             .unwrap_or_default();
         for logical_region_id in registered_logical_regions {
             // A fill holds the read lock until it publishes, so none that read the metadata before
-            // the invalidation above publishes after this. A missing lock means a concurrent drop
-            // owns the region and clears its columns itself.
+            // the invalidation above publishes after this. A region without a lock is either newly
+            // found in the metadata (its lock is registered below) or being dropped; no fill can hold
+            // its read lock, so there is nothing to wait for.
             let Ok(_write_guard) = self
                 .metadata_region
                 .write_lock_logical_region(logical_region_id)
