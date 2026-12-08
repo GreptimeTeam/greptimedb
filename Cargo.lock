@@ -2327,6 +2327,7 @@ dependencies = [
  "strum 0.27.1",
  "tokio",
  "toml 0.8.23",
+ "uuid",
  "zeroize",
 ]
 
@@ -13901,6 +13902,7 @@ dependencies = [
  "common-telemetry",
  "common-time",
  "datafusion-common",
+ "datafusion-execution",
  "derive_builder 0.20.2",
  "derive_more",
  "prost 0.14.1",

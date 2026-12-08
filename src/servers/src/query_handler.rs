@@ -252,7 +252,11 @@ pub trait PipelineHandler {
         inputs: Vec<(QueryContextRef, RowInsertRequests)>,
     ) -> Result<Vec<Result<Output>>>;
 
-    fn check_pipeline_query_permission(&self, query_ctx: &QueryContextRef) -> Result<()>;
+    fn check_pipeline_query_permission(
+        &self,
+        query_ctx: &QueryContextRef,
+        name: Option<&str>,
+    ) -> Result<()>;
 
     /// Loads a compiled pipeline for execution.
     ///
