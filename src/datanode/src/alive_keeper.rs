@@ -580,7 +580,7 @@ mod test {
             // The engine ignores the grant, so the region stays a follower.
             engine.mock_role = Some(Some(RegionRole::Follower));
             let finalized = finalized.clone();
-            engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(move |_| {
+            engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(move |_, _| {
                 finalized.fetch_add(1, Ordering::Relaxed);
                 Ok(SetRegionRoleStateResponse::success(
                     SetRegionRoleStateSuccess::mito(0),
