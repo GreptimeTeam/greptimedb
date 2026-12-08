@@ -235,14 +235,14 @@ impl GridSeriesBuilder {
             self.fields.push(FieldBuilder::new(0));
         }
         let field = &mut self.fields[0];
-        let previous = self.indices.len();
+        let previous = field.values.len();
         for (&index, &value) in indices.iter().zip(values) {
             if let Some(value) = value {
-                self.indices.push(index);
+                append_grid_position(&mut self.current_span, &mut self.spans, index);
                 field.values.push(value);
             }
         }
-        let appended = self.indices.len() - previous;
+        let appended = field.values.len() - previous;
         field.nulls.append_n_non_nulls(appended);
         if let Some(histograms) = &mut field.histograms {
             histograms
