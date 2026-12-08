@@ -80,8 +80,9 @@ design, naming, and reuse guidance.
 
 - [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md) —
   repo-wide rules that are easy to violate and expensive to get wrong (persisted/
-  wire format compatibility, crate layering, async runtimes, error handling,
-  feature gating, the DataFusion fork).
+  wire format compatibility, `metasrv -> datanode -> frontend` rolling-upgrade
+  order, crate layering, async runtimes, error handling, feature gating, the
+  DataFusion fork).
 - [`.agents/generated-files.md`](.agents/generated-files.md) — tool-generated
   artifacts that must not be hand-edited (sqlness `.result`, `config/config.md`,
   Grafana dashboards, proto).
