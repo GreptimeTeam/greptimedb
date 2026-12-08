@@ -8259,13 +8259,22 @@ async fn native_fused_nested_rate_abs_aggregates_use_native_schema_names() {
     }
 }
 
-/// A nested aggregate declines the split but its segmented output still uses the expression name.
+/// A nested aggregate keeps its expression name when the inner aggregate splits.
 #[tokio::test]
-async fn native_fused_declined_nested_aggregate_uses_native_name() {
+async fn native_fused_nested_aggregate_split_uses_native_name() {
     let query = "sum(avg(some_metric) by (tag_0))";
     let plan = build_native_fused_plan(query, true).await;
 
-    assert!(find_final_split(&plan).is_none(), "{query}: {plan}");
+    let finalize = find_final_split(&plan)
+        .unwrap_or_else(|| panic!("`{query}` must split the inner aggregate: {plan}"));
+    let NativeExpr::Aggregate { input, op } = &finalize.tree().root().expr else {
+        panic!("`{query}` must finish with the outer aggregate: {plan}");
+    };
+    assert_eq!(op.stage, AggregateStage::Complete);
+    assert!(matches!(
+        &input.expr,
+        NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
+    ));
     assert_eq!(
         expected_native_column_names(query, &["__name__"]),
         sorted_column_names(&plan),
@@ -9080,21 +9089,14 @@ async fn native_fused_aggregate_above_an_independent_selector_is_admitted() {
 
 /// Suffixes whose answers need the whole vector cannot fuse into a partition-local `Final`, so
 /// the split declines them: it neither exports aggregate state nor runs a `Final` aggregate.
-/// A second aggregate, and a selection whose answer is an order or a first-`k` of the whole
-/// evaluated vector, cannot be answered from a partition's groups alone. Classic histogram
-/// functions, by contrast, route all buckets of a histogram to the same owner.
+/// The result of a whole-vector selection such as sorting or `limitk` depends on groups
+/// beyond one partition.
 ///
 /// What they fall back to is not asserted: the segmentation route answers some of them, and the
 /// point is only that none of them becomes a split.
 #[tokio::test]
 async fn native_fused_split_declines_a_whole_vector_suffix() {
     for (suffix, declined, splits) in [
-        // A second fold over the merged values would have to become its own state split.
-        (
-            "a second aggregate",
-            "sum(avg(some_metric) by (tag_0))",
-            "avg(some_metric) by (tag_0)",
-        ),
         (
             "limitk",
             "limitk(1, sum by (tag_0) (some_metric))",

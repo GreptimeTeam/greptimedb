@@ -2150,21 +2150,24 @@ async fn check_nested_aggregate_case(
     assert_rows(&legacy.rows, &case.expected, &format!("legacy `{query}`"));
 
     let (native, capture) = run_query(instance, &case.promql, true, observer).await;
-    assert_native_column_layout(&native, &[], &case.promql, &query);
+    let tags = case.expected[0]
+        .labels
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    assert_native_column_layout(&native, &tags, &case.promql, &query);
     assert_rows(
         &native.rows,
         &legacy.rows,
         &format!("native `{query}` vs legacy"),
     );
     assert_rows(&native.rows, &case.expected, &format!("native `{query}`"));
-    assert!(
-        !capture.fused.is_empty(),
-        "`{query}` must execute native fused nodes"
-    );
-    assert!(
-        capture.finalize.is_empty(),
-        "`{query}` must use the native fused path without a Final node"
-    );
+    let context = format!("native `{query}`");
+    let shape = native_shape(&capture, &context);
+    let finalize = shape
+        .finalize
+        .unwrap_or_else(|| panic!("{context}: the inner aggregate must split"));
+    assert_finalize_routes_partial_state(finalize, shape.producer, case.single_owner, &context);
 }
 
 async fn check_case(instance: &Arc<Instance>, observer: &NativePlanObserver, case: &AggregateCase) {
@@ -2858,21 +2861,28 @@ async fn native_aggregate_complete_over_four_nonempty_mito_partitions() {
         check_case(&instance, &observer, case).await;
     }
 
-    // Nested aggregates require actual fused execution without a frontend Final merge.
     let nested_cases = [
         AggregateCase {
             single_owner: true,
             ..case(format!("sum(avg({GAUGE_TABLE}) by (job))"), &[(&[], 12.0)])
         },
-        counter_case(
-            format!("sum(abs(avg(rate({COUNTER_TABLE}[5m])) by (job)))"),
-            &[(&[], 6.0)],
-            "avg by [job] partial",
-        ),
-        counter_case(
-            format!("abs(sum(avg(rate({COUNTER_TABLE}[5m])) by (job)))"),
-            &[(&[], 6.0)],
-            "avg by [job] partial",
+        AggregateCase {
+            single_owner: true,
+            ..case(
+                format!("sum(abs(avg(rate({COUNTER_TABLE}[5m])) by (job)))"),
+                &[(&[], 6.0)],
+            )
+        },
+        AggregateCase {
+            single_owner: true,
+            ..case(
+                format!("abs(sum(avg(rate({COUNTER_TABLE}[5m])) by (job)))"),
+                &[(&[], 6.0)],
+            )
+        },
+        case(
+            format!("sum by (job) (max by (job, instance) (rate({COUNTER_TABLE}[5m])))"),
+            &[(&[("job", "a")], 9.0), (&[("job", "b")], 6.0)],
         ),
     ];
     for case in &nested_cases {
