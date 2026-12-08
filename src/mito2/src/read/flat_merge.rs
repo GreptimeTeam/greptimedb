@@ -23,9 +23,7 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use common_telemetry::debug;
-use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, UInt32Array, UInt64Array,
-};
+use datatypes::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::buffer::Buffer;
 use datatypes::arrow::compute::interleave;
 use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
@@ -44,6 +42,7 @@ use crate::memtable::BoxedRecordBatchIterator;
 use crate::metrics::READ_STAGE_ELAPSED;
 use crate::read::BoxedRecordBatchStream;
 use crate::series_index::format::DeferredPutSequence;
+use crate::series_index::format::SampleTimestamps;
 use crate::sst::parquet::flat_format::{
     primary_key_column_index, sequence_column_index, time_index_column_index,
 };
@@ -624,7 +623,7 @@ enum SortSequence {
 /// Columns used for merge ordering.
 struct SortColumns {
     keys: SortKeys,
-    timestamp: Int64Array,
+    timestamp: SampleTimestamps,
     sequence: SortSequence,
     #[cfg(test)]
     primary_key_lookups: Cell<usize>,
@@ -699,7 +698,7 @@ impl SortColumns {
                 indices: primary_key,
                 values: primary_key_values,
             },
-            timestamp,
+            timestamp: SampleTimestamps::Explicit(timestamp.values().clone()),
             sequence: SortSequence::Array(sequence),
             #[cfg(test)]
             primary_key_lookups: Cell::new(0),
@@ -724,7 +723,7 @@ impl SortColumns {
     }
 
     fn timestamp_at(&self, index: usize) -> i64 {
-        self.timestamp.value(index)
+        self.timestamp.view().timestamp(index)
     }
 
     fn sequence_at(&self, index: usize) -> SequenceNumber {

@@ -199,20 +199,31 @@ impl FloatAggregator {
                 });
                 continue;
             }
-            for (&block, block_states) in &group.blocks {
-                for (offset, point) in block_states.chunks_exact(point_words).enumerate() {
-                    if !point.chunks_exact(words).any(|state| state_seen(state, op)) {
-                        continue;
-                    }
-                    let position = block * BLOCK_POINTS + offset;
-                    if position >= grid_len {
-                        return Err(DataFusionError::Execution(format!(
-                            "aggregate state point {position} exceeds a grid of {grid_len}"
-                        )));
-                    }
-                    extend_spans(&mut spans, position);
-                    for (field, state) in point.chunks_exact(words).enumerate() {
-                        states[field].push(state_partial(state, op).map(StatePayload::Float));
+            if width == 1 {
+                let export = match words {
+                    1 => export_single_field::<1>,
+                    2 => export_single_field::<2>,
+                    3 => export_single_field::<3>,
+                    5 => export_single_field::<5>,
+                    _ => unreachable!("unsupported aggregate state width"),
+                };
+                export(&group, op, grid_len, &mut spans, &mut states[0])?;
+            } else {
+                for (&block, block_states) in &group.blocks {
+                    for (offset, point) in block_states.chunks_exact(point_words).enumerate() {
+                        if !point.chunks_exact(words).any(|state| state_seen(state, op)) {
+                            continue;
+                        }
+                        let position = block * BLOCK_POINTS + offset;
+                        if position >= grid_len {
+                            return Err(DataFusionError::Execution(format!(
+                                "aggregate state point {position} exceeds a grid of {grid_len}"
+                            )));
+                        }
+                        extend_spans(&mut spans, position);
+                        for (field, state) in point.chunks_exact(words).enumerate() {
+                            states[field].push(state_partial(state, op).map(StatePayload::Float));
+                        }
                     }
                 }
             }
@@ -265,9 +276,56 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     )
 }
 
+/// Emits one span per contiguous run of single-field states.
+fn export_single_field<const WORDS: usize>(
+    group: &Group,
+    op: AggregateOp,
+    grid_len: usize,
+    spans: &mut Vec<GridSpan>,
+    states: &mut Vec<Option<StatePayload>>,
+) -> Result<()> {
+    let mut run = 0..0;
+    for (&block, block_states) in &group.blocks {
+        let (points, _) = block_states.as_chunks::<WORDS>();
+        for (offset, point) in points.iter().enumerate() {
+            if point[WORDS - 1] == 0.0 {
+                continue;
+            }
+            let position = block * BLOCK_POINTS + offset;
+            if position >= grid_len {
+                return Err(DataFusionError::Execution(format!(
+                    "aggregate state point {position} exceeds a grid of {grid_len}"
+                )));
+            }
+            if run.end != position {
+                if !run.is_empty() {
+                    spans.push(GridSpan::new(run.start, run.len()));
+                }
+                run.start = position;
+            }
+            run.end = position + 1;
+            states.push(Some(StatePayload::Float(state_partial_value(point, op))));
+        }
+    }
+    if !run.is_empty() {
+        spans.push(GridSpan::new(run.start, run.len()));
+    }
+    Ok(())
+}
+
 /// The number of points of `group` that carry a float state.
 fn seen_points(group: &Group, width: usize, op: AggregateOp) -> usize {
     let words = op.state_words();
+    if width == 1 {
+        return group.blocks.values().fold(0usize, |count, states| {
+            count.saturating_add(
+                states
+                    .chunks_exact(words)
+                    .filter(|point| point[words - 1] != 0.0)
+                    .count(),
+            )
+        });
+    }
     let point_words = width.saturating_mul(words);
     group.blocks.values().fold(0usize, |count, states| {
         count.saturating_add(
@@ -373,9 +431,27 @@ impl FloatMerger {
             .expect("checked at construction")
             .spec()
             .len as usize;
+        if row.time.len() >= 8
+            && width == 1
+            && matches!(op, AggregateOp::Min | AggregateOp::Max)
+            && row.fields.components() == [StateComponent::Value]
+            && let Some(field) = row.fields.field(0)
+            && field.null_count() == 0
+            && let Some(values) = row
+                .fields
+                .field_values(0, StateComponent::Value)
+                .map_err(crate::grid_series::external)?
+            && values.len() == row.time.len()
+            && values.null_count() == 0
+            && row.time.runs().all(|run| {
+                run.position
+                    .checked_add(run.len)
+                    .is_some_and(|end| end <= grid_len)
+            })
+        {
+            return self.merge_dense_extrema(row, values.values(), &mut budget);
+        }
         let mut opened = None;
-        let key_workspace = key_workspace_bytes(&row.metric);
-        let mut live = None;
         for (point, position) in row.time.positions() {
             if point >= grid_len {
                 return Err(DataFusionError::Execution(
@@ -394,21 +470,12 @@ impl FloatMerger {
                     "aggregate state names a position with no contribution".into(),
                 ));
             }
-            let index = match opened {
-                Some(index) => index,
+            let (index, live) = match opened {
+                Some(group) => group,
                 None => {
-                    budget(self.retained.saturating_add(key_workspace))?;
-                    let key = label_key(&row.metric);
-                    let live_bytes = key_bytes(&key);
-                    let index = match self.group_index.get(&key).copied() {
-                        Some(index) => index,
-                        None => {
-                            self.open_group(row.metric.clone(), key, live_bytes, &mut budget)?
-                        }
-                    };
-                    live = Some(live_bytes);
-                    opened = Some(index);
-                    index
+                    let group = self.find_or_open_group(&row.metric, &mut budget)?;
+                    opened = Some(group);
+                    group
                 }
             };
             let mut field = 0;
@@ -427,9 +494,57 @@ impl FloatMerger {
                     }
                 }
             });
-            self.write_point(index, point, states, live.unwrap_or(0), &mut budget)?;
+            self.write_point(index, point, states, live, &mut budget)?;
             if let Some(error) = state_error {
                 return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn find_or_open_group(
+        &mut self,
+        metric: &SeriesLabels,
+        budget: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<(usize, usize)> {
+        budget(self.retained.saturating_add(key_workspace_bytes(metric)))?;
+        let key = label_key(metric);
+        let live = key_bytes(&key);
+        let index = match self.group_index.get(&key).copied() {
+            Some(index) => index,
+            None => self.open_group(metric.clone(), key, live, budget)?,
+        };
+        Ok((index, live))
+    }
+
+    /// Reuses each destination block for the length of the contiguous state run inside it.
+    fn merge_dense_extrema(
+        &mut self,
+        row: &StateRow,
+        values: &[f64],
+        budget: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let (index, live) = self.find_or_open_group(&row.metric, budget)?;
+        let op = self.op;
+        for run in row.time.runs() {
+            let mut point = run.position;
+            let mut input = &values[run.row..run.row + run.len];
+            while !input.is_empty() {
+                let offset = point % BLOCK_POINTS;
+                let count = input.len().min(BLOCK_POINTS - offset);
+                let block = self.point_block(index, point / BLOCK_POINTS, live, budget)?;
+                let slots = &mut block[2 * offset..2 * (offset + count)];
+                let (chunk, rest) = input.split_at(count);
+                match op {
+                    AggregateOp::Max => merge_extrema_slots::<true>(slots, chunk),
+                    AggregateOp::Min => merge_extrema_slots::<false>(slots, chunk),
+                    _ => unreachable!("only extrema have a dense merge"),
+                }
+                input = rest;
+                point += count;
             }
         }
         Ok(())
@@ -642,11 +757,32 @@ impl FloatMerger {
         let op = self.op;
         let words = op.state_words();
         let point_words = width.saturating_mul(words);
-        let states_bytes = block_bytes(width, op);
+        let block = self.point_block(index, point / BLOCK_POINTS, live, budget)?;
+        let offset = (point % BLOCK_POINTS) * point_words;
+        for (slot, state) in block[offset..offset + point_words]
+            .chunks_exact_mut(words)
+            .zip(states)
+        {
+            if let Some(state) = state {
+                FloatState::new(slot, op).merge_partial(&state);
+            }
+        }
+        Ok(())
+    }
+
+    fn point_block(
+        &mut self,
+        index: usize,
+        block_index: usize,
+        live: usize,
+        budget: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<&mut [f64]> {
+        let width = self.schema.fields.len();
+        let point_words = width.saturating_mul(self.op.state_words());
+        let states_bytes = block_bytes(width, self.op);
         let blocks = &mut self.groups[index].blocks;
-        let block_index = point / BLOCK_POINTS;
         let entries = blocks.len();
-        let block = match blocks.entry(block_index) {
+        Ok(match blocks.entry(block_index) {
             BTreeEntry::Occupied(entry) => entry.into_mut(),
             BTreeEntry::Vacant(entry) => {
                 budget(
@@ -662,17 +798,7 @@ impl FloatMerger {
                     .saturating_sub(btree_backing_bytes(entries));
                 entry.insert(vec![0.0; BLOCK_POINTS * point_words].into_boxed_slice())
             }
-        };
-        let offset = (point % BLOCK_POINTS) * point_words;
-        for (slot, state) in block[offset..offset + point_words]
-            .chunks_exact_mut(words)
-            .zip(states)
-        {
-            if let Some(state) = state {
-                FloatState::new(slot, op).merge_partial(&state);
-            }
-        }
-        Ok(())
+        })
     }
 
     /// The result of every group, in the order the groups first arrived.
@@ -797,6 +923,27 @@ fn missing_payload_component() -> DataFusionError {
     DataFusionError::Execution("present aggregate state has a missing component".into())
 }
 
+/// The extrema's state is the selected value and a presence word. Equal values keep the
+/// first arrival, including signed zero. A numeric value replaces a NaN.
+fn merge_extrema_slots<const MAX: bool>(slots: &mut [f64], values: &[f64]) {
+    let (slots, trailing) = slots.as_chunks_mut::<2>();
+    debug_assert!(trailing.is_empty());
+    debug_assert_eq!(slots.len(), values.len());
+    for ([current, present], &value) in slots.iter_mut().zip(values) {
+        let better = if MAX {
+            *current < value
+        } else {
+            *current > value
+        };
+        if *present == 0.0 {
+            *present = 1.0;
+            *current = value;
+        } else if better || current.is_nan() {
+            *current = value;
+        }
+    }
+}
+
 /// One field's float state at one position, or `None` if absent. The caller has checked the
 /// component list against the op.
 fn state_at(
@@ -862,10 +1009,11 @@ fn state_at(
 /// The exported form of the state in `words`, or `None` if it has seen no sample. Components the
 /// op does not keep stay at their defaults.
 fn state_partial(words: &[f64], op: AggregateOp) -> Option<AccumulatorState> {
-    if !state_seen(words, op) {
-        return None;
-    }
-    Some(match op {
+    state_seen(words, op).then(|| state_partial_value(words, op))
+}
+
+fn state_partial_value(words: &[f64], op: AggregateOp) -> AccumulatorState {
+    match op {
         AggregateOp::Sum => AccumulatorState {
             value: words[0],
             compensation: words[1],
@@ -893,7 +1041,7 @@ fn state_partial(words: &[f64], op: AggregateOp) -> Option<AccumulatorState> {
             count: words[2],
             ..Default::default()
         },
-    })
+    }
 }
 
 impl<'a> FloatState<'a> {
@@ -1133,6 +1281,116 @@ mod tests {
                 EvalGrid::try_new(GridSpec::try_new(0, 1, 3).unwrap()).unwrap(),
             )),
         })
+    }
+
+    #[test]
+    fn dense_extrema_merge_matches_scalar_across_block_edges() {
+        let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 160).unwrap()).unwrap());
+        let schema = Arc::new(SeriesSchema {
+            fields: vec![FieldSpec {
+                name: "value".into(),
+            }]
+            .into(),
+            eval_grid: Some(grid.clone()),
+        });
+        let inputs = [
+            (
+                vec![GridSpan::new(61, 5), GridSpan::new(126, 4)],
+                vec![
+                    -0.0,
+                    f64::NAN,
+                    5.0,
+                    6.0,
+                    -7.0,
+                    8.0,
+                    9.0,
+                    10.0,
+                    f64::INFINITY,
+                ],
+            ),
+            (
+                vec![GridSpan::new(62, 5), GridSpan::new(127, 3)],
+                vec![
+                    1.0,
+                    -0.0,
+                    f64::NAN,
+                    -9.0,
+                    3.0,
+                    11.0,
+                    f64::NEG_INFINITY,
+                    12.0,
+                ],
+            ),
+            (vec![GridSpan::new(61, 2)], vec![0.0, f64::NAN]),
+        ];
+        for (kind, op) in [
+            (AggregateStateKind::Min, AggregateOp::Min),
+            (AggregateStateKind::Max, AggregateOp::Max),
+        ] {
+            let wire = AggregateStateSchema::try_new(kind, vec![StateComponent::Value]).unwrap();
+            let metric = SeriesLabels::try_new(Some("m".into()), vec![]).unwrap();
+            let mut scalar = FloatMerger::try_new(&schema, op).unwrap();
+            let mut candidate = FloatMerger::try_new(&schema, op).unwrap();
+            let mut budget = |_| Ok(());
+            for (spans, values) in &inputs {
+                let time = TimeAxis::from_grid_spans(grid.clone(), spans.clone()).unwrap();
+                let fields = vec![Field::new("value", DataType::Float64, true)].into();
+                let items = StructArray::new(
+                    fields,
+                    vec![Arc::new(Float64Array::from(values.clone()))],
+                    None,
+                );
+                let list = ListArray::new(
+                    Arc::new(Field::new("item", items.data_type().clone(), true)),
+                    OffsetBuffer::new(ScalarBuffer::from(vec![0, values.len() as i32])),
+                    Arc::new(items),
+                    None,
+                );
+                let fields = vec![Field::new("value", list.data_type().clone(), false)].into();
+                let batch = StructArray::new(fields, vec![Arc::new(list)], None);
+                let row = StateRow {
+                    metric: metric.clone(),
+                    time,
+                    fields: StateFieldsBatch::try_from_arrow(batch, &wire).unwrap(),
+                    kind,
+                };
+                candidate.merge_row(&row, &mut budget).unwrap();
+                let (index, live) = scalar.find_or_open_group(&metric, &mut budget).unwrap();
+                for (point, position) in row.time.positions() {
+                    let state = AccumulatorState {
+                        value: values[position],
+                        ..Default::default()
+                    };
+                    scalar
+                        .write_point(
+                            index,
+                            point,
+                            std::iter::once(Some(state)),
+                            live,
+                            &mut budget,
+                        )
+                        .unwrap();
+                }
+            }
+            let collect = |merger: FloatMerger| {
+                let groups = merger.finish().unwrap();
+                let [series] = groups.as_slice() else {
+                    panic!("expected one completed group")
+                };
+                series
+                    .time
+                    .positions()
+                    .zip(series.fields.get(0).unwrap().iter())
+                    .map(|((point, _), sample)| {
+                        let SampleRef::Float(value) = sample else {
+                            panic!("expected a float at {point}")
+                        };
+                        (point, value.to_bits())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(collect(candidate), collect(scalar), "{kind:?}");
+        }
     }
 
     /// The row's two fields carry different present states, so a hole in one of them is a hole in
