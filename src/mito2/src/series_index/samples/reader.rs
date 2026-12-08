@@ -452,7 +452,10 @@ impl SamplesFormatReader for SamplesReader {
         Ok(Box::pin(stream.and_then(|item| async move {
             match item {
                 MergeSamples::Key(key) => Ok(key),
-                _ => Err(invalid("expected a series discovery key")),
+                MergeSamples::Batch(batch) => batch
+                    .into_key()
+                    .ok_or_else(|| invalid("expected a series discovery key")),
+                MergeSamples::FloatPut { .. } => Err(invalid("expected a series discovery key")),
             }
         })))
     }
@@ -605,8 +608,8 @@ impl SamplesReader {
                             )),
                             None => None,
                         };
-                        for item in decoder.read_group::<KEYS_ONLY>(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
-                            yield item;
+                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids.as_ref(), &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                            yield MergeSamples::Batch(batch);
                         }
                     }
                 }
