@@ -11,12 +11,13 @@ argument-hint: "[notes, e.g. ready, rationale | no-rationale, related issue, ext
 Invoking this skill is the request to push and open the PR. Marking it ready,
 labels, and reviewers only when the notes or the user say so.
 
-The PR carries two outputs. The public PR body holds what defines correctness, in
-the fields of `.github/pull_request_template.md`. The author's reasoning
-(design choices, rejected options, open doubts) and the agent session go to the
-private review repository, where `greptimedb-review-pr` releases them to a
-reviewer only after a blind review.
-Reasoning in the PR body anchors reviewers to the author's view, so keep it out.
+The public PR body holds what defines correctness, in the fields of
+`.github/pull_request_template.md`. The author's reasoning (design choices,
+rejected options, open doubts) anchors a reviewer to the author's view, so it
+stays in one place a reviewer can read after forming their own: either the
+body's "Why this approach" section, which `greptimedb-review-pr` withholds until
+after the blind review, or, when the author has access and chooses to, a
+rationale and agent session in the private review repository.
 
 Requires Python 3.9+, `git`, `gh` (authenticated), and `gitleaks` for the
 private part. The script is `python3` on macOS and Linux, `py -3` or `python` on
@@ -31,17 +32,24 @@ S=.agents/review-context/review_context.py
 1. Upstream: the remote whose URL points to `GreptimeTeam/greptimedb`
    (case-insensitive; it may be named `origin`, `upstream`, or anything else).
    The push remote is the author's fork. If ambiguous, ask.
-2. `git fetch <upstream> main`, then compare against `<upstream>/main`, not the
-   fork's `main`, which may be stale: `git log --oneline <upstream>/main..HEAD`,
-   `git diff <upstream>/main...HEAD --stat`.
-3. Existing PR: `gh pr list --repo GreptimeTeam/greptimedb --head <branch>
-   --json number,headRefName,headRepositoryOwner` and keep only the one whose
-   owner is the author's fork; branch names collide across forks. If it
-   exists, update it instead of creating another.
+2. Existing PR: `gh pr list --repo GreptimeTeam/greptimedb --head <branch>
+   --json number,headRefName,headRepositoryOwner,baseRefName` and keep only
+   the one whose owner is the author's fork; branch names collide across forks.
+   If it exists, update it instead of creating another.
+3. Base branch: the existing PR's `baseRefName`; otherwise `main`, or the
+   release branch the notes or the user name (a manual backport targets
+   `release/<version>`). `git fetch <upstream> <base>`, then compare against
+   `<upstream>/<base>`, not the fork's copy, which may be stale:
+   `git log --oneline <upstream>/<base>..HEAD`,
+   `git diff <upstream>/<base>...HEAD --stat`.
 4. Read `.github/pull_request_template.md` and the "Before opening a PR" list
    in `AGENTS.md`.
 5. Intent: linked issue, design doc, the session's plan, commit messages. Read
    the full diff; the body describes what the code does.
+6. Rationale: `python3 $S access`. With `full`, ask the author whether to
+   publish a rationale for this PR, unless the notes say (`rationale` or
+   `no-rationale`). With `none` or a no, nothing is published and design
+   reasoning goes into "Why this approach" in Step 4.
 
 ## Step 2: Pre-flight
 
@@ -91,11 +99,16 @@ template's subsections in its order:
 - Non-goals: only when the PR deliberately leaves out something a reviewer
   would expect.
 - Constraints: only when the change must hold an interface contract or a
-  performance requirement, or has a known limitation. Compatibility belongs in
-  the matrix.
+  performance requirement, relies on an assumption for correctness (including
+  one the author has not verified), or has a known limitation. Compatibility
+  belongs in the matrix.
 - Verification: what was run and the result, one line each: tests, sqlness
   cases, benchmarks, manual scenarios. Evidence already cited in the matrix is
   not repeated here.
+- Why this approach: only when no rationale will be published (Step 1) and the
+  choice of design is not obvious from the diff. The key decisions, the
+  options dropped, and why, in a few sentences. Reviewers using
+  `greptimedb-review-pr` read it only after their blind review.
 
 Problem, Change, and Verification are always present. Delete every other
 subsection that does not apply; never leave an empty heading, an empty table
@@ -103,9 +116,10 @@ row, "None.", or "N/A". A small PR answers each field in one line. Check every
 claim against the diff or the linked issue; mark what you could not check as
 "not verified".
 
-Do not write design reasoning and do not argue correctness. No "we chose X
-because", "this is safe because", rejected alternatives, or how the bug was
-found. Those go into `rationale.md` in Step 6.
+Outside "Why this approach", do not write design reasoning and do not argue
+correctness. No "we chose X because", "this is safe because", rejected
+alternatives, or how the bug was found. They go into "Why this approach" or,
+when one is published, into `rationale.md` in Step 6.
 
 When a reviewer needs a map, end Change with a `Review focus:` list of three to
 five items: a file, function, or algorithm plus the invariant to check there.
@@ -159,7 +173,7 @@ Reread the body and delete every sentence that breaks a rule above.
 1. `git push <fork-remote> <branch>`. Never force-push a branch under review
    unless the user asks.
 2. Write the body to a temp file outside the repository, then
-   `gh pr create --repo GreptimeTeam/greptimedb --base main --head <fork-owner>:<branch> --title "<title>" --body-file <file> --draft`.
+   `gh pr create --repo GreptimeTeam/greptimedb --base <base> --head <fork-owner>:<branch> --title "<title>" --body-file <file> --draft`.
    Omit `--draft` only when the notes say ready. For an existing PR,
    `gh pr edit <n> --repo GreptimeTeam/greptimedb --title ... --body-file <file>`,
    changing only sections the new commits made stale.
@@ -167,19 +181,10 @@ Reread the body and delete every sentence that breaks a rule above.
 
 ## Step 6: Private review context
 
-```
-python3 $S access
-```
-
-`none` means the author cannot access the private review repository (for
-example an external contributor). Stop here and report "private review context
-skipped". This is not an error.
-
-With `full`, publishing is the author's choice. Ask whether to publish the
-rationale and session for this PR, unless the notes already say (`rationale` or
-`no-rationale`). If the author declines, stop and report "private review
-context not published". For an update, a PR whose rationale was never
-published needs no revision; offer a first `--rationale` instead.
+Only when Step 1 decided to publish; otherwise report "private review context
+not published" (or "skipped" without access). This is not an error. For an
+update, a PR whose rationale was never published needs no revision; offer a
+first `--rationale` instead.
 
 1. Write `rationale.md` to a temp file outside the repository, from this
    session's work:

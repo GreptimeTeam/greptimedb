@@ -7,9 +7,9 @@ I hereby agree to the terms of the [GreptimeDB CLA](https://github.com/GreptimeT
 ## What's changed and what's your intention?
 
 <!--
-Plain facts for a reviewer who will read the diff next. Leave out design
-reasoning (why this approach, rejected alternatives, why it is safe). Delete
-subsections marked "if any" when they do not apply. Mark claims you could not
+Plain facts for a reviewer who will read the diff next. Keep design reasoning
+(why this approach, rejected alternatives) in "Why this approach" only. Delete
+subsections marked "if any" or "if" when they do not apply. Mark claims you could not
 check as "not verified".
 -->
 
@@ -58,12 +58,18 @@ check, or "not verified"). -->
 
 ### Constraints
 
-<!-- If any: contracts and performance requirements the change must hold, and
-known limitations. -->
+<!-- If any: contracts and performance requirements the change must hold,
+assumptions it relies on for correctness (verified or not), and known
+limitations. -->
 
 ### Verification
 
 <!-- What was run and the result, one line each. -->
+
+### Why this approach
+
+<!-- If the design choice is not obvious from the diff: the key decisions and
+the options dropped, in a few sentences. -->
 
 ## PR Checklist
 Please convert it to a draft if some of the following conditions are not met.
