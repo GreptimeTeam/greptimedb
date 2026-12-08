@@ -35,7 +35,8 @@ use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_T
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
-    FormatWriter, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    FormatWriter, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
@@ -583,6 +584,7 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         vec![1, 1, 1],
         vec![-10, -5, 0],
         vec![i64::MIN, i64::MAX],
+        vec![i64::MIN, -1, i64::MAX - 1],
         vec![-100, 0, 1, 999],
     ] {
         let (id, bytes) = codec::encode_time(&times);
@@ -654,8 +656,78 @@ fn frozen_shuffled_float_byte_planes() {
         decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
         bits
     );
+    let clipped = codec::decode_shuffled_float(&bytes, bits.len(), 1..bits.len() - 1).unwrap();
+    assert_eq!(
+        clipped.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        bits[1..bits.len() - 1],
+    );
+    assert!(codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len() + 1).is_err());
     assert!(codec::decode_shuffled_float(&bytes[1..], bits.len(), 0..bits.len()).is_err());
     assert!(codec::decode_shuffled_float(&encoded, bits.len(), 0..bits.len()).is_err());
+}
+
+#[test]
+fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
+    let bits: Vec<_> = (1..=267u64)
+        .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
+        .collect();
+    let mut encoded = Vec::new();
+    codec::append_shuffled_float(
+        &bits.iter().copied().map(Some).collect::<Vec<_>>(),
+        &mut encoded,
+    );
+    for selected in [0..267, 1..129, 4..131, 5..150, 5..37, 9..40, 267..267] {
+        let decoded = codec::decode_shuffled_float(&encoded, bits.len(), selected.clone()).unwrap();
+        assert!(
+            decoded
+                .into_iter()
+                .map(f64::to_bits)
+                .eq(bits[selected].iter().copied())
+        );
+    }
+}
+
+#[tokio::test]
+async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let put = api::v1::OpType::Put as u8;
+    let rows = [
+        (1, 7, 0, 11, put, Some(1.0_f64.to_bits())),
+        (1, 7, 1, 22, put, Some(0x7ff8_0000_0000_0042)),
+        (1, 7, 2, 33, put, None),
+        (1, 7, 3, 44, put, Some((-0.0_f64).to_bits())),
+        (1, 7, 4, 55, put, Some(2.0_f64.to_bits())),
+    ];
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].columns[3].payload.encoding, FLOAT64_ENCODING);
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let full = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut request = full_request();
+    request.start = Some(1);
+    request.end = Some(4);
+    let clipped = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let full = collect_rows(&full);
+    assert_eq!(full, rows);
+    assert_eq!(collect_rows(&clipped), full[1..4]);
 }
 
 #[tokio::test]
@@ -776,10 +848,19 @@ async fn shuffled_float_sst_and_bulk_round_trip() {
 }
 
 #[rstest::rstest]
-#[case(31, FLOAT64_ENCODING)]
-#[case(32, SHUFFLED_FLOAT64_ENCODING)]
+#[case(31, FLOAT64_ENCODING, false, false)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING, false, false)]
+#[case(31, FLOAT64_ENCODING, true, false)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING, true, true)]
 #[tokio::test]
-async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] encoding: u16) {
+async fn float_put_matches_generic_float_reads(
+    #[case] count: usize,
+    #[case] encoding: u16,
+    #[case] per_row_sequence: bool,
+    #[case] irregular_timestamps: bool,
+) {
+    use crate::series_index::format::PutSequence;
+
     let store = store();
     let metadata = metadata();
     let format = ColumnarSamplesFormat::default();
@@ -795,8 +876,12 @@ async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] en
             (
                 1,
                 7,
-                index as i64,
-                1,
+                (index + if irregular_timestamps { index / 3 } else { 0 }) as i64,
+                if per_row_sequence {
+                    index as u64 + 1
+                } else {
+                    1
+                },
                 api::v1::OpType::Put as u8,
                 Some(bits[index % bits.len()]),
             )
@@ -820,21 +905,39 @@ async fn scalar_put_matches_generic_float_reads(#[case] count: usize, #[case] en
         .await
         .unwrap();
     let mut scalar = reader.read_for_merge(request, true).unwrap();
-    let Some(MergeSamples::ScalarPut { block, .. }) = scalar.try_next().await.unwrap() else {
-        panic!("expected a scalar Put block");
+    let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
+        panic!("expected a float Put block");
     };
-    let actual = block
+    let mut timestamps = Vec::new();
+    block
         .time
-        .iter()
-        .copied()
+        .view()
+        .append(0..block.time.len(), &mut timestamps);
+    let actual = timestamps
+        .into_iter()
         .zip(block.values.iter().map(|value| value.to_bits()))
         .collect::<Vec<_>>();
-    let expected = collect_rows(&generic)
-        .into_iter()
-        .map(|row| (row.2, row.5.unwrap()))
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected);
-    assert_eq!(block.sequence, 1);
+    let expected = collect_rows(&generic);
+    assert!(
+        actual
+            .into_iter()
+            .eq(expected.iter().map(|row| (row.2, row.5.unwrap())))
+    );
+    match block.sequence {
+        PutSequence::Constant(sequence) => {
+            assert!(!per_row_sequence);
+            assert!(expected.iter().all(|row| row.3 == sequence));
+        }
+        PutSequence::PerRow(sequences) => {
+            assert!(per_row_sequence);
+            assert!(
+                sequences
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().map(|row| row.3))
+            );
+        }
+    }
     assert!(scalar.try_next().await.unwrap().is_none());
 }
 
@@ -1001,7 +1104,12 @@ async fn equal_timestamps_cross_leaves_and_parts() {
     let reader = format.reader(store, handle).await.unwrap();
     for (start, end) in [(99, 100), (100, 101), (101, 102), (50, 101)] {
         let mut req = full_request();
-        req.keys = Some(Arc::new(BTreeSet::from([exact(&m, &["a", "b"], 7, 42)])));
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
+            &m,
+            &["a", "b"],
+            7,
+            42,
+        )])));
         req.start = Some(start);
         req.end = Some(end);
         let out = reader
@@ -1042,7 +1150,7 @@ fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -
 /// Reads the samples selected by one exact series key.
 async fn read_key(reader: &dyn SamplesFormatReader, key: ExactSeriesKey) -> Vec<Sample> {
     let mut req = full_request();
-    req.keys = Some(Arc::new(BTreeSet::from([key])));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter([key])));
     let out = reader
         .read(req)
         .unwrap()
@@ -1148,7 +1256,7 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         );
         // Selecting both owners reads both, even though they share one identifier.
         let mut req = full_request();
-        req.keys = Some(Arc::new(BTreeSet::from([
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([
             first_key.clone(),
             partner_key.clone(),
         ])));
@@ -1161,7 +1269,7 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
         assert_eq!(collect_rows(&out).len(), 4);
         // Selecting one owner never reads the partner's block.
         let mut req = full_request();
-        req.keys = Some(Arc::new(BTreeSet::from([partner_key])));
+        req.keys = Some(Arc::new(SampleKeySelection::from_iter([partner_key])));
         let out = reader
             .read(req)
             .unwrap()
@@ -1169,6 +1277,53 @@ async fn colliding_tsids_are_retained_and_owned_exactly(#[case] ipc_pages: bool)
             .await
             .unwrap();
         assert_eq!(collect_rows(&out).len(), 2);
+    }
+}
+
+#[rstest::rstest]
+#[case::grouped(false)]
+#[case::ipc(true)]
+#[tokio::test]
+async fn key_only_discovery_matches_the_unprojected_scan(#[case] ipc_pages: bool) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        block_rows: 1,
+        ..Default::default()
+    };
+    let first = new_sparse_primary_key(&["host-020078", "z"], &meta, 1, 7);
+    let partner = new_sparse_primary_key(&["host-029838", "z"], &meta, 1, 7);
+    let other_table = new_sparse_primary_key(&["host-other", "z"], &meta, 2, 7);
+    let batch = keyed_batch(
+        &meta,
+        &[first.clone(), first, partner.clone(), partner, other_table],
+        &[100, 200, 100, 200, 100],
+        true,
+    );
+    let handle = build(&format, &store, meta.clone(), &[batch]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    for (table_id, expected_count) in [(None, 3), (Some(1), 2), (Some(2), 1), (Some(3), 0)] {
+        let mut expected = reader
+            .read(SamplesReadRequest {
+                table_id,
+                ..Default::default()
+            })
+            .unwrap()
+            .map_ok(|batch| batch.into_key().unwrap())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut direct = reader
+            .read_series_keys(table_id, None)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        expected.dedup();
+        direct.dedup();
+        assert_eq!(direct.len(), expected_count);
+        assert_eq!(direct, expected);
     }
 }
 
@@ -1347,7 +1502,7 @@ async fn empty_selection_and_validation() {
     req.end = Some(1);
     assert!(reader.read(req).is_err());
     let mut req = request(&[]);
-    req.keys = Some(Arc::new(BTreeSet::new()));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter([])));
     assert!(
         reader
             .read(req)
@@ -1484,7 +1639,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
         .await
         .unwrap();
     let mut req = full_request();
-    req.keys = Some(Arc::new(BTreeSet::from([selected.clone()])));
+    req.keys = Some(Arc::new(SampleKeySelection::from_iter([selected.clone()])));
     req.start = Some(50);
     let batches = reader
         .read(req)
@@ -2560,10 +2715,9 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     );
 }
 
-/// Reuse is per stream, never shared: a second stream over the same artifact builds its own
-/// decoder and scratch and returns the same rows.
+/// Streams own separate output scratch and reuse the decoding thread's context.
 #[tokio::test]
-async fn each_stream_owns_its_decoder_and_scratch() {
+async fn streams_reuse_the_thread_context_and_keep_separate_output_scratch() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -2592,8 +2746,7 @@ async fn each_stream_owns_its_decoder_and_scratch() {
     assert_eq!(2, first.len());
     assert_eq!(first.len(), second.len());
     assert_eq!(collect_rows(&first), collect_rows(&second));
-    // Two streams build two decoders and two scratches: one each, not one shared.
-    assert_eq!(contexts + 2, columnar_codec::contexts_built());
+    assert_eq!(contexts + 1, columnar_codec::contexts_built());
     assert_eq!(scratches + 2, reader::scratches_built());
 }
 
@@ -2619,7 +2772,7 @@ async fn exact_key_is_emitted_once_per_batch() {
     .await;
     let reader = format.reader(store, handle).await.unwrap();
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(Arc::new(BTreeSet::from([exact(
+    request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
         &m,
         &[label.as_str(), "z"],
         1,
@@ -2681,7 +2834,7 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
     );
     let pool = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
     let mut request = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    request.keys = Some(Arc::new(BTreeSet::from([exact(
+    request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
         &m,
         &[label.as_str(), "z"],
         1,
@@ -2830,7 +2983,12 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
         .await
         .unwrap();
         let mut request = full_request();
-        request.keys = Some(Arc::new([exact(&m, &["a", "b"], 1, id)].into()));
+        request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
+            &m,
+            &["a", "b"],
+            1,
+            id,
+        )])));
         request.start = Some(1);
         request.end = Some(3);
         let rows = reader
@@ -3443,7 +3601,9 @@ async fn ipc_pages_round_trip_with_series_spanning_parts() {
         .unwrap();
     assert_eq!(collect_rows(&batches), rows);
     let request = SamplesReadRequest {
-        keys: Some(Arc::new(BTreeSet::from([batches[0].key().clone()]))),
+        keys: Some(Arc::new(SampleKeySelection::from_iter([batches[0]
+            .key()
+            .clone()]))),
         start: Some(1023),
         end: Some(1025),
         ..full_request()

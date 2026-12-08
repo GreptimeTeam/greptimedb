@@ -23,7 +23,7 @@ use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_meta::ddl::create_flow::{
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
-    FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_SEQUENCE_RANGE, FlowType,
+    FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_SEQUENCE_RANGE, FLOW_MAX_MEMORY_OPTION_KEY, FlowType,
 };
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::flow::FlowMetadataManagerRef;
@@ -49,7 +49,7 @@ use tokio::sync::{RwLock, oneshot};
 use crate::batching_mode::BatchingModeOptions;
 use crate::batching_mode::eval_schedule::EvalSchedule;
 use crate::batching_mode::frontend_client::FrontendClient;
-use crate::batching_mode::state::DirtyTimeWindows;
+use crate::batching_mode::state::{DRAIN_ALL_WINDOWS, DirtyTimeWindows};
 use crate::batching_mode::task::{BatchingTask, TaskArgs};
 use crate::batching_mode::time_window::{TimeWindowExpr, find_time_window_expr};
 use crate::batching_mode::utils::sql_to_df_plan;
@@ -164,6 +164,11 @@ impl BatchingEngine {
         }
     }
 
+    /// Returns the query engine this engine runs its flow SQL with.
+    pub fn query_engine(&self) -> QueryEngineRef {
+        self.query_engine.clone()
+    }
+
     /// Returns last execution timestamps (millisecond) for all batching flows.
     pub async fn get_last_exec_time_map(&self) -> BTreeMap<FlowId, i64> {
         let runtime = self.runtime.read().await;
@@ -265,17 +270,11 @@ impl BatchingEngine {
                             is_dirty = true;
                             continue;
                         };
-                        for timestamp in timestamps {
-                            let align_start = expr
-                                .eval(common_time::Timestamp::new(*timestamp, *unit))?
-                                .0
-                                .context(UnexpectedSnafu {
-                                    reason: format!(
-                                        "Failed to align dirty timestamp {timestamp}: missing window lower bound"
-                                    ),
-                                })?;
-                            all_dirty_windows.insert(align_start);
-                        }
+                        let timestamps = timestamps
+                            .iter()
+                            .map(|timestamp| common_time::Timestamp::new(*timestamp, *unit))
+                            .collect::<Vec<_>>();
+                        all_dirty_windows.extend(expr.eval_lower_bounds(&timestamps)?);
                         for time_range in time_ranges {
                             if time_range.end_exclusive <= time_range.start_inclusive {
                                 warn!(
@@ -513,6 +512,48 @@ impl BatchingEngine {
         Ok(Arc::new(batch_opts))
     }
 
+    /// Parse the per-flow `max_memory` option into the resolved byte budget
+    /// carried with every query this flow issues.
+    ///
+    /// Meta already validates the option with the same rule
+    /// ([`common_meta::ddl::create_flow::validate_max_memory_budget`]); this is
+    /// defense in depth: an unparsable or non-positive value fails flow creation
+    /// instead of being silently dropped.
+    ///
+    /// # Enterprise gating
+    ///
+    /// `max_memory` is an enterprise flow option. A build without the
+    /// `enterprise` feature must not start the flow unbudgeted either: a flownode
+    /// can be handed persisted flow options directly when it recreates flows
+    /// after a restart, which bypasses the meta validator, so the option is
+    /// refused with [`Error::Unsupported`] here. The refusal surfaces as that
+    /// flow's recovery error instead of as a running flow whose declared limit is
+    /// silently ignored.
+    pub(crate) fn max_memory_bytes_for_flow_options(
+        flow_options: &HashMap<String, String>,
+    ) -> Result<Option<u64>, Error> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            if flow_options.contains_key(FLOW_MAX_MEMORY_OPTION_KEY) {
+                return UnsupportedSnafu {
+                    reason: common_meta::ddl::create_flow::FLOW_MAX_MEMORY_UNSUPPORTED_MSG
+                        .to_string(),
+                }
+                .fail();
+            }
+            Ok(None)
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            let Some(value) = flow_options.get(FLOW_MAX_MEMORY_OPTION_KEY) else {
+                return Ok(None);
+            };
+            common_meta::ddl::create_flow::validate_max_memory_budget(value)
+                .map(Some)
+                .map_err(|reason| InvalidQuerySnafu { reason }.build())
+        }
+    }
+
     fn table_options_enable_append_mode(extra_options: &HashMap<String, String>) -> bool {
         extra_options
             .get(APPEND_MODE_KEY)
@@ -630,6 +671,9 @@ impl BatchingEngine {
             .is_some_and(|value| value == FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_SEQUENCE_RANGE);
         let batch_opts =
             self.batch_opts_for_flow_options(&flow_options, exact_sequence_range_required)?;
+        // Resolved from this create request's flow options only, so an OR
+        // REPLACE picks up the new value and never inherits the old task's.
+        let max_memory_bytes = Self::max_memory_bytes_for_flow_options(&flow_options)?;
 
         let mut source_table_names = Vec::with_capacity(2);
         for src_id in source_table_ids {
@@ -730,6 +774,7 @@ impl BatchingEngine {
             batch_opts,
             flow_eval_interval: eval_interval.map(|secs| Duration::from_secs(secs as u64)),
             eval_schedule,
+            max_memory_bytes,
         };
 
         let allow_sink_create = flow_options
@@ -987,25 +1032,11 @@ impl BatchingEngine {
         let task = self.runtime.read().await.tasks.get(&flow_id).cloned();
         let task = task.with_context(|| FlowNotFoundSnafu { id: flow_id })?;
 
-        let time_window_size = task
-            .config
-            .time_window_expr
-            .as_ref()
-            .and_then(|expr| *expr.time_window_size());
-
-        let cur_dirty_window_cnt = time_window_size.map(|time_window_size| {
-            task.state
-                .read()
-                .unwrap()
-                .dirty_time_windows
-                .effective_count(&time_window_size)
-        });
-
         let res = task
             .execute_once_serialized(
                 &self.query_engine,
                 &self.frontend_client,
-                cur_dirty_window_cnt,
+                Some(DRAIN_ALL_WINDOWS),
             )
             .await?;
 
@@ -1130,6 +1161,98 @@ mod tests {
                 let _ = tx.send(());
             }
         }
+    }
+
+    /// `max_memory` is resolved from the flow options at creation time; an
+    /// absent option yields no budget, an unparsable or non-positive value
+    /// fails creation instead of silently dropping the limit.
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_max_memory_bytes_for_flow_options() {
+        assert_eq!(
+            BatchingEngine::max_memory_bytes_for_flow_options(&HashMap::new()).unwrap(),
+            None
+        );
+
+        for (value, expected) in [
+            ("512MB", 536_870_912_u64),
+            ("512MiB", 536_870_912),
+            ("1073741824", 1_073_741_824),
+            ("1GB", 1_073_741_824),
+        ] {
+            assert_eq!(
+                BatchingEngine::max_memory_bytes_for_flow_options(&HashMap::from([(
+                    FLOW_MAX_MEMORY_OPTION_KEY.to_string(),
+                    value.to_string(),
+                )]))
+                .unwrap(),
+                Some(expected),
+                "unexpected byte budget for {value}"
+            );
+        }
+
+        for value in ["not-a-size", "0", "0B", "-1MB"] {
+            let err = BatchingEngine::max_memory_bytes_for_flow_options(&HashMap::from([(
+                FLOW_MAX_MEMORY_OPTION_KEY.to_string(),
+                value.to_string(),
+            )]))
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidQuery { .. }),
+                "unexpected error for {value}: {err:?}"
+            );
+        }
+    }
+
+    /// A default build does not support the enterprise-only `max_memory` option:
+    /// an absent option still yields no budget, a declared one is refused instead
+    /// of dropping the limit.
+    #[cfg(not(feature = "enterprise"))]
+    #[test]
+    fn test_max_memory_bytes_for_flow_options_requires_enterprise() {
+        assert_eq!(
+            BatchingEngine::max_memory_bytes_for_flow_options(&HashMap::new()).unwrap(),
+            None
+        );
+
+        for value in ["512MB", "not-a-size", "0"] {
+            let err = BatchingEngine::max_memory_bytes_for_flow_options(&HashMap::from([(
+                FLOW_MAX_MEMORY_OPTION_KEY.to_string(),
+                value.to_string(),
+            )]))
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported { .. }),
+                "unexpected error for {value}: {err:?}"
+            );
+            assert_eq!(
+                "Unsupported: flow option `max_memory` requires the enterprise edition",
+                err.to_string()
+            );
+        }
+    }
+
+    /// The flownode can be handed persisted flow options directly - flow recovery
+    /// recreates each flow from its `FlowInfoValue.options` - so the create path
+    /// itself must refuse the unsupported option rather than start the flow
+    /// without its budget.
+    #[cfg(not(feature = "enterprise"))]
+    #[tokio::test]
+    async fn test_create_flow_rejects_max_memory_on_default_build() {
+        let engine = new_test_engine().await;
+        let mut args = flow_create_args(11, "max_memory_rejected");
+        args.flow_options
+            .insert(FLOW_MAX_MEMORY_OPTION_KEY.to_string(), "512MB".to_string());
+
+        let err = engine.create_flow_inner(args).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            "Unsupported: flow option `max_memory` requires the enterprise edition",
+            err.to_string()
+        );
     }
 
     async fn new_test_engine() -> BatchingEngine {
@@ -1723,6 +1846,7 @@ GROUP BY l.number, time_window
             batch_opts: Arc::new(BatchingModeOptions::default()),
             flow_eval_interval: None,
             eval_schedule: None,
+            max_memory_bytes: None,
         })
         .unwrap();
 
