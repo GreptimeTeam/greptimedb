@@ -136,8 +136,13 @@ fn delta_temporality_table_provider() -> (DfTableSourceProvider, QueryEngineStat
         Plugins::default(),
         QueryOptions::default(),
     );
-    let provider =
-        DfTableSourceProvider::new(catalog, false, QueryContext::arc(), DummyDecoder::arc());
+    let provider = DfTableSourceProvider::new(
+        catalog,
+        false,
+        QueryContext::arc(),
+        DummyDecoder::arc(),
+        false,
+    );
     (provider, state, datafusion_table)
 }
 
