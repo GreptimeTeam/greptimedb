@@ -32,10 +32,9 @@ use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use session::context::{Channel, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metadata::bulk_field_matches_column_type;
 use store_api::storage::RegionId;
 use table::TableRef;
-use table::metadata::{TableInfo, TableInfoRef};
+use table::metadata::TableInfoRef;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
@@ -167,8 +166,6 @@ impl Inserter {
         .context(error::WriteRejectedSnafu)?;
 
         if table_info.is_ttl_instant_table() {
-            // The batch never reaches a region, so check the column types the region would.
-            check_column_types(&table_info, &record_batch)?;
             // Streaming flows only see instant-TTL rows through the row-insert mirror, which
             // this path lacks, so dropping the batch would silently starve them.
             let flownodes = self
@@ -471,30 +468,4 @@ impl Inserter {
             }
         });
     }
-}
-
-fn check_column_types(table_info: &TableInfo, record_batch: &RecordBatch) -> Result<()> {
-    let meta = &table_info.meta;
-    for field in record_batch.schema_ref().fields() {
-        let Some(index) = meta.schema.column_index_by_name(field.name()) else {
-            continue;
-        };
-        let column = &meta.schema.column_schemas()[index];
-        ensure!(
-            bulk_field_matches_column_type(
-                &column.data_type,
-                meta.primary_key_indices.contains(&index),
-                field,
-            ),
-            error::InvalidInsertRequestSnafu {
-                reason: format!(
-                    "column '{}' expects type {:?}, given: {}",
-                    field.name(),
-                    column.data_type,
-                    field.data_type()
-                ),
-            }
-        );
-    }
-    Ok(())
 }

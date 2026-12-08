@@ -38,9 +38,7 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
-use store_api::metadata::{
-    ColumnMetadata, RegionMetadata, RegionMetadataRef, bulk_field_matches_column_type,
-};
+use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
     MitoCopyRegionFromResponse, SetRegionRoleStateResponse, SettableRegionRoleState,
 };
@@ -564,11 +562,21 @@ struct BulkColumn<'a> {
 
 impl RequestColumn for BulkColumn<'_> {
     fn has_type_of(&self, column: &ColumnMetadata) -> bool {
-        bulk_field_matches_column_type(
-            &column.column_schema.data_type,
-            column.semantic_type == SemanticType::Tag,
-            self.field,
-        )
+        let actual = self.array.data_type();
+        let data_type = &column.column_schema.data_type;
+        // The memtables convert tags of any string encoding.
+        if column.semantic_type == SemanticType::Tag && data_type.is_string() {
+            return match actual {
+                ArrowDataType::Dictionary(key, value) => key.is_integer() && value.is_string(),
+                actual => actual.is_string(),
+            };
+        }
+        if data_type.is_json2() && datatypes::extension::json::is_json2_extension_type(self.field) {
+            return matches!(actual, ArrowDataType::Struct(_) | ArrowDataType::Null)
+                && datatypes::extension::json::json2_remainder_field(self.field).is_ok()
+                && datatypes::types::json_type::JsonNativeType::try_from(actual).is_ok();
+        }
+        *actual == data_type.as_arrow_type()
     }
 
     fn type_name(&self) -> String {
