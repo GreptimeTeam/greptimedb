@@ -17,6 +17,7 @@
 
 mod shared_range;
 
+use std::cmp;
 use std::collections::HashMap;
 use std::future::Future;
 use std::mem;
@@ -24,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use async_stream::try_stream;
+use common_base::readable_size::ReadableSize;
 use common_cache::SyncCache;
 use common_telemetry::warn;
 use datatypes::arrow::compute::concat_batches;
@@ -42,6 +44,17 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
 
 pub(crate) const RANGE_CACHE_COMPACT_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound of the staging and delivery allowance. A query that scans k
+/// partitions needs k results of this allowance at once, so it scales with the
+/// cache capacity; this bound only stops an absurdly large configured capacity
+/// from reserving an equally absurd transient budget.
+pub(crate) const RANGE_CACHE_RETENTION_MAX: ReadableSize = ReadableSize::gb(2);
+/// The temporary compaction allowance is independent of the cache capacity:
+/// only one compact group is assembled at a time. The lower bound leaves room
+/// for [`RANGE_CACHE_COMPACT_THRESHOLD_BYTES`] plus the batch that trips it, so
+/// a single group always fits; the upper bound keeps it a small fixed cost.
+pub(crate) const RANGE_CACHE_CONCAT_MIN: ReadableSize = ReadableSize::mb(64);
+pub(crate) const RANGE_CACHE_CONCAT_MAX: ReadableSize = ReadableSize::mb(256);
 
 /// Reports cache activity to the query that owns the reader or publication.
 pub(crate) trait RangeCacheMetricsReport: Send + Sync {
@@ -107,10 +120,15 @@ pub(crate) struct RangeResultCache {
     /// Queue their cleanup instead of reentering the coordinator lock.
     cleanup_tx: mpsc::Sender<RangeCacheCleanup>,
     cleanup_rx: Mutex<mpsc::Receiver<RangeCacheCleanup>>,
-    /// Covers loads and completed deliveries, separately from cache residency
-    /// and the temporary concat-memory limiter. Never wait for this budget.
+    /// Covers the copies held outside the cache's residency: a staging load, or
+    /// a completed result a reader re-reserves before replay. Never wait for
+    /// this budget. Because a delivery re-reserves a resident result, this
+    /// allowance and the residency are not additive bounds on real memory: the
+    /// nominal sum across all mito pools can exceed physical memory, and only
+    /// lazy fill keeps that unrealised.
     retention_memory: Arc<RangeResultMemoryLimiter>,
-    /// Bounds temporary allocations while compacting a completed result.
+    /// Bounds temporary allocations while compacting a completed result. One
+    /// compact group at a time, so this is a small fixed allowance.
     concat_memory: Arc<RangeResultMemoryLimiter>,
 }
 
@@ -212,8 +230,19 @@ impl RangeResultCache {
         Ok((stream, batch_size))
     }
 
-    /// Creates independent retention and compaction budgets with the cache capacity.
+    /// Creates the resident, staging/delivery, and compaction allowances.
+    ///
+    /// A cache hit re-reserves the whole result in [`Self::retention_memory`]
+    /// before the reader can replay it, and an in-flight load stages its result
+    /// there too, so a query that scans k partitions needs k results of that
+    /// allowance at once. It therefore scales with the capacity, bounded by
+    /// [`RANGE_CACHE_RETENTION_MAX`] however large the cache is configured.
     pub(crate) fn new(capacity: u64) -> Arc<Self> {
+        let retention = cmp::min(capacity, RANGE_CACHE_RETENTION_MAX.as_bytes());
+        let concat = (capacity / 4).clamp(
+            RANGE_CACHE_CONCAT_MIN.as_bytes(),
+            RANGE_CACHE_CONCAT_MAX.as_bytes(),
+        );
         let (tx, rx) = mpsc::channel();
         let eviction_tx = tx.clone();
         let cache = SyncCache::new(
@@ -238,9 +267,9 @@ impl RangeResultCache {
             state: Mutex::new(State::default()),
             cleanup_tx: tx,
             cleanup_rx: Mutex::new(rx),
-            retention_memory: Arc::new(RangeResultMemoryLimiter::new(capacity as usize, 1024)),
+            retention_memory: Arc::new(RangeResultMemoryLimiter::new(retention as usize, 1024)),
             concat_memory: Arc::new(RangeResultMemoryLimiter::new(
-                capacity as usize,
+                concat as usize,
                 crate::cache::RANGE_RESULT_CONCAT_MEMORY_PERMIT.as_bytes() as usize,
             )),
         })
