@@ -14,13 +14,17 @@
 
 """Run with `python3 -m unittest discover -s .agents/review-context`."""
 
+import contextlib
+import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import review_context as rc
 
@@ -72,6 +76,17 @@ class CommitAndPushTest(TempDir):
             b.commit_and_push("b", ["rationale.md"])
         self.assertEqual(self.upstream("pr/rationale.md"), "initial\nrevision A\n")
 
+    def test_append_derived_before_clone_aborts_when_file_changed(self):
+        read_before_clone = b"initial\n"
+        a = self.checkout("a")
+        a.path("rationale.md").write_text("initial\nrevision A\n")
+        a.commit_and_push("a", ["rationale.md"])
+        b = self.checkout("b")
+        b.path("rationale.md").write_text("initial\nrevision B\n")
+        with self.assertRaises(rc.Abort):
+            b.commit_and_push("b", ["rationale.md"], expect={"rationale.md": b.blob_of(read_before_clone)})
+        self.assertEqual(self.upstream("pr/rationale.md"), "initial\nrevision A\n")
+
     def test_concurrent_write_to_other_file_is_rebuilt_on_new_tip(self):
         a, b = self.checkout("a"), self.checkout("b")
         a.path("reviews/x.md").parent.mkdir()
@@ -84,12 +99,58 @@ class CommitAndPushTest(TempDir):
         self.assertEqual(self.upstream("pr/reviews/y.md"), "y\n")
 
 
+class PrepareTest(TempDir):
+    def test_workdir_is_owner_only(self):
+        info = {"number": 1, "headRefOid": "c" * 40, "baseRefOid": "d" * 40, "title": "t", "body": ""}
+        old_umask = os.umask(0o022)
+        try:
+            with mock.patch.object(rc, "REVIEW_ROOT", self.tmp), \
+                 mock.patch.object(rc, "pr_info", return_value=info), \
+                 mock.patch.object(rc, "run", side_effect=rc.Abort("stop after mkdir")):
+                with self.assertRaises(rc.Abort):
+                    rc.cmd_prepare(mock.Mock(pr=1, incremental=False, prefix="p"))
+        finally:
+            os.umask(old_umask)
+        self.assertEqual((self.tmp / "1" / "ccccccc").stat().st_mode & 0o777, 0o700)
+
+
 class RemoveWorkdirTest(TempDir):
     def test_refuses_directory_not_created_by_prepare(self):
         (self.tmp / "keep").write_text("data")
         with self.assertRaises(rc.Abort):
             rc.remove_workdir(self.tmp)
         self.assertTrue((self.tmp / "keep").exists())
+
+
+class CodexLoginCopyTest(TempDir):
+    def test_copy_is_owner_only(self):
+        real = self.tmp / "codex"
+        real.mkdir()
+        (real / "auth.json").write_text("{}")
+        workdir = self.tmp / "w"
+        old_umask = os.umask(0o022)
+        try:
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(real)}):
+                env = rc.credential_free_env(workdir, "codex")
+        finally:
+            os.umask(old_umask)
+        copy = Path(env["CODEX_HOME"])
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((copy / "auth.json").stat().st_mode & 0o777, 0o600)
+
+
+class OpenTest(TempDir):
+    def test_why_is_withheld_when_head_changed_since_prepare(self):
+        workdir = self.tmp
+        body = "### Why this approach\n\nbecause\n"
+        rc.save_state(workdir, {"pr": 1, "head": "a" * 40, "mode": "full", "login": "me", "prefix": "p",
+                                "body_sha256": rc.body_digest(body)})
+        with mock.patch.object(rc, "private_raw", side_effect=[b"# Phase 1: blind review\n\nx\n", None]), \
+             mock.patch.object(rc, "private_list", return_value=[]), \
+             mock.patch.object(rc, "pr_info", return_value={"headRefOid": "b" * 40, "body": body}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc.cmd_open(mock.Mock(workdir=str(workdir)))
+        self.assertFalse((workdir / "private" / "why.md").exists())
 
 
 class SessionTest(TempDir):
@@ -134,10 +195,11 @@ class SessionTest(TempDir):
 class SplitWhyTest(unittest.TestCase):
     def test_removes_section_up_to_next_heading(self):
         body = "### Change\n\nc\n\n### Why this approach\n\nbecause\n\n## PR Checklist\n\n- [ ] x\n"
-        rest, why = rc.split_why(body)
-        self.assertEqual(why, "because")
-        self.assertNotIn("because", rest)
-        self.assertIn("## PR Checklist", rest)
+        for newline in ("\n", "\r\n"):
+            rest, why = rc.split_why(body.replace("\n", newline))
+            self.assertEqual(why, "because")
+            self.assertNotIn("because", rest)
+            self.assertIn("## PR Checklist", rest)
 
 
 if __name__ == "__main__":

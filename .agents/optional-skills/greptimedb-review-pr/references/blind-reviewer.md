@@ -18,7 +18,8 @@ All inputs are in the workdir given in the prompt:
 - `increment.patch` and `previous-blind.md`, if present: the diff since the
   head you reviewed last time, and that review. Review the increment against
   the full code, and for each earlier finding say whether it is fixed, still
-  present, or no longer applies. Do not repeat earlier findings as new ones.
+  present, or no longer applies, with evidence you checked this time; do not
+  copy the earlier evidence. Do not repeat earlier findings as new ones.
 - `src/`: the repository at the PR head. Read changed files in full, plus their
   callers and callees.
 - `criteria.md`: the review criteria. Apply all of it.

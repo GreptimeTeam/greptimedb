@@ -23,6 +23,7 @@ Requires Python 3.9+, git, gh (authenticated), and gitleaks for `publish`.
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -146,8 +147,12 @@ class PrivateCheckout:
         self.tmp = Path(tempfile.mkdtemp(prefix="review-context-"))
         self.dir = self.tmp / "repo"
 
-    def git(self, *args, check=True):
-        return run(["git", *args], cwd=self.dir, check=check)
+    def git(self, *args, check=True, input=None):
+        return run(["git", *args], cwd=self.dir, check=check, input=input)
+
+    def blob_of(self, data):
+        """The blob id `data` would have in this repository."""
+        return self.git("hash-object", "--stdin", input=data.decode("utf-8")).stdout.strip()
 
     def __enter__(self):
         try:
@@ -192,9 +197,19 @@ class PrivateCheckout:
         proc = self.git("rev-parse", "--verify", "--quiet", f"{rev}:{path}", check=False)
         return proc.stdout.strip() or None
 
-    def commit_and_push(self, message, rels):
+    def commit_and_push(self, message, rels, expect=None):
+        """Commit and push `rels` under the PR directory.
+
+        `expect` maps a rel to the blob id (None: absent) of the version the
+        caller derived the new content from. Content read before this clone
+        may already be stale; a mismatch aborts instead of overwriting.
+        """
         paths = [f"{self.pr_dir}/{rel}" for rel in rels]
         base = self.git("rev-parse", "--verify", "--quiet", "HEAD", check=False).stdout.strip() or None
+        stale = [f"{self.pr_dir}/{rel}" for rel, blob in (expect or {}).items()
+                 if self._blob(base, f"{self.pr_dir}/{rel}") != blob]
+        if stale:
+            raise Abort(f"{', '.join(stale)} changed in {PRIVATE} since it was read; nothing pushed, run it again")
         for _ in range(3):
             self.git("add", "--", *paths)
             if self.git("diff", "--cached", "--quiet", check=False).returncode == 0:
@@ -514,6 +529,9 @@ def cmd_publish(args):
             )
 
         with PrivateCheckout(pr_dir) as repo:
+            # A revision is appended to the text read above; refuse if another
+            # revision landed since. A full rationale replaces whatever is there.
+            expect = {"rationale.md": repo.blob_of(existing)} if args.revision else None
             rels = ["rationale.md"]
             target = repo.path("rationale.md")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -524,7 +542,7 @@ def cmd_publish(args):
                 shutil.copyfile(packed / f"{name}.gz", dest)
                 rels.append(f"sessions/{name}.gz")
             commit = repo.commit_and_push(
-                f"greptimedb pr {info['number']}: review context at {info['headRefOid'][:7]}", rels
+                f"greptimedb pr {info['number']}: review context at {info['headRefOid'][:7]}", rels, expect
             )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -568,8 +586,13 @@ def remove_workdir(workdir):
     shutil.rmtree(workdir)
 
 
+def body_digest(body):
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()
+
+
 def split_why(body):
     """Return (body without the "Why this approach" section, that section or None)."""
+    body = body.replace("\r\n", "\n")
     match = re.search(rf"^{re.escape(WHY_HEADING)}[ \t]*$(.*?)(?=^#{{1,3}} |\Z)", body, re.M | re.S)
     if not match:
         return body, None
@@ -609,6 +632,9 @@ def cmd_prepare(args):
             remove_workdir(old)
     workdir = root / head[:7]
     workdir.mkdir(parents=True)
+    # `open` and `fetch` download the rationale and sessions here, under a
+    # shared temp directory on Linux.
+    workdir.chmod(0o700)
 
     run(["git", "fetch", "--quiet", "--no-tags", f"https://github.com/{UPSTREAM}.git",
          f"pull/{info['number']}/head", info["baseRefOid"]], cwd=REPO_ROOT)
@@ -638,6 +664,8 @@ def cmd_prepare(args):
         "mode": mode,
         "login": gh_login(),
         "prefix": args.prefix,
+        # `open` releases the withheld section only from this same description.
+        "body_sha256": body_digest(info["body"]),
     }
     if args.incremental:
         state["incremental_from"] = prepare_increment(workdir, state, info["baseRefOid"])
@@ -702,6 +730,7 @@ def credential_free_env(workdir, agent):
     home = Path.home()
     fake_home = Path(workdir) / ".blind-home"
     (fake_home / "gh").mkdir(parents=True, exist_ok=True)
+    fake_home.chmod(0o700)
     env = dict(os.environ)
     for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
                 "SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS"):
@@ -731,9 +760,13 @@ def credential_free_env(workdir, agent):
         real = Path(os.environ.get("CODEX_HOME", home / ".codex"))
         if not (real / "auth.json").is_file():
             raise Abort(f"{real / 'auth.json'} not found; log in to Codex first")
+        # The copy holds the login: owner-only, removed by `cmd_blind_run`.
         codex_home = fake_home / "codex"
-        codex_home.mkdir(exist_ok=True)
-        shutil.copyfile(real / "auth.json", codex_home / "auth.json")
+        codex_home.mkdir(mode=0o700, exist_ok=True)
+        codex_home.chmod(0o700)
+        fd = os.open(codex_home / "auth.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write((real / "auth.json").read_bytes())
         env["CODEX_HOME"] = str(codex_home)
     if agent == "opencode":
         # Login lives in the data dir. The config dir stays in the empty fake
@@ -769,6 +802,13 @@ def blind_prompt(workdir, language):
 def cmd_blind_run(args):
     workdir = Path(args.workdir).resolve()
     load_state(workdir)
+    try:
+        blind_run(workdir, args)
+    finally:
+        shutil.rmtree(workdir / ".blind-home" / "codex", ignore_errors=True)
+
+
+def blind_run(workdir, args):
     env = credential_free_env(workdir, args.agent)
     # Probe where the reviewer runs git: `src/` also reads the repository's
     # own config (url.insteadOf, http.extraheader).
@@ -827,14 +867,15 @@ def cmd_record_blind(args):
         return
     rel = review_rel(state)
     pr_dir = f"{state['prefix']}/{state['pr']}"
-    if private_raw(f"{pr_dir}/{rel}") is not None:
-        raise Abort(f"a blind review for this head is already recorded at {pr_dir}/{rel}; continue with `open`, "
-                    "which uses the recorded review, not the local blind.md")
     with PrivateCheckout(pr_dir) as repo:
         target = repo.path(rel)
+        if target.exists():
+            raise Abort(f"a blind review for this head is already recorded at {pr_dir}/{rel}; continue with "
+                        "`open`, which uses the recorded review, not the local blind.md")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        commit = repo.commit_and_push(f"greptimedb pr {state['pr']}: blind review by {state['login']}", [rel])
+        commit = repo.commit_and_push(f"greptimedb pr {state['pr']}: blind review by {state['login']}", [rel],
+                                      expect={rel: None})
     print(json.dumps({"status": "recorded", "path": f"{PRIVATE}/{pr_dir}/{rel}", "commit": commit}))
 
 
@@ -854,9 +895,14 @@ def cmd_open(args):
     (workdir / "blind.md").write_text(phase_one(review.decode("utf-8")) + "\n", encoding="utf-8")
     private = workdir / "private"
     private.mkdir(exist_ok=True)
-    _, why = split_why(pr_info(state["pr"])["body"] or "")
-    if why:
-        (private / "why.md").write_text(why + "\n", encoding="utf-8")
+    info = pr_info(state["pr"])
+    why, why_status = None, None
+    if info["headRefOid"] != state["head"] or body_digest(info["body"]) != state["body_sha256"]:
+        why_status = "PR head or description changed since prepare; its \"Why this approach\" is not released"
+    else:
+        _, why = split_why(info["body"] or "")
+        if why:
+            (private / "why.md").write_text(why + "\n", encoding="utf-8")
     rationale = private_raw(f"{pr_dir}/rationale.md")
     files = [p[len(pr_dir) + 1:] for p in private_list(pr_dir)]
     rationale_head = None
@@ -869,6 +915,7 @@ def cmd_open(args):
     print(json.dumps({
         "rationale": str(private / "rationale.md") if rationale is not None else None,
         "why": str(private / "why.md") if why else None,
+        "why_status": why_status,
         "rationale_head": rationale_head,
         "reviewed_head": state["head"],
         "files": [f for f in files if f != "rationale.md"],
@@ -901,8 +948,11 @@ def cmd_record_compare(args):
     pr_dir = f"{state['prefix']}/{state['pr']}"
     with PrivateCheckout(pr_dir) as repo:
         target = repo.path(rel)
+        recorded = target.read_text(encoding="utf-8")
+        if "\n# Phase 2:" in recorded:
+            raise Abort(f"a comparison is already recorded in {pr_dir}/{rel}")
         target.write_text(
-            target.read_text(encoding="utf-8").rstrip()
+            recorded.rstrip()
             + f"\n\n# Phase 2: comparison with rationale\n\n"
             f"Rationale opened at {state['opened_at']}.\n\n"
             + compare + "\n",

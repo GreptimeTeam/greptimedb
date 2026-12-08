@@ -97,7 +97,7 @@ like `feat`/`fix`/`docs`, with a concise summary of code change following. AVOID
 Fill the fields of the [pull request template](.github/pull_request_template.md):
 
 - Feel free to go brief if your pull request is small, like a typo fix.
-- If it contains a large code change, explain the design under "Why this approach".
+- If it contains a large code change, explain the design under "Why this approach", or in a rationale published with the `greptimedb-create-pr` skill for reviewers (then leave the section out).
 - List assumptions the change relies on, including ones you have not verified, under "Constraints".
 - List breaking changes and API changes under "Storage format or public API changes".
 
