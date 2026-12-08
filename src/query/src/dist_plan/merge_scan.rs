@@ -731,15 +731,7 @@ impl MergeScanExec {
                 MERGE_SCAN_REGIONS.observe(regions.len() as f64);
             }
 
-            // Per-partition timings, scoped to this partition's stream for `EXPLAIN VERBOSE`.
-            let partition_start = Instant::now();
-            // Records on drop so a stream the consumer stops early (e.g. LIMIT) still counts.
-            let _finish_guard = FinishTimeGuard {
-                metric: metric.clone(),
-                start: partition_start,
-            };
-            let mut partition_ready_time: Option<Duration> = None;
-            let mut partition_first_consume_time: Option<Duration> = None;
+            let mut timer = PartitionTimer::new(metric.clone());
 
             for region_id in regions
                 .iter()
@@ -849,11 +841,7 @@ impl MergeScanExec {
                         .ensure_fanout_task(region_query_handler.clone());
                 }
 
-                if partition_ready_time.is_none() {
-                    let elapsed = partition_start.elapsed();
-                    metric.record_ready(elapsed);
-                    partition_ready_time = Some(elapsed);
-                }
+                timer.mark_ready();
 
                 let mut poll_duration = Duration::ZERO;
                 let mut poll_timer = Instant::now();
@@ -912,11 +900,7 @@ impl MergeScanExec {
                     let batch =
                         patch_batch_timezone(arrow_schema.clone(), df_batch.columns().to_vec())?;
                     metric.record_output_batch_rows(batch.num_rows());
-                    if partition_first_consume_time.is_none() {
-                        let elapsed = partition_start.elapsed();
-                        metric.record_first_consume(elapsed);
-                        partition_first_consume_time = Some(elapsed);
-                    }
+                    timer.mark_first_consume();
 
                     if let Some(metrics) = stream.metrics() {
                         let mut sub_stage_metrics = sub_stage_metrics_moved.lock().unwrap();
@@ -927,12 +911,8 @@ impl MergeScanExec {
                     // reset poll timer
                     poll_timer = Instant::now();
                 }
-                // Also record on an exhausted stream that yielded no batch, once per partition.
-                if partition_first_consume_time.is_none() {
-                    let elapsed = partition_start.elapsed();
-                    metric.record_first_consume(elapsed);
-                    partition_first_consume_time = Some(elapsed);
-                }
+                // Also record on an exhausted stream that yielded no batch.
+                timer.mark_first_consume();
                 let total_cost = region_start.elapsed();
 
                 // Record region metrics and push to global partition_metrics
@@ -958,7 +938,7 @@ impl MergeScanExec {
                         partition,
                         region_id,
                         poll_duration,
-                        partition_first_consume_time,
+                        timer.first_consume,
                         do_get_cost
                     );
                 }
@@ -967,13 +947,13 @@ impl MergeScanExec {
             }
 
             // Finish partition metrics and log results
-            let partition_finish_time = partition_start.elapsed();
+            let partition_finish_time = timer.mark_finish();
             {
                 let mut partition_metrics_guard = partition_metrics_moved.lock().unwrap();
                 if let Some(partition_metrics) = partition_metrics_guard.get_mut(&partition) {
                     partition_metrics.set_timings(
-                        partition_ready_time.unwrap_or_default(),
-                        partition_first_consume_time.unwrap_or_default(),
+                        timer.ready.unwrap_or_default(),
+                        timer.first_consume.unwrap_or_default(),
                         partition_finish_time,
                     );
                     partition_metrics.finish();
@@ -1427,14 +1407,64 @@ impl MergeScanMetric {
     }
 }
 
-struct FinishTimeGuard {
+/// One partition's checkpoints, reported to the operator metric once each.
+struct PartitionTimer {
     metric: MergeScanMetric,
     start: Instant,
+    ready: Option<Duration>,
+    first_consume: Option<Duration>,
+    finish: Option<Duration>,
 }
 
-impl Drop for FinishTimeGuard {
+impl PartitionTimer {
+    fn new(metric: MergeScanMetric) -> Self {
+        Self {
+            metric,
+            start: Instant::now(),
+            ready: None,
+            first_consume: None,
+            finish: None,
+        }
+    }
+
+    fn mark_ready(&mut self) {
+        if self.ready.is_none() {
+            let elapsed = self.start.elapsed();
+            self.metric.record_ready(elapsed);
+            self.ready = Some(elapsed);
+        }
+    }
+
+    fn mark_first_consume(&mut self) {
+        if self.first_consume.is_none() {
+            let elapsed = self.start.elapsed();
+            self.metric.record_first_consume(elapsed);
+            self.first_consume = Some(elapsed);
+        }
+    }
+
+    fn mark_finish(&mut self) -> Duration {
+        let elapsed = self.start.elapsed();
+        self.metric.record_finish(elapsed);
+        self.finish = Some(elapsed);
+        elapsed
+    }
+}
+
+impl Drop for PartitionTimer {
+    /// Checkpoints not reached when the stream ends, fails, or is dropped (e.g. LIMIT)
+    /// record the elapsed time so far, so a slow partition still counts.
     fn drop(&mut self) {
-        self.metric.record_finish(self.start.elapsed());
+        let elapsed = self.start.elapsed();
+        if self.ready.is_none() {
+            self.metric.record_ready(elapsed);
+        }
+        if self.first_consume.is_none() {
+            self.metric.record_first_consume(elapsed);
+        }
+        if self.finish.is_none() {
+            self.metric.record_finish(elapsed);
+        }
     }
 }
 
@@ -2789,6 +2819,41 @@ mod tests {
                 "{name}: {:?} > wall {wall:?}",
                 nanos(name)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_scan_times_count_partitions_dropped_before_ready() {
+        let region = RegionId::new(1024, 0);
+        let batch = record_batch(
+            int64_schema(&["a", "b"]),
+            vec![
+                Arc::new(Int64Vector::from_slice([11])) as _,
+                Arc::new(Int64Vector::from_slice([12])) as _,
+            ],
+        );
+        let handler = TestRegionQueryHandler {
+            do_get_delay: Duration::from_secs(10),
+            ..TestRegionQueryHandler::new([(region, batch)])
+        };
+        let exec = merge_scan_exec_with_handler(
+            vec![region],
+            expected_int64_schema(),
+            Arc::new(handler),
+            1,
+        );
+
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let waited = Duration::from_millis(30);
+        tokio::time::timeout(waited, stream.next())
+            .await
+            .unwrap_err();
+        drop(stream);
+
+        let metrics = exec.metrics().unwrap().aggregate_by_name();
+        for name in ["ready_time", "first_consume_time", "finish_time"] {
+            let time = Duration::from_nanos(metrics.sum_by_name(name).unwrap().as_usize() as u64);
+            assert!(time >= waited, "{name}: {time:?}");
         }
     }
 
