@@ -151,10 +151,22 @@ fn build_column_schema(
     }
 
     #[cfg(feature = "enterprise")]
+    if let Some(precision) = column.extensions.hll_precision {
+        column_schema
+            .set_hll_options(&datatypes::schema::HllOptions { precision })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(capacity) = column.extensions.mg_capacity {
+        column_schema
+            .set_mg_options(&datatypes::schema::MgOptions { capacity })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+    #[cfg(feature = "enterprise")]
     if let Some(capacity) = column.extensions.kll_capacity {
         column_schema
             .set_kll_options(&datatypes::schema::KllOptions { capacity })
-            .context(error::SetKllOptionSnafu)?;
+            .context(error::SetSketchOptionSnafu)?;
     }
 
     if let Some(options) = column.extensions.build_compression_options()? {

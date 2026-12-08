@@ -439,6 +439,18 @@ fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<Optio
         .into_iter()
         .map(parse_option_string)
         .collect::<Result<HashMap<String, OptionValue>>>()?;
+    #[cfg(feature = "enterprise")]
+    if let Some(value) = options.get(table::requests::SketchWindow::KEY) {
+        ensure!(
+            value
+                .as_string()
+                .is_some_and(|s| s.parse::<table::requests::SketchWindow>().is_ok())
+                && !options.contains_key("on_physical_table"),
+            InvalidTableOptionSnafu {
+                key: table::requests::SketchWindow::KEY
+            }
+        );
+    }
     // Validate before OptionMap can discard non-scalar secret options.
     for (key, value) in &options {
         if ddl_only {

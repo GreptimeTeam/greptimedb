@@ -273,8 +273,9 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to set KLL index option"))]
-    SetKllOption {
+    #[cfg(feature = "enterprise")]
+    #[snafu(display("Failed to set sketch index option"))]
+    SetSketchOption {
         source: datatypes::error::Error,
         #[snafu(implicit)]
         location: Location,
@@ -395,9 +396,9 @@ impl ErrorExt for Error {
 
             PermissionDenied { .. } => StatusCode::PermissionDenied,
             SetFulltextOption { .. } | SetSkippingIndexOption { .. } => StatusCode::Unexpected,
-            SetKllOption { source, .. } | SetCompressionOption { source, .. } => {
-                source.status_code()
-            }
+            #[cfg(feature = "enterprise")]
+            SetSketchOption { source, .. } => source.status_code(),
+            SetCompressionOption { source, .. } => source.status_code(),
         }
     }
 

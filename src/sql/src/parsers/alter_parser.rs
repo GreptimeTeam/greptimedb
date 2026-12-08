@@ -404,11 +404,20 @@ impl ParserContext<'_> {
                 .parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
         let column = self.parse_column_def(true)?;
 
+        #[cfg(feature = "enterprise")]
+        ensure!(
+            column.extensions.hll_precision.is_none()
+                && column.extensions.kll_capacity.is_none()
+                && column.extensions.mg_capacity.is_none(),
+            InvalidColumnOptionSnafu {
+                name: column.name().to_string(),
+                msg: "ADD COLUMN does not support inline indexes"
+            }
+        );
         // These attributes need ALTER-specific execution support.
         ensure!(
             column.extensions.fulltext_index_options.is_none()
                 && column.extensions.skipping_index_options.is_none()
-                && column.extensions.kll_capacity.is_none()
                 && column.extensions.inverted_index_options.is_none()
                 && !column
                     .options()

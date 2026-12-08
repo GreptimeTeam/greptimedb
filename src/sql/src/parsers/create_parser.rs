@@ -928,56 +928,116 @@ impl<'a> ParserContext<'a> {
             column_extensions.vector_options = Some(options);
         }
 
-        // parse index options in column definition
-        let mut is_extension_declared = false;
+        // Parse index options in the column definition.
 
         #[cfg(feature = "enterprise")]
-        if let Token::Word(word) = parser.peek_token().token
-            && word.value.eq_ignore_ascii_case("KLL")
+        if let Token::Word(word) = parser.peek_token().token {
+            match word.value.to_ascii_uppercase().as_str() {
+                "HLL" => {
+                    let mut options = datatypes::schema::HllOptions::default();
+                    options.precision = Self::parse_sketch_parameter(
+                        parser,
+                        column_name,
+                        "HLL",
+                        "precision",
+                        options.precision,
+                        column_extensions.hll_precision.is_some(),
+                    )?;
+                    options.validate().context(error::SetSketchOptionSnafu)?;
+                    column_extensions.hll_precision = Some(options.precision);
+                }
+                "KLL" => {
+                    let mut options = datatypes::schema::KllOptions::default();
+                    options.capacity = Self::parse_sketch_parameter(
+                        parser,
+                        column_name,
+                        "KLL",
+                        "capacity",
+                        options.capacity,
+                        column_extensions.kll_capacity.is_some(),
+                    )?;
+                    options.validate().context(error::SetSketchOptionSnafu)?;
+                    column_extensions.kll_capacity = Some(options.capacity);
+                }
+                "MG" => {
+                    let mut options = datatypes::schema::MgOptions::default();
+                    options.capacity = Self::parse_sketch_parameter(
+                        parser,
+                        column_name,
+                        "MG",
+                        "capacity",
+                        options.capacity,
+                        column_extensions.mg_capacity.is_some(),
+                    )?;
+                    options.validate().context(error::SetSketchOptionSnafu)?;
+                    column_extensions.mg_capacity = Some(options.capacity);
+                }
+                _ => {
+                    return Self::parse_remaining_column_extensions(
+                        parser,
+                        column_name,
+                        column_type,
+                        column_extensions,
+                    );
+                }
+            }
+            return Ok(true);
+        }
+        Self::parse_remaining_column_extensions(parser, column_name, column_type, column_extensions)
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn parse_sketch_parameter<T: std::str::FromStr>(
+        parser: &mut Parser<'_>,
+        column_name: &Ident,
+        algorithm: &str,
+        parameter: &str,
+        default: T,
+        declared: bool,
+    ) -> Result<T> {
+        ensure!(
+            !declared,
+            InvalidColumnOptionSnafu {
+                name: column_name.to_string(),
+                msg: format!("duplicated {algorithm} INDEX")
+            }
+        );
+        parser.next_token();
+        parser
+            .expect_keyword(Keyword::INDEX)
+            .context(error::SyntaxSnafu)?;
+        let mut value = None;
+        for option in parser
+            .parse_options(Keyword::WITH)
+            .context(error::SyntaxSnafu)?
         {
-            parser.next_token();
-            parser
-                .expect_keyword(Keyword::INDEX)
-                .context(error::SyntaxSnafu)?;
+            let (key, raw) = parse_option_string(option)?;
             ensure!(
-                column_extensions.kll_capacity.is_none(),
+                key == parameter && value.is_none(),
                 InvalidColumnOptionSnafu {
                     name: column_name.to_string(),
-                    msg: "duplicated KLL INDEX"
+                    msg: format!("unexpected or repeated {algorithm} INDEX option: {key}")
                 }
             );
-            let mut capacity = None;
-            for option in parser
-                .parse_options(Keyword::WITH)
-                .context(error::SyntaxSnafu)?
-            {
-                let (key, value) = parse_option_string(option)?;
-                ensure!(
-                    key == "capacity" && capacity.is_none(),
-                    InvalidColumnOptionSnafu {
+            value = Some(
+                raw.as_string()
+                    .and_then(|v| v.parse().ok())
+                    .with_context(|| InvalidColumnOptionSnafu {
                         name: column_name.to_string(),
-                        msg: format!("unexpected or repeated KLL INDEX option: {key}")
-                    }
-                );
-                capacity = Some(
-                    value
-                        .as_string()
-                        .and_then(|v| v.parse::<u16>().ok())
-                        .with_context(|| InvalidColumnOptionSnafu {
-                            name: column_name.to_string(),
-                            msg: "KLL capacity must be an unsigned 16-bit integer",
-                        })?,
-                );
-            }
-            let mut options = datatypes::schema::KllOptions::default();
-            if let Some(capacity) = capacity {
-                options.capacity = capacity;
-            }
-            options.validate().context(error::SetKllOptionSnafu)?;
-            column_extensions.kll_capacity = Some(options.capacity);
-            is_extension_declared = true;
+                        msg: format!("invalid {algorithm} {parameter}"),
+                    })?,
+            );
         }
+        Ok(value.unwrap_or(default))
+    }
 
+    fn parse_remaining_column_extensions(
+        parser: &mut Parser<'_>,
+        column_name: &Ident,
+        column_type: &DataType,
+        column_extensions: &mut ColumnExtensions,
+    ) -> Result<bool> {
+        let mut is_extension_declared = false;
         // skipping index
         if let Token::Word(word) = parser.peek_token().token
             && word.value.eq_ignore_ascii_case(SKIPPING)
@@ -2977,9 +3037,32 @@ ENGINE=mito";
         }
     }
 
+    #[test]
+    fn sketch_window_feature_boundary() {
+        let parse = |columns: &str, options: &str| {
+            ParserContext::create_with_dialect(
+                &format!(
+                    "CREATE TABLE demo (ts TIMESTAMP TIME INDEX, host STRING {columns}) {options}"
+                ),
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+        };
+        for index in ["HLL INDEX", "KLL INDEX", "MG INDEX"] {
+            assert_eq!(parse(index, "").is_ok(), cfg!(feature = "enterprise"));
+        }
+        assert_eq!(
+            parse("", "WITH ('index.sketch.time_window'='10m')").is_ok(),
+            cfg!(feature = "enterprise")
+        );
+        for width in ["0s", "100us", "bad"] {
+            assert!(parse("", &format!("WITH ('index.sketch.time_window'='{width}')")).is_err());
+        }
+    }
+
     #[cfg(feature = "enterprise")]
     #[test]
-    fn test_kll_index_declaration() {
+    fn test_sketch_index_declaration() {
         let parse = |clause: &str| {
             ParserContext::create_with_dialect(
                 &format!("CREATE TABLE demo (ts TIMESTAMP TIME INDEX, host STRING {clause})"),
@@ -3005,7 +3088,27 @@ ENGINE=mito";
                 rendered
             );
         }
+        for (clause, precision, capacity) in [
+            ("HLL INDEX", Some(10), None),
+            ("MG INDEX", None, Some(64)),
+            (
+                "MG INDEX WITH(capacity=32) HLL INDEX WITH(precision=12)",
+                Some(12),
+                Some(32),
+            ),
+        ] {
+            let parsed = parse(clause).unwrap();
+            let Statement::CreateTable(table) = &parsed[0] else {
+                panic!("expected CREATE TABLE")
+            };
+            assert_eq!(table.columns[1].extensions.hll_precision, precision);
+            assert_eq!(table.columns[1].extensions.mg_capacity, capacity);
+        }
         for clause in [
+            "HLL INDEX WITH(precision=19)",
+            "MG INDEX WITH(capacity=9)",
+            "MG INDEX MG INDEX",
+            "HLL INDEX HLL INDEX",
             "KLL INDEX WITH(capacity=7)",
             "KLL INDEX WITH(capacity='abc')",
             "KLL INDEX WITH(foo=1)",

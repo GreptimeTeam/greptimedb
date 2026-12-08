@@ -15,8 +15,8 @@
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datatypes::schema::{
     COMMENT_KEY, COMPRESSION_KEY, ColumnDefaultConstraint, ColumnSchema, CompressionOptions,
-    FULLTEXT_KEY, FulltextAnalyzer, FulltextBackend, FulltextOptions, INVERTED_INDEX_KEY, KLL_KEY,
-    Metadata, SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
+    FULLTEXT_KEY, FulltextAnalyzer, FulltextBackend, FulltextOptions, INVERTED_INDEX_KEY, Metadata,
+    SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
 };
 use greptime_proto::v1::{
     Analyzer, FulltextBackend as PbFulltextBackend, SkippingIndexType as PbSkippingIndexType,
@@ -36,8 +36,16 @@ const SKIPPING_INDEX_GRPC_KEY: &str = "skipping_index";
 /// Key used to store SST compression options in gRPC column options.
 const COMPRESSION_GRPC_KEY: &str = "compression";
 
-const COLUMN_OPTION_MAPPINGS: [(&str, &str); 7] = [
+#[cfg(feature = "enterprise")]
+use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+const COLUMN_OPTION_MAPPINGS: &[(&str, &str)] = &[
+    #[cfg(feature = "enterprise")]
+    ("hll", HLL_KEY),
+    #[cfg(feature = "enterprise")]
     ("kll", KLL_KEY),
+    #[cfg(feature = "enterprise")]
+    ("mg", MG_KEY),
     (FULLTEXT_GRPC_KEY, FULLTEXT_KEY),
     (INVERTED_INDEX_GRPC_KEY, INVERTED_INDEX_KEY),
     (SKIPPING_INDEX_GRPC_KEY, SKIPPING_INDEX_KEY),
@@ -133,7 +141,7 @@ pub fn collect_column_options(column_options: Option<&ColumnOptions>) -> Metadat
     };
 
     let mut metadata = Metadata::with_capacity(options.len());
-    for (x, y) in COLUMN_OPTION_MAPPINGS {
+    for &(x, y) in COLUMN_OPTION_MAPPINGS {
         if let Some(v) = options.get(x) {
             metadata.insert(y.to_string(), v.clone());
         }
@@ -144,7 +152,7 @@ pub fn collect_column_options(column_options: Option<&ColumnOptions>) -> Metadat
 /// Constructs a `ColumnOptions` from the given `ColumnSchema`.
 pub fn options_from_column_schema(column_schema: &ColumnSchema) -> Option<ColumnOptions> {
     let mut options = ColumnOptions::default();
-    for (key, metadata_key) in COLUMN_OPTION_MAPPINGS {
+    for &(key, metadata_key) in COLUMN_OPTION_MAPPINGS {
         if let Some(value) = column_schema.metadata().get(metadata_key) {
             options.options.insert(key.to_string(), value.clone());
         }
@@ -323,12 +331,26 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "enterprise"))]
     #[test]
-    fn kll_column_options_roundtrip() {
-        let schema =
-            ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true).with_metadata(
-                HashMap::from([(KLL_KEY.to_string(), r#"{"capacity":128}"#.to_string())]),
-            );
+    fn sketch_column_options_are_enterprise_only() {
+        let options = ColumnOptions {
+            options: ["hll", "kll", "mg"]
+                .map(|key| (key.to_owned(), "{}".to_owned()))
+                .into(),
+        };
+        assert!(collect_column_options(Some(&options)).is_empty());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn sketch_column_options_roundtrip() {
+        let schema = ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true)
+            .with_metadata(HashMap::from([
+                (HLL_KEY.to_string(), r#"{"precision":12}"#.to_string()),
+                (KLL_KEY.to_string(), r#"{"capacity":128}"#.to_string()),
+                (MG_KEY.to_string(), r#"{"capacity":32}"#.to_string()),
+            ]));
         let def = try_as_column_def(&schema, true).unwrap();
         assert_eq!(
             &collect_column_options(def.options.as_ref()),

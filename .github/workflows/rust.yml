@@ -218,6 +218,17 @@ jobs:
         working-directory: tests-integration/fixtures
         run: ../../.github/scripts/pull-test-deps-images.sh && docker compose up -d --wait
 
+      - name: Test sketch declarations with and without enterprise support
+        run: |
+          cargo nextest run --locked -p api --no-default-features --lib --no-tests=fail -E 'test(=v1::column_def::tests::sketch_column_options_are_enterprise_only)'
+          cargo nextest run --locked -p sql --no-default-features --lib --no-tests=fail -E 'test(=parsers::create_parser::tests::sketch_window_feature_boundary)'
+          cargo nextest run --locked -p sql --features sql/enterprise --lib --no-tests=fail -E 'test(=parsers::create_parser::tests::test_sketch_index_declaration)'
+          cargo nextest run --locked -p sql --features sql/enterprise --lib --no-tests=fail -E 'test(=parsers::create_parser::tests::sketch_window_feature_boundary)'
+          cargo nextest run --locked -p api --features api/enterprise --lib --no-tests=fail -E 'test(=v1::column_def::tests::sketch_column_options_roundtrip)'
+        env:
+          CARGO_BUILD_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_INCREMENTAL: 0
+
       - name: Run nextest cases
         run: cargo nextest run --workspace -F dashboard -F pg_kvbackend -F mysql_kvbackend -F ai_functions -F hdfs-object-store
         env:
