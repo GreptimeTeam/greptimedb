@@ -37,8 +37,8 @@ use table::TableRef;
 
 use crate::error::{self, InvalidInsertRequestSnafu, Result};
 use crate::insert::{
-    AutoCreateTableType, Inserter, convert_rows_time_unit, convert_timestamp_value_data,
-    request_is_native_histogram, table_is_native_histogram, table_time_index_unit,
+    AutoCreateTableType, Inserter, accommodate_existing_table_schema, convert_rows_time_unit,
+    convert_timestamp_value_data, table_time_index_unit,
 };
 use crate::req_convert::insert::{ImpureDefaultFiller, value_matches_type};
 
@@ -192,37 +192,21 @@ impl Inserter {
                         reason: "direct writes to a physical metric table are forbidden",
                     }
                 );
-                ensure!(
-                    request_is_native_histogram(&request.rows.as_ref().unwrap().schema)
-                        == table_is_native_histogram(table),
-                    InvalidInsertRequestSnafu {
-                        reason: format!(
-                            "Table `{}` cannot mix native histogram and float sample fields",
-                            request.table_name
-                        ),
-                    }
-                );
+                // Ordinary OTLP insertion does not rename columns.
+                accommodate_existing_table_schema(request, table, metric_engine, true)?;
                 let mut columns = table_columns(table);
-                if auto_create {
-                    // Ordinary OTLP insertion does not rename columns.
-                    if let Some(alter) = self.get_alter_table_expr_on_demand(
-                        request,
-                        table,
-                        ctx,
-                        metric_engine,
-                        true,
-                        true,
-                    )? && let Some(Kind::AddColumns(add)) = alter.kind
-                    {
-                        for column in add.add_columns {
-                            let def =
-                                column
-                                    .column_def
-                                    .with_context(|| InvalidInsertRequestSnafu {
-                                        reason: "missing column definition",
-                                    })?;
-                            columns.push(column_definition(&def)?);
-                        }
+                if auto_create
+                    && let Some(alter) =
+                        self.get_alter_table_expr_on_demand(request, table, ctx, true)?
+                    && let Some(Kind::AddColumns(add)) = alter.kind
+                {
+                    for column in add.add_columns {
+                        let def = column
+                            .column_def
+                            .with_context(|| InvalidInsertRequestSnafu {
+                                reason: "missing column definition",
+                            })?;
+                        columns.push(column_definition(&def)?);
                     }
                 }
                 columns
@@ -826,5 +810,200 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_otlp_preflight_disabled_auto_create_accommodates_custom_metric_columns() {
+        use std::sync::Arc;
+
+        use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+        use common_meta::cache::new_table_flownode_set_cache;
+        use common_meta::ddl::test_util::datanode_handler::NaiveDatanodeHandler;
+        use common_meta::test_util::MockDatanodeManager;
+        use moka::future::Cache;
+        use session::context::QueryContext;
+        use table::dist_table::DummyDataSource;
+        use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType};
+
+        use crate::test_util::{create_partition_rule_manager, prepare_mocked_backend};
+
+        let make_metric_table = |id, name: &str, tags: &[&str], physical: Option<&str>| {
+            let mut columns = vec![
+                DataColumn::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                DataColumn::new("val", ConcreteDataType::float64_datatype(), true),
+            ];
+            let mut primary_key_indices = Vec::new();
+            for tag in tags {
+                primary_key_indices.push(columns.len());
+                columns.push(DataColumn::new(
+                    *tag,
+                    ConcreteDataType::string_datatype(),
+                    true,
+                ));
+            }
+            let schema = datatypes::schema::SchemaBuilder::try_from_columns(columns)
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut options = table::requests::TableOptions::default();
+            if let Some(backing) = physical {
+                options
+                    .extra_options
+                    .insert(LOGICAL_TABLE_METADATA_KEY.to_string(), backing.to_string());
+            } else {
+                options
+                    .extra_options
+                    .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+            }
+            let meta = TableMetaBuilder::empty()
+                .schema(Arc::new(schema))
+                .primary_key_indices(primary_key_indices)
+                .value_indices(vec![1])
+                .engine(METRIC_ENGINE_NAME)
+                .next_column_id(0)
+                .options(options)
+                .created_on(Default::default())
+                .build()
+                .unwrap();
+            let info = Arc::new(
+                TableInfoBuilder::default()
+                    .table_id(id)
+                    .table_version(0)
+                    .name(name)
+                    .schema_name(DEFAULT_SCHEMA_NAME)
+                    .catalog_name(DEFAULT_CATALOG_NAME)
+                    .desc(None)
+                    .table_type(TableType::Base)
+                    .meta(meta)
+                    .build()
+                    .unwrap(),
+            );
+            Arc::new(table::Table::new(
+                info,
+                table::metadata::FilterPushDownType::Unsupported,
+                Arc::new(DummyDataSource),
+            ))
+        };
+
+        let catalog = catalog::memory::MemoryCatalogManager::with_default_setup();
+        for table in [
+            make_metric_table(1, "phy", &["host"], None),
+            make_metric_table(2, "cpu", &["host"], Some("phy")),
+        ] {
+            let info = table.table_info();
+            catalog
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: info.catalog_name.clone(),
+                    schema: info.schema_name.clone(),
+                    table_name: info.name.clone(),
+                    table_id: info.table_id(),
+                    table,
+                })
+                .unwrap();
+        }
+        let kv_backend = prepare_mocked_backend().await;
+        let inserter = Inserter::new(
+            catalog,
+            create_partition_rule_manager(kv_backend.clone()).await,
+            Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
+            Arc::new(new_table_flownode_set_cache(
+                String::new(),
+                Cache::new(100),
+                kv_backend,
+            )),
+            false,
+        );
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+
+        let mut batches = vec![
+            RowInsertRequest {
+                table_name: "cpu".to_string(),
+                rows: Some(Rows {
+                    schema: vec![
+                        api::v1::helper::time_index_column_schema(
+                            greptime_timestamp(),
+                            ColumnDataType::TimestampMillisecond,
+                        ),
+                        api::v1::helper::field_column_schema(
+                            greptime_value(),
+                            ColumnDataType::Float64,
+                        ),
+                        api::v1::helper::tag_column_schema("host", ColumnDataType::String),
+                    ],
+                    rows: vec![Row {
+                        values: vec![
+                            Value {
+                                value_data: Some(ValueData::TimestampMillisecondValue(1_000)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::F64Value(1.0)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::StringValue("h1".to_string())),
+                            },
+                        ],
+                    }],
+                }),
+            },
+            RowInsertRequest {
+                table_name: "cpu".to_string(),
+                rows: Some(Rows {
+                    schema: vec![
+                        api::v1::helper::time_index_column_schema(
+                            greptime_timestamp(),
+                            ColumnDataType::TimestampMillisecond,
+                        ),
+                        api::v1::helper::field_column_schema(
+                            greptime_value(),
+                            ColumnDataType::Float64,
+                        ),
+                        api::v1::helper::tag_column_schema("new_tag", ColumnDataType::String),
+                    ],
+                    rows: vec![Row {
+                        values: vec![
+                            Value {
+                                value_data: Some(ValueData::TimestampMillisecondValue(1_000)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::F64Value(1.0)),
+                            },
+                            Value {
+                                value_data: Some(ValueData::StringValue("v".to_string())),
+                            },
+                        ],
+                    }],
+                }),
+            },
+        ];
+
+        let preflight = inserter
+            .validate_and_normalize_otlp_metrics(&mut batches, &ctx, true, "phy")
+            .await
+            .unwrap();
+        assert_eq!(preflight.rejections[0], vec![None]);
+        let names: Vec<_> = batches[0]
+            .rows
+            .as_ref()
+            .unwrap()
+            .schema
+            .iter()
+            .map(|c| c.column_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ts", "val", "host"]);
+        assert!(
+            preflight.rejections[1][0]
+                .as_deref()
+                .is_some_and(|msg| msg.contains("new_tag")),
+            "{:?}",
+            preflight.rejections[1]
+        );
     }
 }
