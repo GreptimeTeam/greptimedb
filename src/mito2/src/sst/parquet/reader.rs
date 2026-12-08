@@ -2016,12 +2016,19 @@ impl SimpleFilterContext {
                             // widened time index unit) can make columns with
                             // the same id have different types across SSTs;
                             // evaluating the original filter may raise an
-                            // invalid cross-type comparison. Timestamp
-                            // predicates are not re-applied above this scan,
-                            // so cast them into the file's unit instead of
-                            // dropping them; other mismatches keep the
-                            // conservative skip (the query layer re-applies
-                            // those predicates).
+                            // invalid cross-type comparison.
+                            //
+                            // Only the time index (SemanticType::Timestamp) is
+                            // safe to evaluate against the file's raw unit: it
+                            // is pushed down as Exact and is restricted to
+                            // widening. Field predicates are Inexact and are
+                            // re-applied after FlatCompatBatch::compat, which
+                            // converts invalid/overflowing values to NULL;
+                            // evaluating them against raw SST values here
+                            // would drop rows the upper filter cannot recover.
+                            if column.semantic_type != SemanticType::Timestamp {
+                                return None;
+                            }
                             match filter.cast_timestamp_unit(&sst_column.column_schema.data_type) {
                                 Some(TimestampUnitCast::Filter(filter)) => {
                                     MaybeFilter::Filter(filter)

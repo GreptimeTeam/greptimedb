@@ -155,7 +155,6 @@ pub struct TimeWindowExpr {
     logical_expr: Expr,
     df_schema: DFSchema,
     eval_time_window_size: Option<std::time::Duration>,
-    eval_time_original: Option<Timestamp>,
 }
 
 impl std::fmt::Display for TimeWindowExpr {
@@ -188,7 +187,6 @@ impl TimeWindowExpr {
             logical_expr: expr.clone(),
             df_schema: df_schema.clone(),
             eval_time_window_size: None,
-            eval_time_original: None,
         };
         let test_ts = DEFAULT_TEST_TIMESTAMP;
         let (lower, upper) = zelf.eval(test_ts)?;
@@ -204,64 +202,53 @@ impl TimeWindowExpr {
             _ => None,
         };
         zelf.eval_time_window_size = time_window_size;
-        zelf.eval_time_original = lower;
 
         Ok(zelf)
     }
 
-    /// TODO(discord9): add `eval_batch` too
+    /// Returns `[lower, upper)` of the time window containing `current`.
     pub fn eval(
         &self,
         current: Timestamp,
     ) -> Result<(Option<Timestamp>, Option<Timestamp>), Error> {
-        fn compute_distance(time_diff_ns: i64, stride_ns: i64) -> i64 {
-            if stride_ns == 0 {
-                return time_diff_ns;
-            }
-            // a - (a % n) impl ceil to nearest n * stride
-            let time_delta = time_diff_ns - (time_diff_ns % stride_ns);
-
-            if time_diff_ns < 0 && time_delta != time_diff_ns {
-                // The origin is later than the source timestamp, round down to the previous bin
-
-                time_delta - stride_ns
-            } else {
-                time_delta
+        let lower = eval_phy_time_window_expr(&self.phy_expr, &self.df_schema, current)?;
+        if let Some(window_size) = self.eval_time_window_size {
+            let upper = lower.add_duration(window_size).context(TimeSnafu)?;
+            if self.is_window_upper_bound(lower, upper)? {
+                return Ok((Some(lower), Some(upper)));
             }
         }
 
-        // FAST PATH: if we have eval_time_original and eval_time_window_size,
-        // we can compute the bounds directly
-        if let (Some(original), Some(window_size)) =
-            (self.eval_time_original, self.eval_time_window_size)
-        {
-            // date_bin align current to lower bound
-            let time_diff_ns = current.sub(&original).and_then(|s|s.num_nanoseconds()).with_context(||UnexpectedSnafu {
-                reason: format!(
-                    "Failed to compute time difference between current {current:?} and original {original:?}"
-                ),
-            })?;
-
-            let window_size_ns = window_size.as_nanos() as i64;
-
-            let distance_ns = compute_distance(time_diff_ns, window_size_ns);
-
-            let lower_bound = if distance_ns >= 0 {
-                original.add_duration(std::time::Duration::from_nanos(distance_ns as u64))
-            } else {
-                original.sub_duration(std::time::Duration::from_nanos((-distance_ns) as u64))
-            }
-            .context(TimeSnafu)?;
-            let upper_bound = lower_bound.add_duration(window_size).context(TimeSnafu)?;
-
-            return Ok((Some(lower_bound), Some(upper_bound)));
-        }
-
-        let lower_bound =
-            calc_expr_time_window_lower_bound(&self.phy_expr, &self.df_schema, current)?;
         let upper_bound =
             probe_expr_time_window_upper_bound(&self.phy_expr, &self.df_schema, current)?;
-        Ok((lower_bound, upper_bound))
+        Ok((Some(lower), upper_bound))
+    }
+
+    /// Returns the window lower bound of each timestamp, as [`Self::eval`] does,
+    /// evaluating the expression once for the whole slice.
+    pub fn eval_lower_bounds(&self, timestamps: &[Timestamp]) -> Result<Vec<Timestamp>, Error> {
+        eval_phy_time_window_expr_batch(&self.phy_expr, &self.df_schema, timestamps)
+    }
+
+    /// Checks whether the window starting at `lower` ends exactly at `upper`.
+    ///
+    /// The window size probed at creation only holds for fixed-width windows;
+    /// e.g. `date_trunc('month', ts)` windows are 28 to 31 days wide.
+    fn is_window_upper_bound(&self, lower: Timestamp, upper: Timestamp) -> Result<bool, Error> {
+        let input_unit = time_window_input_unit(&self.df_schema)?;
+        let Some(last_in_window) = upper
+            .convert_to(input_unit)
+            .and_then(|upper| upper.value().checked_sub(1))
+            .map(|value| Timestamp::new(value, input_unit))
+        else {
+            return Ok(false);
+        };
+        let windows = eval_phy_time_window_expr_batch(
+            &self.phy_expr,
+            &self.df_schema,
+            &[last_in_window, upper],
+        )?;
+        Ok(windows[0] == lower && windows[1] > lower)
     }
 
     /// Find timestamps from rows using time window expr
@@ -629,30 +616,16 @@ pub async fn find_plan_time_window_bound(
             &df_schema,
             &engine.engine_state().session_state(),
         )?;
-        let lower_bound = calc_expr_time_window_lower_bound(&phy_expr, &df_schema, new_current)?;
+        let lower_bound = Some(eval_phy_time_window_expr(
+            &phy_expr,
+            &df_schema,
+            new_current,
+        )?);
         let upper_bound = probe_expr_time_window_upper_bound(&phy_expr, &df_schema, new_current)?;
         Ok((ts_col_name, lower_bound, upper_bound))
     } else {
         Ok((ts_col_name, None, None))
     }
-}
-
-/// Find the lower bound of time window in given `expr` and `current` timestamp.
-///
-/// i.e. for `current="2021-07-01 00:01:01.000"` and `expr=date_bin(INTERVAL '5 minutes', ts) as time_window` and `ts_col=ts`,
-/// return `Some("2021-07-01 00:00:00.000")` since it's the lower bound
-/// return `Some("2021-07-01 00:00:00.000")` since it's the lower bound
-/// of current time window given the current timestamp
-///
-/// if return None, meaning this time window have no lower bound
-fn calc_expr_time_window_lower_bound(
-    phy_expr: &PhysicalExprRef,
-    df_schema: &DFSchema,
-    current: Timestamp,
-) -> Result<Option<Timestamp>, Error> {
-    let cur_time_window = eval_phy_time_window_expr(phy_expr, df_schema, current)?;
-    let input_time_unit = cur_time_window.unit();
-    Ok(cur_time_window.convert_to(input_time_unit))
 }
 
 /// Probe for the upper bound for time window expression
@@ -749,7 +722,9 @@ fn binary_search_expr(
         })?
         .value();
     while low < high {
-        let mid = (low + high) / 2;
+        // Floors for negative timestamps too; `(low + high) / 2` rounds toward zero and can
+        // return `high`, which never shrinks the range.
+        let mid = low + (high - low) / 2;
         let mid_probe = common_time::Timestamp::new(mid, output_unit);
         let mid_time_window = eval_phy_time_window_expr(phy_expr, df_schema, mid_probe)?;
 
@@ -767,40 +742,53 @@ fn binary_search_expr(
     Ok(final_upper_bound_for_time_window)
 }
 
+fn time_window_input_unit(df_schema: &DFSchema) -> Result<TimeUnit, Error> {
+    let schema_cdt = ConcreteDataType::from_arrow_type(df_schema.field(0).data_type());
+    if let ConcreteDataType::Timestamp(ts) = schema_cdt {
+        Ok(ts.unit())
+    } else {
+        UnexpectedSnafu {
+            reason: format!("Expect Timestamp, found {:?}", schema_cdt),
+        }
+        .fail()
+    }
+}
+
 /// Expect the `phy` expression only have one input column with Timestamp type, and also return Timestamp type
 fn eval_phy_time_window_expr(
     phy: &PhysicalExprRef,
     df_schema: &DFSchema,
     input_value: Timestamp,
 ) -> Result<Timestamp, Error> {
-    let schema_ty = df_schema.field(0).data_type();
-    let schema_cdt = ConcreteDataType::from_arrow_type(schema_ty);
-    let schema_unit = if let ConcreteDataType::Timestamp(ts) = schema_cdt {
-        ts.unit()
-    } else {
-        return UnexpectedSnafu {
-            reason: format!("Expect Timestamp, found {:?}", schema_cdt),
-        }
-        .fail();
-    };
-    let input_value = input_value
-        .convert_to(schema_unit)
+    eval_phy_time_window_expr_batch(phy, df_schema, &[input_value])?
+        .pop()
         .with_context(|| UnexpectedSnafu {
-            reason: format!("Failed to convert timestamp {input_value:?} to {schema_unit}"),
-        })?;
+            reason: format!("Expected timestamp in expression {phy:?} for {input_value:?}"),
+        })
+}
+
+fn eval_phy_time_window_expr_batch(
+    phy: &PhysicalExprRef,
+    df_schema: &DFSchema,
+    input_values: &[Timestamp],
+) -> Result<Vec<Timestamp>, Error> {
+    let schema_unit = time_window_input_unit(df_schema)?;
+    let values = input_values
+        .iter()
+        .map(|input_value| {
+            input_value
+                .convert_to(schema_unit)
+                .map(|ts| ts.value())
+                .with_context(|| UnexpectedSnafu {
+                    reason: format!("Failed to convert timestamp {input_value:?} to {schema_unit}"),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let ts_vector = match schema_unit {
-        TimeUnit::Second => {
-            TimestampSecondVector::from_vec(vec![input_value.value()]).to_arrow_array()
-        }
-        TimeUnit::Millisecond => {
-            TimestampMillisecondVector::from_vec(vec![input_value.value()]).to_arrow_array()
-        }
-        TimeUnit::Microsecond => {
-            TimestampMicrosecondVector::from_vec(vec![input_value.value()]).to_arrow_array()
-        }
-        TimeUnit::Nanosecond => {
-            TimestampNanosecondVector::from_vec(vec![input_value.value()]).to_arrow_array()
-        }
+        TimeUnit::Second => TimestampSecondVector::from_vec(values).to_arrow_array(),
+        TimeUnit::Millisecond => TimestampMillisecondVector::from_vec(values).to_arrow_array(),
+        TimeUnit::Microsecond => TimestampMicrosecondVector::from_vec(values).to_arrow_array(),
+        TimeUnit::Nanosecond => TimestampNanosecondVector::from_vec(values).to_arrow_array(),
     };
 
     let rb = DfRecordBatch::try_new(df_schema.inner().clone(), vec![ts_vector.clone()])
@@ -808,21 +796,17 @@ fn eval_phy_time_window_expr(
             context: format!("Failed to create record batch from {df_schema:?} and {ts_vector:?}"),
         })?;
 
-    let eval_res = phy.evaluate(&rb).with_context(|_| DatafusionSnafu {
-        context: format!("Failed to evaluate physical expression {phy:?} on {rb:?}"),
-    })?;
+    let eval_res = phy
+        .evaluate(&rb)
+        .and_then(|res| res.into_array(rb.num_rows()))
+        .with_context(|_| DatafusionSnafu {
+            context: format!("Failed to evaluate physical expression {phy:?} on {rb:?}"),
+        })?;
 
-    if let Some(Some(ts)) = columnar_to_ts_vector(&eval_res)?.first() {
-        Ok(*ts)
-    } else {
-        UnexpectedSnafu {
-            reason: format!(
-                "Expected timestamp in expression {phy:?} but got {:?}",
-                eval_res
-            ),
-        }
-        .fail()?
-    }
+    Ok(columnar_to_ts_vector(&ColumnarValue::Array(eval_res))?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 fn to_phy_expr(

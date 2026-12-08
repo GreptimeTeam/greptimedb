@@ -25,7 +25,7 @@ pub use datafusion_substrait::extensions::Extensions;
 pub use datafusion_substrait::substrait as substrait_proto_df;
 pub use datafusion_substrait::{logical_plan as df_logical_plan, variation_const};
 
-pub use crate::df_substrait::DFLogicalSubstraitConvertor;
+pub use crate::df_substrait::{DFLogicalSubstraitConvertor, LogicalPlanEncoder};
 #[async_trait]
 pub trait SubstraitPlan {
     type Error: std::error::Error;

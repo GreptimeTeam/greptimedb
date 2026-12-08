@@ -4030,14 +4030,21 @@ WITH(
             }));
             let ctx = Arc::new(ctx);
 
-            // No pre-created tables: preflight must accept the first point so
-            // ingestion can create both tables with the configured time index.
+            // No pre-created tables: preflight predicts both default physical fields
+            // (so a colliding `greptime_native_histogram` tag is rejected up front)
+            // while ingestion creates both tables with the configured time index.
+            let mut bad_tag = gauge_metric("bad_tag", &[(60_123_456_789, 1.0, None)]);
+            if let Some(metric::Data::Gauge(data)) = bad_tag.data.as_mut() {
+                data.data_points[0]
+                    .attributes
+                    .push(keyvalue("greptime_native_histogram", "tag"));
+            }
             let outcome = instance
                 .metrics(
-                    metric_request(vec![gauge_metric(
-                        "initial_metric",
-                        &[(60_123_456_789, 1.0, None)],
-                    )]),
+                    metric_request(vec![
+                        bad_tag,
+                        gauge_metric("initial_metric", &[(60_123_456_789, 1.0, None)]),
+                    ]),
                     ctx.clone(),
                     None,
                 )
@@ -4045,19 +4052,21 @@ WITH(
                 .unwrap();
             assert_eq!(
                 (outcome.accepted_data_points, outcome.rejected_data_points),
-                (1, 0),
+                (1, 1),
                 "unit={unit:?}"
             );
 
-            for table in ["greptime_physical_table", "initial_metric"] {
-                let output = instance
-                    .do_query(
-                        &format!("SELECT greptime_timestamp FROM {table}"),
-                        ctx.clone(),
-                    )
-                    .await
-                    .remove(0)
-                    .unwrap();
+            for (table, sql) in [
+                (
+                    "greptime_physical_table",
+                    "SELECT greptime_timestamp, greptime_value, greptime_native_histogram FROM greptime_physical_table",
+                ),
+                (
+                    "initial_metric",
+                    "SELECT greptime_timestamp FROM initial_metric",
+                ),
+            ] {
+                let output = instance.do_query(sql, ctx.clone()).await.remove(0).unwrap();
                 let OutputData::Stream(stream) = output.data else {
                     panic!("expected stream")
                 };
@@ -4066,6 +4075,10 @@ WITH(
                     batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
                     1
                 );
+                if table == "greptime_physical_table" {
+                    assert_eq!(batches[0].column(1).null_count(), 0);
+                    assert_eq!(batches[0].column(2).null_count(), 1);
+                }
                 let timestamp = batches[0].column(0);
                 assert_eq!(
                     timestamp.data_type(),
@@ -4094,6 +4107,8 @@ WITH(
             .build()
             .await;
         let instance = standalone.fe_instance();
+        // Explicit 1-field SQL physical tables leave `greptime_native_histogram` absent
+        // until first used, so fresh cross-point tag/field conflicts are rejected together.
         for reverse in [false, true] {
             let db = format!("physical_{reverse}");
             let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, &db);
@@ -4104,6 +4119,14 @@ WITH(
             let ctx = Arc::new(ctx);
             instance
                 .do_query(&format!("CREATE DATABASE {db}"), ctx.clone())
+                .await
+                .remove(0)
+                .unwrap();
+            instance
+                .do_query(
+                    "CREATE TABLE greptime_physical_table (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true')",
+                    ctx.clone(),
+                )
                 .await
                 .remove(0)
                 .unwrap();
