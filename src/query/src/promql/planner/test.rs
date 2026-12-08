@@ -8259,22 +8259,17 @@ async fn native_fused_nested_rate_abs_aggregates_use_native_schema_names() {
     }
 }
 
-/// A nested aggregate keeps its expression name when the inner aggregate splits.
+/// A nested floating-point fold keeps the complete native plan and its expression name.
 #[tokio::test]
-async fn native_fused_nested_aggregate_split_uses_native_name() {
+async fn native_fused_nested_aggregate_keeps_order_sensitive_fold_complete() {
     let query = "sum(avg(some_metric) by (tag_0))";
     let plan = build_native_fused_plan(query, true).await;
 
-    let finalize = find_final_split(&plan)
-        .unwrap_or_else(|| panic!("`{query}` must split the inner aggregate: {plan}"));
-    let NativeExpr::Aggregate { input, op } = &finalize.tree().root().expr else {
-        panic!("`{query}` must finish with the outer aggregate: {plan}");
-    };
-    assert_eq!(op.stage, AggregateStage::Complete);
-    assert!(matches!(
-        &input.expr,
-        NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
-    ));
+    assert!(find_fused_series(&plan).is_some(), "{plan}");
+    assert!(find_final_split(&plan).is_none(), "{plan}");
+
+    let safe = build_native_fused_plan("count(count by (tag_0) (some_metric))", true).await;
+    assert!(find_final_split(&safe).is_some(), "{safe}");
     assert_eq!(
         expected_native_column_names(query, &["__name__"]),
         sorted_column_names(&plan),

@@ -31,8 +31,8 @@ use datatypes::series::samples::{FieldSpec, SeriesSchema};
 
 use crate::map::MathOp;
 use crate::native::plan::{
-    AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp, Grouping,
-    MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
+    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp,
+    Grouping, MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
 };
 
 pub(crate) struct Split {
@@ -107,6 +107,12 @@ pub(crate) fn split(
             let (kind, components) = check_cut(op, fields, time_index)?;
             match split(input, fields, time_index)? {
                 Some(mut inner) => {
+                    // Gathering groups can change the order of contributions.
+                    if !matches!(op.kind, AggregateKind::Count | AggregateKind::Group)
+                        || !matches!(inner.op.kind, AggregateKind::Count | AggregateKind::Group)
+                    {
+                        return Err(declined("an order-sensitive nested aggregate"));
+                    }
                     // The state router gathers every inner group for the outer aggregate.
                     inner.suffix = NativeNode {
                         expr: NativeExpr::Aggregate {

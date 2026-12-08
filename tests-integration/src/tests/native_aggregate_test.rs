@@ -2162,12 +2162,8 @@ async fn check_nested_aggregate_case(
         &format!("native `{query}` vs legacy"),
     );
     assert_rows(&native.rows, &case.expected, &format!("native `{query}`"));
-    let context = format!("native `{query}`");
-    let shape = native_shape(&capture, &context);
-    let finalize = shape
-        .finalize
-        .unwrap_or_else(|| panic!("{context}: the inner aggregate must split"));
-    assert_finalize_routes_partial_state(finalize, shape.producer, case.single_owner, &context);
+    assert!(!capture.fused.is_empty(), "{query}");
+    assert!(capture.finalize.is_empty(), "{query}");
 }
 
 async fn check_case(instance: &Arc<Instance>, observer: &NativePlanObserver, case: &AggregateCase) {
