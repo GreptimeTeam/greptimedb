@@ -120,6 +120,7 @@ async fn run_custom_pipeline(
     let mut schema_info = match pipeline.transformer() {
         TransformerMode::GreptimeTransformer(greptime_transformer) => {
             SchemaInfo::from_schema_list(greptime_transformer.schemas().clone())
+                .context(PipelineSnafu)?
         }
         TransformerMode::AutoTransform(ts_name, timeunit) => {
             let timeunit = match timeunit {
@@ -132,7 +133,7 @@ async fn run_custom_pipeline(
             let mut schema_info = SchemaInfo::default();
             schema_info
                 .schema
-                .push(time_index_column_schema(ts_name, timeunit).into());
+                .push(time_index_column_schema(ts_name, timeunit).try_into()?);
 
             schema_info
         }

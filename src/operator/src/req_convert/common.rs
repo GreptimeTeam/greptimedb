@@ -129,8 +129,8 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
     for (col_idx, schema) in rows.schema.iter().enumerate() {
         let column_type =
             ColumnDataTypeWrapper::try_new(schema.datatype, schema.datatype_extension.clone())
-                .context(ColumnDataTypeSnafu)?
-                .into();
+                .and_then(ConcreteDataType::try_from)
+                .context(ColumnDataTypeSnafu)?;
 
         let ConcreteDataType::Vector(d) = column_type else {
             return Ok(());

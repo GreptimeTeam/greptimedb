@@ -28,7 +28,10 @@ use store_api::metric_engine_consts::{
 use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId};
 use store_api::storage::{ColumnId, TableId};
 
-use crate::error::{EncodePrimaryKeySnafu, Result, TableIdCountMismatchSnafu};
+use crate::error::{DecodeRowValueSnafu, EncodePrimaryKeySnafu, Result, TableIdCountMismatchSnafu};
+
+/// Label count kept inline when collecting decoded primary keys of one row.
+const PRIMARY_KEY_INLINE_CAPACITY: usize = 16;
 
 /// A row modifier modifies [`Rows`].
 ///
@@ -93,24 +96,24 @@ impl RowModifier {
 
         for (row_index, mut row_iter) in iter.iter_mut().enumerate() {
             let table_id = table_ids.table_id_for_row(row_index);
-            let (table_id_value, tsid) = Self::fill_internal_columns(table_id, &row_iter);
+            let (_, tsid) = Self::fill_internal_columns(table_id, &row_iter);
             let mut values = Vec::with_capacity(num_output_column);
             buffer.clear();
             let internal_columns = [
-                (
-                    ReservedColumnId::table_id(),
-                    api::helper::pb_value_to_value_ref(&table_id_value, None),
-                ),
+                (ReservedColumnId::table_id(), ValueRef::UInt32(table_id)),
                 (
                     ReservedColumnId::tsid(),
-                    api::helper::pb_value_to_value_ref(&tsid, None),
+                    api::helper::pb_value_to_value_ref(&tsid, None).context(DecodeRowValueSnafu)?,
                 ),
             ];
             self.codec
                 .encode_to_vec(internal_columns.into_iter(), &mut buffer)
                 .context(EncodePrimaryKeySnafu)?;
+            let primary_keys = row_iter
+                .primary_keys()
+                .collect::<Result<SmallVec<[_; PRIMARY_KEY_INLINE_CAPACITY]>>>()?;
             self.codec
-                .encode_to_vec(row_iter.primary_keys(), &mut buffer)
+                .encode_to_vec(primary_keys.into_iter(), &mut buffer)
                 .context(EncodePrimaryKeySnafu)?;
 
             values.push(ValueData::BinaryValue(buffer.clone()).into());
@@ -358,17 +361,16 @@ impl RowIter<'_> {
     }
 
     /// Returns the primary keys.
-    pub fn primary_keys(&self) -> impl Iterator<Item = (ColumnId, ValueRef<'_>)> {
+    pub fn primary_keys(&self) -> impl Iterator<Item = Result<(ColumnId, ValueRef<'_>)>> {
         self.index.indices[..self.index.num_primary_key_column]
             .iter()
             .map(|idx| {
-                (
-                    idx.column_id,
-                    api::helper::pb_value_to_value_ref(
-                        &self.row.values[idx.index],
-                        self.schema[idx.index].datatype_extension.as_ref(),
-                    ),
+                let value = api::helper::pb_value_to_value_ref(
+                    &self.row.values[idx.index],
+                    self.schema[idx.index].datatype_extension.as_ref(),
                 )
+                .context(DecodeRowValueSnafu)?;
+                Ok((idx.column_id, value))
             })
     }
 

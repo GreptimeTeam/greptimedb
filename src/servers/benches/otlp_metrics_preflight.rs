@@ -57,7 +57,8 @@ fn register_table(catalog: &MemoryCatalogManager, id: u32, name: &str, columns: 
                         column.datatype_extension.clone(),
                     )
                     .unwrap()
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                     !timestamp && !required,
                 )
                 .with_time_index(timestamp)

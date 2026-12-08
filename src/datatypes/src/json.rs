@@ -55,6 +55,9 @@ pub struct JsonSettings {
     /// `None` preserves the legacy unlimited layout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_auto_expanded_paths: Option<u32>,
+    /// Native types built while validating the type hints.
+    #[serde(skip)]
+    explicit_type: Arc<JsonObjectType>,
 }
 
 #[derive(Deserialize)]
@@ -124,8 +127,8 @@ impl JsonSettings {
     /// Creates default v2 settings for newly created JSON2 columns.
     pub fn new_v2() -> Self {
         Self {
-            type_hints: vec![],
             max_auto_expanded_paths: Some(JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS),
+            ..Self::default()
         }
     }
 
@@ -134,11 +137,17 @@ impl JsonSettings {
         type_hints: Vec<JsonTypeHint>,
         max_auto_expanded_paths: Option<u32>,
     ) -> Result<Self> {
-        validate_type_hints(&type_hints)?;
+        let explicit_type = Arc::new(validate_type_hints(&type_hints)?);
         Ok(Self {
             type_hints,
             max_auto_expanded_paths,
+            explicit_type,
         })
+    }
+
+    /// Returns the native object fields declared by the type hints.
+    pub(crate) fn explicit_type(&self) -> &JsonObjectType {
+        &self.explicit_type
     }
 
     pub fn type_hints(&self) -> &[JsonTypeHint] {
@@ -158,10 +167,12 @@ impl JsonSettings {
         let Self {
             type_hints,
             max_auto_expanded_paths,
+            ..
         } = self;
         let Self {
             type_hints: other_hints,
             max_auto_expanded_paths: other_max_auto_expanded_paths,
+            ..
         } = other;
 
         if max_auto_expanded_paths != other_max_auto_expanded_paths
@@ -215,11 +226,7 @@ impl JsonSettings {
     }
 }
 
-fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
-    if type_hints.is_empty() {
-        return Ok(());
-    }
-
+fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<JsonObjectType> {
     let mut object = JsonObjectType::new();
     for hint in type_hints {
         if let Some(options) = &hint.fulltext_index {
@@ -274,7 +281,7 @@ fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
             | ConcreteDataType::UInt64(_)
             | ConcreteDataType::Int64(_)
             | ConcreteDataType::Float64(_)
-            | ConcreteDataType::String(_) => (&hint.data_type).into(),
+            | ConcreteDataType::String(_) => JsonNativeType::try_from(&hint.data_type)?,
             data_type => {
                 return InvalidJson2SettingsSnafu {
                     reason: format!("unsupported JSON2 type hint data type: {data_type}"),
@@ -284,7 +291,7 @@ fn validate_type_hints(type_hints: &[JsonTypeHint]) -> Result<()> {
         };
         validate_type_hint(&mut object, &hint.path, data_type)?;
     }
-    Ok(())
+    Ok(object)
 }
 
 fn validate_type_hint(
@@ -932,14 +939,8 @@ mod tests {
         ];
 
         for settings in [
-            JsonSettings {
-                type_hints: type_hints.clone(),
-                max_auto_expanded_paths: None,
-            },
-            JsonSettings {
-                type_hints,
-                max_auto_expanded_paths: Some(1),
-            },
+            JsonSettings::try_new(type_hints.clone(), None)?,
+            JsonSettings::try_new(type_hints, Some(1))?,
         ] {
             let serialized = serde_json::to_string(&settings)?;
             let deserialized = serde_json::from_str::<JsonSettings>(&serialized)?;

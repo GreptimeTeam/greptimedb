@@ -218,6 +218,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Unsupported native JSON data type: {data_type} at {path}"))]
+    InvalidJsonNativeType {
+        data_type: String,
+        path: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid JSON2 layout: {reason}"))]
     InvalidJson2Layout {
         reason: String,
@@ -377,6 +385,7 @@ impl ErrorExt for Error {
             | InvalidTimestampPrecision { .. }
             | InvalidPrecisionOrScale { .. }
             | InvalidJson { .. }
+            | InvalidJsonNativeType { .. }
             | InvalidJson2Layout { .. }
             | InvalidJson2Settings { .. }
             | InvalidJsonb { .. }

@@ -75,10 +75,11 @@ fn validate_row_input_columns<'a>(
             })?;
         let data_type =
             ColumnDataTypeWrapper::try_new(source.datatype, source.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
         ensure!(
-            ConcreteDataType::from(data_type) == target.data_type,
+            data_type == target.data_type,
             error::InvalidInsertRequestSnafu {
                 reason: format!("Input datatype differs for column {}", source.column_name),
             }
@@ -148,11 +149,12 @@ fn build_column_vector(
                     reason: format!("Value datatype differs for column {}", column.name),
                 }
             );
+            let value =
+                pb_value_to_value_ref(value, rows.schema[index].datatype_extension.as_ref())
+                    .map_err(BoxedError::new)
+                    .context(error::ExternalSnafu)?;
             builder
-                .try_push_value_ref(&pb_value_to_value_ref(
-                    value,
-                    rows.schema[index].datatype_extension.as_ref(),
-                ))
+                .try_push_value_ref(&value)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
         }
@@ -351,10 +353,11 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
                         }
                     );
                     if value.value_data.is_some() {
-                        row_refs.push((
-                            *column_id,
-                            pb_value_to_value_ref(value, source.datatype_extension.as_ref()),
-                        ));
+                        let value =
+                            pb_value_to_value_ref(value, source.datatype_extension.as_ref())
+                                .map_err(BoxedError::new)
+                                .context(error::ExternalSnafu)?;
+                        row_refs.push((*column_id, value));
                     }
                 }
                 PkColumnInput::Default { column_id, value } => {
@@ -995,7 +998,8 @@ mod tests {
                 ValueData::TimestampNanosecondValue(42),
             ),
         ] {
-            let target_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(datatype, None));
+            let target_type =
+                ConcreteDataType::try_from(ColumnDataTypeWrapper::new(datatype, None)).unwrap();
             let schema = Schema::new(vec![
                 ColumnSchema::new("ts", target_type, false).with_time_index(true),
             ]);
@@ -1218,7 +1222,11 @@ mod tests {
         ];
         for (datatype, valid) in types {
             let (kind, extension) = datatype.to_parts();
-            let schema = Schema::new(vec![ColumnSchema::new("nested", datatype.into(), true)]);
+            let schema = Schema::new(vec![ColumnSchema::new(
+                "nested",
+                datatype.try_into().unwrap(),
+                true,
+            )]);
             let mut column = source("nested", kind);
             column.datatype_extension = extension;
             let mut rows = Rows {
