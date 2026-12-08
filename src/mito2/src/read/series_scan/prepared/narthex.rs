@@ -251,9 +251,19 @@ impl SamplesFormatReader for NarthexSamplesReader {
         Ok(Box::pin(stream.and_then(|samples| async move {
             match samples {
                 MergeSamples::Batch(batch) => Ok(batch),
-                MergeSamples::FloatPut { .. } => Err(invalid("unexpected typed Put samples")),
+                MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
+                    Err(invalid("expected Arrow samples"))
+                }
             }
         })))
+    }
+
+    fn read_series_keys(
+        &self,
+        table_id: Option<u32>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
+        self.reader.read_series_keys(table_id, memory_pool)
     }
 
     fn read_for_merge(
@@ -279,6 +289,7 @@ impl SamplesFormatReader for NarthexSamplesReader {
                 MergeSamples::FloatPut { block, .. } => {
                     block.sequence = PutSequence::Constant(sequence)
                 }
+                MergeSamples::Key(_) => return Err(invalid("unexpected discovery key")),
             }
             Ok(samples)
         })))
@@ -355,17 +366,12 @@ impl FormatReader for NarthexSeriesReader {
         let codec = SparsePrimaryKeyCodec::schemaless();
         let mut key_filter = (!key_filters.is_empty())
             .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
-        let mut stream = self.samples.read(SamplesReadRequest {
-            table_id: request.table_id,
-            memory_pool: Some(self.pool.clone()),
-            ..Default::default()
-        })?;
+        let mut stream = self.samples.read_series_keys(request.table_id, Some(self.pool.clone()))?;
         Ok(Box::pin(async_stream::try_stream! {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
             let mut duplicates = 0;
-            while let Some(samples) = stream.try_next().await? {
-                let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
+            while let Some(key) = stream.try_next().await? {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
