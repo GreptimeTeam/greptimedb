@@ -1090,8 +1090,8 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
     assert_eq!(files, vec![removed]);
 
     let write_cache = engine.cache_manager().write_cache().cloned().unwrap();
-    let unjudged_key = IndexKey::new(region_id, id, FileType::Series(Some(1)));
-    for part in [Some(0), Some(1)] {
+    let unjudged_key = IndexKey::new(region_id, id, FileType::Series(1));
+    for part in [0, 1] {
         write_cache
             .file_cache()
             .put(
