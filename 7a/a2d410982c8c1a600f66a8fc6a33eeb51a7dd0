@@ -1,0 +1,33 @@
+src/common/meta/src/cache_invalidator.rs
+  s_9e36172de667cc::t_0afabab284534f 116-119
+src/common/meta/src/cache/table/table_route.rs
+  s_9e36172de667cc::t_0afabab284534f 42
+src/common/meta/src/instruction.rs
+  s_9e36172de667cc::t_0afabab284534f 429-430,462-466
+  s_9e36172de667cc::t_c3419d4176b11e 467-469
+src/operator/src/write_dispatcher/tests.rs
+  s_9e36172de667cc::t_794f7cca023021 1054-1056
+  s_9e36172de667cc::t_b3cf2ab61e62ed 925,987,1071,1354,1489,1660,1666-1668,1670,2081-2082,2146-2151,2172-2173
+  s_9e36172de667cc::t_db9a9ed67f7c05 1053
+src/operator/src/write_dispatcher.rs
+  s_9e36172de667cc::t_b3cf2ab61e62ed 633
+  s_9e36172de667cc::t_0afabab284534f 757
+src/partition/src/cache.rs
+  s_9e36172de667cc::t_0afabab284534f 125
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7aa2d410982c8c1a600f66a8fc6a33eeb51a7dd0",
+  "prompts": {},
+  "sessions": {
+    "s_9e36172de667cc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a253f2-b1d8-7da0-be39-4d4c6ec6e7e1",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
