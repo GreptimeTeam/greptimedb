@@ -35,6 +35,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType};
 use puffin::puffin_manager::{PuffinManager, PuffinReader, PuffinWriter};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
 use store_api::region_request::{
@@ -3061,6 +3062,13 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
         provider.creates.load(Ordering::Relaxed),
         "manual rebuild must not introduce sketches on flush files"
     );
+    let all = common_time::range::TimestampRange::min_to_max();
+    let flush_snapshot = engine.index_snapshot(region_id).unwrap();
+    let inputs: Vec<_> = flush_snapshot
+        .files(all, Some(0))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(inputs.len(), 2);
     engine
         .handle_request(
             region_id,
@@ -3095,6 +3103,43 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     assert_eq!(before.index_version, 0);
     assert_tag_inverted_index(&region.access_layer, before.index_id()).await;
     assert_sketch_rows(&region.access_layer, before.index_id(), 4).await;
+    let compact_snapshot = engine.index_snapshot(region_id).unwrap();
+    let only_file = |snapshot: &dyn RegionIndexSnapshot| {
+        let mut files = snapshot.files(all, None);
+        let file = files.next().unwrap().unwrap().file;
+        assert!(files.next().is_none());
+        file
+    };
+    let compact_file = only_file(compact_snapshot.as_ref());
+    for input in &inputs {
+        let key = crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
+        assert!(
+            flush_snapshot
+                .blob_metadata(&input.file, key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !flush_snapshot
+                .read_blob(&input.file, key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let original_key = compact_snapshot.index_file_key(&compact_file).unwrap();
+    let other_snapshot = engine.index_snapshot(region_id).unwrap();
+    assert_eq!(
+        original_key,
+        other_snapshot.index_file_key(&compact_file).unwrap()
+    );
+    let blob = compact_snapshot
+        .blob_metadata(&compact_file, "test.sketch")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!blob.is_compressed);
     let before_inputs = provider.readable_inputs.lock().unwrap().len();
     let before_creates = provider.creates.load(Ordering::Relaxed);
     engine
@@ -3107,6 +3152,25 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     let files = region.all_manifest_files().await.0;
     assert_eq!(before_creates + 1, provider.creates.load(Ordering::Relaxed));
     assert!(files[0].index_version > before.index_version);
+    assert_eq!(compact_file.index_version, Some(before.index_version));
+    assert_eq!(
+        compact_snapshot
+            .read_blob(&compact_file, "test.sketch")
+            .await
+            .unwrap()
+            .as_ref(),
+        &4usize.to_le_bytes()
+    );
+    let rebuilt = engine.index_snapshot(region_id).unwrap();
+    let rebuilt_file = only_file(rebuilt.as_ref());
+    assert_ne!(original_key, rebuilt.index_file_key(&rebuilt_file).unwrap());
+    assert!(rebuilt.index_file_key(&compact_file).is_err());
+    assert!(
+        rebuilt
+            .read_blob(&compact_file, "test.sketch")
+            .await
+            .is_err()
+    );
     assert_eq!(
         &provider.readable_inputs.lock().unwrap()[before_inputs..],
         &[(before.index_id(), true)],

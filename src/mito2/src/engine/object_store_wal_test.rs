@@ -1154,7 +1154,14 @@ async fn test_fenced_region_refuses_downgrade(#[case] state: SettableRegionRoleS
     let mut env = TestEnv::with_prefix("downgrade-fenced-region").await;
     let region_id = RegionId::new(1, 1);
     let (engine, _log_store, _, _, _) = create_leased_region(&mut env, region_id).await;
-    fence(&engine.get_region(region_id).unwrap()).await;
+    let region = engine.get_region(region_id).unwrap();
+    fence(&region).await;
+    // The refusal comes before asking whether the caller gave up.
+    let result = region.set_role_state_gracefully(state, async {}, || unreachable!());
+    assert_eq!(
+        StatusCode::RegionBusy,
+        result.await.unwrap_err().status_code()
+    );
 
     let response = engine
         .set_region_role_state_gracefully(region_id, state)
@@ -2671,7 +2678,8 @@ async fn test_downgrade_without_write_leases_flushes_logged_rows() {
 }
 
 /// A change to Follower waits for its last entry to become durable without holding the region,
-/// stops waiting once nobody waits for its reply, and still completes the change.
+/// and stops waiting once nobody waits for its reply; the change, made under the manifest lock
+/// while its caller still waited, stays complete.
 #[tokio::test]
 async fn test_abandoned_follower_change_stops_waiting() {
     let mut env = TestEnv::with_prefix("abandoned-follower-change").await;

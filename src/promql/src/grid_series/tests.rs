@@ -87,6 +87,43 @@ fn builder_rejects_invalid_rows() {
 }
 
 #[test]
+fn grid_builder_coalesces_runs_across_float_columns() {
+    let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 69)).unwrap();
+    builder
+        .push_float_column(&[0, 1], &[None, Some(1.0)])
+        .unwrap();
+
+    let positions: Vec<_> = (2..66).collect();
+    let mut values = [Some(3.0); 64];
+    values[10] = Some(-0.0);
+    values[60] = Some(f64::from_bits(0x7ff8_0000_0000_0042));
+    let mut duplicate = positions.clone();
+    duplicate[32] = duplicate[31];
+    assert!(builder.push_float_column(&duplicate, &values).is_err());
+    builder.push_float_column(&positions, &values).unwrap();
+
+    let dense = builder.take_buffered(metric(0)).unwrap().unwrap();
+    assert!(
+        matches!(&dense.time, TimeAxis::Grid(range) if range.start() == 1 && range.len() == 65)
+    );
+    let data = dense.fields.get(0).unwrap().iter();
+    let actual = data.map(|sample| match sample {
+        SampleRef::Float(value) => value.to_bits(),
+        _ => panic!("expected a float"),
+    });
+    let expected = std::iter::once(1.0).chain(values.into_iter().flatten());
+    assert!(actual.eq(expected.map(f64::to_bits)));
+
+    assert!(builder.push_float_span(66..69, &[Some(5.0)]).is_err());
+    assert!(builder.push_float_span(65..66, &[Some(5.0)]).is_err());
+    builder
+        .push_float_span(66..69, &[Some(5.0), None, Some(7.0)])
+        .unwrap();
+    let sparse = builder.finish(metric(0)).unwrap().unwrap();
+    assert!(sparse.time.positions().map(|(index, _)| index).eq([66, 68]));
+}
+
+#[test]
 fn float_column_skips_missing_rows_and_keeps_grid_order() {
     let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 8)).unwrap();
     builder.push_float_column(&[1], &[None]).unwrap();
