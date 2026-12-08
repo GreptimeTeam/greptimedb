@@ -1021,15 +1021,48 @@ pub async fn sql_to_df_plan(
     sql: &str,
     optimize: bool,
 ) -> Result<LogicalPlan, Error> {
+    plan_flow_statement(query_ctx, engine, sql, optimize, false).await
+}
+
+/// Plans `sql` for a flow, publishing the columns of the route the flow was created with.
+///
+/// The route travels on the query context as `query.experimental_native_promql`, pinned when the
+/// flow was created and persisted with it (`NATIVE_PROMQL_OPTION_KEY`). A flow created on the
+/// native route publishes the native plan's own columns - the expression-named value and
+/// `__name__` - because its sink was created from exactly those columns; a flow created on the
+/// existing route projects onto the established columns, which is what its sink holds.
+pub async fn sql_to_df_plan_for_flow(
+    query_ctx: QueryContextRef,
+    engine: QueryEngineRef,
+    sql: &str,
+    optimize: bool,
+) -> Result<LogicalPlan, Error> {
+    let native = query_ctx
+        .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    plan_flow_statement(query_ctx, engine, sql, optimize, native).await
+}
+
+async fn plan_flow_statement(
+    query_ctx: QueryContextRef,
+    engine: QueryEngineRef,
+    sql: &str,
+    optimize: bool,
+    native: bool,
+) -> Result<LogicalPlan, Error> {
     let query_stmt = parse_flow_query(&query_ctx, sql)?;
-    // The plan's columns are matched against the sink table, so a TQL query must publish the same
-    // columns whichever PromQL route plans it.
-    let plan = engine
-        .planner()
-        .plan_relation(&query_stmt, query_ctx.clone())
-        .await
-        .map_err(BoxedError::new)
-        .context(ExternalSnafu)?;
+    let planner = engine.planner();
+    let plan = if native {
+        planner
+            .plan_new_relation(&query_stmt, query_ctx.clone())
+            .await
+    } else {
+        // The plan's columns are matched against the sink table, so a TQL query must publish the
+        // same columns whichever PromQL route plans it.
+        planner.plan_relation(&query_stmt, query_ctx.clone()).await
+    }
+    .map_err(BoxedError::new)
+    .context(ExternalSnafu)?;
 
     let plan = if optimize {
         apply_df_optimizer(plan, &query_ctx).await?
@@ -1040,7 +1073,7 @@ pub async fn sql_to_df_plan(
 }
 
 /// The column the native PromQL route publishes each row's metric name under.
-const METRIC_NAME_COLUMN: &str = "__name__";
+pub(crate) const METRIC_NAME_COLUMN: &str = "__name__";
 
 /// Plans `sql` unoptimized, to be written into a sink table with `sink_schema`.
 ///

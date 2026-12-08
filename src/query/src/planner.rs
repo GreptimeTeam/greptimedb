@@ -77,6 +77,18 @@ pub trait LogicalPlanner: Send + Sync {
         query_ctx: QueryContextRef,
     ) -> Result<LogicalPlan>;
 
+    /// Plans a statement whose output columns *become* the relation, such as a flow's sink table
+    /// that is created from this plan.
+    ///
+    /// Nothing exists to keep the columns of, so a PromQL statement publishes the columns of the
+    /// route that plans it: the relation is created from this plan, and a flow created on the
+    /// native route gets the sink that route describes rather than a projection of it.
+    async fn plan_new_relation(
+        &self,
+        stmt: &QueryStatement,
+        query_ctx: QueryContextRef,
+    ) -> Result<LogicalPlan>;
+
     async fn plan_logs_query(
         &self,
         query: LogQuery,
@@ -1134,6 +1146,18 @@ impl LogicalPlanner for DfLogicalPlanner {
         match stmt {
             QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
             // The statement's own plan is what a region receives, so the native route is offered.
+            QueryStatement::Promql(stmt, _alias) => self.plan_pql(stmt, query_ctx, true).await,
+        }
+    }
+
+    async fn plan_new_relation(
+        &self,
+        stmt: &QueryStatement,
+        query_ctx: QueryContextRef,
+    ) -> Result<LogicalPlan> {
+        match stmt {
+            QueryStatement::Sql(stmt) => self.plan_sql(stmt, query_ctx).await,
+            // The plan's own columns are the relation's: nothing exists to project them onto.
             QueryStatement::Promql(stmt, _alias) => self.plan_pql(stmt, query_ctx, true).await,
         }
     }
