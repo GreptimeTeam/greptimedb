@@ -1,0 +1,19 @@
+src/mito2/src/engine/staging_test.rs
+  s_b42cba56c4911e::t_e4a03943d9b741 2224-2238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "52e6f785133ef9c236e94448074a6b301f8b0b7b",
+  "prompts": {},
+  "sessions": {
+    "s_b42cba56c4911e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a207af-50d0-7c80-bdbc-8fe4eee39295",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
