@@ -17,6 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use api::v1::SemanticType;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -29,6 +31,9 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 
+use crate::cache::columnar::{
+    SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES, SampleDiscoveryCache, SampleDiscoveryLookup,
+};
 use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
 use crate::read::scan_region::StreamContext;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
@@ -327,6 +332,33 @@ impl NarthexSeriesReader {
             pool,
         })
     }
+
+    fn discovery_cache(
+        &self,
+        request: &SeriesReadRequest,
+        key_filters: &[common_recordbatch::filter::SimpleFilterEvaluator],
+    ) -> Option<SampleDiscoveryCache> {
+        if request.ids.is_some() || key_filters.is_empty() {
+            return None;
+        }
+        // The reader filter compiles equality according to the stored primary key column.
+        let predicates = key_filters
+            .iter()
+            .map(|filter| {
+                let column = self.metadata.column_by_name(filter.column_name())?;
+                if column.semantic_type != SemanticType::Tag {
+                    return None;
+                }
+                self.metadata.primary_key_index(column.column_id)?;
+                let Value::String(value) = filter.literal_value()? else {
+                    return None;
+                };
+                Some((column.column_id, value.as_utf8().into()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        self.samples
+            .sample_discovery_cache(request.table_id, predicates)
+    }
 }
 
 impl FormatReader for NarthexSeriesReader {
@@ -352,19 +384,38 @@ impl FormatReader for NarthexSeriesReader {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let codec = SparsePrimaryKeyCodec::schemaless();
-        let mut key_filter = (!key_filters.is_empty())
-            .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
-        let mut stream = self.samples.read(SamplesReadRequest {
-            table_id: request.table_id,
-            memory_pool: Some(self.pool.clone()),
-            ..Default::default()
-        })?;
+        let cache = self.discovery_cache(&request, &key_filters);
+        let metadata = self.metadata.clone();
+        let samples = self.samples.clone();
+        let pool = self.pool.clone();
         Ok(Box::pin(async_stream::try_stream! {
+            let reservation = cache.as_ref().map(|_| MemoryConsumer::new("NarthexSampleDiscovery").register(&pool));
+            let (cached, mut capture) = if let Some((cache, reservation)) = cache.as_ref().zip(reservation.as_ref()) {
+                match cache.get(reservation).await {
+                    SampleDiscoveryLookup::Keys(keys) => (Some(keys), None),
+                    SampleDiscoveryLookup::Miss => (None, Some((Vec::new(), 0_usize))),
+                    SampleDiscoveryLookup::SkipCapture => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            let mut key_filter = (cached.is_none() && !key_filters.is_empty()).then(|| {
+                SparsePrimaryKeyCodec::schemaless().primary_key_filter(&metadata, Arc::new(key_filters))
+            });
+            let mut stream: BoxStream<'static, Result<ExactSeriesKey>> = if let Some(cached) = cached {
+                Box::pin(futures::stream::iter((0..cached.len()).map(move |i| Ok(cached[i].clone()))))
+            } else {
+                Box::pin(samples.read(SamplesReadRequest {
+                    table_id: request.table_id,
+                    memory_pool: Some(pool),
+                    ..Default::default()
+                })?.and_then(|samples| async move {
+                    samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))
+                }))
+            };
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
-            while let Some(samples) = stream.try_next().await? {
-                let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
+            while let Some(key) = stream.try_next().await? {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
@@ -373,6 +424,32 @@ impl FormatReader for NarthexSeriesReader {
                 {
                     continue;
                 }
+                if let Some(((matches, bytes), reservation)) = capture.as_mut().zip(reservation.as_ref()) {
+                    let key_bytes = key.bytes().len() + size_of::<ExactSeriesKey>() + 4 * size_of::<usize>();
+                    // Charge the spare Vec slots and the eventual Arc slice while both exist.
+                    let scan_bytes = key_bytes + 2 * size_of::<ExactSeriesKey>();
+                    let too_large = bytes.saturating_add(key_bytes) > SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES;
+                    let rejection = if too_large {
+                        Some("prepare_discovery_cache_capture_too_large")
+                    } else if reservation.try_grow(scan_bytes).is_err() {
+                        Some("prepare_discovery_cache_capture_reservation")
+                    } else {
+                        None
+                    };
+                    if let Some(rejection) = rejection {
+                        capture = None;
+                        reservation.free();
+                        crate::metrics::COLUMNAR_READ_COUNT
+                            .with_label_values(&[rejection])
+                            .inc();
+                        if too_large && let Some(cache) = &cache {
+                            cache.record_oversized().await;
+                        }
+                    } else {
+                        matches.push(key.detached());
+                        *bytes += key_bytes;
+                    }
+                }
                 keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;
@@ -380,6 +457,9 @@ impl FormatReader for NarthexSeriesReader {
                 }
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
+            if let Some(((cache, (matches, bytes)), reservation)) = cache.zip(capture).zip(reservation.as_ref()) {
+                cache.insert(matches, bytes, reservation).await;
+            }
         }))
     }
 }

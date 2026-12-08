@@ -38,6 +38,7 @@ use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    SampleDiscoveryCache,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
@@ -405,6 +406,19 @@ impl SamplesReader {
     }
 }
 impl SamplesFormatReader for SamplesReader {
+    fn sample_discovery_cache(
+        &self,
+        table_id: Option<u32>,
+        predicates: Vec<(u32, Box<str>)>,
+    ) -> Option<SampleDiscoveryCache> {
+        self.cache.as_ref()?.sample_discovery(
+            self.handle.file_id(),
+            self.manifest.generation,
+            table_id,
+            predicates,
+        )
+    }
+
     fn supports_page_batches(&self) -> bool {
         self.manifest.layout == SamplesLayout::ArrowIpc
     }

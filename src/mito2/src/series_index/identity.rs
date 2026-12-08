@@ -161,6 +161,14 @@ impl ExactSeriesKey {
         self.key.as_ref()
     }
 
+    /// Copies the exact bytes so retaining an identity cannot pin its source key frame.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            id: self.id,
+            key: Bytes::copy_from_slice(self.bytes()),
+        }
+    }
+
     /// Shares the canonical key bytes with Arrow output.
     pub(crate) fn buffer(&self) -> Buffer {
         Buffer::from(self.key.clone())
