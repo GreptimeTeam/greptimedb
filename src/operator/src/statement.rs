@@ -1069,6 +1069,79 @@ mod tests {
         timestamp_range_from_option_map(&map, &query_ctx)
     }
 
+    /// `DROP TABLE` resolves each name with `table_idents_to_full_name` and
+    /// then looks the table up in the catalog; a legacy table stored as `kpi`
+    /// must be the one an unquoted Kelvin-sign `KPI` refers to.
+    #[tokio::test]
+    async fn test_drop_table_resolves_a_legacy_unicode_folded_name() {
+        use std::sync::Arc;
+
+        use catalog::memory::MemoryCatalogManager;
+        use catalog::{CatalogManager, RegisterTableRequest};
+        use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+        use session::context::QueryContext;
+        use sql::dialect::GreptimeDbDialect;
+        use sql::parser::{ParseOptions, ParserContext};
+        use sql::statements::statement::Statement;
+        use table::dist_table::DummyDataSource;
+        use table::metadata::FilterPushDownType;
+
+        let table_info = crate::test_util::new_test_table_info(1, "kpi", [0].into_iter());
+        let table = Arc::new(table::Table::new(
+            Arc::new(table_info),
+            FilterPushDownType::Unsupported,
+            Arc::new(DummyDataSource),
+        ));
+        let catalog_manager = MemoryCatalogManager::with_default_setup();
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "kpi".to_string(),
+                table_id: 1,
+                table,
+            })
+            .unwrap();
+
+        let stmt = ParserContext::create_with_dialect(
+            "DROP TABLE \u{212A}PI",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let Statement::DropTable(drop_table) = stmt else {
+            unreachable!()
+        };
+        let query_ctx = QueryContext::arc();
+
+        let mut resolved = Vec::new();
+        for name in drop_table.table_names() {
+            let (catalog, schema, table) =
+                super::table_idents_to_full_name(name, &query_ctx).unwrap();
+            // The lookup `drop_tables` performs: a miss means the drop is
+            // rejected as "table not found" instead of targeting `kpi`.
+            let found = catalog_manager
+                .table(&catalog, &schema, &table, Some(&query_ctx))
+                .await
+                .unwrap();
+            assert!(
+                found.is_some(),
+                "DROP TABLE must find the legacy table stored as `kpi`"
+            );
+            resolved.push((catalog, schema, table));
+        }
+
+        assert_eq!(
+            vec![(
+                "greptime".to_string(),
+                "public".to_string(),
+                "kpi".to_string()
+            )],
+            resolved
+        );
+    }
+
     #[test]
     fn test_timestamp_range_from_option_map() {
         assert_eq!(

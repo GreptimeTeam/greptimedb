@@ -28,6 +28,8 @@ use client::DEFAULT_CATALOG_NAME;
 use common_error::ext::BoxedError;
 use common_telemetry::error;
 
+use common_telemetry::warn;
+
 use crate::Tool;
 use crate::data::export::ExportCommand;
 use crate::data::export_v2::ExportV2Command;
@@ -83,34 +85,80 @@ fn collect_schema_job_results(
     Ok(())
 }
 
-/// Returns the schema in `available` whose name is exactly `schema`.
+/// Resolves a user-requested schema name against the names the target stores.
 ///
-/// Names that differ only by case are reported as candidates instead of being
-/// selected: a stored name identifies one schema, not a case-insensitive label.
+/// An exact stored name wins silently. Otherwise a *unique* case-insensitive
+/// match is accepted for compatibility with the pre-exact CLI and returned with
+/// the warning to log, which names both spellings. Several such matches are
+/// ambiguous: they are returned as candidates for the caller's "not found"
+/// error, so no work starts on a guess. `legacy_equal` is the comparator the
+/// calling surface used before schema names became exact.
+pub(crate) fn resolve_requested_schema<'a, F>(
+    schema: &str,
+    available: &'a [String],
+    legacy_equal: F,
+) -> std::result::Result<(&'a String, Option<String>), Vec<String>>
+where
+    F: Fn(&str, &str) -> bool,
+{
+    if let Some(name) = available.iter().find(|name| name.as_str() == schema) {
+        return Ok((name, None));
+    }
+
+    let mut legacy_matches = available
+        .iter()
+        .filter(|name| legacy_equal(name.as_str(), schema));
+    let Some(name) = legacy_matches.next() else {
+        return Err(Vec::new());
+    };
+    let mut candidates = vec![name.clone()];
+    candidates.extend(legacy_matches.cloned());
+    if candidates.len() > 1 {
+        return Err(candidates);
+    }
+
+    Ok((
+        name,
+        Some(format!(
+            "Schema '{schema}' not found; using the stored schema '{name}' (legacy case-insensitive match)",
+        )),
+    ))
+}
+
+/// Returns the schema in `available` that `schema` refers to, warning when the
+/// reference came from the legacy case-insensitive match. Nothing is folded for
+/// identity: the returned name is always the stored spelling.
 pub(crate) fn select_schema<'a>(
     catalog: &str,
     schema: &str,
     available: &'a [String],
 ) -> Result<&'a String> {
-    if let Some(name) = available.iter().find(|name| name.as_str() == schema) {
-        return Ok(name);
+    match resolve_requested_schema(schema, available, |stored, requested| {
+        stored.to_lowercase() == requested.to_lowercase()
+    }) {
+        Ok((name, legacy_warning)) => {
+            if let Some(warning) = legacy_warning {
+                warn!("{warning}");
+            }
+            Ok(name)
+        }
+        Err(candidates) => SchemaNotFoundSnafu {
+            catalog,
+            schema,
+            candidates,
+        }
+        .fail(),
     }
-    let candidates: Vec<String> = available
-        .iter()
-        .filter(|name| name.eq_ignore_ascii_case(schema))
-        .cloned()
-        .collect();
-    SchemaNotFoundSnafu {
-        catalog,
-        schema,
-        candidates,
-    }
-    .fail()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The comparator the v1 CLI used while it folded schema names.
+    fn legacy_case_comparator(stored: &str, requested: &str) -> bool {
+        stored.to_lowercase() == requested.to_lowercase()
+    }
 
     #[test]
     fn test_select_schema_matches_exactly() {
@@ -127,25 +175,60 @@ mod tests {
     }
 
     #[test]
-    fn test_select_schema_reports_case_variant_instead_of_selecting_it() {
+    fn test_resolve_requested_schema_prefers_the_exact_name_without_warning() {
         let available = vec!["Prod".to_string(), "prod".to_string()];
 
-        for missing in ["PROD", "Missing"] {
-            let error = select_schema("greptime", missing, &available)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(missing), "{error}");
-            assert!(error.contains("greptime"), "{error}");
-        }
+        let (name, warning) =
+            resolve_requested_schema("Prod", &available, legacy_case_comparator).unwrap();
+
+        assert_eq!("Prod", name);
+        assert_eq!(None, warning);
+    }
+
+    #[test]
+    fn test_resolve_requested_schema_accepts_a_unique_legacy_match_with_warning() {
+        let available = vec!["prod".to_string()];
+
+        let (name, warning) =
+            resolve_requested_schema("PROD", &available, legacy_case_comparator).unwrap();
+
+        assert_eq!("prod", name);
+        let warning = warning.expect("a legacy match must be reported");
+        assert!(warning.contains("PROD"), "{warning}");
+        assert!(warning.contains("'prod'"), "{warning}");
+    }
+
+    #[test]
+    fn test_resolve_requested_schema_rejects_an_ambiguous_legacy_match() {
+        let available = vec!["Prod".to_string(), "prod".to_string()];
+
+        let candidates =
+            resolve_requested_schema("PROD", &available, legacy_case_comparator).unwrap_err();
+
+        assert_eq!(vec!["Prod".to_string(), "prod".to_string()], candidates);
+    }
+
+    #[test]
+    fn test_select_schema_errors_on_an_ambiguous_legacy_match() {
+        let available = vec!["Prod".to_string(), "prod".to_string()];
 
         let error = select_schema("greptime", "PROD", &available)
             .unwrap_err()
             .to_string();
+
+        assert!(error.contains("PROD"), "{error}");
         assert!(error.contains("Prod, prod"), "{error}");
+    }
+
+    #[test]
+    fn test_select_schema_reports_a_missing_name_without_candidates() {
+        let available = vec!["Prod".to_string(), "prod".to_string()];
 
         let error = select_schema("greptime", "Missing", &available)
             .unwrap_err()
             .to_string();
+
+        assert!(error.contains("Missing"), "{error}");
         assert!(!error.contains("matches"), "{error}");
     }
 }

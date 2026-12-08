@@ -36,6 +36,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Legacy checkpoint found; finish this restore with the old CLI."))]
+    LegacyCheckpoint {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "Schema '{schema}' not found in snapshot{}",
         schema_candidates_hint(candidates)
@@ -190,6 +196,7 @@ impl ErrorExt for Error {
         match self {
             Error::SnapshotNotFound { .. }
             | Error::SchemaNotInSnapshot { .. }
+            | Error::LegacyCheckpoint { .. }
             | Error::IncompleteSnapshot { .. }
             | Error::EmptyChunkManifest { .. }
             | Error::InvalidPackedSnapshot { .. }

@@ -1136,17 +1136,14 @@ SELECT * FROM (
 "#,
                 vec!["nested_source".to_string()],
             ),
-            (
-                "WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi;",
-                vec!["kpi".to_string()],
-            ),
+            ("WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi;", vec![]),
             (
                 "WITH \u{212A}pi AS (SELECT 1) SELECT * FROM \u{212A}PI;",
                 vec![],
             ),
             (
                 "SELECT * FROM (WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi);",
-                vec!["kpi".to_string()],
+                vec![],
             ),
         ];
 

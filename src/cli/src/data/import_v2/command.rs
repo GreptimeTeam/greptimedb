@@ -21,7 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use clap::Parser;
 use common_error::ext::BoxedError;
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use snafu::{OptionExt, ResultExt};
 
 use crate::Tool;
@@ -38,9 +38,10 @@ use crate::data::import_v2::error::{
     SnapshotStorageSnafu,
 };
 use crate::data::import_v2::executor::{DdlExecutor, DdlStatement};
-use crate::data::import_v2::state::{ImportTaskKey, default_state_path};
+use crate::data::import_v2::state::{ImportTaskKey, default_state_path, legacy_default_state_path};
 use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
+use crate::data::resolve_requested_schema;
 use crate::data::snapshot_storage::{OpenDalStorage, SnapshotStorage, validate_uri};
 use crate::database::{DatabaseClient, parse_proxy_opts};
 
@@ -153,24 +154,42 @@ impl ImportV2Command {
     }
 }
 
-/// Resolves the import resume state file path. When `override_path` is set it is
-/// used verbatim; otherwise the stable default under `~/.greptime/import_state`
-/// is derived from the import identity.
-fn resolve_state_path(
+/// Checkpoint paths an import may find.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatePaths {
+    /// The checkpoint this run reads or creates.
+    path: PathBuf,
+    /// The default path the folding CLI derived, when it differs. Only set for
+    /// default-path imports: `--state-path` selects a file.
+    legacy_path: Option<PathBuf>,
+}
+
+/// Resolves the import resume state file paths. When `override_path` is set it
+/// selects the file verbatim and no legacy candidate is considered; otherwise
+/// the stable default under `~/.greptime/import_state` is derived from the
+/// import identity, and so is the legacy default so that a checkpoint written
+/// by the folding CLI can be refused instead of missed.
+fn resolve_state_paths(
     override_path: Option<&Path>,
     snapshot_id: &str,
     target_addr: &str,
     catalog: &str,
     schemas: &[String],
-) -> Result<PathBuf> {
+) -> Result<StatePaths> {
     if let Some(path) = override_path {
-        return Ok(path.to_path_buf());
+        return Ok(StatePaths {
+            path: path.to_path_buf(),
+            legacy_path: None,
+        });
     }
-    default_state_path(snapshot_id, target_addr, catalog, schemas).context(
+    let path = default_state_path(snapshot_id, target_addr, catalog, schemas).context(
         ImportStatePathUnavailableSnafu {
             snapshot_id: snapshot_id.to_string(),
         },
-    )
+    )?;
+    let legacy_path = legacy_default_state_path(snapshot_id, target_addr, catalog, schemas)
+        .filter(|legacy| *legacy != path);
+    Ok(StatePaths { path, legacy_path })
 }
 
 fn parse_task_parallelism(value: &str) -> std::result::Result<usize, String> {
@@ -296,7 +315,7 @@ impl Import {
         };
 
         let mut resume_session = if !data_tasks.is_empty() {
-            let state_path = resolve_state_path(
+            let state_paths = resolve_state_paths(
                 self.state_path.as_deref(),
                 &manifest.snapshot_id.to_string(),
                 self.database_client.addr(),
@@ -309,7 +328,8 @@ impl Import {
                     target_addr: self.database_client.addr().to_string(),
                     catalog: self.catalog.clone(),
                     schemas: schemas_to_import.clone(),
-                    state_path,
+                    state_path: state_paths.path,
+                    legacy_state_path: state_paths.legacy_path,
                     tasks: data_tasks,
                     task_parallelism: self.task_parallelism,
                 })
@@ -568,24 +588,24 @@ fn canonicalize_schema_filter(
     let mut seen = HashSet::new();
 
     for schema in filter {
-        let Some(name) = manifest_schemas
-            .iter()
-            .find(|candidate| *candidate == schema)
-        else {
-            let candidates: Vec<String> = manifest_schemas
-                .iter()
-                .filter(|candidate| candidate.eq_ignore_ascii_case(schema))
-                .cloned()
-                .collect();
-            return SchemaNotInSnapshotSnafu {
-                schema: schema.clone(),
-                candidates,
+        match resolve_requested_schema(schema, manifest_schemas, |stored, requested| {
+            stored.eq_ignore_ascii_case(requested)
+        }) {
+            Ok((name, legacy_warning)) => {
+                if let Some(warning) = legacy_warning {
+                    warn!("{warning}");
+                }
+                if seen.insert(name.clone()) {
+                    selected.push(name.clone());
+                }
             }
-            .fail();
-        };
-
-        if seen.insert(name.clone()) {
-            selected.push(name.clone());
+            Err(candidates) => {
+                return SchemaNotInSnapshotSnafu {
+                    schema: schema.clone(),
+                    candidates,
+                }
+                .fail();
+            }
         }
     }
 
@@ -735,7 +755,7 @@ mod tests {
         }
 
         async fn read_text(&self, _path: &str) -> crate::data::export_v2::error::Result<String> {
-            unimplemented!("not needed in import_v2::command tests")
+            Ok("CREATE TABLE t (ts TIMESTAMP TIME INDEX);".to_string())
         }
 
         async fn write_text(
@@ -823,6 +843,266 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// Serializes tests that override `HOME`, which decides the default
+    /// checkpoint directory.
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn use_home(home: &std::path::Path) {
+        // Safety: nextest runs each test in its own process, and the tests that
+        // touch `HOME` hold `HOME_LOCK` for their whole duration.
+        unsafe { std::env::set_var("HOME", home) };
+    }
+
+    struct RecordingServer {
+        address: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: tokio::sync::oneshot::Sender<()>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl RecordingServer {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            let (stop, mut stopped) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut socket, _)) = accepted else { break };
+                            let mut buffer = vec![0; 4096];
+                            let Ok(read) = socket.read(&mut buffer).await else { continue };
+                            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                            let first_line = request.lines().next().unwrap_or_default().to_string();
+                            recorded.lock().unwrap().push(first_line.clone());
+                            // 404 tells the client "no capabilities", which is
+                            // the empty set; everything else is unexpected and
+                            // is recorded so the test can assert on it.
+                            let response: &[u8] = if first_line
+                                .starts_with("GET /v1/capabilities ")
+                            {
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            } else {
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            };
+                            let _ = socket.write_all(response).await;
+                        }
+                    }
+                }
+            });
+            Self {
+                address,
+                requests,
+                stop,
+                handle,
+            }
+        }
+
+        async fn finish(self) -> Vec<String> {
+            let _ = self.stop.send(());
+            let _ = self.handle.await;
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn import_against(
+        address: &str,
+        manifest: Manifest,
+        data_files: Vec<String>,
+        schemas: Option<Vec<String>>,
+    ) -> Import {
+        Import {
+            catalog: "greptime".into(),
+            schemas,
+            dry_run: false,
+            progress: ProgressMode::default(),
+            task_parallelism: 1,
+            state_path: None,
+            snapshot_uri: "file:///unused".into(),
+            storage_config: Default::default(),
+            storage: Box::new(StubStorage {
+                manifest,
+                files_by_prefix: HashMap::from([("data/".to_string(), data_files)]),
+            }),
+            database_client: DatabaseClient::new(
+                address.to_string(),
+                "greptime".into(),
+                None,
+                std::time::Duration::from_secs(5),
+                None,
+                true,
+            ),
+        }
+    }
+
+    fn data_manifest(snapshot_id: &str, schemas: Vec<String>, files: Vec<String>) -> Manifest {
+        let mut manifest = Manifest::new_schema_only("greptime".into(), schemas);
+        manifest.snapshot_id = uuid::Uuid::parse_str(snapshot_id).unwrap();
+        manifest.schema_only = false;
+        let mut chunk = ChunkMeta::new(1, TimeRange::unbounded());
+        chunk.status = ChunkStatus::Completed;
+        chunk.files = files;
+        manifest.chunks = vec![chunk];
+        manifest
+    }
+
+    /// Freezes a checkpoint in the format the folding CLI wrote.
+    fn freeze_parent_checkpoint(
+        path: &std::path::Path,
+        snapshot_id: &str,
+        address: &str,
+        schemas: Vec<&str>,
+        tasks: Vec<(u32, &str, &str)>,
+    ) -> Vec<u8> {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tasks = tasks
+            .into_iter()
+            .map(|(chunk_id, schema, status)| {
+                serde_json::json!({ "chunk_id": chunk_id, "schema": schema, "status": status })
+            })
+            .collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "snapshot_id": snapshot_id,
+            "target_addr": address,
+            "catalog": "greptime",
+            "schemas": schemas,
+            "ddl_completed": true,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "tasks": tasks,
+        }))
+        .unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[tokio::test]
+    // The lock guards the process-global `HOME` for the whole test; an
+    // async-aware mutex would not change that requirement.
+    #[allow(clippy::await_holding_lock)]
+    async fn parent_checkpoint_at_the_legacy_default_path_blocks_the_restore() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        use_home(home.path());
+
+        let server = RecordingServer::start().await;
+        let address = server.address.clone();
+        let snapshot_id = "6f0d1a5c-2b7e-4a1e-9c1e-1b2c3d4e5f60";
+        let legacy_path = crate::data::import_v2::state::legacy_default_state_path(
+            snapshot_id,
+            &address,
+            "greptime",
+            &["Prod".to_string()],
+        )
+        .unwrap();
+        let frozen = freeze_parent_checkpoint(
+            &legacy_path,
+            snapshot_id,
+            &address,
+            vec!["prod"],
+            vec![(1, "Prod", "completed"), (2, "Prod", "pending")],
+        );
+
+        let import = import_against(
+            &address,
+            data_manifest(
+                snapshot_id,
+                vec!["Prod".into()],
+                vec!["data/Prod/1/file.parquet".into()],
+            ),
+            vec!["data/Prod/1/file.parquet".into()],
+            Some(vec!["Prod".into()]),
+        );
+        let error = import
+            .run()
+            .await
+            .expect_err("a legacy checkpoint must stop the restore")
+            .to_string();
+
+        let requests = server.finish().await;
+        assert!(
+            error.contains("Legacy checkpoint found; finish this restore with the old CLI."),
+            "{error}"
+        );
+        assert_no_ddl_or_copy(&requests);
+        assert_eq!(
+            frozen,
+            std::fs::read(&legacy_path).unwrap(),
+            "the legacy checkpoint must be left untouched"
+        );
+        let exact_path =
+            default_state_path(snapshot_id, &address, "greptime", &["Prod".to_string()]).unwrap();
+        assert_ne!(legacy_path, exact_path);
+        assert!(
+            !exact_path.exists(),
+            "no checkpoint may be created for this restore"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn folded_task_keys_are_never_adopted_from_a_parent_checkpoint() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        use_home(home.path());
+
+        let server = RecordingServer::start().await;
+        let address = server.address.clone();
+        let snapshot_id = "7f0d1a5c-2b7e-4a1e-9c1e-1b2c3d4e5f61";
+        // `prod` folds to `prod`, so the exact and legacy identities coincide:
+        // the parent file sits exactly where this run looks, and must not be
+        // adopted because its tasks name `Prod`.
+        let path =
+            default_state_path(snapshot_id, &address, "greptime", &["prod".to_string()]).unwrap();
+        let frozen = freeze_parent_checkpoint(
+            &path,
+            snapshot_id,
+            &address,
+            vec!["prod"],
+            vec![(1, "Prod", "completed"), (2, "Prod", "pending")],
+        );
+
+        let import = import_against(
+            &address,
+            data_manifest(
+                snapshot_id,
+                vec!["prod".into()],
+                vec!["data/prod/1/file.parquet".into()],
+            ),
+            vec!["data/prod/1/file.parquet".into()],
+            Some(vec!["prod".into()]),
+        );
+        let error = import
+            .run()
+            .await
+            .expect_err("folded task keys must not be adopted")
+            .to_string();
+
+        let requests = server.finish().await;
+        assert!(error.contains("task set differs"), "{error}");
+        assert_no_ddl_or_copy(&requests);
+        assert_eq!(
+            frozen,
+            std::fs::read(&path).unwrap(),
+            "the parent checkpoint must be left untouched"
+        );
+    }
+
+    /// Proves the restore stopped before executing anything: the only request a
+    /// non-packed import makes up to the checkpoint decision is the capability
+    /// probe.
+    fn assert_no_ddl_or_copy(requests: &[String]) {
+        assert_eq!(
+            vec!["GET /v1/capabilities HTTP/1.1".to_string()],
+            requests,
+            "no DDL/COPY may run before the checkpoint decision"
+        );
+    }
+
     fn parse_command(extra: &[&str]) -> ImportV2Command {
         let mut args = vec![
             "import-v2",
@@ -905,20 +1185,21 @@ mod tests {
     #[test]
     fn test_resolve_state_path_prefers_override() {
         let override_path = PathBuf::from("/tmp/custom_import_state.json");
-        let resolved = resolve_state_path(
+        let resolved = resolve_state_paths(
             Some(override_path.as_path()),
             "snapshot-1",
             "127.0.0.1:4000",
             "greptime",
-            &["public".to_string()],
+            &["Prod".to_string()],
         )
         .unwrap();
-        assert_eq!(resolved, override_path);
+        assert_eq!(resolved.path, override_path);
+        assert_eq!(None, resolved.legacy_path);
     }
 
     #[test]
     fn test_resolve_state_path_uses_default_when_absent() {
-        let resolved = resolve_state_path(
+        let resolved = resolve_state_paths(
             None,
             "snapshot-1",
             "127.0.0.1:4000",
@@ -933,7 +1214,44 @@ mod tests {
             &["public".to_string()],
         )
         .unwrap();
-        assert_eq!(resolved, expected);
+        assert_eq!(resolved.path, expected);
+        // A selection without case variance derives one identity, so there is
+        // no separate legacy path to check.
+        assert_eq!(None, resolved.legacy_path);
+    }
+
+    #[test]
+    fn test_resolve_state_paths_adds_legacy_candidate_only_when_it_differs() {
+        let resolved = resolve_state_paths(
+            None,
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &["Prod".to_string()],
+        )
+        .unwrap();
+        let expected_path = default_state_path(
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &["Prod".to_string()],
+        )
+        .unwrap();
+        let expected_legacy = legacy_default_state_path(
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &["Prod".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(resolved.path, expected_path);
+        assert_eq!(resolved.legacy_path, Some(expected_legacy));
+        assert_ne!(
+            resolved.path,
+            resolved.legacy_path.clone().unwrap(),
+            "the folded identity must live at a different checkpoint"
+        );
     }
 
     #[test]
@@ -1018,16 +1336,39 @@ CREATE VIEW v AS SELECT 1;
     }
 
     #[test]
-    fn test_canonicalize_schema_filter_rejects_case_variant() {
+    fn test_canonicalize_schema_filter_accepts_a_unique_legacy_match() {
         let filter = vec!["TEST_DB".to_string()];
         let manifest_schemas = vec!["test_db".to_string(), "public".to_string()];
 
+        let selected = canonicalize_schema_filter(&filter, &manifest_schemas)
+            .expect("a unique legacy match is accepted");
+
+        assert_eq!(selected, vec!["test_db"]);
+
+        // The resolved name is the stored spelling, so the import identity is
+        // the same as the one an explicit `test_db` derives.
+        assert_eq!(
+            default_state_path("snapshot-1", "127.0.0.1:4000", "greptime", &selected),
+            default_state_path(
+                "snapshot-1",
+                "127.0.0.1:4000",
+                "greptime",
+                &["test_db".to_string()]
+            ),
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_schema_filter_rejects_an_ambiguous_legacy_match() {
+        let filter = vec!["PROD".to_string()];
+        let manifest_schemas = vec!["Prod".to_string(), "prod".to_string()];
+
         let error = canonicalize_schema_filter(&filter, &manifest_schemas)
-            .expect_err("a case variant must not be selected")
+            .expect_err("an ambiguous match must not be guessed")
             .to_string();
 
-        assert!(error.contains("TEST_DB"), "{error}");
-        assert!(error.contains("test_db"), "{error}");
+        assert!(error.contains("PROD"), "{error}");
+        assert!(error.contains("Prod, prod"), "{error}");
     }
 
     #[test]

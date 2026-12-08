@@ -349,7 +349,8 @@ impl ParserContext<'_> {
 
     /// Canonicalize the identifier to lowercase if it's not quoted.
     ///
-    /// Uses [crate::ast::normalize_ident] so DDL and lookup fold names alike.
+    /// Delegates to [crate::ast::normalize_ident] so DDL, lookup and planning
+    /// fold names with one rule.
     pub fn canonicalize_identifier(ident: Ident) -> Ident {
         if ident.quote_style.is_some() {
             ident
@@ -465,7 +466,8 @@ mod tests {
         let crate::ast::ObjectNamePart::Identifier(stored) = &name.0[0] else {
             unreachable!()
         };
-        assert_eq!("\u{212A}pi", stored.value);
+        // Unicode folding: an unquoted Kelvin sign lowercases to `k`.
+        assert_eq!("kpi", stored.value);
 
         let stmt = ParserContext::create_with_dialect(
             "SELECT * FROM \u{212A}PI",

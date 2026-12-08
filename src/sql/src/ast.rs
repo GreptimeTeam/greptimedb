@@ -19,23 +19,26 @@ pub use sqlparser::ast::{
     visit_expressions_mut, visit_statements_mut,
 };
 
-/// Normalizes an identifier using ASCII-only case folding when unquoted,
-/// preserving exact casing for quoted identifiers (matching DataFusion's
-/// `IdentNormalizer` with `enable_ident_normalization = true`).
+/// Normalizes an identifier using Unicode lowercase folding when unquoted,
+/// preserving exact casing for quoted identifiers.
+///
+/// This is the single folding rule for both DDL (`ParserContext::
+/// canonicalize_identifier`) and lookup (`table_idents_to_full_name`); the
+/// planner applies the same rule before handing a statement to DataFusion,
+/// whose own normalizer folds ASCII only.
 pub fn normalize_ident(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
-        ident.value.to_ascii_lowercase()
+        ident.value.to_lowercase()
     }
 }
 
 pub trait ObjectNamePartExt {
     fn to_string_unquoted(&self) -> String;
 
-    /// Returns the identifier string normalized with ASCII-only lowercase when
-    /// unquoted, preserving original casing for quoted identifiers (matching
-    /// DataFusion's SQL planner with `enable_ident_normalization = true`).
+    /// Returns the identifier string normalized with [normalize_ident], i.e.
+    /// Unicode lowercase when unquoted, exact casing when quoted.
     fn to_string_normalized(&self) -> String;
 }
 
@@ -100,7 +103,7 @@ mod tests {
         assert_eq!("readings", unquoted.to_string_normalized());
         assert_eq!("Readings", double_quoted.to_string_normalized());
         assert_eq!("Readings", backtick_quoted.to_string_normalized());
-        assert_eq!("\u{212A}pi", kelvin_unquoted.to_string_normalized());
+        assert_eq!("kpi", kelvin_unquoted.to_string_normalized());
         assert_eq!("\u{212A}PI", kelvin_quoted.to_string_normalized());
     }
 }

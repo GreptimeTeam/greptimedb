@@ -48,7 +48,9 @@ use sql::statements::explain::ExplainStatement;
 use sql::statements::query::Query;
 use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
-use sqlparser::ast::{AccessExpr, Value, visit_expressions_mut};
+use sqlparser::ast::{
+    AccessExpr, ObjectName, ObjectNamePart, Value, VisitMut, VisitorMut, visit_expressions_mut,
+};
 
 use crate::error::{
     CteColumnSchemaMismatchSnafu, NativeColumnsNotPublishableSnafu, PlanSqlSnafu, QueryPlanSnafu,
@@ -561,6 +563,7 @@ impl DfLogicalPlanner {
         }
 
         let mut df_stmt = stmt.as_ref().try_into().context(SqlSnafu)?;
+        fold_identifiers_for_planning(&mut df_stmt);
         normalize_field_access_after_subscript(
             &mut df_stmt,
             self.session_state
@@ -621,7 +624,8 @@ impl DfLogicalPlanner {
             let Statement::Query(query) = stmt.into_owned() else {
                 unreachable!("is_tql_cte should only be true for Query statements");
             };
-            let sqlparser_stmt = sqlparser::ast::Statement::Query(Box::new(query.inner));
+            let mut sqlparser_stmt = sqlparser::ast::Statement::Query(Box::new(query.inner));
+            fold_statement_identifiers(&mut sqlparser_stmt);
             sql_to_rel
                 .sql_statement_to_plan_with_context(sqlparser_stmt, &mut planner_context)
                 .context(PlanSqlSnafu)?
@@ -1131,6 +1135,55 @@ fn normalize_field_access_after_subscript(stmt: &mut DfStatement, normalize_iden
         }
         ControlFlow::Continue(())
     });
+}
+
+/// Folds unquoted identifiers with GreptimeDB's identifier rule
+/// ([sql::ast::normalize_ident], Unicode lowercase) before DataFusion plans the
+/// statement.
+///
+/// DataFusion's own normalizer (`datafusion/sql/src/utils.rs`) folds ASCII
+/// only, and that fork is a dependency checkout, not part of this workspace.
+/// Folding here first makes its ASCII fold a no-op, so planning resolves the
+/// same name DDL stored and `table_idents_to_full_name` computed. Only names
+/// that take part in resolution are folded - relation names and column
+/// references - so aliases keep the spelling the user wrote.
+fn fold_identifiers_for_planning(stmt: &mut DfStatement) {
+    let DfStatement::Statement(stmt) = stmt else {
+        return;
+    };
+    fold_statement_identifiers(stmt.as_mut());
+}
+
+fn fold_statement_identifiers(stmt: &mut sqlparser::ast::Statement) {
+    fn fold(ident: &mut sqlparser::ast::Ident) {
+        ident.value = sql::ast::normalize_ident(ident);
+    }
+
+    struct FoldIdentifiers;
+
+    impl VisitorMut for FoldIdentifiers {
+        type Break = ();
+
+        fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<Self::Break> {
+            for part in &mut relation.0 {
+                if let ObjectNamePart::Identifier(ident) = part {
+                    fold(ident);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<Self::Break> {
+            match expr {
+                SqlExpr::Identifier(ident) => fold(ident),
+                SqlExpr::CompoundIdentifier(idents) => idents.iter_mut().for_each(fold),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let _ = stmt.visit(&mut FoldIdentifiers);
 }
 
 #[async_trait]

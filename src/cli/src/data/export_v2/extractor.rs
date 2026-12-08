@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use common_telemetry::warn;
 use serde_json::Value;
 use snafu::ResultExt;
 
@@ -25,6 +26,7 @@ use crate::data::export_v2::error::{
     DatabaseSnafu, EmptyResultSnafu, Result, SchemaNotFoundSnafu, UnexpectedValueTypeSnafu,
 };
 use crate::data::export_v2::schema::{SchemaDefinition, SchemaSnapshot};
+use crate::data::resolve_requested_schema;
 use crate::data::sql::escape_sql_literal;
 use crate::database::DatabaseClient;
 
@@ -190,22 +192,25 @@ fn select_schemas(
     let mut seen = HashSet::new();
 
     for schema in requested {
-        let Some(name) = available.iter().find(|name| *name == schema) else {
-            let candidates: Vec<String> = available
-                .iter()
-                .filter(|name| name.eq_ignore_ascii_case(schema))
-                .cloned()
-                .collect();
-            return SchemaNotFoundSnafu {
-                catalog,
-                schema,
-                candidates,
+        match resolve_requested_schema(schema, available, |stored, requested| {
+            stored.eq_ignore_ascii_case(requested)
+        }) {
+            Ok((name, legacy_warning)) => {
+                if let Some(warning) = legacy_warning {
+                    warn!("{warning}");
+                }
+                if seen.insert(name.clone()) {
+                    selected.push(name.clone());
+                }
             }
-            .fail();
-        };
-
-        if seen.insert(name.clone()) {
-            selected.push(name.clone());
+            Err(candidates) => {
+                return SchemaNotFoundSnafu {
+                    catalog,
+                    schema,
+                    candidates,
+                }
+                .fail();
+            }
         }
     }
 
@@ -264,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn test_select_schemas_rejects_case_variant() {
+    fn test_select_schemas_accepts_a_unique_legacy_match() {
         let available = vec![
             "Prod".to_string(),
             "prod".to_string(),
@@ -272,11 +277,22 @@ mod tests {
         ];
         let requested = vec!["Test_DB".to_string()];
 
+        let selected = select_schemas(&requested, &available, "greptime")
+            .expect("a unique legacy match is accepted");
+
+        assert_eq!(selected, vec!["test_db"]);
+    }
+
+    #[test]
+    fn test_select_schemas_rejects_an_ambiguous_legacy_match() {
+        let available = vec!["Prod".to_string(), "prod".to_string()];
+        let requested = vec!["PROD".to_string()];
+
         let error = select_schemas(&requested, &available, "greptime")
-            .expect_err("case variant must not be selected")
+            .expect_err("an ambiguous match must not be guessed")
             .to_string();
 
-        assert!(error.contains("Test_DB"), "{error}");
-        assert!(error.contains("test_db"), "{error}");
+        assert!(error.contains("PROD"), "{error}");
+        assert!(error.contains("Prod, prod"), "{error}");
     }
 }

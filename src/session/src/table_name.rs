@@ -162,7 +162,7 @@ mod tests {
             (
                 "greptime".to_string(),
                 "public".to_string(),
-                "\u{212A}pi".to_string()
+                "kpi".to_string()
             ),
             table_idents_to_full_name(&extract_single("SELECT * FROM \u{212A}PI"), &query_ctx)
                 .unwrap()

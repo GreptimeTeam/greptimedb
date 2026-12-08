@@ -58,3 +58,37 @@ pub fn new_query_engine_with_table(table: TableRef) -> QueryEngineRef {
     )
     .query_engine()
 }
+
+/// A table stored under the name the old DDL derived from unquoted `KPI`
+/// (`kpi`) must be reachable by that spelling through real planning and
+/// execution, not just by an AST-level name comparison.
+#[tokio::test]
+async fn test_select_resolves_a_legacy_unicode_folded_table_name() {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, StringArray};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::{StringVector, VectorRef};
+    use table::test_util::MemTable;
+
+    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+        "sentinel",
+        ConcreteDataType::string_datatype(),
+        false,
+    )]));
+    let columns: Vec<VectorRef> = vec![Arc::new(StringVector::from_slice(&["found"]))];
+    let recordbatch = RecordBatch::new(schema, columns).unwrap();
+    let engine = new_query_engine_with_table(MemTable::table("kpi", recordbatch));
+
+    let batches = exec_selection(engine, "SELECT sentinel FROM \u{212A}PI").await;
+
+    assert_eq!(1, batches.len());
+    let sentinel = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("sentinel column is a string array");
+    assert_eq!(1, sentinel.len());
+    assert_eq!("found", sentinel.value(0));
+}
