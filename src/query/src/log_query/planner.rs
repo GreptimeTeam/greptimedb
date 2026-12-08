@@ -20,7 +20,8 @@ use datafusion::execution::SessionState;
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
 use datafusion_expr::utils::{conjunction, disjunction};
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, ident, lit, not,
+    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, col, ident, lit,
+    not,
 };
 use datatypes::schema::Schema;
 use log_query::{AggFunc, BinaryOperator, EqualValue, LogExpr, LogQuery, TimeFilter};
@@ -36,6 +37,20 @@ use crate::log_query::error::{
 pub struct LogQueryPlanner {
     table_provider: DfTableSourceProvider,
     session_state: SessionState,
+}
+
+/// The column a request names, as the plan binds it.
+///
+/// A name stored exactly as the request spells it is taken whole: the exact match is what makes a
+/// stored name containing a dot unambiguous, since parsing `Tag.X` as an identifier reads the dot
+/// as a qualifier separator. Every other spelling keeps the identifier parsing requests have always
+/// used, so `logs.message` and `"Tag.X"` keep naming the columns they named before.
+fn request_column(schema: &DFSchema, name: &str) -> Expr {
+    if schema.fields().iter().any(|field| field.name() == name) {
+        ident(name)
+    } else {
+        col(name)
+    }
 }
 
 impl LogQueryPlanner {
@@ -88,7 +103,11 @@ impl LogQueryPlanner {
 
         // Apply projections
         if !query.columns.is_empty() {
-            let projected_columns = query.columns.iter().map(ident).collect::<Vec<_>>();
+            let projected_columns = query
+                .columns
+                .iter()
+                .map(|name| request_column(&df_schema, name))
+                .collect::<Vec<_>>();
             plan_builder = plan_builder
                 .project(projected_columns)
                 .context(DataFusionPlanningSnafu)?;
@@ -347,7 +366,7 @@ impl LogQueryPlanner {
     /// Converts a LogExpr to a DataFusion Expr, handling all expression types.
     fn log_expr_to_df_expr(&self, expr: &LogExpr, schema: &DFSchema) -> Result<Expr> {
         match expr {
-            LogExpr::NamedIdent(name) => Ok(ident(name)),
+            LogExpr::NamedIdent(name) => Ok(request_column(schema, name)),
             LogExpr::PositionalIdent(index) => Ok(ident(schema.field(*index).name())),
             LogExpr::Literal(literal) => Ok(lit(ScalarValue::Utf8(Some(literal.clone())))),
             LogExpr::BinaryOp { left, op, right } => {
@@ -698,6 +717,7 @@ mod tests {
             false,
             QueryContext::arc(),
             DummyDecoder::arc(),
+            false,
         )
     }
 
@@ -892,6 +912,156 @@ mod tests {
         assert!(
             !plan.contains("test_table.tag"),
             "nothing binds the lowercase sibling: {plan}"
+        );
+    }
+
+    /// A table with a stored `Tag.X` column, beside the plain `message` column.
+    fn mock_schema_with_dotted_column() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                "message".to_string(),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+            ColumnSchema::new(
+                "Tag.X".to_string(),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+        ]))
+    }
+
+    /// A log query over `table` selecting `columns`.
+    fn log_query_selecting(table: &str, columns: &[&str]) -> LogQuery {
+        LogQuery {
+            table: TableName::new(DEFAULT_CATALOG_NAME, "public", table),
+            time_filter: TimeFilter {
+                start: Some("2021-01-01T00:00:00Z".to_string()),
+                end: None,
+                span: None,
+            },
+            filters: Filters::default(),
+            limit: Limit {
+                skip: None,
+                fetch: None,
+            },
+            context: Context::None,
+            columns: columns.iter().map(|column| column.to_string()).collect(),
+            exprs: vec![],
+        }
+    }
+
+    /// The column references a plan's projection binds, in order, as `qualifier.name`.
+    fn projected_columns(plan: &LogicalPlan) -> Vec<String> {
+        let LogicalPlan::Projection(projection) = plan else {
+            panic!("the plan projects: {plan}");
+        };
+        projection
+            .expr
+            .iter()
+            .map(|expr| match expr {
+                Expr::Column(column) => column.flat_name(),
+                other => panic!("the projection binds a column: {other}"),
+            })
+            .collect()
+    }
+
+    /// A request naming a stored name containing a dot selects that column whole, and a filter on
+    /// the same name reads the same column: `Tag.X` is one column, not the `X` of a `Tag` relation.
+    #[tokio::test]
+    async fn test_dotted_request_binds_the_stored_column() {
+        let table_provider = build_test_table_provider_with_schema(
+            &[("public".to_string(), "test_table".to_string())],
+            mock_schema_with_dotted_column(),
+        )
+        .await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let mut log_query = log_query_selecting("test_table", &["Tag.X"]);
+        log_query.filters = Filters::Single(ColumnFilters {
+            expr: Box::new(LogExpr::NamedIdent("Tag.X".to_string())),
+            filters: vec![ContentFilter::Equal(EqualValue::String("keep".to_string()))],
+        });
+
+        let plan = planner.query_to_plan(log_query).await.unwrap();
+
+        assert_eq!(
+            vec!["greptime.public.test_table.Tag.X"],
+            projected_columns(&plan)
+        );
+        assert_eq!(plan.schema().field(0).name(), "Tag.X");
+        let display = plan.to_string();
+        assert!(
+            display.contains(r#"greptime.public.test_table.Tag.X = Utf8("keep")"#),
+            "the filter names the stored column: {display}"
+        );
+    }
+
+    /// The quoted spelling of a stored name is the legacy form of the same request and still binds
+    /// that stored column.
+    #[tokio::test]
+    async fn test_quoted_request_binds_the_stored_column() {
+        let table_provider = build_test_table_provider_with_schema(
+            &[("public".to_string(), "test_table".to_string())],
+            mock_schema_with_dotted_column(),
+        )
+        .await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let log_query = log_query_selecting("test_table", &[r#""Tag.X""#]);
+
+        let plan = planner.query_to_plan(log_query).await.unwrap();
+
+        assert_eq!(
+            vec!["greptime.public.test_table.Tag.X"],
+            projected_columns(&plan)
+        );
+        assert_eq!(plan.schema().field(0).name(), "Tag.X");
+    }
+
+    /// A table-qualified request keeps naming the column it always named: `logs.message` is the
+    /// `message` column of the table named `logs`.
+    #[tokio::test]
+    async fn test_qualified_request_binds_the_plain_column() {
+        let table_provider =
+            build_test_table_provider(&[("public".to_string(), "logs".to_string())]).await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let log_query = log_query_selecting("logs", &["logs.message"]);
+
+        let plan = planner.query_to_plan(log_query).await.unwrap();
+
+        assert_eq!(vec!["logs.message"], projected_columns(&plan));
+        assert_eq!(plan.schema().field(0).name(), "message");
+    }
+
+    /// A request that names no stored column still fails to plan instead of selecting nothing.
+    #[tokio::test]
+    async fn test_unknown_request_fails_to_plan() {
+        let table_provider =
+            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let log_query = log_query_selecting("test_table", &["no_such_column"]);
+
+        let err = planner.query_to_plan(log_query).await.unwrap_err();
+
+        let crate::log_query::error::Error::DataFusionPlanning { error, .. } = &err else {
+            panic!("the request fails to plan: {err:?}");
+        };
+        assert!(
+            error.to_string().contains("No field named no_such_column"),
+            "{error}"
         );
     }
 

@@ -47,6 +47,7 @@ pub struct DfTableSourceProvider {
     default_schema: String,
     query_ctx: QueryContextRef,
     plan_decoder: SubstraitPlanDecoderRef,
+    enable_ident_normalization: bool,
 }
 
 impl DfTableSourceProvider {
@@ -55,6 +56,7 @@ impl DfTableSourceProvider {
         disallow_cross_catalog_query: bool,
         query_ctx: QueryContextRef,
         plan_decoder: SubstraitPlanDecoderRef,
+        enable_ident_normalization: bool,
     ) -> Self {
         Self {
             catalog_manager,
@@ -64,6 +66,7 @@ impl DfTableSourceProvider {
             default_schema: query_ctx.current_schema(),
             query_ctx,
             plan_decoder,
+            enable_ident_normalization,
         }
     }
 
@@ -198,6 +201,7 @@ impl DfTableSourceProvider {
         // https://github.com/apache/datafusion/issues/10815#issuecomment-2158666881
         let logical_plan = if !columns.is_empty() {
             rename_logical_plan_columns(
+                self.enable_ident_normalization,
                 logical_plan,
                 plan_columns
                     .iter()
@@ -235,6 +239,7 @@ mod tests {
             true,
             query_ctx.clone(),
             DummyDecoder::arc(),
+            true,
         );
 
         let table_ref = TableReference::bare("table_name");
@@ -368,6 +373,7 @@ mod tests {
             true,
             query_ctx.clone(),
             MockDecoder::arc(),
+            true,
         );
 
         // View not found

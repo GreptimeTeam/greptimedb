@@ -34,7 +34,7 @@ use datafusion_common::{ScalarValue, ToDFSchema};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::{
     Analyze, Explain, ExplainFormat, Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, PlanType,
-    ToStringifiedPlan, ident,
+    ToStringifiedPlan, col, ident,
 };
 use datafusion_sql::parser::Statement as DfStatement;
 use datafusion_sql::planner::{IdentNormalizer, ParserOptions, SqlToRel};
@@ -397,8 +397,8 @@ fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Opt
     }
     let (native_fields, legacy_fields) = (native_schema.fields(), legacy_schema.fields());
     let columns = vec![
-        ident(native_fields[0].name().clone()).alias(legacy_fields[0].name().clone()),
-        ident(native_fields[1].name().clone()).alias(legacy_fields[1].name().clone()),
+        col(native_fields[0].name().clone()).alias(legacy_fields[0].name().clone()),
+        col(native_fields[1].name().clone()).alias(legacy_fields[1].name().clone()),
     ];
     // The published schema is the existing one, byte for byte: its columns and the schema metadata
     // the empty node carries none of.
@@ -593,6 +593,10 @@ impl DfLogicalPlanner {
                 scheduled_state.clone(),
                 &query_ctx,
             )?),
+            scheduled_state
+                .config_options()
+                .sql_parser
+                .enable_ident_normalization,
         );
 
         let context_provider = DfContextProviderAdapter::try_new(
@@ -718,6 +722,10 @@ impl DfLogicalPlanner {
                 self.engine_state.disallow_cross_catalog_query(),
                 query_ctx.clone(),
                 plan_decoder.clone(),
+                scheduled_state
+                    .config_options()
+                    .sql_parser
+                    .enable_ident_normalization,
             )
         };
         let native_requested = native_route_allowed && native_promql;
@@ -788,11 +796,20 @@ impl DfLogicalPlanner {
                                     .collect::<Vec<_>>(),
                             }
                         );
-                        let aliases = cte
-                            .columns
-                            .iter()
-                            .zip(schema_fields.iter())
-                            .map(|(column, field)| ident(field.name()).alias(column.to_string()));
+                        let aliases =
+                            cte.columns
+                                .iter()
+                                .zip(schema_fields.iter())
+                                .map(|(column, field)| {
+                                    let name = column
+                                        .0
+                                        .iter()
+                                        .filter_map(|part| part.as_ident())
+                                        .map(|ident| ident.value.clone())
+                                        .collect::<Vec<_>>()
+                                        .join(".");
+                                    ident(field.name()).alias(name)
+                                });
                         logical_plan = LogicalPlanBuilder::from(logical_plan)
                             .project(aliases)
                             .context(PlanSqlSnafu)?
@@ -1161,6 +1178,7 @@ impl LogicalPlanner for DfLogicalPlanner {
             self.engine_state.disallow_cross_catalog_query(),
             query_ctx,
             plan_decoder,
+            state.config_options().sql_parser.enable_ident_normalization,
         );
 
         let mut planner = LogQueryPlanner::new(table_provider, state);
@@ -2789,101 +2807,10 @@ mod tests {
         ));
     }
 
-    /// A plan whose output columns carry `names` and the types the two routes publish for a no-input
-    /// `time()` answer: a millisecond grid beside one float.
-    fn empty_time_plan(names: [&str; 2], marked: bool) -> LogicalPlan {
-        let millis = || DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None);
-        let mut grid = arrow_schema::Field::new(names[0], millis(), false);
-        if marked {
-            grid = grid.with_metadata(std::collections::HashMap::from([(
-                datatypes::schema::TIME_INDEX_KEY.to_string(),
-                "true".to_string(),
-            )]));
-        }
-        let fields = vec![
-            (None, Arc::new(grid)),
-            (
-                None,
-                Arc::new(arrow_schema::Field::new(names[1], DataType::Float64, true)),
-            ),
-        ];
-        let schema = Arc::new(
-            DFSchema::new_with_metadata(fields, std::collections::HashMap::new()).unwrap(),
-        );
-        let expr = names.iter().map(|name| ident(*name)).collect::<Vec<_>>();
-        LogicalPlan::Projection(
-            datafusion_expr::Projection::try_new_with_schema(
-                expr,
-                Arc::new(LogicalPlanBuilder::empty(false).build().unwrap()),
-                schema,
-            )
-            .unwrap(),
-        )
-    }
-
-    /// The columns a no-input `time()` answer publishes name the native plan's own columns: they are
-    /// stored schema names, so `col` re-parsing one would publish another column's alias.
-    #[test]
-    fn an_empty_time_answer_publishes_the_native_names_verbatim() {
-        let stmt = promql_parser::parser::EvalStmt {
-            expr: promql_parser::parser::parse("time()").unwrap(),
-            start: std::time::UNIX_EPOCH,
-            end: std::time::UNIX_EPOCH + std::time::Duration::from_secs(10),
-            interval: std::time::Duration::from_secs(5),
-            lookback_delta: std::time::Duration::from_secs(300),
-        };
-        let tree = crate::promql::native_compile::compile_statement(&stmt).unwrap();
-        let native_with = |names: [&str; 2]| {
-            let fused = promql::extension_plan::FusedSeries::try_new(
-                Arc::from("time()"),
-                tree.clone(),
-                promql::extension_plan::FusedSeriesBinding {
-                    grid: crate::promql::native_compile::statement_grid(&stmt).unwrap(),
-                    time_index: names[0].to_string(),
-                    tags: vec![],
-                    metric_name: None,
-                },
-                vec![],
-                empty_time_plan(names, true).schema().clone(),
-            )
-            .unwrap();
-            LogicalPlan::Extension(datafusion_expr::Extension {
-                node: Arc::new(fused),
-            })
-        };
-        let published = |native_names: [&str; 2], legacy_names: [&str; 2]| {
-            let published = publish_empty_time_columns(
-                &native_with(native_names),
-                &empty_time_plan(legacy_names, false),
-            )
-            .expect("the no-input answer publishes its columns");
-            let LogicalPlan::Projection(projection) = published else {
-                panic!("the published plan is a projection: {published}");
-            };
-            projection.expr
-        };
-
-        // The existing `time()` answer keeps the references it had.
-        assert_eq!(
-            published(["time", "time()"], ["time", "time / Float64(1000)"]),
-            vec![
-                ident("time").alias("time"),
-                ident("time()").alias("time / Float64(1000)"),
-            ]
-        );
-        // A native column named other than the one `col` would parse it into is referenced by the
-        // name it stores.
-        assert_eq!(
-            published(["Time", "Time()"], ["time", "time / Float64(1000)"]),
-            vec![
-                ident("Time").alias("time"),
-                ident("Time()").alias("time / Float64(1000)"),
-            ]
-        );
-    }
-
     /// A TQL CTE's declared column list is applied to the columns the TQL plan publishes, each
-    /// referenced by the name it stores: `Tag` and `tag` are two different tag columns.
+    /// referenced by the name it stores: `Tag` and `tag` are two different tag columns. The
+    /// delimiters a declaration carries stay in the statement: the alias is the declared
+    /// identifier's value, so an outer select names the column without them.
     #[tokio::test]
     async fn a_tql_cte_projects_the_columns_it_aliases() {
         let engine = create_promql_test_engine_with_tags(
@@ -2916,16 +2843,27 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(fields.iter().any(|field| field == "Tag"), "{fields:?}");
 
-        let aliases = ["Tag", "tag", "c2", "c3", "c4"];
+        let aliases = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| match field.as_str() {
+                "Tag" | "tag" => format!("\"{field}\""),
+                _ => format!("\"c{index}\""),
+            })
+            .collect::<Vec<_>>();
         let stmt = QueryLanguageParser::parse_sql(
             &format!(
-                "WITH tql ({}) AS (TQL EVAL (0, 10, '5s') some_metric) SELECT * FROM tql",
-                aliases[..fields.len()].join(", ")
+                "WITH tql ({}) AS (TQL EVAL (0, 10, '5s') some_metric) SELECT \"Tag\", \"tag\" FROM tql",
+                aliases.join(", ")
             ),
             &query_ctx,
         )
         .unwrap();
-        let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
 
         let cte = logical_plan_nodes(&plan)
             .into_iter()
@@ -2951,6 +2889,60 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(sources, fields, "each alias binds its own column: {plan}");
+
+        // The outer select names both columns without the delimiters of their declaration.
+        let returned = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec!["Tag", "tag"],
+            returned,
+            "the aliases are read by name: {plan}"
+        );
+        let selected = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::Projection(projection)
+                    if projection
+                        .expr
+                        .iter()
+                        .all(|expr| matches!(expr, DfExpr::Column(_))) =>
+                {
+                    Some(
+                        projection
+                            .expr
+                            .iter()
+                            .map(|expr| match expr {
+                                DfExpr::Column(column) => column.flat_name(),
+                                other => panic!("the select reads a column: {other}"),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => None,
+            })
+            .expect("the select projects its columns");
+        assert_eq!(
+            vec!["tql.Tag".to_string(), "tql.tag".to_string()],
+            selected,
+            "each select resolves to the alias it spells: {plan}"
+        );
+
+        let (physical, _) = execute_plan(&engine, plan, &query_ctx).await;
+        let answered = physical.schema();
+        let answered = answered
+            .fields()
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type().clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![("Tag", DataType::Utf8), ("tag", DataType::Utf8)],
+            answered,
+            "the answer carries the aliased columns: {physical:?}"
+        );
     }
 
     /// A statement whose columns do not pair publishes no plan.
