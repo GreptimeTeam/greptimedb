@@ -1,0 +1,29 @@
+src/meta-srv/src/service/store.rs
+  s_9e36172de667cc::t_b74ffb97de019c 30,43,48-51,215,242-249,251,255-271
+src/meta-srv/src/service/store/cached_kv.rs
+  s_54e61de8d5e5a0::t_92d99db4e52e08 200-201,204,206,223-228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7e6ab9715382758b461c0bfdc9139f62c8d14ce2",
+  "prompts": {},
+  "sessions": {
+    "s_54e61de8d5e5a0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25444-ae72-7f01-9d36-8450930680ab",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9e36172de667cc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a253f2-b1d8-7da0-be39-4d4c6ec6e7e1",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
