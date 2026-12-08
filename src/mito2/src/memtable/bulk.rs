@@ -2429,6 +2429,41 @@ mod tests {
     }
 
     #[test]
+    fn test_unordered_parts_keep_json2_keys_invalid_as_hints() -> WhateverResult<()> {
+        let metadata = mock_metadata_with_json2(JsonSettings::try_new(vec![], Some(2))?);
+        let memtable = BulkMemtable::new(
+            43,
+            BulkMemtableConfig::default(),
+            metadata.clone(),
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        // Writes auto-expand `""`, which every fragment shares, but a hint cannot name it.
+        for i in 0..2 {
+            memtable.write_bulk(mock_bulk_part_with_json2_values(
+                &metadata,
+                vec![(10 - i) * 1000],
+                vec![json!({"": i})],
+                100 + i as u64,
+            )?)?;
+        }
+
+        let predicate = PredicateGroup::new(&metadata, &[])?;
+        let ranges = memtable.ranges(None, RangesOptions::default().with_predicate(predicate))?;
+        let range = ranges.ranges.values().next().unwrap();
+        let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+        let schema = batch.schema();
+        let json = datatypes::vectors::json::array::JsonArray::from(batch.column(0));
+        let restored = json.project_to_v2(schema.field(0), &ArrowDataType::Binary)?;
+        let restored = datatypes::vectors::json::array::JsonArray::from(&restored);
+        assert_eq!(json!({"": 1}), restored.try_get_value(0)?);
+        assert_eq!(json!({"": 0}), restored.try_get_value(1)?);
+        Ok(())
+    }
+
+    #[test]
     fn test_bulk_part_converter_uses_json2_v2_layout() -> WhateverResult<()> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {
