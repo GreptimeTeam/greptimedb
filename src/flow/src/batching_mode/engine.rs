@@ -49,7 +49,7 @@ use tokio::sync::{RwLock, oneshot};
 use crate::batching_mode::BatchingModeOptions;
 use crate::batching_mode::eval_schedule::EvalSchedule;
 use crate::batching_mode::frontend_client::FrontendClient;
-use crate::batching_mode::state::DirtyTimeWindows;
+use crate::batching_mode::state::{DRAIN_ALL_WINDOWS, DirtyTimeWindows};
 use crate::batching_mode::task::{BatchingTask, TaskArgs};
 use crate::batching_mode::time_window::{TimeWindowExpr, find_time_window_expr};
 use crate::batching_mode::utils::sql_to_df_plan;
@@ -981,9 +981,12 @@ impl BatchingEngine {
         let task = self.runtime.read().await.tasks.get(&flow_id).cloned();
         let task = task.with_context(|| FlowNotFoundSnafu { id: flow_id })?;
 
-        let window_cnt = task.flush_window_cnt()?;
         let res = task
-            .execute_once_serialized(&self.query_engine, &self.frontend_client, window_cnt)
+            .execute_once_serialized(
+                &self.query_engine,
+                &self.frontend_client,
+                Some(DRAIN_ALL_WINDOWS),
+            )
             .await?;
 
         let affected_rows = res.map(|(r, _)| r).unwrap_or_default();

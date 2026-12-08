@@ -2069,39 +2069,6 @@ impl BatchingTask {
             && matches!(self.config.query_type, QueryType::Sql)
     }
 
-    /// Dirty-window queries spend their window budget in the width of the window
-    /// containing this cutoff.
-    fn expire_cutoff(&self) -> Timestamp {
-        let since_the_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards");
-        let low_bound = self
-            .config
-            .expire_after
-            .map(|e| since_the_epoch.as_secs() - e as u64)
-            .unwrap_or(u64::MIN);
-        Timestamp::new_second(low_bound as i64)
-    }
-
-    /// Returns the window count that lets one query cover every dirty window.
-    ///
-    /// Calendar windows vary in width, so the count must be measured in the same width
-    /// the query spends it in, not the width probed at task creation.
-    pub(crate) fn flush_window_cnt(&self) -> Result<Option<usize>, Error> {
-        let Some(expr) = &self.config.time_window_expr else {
-            return Ok(None);
-        };
-        let (Some(lower), Some(upper)) = expr.eval(self.expire_cutoff())? else {
-            return Ok(None);
-        };
-        let Some(window_size) = upper.sub(&lower).and_then(|size| size.to_std().ok()) else {
-            return Ok(None);
-        };
-        let state = self.state.read().unwrap();
-        let dirty = &state.dirty_time_windows;
-        Ok(Some(dirty.effective_count(&window_size).max(dirty.len())))
-    }
-
     /// Generate the next ordinary plan and classify its coverage.
     async fn gen_query_with_time_window(
         &self,
@@ -2136,7 +2103,18 @@ impl BatchingTask {
         force_full_snapshot: bool,
     ) -> Result<Option<PlanInfo>, Error> {
         let query_ctx = self.state.read().unwrap().query_ctx.clone();
-        let low_bound = self.expire_cutoff();
+        let start = SystemTime::now();
+        let since_the_epoch = start
+            .duration_since(UNIX_EPOCH)
+            .expect("Time went backwards");
+        let low_bound = self
+            .config
+            .expire_after
+            .map(|e| since_the_epoch.as_secs() - e as u64)
+            .unwrap_or(u64::MIN);
+
+        let low_bound = Timestamp::new_second(low_bound as i64);
+
         let expire_time_window_bound = self
             .config
             .time_window_expr

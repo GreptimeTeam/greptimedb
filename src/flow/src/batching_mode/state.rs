@@ -452,6 +452,10 @@ impl TaskState {
     }
 }
 
+/// A window count that makes [`DirtyTimeWindows::gen_filter_exprs`] take every dirty
+/// window after merging, as an explicit flush needs.
+pub const DRAIN_ALL_WINDOWS: usize = usize::MAX;
+
 /// For keep recording of dirty time windows, which is time window that have new data inserted
 /// since last query.
 #[derive(Debug, Clone)]
@@ -595,36 +599,6 @@ impl DirtyTimeWindows {
         self.windows.is_empty()
     }
 
-    /// Get the effective count of time windows, which is the number of time windows that can be
-    /// used for query, compute from total time window range divided by `window_size`.
-    pub fn effective_count(&self, window_size: &Duration) -> usize {
-        if self.windows.is_empty() {
-            return 0;
-        }
-        let window_size =
-            chrono::Duration::from_std(*window_size).unwrap_or(chrono::Duration::zero());
-        let total_window_time_range =
-            self.windows
-                .iter()
-                .fold(chrono::Duration::zero(), |acc, (start, end)| {
-                    if let Some(end) = end {
-                        acc + end.sub(start).unwrap_or(chrono::Duration::zero())
-                    } else {
-                        acc + window_size
-                    }
-                });
-
-        // not sure window_size is zero have any meaning, but just in case
-        if window_size.num_seconds() <= 0 {
-            0
-        } else {
-            // Rounds up: calendar windows can be shorter than the probed size, e.g. a
-            // 29-day February against a 30-day probe, and must still be counted.
-            (total_window_time_range.num_seconds().max(0) as u64)
-                .div_ceil(window_size.num_seconds() as u64) as usize
-        }
-    }
-
     /// Generate all filter expressions consuming all time windows
     ///
     /// there is two limits:
@@ -682,7 +656,12 @@ impl DirtyTimeWindows {
         }
 
         // get the first `window_cnt` time windows
-        let max_time_range = window_size * window_cnt as i32;
+        let drain_all = window_cnt == DRAIN_ALL_WINDOWS;
+        let max_time_range = if drain_all {
+            chrono::Duration::MAX
+        } else {
+            window_size * window_cnt as i32
+        };
 
         let mut to_be_query = BTreeMap::new();
         let mut new_windows = self.windows.clone();
@@ -706,7 +685,7 @@ impl DirtyTimeWindows {
             let Some(x) = end.sub(start) else {
                 continue;
             };
-            if cur_time_range + x <= max_time_range {
+            if drain_all || cur_time_range + x <= max_time_range {
                 to_be_query.insert(*start, Some(end));
                 new_windows.remove(start);
                 cur_time_range += x;
@@ -1200,22 +1179,21 @@ mod test {
     }
 
     #[test]
-    fn test_short_calendar_window_gets_flush_budget() {
-        // A dirty February window spent in 30-day windows.
-        let window_size = chrono::Duration::days(30);
-        let february = (
-            Timestamp::new_second(1706745600),
-            Timestamp::new_second(1709251200),
-        );
+    fn test_drain_all_takes_merged_windows() {
+        // The gap is merged, so the merged range is wider than the dirty windows add up to.
+        let window_size = chrono::Duration::seconds(5);
         let mut dirty = DirtyTimeWindows::default();
-        dirty.add_window(february.0, Some(february.1));
+        dirty.add_window(Timestamp::new_second(0), Some(Timestamp::new_second(5)));
+        dirty.add_window(Timestamp::new_second(15), Some(Timestamp::new_second(20)));
 
-        let window_cnt = dirty.effective_count(&window_size.to_std().unwrap());
         let filter = dirty
-            .gen_filter_exprs("ts", None, window_size, window_cnt, 0, None)
+            .gen_filter_exprs("ts", None, window_size, DRAIN_ALL_WINDOWS, 0, None)
             .unwrap()
             .unwrap();
-        assert_eq!(vec![february], filter.time_ranges);
+        assert_eq!(
+            vec![(Timestamp::new_second(0), Timestamp::new_second(20))],
+            filter.time_ranges
+        );
         assert!(dirty.windows.is_empty());
     }
 
