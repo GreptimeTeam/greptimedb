@@ -681,10 +681,7 @@ impl MitoRegion {
     ) -> Result<bool> {
         let mut manager: RwLockWriteGuard<'_, RegionManifestManager> =
             self.manifest_ctx.manifest_manager.write().await;
-        let downgrade = matches!(
-            state,
-            SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-        );
+        let downgrade = state.is_downgrade();
         // Another writer advanced the manifest of a region waiting for a reload, so a migration
         // from its last entry id could skip the rows still in its memtable.
         if downgrade && self.manifest_ctx.is_reload_pending() {

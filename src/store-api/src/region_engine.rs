@@ -61,6 +61,13 @@ pub enum SettableRegionRoleState {
     StagingLeader,
 }
 
+impl SettableRegionRoleState {
+    /// Returns true for a change to follower or downgrading leader.
+    pub fn is_downgrade(&self) -> bool {
+        matches!(self, Self::Follower | Self::DowngradingLeader)
+    }
+}
+
 impl Display for SettableRegionRoleState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

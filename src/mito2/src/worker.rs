@@ -1906,10 +1906,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_role_state: SettableRegionRoleState,
         mut sender: oneshot::Sender<SetRegionRoleStateResponse>,
     ) {
-        let downgrade = matches!(
-            region_role_state,
-            SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-        );
+        let downgrade = region_role_state.is_downgrade();
         // A downgrade whose caller gave up is dropped here, before it fences writes, or under the
         // manifest lock, keeping the fence set here; the migration may have rolled back since.
         if downgrade && sender.is_closed() {
