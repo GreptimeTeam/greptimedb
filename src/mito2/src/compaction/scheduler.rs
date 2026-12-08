@@ -16,6 +16,7 @@ mod coordinator;
 pub(crate) mod history;
 mod local;
 mod planning;
+mod remote;
 mod state;
 
 use std::collections::HashMap;
