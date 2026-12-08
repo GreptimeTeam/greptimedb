@@ -101,21 +101,42 @@ impl FloatAggregator {
     /// The state folded so far, for merging with other partitions.
     #[cfg(test)]
     pub(crate) fn finish_partial(self) -> Result<PartialAggregate> {
-        self.finish_partial_inner()
+        self.finish_partial_budgeted(|_| Ok(()))
     }
 
-    /// The state folded so far, for merging with other partitions, admitting the exported groups
-    /// before building them.
+    /// Turns the fold into field-major states on sparse absolute positions. Each group
+    /// is counted once and admitted before its export buffers are allocated.
     pub(crate) fn finish_partial_budgeted(
         self,
         mut budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<PartialAggregate> {
         let width = self.schema.fields.len();
+        let state_bytes = self.state_bytes();
         let mut partial_bytes = self.groups.len().saturating_mul(size_of::<StateSeries>());
-        for group in &self.groups {
+        budget(state_bytes.saturating_add(partial_bytes))?;
+
+        let grid = self.schema.eval_grid.as_ref().ok_or_else(|| {
+            DataFusionError::Execution("aggregate state is indexed on an evaluated grid".into())
+        })?;
+        let grid_len = grid.spec().len as usize;
+        let op = self.op;
+        let words = op.state_words();
+        let point_words = width.saturating_mul(words);
+        let mut groups: Vec<StateSeries> = Vec::with_capacity(self.groups.len());
+        for group in self.groups {
             let (points, payloads) = if group.histograms.is_empty() {
-                (seen_points(group, width, self.op), 0)
+                (seen_points(&group, width, op), 0)
             } else {
+                // Same per-group rule as `finish_histogram_group`.
+                if group.blocks.values().any(|states| {
+                    states
+                        .chunks_exact(words)
+                        .any(|state| state_seen(state, op))
+                }) {
+                    return Err(DataFusionError::Execution(
+                        "an aggregate field cannot carry both float and histogram state".into(),
+                    ));
+                }
                 let payloads = group
                     .histograms
                     .values()
@@ -136,38 +157,7 @@ impl FloatAggregator {
                         .saturating_mul(size_of::<Option<StatePayload>>()),
                 )
                 .saturating_add(payloads);
-        }
-        budget(self.state_bytes().saturating_add(partial_bytes))?;
-        self.finish_partial_inner()
-    }
-
-    /// Turns the fold into field-major states on sparse absolute positions, in one ascending walk.
-    fn finish_partial_inner(self) -> Result<PartialAggregate> {
-        let width = self.schema.fields.len();
-        let grid = self.schema.eval_grid.as_ref().ok_or_else(|| {
-            DataFusionError::Execution("aggregate state is indexed on an evaluated grid".into())
-        })?;
-        let grid_len = grid.spec().len as usize;
-        let op = self.op;
-        let words = op.state_words();
-        let point_words = width.saturating_mul(words);
-        let mut groups: Vec<StateSeries> = Vec::with_capacity(self.groups.len());
-        for group in self.groups {
-            let points = if group.histograms.is_empty() {
-                seen_points(&group, width, op)
-            } else {
-                // Same per-group rule as `finish_histogram_group`.
-                if group.blocks.values().any(|states| {
-                    states
-                        .chunks_exact(op.state_words())
-                        .any(|state| state_seen(state, op))
-                }) {
-                    return Err(DataFusionError::Execution(
-                        "an aggregate field cannot carry both float and histogram state".into(),
-                    ));
-                }
-                group.histograms.len()
-            };
+            budget(state_bytes.saturating_add(partial_bytes))?;
             let mut spans: Vec<GridSpan> = Vec::with_capacity(points.min(1));
             let mut states: Vec<Vec<Option<StatePayload>>> =
                 (0..width).map(|_| Vec::with_capacity(points)).collect();

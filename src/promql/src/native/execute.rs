@@ -135,7 +135,12 @@ impl NativeChunk {
 pub(crate) fn raw_bytes(chunk: &RawSeriesChunk) -> usize {
     std::mem::size_of::<RawSeriesChunk>()
         .saturating_add(buffer_bytes(&chunk.primary_key))
-        .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
+        .saturating_add(
+            chunk
+                .metric
+                .as_ref()
+                .map_or(0, SeriesLabels::logical_owned_bytes),
+        )
         .saturating_add(buffer_bytes(chunk.time.as_buffer().inner()))
         .saturating_add(fields_bytes(&chunk.fields))
 }
@@ -537,17 +542,6 @@ impl Drop for NodeBuffer {
         self.reservation.free();
         self.record();
     }
-}
-
-/// The bytes a metric name holds: its name and each tag's name and value, one row per label.
-fn metric_bytes(metric: &SeriesLabels) -> usize {
-    metric.name().map_or(0, |name| name.len())
-        + std::mem::size_of_val(metric.tags())
-        + metric
-            .tags()
-            .iter()
-            .map(|tag| tag.name.len() + tag.value.len())
-            .sum::<usize>()
 }
 
 /// What a map node applies.
@@ -1267,6 +1261,13 @@ impl RetainedInput {
         let mut bytes = 0usize;
         for boundary in self.boundaries() {
             let chunks = &self.series[boundary];
+            if complete_grid_chunk(chunks, width).is_some() {
+                bytes = bytes.checked_add(std::mem::size_of::<Series>())?;
+                if width > 1 {
+                    bytes = bytes.checked_add(width.checked_mul(samples)?)?;
+                }
+                continue;
+            }
             let mut runs = 0usize;
             let mut segments = 0usize;
             for chunk in chunks {
@@ -1307,6 +1308,20 @@ impl RetainedInput {
         let mut assembled = Vec::with_capacity(self.ends.len());
         for boundary in self.boundaries() {
             let chunks = &self.series[boundary];
+            if let Some((chunk, range)) = complete_grid_chunk(chunks, schema.fields.len()) {
+                let time = GridRange::try_new(grid.clone(), range.start(), range.len())
+                    .map_err(series_error)?;
+                assembled.push(
+                    Series::try_new(
+                        schema,
+                        chunk.metric.clone(),
+                        TimeAxis::Grid(time),
+                        chunk.fields.clone(),
+                    )
+                    .map_err(series_error)?,
+                );
+                continue;
+            }
             let metric = chunks
                 .first()
                 .map(|chunk| chunk.metric.clone())
@@ -1361,6 +1376,17 @@ impl RetainedInput {
         self.tables.shrink_to_fit();
         self.held = 0;
     }
+}
+
+/// Recognizes the case where assembling a complete series preserves its field representation.
+fn complete_grid_chunk(chunks: &[Series], width: usize) -> Option<(&Series, &GridRange)> {
+    let [chunk] = chunks else { return None };
+    let range = chunk
+        .time
+        .as_grid_range()
+        .filter(|range| !range.is_empty())?;
+    (chunk.fields.len() == width && chunk.fields.iter().all(|field| field.dense().is_some()))
+        .then_some((chunk, range))
 }
 
 /// A binary, set or `info` node: retains both operands until they end, then assembles their logical

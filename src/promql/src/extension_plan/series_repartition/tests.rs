@@ -58,7 +58,7 @@ use store_api::region_engine::RawLabelSource;
 use super::*;
 use crate::extension_plan::series_execution::series_execution_plan;
 use crate::extension_plan::test_util::prepare_test_data;
-use crate::grid_series::render_label_set;
+use crate::grid_series::{label_set, render_label_set};
 use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
 use common_query::series_frame::pack_raw_series;
@@ -7614,6 +7614,26 @@ async fn histogram_state_router_dispatches_each_row_of_a_packed_batch() {
     assert_eq!(seen, groups.len());
 }
 
+#[tokio::test]
+async fn evaluated_frame_output_reads_native_child_chunks() {
+    let input = node(
+        scripted(vec![vec![Step::chunk(chunk(labels("a"), 2, 3, true))]]),
+        1,
+    );
+    let outer = node(input.clone(), 1);
+    let context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
+    let chunks = output(&outer, 0, &context)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].0.time.first_position(), Some(2));
+    assert_eq!(chunks[0].0.time.len(), 3);
+    assert!(chunks[0].1);
+    assert_eq!(execution(&input).read, InputRead::Chunks);
+}
+
 /// The child is asked for its chunks when the consumer reads chunks, and for its frames when not.
 ///
 /// The two readings describe one publication, so nothing outside this node can tell them apart - but
@@ -7807,4 +7827,77 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     drop(receiver);
     drop(inner);
     assert_eq!(0, pool.reserved(), "the finished read holds nothing");
+}
+
+#[test]
+fn borrowed_routing_labels_preserve_label_set_hash_and_order() {
+    let metrics = [
+        SeriesLabels::try_new(None, vec![]).unwrap(),
+        SeriesLabels::try_new(Some(Arc::from("")), vec![]).unwrap(),
+        SeriesLabels::try_new(
+            Some(Arc::from("m")),
+            vec![
+                Label {
+                    name: Arc::from("host"),
+                    value: Arc::from("a"),
+                },
+                Label {
+                    name: Arc::from("empty"),
+                    value: Arc::from(""),
+                },
+            ],
+        )
+        .unwrap(),
+        SeriesLabels::try_new(
+            None,
+            vec![Label {
+                name: Arc::from("host"),
+                value: Arc::from("a"),
+            }],
+        )
+        .unwrap(),
+        SeriesLabels::try_new(
+            Some(Arc::from("m")),
+            vec![Label {
+                name: Arc::from("host"),
+                value: Arc::from("a"),
+            }],
+        )
+        .unwrap(),
+    ];
+    for metric in &metrics {
+        for other in &metrics {
+            assert_eq!(
+                label_set(metric).cmp(&label_set(other)),
+                PrometheusLabels(metric.clone()).cmp(&PrometheusLabels(other.clone())),
+            );
+        }
+        for excluded in [vec![], vec![Arc::from("__name__")], vec![Arc::from("host")]] {
+            let mut owned = XxHash64::with_seed(ROUTING_SEED);
+            let mut borrowed = XxHash64::with_seed(ROUTING_SEED);
+            let mut labels = label_set(metric);
+            labels.retain(|(name, _)| !excluded.contains(name));
+            labels.hash(&mut owned);
+            hash_labels(metric, &excluded, &mut borrowed);
+            assert_eq!(owned.finish(), borrowed.finish());
+        }
+    }
+}
+
+#[test]
+fn primitive_repartition_charge_matches_arrow_for_slices_and_nulls() {
+    let floats = Float64Array::from_iter((0..25).map(|i| (i % 3 != 0).then_some(i as f64)));
+    let indices = UInt32Array::from_iter_values(0..25);
+    for (offset, len) in [(0, 25), (1, 7), (5, 9), (25, 0)] {
+        let floats = floats.slice(offset, len);
+        let indices = indices.slice(offset, len);
+        assert_eq!(
+            primitive_slice_bytes(&floats),
+            floats.to_data().get_slice_memory_size().unwrap(),
+        );
+        assert_eq!(
+            primitive_slice_bytes(&indices),
+            indices.to_data().get_slice_memory_size().unwrap(),
+        );
+    }
 }
