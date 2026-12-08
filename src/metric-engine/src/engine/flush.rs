@@ -37,9 +37,11 @@ impl MetricEngineInner {
         }
 
         let metadata_region_id = utils::to_metadata_region_id(region_id);
-        // Flushes the metadata region as well. Its catchup names no source, so a handover takes
-        // no tail of this node's WAL for it (see `mito_catchup_requests`), and a downgrade flushes
-        // it in full, as a downgrading region flushes a request without a reason.
+        // Flushes the metadata region as well, in full on a downgrade, as a downgrading region
+        // flushes a request without a reason. Its next leader's catchup would replay what is left
+        // (see `mito_catchup_requests`), but a full flush leaves that replay nothing to read and
+        // lets a candidate that opens from the SSTs load every logical region and none that the
+        // source dropped.
         // A downgrade retried after an earlier attempt flushed the metadata region and made only
         // it a Follower skips it, as a Follower is not flushable; a Follower that still holds rows
         // gets the flush, which fails.

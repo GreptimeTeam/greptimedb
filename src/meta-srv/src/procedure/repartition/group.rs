@@ -404,14 +404,21 @@ impl PersistentContext {
         }
     }
 
+    /// Locks the sources and the targets. A target allocated by this repartition is not a source,
+    /// and a region migration could otherwise rewrite its route state while the group stages it.
     pub fn lock_key(&self) -> Vec<StringKey> {
-        let mut lock_keys = Vec::with_capacity(2 + self.sources.len());
+        let mut lock_keys = Vec::with_capacity(2 + self.sources.len() + self.targets.len());
         lock_keys.extend([
             CatalogLock::Read(&self.catalog_name).into(),
             SchemaLock::read(&self.catalog_name, &self.schema_name).into(),
         ]);
-        for source in &self.sources {
-            lock_keys.push(RegionLock::Write(source.region_id()).into());
+        let region_ids = self
+            .sources
+            .iter()
+            .map(|source| source.region_id())
+            .chain(self.targets.iter().map(|target| target.region_id));
+        for region_id in region_ids {
+            lock_keys.push(RegionLock::Write(region_id).into());
         }
         lock_keys
     }
@@ -631,13 +638,48 @@ mod tests {
     use common_event_recorder::EventTypeFilter;
     use common_meta::key::TableMetadataManager;
     use common_meta::kv_backend::test_util::MockKvBackendBuilder;
-    use common_procedure::{EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState};
+    use common_meta::lock_key::RegionLock;
+    use common_procedure::{
+        EventContext, EventTrigger, LockKey, Procedure, ProcedureId, ProcedureState,
+    };
+    use store_api::storage::RegionId;
 
     use crate::error::Error;
     use crate::event::repartition::REPARTITION_GROUP_EVENT_TYPE;
     use crate::procedure::repartition::group::repartition_start::RepartitionStart;
     use crate::procedure::repartition::group::{PersistentContext, RepartitionGroupProcedure};
-    use crate::procedure::repartition::test_util::{TestingEnv, new_persistent_context};
+    use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
+    use crate::procedure::repartition::test_util::{
+        TestingEnv, new_persistent_context, range_expr,
+    };
+
+    #[test]
+    fn test_lock_key_covers_allocated_targets() {
+        let source = RegionId::new(1024, 1);
+        let allocated = RegionId::new(1024, 2);
+        let persistent_context = new_persistent_context(
+            1024,
+            vec![SourceRegionDescriptor::partitioned(
+                source,
+                range_expr("x", 0, 100),
+            )],
+            vec![
+                TargetRegionDescriptor {
+                    region_id: source,
+                    partition_expr: range_expr("x", 0, 50),
+                },
+                TargetRegionDescriptor {
+                    region_id: allocated,
+                    partition_expr: range_expr("x", 50, 100),
+                },
+            ],
+        );
+        let keys = LockKey::new(persistent_context.lock_key());
+        let locked: Vec<_> = keys.keys_to_lock().cloned().collect();
+        for region_id in [source, allocated] {
+            assert!(locked.contains(&RegionLock::Write(region_id).into()));
+        }
+    }
 
     #[tokio::test]
     async fn test_get_table_route_value_not_found_error() {
