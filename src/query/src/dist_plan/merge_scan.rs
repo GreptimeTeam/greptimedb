@@ -556,6 +556,14 @@ pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
 /// transport limit is 512 MiB (`common_grpc::channel_manager::DEFAULT_MAX_GRPC_SEND_MESSAGE_SIZE`).
 /// The build side is bounded by its on-disk size while the plan is built, which uncompressed IPC
 /// can expand beyond that limit, so the size of the payload is checked before it is shipped.
+///
+/// The bound is that default constant rather than the configured `[datanode] client` limit: this
+/// stage is planned here from a `SessionState`, the query context and the [`RegionQueryHandler`],
+/// none of which carries the datanode client options, and the frontend builds its datanode
+/// channels from `NodeClients::default()`. A deployment that raises the configured limit therefore
+/// keeps this planning bound; one that lowers it fails at the transport instead.
+///
+/// [`RegionQueryHandler`]: crate::region_query::RegionQueryHandler
 pub(crate) const MAX_BROADCAST_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 /// Rejects an encoded remote plan that no region request can carry.
@@ -578,8 +586,12 @@ pub(crate) struct MergeScanBroadcast {
     materialize: Arc<MaterializeExec>,
     /// The same stage as a plan node, so it can be exposed through `children()`.
     materialize_plan: Arc<dyn ExecutionPlan>,
-    /// The encoded remote join with the data slot bound, shared by every region request.
-    prepared: Arc<OnceCell<Bytes>>,
+    /// The terminal outcome of encoding the remote join with the data slot bound, shared by
+    /// every region request.
+    ///
+    /// The `Err` is cached too, so a payload no region request can carry fails once for the
+    /// whole stage instead of being re-encoded by every partition that waits on the cell.
+    prepared: Arc<OnceCell<std::result::Result<Bytes, Arc<DataFusionError>>>>,
 }
 
 impl MergeScanBroadcast {
@@ -587,7 +599,10 @@ impl MergeScanBroadcast {
         Self::with_prepared(materialize, Arc::new(OnceCell::new()))
     }
 
-    fn with_prepared(materialize: Arc<MaterializeExec>, prepared: Arc<OnceCell<Bytes>>) -> Self {
+    fn with_prepared(
+        materialize: Arc<MaterializeExec>,
+        prepared: Arc<OnceCell<std::result::Result<Bytes, Arc<DataFusionError>>>>,
+    ) -> Self {
         let materialize_plan: Arc<dyn ExecutionPlan> = materialize.clone();
         Self {
             materialize,
@@ -847,20 +862,32 @@ impl MergeScanExec {
             // before any region-read permit is taken: a rejected build side must not hold
             // the query's read slots or send a probe request. Binding replaces the data
             // slot payload only, so the plan shape stays the one that was analyzed.
+            //
+            // Probe-region pruning can leave the stage without a region. The template is an
+            // inner join over the probe fragment, so an empty probe side joins no row whatever
+            // the build side holds: evaluating and encoding it would be work no region can use,
+            // and could surface an error the empty result never raises. The stage keeps its
+            // single empty partition (see `output_partition_count`), so ending here is the
+            // empty result, not a truncated one.
             let (plan, prepared_plan) = match &broadcast {
+                Some(_) if regions.is_empty() => return,
                 Some(broadcast) => {
                     let batches = broadcast.materialize.materialize(context.clone()).await?;
                     let bound_plan = MaterializedInput::bind_batches(plan, batches)?;
                     let encode_input = bound_plan.clone();
                     let prepared = broadcast
                         .prepared
-                        .get_or_try_init(move || async move {
-                            let payload = Self::encode_plan(&encode_input)?;
-                            ensure_broadcast_payload_fits(payload.len())?;
-                            Ok::<Bytes, DataFusionError>(payload)
+                        .get_or_init(move || async move {
+                            Self::encode_plan(&encode_input)
+                                .and_then(|payload| {
+                                    ensure_broadcast_payload_fits(payload.len())?;
+                                    Ok(payload)
+                                })
+                                .map_err(Arc::new)
                         })
                         .await
-                        .cloned()?;
+                        .clone()
+                        .map_err(|error| DataFusionError::from(&error))?;
                     (bound_plan, Some(prepared))
                 }
                 None => (plan, None),
@@ -2034,6 +2061,165 @@ mod tests {
                 .windows(2)
                 .all(|pair| std::ptr::eq::<[u8]>(pair[0].as_ref(), pair[1].as_ref())),
             "both partitions ship the same encoded payload"
+        );
+    }
+
+    /// Probe-region pruning can leave the stage without a region. The template is an inner join
+    /// over the probe fragment, so an empty probe side joins nothing whatever the build side
+    /// holds: the stage ends without evaluating the build side, encoding the join or dispatching
+    /// a region request, and still exposes its single empty output partition.
+    #[tokio::test]
+    async fn merge_scan_broadcast_skips_an_empty_region_set() {
+        let slot_schema = int64_schema(&["a", "b"]);
+        let slot = MaterializedInput::new(
+            Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
+            Vec::new(),
+        );
+        let remote_plan = slot.into_logical_plan();
+        let build_batch = record_batch(
+            slot_schema.clone(),
+            vec![
+                Arc::new(Int64Vector::from_slice([1, 2])) as _,
+                Arc::new(Int64Vector::from_slice([3, 4])) as _,
+            ],
+        );
+        let (build, executions) = CountingBuild::new(
+            vec![build_batch.into_df_record_batch()],
+            slot_schema.arrow_schema().clone(),
+        );
+        let materialize = Arc::new(MaterializeExec::new(build));
+        let handler = Arc::new(TestRegionQueryHandler::new(vec![]));
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            // No probe region survived pruning.
+            Vec::new(),
+            remote_plan,
+            slot_schema.arrow_schema().as_ref(),
+            handler.clone(),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(materialize));
+
+        assert_eq!(
+            1,
+            exec.properties().output_partitioning().partition_count(),
+            "the empty stage keeps one output partition"
+        );
+
+        let batches = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(batches.is_empty(), "an empty probe side yields no batch");
+        assert_eq!(
+            0,
+            executions.load(Ordering::SeqCst),
+            "the build side must not be evaluated for an empty probe side"
+        );
+        assert!(
+            handler.requests.lock().unwrap().is_empty(),
+            "the empty stage must not dispatch a region request"
+        );
+        assert!(
+            exec.broadcast.as_ref().unwrap().prepared.get().is_none(),
+            "the empty stage must not encode the remote join"
+        );
+    }
+
+    /// The shared payload cell caches the terminal outcome of encoding, the failure included: a
+    /// remote join no region request can carry fails once for the whole stage instead of being
+    /// re-encoded by every partition that waits on the cell.
+    #[tokio::test]
+    async fn merge_scan_broadcast_caches_the_failed_payload() {
+        let host_schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "host",
+            ConcreteDataType::string_datatype(),
+            true,
+        )]));
+        let slot = MaterializedInput::new(
+            Arc::new(DFSchema::try_from(host_schema.arrow_schema().as_ref().clone()).unwrap()),
+            Vec::new(),
+        );
+        // The pinned Substrait producer rejects `SIMILAR TO`, so encoding this join fails.
+        let remote_plan = LogicalPlanBuilder::from(slot.into_logical_plan())
+            .filter(datafusion_expr::Expr::SimilarTo(datafusion_expr::Like {
+                negated: false,
+                expr: Box::new(col("host")),
+                pattern: Box::new(lit("p%")),
+                escape_char: None,
+                case_insensitive: false,
+            }))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            !encodes_remote_plan(&remote_plan),
+            "the fixture must be a remote join the producer rejects"
+        );
+
+        let build_batch = record_batch(
+            host_schema.clone(),
+            vec![Arc::new(StringVector::from_slice(&["a"])) as _],
+        );
+        let (build, _executions) = CountingBuild::new(
+            vec![build_batch.into_df_record_batch()],
+            host_schema.arrow_schema().clone(),
+        );
+        let materialize = Arc::new(MaterializeExec::new(build));
+        let handler = Arc::new(TestRegionQueryHandler::new(vec![]));
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            remote_plan,
+            host_schema.arrow_schema().as_ref(),
+            handler.clone(),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(materialize));
+        let prepared = exec.broadcast.as_ref().unwrap().prepared.clone();
+
+        let context = Arc::new(TaskContext::default());
+        let first = exec
+            .execute(0, context.clone())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await;
+        assert!(first.is_err(), "an unencodable remote join fails the stage");
+        let Some(Err(first_error)) = prepared.get().cloned() else {
+            panic!("the terminal encoding outcome is cached, the failure included");
+        };
+
+        let second = exec
+            .execute(1, context)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await;
+        assert!(
+            second.is_err(),
+            "the second partition observes the same failure"
+        );
+        let Some(Err(second_error)) = prepared.get().cloned() else {
+            panic!("the terminal encoding outcome stays cached");
+        };
+        assert!(
+            Arc::ptr_eq(&first_error, &second_error),
+            "the second partition reuses the cached failure instead of encoding again"
+        );
+        assert!(
+            handler.requests.lock().unwrap().is_empty(),
+            "a rejected payload must not reach a region"
         );
     }
 
