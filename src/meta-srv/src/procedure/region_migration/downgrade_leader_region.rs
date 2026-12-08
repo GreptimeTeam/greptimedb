@@ -1370,7 +1370,7 @@ mod tests {
     /// Without a lease deadline, a leader that refused once is given up on after
     /// `optimistic_retry` attempts of any kind, an ordinary failure in between does not forget
     /// the refusal, and an attempt that then cannot reach the leader is refused. Before any
-    /// refusal, an attempt that observes no reply still takes the slow path.
+    /// refusal, an attempt that ends in one of `unreachable_errors` still takes the slow path.
     #[tokio::test(start_paused = true)]
     async fn test_downgrade_region_with_retry_without_lease_deadline() {
         let state = DowngradeLeaderRegion::default();

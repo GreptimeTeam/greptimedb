@@ -628,8 +628,9 @@ mod tests {
     async fn test_downgrade_reports_unconfirmed_write_fence_only_if_fencing_change_fails() {
         let timeout = Some(Duration::from_secs(1));
         // Each case: the flush timeout, whether the region is writable, how the changes to
-        // DowngradingLeader and to Follower end, whether the flush fails, and the flag the
-        // downgrade reports. Without a flush timeout, the change to Follower fences the writes.
+        // DowngradingLeader and to Follower end, whether the flush fails, the injected failure the
+        // reply ends in (None for a region that is not found), and the flag the downgrade reports.
+        // Without a flush timeout, the change to Follower fences the writes.
         let cases = [
             (
                 timeout,
@@ -637,6 +638,7 @@ mod tests {
                 RoleChange::InvalidTransition,
                 RoleChange::Success,
                 false,
+                Some("mock invalid transition"),
                 true,
             ),
             (
@@ -645,6 +647,7 @@ mod tests {
                 RoleChange::Error,
                 RoleChange::Success,
                 false,
+                Some("mock role change failed"),
                 true,
             ),
             (
@@ -653,6 +656,7 @@ mod tests {
                 RoleChange::NotFound,
                 RoleChange::Success,
                 false,
+                None,
                 false,
             ),
             (
@@ -661,6 +665,7 @@ mod tests {
                 RoleChange::Success,
                 RoleChange::Success,
                 true,
+                Some("mock flush failed"),
                 false,
             ),
             (
@@ -669,6 +674,7 @@ mod tests {
                 RoleChange::Success,
                 RoleChange::Error,
                 false,
+                Some("mock role change failed"),
                 false,
             ),
             (
@@ -677,6 +683,7 @@ mod tests {
                 RoleChange::Success,
                 RoleChange::InvalidTransition,
                 false,
+                Some("mock invalid transition"),
                 false,
             ),
             (
@@ -685,6 +692,7 @@ mod tests {
                 RoleChange::Error,
                 RoleChange::InvalidTransition,
                 false,
+                Some("mock invalid transition"),
                 false,
             ),
             (
@@ -693,6 +701,7 @@ mod tests {
                 RoleChange::Success,
                 RoleChange::InvalidTransition,
                 false,
+                Some("mock invalid transition"),
                 true,
             ),
             (
@@ -701,10 +710,13 @@ mod tests {
                 RoleChange::Success,
                 RoleChange::InvalidTransition,
                 false,
+                Some("mock invalid transition"),
                 false,
             ),
         ];
-        for (flush_timeout, writable, downgrading, follower, flush_fails, expected) in cases {
+        for (flush_timeout, writable, downgrading, follower, flush_fails, failure, expected) in
+            cases
+        {
             let mock_region_server = mock_region_server();
             let region_id = RegionId::new(1024, 1);
             let (mock_engine, _) =
@@ -745,9 +757,12 @@ mod tests {
                 .await;
             let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
             // Every case ends in the failure its mock injects, not in the handler's timeout.
-            match &reply.error {
-                Some(error) => assert!(error.message.contains("mock"), "{reply:?}"),
-                None => assert!(!reply.exists, "{reply:?}"),
+            match failure {
+                Some(failure) => {
+                    let error = reply.error.as_ref().unwrap();
+                    assert!(error.message.contains(failure), "{reply:?}");
+                }
+                None => assert!(!reply.exists && reply.error.is_none(), "{reply:?}"),
             }
             assert_eq!(
                 expected, reply.write_fence_unconfirmed,
