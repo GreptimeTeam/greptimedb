@@ -50,7 +50,16 @@ pub(crate) fn series_bytes(series: &Series) -> usize {
             segments.saturating_mul(std::mem::size_of::<Samples>() + std::mem::size_of::<usize>()),
         )
         .saturating_add(fields_bytes(&series.fields))
-        .saturating_add(series.metric.logical_owned_bytes())
+        .saturating_add(series.metric.name().map_or(0, str::len))
+        .saturating_add(std::mem::size_of_val(series.metric.tags()))
+        .saturating_add(
+            series
+                .metric
+                .tags()
+                .iter()
+                .map(|tag| tag.name.len() + tag.value.len())
+                .sum::<usize>(),
+        )
 }
 
 pub(crate) fn fields_bytes(fields: &SeriesFields) -> usize {
