@@ -28,6 +28,10 @@ insert/delete routing.
   compatibility updates.
 - Insert/delete conversion changes must cover both request formats, partition
   routing, and schema-on-write behavior.
+- Disabled-DDL writes to existing logical metric tables must verify column
+  membership against the logical table's schema after schema accommodation,
+  because `MetricEngine::verify_rows` validates tags only against the shared
+  physical table's columns.
 - Flow creation changes must stay aligned with `src/flow/AGENTS.md` and
   `common-meta` flow metadata.
 

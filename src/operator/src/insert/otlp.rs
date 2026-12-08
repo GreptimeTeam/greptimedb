@@ -132,20 +132,17 @@ impl Inserter {
             })?;
             let input_columns = rows.schema.len();
             let source_timestamp = timestamp_column(&rows.schema);
-            let request = &mut RowInsertRequest {
-                table_name: source.table_name.clone(),
-                rows: Some(Rows {
-                    schema: std::mem::take(&mut rows.schema),
-                    rows: Vec::new(),
-                }),
+            let mut planning_rows = Rows {
+                schema: std::mem::take(&mut rows.schema),
+                rows: Vec::new(),
             };
             let auto_create = disabled.is_none()
                 || Self::is_auto_create_exempt_private_table(
                     &ctx.current_schema(),
-                    &request.table_name,
+                    &source.table_name,
                 );
-            let target = tables[&request.table_name].as_ref();
-            let backing = physical_tables.get(&request.table_name);
+            let target = tables[&source.table_name].as_ref();
+            let backing = physical_tables.get(&source.table_name);
             let physical = backing.and_then(|name| tables[name].as_ref());
             if let Some(physical) = physical {
                 ensure!(
@@ -176,9 +173,7 @@ impl Inserter {
                     // The physical table will be auto-created in the configured
                     // unit, so validate its rows in that unit as well.
                     .unwrap_or(self.auto_create_physical_table_timestamp_unit);
-                if let Some(rows) = &mut request.rows {
-                    convert_rows_time_unit(rows, unit)?;
-                }
+                convert_rows_time_unit(&mut planning_rows, unit)?;
             }
             let mut columns = if let Some(table) = target {
                 ensure!(
@@ -192,20 +187,21 @@ impl Inserter {
                         reason: "direct writes to a physical metric table are forbidden",
                     }
                 );
-                let request_rows = request.rows.as_mut().context(InvalidInsertRequestSnafu {
-                    reason: "missing metric rows",
-                })?;
                 // Ordinary OTLP insertion does not rename columns.
                 accommodate_existing_table_schema(
-                    &mut request_rows.schema,
+                    &mut planning_rows.schema,
                     table,
                     metric_engine,
                     true,
                 )?;
                 let mut columns = table_columns(table);
                 if auto_create
-                    && let Some(alter) =
-                        self.get_alter_table_expr_on_demand(&request_rows.schema, table, ctx, true)?
+                    && let Some(alter) = self.get_alter_table_expr_on_demand(
+                        &planning_rows.schema,
+                        table,
+                        ctx,
+                        true,
+                    )?
                     && let Some(Kind::AddColumns(add)) = alter.kind
                 {
                     for column in add.add_columns {
@@ -224,7 +220,7 @@ impl Inserter {
                     InvalidInsertRequestSnafu {
                         reason: format!(
                             "missing table `{}` and {}",
-                            request.table_name,
+                            source.table_name,
                             disabled.unwrap_or_default()
                         ),
                     }
@@ -234,8 +230,13 @@ impl Inserter {
                 } else {
                     AutoCreateTableType::Physical
                 };
-                let create =
-                    self.get_create_table_expr_on_demand(request, &create_type, ctx, None)?;
+                let create = self.get_create_table_expr_on_demand(
+                    &source.table_name,
+                    &planning_rows.schema,
+                    &create_type,
+                    ctx,
+                    None,
+                )?;
                 if metric_engine {
                     ensure!(
                         create
@@ -255,9 +256,6 @@ impl Inserter {
                     .map(column_definition)
                     .collect::<Result<Vec<_>>>()?
             };
-            let rows = request.rows.as_mut().context(InvalidInsertRequestSnafu {
-                reason: "missing metric rows",
-            })?;
             if let Some(backing) = backing {
                 // Logical tag nullability follows the shared physical schema.
                 for (column, semantic) in &mut columns {
@@ -265,25 +263,24 @@ impl Inserter {
                         column.set_nullable();
                     }
                 }
-                validate_physical_columns(rows, &physical_columns[backing.as_str()], auto_create)?;
+                validate_physical_columns(
+                    &planning_rows,
+                    &physical_columns[backing.as_str()],
+                    auto_create,
+                )?;
             }
             // Only defaults need values in the planning template.
-            rows.rows.push(Row::default());
+            planning_rows.rows.push(Row::default());
             if let Some(table) = target {
-                if !fillers.contains_key(&request.table_name) {
+                if !fillers.contains_key(&source.table_name) {
                     fillers.insert(
-                        request.table_name.clone(),
+                        source.table_name.clone(),
                         ImpureDefaultFiller::new(table.table_info())?,
                     );
                 }
-                fillers[&request.table_name].fill_rows(rows);
+                fillers[&source.table_name].fill_rows(&mut planning_rows);
             }
-            RowValidationPlan::new(
-                input_columns,
-                source_timestamp,
-                std::mem::take(rows),
-                &columns,
-            )
+            RowValidationPlan::new(input_columns, source_timestamp, planning_rows, &columns)
         };
         let mut rejections = Vec::with_capacity(batches.len());
         for request in batches {
