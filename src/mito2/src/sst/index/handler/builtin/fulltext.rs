@@ -63,9 +63,7 @@ impl FulltextPlan {
         let mut targets = Vec::new();
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
-            for (target, options) in
-                FulltextIndexer::targets(column, &context.build_type).map_err(BoxedError::new)?
-            {
+            for (target, options) in FulltextIndexer::targets(column).map_err(BoxedError::new)? {
                 entries.push(PlanEntry {
                     column_id: target_column_id(&target),
                     kind: IndexKind::Fulltext,

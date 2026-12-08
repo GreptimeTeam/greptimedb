@@ -361,6 +361,16 @@ impl FulltextIndexApplier {
         };
 
         let config = Config::from_blob_metadata(dir.metadata()).context(ApplyFulltextIndexSnafu)?;
+        // JSON path fulltext settings can change after the SST is written. Check the rebuilt
+        // Tantivy index's analyzer and case sensitivity against the query before pruning rows.
+        if matches!(target, IndexTarget::JsonPath(_))
+            && !self.expected_options.get(target).is_some_and(|options| {
+                options.backend == FulltextBackend::Tantivy
+                    && super::fulltext_config(options) == config
+            })
+        {
+            return Ok(None);
+        }
         let path = dir.path();
 
         let searcher =

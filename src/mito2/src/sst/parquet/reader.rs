@@ -2511,6 +2511,26 @@ impl ParquetReader {
         })
     }
 
+    /// Physical type of a materialized JSON leaf in this SST, before query projection.
+    pub(crate) fn json_path_type(
+        &self,
+        col_id: ColumnId,
+        path: &[String],
+    ) -> Option<&arrow_schema::DataType> {
+        let column = self.metadata().column_by_id(col_id)?;
+        if !column.column_schema.data_type.is_json2() {
+            return None;
+        }
+        let schema = self.context.reader_builder().arrow_metadata.schema();
+        let root = schema.field_with_name(&column.column_schema.name).ok()?;
+        path.iter().try_fold(root.data_type(), |ty, segment| {
+            let arrow_schema::DataType::Struct(fields) = ty else {
+                return None;
+            };
+            fields.find(segment).map(|(_, field)| field.data_type())
+        })
+    }
+
     /// Returns the metadata of the SST.
     pub fn metadata(&self) -> &RegionMetadataRef {
         self.context.read_format().metadata()

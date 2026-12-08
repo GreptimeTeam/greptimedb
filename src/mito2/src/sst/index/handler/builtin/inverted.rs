@@ -136,14 +136,6 @@ impl PlannedIndex for InvertedPlan {
 }
 
 fn json_inverted_targets(context: &PlanContext<'_>) -> Vec<IndexTarget> {
-    // FIXME: Rebuilds replace the whole Puffin file and can drop existing JSON path indexes.
-    if !matches!(
-        context.build_type,
-        IndexBuildType::Flush | IndexBuildType::Compact
-    ) {
-        return Vec::new();
-    }
-
     let mut targets = Vec::new();
     for column in &context.metadata.column_metadatas {
         if !column.column_schema.data_type.is_json2() {

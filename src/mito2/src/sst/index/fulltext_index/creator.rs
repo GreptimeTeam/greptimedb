@@ -23,12 +23,11 @@ use datatypes::arrow::array::{Array, LargeStringArray, StringArray};
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::Json2ExtensionType;
-use datatypes::schema::{FulltextAnalyzer, FulltextBackend};
+use datatypes::schema::FulltextBackend;
 use datatypes::vectors::VectorRef;
 use index::fulltext_index::create::{
     BloomFilterFulltextIndexCreator, FulltextIndexCreator, TantivyFulltextIndexCreator,
 };
-use index::fulltext_index::{Analyzer, Config};
 use index::target::IndexTarget;
 use puffin::blob_metadata::CompressionCodec;
 use puffin::puffin_manager::PutOptions;
@@ -42,6 +41,9 @@ use crate::error::{
     OperateAbortedIndexSnafu, Result,
 };
 use crate::read::Batch;
+#[cfg(test)]
+use crate::sst::index::IndexBuildType;
+use crate::sst::index::TYPE_FULLTEXT_INDEX;
 use crate::sst::index::column::extract_json_type_hint_values;
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::intermediate::{
@@ -49,7 +51,6 @@ use crate::sst::index::intermediate::{
 };
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::{ByteCount, RowCount, Statistics};
-use crate::sst::index::{IndexBuildType, TYPE_FULLTEXT_INDEX};
 
 /// Resolved column identity, name, target and options retained by a build plan.
 pub(crate) type FulltextTarget = (
@@ -79,11 +80,11 @@ impl FulltextIndexer {
         metadata: &RegionMetadataRef,
         compress: bool,
         mem_limit: usize,
-        build_type: IndexBuildType,
+        _build_type: IndexBuildType,
     ) -> Result<Option<Self>> {
         let mut targets = Vec::new();
         for column in &metadata.column_metadatas {
-            for (target, options) in Self::targets(column, &build_type)? {
+            for (target, options) in Self::targets(column)? {
                 targets.push((
                     column.column_id,
                     column.column_schema.name.clone(),
@@ -122,13 +123,7 @@ impl FulltextIndexer {
             // in the same column use separate intermediate directories.
             let intm_path = intermediate_manager.fulltext_path(region_id, sst_file_id, column_id);
 
-            let config = Config {
-                analyzer: match options.analyzer {
-                    FulltextAnalyzer::English => Analyzer::English,
-                    FulltextAnalyzer::Chinese => Analyzer::Chinese,
-                },
-                case_sensitive: options.case_sensitive,
-            };
+            let config = super::fulltext_config(&options);
 
             let inner = match options.backend {
                 FulltextBackend::Tantivy => {
@@ -174,7 +169,6 @@ impl FulltextIndexer {
     /// Resolves all targets of one column without creating index state.
     pub(crate) fn targets(
         column: &store_api::metadata::ColumnMetadata,
-        build_type: &IndexBuildType,
     ) -> Result<Vec<(IndexTarget, datatypes::schema::FulltextOptions)>> {
         // Tag columns don't support fulltext index now.
         // If we need to support fulltext index for tag columns, we also need to parse
@@ -198,11 +192,7 @@ impl FulltextIndexer {
         if let Some(options) = options.filter(|options| options.enable) {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
-        // Only flush and compaction builds collect JSON targets; manual and schema-change
-        // rebuilds skip them because existing SSTs may not materialize the current hints.
-        // FIXME: Rebuilds replace the whole Puffin file and can drop existing JSON path indexes.
-        if matches!(build_type, IndexBuildType::Flush | IndexBuildType::Compact)
-            && column.column_schema.data_type.is_json2()
+        if column.column_schema.data_type.is_json2()
             && let Some(extension) = column
                 .column_schema
                 .extension_type::<Json2ExtensionType>()

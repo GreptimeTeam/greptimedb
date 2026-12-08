@@ -36,11 +36,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use arrow_schema::DataType as ArrowDataType;
 use bytes::Bytes;
 use common_error::ext::BoxedError;
 use common_telemetry::{debug, error, info, warn};
 use datatypes::arrow::record_batch::RecordBatch;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 use mito_codec::row_converter::DensePrimaryKeyCodec;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -93,6 +94,7 @@ use crate::sst::index::intermediate::IntermediateManager;
 #[cfg(feature = "testing")]
 use crate::sst::index::inverted_index::creator::InvertedIndexer;
 use crate::sst::parquet::SstInfo;
+use crate::sst::parquet::reader::ParquetReader;
 use crate::worker::WorkerListener;
 
 pub(crate) const TYPE_EXTENSION_INDEX: &str = "extension";
@@ -376,6 +378,35 @@ impl Indexer {
         if metadata.primary_key.iter().all(|id| requested.contains(id)) {
             self.dense_pk_decoder = Some(DensePrimaryKeyCodec::new(metadata));
         }
+    }
+
+    /// A replacement Puffin can only be published if its JSON targets are buildable
+    /// from this SST. Resolve the column by ID first to handle a dropped and re-added name.
+    fn unsupported_json_index(
+        &self,
+        reader: &ParquetReader,
+    ) -> Option<(kind::IndexKind, JsonPathTarget)> {
+        for active in self.creators.iter().filter(|active| active.is_builtin()) {
+            for target in active.creator.indexed_targets() {
+                let IndexTarget::JsonPath(path) = target else {
+                    continue;
+                };
+                let leaf = reader.json_path_type(path.column_id(), path.path());
+                for &kind in &active.kinds {
+                    let supported = leaf.is_some_and(|ty| match kind {
+                        kind::IndexKind::Fulltext => ty.is_string(),
+                        kind::IndexKind::Inverted | kind::IndexKind::Bloom => {
+                            ty.is_string() || ty.is_numeric() || *ty == ArrowDataType::Boolean
+                        }
+                        kind::IndexKind::Extension(_) => false,
+                    });
+                    if !supported {
+                        return Some((kind, path));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn prepare_primary_key(&self, batch: &mut Batch) -> Result<()> {
@@ -1062,13 +1093,7 @@ impl IndexBuildTask {
             region_id: self.region_id,
         })?;
         // Manual requests skip current indexes; schema changes must run their maintenance plans.
-        if self.reason == IndexBuildType::Manual
-            && current_file_meta.is_index_consistent_with_region(
-                &self.target_region_metadata.column_metadatas,
-                &self.index_options,
-            )
-            && plan.is_current(&current_file_meta, &context)
-        {
+        if self.reason == IndexBuildType::Manual && plan.is_current(&current_file_meta, &context) {
             return Ok(ControlFlow::Break(
                 self.abort_and_notify(region_file_id, "Index is already up to date")
                     .await,
@@ -1124,18 +1149,27 @@ impl IndexBuildTask {
             return Ok(ControlFlow::Break(self.aborted("No index to build")));
         }
 
-        let parquet_reader = if indexer.requires_row_scan() {
-            match reader_builder.build().await {
-                Ok(reader) => reader,
+        if indexer.requires_row_scan() {
+            let mut reader = match reader_builder.build().await {
+                Ok(Some(reader)) => reader,
+                Ok(None) => {
+                    indexer.abort().await;
+                    return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+                }
                 Err(err) => {
                     indexer.abort().await;
                     return Err(err);
                 }
+            };
+            if let Some((kind, path)) = indexer.unsupported_json_index(&reader) {
+                indexer.abort().await;
+                return Ok(ControlFlow::Break(self.aborted(&format!(
+                    "SST does not support {} on column {} at JSON path {:?}",
+                    kind.as_str(),
+                    path.column_id(),
+                    path.path()
+                ))));
             }
-        } else {
-            None
-        };
-        if let Some(mut reader) = parquet_reader {
             while indexer.requires_row_scan() {
                 match reader.next_record_batch().await {
                     Ok(Some(batch)) => {
