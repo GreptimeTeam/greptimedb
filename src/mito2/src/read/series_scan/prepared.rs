@@ -356,7 +356,9 @@ impl ColumnarPreparedSource {
         };
         let mut retained_rows = 0_usize;
         let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
-        let prepare_reader = |reader: &dyn FormatReader| -> Result<_> {
+        let prepare_reader = |reader: &dyn FormatReader,
+                              discovered_keys: Option<Arc<[ExactSeriesKey]>>|
+         -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
@@ -370,7 +372,8 @@ impl ColumnarPreparedSource {
                 })
                 .collect::<Result<Vec<_>>>()?;
             tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            let (request, accepted) = series_read_request(&schema, &conjuncts);
+            let (mut request, accepted) = series_read_request(&schema, &conjuncts);
+            request.discovered_keys = discovered_keys;
             let projection = request
                 .projection
                 .iter()
@@ -408,11 +411,35 @@ impl ColumnarPreparedSource {
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
         let mut prefetched = None;
+        let discovered_key_reservation = reservation.new_empty();
+        let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
+        let mut first_sample_reader = true;
         while let Some((reader, window)) = series.readers.pop_front() {
+            if window.is_none()
+                && std::mem::take(&mut first_sample_reader)
+                && !candidates.is_empty()
+            {
+                // Snapshot the selected keys when the index readers have finished. The
+                // snapshot shares key bytes with the candidates.
+                let bytes = candidates
+                    .len()
+                    .saturating_mul(2 * std::mem::size_of::<ExactSeriesKey>());
+                if discovered_key_reservation
+                    .try_grow(bytes.saturating_add(64))
+                    .is_ok()
+                {
+                    discovered_keys = Some(candidates.keys().cloned().collect());
+                }
+            }
             let ((tags, filters, mut batches, elapsed), mut head) = match prefetched.take() {
                 Some((prepared, task)) => (prepared?, task),
                 None => {
-                    let (tags, filters, stream, elapsed) = prepare_reader(reader.as_ref())?;
+                    let exclusions = discovered_keys
+                        .as_ref()
+                        .filter(|_| window.is_none())
+                        .cloned();
+                    let (tags, filters, stream, elapsed) =
+                        prepare_reader(reader.as_ref(), exclusions)?;
                     ((tags, filters, Some(stream), elapsed), None)
                 }
             };
@@ -420,7 +447,7 @@ impl ColumnarPreparedSource {
             if window.is_some()
                 && let Some((next, Some(_))) = series.readers.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref()) {
+                let (prepared, task) = match prepare_reader(next.as_ref(), None) {
                     Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
                         // The worker reads the next index's first batch while this index is
                         // consumed. It retains only one prefetched batch.
@@ -685,6 +712,8 @@ impl ColumnarPreparedSource {
         preparation_metrics
             .counts
             .insert("prepare_retained_rows", retained_rows as u64);
+        drop(discovered_keys);
+        drop(discovered_key_reservation);
         let mut candidates: Vec<_> = candidates.into_values().collect();
         candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());

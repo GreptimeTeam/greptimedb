@@ -363,11 +363,16 @@ impl FormatReader for NarthexSeriesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
+            let mut duplicates = 0;
             while let Some(samples) = stream.try_next().await? {
                 let key = samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))?;
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
+                if already_discovered(&key, request.discovered_keys.as_deref()) {
+                    duplicates += 1;
+                    continue;
+                }
                 if let Some(filter) = &mut key_filter
                     && !filter.matches(key.bytes()).context(DecodeSnafu)?
                 {
@@ -380,8 +385,21 @@ impl FormatReader for NarthexSeriesReader {
                 }
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
+            if duplicates != 0 {
+                crate::metrics::COLUMNAR_READ_COUNT
+                    .with_label_values(&["prepare_fallback_duplicate_keys"])
+                    .inc_by(duplicates);
+            }
         }))
     }
+}
+
+fn already_discovered(key: &ExactSeriesKey, selected: Option<&[ExactSeriesKey]>) -> bool {
+    selected.is_some_and(|selected| {
+        selected
+            .binary_search(key)
+            .is_ok_and(|index| selected[index].id() == key.id())
+    })
 }
 
 fn series_batch(
@@ -528,6 +546,23 @@ mod tests {
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
+
+    #[test]
+    fn fallback_excludes_only_previously_discovered_exact_keys() {
+        use crate::series_index::MetricSeriesId;
+
+        let key = |tsid, bytes: &'static [u8]| {
+            ExactSeriesKey::from_ipc_directory(
+                MetricSeriesId { table_id: 3, tsid },
+                bytes::Bytes::from_static(bytes),
+            )
+        };
+        let discovered = [key(7, b"a"), key(7, b"c"), key(9, b"d")];
+        assert!(already_discovered(&key(7, b"a"), Some(&discovered)));
+        assert!(!already_discovered(&key(7, b"b"), Some(&discovered)));
+        assert!(!already_discovered(&key(8, b"a"), Some(&discovered)));
+        assert!(!already_discovered(&key(7, b"a"), None));
+    }
 
     #[tokio::test]
     async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
