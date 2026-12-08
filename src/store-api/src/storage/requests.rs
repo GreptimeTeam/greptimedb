@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Display, Formatter};
 
 use common_recordbatch::OrderOption;
@@ -21,7 +21,7 @@ use datatypes::types::json_type::JsonNativeType;
 use itertools::Itertools;
 use strum::Display;
 
-use crate::storage::SequenceNumber;
+use crate::storage::{ColumnId, SequenceNumber};
 
 /// A hint on how to select rows from a time-series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
@@ -54,11 +54,100 @@ pub enum StatAggrKind {
     Max,
 }
 
+/// Column-level statistics requested by [`MetadataAggrHint`].
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnStatFlags {
+    /// Exact count of NULL values in the column.
+    pub null_count: bool,
+    /// Exact minimum non-null value of the column.
+    pub min: bool,
+    /// Exact maximum non-null value of the column.
+    pub max: bool,
+}
+
+impl ColumnStatFlags {
+    /// Requests the minimum value.
+    pub const fn min() -> Self {
+        Self {
+            null_count: false,
+            min: true,
+            max: false,
+        }
+    }
+
+    /// Requests the maximum value.
+    pub const fn max() -> Self {
+        Self {
+            null_count: false,
+            min: false,
+            max: true,
+        }
+    }
+
+    /// Merges two flag sets.
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            null_count: self.null_count || other.null_count,
+            min: self.min || other.min,
+            max: self.max || other.max,
+        }
+    }
+
+    /// Returns whether any column statistic is requested.
+    pub const fn any(self) -> bool {
+        self.null_count || self.min || self.max
+    }
+}
+
+/// Requests bounded metadata-statistics preparation for an aggregate directly
+/// over a region scan. This is an optimization hint; unsupported scans retain
+/// normal execution.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct MetadataAggrHint {
+    /// Whether the aggregate requires an exact row count (e.g. `COUNT(*)`).
+    pub need_exact_rows: bool,
+    /// Requested statistics keyed by physical [`ColumnId`].
+    pub required_columns: BTreeMap<ColumnId, ColumnStatFlags>,
+}
+
+impl MetadataAggrHint {
+    /// Requests only an exact row count.
+    pub fn row_count() -> Self {
+        Self {
+            need_exact_rows: true,
+            required_columns: BTreeMap::new(),
+        }
+    }
+
+    /// Marks whether an exact row count is needed.
+    pub fn with_exact_rows(mut self, need_exact_rows: bool) -> Self {
+        self.need_exact_rows = need_exact_rows;
+        self
+    }
+
+    /// Adds `flags` for `column_id`.
+    pub fn with_column(mut self, column_id: ColumnId, flags: ColumnStatFlags) -> Self {
+        if flags.any() {
+            self.required_columns
+                .entry(column_id)
+                .and_modify(|existing| *existing = existing.union(flags))
+                .or_insert(flags);
+        }
+        self
+    }
+
+    /// Returns whether neither an exact row count nor any column statistic is
+    /// requested.
+    pub fn is_empty(&self) -> bool {
+        !self.need_exact_rows && self.required_columns.values().all(|flags| !flags.any())
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
-    /// Requests bounded asynchronous exact-count preparation for a scalar COUNT.
-    /// This is an optimization hint; unsupported scans retain normal execution.
-    pub metadata_aggr_hint: bool,
+    /// Requests bounded asynchronous statistics preparation for metadata
+    /// aggregation. Unsupported scans retain normal execution.
+    pub metadata_aggr_hint: Option<MetadataAggrHint>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,

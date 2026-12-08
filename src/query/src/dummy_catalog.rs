@@ -40,7 +40,9 @@ use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::RegionEngineRef;
-use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{
+    MetadataAggrHint, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+};
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
 use table::table::adapter::{dictionary_encode_string_columns, supports_pk_dictionary_encoding};
@@ -320,18 +322,25 @@ impl DummyTableProvider {
         self.scan_request.lock().unwrap().json_type_hint = hint;
     }
 
-    /// Whether this Mito-backed scan still needs a count hint. Optimizer passes
-    /// may revisit the same aggregate; an already hinted provider is left alone.
+    /// Whether this Mito-backed scan still needs a metadata-aggregation hint.
+    /// Optimizer passes may revisit the same aggregate; an already hinted
+    /// provider is left alone.
     pub(crate) fn needs_metadata_aggr_hint(&self) -> bool {
-        self.aggregates_from_mito() && !self.scan_request.lock().unwrap().metadata_aggr_hint
+        self.aggregates_from_mito()
+            && self
+                .scan_request
+                .lock()
+                .unwrap()
+                .metadata_aggr_hint
+                .is_none()
     }
 
-    /// Requests exact-count preparation from engines that scan through Mito.
-    /// The metric engine forwards the request to its data region, whose count
-    /// must absorb the added table-id filter before it is published.
-    pub(crate) fn with_metadata_aggr_hint(&self) {
-        if self.aggregates_from_mito() {
-            self.scan_request.lock().unwrap().metadata_aggr_hint = true;
+    /// Requests metadata-statistics preparation from engines that scan through
+    /// Mito. The metric engine forwards the request to its data region, whose
+    /// statistics must absorb the added table-id filter before publication.
+    pub(crate) fn with_metadata_aggr_hint(&self, hint: MetadataAggrHint) {
+        if self.aggregates_from_mito() && !hint.is_empty() {
+            self.scan_request.lock().unwrap().metadata_aggr_hint = Some(hint);
         }
     }
 

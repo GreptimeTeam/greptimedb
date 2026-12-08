@@ -600,7 +600,7 @@ mod tests {
                 .handle_query(
                     region_id,
                     ScanRequest {
-                        metadata_aggr_hint: true,
+                        metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
                         ..request
                     },
                 )
