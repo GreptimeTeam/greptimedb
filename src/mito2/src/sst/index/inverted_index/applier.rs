@@ -149,6 +149,8 @@ pub(crate) struct InvertedIndexApplier {
     dynamic_metrics: bool,
     /// Default apply plan built from all collected predicates.
     default_plan: SstApplyPlan,
+    /// Memory charged to the gauge by `default_plan`, released on drop.
+    memory_usage: i64,
 
     /// Expected predicate target types from the latest region metadata.
     expected_predicate_target_types: BTreeMap<IndexTarget, ConcreteDataType>,
@@ -218,6 +220,7 @@ impl InvertedIndexApplier {
             predicates,
             dynamic_metrics,
             default_plan,
+            memory_usage: bytes,
             expected_predicate_target_types,
         })
     }
@@ -519,11 +522,10 @@ impl InvertedIndexApplier {
 
 impl Drop for InvertedIndexApplier {
     fn drop(&mut self) {
-        let bytes = self.default_plan.index_applier.memory_usage() as i64;
         if self.dynamic_metrics {
-            DYNAMIC_INDEX_APPLY_MEMORY_USAGE.sub(bytes);
+            DYNAMIC_INDEX_APPLY_MEMORY_USAGE.sub(self.memory_usage);
         } else {
-            INDEX_APPLY_MEMORY_USAGE.sub(bytes);
+            INDEX_APPLY_MEMORY_USAGE.sub(self.memory_usage);
         }
     }
 }
