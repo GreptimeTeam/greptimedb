@@ -9168,9 +9168,13 @@ async fn check_nested_aggregate(grouped: bool) {
             },
         },
     };
-    let maximum = aggregate(rate_tree().root().clone(), AggregateKind::Max, &[JOB, HOST]);
+    let count = aggregate(
+        rate_tree().root().clone(),
+        AggregateKind::Count,
+        &[JOB, HOST],
+    );
     let outer_labels: &[&str] = if grouped { &[JOB] } else { &[] };
-    let tree = NativeTree::try_new(aggregate(maximum, AggregateKind::Sum, outer_labels)).unwrap();
+    let tree = NativeTree::try_new(aggregate(count, AggregateKind::Count, outer_labels)).unwrap();
     let (partial, final_tree) = FusedSeries::split_aggregate(&tree, TIME).unwrap().unwrap();
     let routing = if grouped {
         (
