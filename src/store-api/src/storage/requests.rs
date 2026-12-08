@@ -45,6 +45,15 @@ pub enum TimeSeriesDistribution {
     PerSeries,
 }
 
+/// Builtin aggregate families that can be answered or merged from region
+/// metadata statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatAggrKind {
+    Count,
+    Min,
+    Max,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
     /// Requests bounded asynchronous exact-count preparation for a scalar COUNT.

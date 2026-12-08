@@ -29,6 +29,7 @@ use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
+use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
@@ -324,6 +325,56 @@ pub struct PartitionRange {
     pub identifier: usize,
 }
 
+/// Proven extremum of one column across a metadata-answered source subset.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub enum ExactValueStat {
+    /// The extremum was not requested or could not be proven.
+    #[default]
+    Absent,
+    /// Every visible row in the subset is NULL (including an empty subset).
+    AllNull,
+    /// Exact non-null extremum across all visible rows in the subset.
+    Value(ScalarValue),
+}
+
+/// Proven statistics of one physical column across a metadata-answered subset.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct ExactColumnStats {
+    /// Exact number of NULL values when proven.
+    pub null_count: Option<usize>,
+    /// Exact minimum value when proven.
+    pub min_value: ExactValueStat,
+    /// Exact maximum value when proven.
+    pub max_value: ExactValueStat,
+}
+
+/// Proven statistics for a complete scan or the metadata-answered half of a
+/// [`StatisticsSplit`].
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct MetadataAggrStats {
+    /// Exact visible row count when the subset is row-set equivalent (1:1 with
+    /// post-deduplication rows). `None` when only idempotent extrema are proven.
+    pub exact_rows: Option<usize>,
+    /// Per-column statistics keyed by physical [`ColumnId`].
+    pub columns: HashMap<ColumnId, ExactColumnStats>,
+}
+
+impl MetadataAggrStats {
+    /// Creates statistics holding only an exact row count.
+    pub fn exact_rows(rows: usize) -> Self {
+        Self {
+            exact_rows: Some(rows),
+            columns: HashMap::new(),
+        }
+    }
+
+    /// Returns whether neither an exact row count nor any column statistic is
+    /// present.
+    pub fn is_empty(&self) -> bool {
+        self.exact_rows.is_none() && self.columns.is_empty()
+    }
+}
+
 /// Properties of the [RegionScanner].
 #[derive(Debug, Default)]
 pub struct ScannerProperties {
@@ -343,9 +394,9 @@ pub struct ScannerProperties {
     /// Whether total_rows is exact before applying query predicates.
     total_rows_is_exact: bool,
 
-    /// Exact rows after static query predicates, prepared against the scanner's
-    /// read view. Unknown unless an engine has proved all visibility conditions.
-    exact_num_rows: Option<usize>,
+    /// Proven statistics after static query predicates, prepared against the
+    /// scanner's read view. Absent unless an engine has proved visibility.
+    metadata_aggr_stats: Option<MetadataAggrStats>,
 
     /// Whether to yield an empty batch to distinguish partition ranges.
     pub distinguish_partition_range: bool,
@@ -384,18 +435,32 @@ impl ScannerProperties {
 
     /// Sets an exact count for the complete scan, including static predicates.
     pub fn with_exact_num_rows(mut self, rows: Option<usize>) -> Self {
-        self.exact_num_rows = rows;
+        self.metadata_aggr_stats = rows.map(MetadataAggrStats::exact_rows);
+        self
+    }
+
+    /// Sets prepared metadata-aggregation statistics for the complete scan.
+    pub fn with_metadata_aggr_stats(mut self, stats: Option<MetadataAggrStats>) -> Self {
+        self.metadata_aggr_stats = stats.filter(|stats| !stats.is_empty());
         self
     }
 
     /// Returns the prepared exact count after all static scan predicates.
     pub fn exact_num_rows(&self) -> Option<usize> {
-        self.exact_num_rows
+        self.metadata_aggr_stats
+            .as_ref()
+            .and_then(|stats| stats.exact_rows)
+    }
+
+    /// Returns the prepared metadata-aggregation statistics for the complete
+    /// scan, if any.
+    pub fn metadata_aggr_stats(&self) -> Option<&MetadataAggrStats> {
+        self.metadata_aggr_stats.as_ref()
     }
 
     /// Invalidates prepared statistics when the scan gains a dynamic predicate.
     pub fn clear_exact_num_rows(&mut self) {
-        self.exact_num_rows = None;
+        self.metadata_aggr_stats = None;
     }
 
     /// Creates a new [`ScannerProperties`] with the given partitioning.
@@ -405,7 +470,7 @@ impl ScannerProperties {
             append_mode,
             total_rows,
             total_rows_is_exact: false,
-            exact_num_rows: None,
+            metadata_aggr_stats: None,
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
@@ -417,10 +482,10 @@ impl ScannerProperties {
     /// Updates the properties with the given [PrepareRequest].
     pub fn prepare(&mut self, request: PrepareRequest) {
         if let Some(ranges) = request.ranges {
-            if (self.exact_num_rows.is_some() || self.total_rows_is_exact)
+            if (self.metadata_aggr_stats.is_some() || self.total_rows_is_exact)
                 && !same_partition_ranges(&self.partitions, &ranges)
             {
-                self.exact_num_rows = None;
+                self.metadata_aggr_stats = None;
                 self.total_rows_is_exact = false;
             }
             self.partitions = ranges;
@@ -697,17 +762,34 @@ pub trait PreparedSeriesSource: Send + Sync {
     ) -> Result<SendableRawSeriesStream, BoxedError>;
 }
 
-/// A scan split into sources counted from metadata and a residual scan.
+/// A scan split into sources answered from metadata and a residual scan.
 ///
-/// The two parts are source-disjoint: no row the residual scan yields is
-/// counted in `exact_rows`, so a scalar COUNT of the original scan is
-/// `exact_rows` plus the COUNT of the residual scan.
+/// The two parts are source-disjoint when row-set equivalence holds: no row
+/// the residual scan yields is included in `stats.exact_rows`, so scalar
+/// aggregates over the original scan can merge `stats` once with the partial
+/// aggregate of the residual scan.
 #[derive(Debug)]
 pub struct StatisticsSplit {
-    /// Query-visible rows of the sources answered from metadata.
-    pub exact_rows: usize,
+    /// Proven metadata statistics of the sources excluded from `residual`.
+    pub stats: MetadataAggrStats,
     /// All remaining sources, merged and deduplicated together.
     pub residual: RegionScannerRef,
+}
+
+impl StatisticsSplit {
+    /// Creates a split holding only an exact row count.
+    pub fn from_exact_rows(exact_rows: usize, residual: RegionScannerRef) -> Self {
+        Self {
+            stats: MetadataAggrStats::exact_rows(exact_rows),
+            residual,
+        }
+    }
+
+    /// Returns the proven exact row count of the metadata-answered sources, if
+    /// row-set equivalence holds.
+    pub fn exact_rows(&self) -> Option<usize> {
+        self.stats.exact_rows
+    }
 }
 
 /// A scanner that provides a way to scan the region concurrently.
@@ -717,10 +799,17 @@ pub struct StatisticsSplit {
 pub trait RegionScanner: Debug + DisplayAs + Send {
     fn name(&self) -> &str;
 
-    /// Takes the source split an engine prepared for a scalar COUNT of a scan
-    /// hinted with `metadata_aggr_hint`. On success the caller must replace
-    /// this scanner with the residual scan and add the exact rows once.
-    /// Partition assignments must use the residual scanner's ranges.
+    /// Borrows the metadata statistics of a prepared split without consuming
+    /// it, allowing an optimizer rule to validate all aggregate expressions
+    /// before committing to [`Self::take_statistics_split`].
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        None
+    }
+
+    /// Takes the source split an engine prepared for a scan hinted with
+    /// `metadata_aggr_hint`. On success the caller must replace this scanner
+    /// with the residual scan and merge `stats` once. Partition assignments
+    /// must use the residual scanner's ranges.
     fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
         None
     }
