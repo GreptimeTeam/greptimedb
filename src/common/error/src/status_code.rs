@@ -230,19 +230,24 @@ macro_rules! define_from_tonic_status {
                         .get(key)
                         .and_then(|v| String::from_utf8(v.as_bytes().to_vec()).ok())
                 }
-                let code = metadata_value(&e, $crate::GREPTIME_DB_HEADER_ERROR_CODE)
-                    .and_then(|s| {
-                        if let Ok(code) = s.parse::<u32>() {
-                            StatusCode::from_u32(code)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| match e.code() {
+                let metadata_code = |key: &str| {
+                    let code = e.metadata().get(key)?.to_str().ok()?.parse::<u32>().ok()?;
+                    StatusCode::from_u32(code)
+                };
+                let code = match metadata_code($crate::GREPTIME_DB_HEADER_ERROR_CODE) {
+                    Some(StatusCode::InvalidArguments)
+                        if metadata_code($crate::GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE)
+                            == Some(StatusCode::SchemaTypeMismatch) =>
+                    {
+                        StatusCode::SchemaTypeMismatch
+                    }
+                    Some(code) => code,
+                    None => match e.code() {
                         tonic::Code::Cancelled => StatusCode::Cancelled,
                         tonic::Code::DeadlineExceeded => StatusCode::DeadlineExceeded,
                         _ => StatusCode::Internal,
-                    });
+                    },
+                };
 
                 let msg = metadata_value(&e, $crate::GREPTIME_DB_HEADER_ERROR_MSG)
                     .unwrap_or_else(|| e.message().to_string());
@@ -269,20 +274,31 @@ macro_rules! define_into_tonic_status {
             fn from(err: $Error) -> Self {
                 use tonic::codegen::http::{HeaderMap, HeaderValue};
                 use tonic::metadata::MetadataMap;
+                use $crate::status_code::StatusCode;
                 use $crate::{
                     GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+                    GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
                 };
 
                 common_telemetry::error!(err; "Failed to handle request");
 
                 let mut headers = HeaderMap::<HeaderValue>::with_capacity(3);
 
-                // If either of the status_code or error msg cannot convert to valid HTTP header value
-                // (which is a very rare case), just ignore. Client will use Tonic status code and message.
                 let status_code = err.status_code();
+                // Older peers only decode the legacy field. Keep the invalid-argument
+                // classification there so an older forwarding node preserves the diagnostic.
+                let legacy_code = if status_code == StatusCode::SchemaTypeMismatch {
+                    headers.insert(
+                        GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
+                        HeaderValue::from(status_code as u32),
+                    );
+                    StatusCode::InvalidArguments
+                } else {
+                    status_code
+                };
                 headers.insert(
                     GREPTIME_DB_HEADER_ERROR_CODE,
-                    HeaderValue::from(status_code as u32),
+                    HeaderValue::from(legacy_code as u32),
                 );
                 headers.insert(
                     GREPTIME_DB_HEADER_ERROR_RETRY_HINT,

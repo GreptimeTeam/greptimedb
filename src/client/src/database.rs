@@ -1077,7 +1077,10 @@ mod tests {
     use api::v1::{AuthHeader, Basic};
     use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
-    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
+    use common_error::{
+        GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+        GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
+    };
     use common_query::OutputData;
     use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream};
     use datatypes::prelude::{ConcreteDataType, VectorRef};
@@ -1339,6 +1342,37 @@ mod tests {
 
         assert_eq!(actual.retry_hint(), RetryHint::NonRetryable);
         assert!(!actual.should_retry());
+    }
+
+    #[test]
+    fn test_schema_type_mismatch_status_metadata() {
+        let diagnostic = "Column 'val' type mismatch: expected Float64, got Utf8";
+        for (specific, expected) in [
+            (Some("1011"), StatusCode::SchemaTypeMismatch),
+            (Some("99999"), StatusCode::InvalidArguments),
+            (Some("1001"), StatusCode::InvalidArguments),
+            (Some("invalid"), StatusCode::InvalidArguments),
+            (None, StatusCode::InvalidArguments),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                GREPTIME_DB_HEADER_ERROR_CODE,
+                HeaderValue::from(StatusCode::InvalidArguments as u32),
+            );
+            if let Some(specific) = specific {
+                headers.insert(
+                    GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
+                    HeaderValue::from_static(specific),
+                );
+            }
+            let error = Error::from(Status::with_metadata(
+                Code::InvalidArgument,
+                diagnostic,
+                MetadataMap::from_headers(headers),
+            ));
+            assert_eq!(error.status_code(), expected);
+            assert_eq!(error.output_msg(), diagnostic);
+        }
     }
 
     #[test]

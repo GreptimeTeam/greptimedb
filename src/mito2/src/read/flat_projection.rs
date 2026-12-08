@@ -482,6 +482,9 @@ pub(crate) fn compute_input_arrow_schema(
 
 #[cfg(test)]
 mod tests {
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
+    use datatypes::arrow::array::{StringArray, TimestampMillisecondArray};
     use datatypes::schema::ColumnSchema;
     use datatypes::vectors::Helper;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
@@ -555,6 +558,49 @@ mod tests {
                 column_id: 1,
             });
         Arc::new(builder.build().unwrap())
+    }
+
+    #[test]
+    fn test_projection_reports_schema_type_mismatch() {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "value",
+                    ConcreteDataType::int32_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 1]).unwrap();
+        let batch = DfRecordBatch::try_from_iter([
+            (
+                "value",
+                Arc::new(StringArray::from(vec!["wrong type"])) as Arc<dyn Array>,
+            ),
+            ("ts", Arc::new(TimestampMillisecondArray::from(vec![1]))),
+        ])
+        .unwrap();
+
+        let error = mapper
+            .convert(&batch, &CacheStrategy::Disabled)
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::SchemaTypeMismatch);
+        assert_eq!(
+            error.output_msg(),
+            "Column 'value' type mismatch: expected Int32, got Utf8",
+        );
     }
 
     #[test]
