@@ -702,7 +702,11 @@ impl SamplesFormatReader for SamplesReader {
                                     let carried = spanning_key.as_ref().filter(|key|
                                         loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
                                         && key.id() == block.id && key.bytes().len() == block.key.length as usize);
-                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
+                                    block.key.validate(group.keys())?;
+                                    let key = match frames.resident_key(group.payload_end, block.key, carried, keys_reservation.as_ref())? {
+                                        Some(key) => key,
+                                        None => frames.load_key(&keys, group, block.key, carried, keys_reservation.as_ref(), &mut metrics).await?,
+                                    };
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -901,22 +905,53 @@ impl GroupKeyReader<'_> {
         Ok(())
     }
 
-    async fn key(
+    /// Resolves a validated key reference from the currently decoded frame, when it fits.
+    fn resident_key(
+        &self,
+        key_start: u64,
+        key: metadata::KeyRef,
+        carried: Option<&Arc<ExactSeriesKey>>,
+        pool: Option<&MemoryReservation>,
+    ) -> Result<Option<Arc<ExactSeriesKey>>> {
+        use super::key_pages::PAGE_BYTES;
+
+        let Some((index, page)) = self.cached.as_ref() else {
+            return Ok(None);
+        };
+        let position = key.offset - key_start;
+        if position / PAGE_BYTES as u64 != *index as u64 {
+            return Ok(None);
+        }
+        let start = (position % PAGE_BYTES as u64) as usize;
+        let Some(bytes) = start
+            .checked_add(key.length as usize)
+            .and_then(|end| page.get(start..end))
+        else {
+            return Ok(None);
+        };
+        if let Some(prior) = carried.filter(|prior| prior.bytes() == bytes) {
+            return Ok(Some(Arc::clone(prior)));
+        }
+        reserve_scan(pool, retained_key_bytes(key.length))?;
+        self.reuse_or_decode_key(bytes)
+            .map(|key| Some(Arc::new(key)))
+    }
+
+    async fn load_key(
         &mut self,
         reader: &PartArea,
         group: &metadata::Group,
-        block: &Block,
+        key: metadata::KeyRef,
         carried: Option<&Arc<ExactSeriesKey>>,
         pool: Option<&MemoryReservation>,
         metrics: &mut ColumnarReadMetrics,
     ) -> Result<Arc<ExactSeriesKey>> {
         use super::key_pages::PAGE_BYTES;
-        block.key.validate(group.keys())?;
-        let mut position = block.key.offset - group.payload_end;
-        let length = block.key.length as usize;
+        let mut position = key.offset - group.payload_end;
+        let length = key.length as usize;
         let spans_frames = position % PAGE_BYTES as u64 + length as u64 > PAGE_BYTES as u64;
         let assembly_bytes = if spans_frames { length } else { 0 };
-        let charge = retained_key_bytes(block.key.length) + assembly_bytes;
+        let charge = retained_key_bytes(key.length) + assembly_bytes;
         if carried.is_none() {
             reserve_scan(pool, charge)?;
         }
@@ -1843,6 +1878,48 @@ async fn prefetch_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_key_reuses_exact_carried_key_and_checks_frame_bounds() {
+        let id = MetricSeriesId {
+            table_id: 1,
+            tsid: 7,
+        };
+        let bytes = bytes::Bytes::from_static(b"exact");
+        let exact = Arc::new(ExactSeriesKey::from_ipc_directory(id, bytes.clone()));
+        let selection = BTreeSet::from([exact.as_ref().clone()]);
+        let reader = GroupKeyReader {
+            selection: Some(&selection),
+            cached: Some((1, bytes)),
+            ..Default::default()
+        };
+        let base = 32;
+        let offset = base + super::super::key_pages::PAGE_BYTES as u64;
+        let key = metadata::KeyRef { offset, length: 5 };
+
+        let carried = reader
+            .resident_key(base, key, Some(&exact), None)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&carried, &exact));
+        let selected = reader.resident_key(base, key, None, None).unwrap().unwrap();
+        assert_eq!(selected, exact);
+
+        for key in [
+            metadata::KeyRef { offset, length: 6 },
+            metadata::KeyRef {
+                offset: base,
+                length: 5,
+            },
+        ] {
+            assert!(
+                reader
+                    .resident_key(base, key, None, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn coalesces_bounded_gaps_and_caps_reads() {
