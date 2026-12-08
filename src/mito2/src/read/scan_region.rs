@@ -1593,7 +1593,10 @@ impl ScanInput {
     /// Create one lazy dynamic applier per execution; never store it in ScanInput.
     pub(crate) fn new_dynamic_inverted_applier(&self) -> Option<Arc<DynamicInvertedIndexApplier>> {
         let indexed_column_ids = self.dynamic_indexed_column_ids.as_ref()?;
-        if indexed_column_ids.is_empty() || self.compaction {
+        if indexed_column_ids.is_empty()
+            || self.compaction
+            || self.predicate.dynamic_install_is_permanently_closed()
+        {
             return None;
         }
         Some(Arc::new(DynamicInvertedIndexApplier::new(
@@ -2783,6 +2786,12 @@ impl PredicateGroup {
         self.predicate_all.add_dyn_filters(dyn_filters.clone());
         self.predicate_without_region.add_dyn_filters(dyn_filters);
         true
+    }
+
+    /// Returns whether this group permanently declines dynamic-filter installation.
+    pub(crate) fn dynamic_install_is_permanently_closed(&self) -> bool {
+        let state = self.dynamic_install_state.lock().unwrap();
+        *state == DynamicInstallState::PermanentClosed
     }
 
     /// Permanently decline series filters while its detached tasks may outlive reset.

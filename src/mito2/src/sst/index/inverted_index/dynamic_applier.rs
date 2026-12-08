@@ -73,7 +73,10 @@ use crate::sst::parquet::format::StatValues;
 /// `IN`/`=` shape plus the existing stable-generation and NULL guards are sufficient for
 /// that producer. Shape alone does not prove monotonicity or completeness for arbitrary
 /// external producers; such producers must obey the pruning-only contract of `Predicate`.
-pub(crate) struct ApprovedDynamicFilter;
+pub(crate) struct ApprovedDynamicFilter {
+    /// Name of the single column the producer declares this filter depends on.
+    column: String,
+}
 
 impl ApprovedDynamicFilter {
     fn new(
@@ -81,7 +84,7 @@ impl ApprovedDynamicFilter {
         expr: &Arc<dyn PhysicalExpr>,
         output_schema: &Schema,
     ) -> Option<Self> {
-        let declared = declared_column_name(handle)?;
+        let column = declared_column_name(handle)?;
         // Physical columns are index-authoritative. Validate both the handle's
         // declared children and its remapped current expression against the actual
         // scan output, not the wider internal read schema.
@@ -90,11 +93,10 @@ impl ApprovedDynamicFilter {
             .iter()
             .all(|child| columns_match_schema(child, output_schema))
             || !columns_match_schema(expr, output_schema)
-            || single_translated_column(expr)? != declared
         {
             return None;
         }
-        Some(Self)
+        Some(Self { column })
     }
 }
 
@@ -379,8 +381,6 @@ struct TranslationState {
     generations: Vec<u64>,
     /// One shared in-flight or completed translation for this epoch and publication.
     current: Option<SharedTranslation>,
-    /// Whether the producer cleared its filters during this execution.
-    disabled: bool,
 }
 
 /// Applies live dynamic filters with the inverted index, per SST file.
@@ -456,11 +456,7 @@ impl DynamicInvertedIndexApplier {
 
         // A reset during I/O also invalidates this result.
         if self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch {
-            self.lock_state().disabled = true;
-            self.counters.declined_files.fetch_add(1, Ordering::Relaxed);
-            self.counters
-                .reset_disabled_files
-                .fetch_add(1, Ordering::Relaxed);
+            self.decline_after_reset();
             DYNAMIC_INDEX_FILTER_TOTAL
                 .with_label_values(&["inverted", "declined"])
                 .inc();
@@ -513,7 +509,7 @@ impl DynamicInvertedIndexApplier {
         parquet_meta: &ParquetMetaData,
     ) -> Option<(SstApplyPlan, Arc<RetirableApplier>)> {
         if self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch {
-            self.disable_after_reset();
+            self.decline_after_reset();
             return None;
         }
         let filters = self.config.predicate.dyn_filters();
@@ -532,13 +528,8 @@ impl DynamicInvertedIndexApplier {
         // await. The epoch is fixed for this applier and is part of every cache key.
         let (shared, retired) = {
             let mut state = self.lock_state();
-            if state.disabled || self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch
-            {
-                state.disabled = true;
-                self.counters
-                    .reset_disabled_files
-                    .fetch_add(1, Ordering::Relaxed);
-                self.counters.declined_files.fetch_add(1, Ordering::Relaxed);
+            if self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch {
+                self.decline_after_reset();
                 return None;
             }
             // Do not replace a newer publication with a snapshot captured by an older
@@ -593,7 +584,7 @@ impl DynamicInvertedIndexApplier {
 
         let result = shared.await;
         if self.config.predicate.dyn_filter_reset_epoch() != self.reset_epoch {
-            self.disable_after_reset();
+            self.decline_after_reset();
             return None;
         }
         if !self.publication_is_current(&filters, &generations) {
@@ -636,8 +627,8 @@ impl DynamicInvertedIndexApplier {
                 .all(|(handle, generation)| handle.snapshot_generation() == *generation)
     }
 
-    fn disable_after_reset(&self) {
-        self.lock_state().disabled = true;
+    /// Counts a file declined because its execution observed a reset.
+    fn decline_after_reset(&self) {
         self.counters
             .reset_disabled_files
             .fetch_add(1, Ordering::Relaxed);
@@ -678,14 +669,12 @@ fn build_translation(
     {
         return TranslationOutcome::Declined;
     }
-    if filters
-        .iter()
-        .zip(&publications)
-        .any(|(handle, (_, expr))| {
-            ApprovedDynamicFilter::new(handle, expr, &config.output_schema).is_none()
-        })
-    {
-        return TranslationOutcome::Declined;
+    let mut declared_columns = Vec::with_capacity(publications.len());
+    for (handle, (_, expr)) in filters.iter().zip(&publications) {
+        let Some(approved) = ApprovedDynamicFilter::new(handle, expr, &config.output_schema) else {
+            return TranslationOutcome::Declined;
+        };
+        declared_columns.push(approved.column);
     }
     let exprs: Vec<_> = publications.into_iter().map(|(_, expr)| expr).collect();
     let Some(admitted) =
@@ -693,6 +682,13 @@ fn build_translation(
     else {
         return TranslationOutcome::Declined;
     };
+    // The producer's declared column and the column the admitted atoms address must agree.
+    if declared_columns
+        .iter()
+        .any(|name| *name != admitted.column.name)
+    {
+        return TranslationOutcome::Declined;
+    }
     let applier = match build_applier(config, &admitted.atoms) {
         Ok(Some(applier)) => applier,
         Ok(None) => return TranslationOutcome::Failed,
@@ -751,21 +747,6 @@ fn declared_column_name(handle: &DynamicFilterPhysicalExpr) -> Option<String> {
                 Some(_) => {}
                 None => column_name = Some(column.name().to_string()),
             }
-        }
-    }
-    column_name
-}
-
-/// Returns the column referenced by every top-level conjunct of `expr`.
-fn single_translated_column(expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
-    let mut atoms = Vec::new();
-    collect_atoms(expr, &mut atoms)?;
-    let mut column_name: Option<String> = None;
-    for (name, _) in atoms {
-        match &column_name {
-            Some(existing) if *existing != name => return None,
-            Some(_) => {}
-            None => column_name = Some(name),
         }
     }
     column_name
