@@ -2871,6 +2871,10 @@ mod tests {
                 memory_pool_size: MemoryLimit::Size(ReadableSize(node_bytes)),
                 ..Default::default()
             },
+        )
+        .query_engine()
+    }
+
     /// The table ids of the two tables of the join of the automatic tests.
     const PROBE_TABLE_ID: TableId = 1024;
     const BUILD_TABLE_ID: TableId = 1025;
@@ -3540,6 +3544,8 @@ mod tests {
                 "the entry must refuse {raw:?}"
             );
         }
+    }
+
     /// The statistics of the candidate tables: the engine resolves them to their physical routes
     /// and fetches the region statistics of the query once.
     /// The optimized logical plan of the EXPLAIN output of `plan`, as the query engine produces
