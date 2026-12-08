@@ -700,16 +700,9 @@ mod tests {
         let cache = strategy.columnar_metadata().unwrap();
         let store =
             object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let reader = ObjectReader::open(
-            None,
-            None,
-            FileType::Samples(0),
-            &store,
-            "samples",
-            128,
-        )
-        .await
-        .unwrap();
+        let reader = ObjectReader::open(None, None, FileType::Samples(0), &store, "samples", 128)
+            .await
+            .unwrap();
         let mut part = PartArea::new(
             reader,
             Some(cache),
