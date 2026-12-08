@@ -615,11 +615,15 @@ mod tests {
             })
             .await;
         let region_id = RegionId::new(1024, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        for option in [
+            "compaction.twcs.active_window.trigger_file_num",
+            "compaction.twcs.inactive_window.trigger_file_num",
+        ] {
+            create.options.insert(option.to_owned(), "100".to_owned());
+        }
         engine
-            .handle_request(
-                region_id,
-                RegionRequest::Create(sparse_metric_create_request("narthex")),
-            )
+            .handle_request(region_id, RegionRequest::Create(create))
             .await
             .unwrap();
         let region = engine.get_region(region_id).unwrap();

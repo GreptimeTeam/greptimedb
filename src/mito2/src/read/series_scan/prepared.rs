@@ -299,6 +299,23 @@ impl ColumnarPreparedSource {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
+        // The series reader can open catalogs and decode the first block on this
+        // poll. Use the query runtime's stack even for callers on a small stack.
+        let task = common_runtime::spawn_query(async move {
+            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
+        });
+        let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
+        task.await.context(crate::error::JoinSnafu)?
+    }
+
+    async fn prepare_inner(
+        context: Arc<StreamContext>,
+        ranges: Vec<PartitionRange>,
+        labels: RawLabelSource,
+        raw: RawScanPreparation,
+        metrics: PartitionMetrics,
+        scan_pool: Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
         let _prepare_timer = crate::metrics::READ_STAGE_ELAPSED
             .with_label_values(&["columnar_prepare_wall"])
             .start_timer();
