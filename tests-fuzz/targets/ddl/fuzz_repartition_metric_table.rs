@@ -39,7 +39,9 @@ use tests_fuzz::generator::create_expr::{
     generate_metric_partition_def,
 };
 use tests_fuzz::generator::insert_expr::InsertExprGeneratorBuilder;
-use tests_fuzz::generator::repartition_expr::SplitPartitionExprGeneratorBuilder;
+use tests_fuzz::generator::repartition_expr::{
+    MergePartitionExprGeneratorBuilder, SplitPartitionExprGeneratorBuilder,
+};
 use tests_fuzz::ir::{
     AlterTablePartitionsExpr, CreateTableExpr, Ident, InsertIntoExpr, PartitionDef,
     RepartitionExpr, generate_random_value, generate_unique_timestamp_for_mysql_with_clock,
@@ -57,7 +59,7 @@ use tests_fuzz::utils::{
     get_gt_fuzz_input_max_alter_actions, get_gt_fuzz_input_max_tables,
     init_greptime_connections_via_env, parse_refused_regions,
 };
-use tests_fuzz::validator::row::count_values;
+use tests_fuzz::validator::row::count_rows_and_distinct;
 use tokio::sync::{mpsc, oneshot};
 
 const BARRIER_ACK_TIMEOUT_SECS: u64 = 10;
@@ -461,36 +463,51 @@ async fn validate_rows(
     logical_tables: &BTreeMap<Ident, TableContextRef>,
     inserted_rows: &HashMap<String, u64>,
 ) -> Result<()> {
-    for table_ctx in logical_tables.values() {
+    // Both counters come from one scan, and independent tables are validated concurrently:
+    // serialising two queries per table dominated the run once the table count grew, and the
+    // per-unit timeout killed seeds whose assertions were all passing.
+    let validations = logical_tables.values().map(|table_ctx| {
         let expected = *inserted_rows.get(&table_ctx.name.to_string()).unwrap_or(&0) as usize;
-        let count_sql = format!("SELECT COUNT(1) AS count FROM {}", table_ctx.name);
-        let count = retry_with_backoff(
-            || count_values(&ctx.greptime, &count_sql),
-            VALIDATE_QUERY_MAX_ATTEMPTS,
-            VALIDATE_QUERY_INIT_BACKOFF,
-            VALIDATE_QUERY_MAX_BACKOFF,
-        )
-        .await?;
-        let distinct_count_sql = format!(
-            "SELECT COUNT(DISTINCT {}) AS count FROM {}",
+        let sql = format!(
+            "SELECT COUNT(1) AS count, COUNT(DISTINCT {}) AS distinct_count FROM {}",
             table_ctx.timestamp_column().unwrap().name,
             table_ctx.name
         );
-        let distinct_count = retry_with_backoff(
-            || count_values(&ctx.greptime, &distinct_count_sql),
-            VALIDATE_QUERY_MAX_ATTEMPTS,
-            VALIDATE_QUERY_INIT_BACKOFF,
-            VALIDATE_QUERY_MAX_BACKOFF,
-        )
-        .await?;
-        info!(
-            "Validate rows for table: {}, expected: {}, count: {}, distinct_count: {}",
-            table_ctx.name, expected, count.count as usize, distinct_count.count as usize
-        );
-        assert_eq!(count.count as usize, expected);
-
-        assert_eq!(distinct_count.count as usize, expected);
-    }
+        let table_name = table_ctx.name.to_string();
+        async move {
+            let row = retry_with_backoff(
+                || count_rows_and_distinct(&ctx.greptime, &sql),
+                VALIDATE_QUERY_MAX_ATTEMPTS,
+                VALIDATE_QUERY_INIT_BACKOFF,
+                VALIDATE_QUERY_MAX_BACKOFF,
+            )
+            .await?;
+            info!(
+                "Validate rows for table: {}, expected: {}, count: {}, distinct_count: {}",
+                table_name, expected, row.count as usize, row.distinct_count as usize
+            );
+            ensure!(
+                row.count as usize == expected,
+                error::UnexpectedSnafu {
+                    violated: format!(
+                        "table {table_name}: expected {expected} rows, got {}",
+                        row.count
+                    ),
+                }
+            );
+            ensure!(
+                row.distinct_count as usize == expected,
+                error::UnexpectedSnafu {
+                    violated: format!(
+                        "table {table_name}: expected {expected} distinct timestamps, got {}",
+                        row.distinct_count
+                    ),
+                }
+            );
+            Ok(())
+        }
+    });
+    futures::future::try_join_all(validations).await?;
     Ok(())
 }
 
@@ -534,12 +551,12 @@ async fn cleanup_tables(
     Ok(())
 }
 
-/// Merge is not generated. A merge the guard refuses has to be settled by a strict-window
-/// compaction (measured at ~1044s for one region), and even at a 2% merge rate a seed did not
-/// finish inside libFuzzer's 1200s per-unit timeout, while every assertion it reached passed.
-/// Automatic repartition does not merge today, so the expensive path is not one a user hits.
-/// Splits, which only add regions and never need that settle, are what this target covers.
-/// Re-enable merge once the guard is removed (#10880) and a merge no longer forces a rewrite.
+/// Merge is kept at a reduced rate: a merge the guard refuses needs a strict-window settle
+/// (~1044s for one region), so merges are an occasional probe rather than every other action.
+/// The per-unit timeout was caused by the per-table validation cost, not by merges: two
+/// serial COUNT queries per table dominated the run, and those are now one scan per table,
+/// validated concurrently.
+const MERGE_PROBABILITY: f64 = 0.25;
 
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
@@ -550,12 +567,22 @@ fn repartition_operation<R: Rng + 'static>(
         return Ok(alter_table_partitions_expr(table_ctx, partition, true));
     }
 
-    let expr = SplitPartitionExprGeneratorBuilder::default()
-        .table_ctx(table_ctx.clone())
-        .build()
-        .unwrap()
-        .generate(rng)?;
-    Ok(RepartitionExpr::Split(expr))
+    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || !rng.random_bool(MERGE_PROBABILITY)
+    {
+        let expr = SplitPartitionExprGeneratorBuilder::default()
+            .table_ctx(table_ctx.clone())
+            .build()
+            .unwrap()
+            .generate(rng)?;
+        Ok(RepartitionExpr::Split(expr))
+    } else {
+        let expr = MergePartitionExprGeneratorBuilder::default()
+            .table_ctx(table_ctx.clone())
+            .build()
+            .unwrap()
+            .generate(rng)?;
+        Ok(RepartitionExpr::Merge(expr))
+    }
 }
 
 fn alter_table_partitions_expr(

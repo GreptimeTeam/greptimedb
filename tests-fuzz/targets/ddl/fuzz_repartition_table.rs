@@ -36,7 +36,9 @@ use tests_fuzz::fake::{
 use tests_fuzz::generator::Generator;
 use tests_fuzz::generator::create_expr::{CreateTableExprGeneratorBuilder, generate_partition_def};
 use tests_fuzz::generator::insert_expr::InsertExprGeneratorBuilder;
-use tests_fuzz::generator::repartition_expr::SplitPartitionExprGeneratorBuilder;
+use tests_fuzz::generator::repartition_expr::{
+    MergePartitionExprGeneratorBuilder, SplitPartitionExprGeneratorBuilder,
+};
 use tests_fuzz::ir::{
     AlterTablePartitionsExpr, CreateTableExpr, Ident, InsertIntoExpr, MySQLTsColumnTypeGenerator,
     PartitionDef, RepartitionExpr, RowValue, SimplePartitions, generate_partition_value,
@@ -539,24 +541,33 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     Ok(())
 }
 
-/// Merge is not generated. A merge the guard refuses has to be settled by a strict-window
-/// compaction (measured at ~1044s for one region), and even at a 2% merge rate a seed did not
-/// finish inside libFuzzer's 1200s per-unit timeout, while every assertion it reached passed.
-/// Automatic repartition does not merge today, so the expensive path is not one a user hits.
-/// Splits, which only add regions and never need that settle, are what this target covers.
-/// Re-enable merge once the guard is removed (#10880) and a merge no longer forces a rewrite.
+/// Merge is kept at a reduced rate: a merge the guard refuses needs a strict-window settle
+/// (~1044s for one region), so merges are an occasional probe rather than every other action.
+/// The per-unit timeout was caused by the per-table validation cost, not by merges: two
+/// serial COUNT queries per table dominated the run, and those are now one scan per table,
+/// validated concurrently.
+const MERGE_PROBABILITY: f64 = 0.25;
 
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
     rng: &mut R,
 ) -> Result<RepartitionExpr> {
-    let expr = SplitPartitionExprGeneratorBuilder::default()
-        .table_ctx(table_ctx.clone())
-        .build()
-        .unwrap()
-        .generate(rng)?;
-
-    Ok(RepartitionExpr::Split(expr))
+    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || !rng.random_bool(MERGE_PROBABILITY)
+    {
+        let expr = SplitPartitionExprGeneratorBuilder::default()
+            .table_ctx(table_ctx.clone())
+            .build()
+            .unwrap()
+            .generate(rng)?;
+        Ok(RepartitionExpr::Split(expr))
+    } else {
+        let expr = MergePartitionExprGeneratorBuilder::default()
+            .table_ctx(table_ctx.clone())
+            .build()
+            .unwrap()
+            .generate(rng)?;
+        Ok(RepartitionExpr::Merge(expr))
+    }
 }
 
 fuzz_target!(|input: FuzzInput| {
