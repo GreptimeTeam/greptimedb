@@ -131,8 +131,31 @@ Every `/v1/sql` request is answered in its own session context, so a session
 setting only affects the statements of the request that carries it: the runner
 sends the statements and the query as one multi-statement SQL string for the
 validation, warmup, and measurement requests of that query. Only the configured
-target runs each prefix, so a base build that does not know the setting measures
-the same query with the default behavior.
+target runs each prefix, so a target that does not run the statements measures
+the same query with the default behavior. A `/v1/sql` request that runs a `SET`
+the session does not know answers `NotSupported` instead of ignoring it, so a
+target that runs such a prefix has to support the setting; when a case only needs
+the mechanism, use a setting both builds accept, such as `SET time_zone = 'UTC'`.
+The runner rejects a `require_native` or `prom_http` query that lists session
+statements, because neither request can carry them: the first is answered in the
+default multi-statement format without its hints, the second ignores them.
+
+A query can also require plan nodes of its own untimed plan:
+
+```toml
+candidate_require_plan_contains = ["MaterializeExec"]
+base_require_plan_contains = ["HashJoinExec"]
+```
+
+Before the first timed sample of the query on a target, the runner explains the
+query with that target's session statements in the same request
+(`EXPLAIN ANALYZE <query>`) and reads the stage-0 plan text, the plan the frontend
+runs. A plan that names no listed node fails that target with a
+`validation_errors` entry and no benchmark measurement for the query. A name only
+matches as the first word of a plan line, so a filter or label value that spells it
+does not count. The two lists are per target, like the session statements: only a
+target that received an opt-in can be expected to rewrite. A plan requirement on a
+`prom_http` query, or together with `require_native`, is a configuration error.
 
 For a statistics-dependent rewrite, the query may also set:
 
@@ -140,11 +163,12 @@ For a statistics-dependent rewrite, the query may also set:
 require_region_statistics = true
 ```
 
-`require_region_statistics` defaults to `false`. If any query opts in, the
-direct-SST targets wait for every case table's leader reports with non-zero disk
-size in `information_schema.region_statistics` before any timed samples. Timeout
-or request failure aborts all measurements on that target. Cases without the flag
-do not wait.
+`require_region_statistics` defaults to `false`. If any query opts in, both
+direct-SST targets wait for every case table's leader reports with a non-zero SST
+size in `information_schema.region_statistics` before any timed samples. The
+whole wait is bounded (60s, polled once per second) and a timeout or a failed
+request aborts all measurements on that target. Cases without the flag do not
+wait.
 
 `[scenario]` is required. Other scenario variants are intentionally unsupported
 for now, but `scenario.kind` leaves room for future `write_then_query` and

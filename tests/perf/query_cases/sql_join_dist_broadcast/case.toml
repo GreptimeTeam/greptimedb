@@ -5,8 +5,14 @@
 # opt-in: the join of a large probe (fact) table with a small build (dimension)
 # table. Only the candidate sends the opt-in, so the base runs the frontend join
 # and the candidate materializes the small side once before dispatching it to
-# the probe regions. The opt-in is a no-op on a build without the rewrite; the
-# case then measures the same plan on both targets.
+# the probe regions.
+#
+# An `/v1/sql` request that sets a variable the session does not know fails with
+# `NotSupported`, so the opt-in is not a no-op on a build without the rewrite:
+# the candidate's requests fail and the case reports that target as failed
+# instead of measuring the frontend join twice. A case that only needs the
+# session-statement mechanism rather than an option of its own lists a setting
+# both builds accept, e.g. `SET time_zone = 'UTC'`.
 #
 # The heuristic compares `probe_regions * build_bytes` with `probe_bytes`, so a
 # single-region fact table with a much smaller dimension table already favors the
@@ -15,11 +21,11 @@
 # fixture path; the layout stays `regions = 1`, and the fact table is made large
 # with rows instead of regions.
 #
-# Both tables also have to be reported as leaders with a non-zero disk size
-# before the rewrite can fire. `require_region_statistics = true` opts this
-# query into waiting for that in `information_schema.region_statistics` before
-# the candidate target measures it; no other query or target needs the wait.
-# The wait only makes the statistics available in time.
+# Both tables also have to be reported as leaders with a non-zero SST size
+# before the rewrite can fire. `require_region_statistics = true` on either query
+# of the case makes both targets wait for that in
+# `information_schema.region_statistics` before they measure anything; the
+# opt-in applies to both builds, so the base waits as well.
 
 [case]
 name = "sql_join_dist_broadcast"
@@ -122,12 +128,15 @@ query = "SELECT f.host, d.zone, avg(f.value * d.weight) AS score FROM sql_join_d
 # travel with the query it should affect. Only the candidate opts in: the base
 # build predates the option and runs the frontend join.
 candidate_session_sql = ["SET experimental_dist_join = true"]
-# The materialized broadcast runs the join inside the probe `MergeScan`, so a
-# separate EXPLAIN ANALYZE preflight cannot name a frontend-stage operator to
-# look for; `require_region_statistics` still waits for the statistics the
-# heuristic uses before the candidate measures.
-# Wait for both tables' leader/size reports before any candidate measurements.
-# A failed wait or preflight aborts the candidate target without timed samples.
+# The rewrite replaces the build side of the join with a `MaterializeExec` in the
+# stage-0 plan the frontend runs, which `EXPLAIN ANALYZE` reports. The runner
+# explains the query once with the candidate's session statements before any
+# timed sample, so a candidate that measures the frontend join fails instead of
+# passing with base-equal latency. The base sends no opt-in and asserts no plan.
+candidate_require_plan_contains = ["MaterializeExec"]
+# Wait for both tables' leader/SST reports before any measurement, on both
+# targets. A failed wait or plan preflight aborts that target without timed
+# samples.
 require_region_statistics = true
 warmup = 1
 iterations = 3
@@ -135,13 +144,15 @@ iterations = 3
 [scenario.queries.thresholds]
 max_candidate_latency_regression_pct = 50
 
-# Volatile variant: the dim side contains random(). The candidate materializes
-# it once on the frontend and dispatches the rows to the probe regions, so every
-# probe region sees the same values. The base predates the opt-in and runs the
-# plain frontend join, which is a latency reference.
+# Volatile variant: the build side computes random() inside its `MergeScan`.
+# Materializing evaluates that scan once on the frontend, and with `regions = 1`
+# the probe side is a single region, so this variant exercises the rewrite on a
+# non-deterministic build side rather than proving that two probe regions would
+# read the same rows. The base predates the opt-in and runs the plain frontend
+# join, which is a latency reference.
 #
 # The require_region_statistics wait keeps the statistics the heuristic uses
-# available before the first measurement.
+# available before the first measurement, on both targets.
 [[scenario.queries]]
 name = "join_dist_broadcast_volatile"
 kind = "sql"
