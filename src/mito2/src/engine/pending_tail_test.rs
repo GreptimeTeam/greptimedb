@@ -298,7 +298,7 @@ async fn test_manual_compaction_skips_region_with_pending_tails() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(2, region.version().ssts.owned_num_files(region_id));
+    assert_eq!(2, region.version().ssts.statistics(region_id).num_files);
 }
 
 #[rstest]

@@ -35,7 +35,7 @@ use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_T
 use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
-    FormatWriter, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
+    FormatWriter, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
@@ -583,6 +583,7 @@ fn sample_codecs_preserve_bits_and_reject_corruption() {
         vec![1, 1, 1],
         vec![-10, -5, 0],
         vec![i64::MIN, i64::MAX],
+        vec![i64::MIN, -1, i64::MAX - 1],
         vec![-100, 0, 1, 999],
     ] {
         let (id, bytes) = codec::encode_time(&times);
@@ -773,6 +774,97 @@ async fn shuffled_float_sst_and_bulk_round_trip() {
             .filter(|row| (1..30).contains(&row.2))
             .collect::<Vec<_>>()
     );
+}
+
+#[rstest::rstest]
+#[case(31, FLOAT64_ENCODING, false, false)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING, false, false)]
+#[case(31, FLOAT64_ENCODING, true, false)]
+#[case(32, SHUFFLED_FLOAT64_ENCODING, true, true)]
+#[tokio::test]
+async fn float_put_matches_generic_float_reads(
+    #[case] count: usize,
+    #[case] encoding: u16,
+    #[case] per_row_sequence: bool,
+    #[case] irregular_timestamps: bool,
+) {
+    use crate::series_index::format::PutSequence;
+
+    let store = store();
+    let metadata = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let bits = [
+        0,
+        1 << 63,
+        0x7ff8_0000_0000_0042,
+        1,
+        f64::INFINITY.to_bits(),
+    ];
+    let rows = (0..count)
+        .map(|index| {
+            (
+                1,
+                7,
+                (index + if irregular_timestamps { index / 3 } else { 0 }) as i64,
+                if per_row_sequence {
+                    index as u64 + 1
+                } else {
+                    1
+                },
+                api::v1::OpType::Put as u8,
+                Some(bits[index % bits.len()]),
+            )
+        })
+        .collect::<Vec<Sample>>();
+    let input = batch(&metadata, &rows, true);
+    let handle = build(&format, &store, metadata, &[input]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(blocks[0].columns[3].payload.encoding, encoding);
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut request = full_request();
+    request.start = Some(1);
+    request.end = Some(30);
+    let generic = reader
+        .read(request.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut scalar = reader.read_for_merge(request, true).unwrap();
+    let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
+        panic!("expected a float Put block");
+    };
+    let actual = block
+        .time
+        .iter()
+        .copied()
+        .zip(block.values.iter().map(|value| value.to_bits()))
+        .collect::<Vec<_>>();
+    let expected = collect_rows(&generic);
+    assert!(
+        actual
+            .into_iter()
+            .eq(expected.iter().map(|row| (row.2, row.5.unwrap())))
+    );
+    match block.sequence {
+        PutSequence::Constant(sequence) => {
+            assert!(!per_row_sequence);
+            assert!(expected.iter().all(|row| row.3 == sequence));
+        }
+        PutSequence::PerRow(sequences) => {
+            assert!(per_row_sequence);
+            assert!(
+                sequences
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().map(|row| row.3))
+            );
+        }
+    }
+    assert!(scalar.try_next().await.unwrap().is_none());
 }
 
 #[test]

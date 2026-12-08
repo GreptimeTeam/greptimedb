@@ -583,6 +583,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             false
         } else {
             let written = matches!(edit_result.result, Ok(RegionEditOutcome::Written));
+            let wake_series_index = written
+                && edit_result.update_region_state
+                && edit_result
+                    .edit
+                    .files_to_add
+                    .iter()
+                    .any(|file| matches!(file.format, file::FileFormat::NarthexSamples(_)));
             let need_compaction = self.config.schedule_compaction_after_edit
                 && written
                 && !edit_result.edit.files_to_add.is_empty();
@@ -629,6 +636,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
             if edit_result.update_region_state {
                 region.switch_state_to_writable(RegionLeaderState::Editing);
+                if wake_series_index && let Some(state) = &self.series_index_task_state {
+                    state.wake(region.region_id);
+                }
             }
 
             need_compaction
@@ -828,7 +838,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let request_sender = self.sender.clone();
         let manifest_ctx = region.manifest_ctx.clone();
-        let is_staging = region.is_staging();
         let durability_barrier = self
             .wal
             .durability_barrier(region.region_id, &region.provider);
@@ -849,7 +858,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
             let result = match durable {
                 Ok(()) => manifest_ctx
-                    .update_manifest(RegionLeaderState::Truncating, action_list, is_staging)
+                    // Only a writable region starts truncating, never a staging one.
+                    .update_manifest(RegionLeaderState::Truncating, action_list, false)
                     .await
                     .map(|_| ()),
                 Err(e) => Err(e),
@@ -950,7 +960,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         let listener = self.listener.clone();
         let request_sender = self.sender.clone();
-        let is_staging = region.is_staging();
         // Now the region is in altering state.
         common_runtime::spawn_global(async move {
             let new_meta = change.metadata.clone();
@@ -958,7 +967,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
             let result = region
                 .manifest_ctx
-                .update_manifest(RegionLeaderState::Altering, action_list, is_staging)
+                // Only a writable region starts altering, never a staging one.
+                .update_manifest(RegionLeaderState::Altering, action_list, false)
                 .await
                 .map(|_| ());
             let notify = WorkerRequest::Background {

@@ -42,6 +42,7 @@ use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
     WorkerRequestWithTime,
 };
+use crate::schedule::CancellableTaskState;
 use crate::sst::index::IndexBuildType;
 use crate::tail_replay::{notify_worker, release_wal_to_replay_start};
 #[cfg(feature = "hdfs-object-store")]
@@ -55,7 +56,8 @@ use crate::worker::{
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Catches the region up from its WAL, or, for a region whose manifest is published
     /// conditionally and a catchup that makes it writable and carries the entry its source
-    /// reported, hands it over from that source without replaying (see [hand_over]). A region that
+    /// reported, hands it over from that source without replaying, except that a region at a
+    /// metadata path replays the source into SSTs first (see [hand_over]). A region that
     /// awaits the Leader lease of a promotion by a catchup with the same candidate lease id (a
     /// repeat of that migration's catchup) is caught up again into a replacement instance, which
     /// replaces it only if the replay succeeds, see [Self::catch_up_again]. The replacement holds
@@ -72,8 +74,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// manifest version it began from, when that read returned, the listed bound of the source's
     /// WAL and the candidate lease id; or the error of the preparation, which the worker answers
     /// unless it skips the catchup of a region that is writable and awaits no Leader lease. The
-    /// takeover waits for a lease of its candidate before it hands the region over up to that
-    /// bound. For any other catchup `takeover` is None, and a takeover without it fails.
+    /// takeover waits for a lease of its candidate, while it replays or hands the region over up
+    /// to that bound, before it commits (see [hand_over]). For any other catchup `takeover` is
+    /// None, and a takeover without it fails.
     pub(crate) async fn handle_catchup_request(
         &mut self,
         region_id: RegionId,
@@ -147,18 +150,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // A catchup that makes a region whose manifest is published conditionally writable, and
         // carries the last entry its source reported, hands the region over from that source,
-        // replaying nothing. The hand-off floor would skip the entries of the rows its memtable
-        // holds, so a handover drops them by reopening the region from the latest manifest, and
-        // only where a restart of this node would skip them too (see [Self::reopen_region]). It
-        // keeps a non-empty memtable instead, refusing the handover, while the region skips the
-        // WAL or holds rows written without it, whose only copy is the memtable, while a flush of
-        // the region runs, which would report to the reopened instance, on a node without an id,
-        // and for a leader in a transitional state, which keeps committing. A refused region keeps
-        // its rows. A retry succeeds once a Leader lease has made it writable again (the catchup
-        // is then skipped), the flush has reported, or the region was reopened without those
-        // rows. A takeover is a handover whose source reported no entry: the engine prepared it,
-        // and it commits after the manifest version it began from once its candidate lease
-        // arrives.
+        // replaying nothing into its memtable. The hand-off floor would skip the entries of the
+        // rows its memtable holds, so a handover drops them by reopening the region from the latest
+        // manifest, and only where a restart of this node would skip them too (see
+        // [Self::reopen_region]). It keeps a non-empty memtable instead, refusing the handover,
+        // while the region skips the WAL or holds rows written without it, whose only copy is the
+        // memtable, while a flush of the region runs, which would report to the reopened instance,
+        // on a node without an id, and for a leader in a transitional state, which keeps
+        // committing. A refused region keeps its rows. A retry succeeds once a Leader lease has
+        // made it writable again (the catchup is then skipped), the flush has reported, or the
+        // region was reopened without those rows. A takeover is a handover whose source reported no
+        // entry: the engine prepared it, and it commits after the manifest version it began from
+        // once its candidate lease arrives.
         let conditional = request.set_writable && region.manifest_ctx.is_conditional_publication();
         let handover = match (request.entry_id, takeover) {
             (_, Some(prepared)) => Some((prepared.bound, Some(prepared))),
@@ -231,6 +234,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         self.catchup_regions.insert_region(region_id);
         let finish = self.catchup_finish(region.clone(), sender);
+        // A region at a metadata path replays the source into SSTs the handover commits (see
+        // hand_over); a close or drop of the region cancels the replay.
+        let replay = (handover.is_some() && region.replays_source_before_writable()).then(|| {
+            self.tail_replay_task(
+                region.clone(),
+                CancellableTaskState::child_of(&region.manifest_ctx.stopped),
+            )
+        });
         let wal = self.wal.clone();
         let allow_stale_entries = self.config.allow_stale_entries;
         let node_lease = self.node_lease.clone();
@@ -253,6 +264,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         request.source_node_id,
                         upto,
                         candidate,
+                        replay.as_ref(),
                     )
                     .await
                     {
@@ -511,7 +523,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             hook.fire().await;
         }
         if let Some(state) = &self.series_index_task_state {
-            state.wake();
+            state.wake(region_id);
         }
         info!("Region {region_id} is caught up again into a new instance");
         let promoted = set_writable && {
@@ -559,6 +571,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
+        handle_tail_replay::raise_last_entry_id(&region, &edit);
+        // Unlike a tail replay's edit, the SSTs a handover replayed are left to the index pass and
+        // the compaction that follow its Leader lease.
         region
             .version_control
             .apply_edit(Some(edit), &[], region.file_purger.clone());
@@ -572,9 +587,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let node_id = self.file_ref_manager.node_id();
         // The finish drains through this worker, so it must not be awaited here.
         common_runtime::spawn_global(async move {
-            // A handover replayed nothing, so this node's entries up to its handoff floor are
-            // released here, keeping its pending tails. The committed manifest alone decides the
-            // release, so it does not depend on the promotion.
+            // The committed manifest covers this node's entries up to its WAL replay start (a
+            // metadata region's replay of its source is in the committed SSTs, see hand_over), so
+            // they are released here up to it, capped by this node's pending tails. The committed
+            // manifest alone decides the release, so it does not depend on the promotion.
             release_wal_to_replay_start(&region, &wal, node_id).await;
             finish.run(promoted).await;
         });
@@ -608,12 +624,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Reopens a region for its catchup, which keeps Leader leases from promoting the reopened
     /// instance until it ends.
     ///
-    /// A handover or takeover replays nothing after the reopen, so if the region's memtable has
-    /// rows, it drops them only if the latest manifest replays this node's WAL after every entry
-    /// the region acknowledged (see [RegionManifest::wal_replay_start]) and, for a takeover, is the
-    /// version it began from; otherwise it fails with RegionBusy and registers nothing. Dropping
-    /// them then drops exactly what a restart of this node would skip. The caller ensures that no
-    /// row of the memtable was written without the WAL.
+    /// A handover or takeover replays none of this node's WAL after the reopen, so if the region's
+    /// memtable has rows, it drops them only if the latest manifest replays this node's WAL after
+    /// every entry the region acknowledged (see [RegionManifest::wal_replay_start]) and, for a
+    /// takeover, is the version it began from; otherwise it fails with RegionBusy and registers
+    /// nothing. Dropping them then drops exactly what a restart of this node would skip. The caller
+    /// ensures that no row of the memtable was written without the WAL.
     ///
     /// [RegionManifest::wal_replay_start]: crate::manifest::action::RegionManifest::wal_replay_start
     async fn reopen_region(
@@ -681,7 +697,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.register_region(reopened_region.clone());
         drop(manager);
         if let Some(state) = &self.series_index_task_state {
-            state.wake();
+            state.wake(region_id);
         }
 
         Ok(reopened_region)
@@ -938,10 +954,10 @@ impl CatchupFinish {
             // Finalize leadership: persist backfilled metadata.
             let drain = drain_ended_staging(&self.worker_sender, region_id);
             match region
-                .set_role_state_gracefully(SettableRegionRoleState::Leader, drain)
+                .set_role_state_gracefully(SettableRegionRoleState::Leader, drain, || false)
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     #[cfg(feature = "hdfs-object-store")]
                     temp_file_sweeper::spawn_region_sweep(
                         region.access_layer(),

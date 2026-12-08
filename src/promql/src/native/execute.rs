@@ -886,6 +886,35 @@ impl InstantRuntime {
         if !self.selection.value.reports_samples() {
             return self.project(&metric, time, &fields, &indices, &timestamps);
         }
+        if let [field] = fields.as_slice()
+            && let Some(DenseSamplesRef::Float(values)) = field.dense()
+            && values.null_count() == 0
+        {
+            if indices.is_empty() {
+                return no_row_chunk(&self.answer, metric);
+            }
+            let values = indices
+                .iter()
+                .map(|&index| {
+                    let index = index as usize;
+                    values
+                        .values()
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| missing_row(index))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let spans = timestamps
+                .chunk_by(|&left, &right| left.checked_add(spec.step_ms) == Some(right))
+                .map(|run| Ok(GridSpan::new(grid_position(&grid, run[0])?, run.len())))
+                .collect::<Result<Vec<_>>>()?;
+            let time =
+                TimeAxis::from_grid_spans(grid, spans).map_err(crate::grid_series::external)?;
+            let fields = SeriesFields::one(Samples::from_float(Float64Array::from(values)));
+            let series = Series::try_new(&self.schema, metric, time, fields)
+                .map_err(crate::grid_series::external)?;
+            return EvaluatedChunk::try_new(series, true);
+        }
         self.output.begin_series();
         let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
         // `GridSample` is not `Clone`, so the row is filled slot by slot rather than from one
@@ -5534,11 +5563,20 @@ fn valid_values(chunk: &EvaluatedChunk) -> usize {
         .series
         .fields
         .iter()
-        .map(|field| {
-            field
+        .flat_map(Samples::segments)
+        .map(|segment| match segment.dense() {
+            Some(DenseSamplesRef::Float(values)) => values.len() - values.null_count(),
+            Some(DenseSamplesRef::Histogram(histograms)) => {
+                histograms.len() - histograms.indices().null_count()
+            }
+            Some(DenseSamplesRef::Mixed(mixed)) => {
+                mixed.len() - mixed.floats().null_count() + mixed.len()
+                    - mixed.histograms().indices().null_count()
+            }
+            None => segment
                 .iter()
                 .filter(|sample| !matches!(sample, SampleRef::Missing))
-                .count()
+                .count(),
         })
         .sum()
 }
