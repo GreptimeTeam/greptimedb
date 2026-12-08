@@ -80,6 +80,29 @@ pub(crate) fn legacy_scan(min: u64, max: u64) -> ScanRequest {
     }
 }
 
+/// Creates an append-only region that keeps the per-row sequences, routed in `domain`.
+///
+/// A piece read compares the domains it is dispatched with against the domain the region actually
+/// routes, so a region whose pieces are slices of a window states that window.
+pub(crate) async fn create_region_in_domain(
+    engine: &MitoEngine,
+    region: RegionId,
+    domain: &PartitionExpr,
+) -> Vec<ColumnSchema> {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .insert_option("sst_format", "primary_key")
+        .partition_expr_json(Some(domain.as_json_str().unwrap()))
+        .build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    schema
+}
+
 /// Creates an append-only region that keeps the per-row sequences, with `sst_format` selecting
 /// the SST format.
 pub(crate) async fn create_region(
@@ -164,6 +187,38 @@ pub(crate) async fn scan_error(
     }
 }
 
+/// Runs a scan that must be refused before it is opened, and returns its error.
+///
+/// A layout that does not describe the data held is refused while the scan is built, so no range
+/// is opened and no row is read: the caller learns it before anything else runs.
+pub(crate) async fn scan_open_error(
+    engine: &MitoEngine,
+    region: RegionId,
+    request: ScanRequest,
+) -> Error {
+    match engine.scan_batch(region, request, true).await {
+        Ok(_) => panic!("a layout that does not describe the data held must be refused at open"),
+        Err(err) => err,
+    }
+}
+
+/// Adds the entry a piece read states of the scanned region itself: a holder states the domain it
+/// writes in, even while it holds no row of its own yet.
+pub(crate) fn with_own_piece(
+    mut request: ScanRequest,
+    own: RegionId,
+    shards: Vec<CursorShard>,
+) -> ScanRequest {
+    let mut stated = request
+        .creator_cursor_shards
+        .take()
+        .map(|stated| (*stated).clone())
+        .unwrap_or_default();
+    stated.insert(own.as_u64(), shards);
+    request.creator_cursor_shards = Some(Arc::new(stated));
+    request
+}
+
 /// A region's own file holding rows of two pieces is split by the expression each row satisfies:
 /// the rows of the piece consumed up to 5 are not delivered again, and the row at 6 of the piece
 /// consumed up to 2 still is. Bounding the whole file by one cursor cannot do that — the least
@@ -174,7 +229,7 @@ async fn test_piece_scan_splits_own_file_rows_by_their_expression() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -237,7 +292,7 @@ async fn test_piece_scan_reads_the_piece_column_without_projecting_it() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -282,7 +337,7 @@ async fn test_piece_scan_keeps_a_row_owed_by_any_selecting_piece() {
     ];
 
     let region = RegionId::new(1, 1);
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     test_util::put_rows(
         &engine,
         region,
@@ -335,7 +390,7 @@ async fn test_piece_scan_keeps_a_row_matching_two_overlapping_expressions() {
     let expected = vec![(0, 1), (1000, 2), (2000, 3), (3000, 4)];
 
     let region = RegionId::new(1, 1);
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     test_util::put_rows(
         &engine,
         region,

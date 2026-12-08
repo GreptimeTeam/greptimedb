@@ -22,7 +22,8 @@ pub use aggr::overlap as metadata_aggr_overlap;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::{Arc, OnceLock};
+use std::ops::{BitAnd, BitOrAssign};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -37,20 +38,22 @@ use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::DisplayFormatType;
+use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
 use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::expr_to_columns;
-use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::value::timestamp_to_scalar_value;
+use datatypes::value::{Value, timestamp_to_scalar_value};
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
-use partition::expr::PartitionExpr;
+use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -72,9 +75,9 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    PieceLayoutMismatchSnafu, RegionSequenceDomainBrokenSnafu, Result,
-    SequenceRangeUnsupportedSnafu,
+    ComputeArrowSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    JoinSnafu, PieceLayoutMismatchSnafu, RegionSequenceDomainBrokenSnafu, Result,
+    SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -82,6 +85,7 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::piece_cursor::PieceCursorBound;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -103,6 +107,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::flat_format::sequence_column_index;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -585,13 +590,34 @@ impl ScanRegion {
         Ok(Some(Arc::new(normalized)))
     }
 
-    /// The value domains this region holds, keyed by the region that created the data.
+    /// The value domains this region **actually** holds, keyed by the region that created the
+    /// data, read from the metadata this scan itself reads with — never from the request, and
+    /// never only from the flushed files.
     ///
-    /// A domain is the identity of the partition expression a file was written under, and `None`
-    /// for a file that states none. It is read from the file metadata of the manifest only, so
-    /// stating the layout costs no scan and no row.
-    fn held_piece_layout(&self) -> BTreeMap<u64, BTreeSet<Option<String>>> {
-        let mut held: BTreeMap<u64, BTreeSet<Option<String>>> = BTreeMap::new();
+    /// * This region's own rows are written and routed under the value domain its metadata states
+    ///   right now ([`RegionMetadata::partition_expr`]), so that is the domain they are read in: a
+    ///   region that has been routed to another domain holds its own rows in that one, whether
+    ///   they are still in a memtable or already flushed. Inferring the domain from the flushed
+    ///   files alone would state the one the previous routing used, and a file written under a
+    ///   wider domain than this region now routes in contributes no row outside the routing
+    ///   domain anyway, because the region filter drops them.
+    /// * An adopted file's rows are read under the domain its creator wrote it in, narrowed by
+    ///   the domain this holder routes in ([`narrow_piece_domain`]). Neither the holder's whole
+    ///   domain nor the creator's original one stands in for that: the first would claim rows of
+    ///   other domains, the second rows this holder never delivers.
+    ///
+    /// This region states its own domain whether or not it holds a row of it yet: a holder that is
+    /// still empty writes into that domain, and a piece read of it has to state which piece of it
+    /// the caller has already consumed. Only the creators of adopted files come and go with the
+    /// files themselves.
+    ///
+    /// `None` states the whole value domain, which is what an unpartitioned region or a
+    /// whole-domain file states.
+    fn held_piece_layout(&self) -> BTreeMap<u64, Vec<PieceDomain>> {
+        let own = self.region_id().as_u64();
+        let own_domain = self.region_piece_domain();
+        let mut held: BTreeMap<u64, Vec<PieceDomain>> = BTreeMap::new();
+        held.entry(own).or_default().push(own_domain.clone());
         for file in self
             .version
             .ssts
@@ -600,26 +626,45 @@ impl ScanRegion {
             .flat_map(|level| level.files.values())
         {
             let meta = file.meta_ref();
+            // This region's own files are read under its routing domain, which is already stated.
+            if meta.region_id.as_u64() == own {
+                continue;
+            }
+            let domain = narrow_piece_domain(meta.partition_expr.as_deref(), own_domain.as_ref());
+            // A file whose rows all fall outside the domain this holder routes in delivers no
+            // row: it is no part of the layout of what is read here.
+            if piece_domain_is_empty(&domain) {
+                continue;
+            }
             held.entry(meta.region_id.as_u64())
                 .or_default()
-                .insert(file_domain(meta.partition_expr.as_deref()));
+                .push(domain);
         }
         held
+    }
+
+    /// The value domain this region routes and writes its own rows in, as its metadata states it.
+    fn region_piece_domain(&self) -> PieceDomain {
+        // A metadata expression this build cannot read back is not a domain to compare with: the
+        // read fails when the layout is stated rather than reading under a domain nobody proved.
+        crate::region::parse_partition_expr(self.version.metadata.partition_expr.as_deref())
+            .ok()
+            .flatten()
     }
 
     /// The layout this region holds, shaped as the caller's own dispatch is: one entry per
     /// creator, one shard per domain it holds of that creator.
     ///
     /// The shards state no sequence: the report proves which domains a creator's data lives in,
-    /// not how far a read of it has come, so every entry states 0. A file that holds no row is
-    /// part of the layout too, because the layout is about where a creator's data lives, not
-    /// about how many rows are left in it.
+    /// not how far a read of it has come, so every entry states 0. A domain a creator holds no
+    /// row in any more is no part of the layout: this states where the data is, not what a
+    /// previous shape left behind.
     fn discovered_piece_layout(&self) -> CreatorCursorShards {
         Arc::new(
             self.held_piece_layout()
                 .into_iter()
                 .map(|(creator, domains)| {
-                    let shards = domains
+                    let shards = piece_domain_identities(&reduced_piece_domains(&domains))
                         .into_iter()
                         .map(|domain| CursorShard::new(domain, 0))
                         .collect();
@@ -629,96 +674,80 @@ impl ScanRegion {
         )
     }
 
-    /// Compares the layout the request states with the data this region actually holds, before a
-    /// file is selected or a row is read.
+    /// Compares the layout the request states with the data this region actually holds, per
+    /// creator, before a file is selected or a row is read.
     ///
     /// A request of a piece read states, per creator, the pieces it expects to read; a piece is a
     /// value domain the creator's data was written under. This region holds, per creator, the
-    /// domains its files were written under, which a repartition can change under the caller: a
-    /// split hands a target files of the source's domain, and a merge gathers several creators
-    /// under one holder. The stated layout then describes a previous shape, and reading on would
+    /// domains it actually reads rows in — its own routing domain and every adopted file's domain
+    /// narrowed by it ([`Self::held_piece_layout`]) — which a repartition changes under the
+    /// caller: a split hands a target files of the source's domain, a merge gathers several
+    /// creators under one holder, and a re-routed region keeps writing rows the dispatch does not
+    /// describe yet. The stated layout then describes a previous shape, and reading on would
     /// deliver rows no piece of it accounts for — or deliver a domain's rows twice, once per
     /// holder that inherited it.
     ///
-    /// So a layout that does not describe the data held fails the round instead of reading it,
-    /// and the refusal names the layout the region holds, which is what the caller corrects the
-    /// next round with.
+    /// So the two must state the **same value domains**, in both directions, creator by creator:
+    /// a creator this region holds rows of must be stated, a stated creator must be one this
+    /// region holds rows of, and the domains on both sides must be the same set. The comparison
+    /// is over the values the domains admit, not over the number of entries: one domain stated as
+    /// two adjacent pieces is the same domain, and the pieces then keep their own cursors.
     ///
-    /// Three shapes state no claim to compare, and pass:
-    ///
-    /// 1. a creator's pieces are all read out (their upper bound sits at or below their own
-    ///    cursor), because such a piece owes no row: a caller that dropped the cursor of a
-    ///    creator whose data it has read delivers nothing of it again, and its absence from the
-    ///    layout is not a difference;
-    /// 2. a piece that names no expression selects the creator's whole domain, which holds every
-    ///    domain this region holds of it;
-    /// 3. a file that states no domain makes no claim about where the creator's data lives, so
-    ///    there is nothing for the request to disagree with.
-    ///
-    /// Every other held creator must be stated, and every stated domain must name a domain this
-    /// region holds. Only one direction needs checking for the remaining one: a stated domain the
-    /// region does not hold selects no row of it, so it delivers nothing.
-    ///
-    /// A creator that states no piece at all is different from all of those: it does not describe
-    /// the data this region holds of it but omits it. A held creator that is not this region is
-    /// then a mismatch, and this region's own rows are refused outright — a piece read with no
-    /// cursor of them has no place to start, and reading them whole would deliver every row the
-    /// caller already consumed.
+    /// A layout that does not describe the data held fails the round instead of reading it, and
+    /// the refusal names the layout this region holds, which is what the caller corrects the next
+    /// round with. That includes a creator whose pieces are all read out: it is still a piece the
+    /// caller states, and its absence from the data held is as much a disagreement as any other.
     fn validate_piece_layout(&self) -> Result<()> {
-        let Some(stated) = self.request.creator_cursor_shards.as_ref() else {
-            // A piece read without a cursor map is refused by `exact_creator_cursor_shards`.
-            return Ok(());
-        };
         if !self.request.read_row_sequence {
             return Ok(());
         }
-        let own = self.region_id().as_u64();
-        let mut mismatch = None;
-        for (creator, domains) in self.held_piece_layout() {
-            let shards = stated.get(&creator).map(Vec::as_slice).unwrap_or_default();
-            if shards.is_empty() {
-                if creator == own {
-                    return SequenceRangeUnsupportedSnafu {
-                        region_id: self.region_id(),
-                        min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
-                        max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
-                        reason: "a piece read states no cursor for the rows this region \
-                                 allocated itself, so it has no place to start reading them from"
-                            .to_string(),
-                    }
-                    .fail();
-                }
-                mismatch = Some(format!(
-                    "it holds data of region {creator}, but the request has no cursor of its \
-                     creator region for it"
-                ));
-                break;
-            }
-            if shards
-                .iter()
-                .all(|shard| shard.until.is_some_and(|until| until <= shard.seq))
-            {
-                continue;
-            }
-            if shards.iter().any(|shard| stated_domain(shard).is_none()) {
-                continue;
-            }
-            let stated_domains: BTreeSet<&str> = shards.iter().filter_map(stated_domain).collect();
-            if let Some(unstated) = domains
-                .iter()
-                .flatten()
-                .find(|domain| !stated_domains.contains(domain.as_str()))
-            {
-                mismatch = Some(format!(
-                    "it holds data of region {creator} under the domain {unstated}, which the \
-                     request does not state"
-                ));
-                break;
-            }
-        }
-        let Some(reason) = mismatch else {
+        let Some(stated) = self.request.creator_cursor_shards.as_ref() else {
+            // No dispatch at all: `exact_creator_cursor_shards` refuses it, and there is no
+            // stated layout to disagree with.
             return Ok(());
         };
+        let held = self.held_piece_layout();
+        let mut creators: BTreeSet<u64> = held.keys().copied().collect();
+        creators.extend(stated.keys().copied());
+
+        for creator in creators {
+            let actual = held.get(&creator).map(Vec::as_slice).unwrap_or_default();
+            let Some(shards) = stated.get(&creator) else {
+                return self.refuse_layout(format!(
+                    "it reads rows of region {creator}, but the request states no piece of \
+                         that region: a piece read that omits a creator it holds cannot tell \
+                         which rows of it the caller already consumed"
+                ));
+            };
+            if shards.is_empty() {
+                return self.refuse_layout(format!(
+                    "it reads rows of region {creator}, but the request states no piece of it \
+                     (an empty creator group): a piece read that names no piece of a region it \
+                     holds cannot tell which rows of it the caller already consumed"
+                ));
+            }
+            if actual.is_empty() {
+                return self.refuse_layout(format!(
+                    "the request states a piece of region {creator}, which this region reads no \
+                     row of: a piece of a creator whose data is not here has nothing to read"
+                ));
+            }
+            let stated_domains = piece_domain_set(shards)?;
+            if piece_domain_sets_equal(&stated_domains, actual) {
+                continue;
+            }
+            return self.refuse_layout(format!(
+                "the request states {} for region {creator}, but this region reads {}: the two \
+                 must be the same value domains before a row is read",
+                describe_piece_domains(&stated_domains),
+                describe_piece_domains(actual)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fails the round with the layout this region holds.
+    fn refuse_layout(&self, reason: String) -> Result<()> {
         PieceLayoutMismatchSnafu {
             region_id: self.region_id(),
             reason,
@@ -1345,6 +1374,9 @@ pub struct ScanInput {
     /// Per-region piece cursors of a physical-sequence read, keyed by the region that allocated
     /// the numbers ([`ScanRequest::creator_cursor_shards`]).
     pub(crate) creator_slice_cursors: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
+    /// The compiled row selectors of the pieces this read attributes rows by, shared by every
+    /// range reader that decides a batch of them.
+    piece_selectors: Arc<Mutex<PieceSelectors>>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
@@ -1424,6 +1456,7 @@ impl ScanInput {
             sequence_range: self.sequence_range,
             read_row_sequence: self.read_row_sequence,
             creator_slice_cursors: self.creator_slice_cursors.clone(),
+            piece_selectors: self.piece_selectors.clone(),
             compaction: self.compaction,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
@@ -1475,6 +1508,7 @@ impl ScanInput {
                 sequence_range: None,
                 read_row_sequence: false,
                 creator_slice_cursors: None,
+                piece_selectors: Arc::new(Mutex::new(PieceSelectors::default())),
                 compaction: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
@@ -2328,6 +2362,146 @@ impl ScanInput {
         self.mapper.metadata()
     }
 
+    /// The pieces of this region's own numbering the request states, if it states any.
+    fn own_piece_shards(&self) -> Option<Vec<CursorShard>> {
+        let own = self.region_metadata().region_id.as_u64();
+        self.creator_slice_cursors
+            .as_ref()
+            .and_then(|cursors| cursors.get(&own))
+            .filter(|shards| !shards.is_empty())
+            .cloned()
+    }
+
+    /// Filters a batch of this region's own memtable rows down to the rows the pieces it was
+    /// given still owe, before any of them is delivered.
+    ///
+    /// A memtable range is bounded by one floor for the whole region, so a row a more advanced
+    /// piece has already consumed would otherwise be delivered by a lagging piece's read. Each row
+    /// is therefore decided against the piece whose expression selects it: it is delivered only
+    /// while that piece still owes its number, exactly as a file's rows are.
+    ///
+    /// A row no expression selects is kept while any piece still owes its number: the pieces need
+    /// not cover every value domain, they only keep the rows they do not owe out. A batch is left
+    /// alone only when the request states no piece of this region at all — then one region-level
+    /// floor bounds every own row.
+    pub(crate) fn strict_memtable_piece_filter(
+        &self,
+        batch: RecordBatch,
+    ) -> Result<Option<RecordBatch>> {
+        if !self.read_row_sequence {
+            return Ok(Some(batch));
+        }
+        if batch.num_rows() == 0 {
+            return Ok(None);
+        }
+        let Some(shards) = self.own_piece_shards() else {
+            return Ok(Some(batch));
+        };
+        let sequence_column = delivered_sequences(&batch).with_context(|| UnexpectedSnafu {
+            reason: format!(
+                "the physical-sequence read of region {} cannot decide its own rows without \
+                 their row sequence column",
+                self.region_metadata().region_id
+            ),
+        })?;
+        let selecting = self.piece_expression_masks(&shards, &batch)?;
+        let owed = owed_piece_rows(&shards, sequence_column)?;
+
+        // A row is kept while a piece that selects it still owes its number, and the pieces may
+        // overlap, so every selecting piece is consulted instead of one piece per row.
+        let attributed = rows_selected_by_any_piece(&selecting, batch.num_rows());
+        let mut kept = BooleanBuffer::new_unset(batch.num_rows());
+        for (selects, owes) in selecting.iter().zip(&owed) {
+            kept.bitor_assign(&selects.bitand(owes));
+        }
+        // A row no expression selects has no piece to be delivered under.
+        let unattributed = !&attributed;
+        if unattributed.set_indices().next().is_some() {
+            // Such a row is kept while some piece still owes it: the pieces need not cover every
+            // value domain, they only keep the rows they do not owe out.
+            let mut owed_any = BooleanBuffer::new_unset(batch.num_rows());
+            for owes in &owed {
+                owed_any.bitor_assign(owes);
+            }
+            kept.bitor_assign(&unattributed.bitand(&owed_any));
+        }
+        if kept.count_set_bits() == 0 {
+            return Ok(None);
+        }
+        let mask = BooleanArray::new(kept, None);
+        let filtered = datatypes::arrow::compute::filter_record_batch(&batch, &mask)
+            .context(ComputeArrowSnafu)?;
+        Ok(Some(filtered))
+    }
+
+    /// The rows of `batch` each piece expression selects, in shard order: a piece that names no
+    /// expression selects every row, so its mask is stated as such.
+    fn piece_expression_masks(
+        &self,
+        shards: &[CursorShard],
+        batch: &RecordBatch,
+    ) -> Result<Vec<BooleanBuffer>> {
+        let mut masks = Vec::with_capacity(shards.len());
+        for shard in shards {
+            let Some(selector) = self.piece_selector(shard, &batch.schema())? else {
+                masks.push(BooleanBuffer::new_set(batch.num_rows()));
+                continue;
+            };
+            masks.push(selected_rows(selector.as_ref(), batch)?);
+        }
+        Ok(masks)
+    }
+
+    /// The compiled expression of the piece `shard` names, or `None` for a piece that selects the
+    /// whole domain.
+    ///
+    /// Every batch of every range this read delivers is attributed by the same handful of pieces,
+    /// so an expression is compiled once for the batch schema it runs against — a converted batch
+    /// that states another schema recompiles them — instead of once per batch.
+    fn piece_selector(
+        &self,
+        shard: &CursorShard,
+        schema: &datatypes::arrow::datatypes::SchemaRef,
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let mut selectors = self
+            .piece_selectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        selectors.recompile_for(schema);
+        if let Some(selector) = selectors
+            .compiled
+            .iter()
+            .find(|selector| selector.identity.as_deref() == shard.partition_expr.as_deref())
+        {
+            return Ok(selector.filter.clone());
+        }
+
+        let identity = shard.partition_expr.as_deref();
+        let compiled = match identity {
+            Some(identity) => {
+                let expr =
+                    PartitionExpr::from_json_str(identity).context(InvalidPartitionExprSnafu {
+                        expr: identity.to_string(),
+                    })?;
+                // An identity that names no expression reads back as the whole domain, the way the
+                // reader collapses such a piece.
+                expr.map(|expr| {
+                    expr.try_as_physical_expr(schema)
+                        .context(InvalidPartitionExprSnafu {
+                            expr: identity.to_string(),
+                        })
+                })
+                .transpose()?
+            }
+            None => None,
+        };
+        selectors.compiled.push(PieceSelector {
+            identity: shard.partition_expr.clone(),
+            filter: compiled.clone(),
+        });
+        Ok(compiled)
+    }
+
     /// Whether `file` was created by another region, i.e. its rows carry a number this region
     /// never allocated.
     pub(crate) fn is_foreign_file(&self, file: &FileHandle) -> bool {
@@ -2587,21 +2761,454 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
     }
 }
 
-/// The value domain a file states, as the identity a request states a piece by: `None` when the
-/// file states no expression, which is the creator's whole domain.
-fn file_domain(expr: Option<&PartitionExpr>) -> Option<String> {
-    // An expression this build cannot write back is not one a request could have stated, so the
-    // file states no domain to compare rather than a domain no request can name.
-    expr.and_then(|expr| expr.as_json_str().ok())
+/// One value domain as this layer compares it: `None` is the whole domain.
+type PieceDomain = Option<PartitionExpr>;
+
+/// The rows a file is read with: the domain its creator wrote it in, narrowed by the domain this
+/// holder routes in, because the region filter drops the rows outside it.
+///
+/// `None` is the whole domain, which contributes nothing to narrow.
+fn narrow_piece_domain(
+    file: Option<&PartitionExpr>,
+    holder: Option<&PartitionExpr>,
+) -> PieceDomain {
+    match (file, holder) {
+        (None, holder) => holder.cloned(),
+        (file, None) => file.cloned(),
+        (Some(file), Some(holder)) => {
+            // The two domains are the same exactly when they name the same expression, which is
+            // the common case: stating their conjunction would describe the same rows in a form
+            // the dispatch does not name.
+            if file == holder {
+                Some(file.clone())
+            } else {
+                Some(file.clone().and(holder.clone()))
+            }
+        }
+    }
 }
 
-/// The value domain a shard states, as it names it: `None` when it names no expression, which
-/// selects the creator's whole domain.
-fn stated_domain(shard: &CursorShard) -> Option<&str> {
-    shard
-        .partition_expr
-        .as_deref()
-        .filter(|identity| !identity.is_empty())
+/// The domains a creator's stated pieces name; a piece whose identity this build cannot read back
+/// fails the request itself, because it names no domain to compare with the one held.
+fn piece_domain_set(shards: &[CursorShard]) -> Result<Vec<PieceDomain>> {
+    shards
+        .iter()
+        .map(|shard| match shard.partition_expr.as_deref() {
+            // An identity that names no expression selects the creator's whole domain.
+            None => Ok(None),
+            Some(identity) => {
+                PartitionExpr::from_json_str(identity).with_context(|_| InvalidPartitionExprSnafu {
+                    expr: identity.to_string(),
+                })
+            }
+        })
+        .collect()
+}
+
+/// Whether the two sets of domains admit the same rows.
+///
+/// The sets are compared over the values they admit, never over the number of entries: one domain
+/// a dispatch states as several adjacent pieces is the same domain, and the pieces keep their own
+/// cursors. Domains this layer cannot reduce to one column's intervals are compared by the
+/// expression they name, so an undecidable pair is unequal rather than silently accepted.
+fn piece_domain_sets_equal(stated: &[PieceDomain], actual: &[PieceDomain]) -> bool {
+    if let (Some(stated_union), Some(actual_union)) =
+        (piece_domain_union(stated), piece_domain_union(actual))
+    {
+        return stated_union == actual_union;
+    }
+    let stated = piece_domain_identities(stated);
+    let actual = piece_domain_identities(actual);
+    stated == actual
+}
+
+/// The canonical identities of `domains`, deduplicated, for stating a layout back.
+fn piece_domain_identities(domains: &[PieceDomain]) -> Vec<Option<String>> {
+    let mut identities: Vec<Option<String>> = domains
+        .iter()
+        .map(|domain| domain.as_ref().and_then(|expr| expr.as_json_str().ok()))
+        .collect();
+    identities.sort();
+    identities.dedup();
+    identities
+}
+
+/// `domains` rendered for a refusal: the value domains it names.
+fn describe_piece_domains(domains: &[PieceDomain]) -> String {
+    let names: Vec<String> = piece_domain_identities(domains)
+        .into_iter()
+        .map(|identity| identity.unwrap_or_else(|| "whole value domain".to_string()))
+        .collect();
+    format!("[{}]", names.join(", "))
+}
+
+/// A set of value domains reduced to the values it admits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PieceDomainUnion {
+    /// Every value: a whole domain on either side.
+    Whole,
+    /// One column's intervals, sorted and merged; a value outside them is not admitted.
+    Intervals {
+        column: String,
+        ranges: Vec<PieceValueRange>,
+    },
+}
+
+/// One interval of a column's values; `inclusive` says whether the bound itself is admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PieceValueRange {
+    lower: Option<(Value, bool)>,
+    upper: Option<(Value, bool)>,
+}
+
+impl PieceValueRange {
+    fn is_empty(&self) -> bool {
+        let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) =
+            (&self.lower, &self.upper)
+        else {
+            return false;
+        };
+        match lower.partial_cmp(upper) {
+            Some(std::cmp::Ordering::Less) => false,
+            Some(std::cmp::Ordering::Greater) => true,
+            Some(std::cmp::Ordering::Equal) => !(*lower_inclusive && *upper_inclusive),
+            // Values of different types never bound one interval.
+            None => true,
+        }
+    }
+
+    /// Whether `self` ends where `next` begins or after it, so the two admit one interval.
+    fn meets(&self, next: &Self) -> bool {
+        match (&self.upper, &next.lower) {
+            (None, _) | (_, None) => true,
+            (Some((upper, upper_inclusive)), Some((lower, lower_inclusive))) => {
+                match upper.partial_cmp(lower) {
+                    Some(std::cmp::Ordering::Less) => false,
+                    Some(std::cmp::Ordering::Equal) => *upper_inclusive || *lower_inclusive,
+                    Some(std::cmp::Ordering::Greater) => true,
+                    None => false,
+                }
+            }
+        }
+    }
+
+    fn merge_with(&mut self, next: &Self) {
+        let take_next_upper = match (&self.upper, &next.upper) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some((upper, upper_inclusive)), Some((next_upper, next_inclusive))) => {
+                match upper.partial_cmp(next_upper) {
+                    Some(std::cmp::Ordering::Less) => true,
+                    Some(std::cmp::Ordering::Equal) => *next_inclusive && !*upper_inclusive,
+                    _ => false,
+                }
+            }
+        };
+        if take_next_upper {
+            self.upper = next.upper.clone();
+        }
+    }
+}
+
+/// `domains` as the value domains they reduce to, so a layout states the domain it holds rather
+/// than the conjunction a file's domain and the holder's window happened to form.
+fn reduced_piece_domains(domains: &[PieceDomain]) -> Vec<PieceDomain> {
+    domains
+        .iter()
+        .map(
+            |domain| match piece_domain_union(std::slice::from_ref(domain)) {
+                Some(PieceDomainUnion::Whole) => None,
+                Some(PieceDomainUnion::Intervals { column, ranges }) => {
+                    piece_domain_from_ranges(&column, &ranges).unwrap_or_else(|| domain.clone())
+                }
+                None => domain.clone(),
+            },
+        )
+        .collect()
+}
+
+/// The expression of one column's single interval, or `None` for the whole domain or a shape this
+/// layer does not state back (several intervals are stated by the domains they came from).
+fn piece_domain_from_ranges(column: &str, ranges: &[PieceValueRange]) -> Option<PieceDomain> {
+    let [range] = ranges else {
+        return None;
+    };
+    let mut expr: Option<PartitionExpr> = None;
+    if let Some((value, inclusive)) = &range.lower {
+        let op = if *inclusive {
+            RestrictedOp::GtEq
+        } else {
+            RestrictedOp::Gt
+        };
+        expr = Some(PartitionExpr::new(
+            Operand::Column(column.to_string()),
+            op,
+            Operand::Value(value.clone()),
+        ));
+    }
+    if let Some((value, inclusive)) = &range.upper {
+        let op = if *inclusive {
+            RestrictedOp::LtEq
+        } else {
+            RestrictedOp::Lt
+        };
+        let upper = PartitionExpr::new(
+            Operand::Column(column.to_string()),
+            op,
+            Operand::Value(value.clone()),
+        );
+        expr = Some(match expr {
+            Some(lower) => lower.and(upper),
+            None => upper,
+        });
+    }
+    Some(expr)
+}
+
+/// Whether `domain` admits no row at all, so no read here delivers one of it.
+fn piece_domain_is_empty(domain: &PieceDomain) -> bool {
+    matches!(
+        piece_domain_union(std::slice::from_ref(domain)),
+        Some(PieceDomainUnion::Intervals { ranges, .. }) if ranges.is_empty()
+    )
+}
+
+/// The values `domains` admit together, or `None` when this layer cannot reduce them: a domain
+/// that is not one column's comparisons, values of different types, or an unreadable expression.
+///
+/// A partition expression states a value domain as a conjunction of comparisons on one column in
+/// every shape this read meets (a routed window, a file's window, a piece that slices one), so the
+/// reduction is one column's interval arithmetic. Anything else is left undecided on purpose.
+fn piece_domain_union(domains: &[PieceDomain]) -> Option<PieceDomainUnion> {
+    let mut column: Option<String> = None;
+    let mut ranges: Vec<PieceValueRange> = Vec::new();
+    for domain in domains {
+        let Some(expr) = domain else {
+            return Some(PieceDomainUnion::Whole);
+        };
+        let mut comparisons = Vec::new();
+        if !collect_piece_comparisons(expr, &mut comparisons) {
+            return None;
+        }
+        let mut range = PieceValueRange {
+            lower: None,
+            upper: None,
+        };
+        for (name, op, value) in comparisons {
+            if column.as_deref().is_some_and(|column| column != name) {
+                return None;
+            }
+            column = Some(name);
+            match op {
+                RestrictedOp::Gt | RestrictedOp::GtEq => {
+                    let inclusive = op == RestrictedOp::GtEq;
+                    let lower = narrow_piece_lower(range.lower.take(), (value, inclusive))?;
+                    range.lower = lower;
+                }
+                RestrictedOp::Lt | RestrictedOp::LtEq => {
+                    let inclusive = op == RestrictedOp::LtEq;
+                    let upper = narrow_piece_upper(range.upper.take(), (value, inclusive))?;
+                    range.upper = upper;
+                }
+                // `=` and `<>` are not the shape a routed window or a piece states.
+                _ => return None,
+            }
+        }
+        if !range.is_empty() {
+            ranges.push(range);
+        }
+    }
+    let column = column?;
+    let ranges = merge_piece_ranges(ranges)?;
+    Some(PieceDomainUnion::Intervals { column, ranges })
+}
+
+/// The tighter of two lower bounds.
+fn narrow_piece_lower(
+    current: Option<(Value, bool)>,
+    bound: (Value, bool),
+) -> Option<Option<(Value, bool)>> {
+    Some(match current {
+        None => Some(bound),
+        Some(current) => match bound.0.partial_cmp(&current.0)? {
+            std::cmp::Ordering::Greater => Some(bound),
+            std::cmp::Ordering::Equal => Some((current.0, current.1 && bound.1)),
+            std::cmp::Ordering::Less => Some(current),
+        },
+    })
+}
+
+/// The tighter of two upper bounds.
+fn narrow_piece_upper(
+    current: Option<(Value, bool)>,
+    bound: (Value, bool),
+) -> Option<Option<(Value, bool)>> {
+    Some(match current {
+        None => Some(bound),
+        Some(current) => match bound.0.partial_cmp(&current.0)? {
+            std::cmp::Ordering::Less => Some(bound),
+            std::cmp::Ordering::Equal => Some((current.0, current.1 && bound.1)),
+            std::cmp::Ordering::Greater => Some(current),
+        },
+    })
+}
+
+/// Sorts `ranges` by their lower bound and merges the ones that admit adjacent values.
+fn merge_piece_ranges(ranges: Vec<PieceValueRange>) -> Option<Vec<PieceValueRange>> {
+    let mut sorted: Vec<PieceValueRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let mut position = sorted.len();
+        for (index, existing) in sorted.iter().enumerate() {
+            if lower_precedes(&range, existing)? {
+                position = index;
+                break;
+            }
+        }
+        sorted.insert(position, range);
+    }
+    let mut merged: Vec<PieceValueRange> = Vec::with_capacity(sorted.len());
+    for range in sorted {
+        match merged.last_mut() {
+            Some(last) if last.meets(&range) => last.merge_with(&range),
+            _ => merged.push(range),
+        }
+    }
+    Some(merged)
+}
+
+/// Whether `left`'s lower bound sorts before `right`'s; `None` when the two cannot be ordered.
+fn lower_precedes(left: &PieceValueRange, right: &PieceValueRange) -> Option<bool> {
+    Some(match (&left.lower, &right.lower) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some((left, left_inclusive)), Some((right, right_inclusive))) => {
+            match left.partial_cmp(right)? {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => *left_inclusive && !*right_inclusive,
+            }
+        }
+    })
+}
+
+/// Collects the comparisons a value domain states, or `false` for a shape this layer does not
+/// reduce: a disjunction, a comparison against something that is not a literal, or a hash.
+fn collect_piece_comparisons(
+    expr: &PartitionExpr,
+    out: &mut Vec<(String, RestrictedOp, Value)>,
+) -> bool {
+    match expr.op {
+        RestrictedOp::And => {
+            let (Operand::Expr(left), Operand::Expr(right)) = (&*expr.lhs, &*expr.rhs) else {
+                return false;
+            };
+            collect_piece_comparisons(left, out) && collect_piece_comparisons(right, out)
+        }
+        RestrictedOp::Gt | RestrictedOp::GtEq | RestrictedOp::Lt | RestrictedOp::LtEq => {
+            let (Operand::Column(column), Operand::Value(value)) = (&*expr.lhs, &*expr.rhs) else {
+                return false;
+            };
+            out.push((column.clone(), expr.op.clone(), value.clone()));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One piece this read attributes rows by, compiled for the schema of the batches it decides.
+struct PieceSelector {
+    /// The identity of the piece ([`CursorShard::partition_expr`]), `None` for a piece that names
+    /// no expression and therefore selects every row.
+    identity: Option<String>,
+    /// The expression selecting the piece's rows; `None` for the piece above.
+    filter: Option<Arc<dyn PhysicalExpr>>,
+}
+
+/// The pieces this read attributes rows by, compiled for the schema its batches carry.
+#[derive(Default)]
+struct PieceSelectors {
+    /// The schema the selectors below were compiled against; a batch that states another one
+    /// replaces every one of them.
+    schema: Option<datatypes::arrow::datatypes::SchemaRef>,
+    compiled: Vec<PieceSelector>,
+}
+
+impl PieceSelectors {
+    /// Compiles every selector again when `schema` is not the one they were compiled for.
+    fn recompile_for(&mut self, schema: &datatypes::arrow::datatypes::SchemaRef) {
+        if self.schema.as_ref().is_some_and(|compiled| {
+            Arc::ptr_eq(compiled, schema) || compiled.as_ref() == schema.as_ref()
+        }) {
+            return;
+        }
+        self.schema = Some(schema.clone());
+        self.compiled.clear();
+    }
+}
+
+/// The rows of `batch` that `selector` selects, a null result counting as unselected the way the
+/// reader's own piece filter counts it.
+fn selected_rows(selector: &dyn PhysicalExpr, batch: &RecordBatch) -> Result<BooleanBuffer> {
+    let selected = selector
+        .evaluate(batch)
+        .context(EvalPartitionFilterSnafu)?
+        .into_array(batch.num_rows())
+        .context(EvalPartitionFilterSnafu)?;
+    let selected = selected
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .with_context(|| UnexpectedSnafu {
+            reason: format!("the piece expression {selector} does not select a boolean column"),
+        })?;
+    let mut mask = selected.values().clone();
+    if let Some(nulls) = selected.nulls() {
+        mask = mask.bitand(nulls.inner());
+    }
+    Ok(mask)
+}
+
+/// The rows of a batch some piece expression selects.
+///
+/// This is the union over the pieces: two distinct expressions of one domain can select the same
+/// row, and a piece that names no expression selects every row.
+fn rows_selected_by_any_piece(selecting: &[BooleanBuffer], num_rows: usize) -> BooleanBuffer {
+    let mut selected = BooleanBuffer::new_unset(num_rows);
+    for selects in selecting {
+        selected.bitor_assign(selects);
+    }
+    selected
+}
+
+/// The rows each piece still owes, one mask per piece in shard order.
+fn owed_piece_rows(
+    shards: &[CursorShard],
+    sequence_column: &UInt64Array,
+) -> Result<Vec<BooleanBuffer>> {
+    shards
+        .iter()
+        .map(|shard| {
+            shard
+                .rows_owed()
+                .filter(sequence_column)
+                .map(|owed| owed.values().clone())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context(ComputeArrowSnafu)
+}
+
+/// The `__sequence` column of a flat batch, one value per delivered row.
+///
+/// The internal columns trail the flat format, so the sequence column is the second to last one.
+fn delivered_sequences(batch: &RecordBatch) -> Option<&UInt64Array> {
+    let num_columns = batch.num_columns();
+    if num_columns < 2 || batch.num_rows() == 0 {
+        return None;
+    }
+    batch
+        .column(sequence_column_index(num_columns))
+        .as_any()
+        .downcast_ref::<UInt64Array>()
 }
 
 /// Selects the SST files for a scan and, when requested, determines whether

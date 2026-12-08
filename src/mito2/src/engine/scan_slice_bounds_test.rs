@@ -16,7 +16,8 @@ use api::v1::Rows;
 use store_api::storage::{CursorShard, RegionId};
 
 use super::scan_slice_test::{
-    create_region, piece_cursor, piece_scan, put_two_pieces, scan_error, scan_row_sequences,
+    create_region, create_region_in_domain, piece, piece_cursor, piece_scan, put_two_pieces,
+    scan_error, scan_row_sequences,
 };
 use crate::config::MitoConfig;
 use crate::test_util;
@@ -107,7 +108,7 @@ async fn test_piece_scan_bounds_each_piece_by_its_own_upper_bound() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "9")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -206,7 +207,7 @@ async fn test_piece_scan_rejects_a_request_floor_above_a_piece_floor() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    let schema = create_region_in_domain(&engine, region, &piece("0", "5")).await;
     put_left_piece_only(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 

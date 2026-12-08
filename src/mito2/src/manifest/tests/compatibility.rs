@@ -14,9 +14,7 @@
 
 use serde_json::json;
 
-use crate::manifest::action::{
-    RegionCheckpoint, RegionManifest, RegionMetaAction, RegionMetaActionList,
-};
+use crate::manifest::action::{RegionCheckpoint, RegionMetaAction, RegionMetaActionList};
 use crate::sst::file::FileMeta;
 
 const EDIT: &str =

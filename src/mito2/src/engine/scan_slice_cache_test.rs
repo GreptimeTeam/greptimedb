@@ -17,7 +17,8 @@ use datafusion_expr::{col, lit};
 use store_api::storage::{RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, piece_cursor, piece_scan, put_two_pieces, scan_row_sequences,
+    create_region_in_domain, legacy_scan, piece, piece_cursor, piece_scan, put_two_pieces,
+    scan_row_sequences,
 };
 use crate::config::MitoConfig;
 use crate::test_util;
@@ -44,7 +45,8 @@ async fn test_piece_scan_does_not_replay_a_legacy_cached_range() {
         .await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    // The pieces the reads below name are slices of `[0, 5)`, which is what the region routes.
+    let schema = create_region_in_domain(&engine, region, &piece("0", "5")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
@@ -83,7 +85,8 @@ async fn test_piece_scan_does_not_fill_the_range_cache() {
         .await;
     let region = RegionId::new(1, 1);
 
-    let schema = create_region(&engine, region, "primary_key").await;
+    // The pieces the reads below name are slices of `[0, 5)`, which is what the region routes.
+    let schema = create_region_in_domain(&engine, region, &piece("0", "5")).await;
     put_two_pieces(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
