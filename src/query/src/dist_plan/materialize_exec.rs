@@ -37,7 +37,7 @@
 //! the client yet.
 
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -70,11 +70,48 @@ type SharedEvaluation = Shared<BoxFuture<'static, Evaluation>>;
 /// The batches outlive the call that collected them: they stay in the evaluation cell of the
 /// stage and are read by every later consumer. The reservation is kept with them, so the pool
 /// accounts for the build side for as long as the stage holds it - a concurrent query cannot pass
-/// admission against the same headroom - and returns the bytes only when the stage is dropped.
+/// admission against the same headroom - and returns the bytes only when the stage is dropped or
+/// releases the build side.
 struct MaterializedBuild {
+    /// Empty once the query released the build side; guarded because the release happens through
+    /// a clone of the stage while other consumers may still read it.
+    contents: Mutex<Option<MaterializedContents>>,
+}
+
+struct MaterializedContents {
     batches: Vec<RecordBatch>,
-    /// Returned to the pool of the query when the stage drops the cached build side.
+    /// Returned to the pool of the query when the contents are dropped.
     _reservation: MemoryReservation,
+}
+
+impl MaterializedBuild {
+    fn new(batches: Vec<RecordBatch>, reservation: MemoryReservation) -> Self {
+        Self {
+            contents: Mutex::new(Some(MaterializedContents {
+                batches,
+                _reservation: reservation,
+            })),
+        }
+    }
+
+    /// The batches of the build side, or `None` once the stage released them.
+    fn batches(&self) -> Option<Vec<RecordBatch>> {
+        lock(&self.contents)
+            .as_ref()
+            .map(|contents| contents.batches.clone())
+    }
+
+    /// Drops the contents and returns the reservation to the pool of the query.
+    ///
+    /// Returns whether there was a build side to release.
+    fn release(&self) -> bool {
+        lock(&self.contents).take().is_some()
+    }
+}
+
+/// The contents of `lock`, whether or not another thread panicked while holding it.
+fn lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The failure of a broadcast materialization, as opposed to a failure of the rest of the query.
@@ -209,6 +246,38 @@ impl MaterializeExec {
         plan.children().iter().any(|child| Self::is_in_plan(child))
     }
 
+    /// Releases the cached build side of every stage of `plan`, so the pool of the query can hand
+    /// the memory to the plan that replaces it.
+    ///
+    /// The plan is left in place: the batch plan of the query that materialized the build side is
+    /// still referenced by its output metadata, and a release through this call reaches it as
+    /// well because every clone of a stage shares one evaluation cell. Returns whether there was a
+    /// cached build side to release.
+    pub(crate) fn release_cached_build(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        if let Some(stage) = plan.downcast_ref::<MaterializeExec>() {
+            return stage.release();
+        }
+
+        // Every stage is visited: a plan may hold more than one broadcast join.
+        let mut released = false;
+        for child in plan.children() {
+            released |= Self::release_cached_build(child);
+        }
+        released
+    }
+
+    /// Drops the cached build side and returns whether there was one to drop.
+    fn release(&self) -> bool {
+        let Some(evaluation) = self.inner.evaluation.get() else {
+            return false;
+        };
+        match evaluation.clone().now_or_never() {
+            Some(Ok(build)) => build.release(),
+            // A failed or in-flight evaluation holds nothing the pool could be given back.
+            Some(Err(_)) | None => false,
+        }
+    }
+
     /// Evaluates the build side once and returns the shared batches.
     ///
     /// Every caller - the first output partition and the merge stage - goes through this
@@ -223,10 +292,14 @@ impl MaterializeExec {
             .await
             .clone();
 
-        evaluation
+        let build = evaluation
             .await
-            .map(|build| build.batches.clone())
-            .map_err(|error| DataFusionError::from(&error))
+            .map_err(|error| DataFusionError::from(&error))?;
+        build.batches().ok_or_else(|| {
+            DataFusionError::Execution(
+                "the cached build side of the broadcast materialization was released".to_string(),
+            )
+        })
     }
 
     /// Rebuilds the stage over `build` with an empty evaluation cell: the cached outcome
@@ -266,10 +339,7 @@ impl MaterializeExec {
             })?;
             batches.push(batch);
         }
-        Ok(Arc::new(MaterializedBuild {
-            batches,
-            _reservation: reservation,
-        }))
+        Ok(Arc::new(MaterializedBuild::new(batches, reservation)))
     }
 }
 
@@ -859,6 +929,50 @@ mod tests {
             "dropping the stage returns the reservation to the pool"
         );
         assert_eq!(build, batches);
+    }
+
+    /// Releasing a stage hands the memory of its build side back to the pool, and later consumers
+    /// read the released state instead of the batches of a query that is no longer running.
+    #[tokio::test]
+    async fn releasing_the_cached_build_side_frees_the_pool() {
+        let build = vec![batch(vec![1i64; 128])];
+        let held = counted_memory(&build);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(held)))
+            .build()
+            .unwrap();
+        let pool = runtime.memory_pool.clone();
+        let context = Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)));
+        let (exec, executions) = materialize_exec(build.clone());
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec.clone());
+
+        assert_eq!(build, exec.materialize(context.clone()).await.unwrap());
+        assert_eq!(held, pool.reserved());
+
+        assert!(MaterializeExec::release_cached_build(&plan));
+        assert_eq!(
+            0,
+            pool.reserved(),
+            "the reservation of the released build side is returned to the pool"
+        );
+        assert!(
+            !MaterializeExec::release_cached_build(&plan),
+            "a build side is released once"
+        );
+
+        let err = exec
+            .materialize(context)
+            .await
+            .expect_err("the build side of the stage was released");
+        assert!(
+            err.to_string().contains("was released"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            1,
+            execution_count(&executions),
+            "a released stage reads its build side again instead of reporting the release"
+        );
     }
 
     /// The columns of a batch decoded from one buffer are slices of that buffer: the stage charges
