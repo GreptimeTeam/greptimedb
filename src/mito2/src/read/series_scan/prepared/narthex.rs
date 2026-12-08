@@ -264,9 +264,19 @@ impl SamplesFormatReader for NarthexSamplesReader {
         Ok(Box::pin(stream.and_then(|samples| async move {
             match samples {
                 MergeSamples::Batch(batch) => Ok(batch),
-                MergeSamples::FloatPut { .. } => Err(invalid("unexpected typed Put samples")),
+                MergeSamples::FloatPut { .. } | MergeSamples::Key(_) => {
+                    Err(invalid("expected Arrow samples"))
+                }
             }
         })))
+    }
+
+    fn read_series_keys(
+        &self,
+        table_id: Option<u32>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
+        self.reader.read_series_keys(table_id, memory_pool)
     }
 
     fn read_for_merge(
@@ -292,6 +302,7 @@ impl SamplesFormatReader for NarthexSamplesReader {
                 MergeSamples::FloatPut { block, .. } => {
                     block.sequence = PutSequence::Constant(sequence)
                 }
+                MergeSamples::Key(_) => return Err(invalid("unexpected discovery key")),
             }
             Ok(samples)
         })))
@@ -410,20 +421,23 @@ impl FormatReader for NarthexSeriesReader {
             let mut stream: BoxStream<'static, Result<ExactSeriesKey>> = if let Some(cached) = cached {
                 Box::pin(futures::stream::iter((0..cached.len()).map(move |i| Ok(cached[i].clone()))))
             } else {
-                Box::pin(samples.read(SamplesReadRequest {
-                    table_id: request.table_id,
-                    memory_pool: Some(pool),
-                    ..Default::default()
-                })?.and_then(|samples| async move {
-                    samples.into_key().ok_or_else(|| invalid("expected a series discovery key"))
-                }))
+                samples.read_series_keys(request.table_id, Some(pool))?
             };
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
+            let mut duplicates = 0;
             while let Some(key) = stream.try_next().await? {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
+                let already_discovered = request
+                    .discovered_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.binary_search(&key).is_ok());
+                if already_discovered {
+                    duplicates += 1;
+                    if capture.is_none() { continue; }
+                }
                 if let Some(filter) = &mut key_filter
                     && !filter.matches(key.bytes()).context(DecodeSnafu)?
                 {
@@ -455,6 +469,7 @@ impl FormatReader for NarthexSeriesReader {
                         *bytes += key_bytes;
                     }
                 }
+                if already_discovered { continue; }
                 keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;
@@ -464,6 +479,11 @@ impl FormatReader for NarthexSeriesReader {
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
             if let Some(((cache, (matches, bytes)), reservation)) = cache.zip(capture).zip(reservation.as_ref()) {
                 cache.insert(matches, bytes, reservation).await;
+            }
+            if duplicates != 0 {
+                crate::metrics::COLUMNAR_READ_COUNT
+                    .with_label_values(&["prepare_fallback_duplicate_keys"])
+                    .inc_by(duplicates);
             }
         }))
     }
@@ -557,7 +577,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 for bytes in keys {
                     let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(&key)) {
+                        && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
                         let batch = RecordBatch::try_new_with_options(schema.clone(), vec![],
                             &datatypes::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))
                             .context(NewRecordBatchSnafu)?;
@@ -587,7 +607,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     while end < batch.num_rows() && values.value(keys.keys().value(end) as usize) == bytes { end += 1; }
                     let key = ExactSeriesKey::from_sparse_key(bytes, &mut offsets)?;
                     if request.table_id.is_none_or(|table| key.id().table_id == table)
-                        && request.keys.as_ref().is_none_or(|keys| keys.contains(&key)) {
+                        && request.keys.as_ref().is_none_or(|keys| keys.keys().contains(&key)) {
                         yield SamplesBatch::Series { batch: projected.slice(start, end-start), key };
                     }
                     start = end;
@@ -678,7 +698,16 @@ mod tests {
             panic!("expected a float Put block from the dense SST");
         };
         assert!(matches!(block.sequence, PutSequence::Constant(200)));
-        assert_eq!(block.time.as_ref(), &(3..28).collect::<Vec<_>>());
+        assert!(matches!(
+            &block.time,
+            crate::series_index::format::SampleTimestamps::Regular(_)
+        ));
+        let mut timestamps = Vec::new();
+        block
+            .time
+            .view()
+            .append(0..block.time.len(), &mut timestamps);
+        assert_eq!(timestamps, (3..28).collect::<Vec<_>>());
         assert!(
             block
                 .values

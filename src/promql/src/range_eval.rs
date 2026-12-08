@@ -14,10 +14,10 @@
 
 //! Range-vector window evaluation of raw series onto an evaluation grid.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
@@ -129,25 +129,12 @@ pub(crate) struct FloatWindows<'a> {
     pub resets: &'a [CounterReset],
     /// Absolute position of `timestamps[0]`: a reset position is `base` plus a sample index.
     pub base: u64,
-    /// One range per window, ascending. Each is a half-open index range `[start, end)`; the time
-    /// window it was derived from is left-open, `(T - range_ms, T]`.
+    /// One half-open sample range `[start, end)` per window. Starts and ends are each
+    /// nondecreasing. The time window is left-open, `(T - range_ms, T]`.
     pub windows: &'a [Range<usize>],
     /// The evaluation timestamp of each window.
     pub eval_ts: &'a [i64],
     pub range_ms: i64,
-}
-
-impl FloatWindows<'_> {
-    /// The resets inside window `index`. Spans are relative to this batch's retained arrays, so
-    /// `base + span.start` is the absolute position of the span's first sample.
-    pub(crate) fn resets_of(&self, index: usize) -> &[CounterReset] {
-        let span = &self.windows[index];
-        resets_between(
-            self.resets,
-            self.base + span.start as u64,
-            self.base + span.end as u64,
-        )
-    }
 }
 
 /// Computes a batch of one field's windows at once, appending one result per window to `out`.
@@ -301,12 +288,14 @@ impl PendingBatch {
 }
 
 #[cfg(test)]
-static POSITION_COMPARISONS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static POSITION_COMPARISONS: Cell<u64> = const { Cell::new(0) };
+}
 
 #[inline]
 fn timestamp_le(timestamp: i64, eval_ts: i64) -> bool {
     #[cfg(test)]
-    POSITION_COMPARISONS.fetch_add(1, Ordering::Relaxed);
+    POSITION_COMPARISONS.with(|count| count.set(count.get() + 1));
     timestamp <= eval_ts
 }
 
@@ -338,19 +327,47 @@ fn accumulate(pending: &mut PendingBatch, index: usize, eval_ts: i64, fields: &[
 }
 
 fn expired_float_samples(timestamps: &[i64], lower: i128) -> usize {
-    // Scrape-aligned steps usually advance by zero or one sample. Use binary
-    // search when a step crosses more samples, including gaps or large steps.
+    // A bound outside the timestamp domain expires either no samples or all of them.
+    let Ok(lower_in_domain) = i64::try_from(lower) else {
+        return if lower < i128::from(i64::MIN) {
+            0
+        } else {
+            timestamps.len()
+        };
+    };
+    // Probe near the cursor before searching the retained buffer. A step may
+    // expire only a few samples even when the buffer holds many future points.
+    const PROBE: usize = 8;
     match timestamps {
         [] => 0,
-        [first, ..] if i128::from(*first) > lower => 0,
-        [_, second, rest @ ..] if i128::from(*second) <= lower => {
-            2 + rest.partition_point(|&timestamp| i128::from(timestamp) <= lower)
+        [first, ..] if *first > lower_in_domain => 0,
+        [_, second, rest @ ..] if *second <= lower_in_domain => {
+            let expired = |&timestamp: &i64| timestamp <= lower_in_domain;
+            if rest.get(PROBE - 1).is_some_and(expired) {
+                2 + PROBE + expired_float_tail(&rest[PROBE..], lower_in_domain)
+            } else {
+                2 + rest[..rest.len().min(PROBE - 1)].partition_point(expired)
+            }
         }
         _ => 1,
     }
 }
 
-/// Adds ready points for one float field with no range modifier.
+/// The small cursor probe already found expired samples. Search a prefix sized to
+/// the expired run so a large retained window does not make each step more expensive.
+#[inline(never)]
+fn expired_float_tail(timestamps: &[i64], lower: i64) -> usize {
+    let mut start = 0;
+    let mut end = timestamps.len().min(8);
+    while end < timestamps.len() && timestamps[end - 1] <= lower {
+        start = end;
+        end = timestamps.len().min(end.saturating_mul(2));
+    }
+    start + timestamps[start..end].partition_point(|&timestamp| timestamp <= lower)
+}
+
+/// Records a contiguous run of ready windows for one float field without a range modifier.
+/// When a gap is found, the cursor skips it and the caller publishes the run before resuming.
 fn accumulate_float_points(
     pending: &mut PendingBatch,
     cursor: &mut usize,
@@ -358,12 +375,14 @@ fn accumulate_float_points(
     grid: &[i64],
     spec: GridSpec,
     range: i128,
-) {
+) -> Range<usize> {
+    let spans = &mut pending.spans[0];
+    let mut start = *cursor;
     let times = field.window_times();
     let mut head = field.head;
     let mut end = pending.ends[0];
     let mut positioned = pending.positioned[0];
-    while *cursor < grid.len() && pending.indices.len() < EVALUATION_BATCH {
+    while *cursor < grid.len() && spans.len() < EVALUATION_BATCH {
         let eval_ts = grid[*cursor];
         head += expired_float_samples(&times[head..], i128::from(eval_ts) - range);
         let Some(&earliest) = times.get(head) else {
@@ -374,6 +393,10 @@ fn accumulate_float_points(
             let step = i128::from(spec.step_ms);
             let steps = (i128::from(earliest) - i128::from(spec.start_ms) + step - 1) / step;
             *cursor = usize::try_from(steps).map_or(grid.len(), |i| i.min(grid.len()));
+            if !spans.is_empty() {
+                break;
+            }
+            start = *cursor;
             continue;
         }
         end = end.max(head);
@@ -386,14 +409,13 @@ fn accumulate_float_points(
                 head + times[head..].partition_point(|&timestamp| timestamp_le(timestamp, eval_ts));
             positioned = true;
         }
-        pending.indices.push(*cursor);
-        pending.eval_ts.push(eval_ts);
-        pending.spans[0].push(head..end);
+        spans.push(head..end);
         *cursor += 1;
     }
     field.head = head;
     pending.ends[0] = end;
     pending.positioned[0] = positioned;
+    start..start + spans.len()
 }
 
 /// Runs the batch kernel over the accumulated points and appends its columns.
@@ -1164,16 +1186,24 @@ impl RangeEvaluator {
         fields: &SeriesFields,
         drop_stale: bool,
     ) -> Result<bool> {
-        let mut columns = Vec::with_capacity(fields.len());
-        for field in fields.iter() {
-            let Some(DenseSamplesRef::Float(values)) = field.dense() else {
+        let single;
+        let mut multiple;
+        let columns = if let [field] = fields.as_slice() {
+            let Some(values) = present_float_values(field) else {
                 return Ok(false);
             };
-            if values.null_count() != 0 {
-                return Ok(false);
+            single = [values];
+            single.as_slice()
+        } else {
+            multiple = Vec::with_capacity(fields.len());
+            for field in fields.iter() {
+                let Some(values) = present_float_values(field) else {
+                    return Ok(false);
+                };
+                multiple.push(values);
             }
-            columns.push(values.values().as_ref());
-        }
+            multiple.as_slice()
+        };
         // A stale marker in any field drops its whole row.
         let stale_rows = if drop_stale
             && columns
@@ -1181,7 +1211,7 @@ impl RangeEvaluator {
                 .any(|values| values.iter().any(|value| is_prometheus_stale_nan(*value)))
         {
             let mut stale = vec![false; timestamps.len()];
-            for values in &columns {
+            for values in columns {
                 for (row, dropped) in stale.iter_mut().enumerate() {
                     *dropped |= is_prometheus_stale_nan(values[row]);
                 }
@@ -1194,7 +1224,7 @@ impl RangeEvaluator {
             timestamps,
             windows,
             offset_ms,
-            &columns,
+            columns,
             stale_rows.as_deref(),
         )?;
         #[cfg(test)]
@@ -1441,7 +1471,7 @@ impl RangeEvaluator {
                 grid[..points_read].partition_point(|&timestamp| i128::from(timestamp) <= ready)
             })];
             while state.cursor < ready_grid.len() {
-                accumulate_float_points(
+                let positions = accumulate_float_points(
                     &mut self.pending,
                     &mut state.cursor,
                     field,
@@ -1449,16 +1479,25 @@ impl RangeEvaluator {
                     spec,
                     range,
                 );
-                flush_batch(
-                    kernel,
-                    &mut self.pending,
-                    std::slice::from_ref(field),
-                    self.window.range_ms,
-                    &mut self.row,
-                    &mut self.output,
+                if !positions.is_empty() {
                     #[cfg(test)]
-                    &mut self.batch_calls,
-                )?;
+                    {
+                        self.batch_calls += 1;
+                    }
+                    let batch = FloatWindows {
+                        timestamps: &field.timestamps,
+                        values: &field.values,
+                        resets: &field.resets,
+                        base: field.base,
+                        windows: &self.pending.spans[0],
+                        eval_ts: &ready_grid[positions.clone()],
+                        range_ms: self.window.range_ms,
+                    };
+                    let column = &mut self.pending.columns[0];
+                    kernel(&batch, column);
+                    self.output.push_float_span(positions, column)?;
+                    self.pending.spans[0].clear();
+                }
             }
         }
         let mut empty_tail = false;
@@ -1633,6 +1672,14 @@ impl RangeEvaluator {
             Replay::Once | Replay::EveryPoint => 1,
         }
     }
+}
+
+/// Borrows the values of one dense float field with no missing samples.
+fn present_float_values(field: &Samples) -> Option<&[f64]> {
+    let DenseSamplesRef::Float(values) = field.dense()? else {
+        return None;
+    };
+    (values.null_count() == 0).then_some(values.values().as_ref())
 }
 
 /// Computes the result of every field's window at one grid point.
