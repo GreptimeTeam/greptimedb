@@ -530,17 +530,22 @@ mod tests {
             (
                 "null",
                 "select",
-                "CREATE FLOW IF NOT EXISTS \"null\"\nSINK TO public.\"select\"",
+                "CREATE FLOW IF NOT EXISTS null\nSINK TO public.select",
             ),
             (
                 "interval",
                 "interval",
-                "CREATE FLOW IF NOT EXISTS \"interval\"\nSINK TO public.\"interval\"",
+                "CREATE FLOW IF NOT EXISTS interval\nSINK TO public.interval",
             ),
             (
                 "DailyFlow",
                 "Roll.Up",
                 "CREATE FLOW IF NOT EXISTS \"DailyFlow\"\nSINK TO public.\"Roll.Up\"",
+            ),
+            (
+                "DailyFlow",
+                "Roll\"\"Up",
+                "CREATE FLOW IF NOT EXISTS \"DailyFlow\"\nSINK TO public.\"Roll\"\"\"\"Up\"",
             ),
         ] {
             let sql = sql_of(flow_name, sink_table);

@@ -41,10 +41,6 @@ use datafusion::physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
 use sqlparser::ast::Ident;
-use sqlparser::keywords::{
-    Keyword, RESERVED_FOR_COLUMN_ALIAS, RESERVED_FOR_IDENTIFIER, RESERVED_FOR_TABLE_ALIAS,
-};
-use sqlparser::tokenizer::Token;
 use sqlparser_derive::{Visit, VisitMut};
 
 /// new Output struct with output data(previously Output) and output meta
@@ -286,32 +282,21 @@ pub enum AddColumnLocation {
 }
 
 /// Renders a stored name so that re-parsing it yields the same name: plain
-/// lowercase identifiers that the grammar still reads as a name stay bare,
-/// anything else is delimited.
+/// lowercase identifiers stay bare, anything else is delimited.
 pub fn ident_for_name(quote: char, name: &str) -> Ident {
     let mut chars = name.chars();
     let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
 
-    if plain && !is_reserved_name(name) {
-        Ident::new(name)
-    } else {
-        Ident::with_quote(quote, name)
+    if plain {
+        return Ident::new(name);
     }
-}
 
-/// Shape alone is not enough: `null`/`true`/`false` are literals, and the
-/// parser's reserved lists cover words it will not read as a bare name.
-fn is_reserved_name(name: &str) -> bool {
-    let keyword = match Token::make_word(name, None) {
-        Token::Word(word) => word.keyword,
-        _ => return false,
-    };
-
-    matches!(keyword, Keyword::NULL | Keyword::TRUE | Keyword::FALSE)
-        || RESERVED_FOR_TABLE_ALIAS.contains(&keyword)
-        || RESERVED_FOR_COLUMN_ALIAS.contains(&keyword)
-        || RESERVED_FOR_IDENTIFIER.contains(&keyword)
+    // `Ident`'s Display escapes via `escape_quoted_string`, which treats an
+    // already-doubled delimiter as escaped and leaves it alone. So double every
+    // delimiter here and hand back the finished text as an unquoted name.
+    let escaped = name.replace(quote, &format!("{quote}{quote}"));
+    Ident::new(format!("{quote}{escaped}{quote}"))
 }
 
 impl Display for AddColumnLocation {
@@ -350,20 +335,22 @@ mod tests {
     #[test]
     fn test_ident_for_name_delimits_only_what_must_be_delimited() {
         for (name, expected) in [
-            ("", "\"\""),
+            ("", r#""""#),
             ("_", "_"),
             ("_1", "_1"),
             ("a_b", "a_b"),
-            ("A", "\"A\""),
-            ("a.b", "\"a.b\""),
+            ("A", r#""A""#),
+            ("a.b", r#""a.b""#),
             (r#"a"b"#, r#""a""b""#),
-            ("null", "\"null\""),
-            ("select", "\"select\""),
-            ("true", "\"true\""),
-            ("interval", "\"interval\""),
-            ("0a", "\"0a\""),
-            ("数据库", "\"数据库\""),
-            // `time` is a keyword but not reserved in identifier position.
+            (r#"a""b"#, r#""a""""b""#),
+            (r#"a"""b"#, r#""a""""""b""#),
+            ("0a", r#""0a""#),
+            ("数据库", r#""数据库""#),
+            // Keywords are read as identifiers where a name is expected.
+            ("null", "null"),
+            ("select", "select"),
+            ("interval", "interval"),
+            ("true", "true"),
             ("time", "time"),
         ] {
             assert_eq!(

@@ -1831,11 +1831,15 @@ mod test {
 
         for (name, rendered) in [
             ("mydb", "CREATE DATABASE IF NOT EXISTS mydb"),
-            ("null", r#"CREATE DATABASE IF NOT EXISTS "null""#),
-            ("select", r#"CREATE DATABASE IF NOT EXISTS "select""#),
-            ("interval", r#"CREATE DATABASE IF NOT EXISTS "interval""#),
+            ("null", "CREATE DATABASE IF NOT EXISTS null"),
+            ("select", "CREATE DATABASE IF NOT EXISTS select"),
+            ("interval", "CREATE DATABASE IF NOT EXISTS interval"),
             ("Sales.EU", r#"CREATE DATABASE IF NOT EXISTS "Sales.EU""#),
             ("Sales\"EU", r#"CREATE DATABASE IF NOT EXISTS "Sales""EU""#),
+            (
+                "Sales\"\"EU",
+                r#"CREATE DATABASE IF NOT EXISTS "Sales""""EU""#,
+            ),
         ] {
             let ddl = ddl(name);
             assert_eq!(ddl, rendered, "name: {name}");
@@ -1859,10 +1863,11 @@ mod test {
 
         for (table, rendered_sink) in [
             ("out_num_cnt", "SINK TO public.out_num_cnt"),
-            ("null", r#"SINK TO public."null""#),
-            ("select", r#"SINK TO public."select""#),
-            ("interval", r#"SINK TO public."interval""#),
+            ("null", "SINK TO public.null"),
+            ("select", "SINK TO public.select"),
+            ("interval", "SINK TO public.interval"),
             ("Roll.Up", r#"SINK TO public."Roll.Up""#),
+            ("Roll\"\"Up", r#"SINK TO public."Roll""""Up""#),
         ] {
             let ddl = ddl(table);
             assert!(ddl.contains(rendered_sink), "table: {table}, got: {ddl}");

@@ -827,11 +827,14 @@ mod tests {
     fn test_add_column_after_roundtrips_column_name() {
         for (after, expected, rendered) in [
             ("prev", "prev", r#"AFTER prev"#),
-            (r#""null""#, "null", r#"AFTER "null""#),
-            (r#""select""#, "select", r#"AFTER "select""#),
-            (r#""interval""#, "interval", r#"AFTER "interval""#),
+            ("null", "null", r#"AFTER null"#),
+            ("select", "select", r#"AFTER select"#),
+            ("interval", "interval", r#"AFTER interval"#),
+            ("time", "time", r#"AFTER time"#),
             (r#""Prev.Col""#, "Prev.Col", r#"AFTER "Prev.Col""#),
             (r#""A""B""#, "A\"B", r#"AFTER "A""B""#),
+            (r#""A""""B""#, "A\"\"B", r#"AFTER "A""""B""#),
+            (r#""A""""""B""#, "A\"\"\"B", r#"AFTER "A""""""B""#),
         ] {
             let parse = |sql: &str| {
                 ParserContext::create_with_dialect(
