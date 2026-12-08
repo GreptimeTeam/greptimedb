@@ -1367,7 +1367,8 @@ pub async fn delete_files(
 #[derive(Clone, Copy)]
 enum UncommittedFile {
     Parquet { index_version: u64, has_index: bool },
-    Narthex { samples_parts: Option<usize> },
+    NarthexSamples { parts: Option<usize> },
+    NarthexSeriesIndex,
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1387,9 +1388,7 @@ impl SstWriteGuard for UncommittedSsts {
     async fn before_create_narthex(&self, file_id: RegionFileId) -> crate::error::Result<()> {
         self.files.lock().unwrap().insert(
             file_id.file_id(),
-            UncommittedFile::Narthex {
-                samples_parts: None,
-            },
+            UncommittedFile::NarthexSamples { parts: None },
         );
         Ok(())
     }
@@ -1426,12 +1425,10 @@ impl UncommittedSsts {
                         index_version: sst.index_metadata.version,
                         has_index: sst.index_metadata.file_size > 0,
                     },
-                    FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
-                        samples_parts: Some(samples.parts.len()),
+                    FileFormat::NarthexSamples(samples) => UncommittedFile::NarthexSamples {
+                        parts: Some(samples.parts.len()),
                     },
-                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
-                        samples_parts: None,
-                    },
+                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::NarthexSeriesIndex,
                 },
             );
         }
@@ -1478,17 +1475,19 @@ impl UncommittedSsts {
         let mut delete_index = false;
         let mut file_ids = Vec::new();
         let mut failure = None;
+        let region_dir = self.access_layer.build_region_dir(self.region_id);
         for (id, file) in files {
-            match file {
+            let dir = match file {
                 UncommittedFile::Parquet {
                     index_version,
                     has_index,
                 } => {
                     file_ids.push((id, index_version));
                     delete_index |= has_index;
+                    continue;
                 }
-                UncommittedFile::Narthex { samples_parts } => {
-                    if let Some(parts) = samples_parts
+                UncommittedFile::NarthexSamples { parts } => {
+                    if let Some(parts) = parts
                         && let Some(cache) =
                             self.cache_manager.as_ref().and_then(|c| c.write_cache())
                     {
@@ -1501,19 +1500,18 @@ impl UncommittedSsts {
                                 .await;
                         }
                     }
-
-                    if let Err(error) = self
-                        .access_layer
-                        .delete_narthex_artifact(self.region_id, id)
-                        .await
-                    {
-                        debug!(
-                            "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
-                            self.region_id
-                        );
-                        failure = Some(error);
-                    }
+                    location::narthex_samples_dir(&region_dir, id)
                 }
+                UncommittedFile::NarthexSeriesIndex => {
+                    location::narthex_series_index_dir(&region_dir, id)
+                }
+            };
+            if let Err(error) = self.access_layer.delete_narthex_dir(&dir).await {
+                debug!(
+                    "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
+                    self.region_id
+                );
+                failure = Some(error);
             }
         }
         delete_files(
