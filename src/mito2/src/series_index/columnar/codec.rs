@@ -111,7 +111,7 @@ pub(crate) struct PayloadDecoder {
 
 impl PayloadDecoder {
     /// Releases scratch above [`RELEASED_OUTPUT_BYTES`] before waiting for the remaining columns.
-    pub(crate) fn release(&mut self) {
+    pub(crate) fn release_output(&mut self) {
         self.output.truncate(RELEASED_OUTPUT_BYTES);
         self.output.shrink_to(RELEASED_OUTPUT_BYTES);
     }

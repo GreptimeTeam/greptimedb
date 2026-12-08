@@ -117,17 +117,18 @@ impl RawInput {
                     .as_any()
                     .downcast_ref::<TimestampMillisecondArray>()
                     .ok_or_else(|| invalid("invalid raw merge timestamp"))?;
-                (key, SampleTimeView::Explicit(time.values().as_ref()))
+                (key, SampleTimeView::Explicit(time.values()))
             }
             Self::FloatPut { key, block } => (key, block.time.view()),
         };
-        if timestamps.len() == 0 {
-            return Err(invalid("empty raw merge input"));
-        }
+        let last = timestamps
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| invalid("empty raw merge input"))?;
         Ok(Some((
             key,
             timestamps.timestamp(0),
-            timestamps.timestamp(timestamps.len() - 1),
+            timestamps.timestamp(last),
         )))
     }
 
@@ -627,8 +628,8 @@ mod tests {
     use std::sync::Arc;
 
     use datatypes::arrow::array::{
-        ArrayRef, DictionaryArray, Float64Array, TimestampMillisecondArray, UInt8Array,
-        UInt32Array, UInt64Array,
+        ArrayRef, BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
+        UInt8Array, UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::arrow::record_batch::RecordBatch;

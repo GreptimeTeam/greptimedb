@@ -1743,7 +1743,7 @@ fn payload_decoders_share_thread_context_and_release_large_output() {
     assert_eq!(first.decompress(&frame, 1, large.len()).unwrap(), large);
     assert_eq!(contexts + 1, codec::contexts_built());
     assert!(first.retained_output_bytes() > codec::RELEASED_OUTPUT_BYTES);
-    first.release();
+    first.release_output();
     assert!(first.retained_output_bytes() <= codec::RELEASED_OUTPUT_BYTES);
 
     let small = vec![3u8; 1024];
@@ -1752,6 +1752,6 @@ fn payload_decoders_share_thread_context_and_release_large_output() {
     assert_eq!(contexts + 1, codec::contexts_built());
     let retained = second.retained_output_bytes();
     assert!(retained >= small.len());
-    second.release();
+    second.release_output();
     assert_eq!(retained, second.retained_output_bytes());
 }

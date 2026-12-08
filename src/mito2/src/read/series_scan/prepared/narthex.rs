@@ -15,17 +15,19 @@
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{ArrayBuilder, ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::value::Value;
 use futures::{TryStreamExt, stream::BoxStream};
-use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
+use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+use mito_codec::row_converter::{PrimaryKeyCodec, SparseOffsetsCache, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
@@ -242,6 +244,14 @@ struct NarthexSamplesReader {
 }
 
 impl SamplesFormatReader for NarthexSamplesReader {
+    fn sample_discovery_cache(
+        &self,
+        table_id: Option<u32>,
+        predicates: Vec<(u32, Box<str>)>,
+    ) -> Option<SampleDiscoveryCache> {
+        self.reader.sample_discovery_cache(table_id, predicates)
+    }
+
     fn supports_page_batches(&self) -> bool {
         self.reader.supports_page_batches()
     }
@@ -427,10 +437,27 @@ impl FormatReader for NarthexSeriesReader {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if let Some(filter) = &mut key_filter
-                    && !filter.matches(key.bytes()).context(DecodeSnafu)?
-                {
-                    continue;
+                let duplicate = already_discovered(&key, request.discovered_keys.as_deref());
+                if duplicate {
+                    duplicates += 1;
+                    if capture.is_none() { continue; }
+                }
+                if let Some(filter) = &mut key_filter {
+                    match filter.matches(key.bytes()) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        // A scan normally skips this key. Preserve that behavior and drop
+                        // the incomplete cache entry.
+                        Err(_) if duplicate => {
+                            capture = None;
+                            crate::metrics::COLUMNAR_READ_COUNT
+                                .with_label_values(&["prepare_discovery_cache_key_decode"])
+                                .inc();
+                            if let Some(reservation) = &reservation { reservation.free(); }
+                            continue;
+                        }
+                        Err(error) => Err(error).context(DecodeSnafu)?,
+                    }
                 }
                 if let Some(((matches, bytes), reservation)) = capture.as_mut().zip(reservation.as_ref()) {
                     let key_bytes = key.bytes().len() + size_of::<ExactSeriesKey>() + 4 * size_of::<usize>();
@@ -458,10 +485,7 @@ impl FormatReader for NarthexSeriesReader {
                         *bytes += key_bytes;
                     }
                 }
-                if already_discovered(&key, request.discovered_keys.as_deref()) {
-                    duplicates += 1;
-                    continue;
-                }
+                if duplicate { continue; }
                 keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;
@@ -469,13 +493,13 @@ impl FormatReader for NarthexSeriesReader {
                 }
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
+            if let Some(((cache, (matches, bytes)), reservation)) = cache.zip(capture).zip(reservation.as_ref()) {
+                cache.insert(matches, bytes, reservation).await;
+            }
             if duplicates != 0 {
                 crate::metrics::COLUMNAR_READ_COUNT
                     .with_label_values(&["prepare_fallback_duplicate_keys"])
                     .inc_by(duplicates);
-            }
-            if let Some(((cache, (matches, bytes)), reservation)) = cache.zip(capture).zip(reservation.as_ref()) {
-                cache.insert(matches, bytes, reservation).await;
             }
         }))
     }
@@ -495,21 +519,28 @@ fn series_batch(
     keys: &[ExactSeriesKey],
     request: &SeriesReadRequest,
 ) -> Result<RecordBatch> {
-    let codec = SparsePrimaryKeyCodec::schemaless();
+    let positions: BTreeMap<_, _> = tags
+        .iter()
+        .enumerate()
+        .map(|(position, (id, _))| (*id, position))
+        .collect();
     let mut values: Vec<_> = tags
         .iter()
         .map(|_| StringBuilder::with_capacity(keys.len(), 0))
         .collect();
-    for key in keys {
-        let CompositeValues::Sparse(decoded) = codec.decode(key.bytes()).context(DecodeSnafu)?
-        else {
-            return Err(invalid("narthex series requires sparse keys"));
-        };
-        for ((id, _), column) in tags.iter().zip(&mut values) {
-            match decoded.get_or_null(*id) {
-                Value::String(value) => column.append_value(value.as_utf8()),
-                Value::Null => column.append_null(),
-                _ => return Err(invalid("narthex series requires string tags")),
+    let mut offsets = SparseOffsetsCache::new();
+    let mut value = Vec::new();
+    for (row, key) in keys.iter().enumerate() {
+        let mut view = SparsePrimaryKeyView::new(key.bytes(), &mut offsets).context(DecodeSnafu)?;
+        view.visit_labels(&mut value, |id, value| {
+            if let Some(&position) = positions.get(&id) {
+                values[position].append_option(value);
+            }
+        })
+        .context(DecodeSnafu)?;
+        for column in &mut values {
+            if column.len() == row {
+                column.append_null();
             }
         }
     }

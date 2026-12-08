@@ -844,6 +844,8 @@ async fn float_put_matches_generic_float_reads(
             )
         })
         .collect::<Vec<Sample>>();
+    let stored_key = new_sparse_primary_key(&["a", "b"], &metadata, 1, 7);
+    let exact_key = ExactSeriesKey::from_sparse_key(&stored_key, &mut Default::default()).unwrap();
     let input = batch(&metadata, &rows, true);
     let handle = build(&format, &store, metadata, &[input]).await;
     let (_, _, page, _) = root_page(&store, &handle).await;
@@ -853,6 +855,7 @@ async fn float_put_matches_generic_float_reads(
     assert_eq!(blocks[0].columns[3].payload.encoding, encoding);
     let reader = format.reader(store, handle).await.unwrap();
     let mut request = full_request();
+    request.keys = Some(Arc::new(std::iter::once(exact_key.clone()).collect()));
     request.start = Some(1);
     request.end = Some(30);
     let generic = reader
@@ -862,9 +865,10 @@ async fn float_put_matches_generic_float_reads(
         .await
         .unwrap();
     let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
-    let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
+    let Some(MergeSamples::FloatPut { key, block }) = scalar.try_next().await.unwrap() else {
         panic!("expected a float Put block");
     };
+    assert_eq!(key.bytes().as_ptr(), exact_key.bytes().as_ptr());
     let mut timestamps = Vec::new();
     block
         .time
@@ -914,10 +918,13 @@ async fn float_put_matches_generic_float_reads(
             else {
                 panic!("expected a float Put block");
             };
+            let mut timestamps = Vec::new();
+            block
+                .time
+                .view()
+                .append(0..block.time.len(), &mut timestamps);
             assert_eq!(
-                (0..block.time.len())
-                    .map(|i| block.time.view().timestamp(i))
-                    .collect::<Vec<_>>(),
+                timestamps.as_slice(),
                 expected.iter().map(|row| row.2).collect::<Vec<_>>()
             );
             match block.sequence {
@@ -2488,7 +2495,7 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
 }
 
 #[tokio::test]
-async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
+async fn boundary_blocks_coalesce_payloads_when_an_endpoint_is_selected() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let store = store();
@@ -2572,13 +2579,18 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
     let reads = reads.lock().unwrap();
-    // Both boundary blocks read timestamps before fetching remaining columns.
-    assert_eq!(10, reads.len());
-    assert_eq!(
-        Some(&timestamp_read),
-        reads
+    // Each of the two blocks has an endpoint in the time range, so its timestamp and
+    // remaining payload columns are fetched together.
+    assert_eq!(8, reads.len());
+    let payloads: Vec<_> = reads
+        .iter()
+        .filter(|(_, range)| range.offset() == HEADER_SIZE)
+        .collect();
+    assert_eq!(2, payloads.len());
+    assert!(
+        payloads
             .iter()
-            .find(|(_, range)| range.offset() == HEADER_SIZE)
+            .all(|(_, range)| range.size() > timestamp_read.1.size())
     );
 }
 
@@ -2689,10 +2701,13 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     // The first pool rejects read-ahead outright. The second admits the first 128-block,
-    // four-column window but leaves no room for block decoding. Both also hold the part's
-    // retained exact keys, which are charged to the scan pool before the window is attempted:
-    // 260 series x (key bytes + the struct + allocator rounding).
-    let keys_bytes = 260 * (new_sparse_primary_key(&["a", "b"], &m, 1, 0).len() + 32 + 64);
+    // four-column window alongside the key frame, its two offsets, and one decoded exact key.
+    // It leaves no room for decoding a block without releasing the window.
+    let key_len = new_sparse_primary_key(&["a", "b"], &m, 1, 0).len();
+    let keys_bytes = (input.len() + 1) * key_len
+        + 2 * std::mem::size_of::<u64>()
+        + std::mem::size_of::<reader::SelectedKey>()
+        + 64;
     for capacity in [
         64 * 1024,
         2 * first_window_bytes + 128 * 4 * 256 + keys_bytes,
@@ -2799,8 +2814,16 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
 
     let contexts = columnar_codec::contexts_built();
     let scratches = reader::scratches_built();
-    let batches = reader
-        .read(full_request())
+    let projection = [
+        "field_0",
+        "ts",
+        SEQUENCE,
+        OPERATION,
+        TABLE_ID_COLUMN,
+        TSID_COLUMN,
+    ];
+    let mut batches = reader
+        .read(request(&projection))
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
@@ -2808,6 +2831,19 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
 
     // Every block was read once, and all of them shared the stream's single decoder.
     assert_eq!(4, batches.len());
+    for batch in &mut batches {
+        assert_eq!(
+            projection,
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        *batch.batch_mut() = batch.project(&[4, 5, 1, 2, 3, 0]).unwrap();
+    }
     assert_eq!(rows, collect_rows(&batches));
     assert_eq!(
         contexts + 1,
@@ -2821,9 +2857,10 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     );
 }
 
-/// Streams own their output scratch and can reuse a decoder context on the same thread.
+/// Reuse is per stream, never shared: a second stream over the same artifact builds its own
+/// decoder and scratch and returns the same rows.
 #[tokio::test]
-async fn streams_reuse_the_thread_context_and_keep_separate_output_scratch() {
+async fn each_stream_owns_its_decoder_and_scratch() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -2852,7 +2889,8 @@ async fn streams_reuse_the_thread_context_and_keep_separate_output_scratch() {
     assert_eq!(2, first.len());
     assert_eq!(first.len(), second.len());
     assert_eq!(collect_rows(&first), collect_rows(&second));
-    assert_eq!(contexts + 1, columnar_codec::contexts_built());
+    // Two streams build two decoders and two scratches: one each, not one shared.
+    assert_eq!(contexts + 2, columnar_codec::contexts_built());
     assert_eq!(scratches + 2, reader::scratches_built());
 }
 
