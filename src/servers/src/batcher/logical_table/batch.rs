@@ -16,10 +16,9 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use catalog::CatalogManagerRef;
-use common_batcher::flush_limiter::FlushLimiter;
 use common_error::ext::BoxedError;
 use common_query::{WriteProgress, prelude};
-use common_telemetry::{debug, warn};
+use common_telemetry::debug;
 use operator::write_dispatcher::TrackedWrite;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
@@ -47,43 +46,6 @@ pub(crate) struct Batch {
     pub(crate) db_string: String,
     pub(crate) ctx: QueryContextRef,
     pub(crate) waiters: Vec<FlushWaiter>,
-}
-
-/// Spawns a physical flush with the configured concurrency limit.
-pub(crate) async fn spawn_flush(
-    flush: Batch,
-    partition_manager: PartitionRuleManagerRef,
-    write_dispatcher: WriteDispatcherRef,
-    catalog_manager: CatalogManagerRef,
-    flow_notification_tx: FlowNotifier,
-    flush_limiter: FlushLimiter,
-) {
-    match flush_limiter.acquire().await {
-        Ok(permit) => {
-            tokio::spawn(async move {
-                let _permit = permit;
-                flush_batch_with_managers(
-                    flush,
-                    partition_manager,
-                    write_dispatcher,
-                    catalog_manager,
-                    flow_notification_tx,
-                )
-                .await;
-            });
-        }
-        Err(err) => {
-            warn!(err; "Flush semaphore closed, flushing inline");
-            flush_batch_with_managers(
-                flush,
-                partition_manager,
-                write_dispatcher,
-                catalog_manager,
-                flow_notification_tx,
-            )
-            .await;
-        }
-    }
 }
 
 /// Connects shared routing and dispatch dependencies to a physical flush.

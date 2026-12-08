@@ -229,6 +229,7 @@ where
 
     /// Cleans runtime state for a region that is no longer available to serve requests.
     pub(crate) async fn cleanup_dropped_region_runtime_state(&mut self, region_id: RegionId) {
+        self.fail_region_stalled_requests_as_not_found(&region_id);
         // A successful flush may hand off DROP before queued ALTERs and edits resume.
         // Reject their waiters here because the removed region has no next turn.
         self.reject_region_requests_as_not_found(region_id);
