@@ -278,6 +278,7 @@ impl WorkerGroup {
 
         let workers = (0..config.num_workers)
             .map(|id| {
+                let id_string = id.to_string();
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -308,8 +309,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
-                    #[cfg(test)]
-                    stalling_count: None,
+                    stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
                 }
                 .start()
             })
@@ -593,6 +593,13 @@ impl WorkerGroup {
         let wal = Wal::new(log_store);
         let workers = (0..config.num_workers)
             .map(|id| {
+                #[cfg(test)]
+                let stalling_count = IntGauge::new("test_write_stalling", "test").unwrap();
+                #[cfg(not(test))]
+                let stalling_count = {
+                    let id_string = id.to_string();
+                    WRITE_STALLING.with_label_values(&[&id_string])
+                };
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -623,8 +630,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
-                    #[cfg(test)]
-                    stalling_count: Some(IntGauge::new("test_write_stalling", "test").unwrap()),
+                    stalling_count,
                 }
                 .start()
             })
@@ -773,8 +779,7 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
-    #[cfg(test)]
-    stalling_count: Option<IntGauge>,
+    stalling_count: IntGauge,
 }
 
 impl<S: LogStore> WorkerStarter<S> {
@@ -816,13 +821,7 @@ impl<S: LogStore> WorkerStarter<S> {
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
         #[cfg(test)]
-        let stalling_count = self
-            .stalling_count
-            .unwrap_or_else(|| WRITE_STALLING.with_label_values(&[&id_string]));
-        #[cfg(not(test))]
-        let stalling_count = WRITE_STALLING.with_label_values(&[&id_string]);
-        #[cfg(test)]
-        let worker_stalling_count = stalling_count.clone();
+        let worker_stalling_count = self.stalling_count.clone();
         let mut worker_thread = RegionWorkerLoop {
             id: self.id,
             config: self.config.clone(),
@@ -869,7 +868,7 @@ impl<S: LogStore> WorkerStarter<S> {
             last_periodical_check_millis: now,
             flush_sender: self.flush_sender,
             flush_receiver: self.flush_receiver,
-            stalling_count,
+            stalling_count: self.stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
             region_edit_queues: RegionEditQueues::default(),
