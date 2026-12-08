@@ -1412,7 +1412,9 @@ async fn read_block(
                     .entry("float_put_sequences_deferred")
                     .or_default() += 1;
                 let payload = sequence_column.payload;
-                let bytes = payload_buffer(&scratch.buffers, payload.offset)
+                let bytes = scratch
+                    .buffers
+                    .get(&payload.offset)
                     .ok_or_else(|| invalid("missing prefetched sample column"))?;
                 // Retaining a slice would pin the entire shared read-ahead allocation.
                 let bytes = bytes::Bytes::copy_from_slice(bytes);
