@@ -34,14 +34,16 @@
 //!   The frontend plans and executes it, binds the produced batches into the data slot,
 //!   and ships the plan with the data to the regions.
 //!
+//! The stage publishes no remote dynamic filters. Its output spans both joined tables, and a
+//! region remaps a pushed filter to its plan by unqualified column name, so a filter on a
+//! column both sides share (`ts`) would land on the other side and silently drop rows.
+//!
 //! [`MaterializedInput`]: crate::dist_plan::MaterializedInput
 
 use std::sync::Arc;
 
 use datafusion_common::{DFSchemaRef, Result};
 use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
-
-use crate::dist_plan::RemoteDynFilterProducerId;
 
 /// A merge stage whose remote join reads its build side from a materialized data slot.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -59,8 +61,6 @@ pub struct MaterializeBroadcastJoin {
     build_input: LogicalPlan,
     /// Schema exposed to the local stage, i.e. the schema of `remote_input`.
     output_schema: DFSchemaRef,
-    /// Assigned after dist-plan rewriting so rewriters only deal with plan shape.
-    remote_dyn_filter_producer_id: Option<RemoteDynFilterProducerId>,
 }
 
 impl PartialOrd for MaterializeBroadcastJoin {
@@ -69,20 +69,15 @@ impl PartialOrd for MaterializeBroadcastJoin {
             remote_input,
             build_input,
             output_schema,
-            remote_dyn_filter_producer_id,
         } = self;
         let Self {
             remote_input: other_remote_input,
             build_input: other_build_input,
             output_schema: other_output_schema,
-            remote_dyn_filter_producer_id: other_remote_dyn_filter_producer_id,
         } = other;
 
-        let ordering = (remote_input, build_input, remote_dyn_filter_producer_id).partial_cmp(&(
-            other_remote_input,
-            other_build_input,
-            other_remote_dyn_filter_producer_id,
-        ));
+        let ordering =
+            (remote_input, build_input).partial_cmp(&(other_remote_input, other_build_input));
         match ordering {
             Some(std::cmp::Ordering::Equal) if output_schema != other_output_schema => None,
             ordering => ordering,
@@ -146,7 +141,6 @@ impl MaterializeBroadcastJoin {
             output_schema: remote_input.schema().clone(),
             remote_input,
             build_input,
-            remote_dyn_filter_producer_id: None,
         }
     }
 
@@ -171,23 +165,42 @@ impl MaterializeBroadcastJoin {
         &self.build_input
     }
 
-    /// The remote dynamic filter producer assigned after dist-plan rewriting, if any.
-    pub(crate) fn remote_dyn_filter_producer_id(&self) -> Option<RemoteDynFilterProducerId> {
-        self.remote_dyn_filter_producer_id
-    }
+    /// The probe fragment of the remote join: the plan the regions read for the probe side.
+    ///
+    /// It is the only table scan of `remote_input`, so it selects the regions the stage runs on
+    /// and the partition predicates of the stage come from it.
+    pub fn probe_input(&self) -> Option<&LogicalPlan> {
+        fn probe_of(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+            if let LogicalPlan::Join(join) = plan {
+                if is_data_slot(&join.left) {
+                    return Some(&join.right);
+                }
+                if is_data_slot(&join.right) {
+                    return Some(&join.left);
+                }
+                return None;
+            }
 
-    pub fn with_remote_dyn_filter_producer_id(
-        mut self,
-        remote_dyn_filter_producer_id: RemoteDynFilterProducerId,
-    ) -> Self {
-        self.remote_dyn_filter_producer_id = Some(remote_dyn_filter_producer_id);
-        self
+            match plan.inputs().as_slice() {
+                [input] => probe_of(input),
+                _ => None,
+            }
+        }
+
+        fn is_data_slot(plan: &LogicalPlan) -> bool {
+            matches!(plan, LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<crate::dist_plan::MaterializedInput>())
+        }
+
+        probe_of(&self.remote_input)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use datafusion_expr::{LogicalPlanBuilder, col, lit};
+
+    use crate::dist_plan::MaterializedInput;
 
     use super::*;
 
@@ -218,6 +231,31 @@ mod tests {
 
         assert_eq!(vec![node.build_input()], node.inputs());
         assert_eq!(node.remote_input().schema(), node.schema());
+    }
+
+    #[test]
+    fn probe_input_skips_the_data_slot_and_the_schema_projection() {
+        let probe = literal_plan("probe");
+        let slot = MaterializedInput::new(literal_plan("slot").schema().clone(), Vec::new())
+            .into_logical_plan();
+        let join = LogicalPlanBuilder::from(slot)
+            .join_on(
+                probe.clone(),
+                datafusion_expr::JoinType::Inner,
+                vec![col("slot").eq(col("probe"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        // A swapped join restores its output order with a projection above the template join.
+        let remote_input = LogicalPlanBuilder::from(join)
+            .project(vec![col("probe")])
+            .unwrap()
+            .build()
+            .unwrap();
+        let node = MaterializeBroadcastJoin::new(remote_input, literal_plan("build"));
+
+        assert_eq!(Some(&probe), node.probe_input());
     }
 
     #[test]

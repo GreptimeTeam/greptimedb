@@ -15,13 +15,16 @@
 //! The local half of a materialized broadcast join, as a physical plan node.
 //!
 //! [`MaterializeExec`] runs the build side once on the frontend. Its output is shared
-//! through a [`tokio::sync::OnceCell`], so the two consumers - the stage itself and the merge
-//! stage that binds the batches into the remote join template - observe the same evaluation,
-//! the same value and the same failure:
+//! through a [`tokio::sync::OnceCell`] holding one shared future, so the two consumers - the
+//! stage itself and the merge stage that binds the batches into the remote join template -
+//! observe the same evaluation, the same value and the same failure:
 //!
-//! * the first caller drives the materialization, every later caller awaits the same cell,
+//! * the first caller drives the materialization, every later caller awaits the same future,
+//!   which keeps its position in the build side's stream when a waiter goes away,
 //! * the read runs inside the callers, not in a background task, so dropping every waiter
-//!   pauses it.
+//!   pauses it,
+//! * a failure is part of the cached outcome, so no later caller reads the build side again.
+//!   The build side may sit below a `RepartitionExec`, which cannot be polled twice.
 //!
 //! The materialization collects every batch of the build side and has no run-time row limit of its
 //! own: whether a build side is small enough to broadcast is a planning decision, taken from the
@@ -43,8 +46,16 @@ use datafusion::physical_plan::{
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_physical_expr::EquivalenceProperties;
-use futures_util::StreamExt;
+use futures_util::future::{BoxFuture, Shared};
+use futures_util::{FutureExt, StreamExt};
 use tokio::sync::OnceCell;
+
+/// The terminal outcome of the build side: the batches, or the error every caller observes.
+type Evaluation = std::result::Result<Vec<RecordBatch>, Arc<DataFusionError>>;
+
+/// One evaluation, cloned by every caller, so a waiter that is dropped resumes it instead of
+/// starting the build side again.
+type SharedEvaluation = Shared<BoxFuture<'static, Evaluation>>;
 
 /// Materializes the build side of a broadcast join and shares the batches with the
 /// merge stage that publishes them.
@@ -56,7 +67,7 @@ pub struct MaterializeExec {
 struct Inner {
     build: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
-    result: Arc<OnceCell<Vec<RecordBatch>>>,
+    evaluation: Arc<OnceCell<SharedEvaluation>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -85,7 +96,7 @@ impl MaterializeExec {
                 properties: properties_of(&schema),
                 schema,
                 build,
-                result: Arc::new(OnceCell::new()),
+                evaluation: Arc::new(OnceCell::new()),
             }),
         }
     }
@@ -93,45 +104,38 @@ impl MaterializeExec {
     /// Evaluates the build side once and returns the shared batches.
     ///
     /// Every caller - the first output partition and the merge stage - goes through this
-    /// method, so the build plan is read exactly once and a failure reaches all of
-    /// them. A failed evaluation leaves the cell empty, so a later caller would run the
-    /// build side again; nothing polls the cell twice here, because a failure of this
-    /// stage is answered by the query level fallback.
+    /// method, so the build plan is read exactly once and a failure reaches all of them as a
+    /// [`DataFusionError::Shared`], which keeps the original error in its chain.
     pub async fn materialize(&self, context: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
         let build = self.inner.build.clone();
-        self.inner
-            .result
-            .get_or_try_init(move || Self::evaluate(build, context))
+        let evaluation = self
+            .inner
+            .evaluation
+            .get_or_init(|| std::future::ready(Self::evaluate(build, context).boxed().shared()))
             .await
-            .cloned()
+            .clone();
+
+        evaluation
+            .await
+            .map_err(|error| DataFusionError::from(&error))
     }
 
-    /// Rebuilds the stage over `build`, keeping the shared evaluation of this instance.
+    /// Rebuilds the stage over `build` with an empty evaluation cell: the cached outcome
+    /// belongs to the previous build side.
     fn with_build(&self, build: Arc<dyn ExecutionPlan>) -> Self {
-        let schema = build.schema();
-        Self {
-            inner: Arc::new(Inner {
-                properties: properties_of(&schema),
-                schema,
-                build,
-                result: self.inner.result.clone(),
-            }),
-        }
+        Self::new(build)
     }
 
     /// Fully consumes the build side, whatever its size.
-    async fn evaluate(
-        build: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
-    ) -> Result<Vec<RecordBatch>> {
+    async fn evaluate(build: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>) -> Evaluation {
         // The build side is distributed by region: coalesce all of its partitions,
         // otherwise only the first region of the build side is broadcast.
         let coalesced = CoalescePartitionsExec::new(build);
-        let mut stream = coalesced.execute(0, context)?;
+        let mut stream = coalesced.execute(0, context).map_err(Arc::new)?;
 
         let mut batches = Vec::new();
         while let Some(batch) = stream.next().await {
-            batches.push(batch?);
+            batches.push(batch.map_err(Arc::new)?);
         }
         Ok(batches)
     }
@@ -236,8 +240,8 @@ pub(crate) mod test_support {
     use datafusion::physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     };
-    use datafusion_common::Result;
     use datafusion_common::tree_node::TreeNodeRecursion;
+    use datafusion_common::{DataFusionError, Result};
     use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
 
     /// Emits `batches` as its only partition and counts every execution.
@@ -398,13 +402,91 @@ pub(crate) mod test_support {
             )))
         }
     }
+
+    /// Fails instead of producing rows, and counts every execution like [`CountingBuild`].
+    #[derive(Debug)]
+    pub(crate) struct FailingBuild {
+        schema: SchemaRef,
+        properties: Arc<PlanProperties>,
+        executions: Arc<AtomicUsize>,
+        message: String,
+    }
+
+    impl FailingBuild {
+        pub(crate) fn new(schema: SchemaRef, message: &str) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let build = Arc::new(Self {
+                properties: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Final,
+                    Boundedness::Bounded,
+                )),
+                schema,
+                executions: executions.clone(),
+                message: message.to_string(),
+            });
+            (build, executions)
+        }
+    }
+
+    impl DisplayAs for FailingBuild {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "FailingBuild")
+        }
+    }
+
+    impl ExecutionPlan for FailingBuild {
+        fn name(&self) -> &str {
+            "FailingBuild"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            let message = self.message.clone();
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::once(async move { Err(DataFusionError::Execution(message)) }),
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::test_support::CountingBuild;
+    use super::test_support::{CountingBuild, FailingBuild};
     use super::*;
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -507,5 +589,80 @@ mod tests {
             execution_count(&executions),
             "reset_state drops the materialized batches, so the build side is read again"
         );
+    }
+
+    /// A failed build side is part of the cached outcome: the second consumer of the stage
+    /// observes the same failure instead of reading the build side again, which a
+    /// `RepartitionExec` below the stage cannot survive.
+    #[tokio::test]
+    async fn caches_a_failed_evaluation_for_every_consumer() {
+        const MARKER: &str = "broadcast build side failed";
+        let (build, executions) = FailingBuild::new(int64_schema(), MARKER);
+        let exec = MaterializeExec::new(build);
+
+        for _ in 0..3 {
+            let error = exec
+                .materialize(context())
+                .await
+                .expect_err("the build side fails");
+            assert!(
+                matches!(error, DataFusionError::Shared(_)),
+                "a cached failure is shared with every consumer, got {error:?}"
+            );
+            let source = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<DataFusionError>())
+                .expect("the shared error keeps the original error in its chain");
+            assert!(
+                matches!(source, DataFusionError::Execution(message) if message == MARKER),
+                "the original error must stay reachable, got {source:?}"
+            );
+        }
+        assert_eq!(
+            1,
+            execution_count(&executions),
+            "a failure must be cached like a value"
+        );
+
+        let stream = exec.execute(0, context()).unwrap();
+        let batches: Vec<_> = stream.collect().await;
+        assert_eq!(1, batches.len());
+        assert!(batches[0].is_err());
+        assert_eq!(
+            1,
+            execution_count(&executions),
+            "the output stream must reuse the cached failure"
+        );
+    }
+
+    /// Replacing the build side drops the cached outcome: the batches of the previous child
+    /// must not be returned for the new one.
+    #[tokio::test]
+    async fn replacing_the_build_side_drops_the_cached_batches() {
+        let (exec, executions) = materialize_exec(vec![batch(vec![7])]);
+        let exec = Arc::new(exec);
+        assert_eq!(
+            vec![batch(vec![7])],
+            exec.materialize(context()).await.unwrap()
+        );
+        assert_eq!(1, execution_count(&executions));
+
+        let (replacement, replacement_executions) =
+            CountingBuild::new(vec![batch(vec![9])], int64_schema());
+        let rebuilt = exec
+            .replace_children(
+                vec![replacement],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+        let rebuilt = rebuilt
+            .downcast_ref::<MaterializeExec>()
+            .expect("replacing the child keeps the stage type");
+
+        assert_eq!(
+            vec![batch(vec![9])],
+            rebuilt.materialize(context()).await.unwrap(),
+            "the new build side is read instead of the cached batches of the old one"
+        );
+        assert_eq!(1, execution_count(&replacement_executions));
     }
 }
