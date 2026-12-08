@@ -35,13 +35,14 @@ use std::time::Instant;
 
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::{BoxedError, ErrorExt};
+use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
 use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
@@ -138,6 +139,21 @@ pub struct MetricEngine {
 
 #[async_trait]
 impl RegionEngine for MetricEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
+        if !self.inner.is_physical_region(region_id) {
+            return Err(BoxedError::new(PlainError::new(
+                format!("Index snapshots require a physical metric region: {region_id}"),
+                StatusCode::Unsupported,
+            )));
+        }
+        self.inner
+            .mito
+            .index_snapshot(utils::to_data_region_id(region_id))
+    }
+
     /// Name of this engine
     fn name(&self) -> &str {
         METRIC_ENGINE_NAME
@@ -804,6 +820,21 @@ mod test {
     use crate::test_util::{
         TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
     };
+
+    #[tokio::test]
+    async fn test_index_snapshot_forwarding() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let physical = env.default_physical_region_id();
+        let snapshot = env.metric().index_snapshot(physical).unwrap();
+        assert_eq!(
+            snapshot.metadata().region_id,
+            utils::to_data_region_id(physical)
+        );
+
+        let result = env.metric().index_snapshot(env.default_logical_region_id());
+        assert_eq!(result.err().unwrap().status_code(), StatusCode::Unsupported);
+    }
 
     #[tokio::test]
     async fn test_build_series_index_forwarding() {

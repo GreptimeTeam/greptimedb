@@ -199,6 +199,24 @@ pub enum PermissionReq<'a> {
     GrpcRequest(&'a Request),
     SqlStatement(&'a Statement),
     Action(PermissionAction),
+    /// Accesses a catalog-scoped pipeline management endpoint.
+    ///
+    /// For read actions, `name` is `None` for untargeted checks such as inline `_dryrun`,
+    /// which succeed when the caller may read any pipeline in `catalog`.
+    Pipeline {
+        catalog: &'a str,
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
+    /// Accesses a catalog-scoped dashboard management endpoint.
+    ///
+    /// For read actions, `name` is `None` for the initial list-endpoint gate before per-item
+    /// filtering, which succeeds when the caller may read any dashboard in `catalog`.
+    Dashboard {
+        catalog: &'a str,
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
     /// Enumerates a schema's metadata without accessing any table data.
     SchemaRead {
         catalog: &'a str,
@@ -219,7 +237,9 @@ impl<'a> PermissionReq<'a> {
                 !matches!(query_request.query, Some(Query::InsertIntoPlan(_)))
             }
             PermissionReq::SqlStatement(stmt) => stmt.is_readonly(),
-            PermissionReq::Action(action) => action.access_mode() == AccessMode::Read,
+            PermissionReq::Action(action)
+            | PermissionReq::Pipeline { action, .. }
+            | PermissionReq::Dashboard { action, .. } => action.access_mode() == AccessMode::Read,
             PermissionReq::SchemaRead { .. } => true,
 
             PermissionReq::GrpcRequest(_) | PermissionReq::BulkInsert { .. } => false,
@@ -723,6 +743,37 @@ mod tests {
                 "{}",
                 action.name()
             );
+
+            if matches!(action, PIPELINE_QUERY | PIPELINE_INSERT | PIPELINE_DELETE) {
+                for name in [None, Some("etl")] {
+                    let pipeline_req = PermissionReq::Pipeline {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        pipeline_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
+            if matches!(action, DASHBOARD_QUERY | DASHBOARD_SAVE | DASHBOARD_DELETE) {
+                for name in [None, Some("ops")] {
+                    let dashboard_req = PermissionReq::Dashboard {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        dashboard_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
 
             for (permission_mode, allowed) in [
                 (PermissionMode::ReadOnly, access_mode == AccessMode::Read),

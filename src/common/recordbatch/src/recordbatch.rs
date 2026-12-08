@@ -25,6 +25,8 @@ use datatypes::arrow::array::{Array, AsArray, OffsetSizeTrait, RecordBatchOption
 use datatypes::arrow::util::bit_util;
 use datatypes::prelude::DataType;
 use datatypes::schema::SchemaRef;
+use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::samples::DenseSamplesRef;
 use datatypes::vectors::{Helper, VectorRef};
 use serde::ser::{Error, SerializeStruct};
 use serde::{Serialize, Serializer};
@@ -58,7 +60,6 @@ impl RecordBatch {
         // corresponding to view arrays. What we can do is to only cast them.
         // As to "temporary": we are planing to use Arrow's RecordBatch directly in the read path.
         // the casting here will be removed in the end.
-        // TODO(LFC): Remove the casting here once `Batch` is no longer used.
         let arrow_arrays = Self::cast_view_arrays(schema.arrow_schema(), arrow_arrays)?;
 
         let df_record_batch = DfRecordBatch::try_new(schema.arrow_schema().clone(), arrow_arrays)
@@ -83,7 +84,6 @@ impl RecordBatch {
         // corresponding to view arrays. What we can do is to only cast them.
         // As to "temporary": we are planing to use Arrow's RecordBatch directly in the read path.
         // the casting here will be removed in the end.
-        // TODO(LFC): Remove the casting here once `Batch` is no longer used.
         let arrow_arrays = Self::cast_view_arrays(&arrow_schema, arrow_arrays)?;
 
         let df_record_batch = DfRecordBatch::try_new(arrow_schema, arrow_arrays)
@@ -332,6 +332,43 @@ impl RecordBatch {
             }
         }
     }
+}
+
+/// Returns the logical output bytes of a raw series chunk.
+///
+/// Includes the visible key, label strings, timestamps, and all sample buffers. Each histogram
+/// segment carries its index slice and shared table.
+pub fn raw_series_chunk_memory_size(chunk: &RawSeriesChunk) -> usize {
+    let bytes = chunk
+        .primary_key
+        .len()
+        .saturating_add(
+            chunk
+                .metric
+                .as_ref()
+                .map_or(0, |labels| labels.logical_byte_size()),
+        )
+        .saturating_add(chunk.time.len().saturating_mul(size_of::<i64>()));
+    chunk
+        .fields
+        .iter()
+        .flat_map(|field| field.segments())
+        .fold(bytes, |bytes, segment| {
+            let sample_bytes = match segment.dense() {
+                Some(DenseSamplesRef::Float(values)) => logical_column_memory_size(values),
+                Some(DenseSamplesRef::Histogram(values)) => {
+                    logical_column_memory_size(values.indices())
+                        .saturating_add(logical_column_memory_size(values.batch().as_arrow()))
+                }
+                Some(DenseSamplesRef::Mixed(values)) => logical_column_memory_size(values.floats())
+                    .saturating_add(logical_column_memory_size(values.histograms().indices()))
+                    .saturating_add(logical_column_memory_size(
+                        values.histograms().batch().as_arrow(),
+                    )),
+                None => 0,
+            };
+            bytes.saturating_add(sample_bytes)
+        })
 }
 
 /// Returns Arrow's logical slice memory size of a single column.

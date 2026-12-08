@@ -124,9 +124,19 @@ pub(crate) async fn create_region(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> (String, Vec<api::v1::ColumnSchema>) {
-    let request = CreateRequestBuilder::new()
+    create_region_at(engine, region_id, PathType::Bare).await
+}
+
+/// As [create_region], at a path of `path_type`.
+pub(crate) async fn create_region_at(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    path_type: PathType,
+) -> (String, Vec<api::v1::ColumnSchema>) {
+    let mut request = CreateRequestBuilder::new()
         .insert_option(WAL_OPTIONS_KEY, &wal_options()[WAL_OPTIONS_KEY])
         .build();
+    request.path_type = path_type;
     let table_dir = request.table_dir.clone();
     let schema = rows_schema(&request);
     engine
@@ -531,9 +541,18 @@ pub(crate) async fn create_leased_region_on(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> (String, Vec<ColumnSchema>, Instant) {
+    create_leased_region_at(engine, region_id, PathType::Bare).await
+}
+
+/// As [create_leased_region_on], at a path of `path_type`.
+pub(crate) async fn create_leased_region_at(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    path_type: PathType,
+) -> (String, Vec<ColumnSchema>, Instant) {
     engine.require_write_lease();
     engine.freeze_lease_clock(Instant::now());
-    let (table_dir, schema) = create_region(engine, region_id).await;
+    let (table_dir, schema) = create_region_at(engine, region_id, path_type).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     engine
         .set_region_role_with_lease(
@@ -1135,7 +1154,14 @@ async fn test_fenced_region_refuses_downgrade(#[case] state: SettableRegionRoleS
     let mut env = TestEnv::with_prefix("downgrade-fenced-region").await;
     let region_id = RegionId::new(1, 1);
     let (engine, _log_store, _, _, _) = create_leased_region(&mut env, region_id).await;
-    fence(&engine.get_region(region_id).unwrap()).await;
+    let region = engine.get_region(region_id).unwrap();
+    fence(&region).await;
+    // The refusal comes before asking whether the caller gave up.
+    let result = region.set_role_state_gracefully(state, async {}, || unreachable!());
+    assert_eq!(
+        StatusCode::RegionBusy,
+        result.await.unwrap_err().status_code()
+    );
 
     let response = engine
         .set_region_role_state_gracefully(region_id, state)
@@ -2652,7 +2678,8 @@ async fn test_downgrade_without_write_leases_flushes_logged_rows() {
 }
 
 /// A change to Follower waits for its last entry to become durable without holding the region,
-/// stops waiting once nobody waits for its reply, and still completes the change.
+/// and stops waiting once nobody waits for its reply; the change, made under the manifest lock
+/// while its caller still waited, stays complete.
 #[tokio::test]
 async fn test_abandoned_follower_change_stops_waiting() {
     let mut env = TestEnv::with_prefix("abandoned-follower-change").await;

@@ -61,6 +61,10 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   a factory they return no procedure. Drain skips followers unless a factory is installed.
   With a factory, it batches both roles and excludes existing peers when choosing destinations.
   The configurator registers the follower recovery loader during construction.
+  A source that keeps refusing the downgrade (`write_fence_unconfirmed`) past its lease deadline
+  is rolled back, never taken over; a source that is unreachable from the start keeps the
+  slow path. `DowngradeLeaderRegion::downgrade_region_with_retry` documents which failed
+  attempts count as a refusal.
 - **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
   predicate as gRPC procedure submission. Drain submissions and restoring scheduling
   wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
@@ -89,14 +93,15 @@ provider is configured; retain the cross-entry-point rejection/state tests.
   `cache_invalidator.rs` and the heartbeat publish handler.
 - **Affinity**: `common-meta/affinity.rs` defines requirements, matching, batch
   resolution, and the query allocation-context provider. The selector factory
-  optionally supplies a resolver shared by DDL allocation and the region
-  supervisor; without one, allocation skips source lookup. DDL configurators can
-  install a query provider before procedure loaders are registered. Repartition
-  and failover resolve source requirements before selection. Each selector allows
-  one unconstrained retry on candidate shortage when its context permits it.
-  Failover always permits this retry and continues without affinity when source
-  resolution fails or returns no requirements; DDL/repartition retain their own
-  policy. Candidate discovery errors still propagate. Procedure state is unchanged.
+  optionally supplies a resolver shared by DDL allocation, failover, and
+  automatic datanode drain. DDL configurators can install a query provider
+  before procedure loaders are registered. Repartition, failover, and automatic
+  drain resolve source requirements before selection. Selectors allow one
+  unconstrained retry on candidate shortage when permitted. Failover and
+  automatic drain always permit the retry and continue without affinity when
+  source requirements are unavailable or their lookup fails. DDL and
+  repartition keep their configured policy. Candidate discovery errors follow
+  each procedure's error handling. Affinity stays out of persisted state.
 - **Selector stats fields**: keep `selector/` implementations in sync with the
   stats they consume.
 

@@ -61,6 +61,13 @@ pub enum SettableRegionRoleState {
     StagingLeader,
 }
 
+impl SettableRegionRoleState {
+    /// Returns true for a change to follower or downgrading leader.
+    pub fn is_downgrade(&self) -> bool {
+        matches!(self, Self::Follower | Self::DowngradingLeader)
+    }
+}
+
 impl Display for SettableRegionRoleState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1541,10 +1548,7 @@ pub struct MitoCopyRegionFromRequest {
 
 #[derive(Debug, Clone)]
 pub struct MitoCopyRegionFromResponse {
-    /// Source SST IDs installed in the target by this copy. Shared references may
-    /// be installed without copying their physical objects. If no new references
-    /// need installation, returns the source IDs already present in the target.
-    /// This is not a count or inventory of physical object transfers.
+    /// Source SST IDs installed in the target by this copy.
     pub copied_file_ids: Vec<FileId>,
 }
 
@@ -1552,6 +1556,22 @@ pub struct MitoCopyRegionFromResponse {
 pub trait RegionEngine: Send + Sync {
     /// Name of this engine
     fn name(&self) -> &str;
+
+    /// Captures a local view of an open region and its persisted indexes.
+    /// Engines may return [`StatusCode::Unsupported`] for region types they cannot
+    /// snapshot. MetricEngine accepts only registered physical regions.
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn crate::index_snapshot::RegionIndexSnapshot>, BoxedError> {
+        Err(BoxedError::new(PlainError::new(
+            format!(
+                "Engine {} does not support index snapshots for {region_id}",
+                self.name()
+            ),
+            StatusCode::Unsupported,
+        )))
+    }
 
     /// Handles batch open region requests.
     async fn handle_batch_open_requests(
