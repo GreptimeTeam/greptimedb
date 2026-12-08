@@ -55,8 +55,8 @@ use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
-use promql::extension_plan::{FusedSeries, RawSeriesSource, tree_source_fields};
-use promql::native::plan::{AggregateStage, NativeExpr};
+use promql::extension_plan::{FieldKind, FusedSeries, RawSeriesSource, tree_source_fields};
+use promql::native::plan::{AggregateKind, AggregateStage, NativeExpr};
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -669,8 +669,11 @@ impl MergeScanExec {
         session: &SessionState,
         fused: &FusedSeries,
     ) -> Result<Option<Self>> {
+        // Moving a partial fold can change its input order and grouping boundaries.
         if !matches!(&fused.tree().root().expr,
-            NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial)
+            NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial
+                && matches!(op.kind, AggregateKind::Count | AggregateKind::Group)
+                && op.field_kind == FieldKind::Float)
         {
             return Ok(None);
         }
@@ -687,6 +690,15 @@ impl MergeScanExec {
         let [scan] = inputs.as_slice() else {
             return Ok(None);
         };
+        // The aggregate's input can be numeric even when its prefix processes
+        // histograms. Keep such pipelines on the frontend to retain annotations.
+        if !source.fields().iter().all(|field| {
+            scan.schema()
+                .field_with_unqualified_name(field)
+                .is_ok_and(|field| field.data_type().is_numeric())
+        }) {
+            return Ok(None);
+        }
         let fields = tree_source_fields(fused.tree())?;
         let mut binding = fused.binding().clone();
         if binding.tags != source.tags()

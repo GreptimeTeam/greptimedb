@@ -2655,11 +2655,13 @@ async fn native_aggregate_merges_partial_state_from_two_regions() {
     )
     .await;
     let rate = format!("rate({table}[5m])");
-    for (promql, rows, single_owner) in [
-        (format!("sum by (job) ({rate})"), 2, false),
-        (format!("avg by (job) ({rate})"), 2, false),
-        (format!("stddev by (job) ({rate})"), 2, false),
-        (format!("topk(1, sum by (job) ({rate}))"), 1, true),
+    for (promql, rows, single_owner, pushdown) in [
+        (format!("count by (job) ({rate})"), 2, false, true),
+        (format!("group by (job) ({rate})"), 2, false, true),
+        (format!("sum by (job) ({rate})"), 2, false, false),
+        (format!("avg by (job) ({rate})"), 2, false, false),
+        (format!("stddev by (job) ({rate})"), 2, false, false),
+        (format!("topk(1, count by (job) ({rate}))"), 1, true, true),
     ] {
         let (legacy, _) = run_query(instance, &promql, false, &observer).await;
         let (native, capture) = run_query(instance, &promql, true, &observer).await;
@@ -2669,6 +2671,13 @@ async fn native_aggregate_merges_partial_state_from_two_regions() {
         let [finalize] = capture.finalize.as_slice() else {
             panic!("`{promql}` must have one Final fold");
         };
+        if !pushdown {
+            let [partial] = capture.fused.as_slice() else {
+                panic!("`{promql}` must keep one frontend Partial fold");
+            };
+            assert_finalize_routes_partial_state(finalize, partial, single_owner, &promql);
+            continue;
+        }
         assert_eq!(
             capture.fused.len(),
             2,

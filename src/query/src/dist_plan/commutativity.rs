@@ -1181,8 +1181,12 @@ mod tests {
     /// The compiler's tree is split into a `Partial` state-exporting node over the scan and a
     /// `Final` node above it, matching the two halves a query plans.
     fn split_aggregate_plan(input: LogicalPlan) -> LogicalPlan {
+        split_aggregate_plan_for(input, "sum(some_metric)")
+    }
+
+    fn split_aggregate_plan_for(input: LogicalPlan, query: &str) -> LogicalPlan {
         let stmt = promql_parser::parser::EvalStmt {
-            expr: parser::parse("sum(some_metric)").unwrap(),
+            expr: parser::parse(query).unwrap(),
             ..native_statement()
         };
         let series_schema = Arc::new(SeriesSchema {
@@ -1225,14 +1229,14 @@ mod tests {
         let (partial_tree, final_tree) =
             FusedSeries::split_aggregate(&tree, "ts").unwrap().unwrap();
         let partial = FusedSeries::try_new_state_export(
-            Arc::from("sum(some_metric)"),
+            Arc::from(query),
             partial_tree,
             binding.clone(),
             vec![input],
         )
         .unwrap();
         let final_node = FusedSeries::try_new(
-            Arc::from("sum(some_metric)"),
+            Arc::from(query),
             final_tree,
             binding,
             vec![LogicalPlan::Extension(Extension {
@@ -1281,9 +1285,6 @@ mod tests {
             let raw = LogicalPlan::Extension(Extension {
                 node: Arc::new(source),
             });
-            let split = split_aggregate_plan(raw.clone());
-            let partial =
-                first_fused_series(&as_final_split(&split).unwrap().children()[0]).unwrap();
             let merge = MergeScanExec::new(
                 &session,
                 TableName::new("catalog", "schema", "some_metric"),
@@ -1299,8 +1300,13 @@ mod tests {
             .unwrap()
             .with_raw_series_disjoint(disjoint)
             .unwrap();
-            let pushed = merge.try_push_partial_aggregate(&session, partial).unwrap();
-            assert_eq!(pushed.is_some(), disjoint);
+            for (query, allowed) in [("count(some_metric)", true), ("sum(some_metric)", false)] {
+                let split = split_aggregate_plan_for(raw.clone(), query);
+                let partial =
+                    first_fused_series(&as_final_split(&split).unwrap().children()[0]).unwrap();
+                let pushed = merge.try_push_partial_aggregate(&session, partial).unwrap();
+                assert_eq!(pushed.is_some(), disjoint && allowed, "{query}");
+            }
         }
     }
 
