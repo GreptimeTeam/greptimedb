@@ -486,7 +486,7 @@ impl ScannerProperties {
 }
 
 /// Checks that range assignment only reordered or regrouped the original ranges.
-pub fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRange>]) -> bool {
+fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRange>]) -> bool {
     let mut left: Vec<_> = left.iter().flatten().collect();
     let mut right: Vec<_> = right.iter().flatten().collect();
     if left.len() != right.len() {

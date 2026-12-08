@@ -115,6 +115,9 @@ pub struct SeriesScan {
     /// Implementation used by this scan.
     mode: SeriesScanMode,
     prepared: Arc<prepared::Preparation>,
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -160,6 +163,7 @@ impl SeriesScan {
         Self {
             mode,
             prepared: Arc::new(prepared::Preparation::default()),
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -861,6 +865,7 @@ impl RegionScanner for SeriesScan {
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
+        self.ranges_narrowed |= !request.preserves_ranges(&self.properties.partitions);
         self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
@@ -882,8 +887,10 @@ impl RegionScanner for SeriesScan {
         start: common_time::Timestamp,
         end: common_time::Timestamp,
     ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
-        self.stream_ctx
-            .time_range_fingerprint(&self.properties.partitions, start, end)
+        if self.ranges_narrowed {
+            return None;
+        }
+        self.stream_ctx.time_range_fingerprint(start, end)
     }
 
     fn add_dyn_filter_to_predicate(
