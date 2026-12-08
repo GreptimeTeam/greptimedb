@@ -697,11 +697,21 @@ impl FlowEngine for FlownodeEngine {
     ///
     /// A marker that arrives before recovery finished would be applied to windows
     /// that are not restored yet, so it waits like [`Self::handle_flow_inserts`].
+    /// Each timestamp stands for one source row, so it counts as batching ingress
+    /// just like a mirrored row does.
     async fn handle_mark_window_dirty(
         &self,
         req: api::v1::flow::DirtyWindowRequests,
     ) -> Result<(), Error> {
         self.wait_for_all_flow_recover(req.requests.len()).await?;
+        let row_cnt = req
+            .requests
+            .iter()
+            .map(|request| request.timestamps.len() as u64)
+            .sum::<u64>();
+        METRIC_FLOW_ROWS
+            .with_label_values(&["in-batching"])
+            .inc_by(row_cnt);
         self.batching_engine.handle_mark_window_dirty(req).await
     }
 }

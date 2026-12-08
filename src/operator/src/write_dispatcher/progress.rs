@@ -248,17 +248,9 @@ impl WriteDispatcher {
     ) -> (Vec<usize>, WriteAttempt) {
         let owners = write.owners.take().unwrap_or_default();
         let mut attempt = if let Some(retry) = &self.retry {
-            // The retry path validates the response before acknowledging its marker.
-            let notification = write.notification.clone();
-            let attempt = retry.send(write, histogram).await;
-            if let WriteAttempt::Success(response) = &attempt
-                && response.affected_rows == owners.len()
-                && let Some(notification) = notification
-                && notification.expected_rows() == owners.len()
-            {
-                notification.acknowledge();
-            }
-            attempt
+            // The entry travels with the write, so the retry path acknowledges it once
+            // the response matches the entry's own row count.
+            retry.send(write, histogram).await
         } else {
             let _timer = histogram.map(Histogram::start_timer);
             let datanode = self.node_manager.datanode(&write.peer).await;

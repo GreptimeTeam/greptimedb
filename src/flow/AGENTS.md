@@ -54,7 +54,11 @@ Flow metadata lives in `common-meta`, not here:
   `set_dirty()`. A writer marks only the entries storage acknowledged, so a
   partly failed write still marks the windows of the rows it persisted. Markers
   are best effort — the source write never fails because a notification could
-  not be prepared, kept within its pending budget, or delivered.
+  not be prepared, kept within its pending budget, or delivered. Marker
+  timestamps count as batching ingress rows
+  (`greptime_flow_processed_rows{direction="in-batching"}`), because each one
+  stands for a source row the engine has to aggregate, exactly like a mirrored
+  row did.
 - `FlowService::handle_mirror_request` → `FlowEngine::handle_flow_inserts` →
   `BatchingEngine::handle_inserts_inner` still accepts the old full-row mirror
   payload so a frontend that predates dirty-window markers keeps working during

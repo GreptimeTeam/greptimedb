@@ -43,6 +43,21 @@ use table::metadata::TableInfo;
 use crate::error::{self, Result, SplitDeleteSnafu, SplitInsertSnafu};
 use crate::write_dispatcher::{EntryNotification, WriteAttribution, write_row_count};
 
+/// Marker follow-up of one write entry; `None` when the entry needs no notification.
+type EntryNotificationRef = Option<Arc<dyn EntryNotification>>;
+
+/// A rebuilt single-entry write with its attribution.
+type RebuiltAttributedWrite = (RegionRequest, WriteAttribution, EntryNotificationRef);
+
+/// A rebuilt single-entry tracked write with its row ownership.
+type RebuiltTrackedWrite = (RegionRequest, Option<Vec<usize>>, EntryNotificationRef);
+
+/// A rebuilt single-entry request.
+type RebuiltWrite = (RegionRequest, EntryNotificationRef);
+
+/// A rebuilt single-entry bulk body with its attribution.
+type RebuiltBulkWrite = (Body, WriteAttribution, EntryNotificationRef);
+
 /// Loads table routing rules and converts rows to region write requests.
 pub struct Partitioner<'a> {
     partition_manager: &'a PartitionRuleManager,
@@ -104,34 +119,13 @@ impl<'a> Partitioner<'a> {
 }
 
 impl TablePartitioner {
-    pub(crate) fn rebuild_attributed_write(
-        &self,
-        request: RegionRequest,
-        table_info: &TableInfo,
-        attribution: WriteAttribution,
-    ) -> Result<Vec<(RegionRequest, WriteAttribution)>> {
-        self.rebuild_attributed_write_with_notification(request, table_info, attribution, None)
-            .map(|requests| {
-                requests
-                    .into_iter()
-                    .map(|(request, attribution, _)| (request, attribution))
-                    .collect()
-            })
-    }
-
     pub(crate) fn rebuild_attributed_write_with_notification(
         &self,
         request: RegionRequest,
         table_info: &TableInfo,
         attribution: WriteAttribution,
         notification: Option<&Arc<dyn EntryNotification>>,
-    ) -> Result<
-        Vec<(
-            RegionRequest,
-            WriteAttribution,
-            Option<Arc<dyn EntryNotification>>,
-        )>,
-    > {
+    ) -> Result<Vec<RebuiltAttributedWrite>> {
         if !attribution.is_tracked() {
             return Ok(self
                 .rebuild_write_requests_with_notification(request, table_info, notification)?
@@ -224,6 +218,9 @@ impl TablePartitioner {
     }
 
     /// Keeps process-local row ownership aligned when a failed write is repartitioned.
+    /// Test-only view of [`Self::rebuild_tracked_write_requests_with_notification`]
+    /// without a Flow follow-up.
+    #[cfg(test)]
     pub(crate) fn rebuild_tracked_write_requests(
         &self,
         request: RegionRequest,
@@ -245,13 +242,7 @@ impl TablePartitioner {
         table_info: &TableInfo,
         owners: Option<Vec<usize>>,
         notification: Option<&Arc<dyn EntryNotification>>,
-    ) -> Result<
-        Vec<(
-            RegionRequest,
-            Option<Vec<usize>>,
-            Option<Arc<dyn EntryNotification>>,
-        )>,
-    > {
+    ) -> Result<Vec<RebuiltTrackedWrite>> {
         let Some(owners) = owners else {
             return Ok(self
                 .rebuild_write_requests_with_notification(request, table_info, notification)?
@@ -423,11 +414,9 @@ impl TablePartitioner {
         })
     }
 
-    /// Rebuilds write requests using this partition snapshot after a route refresh.
-    ///
-    /// Takes ownership so row payloads can move into their new regions. Requests whose
-    /// region and partition version still match retain their original payloads.
-    /// The table metadata comes from the same refresh that created this partitioner.
+    /// Test-only view of [`Self::rebuild_write_requests_with_notification`] without a
+    /// Flow follow-up.
+    #[cfg(test)]
     pub(crate) fn rebuild_write_requests(
         &self,
         request: RegionRequest,
@@ -437,12 +426,17 @@ impl TablePartitioner {
             .map(|requests| requests.into_iter().map(|(request, _)| request).collect())
     }
 
+    /// Rebuilds write requests using this partition snapshot after a route refresh.
+    ///
+    /// Takes ownership so row payloads can move into their new regions. Requests whose
+    /// region and partition version still match retain their original payloads.
+    /// The table metadata comes from the same refresh that created this partitioner.
     fn rebuild_write_requests_with_notification(
         &self,
         request: RegionRequest,
         table_info: &TableInfo,
         notification: Option<&Arc<dyn EntryNotification>>,
-    ) -> Result<Vec<(RegionRequest, Option<Arc<dyn EntryNotification>>)>> {
+    ) -> Result<Vec<RebuiltWrite>> {
         let RegionRequest { header, body } = request;
         let bodies = match body.context(error::UnexpectedSnafu {
             violated: "Cannot rebuild a request without a body",
@@ -459,7 +453,7 @@ impl TablePartitioner {
                     });
                     (body, notification)
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
             Body::Deletes(deletes) => self
                 .rebuild_delete_requests(deletes)?
                 .into_iter()
@@ -473,12 +467,16 @@ impl TablePartitioner {
                     (body, notification)
                 })
                 .collect(),
-            Body::BulkInsert(bulk) => self.rebuild_bulk_insert_request(
-                bulk,
-                table_info,
-                WriteAttribution::default(),
-                notification,
-            )?,
+            Body::BulkInsert(bulk) => self
+                .rebuild_bulk_insert_request(
+                    bulk,
+                    table_info,
+                    WriteAttribution::default(),
+                    notification,
+                )?
+                .into_iter()
+                .map(|(body, _, notification)| (body, notification))
+                .collect(),
             _ => {
                 return error::UnexpectedSnafu {
                     violated: "Only writes can be rebuilt",
@@ -660,7 +658,7 @@ impl TablePartitioner {
         table_info: &TableInfo,
         attribution: WriteAttribution,
         notification: Option<&Arc<dyn EntryNotification>>,
-    ) -> Result<Vec<(Body, WriteAttribution, Option<Arc<dyn EntryNotification>>)>> {
+    ) -> Result<Vec<RebuiltBulkWrite>> {
         let region_id = RegionId::from_u64(bulk.region_id);
         if self.is_partition_expr_unchanged(region_id, bulk.partition_expr_version) {
             return Ok(vec![(

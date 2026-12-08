@@ -88,7 +88,7 @@ use store_api::mito_engine_options::{
     COMPACTION_TYPE_TWCS, MERGE_MODE_KEY, TTL_KEY,
 };
 use store_api::storage::consts::ReservedColumnId;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::TableRef;
 use table::metadata::{TableInfo, TableInfoRef};
 use table::requests::{
@@ -286,8 +286,8 @@ impl Inserter {
             {
                 return Ok(false);
             }
-            // The current Flow cache does not distinguish streaming and batch
-            // flows. Keep all Flow sources on the row-based delivery path.
+            // The Flow cache does not render the flow type, so every Flow source
+            // stays on the row-insert path instead of the batched bulk path.
             match self.table_flownode_set_cache.get(info.table_id()).await {
                 Ok(None) => {}
                 Ok(Some(flows)) if flows.is_empty() => {}
@@ -892,7 +892,7 @@ impl Inserter {
 
         // Instant tables have no persisted data for dirty-window Flow to read.
         // Metric tables keep their existing dedicated ingestion path.
-        // Subscribed Flow sources stay off the batcher so streaming Flows receive rows.
+        // Subscribed Flow sources stay off the batcher so their writes mark windows dirty.
         if let Some(batcher) = batcher
             && instant_table_ids.is_empty()
             && table_infos
@@ -3524,15 +3524,15 @@ impl FlowMarkerContext {
                 let expected_rows = rows.rows.len();
                 let timestamps = if subscribed {
                     let Some(table_info) = self.table_infos.get(&table_id) else {
-                        report_mirror_failure(format!("no table info for table {table_id}"));
+                        report_mirror_failure(|| format!("no table info for table {table_id}"));
                         return Some((expected_rows, None));
                     };
                     match row_timestamps(rows, &table_info.meta.schema) {
                         Ok(timestamps) => Some(timestamps),
                         Err(error) => {
-                            report_mirror_failure(format!(
-                                "table {table_id} is not notified: {error}"
-                            ));
+                            report_mirror_failure(|| {
+                                format!("table {table_id} is not notified: {error}")
+                            });
                             None
                         }
                     }
@@ -3588,8 +3588,13 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
     fn rebuild_bulk(
         &self,
         batch: &RecordBatch,
-        masks: &HashMap<RegionNumber, partition::partition::RegionMask>,
-    ) -> Option<HashMap<RegionNumber, Arc<dyn crate::write_dispatcher::EntryNotification>>> {
+        masks: &std::collections::HashMap<RegionNumber, partition::partition::RegionMask>,
+    ) -> Option<
+        std::collections::HashMap<
+            RegionNumber,
+            Arc<dyn crate::write_dispatcher::EntryNotification>,
+        >,
+    > {
         let subscribed = self.timestamps.is_some();
         let table_info = self.context.table_infos.get(&self.table_id)?;
         let time_index = if subscribed {
@@ -3666,13 +3671,13 @@ impl FlowMirrorTask {
                 return None;
             }
             let Some(table_info) = self.context.table_infos.get(&table_id) else {
-                report_mirror_failure(format!("no table info for table {table_id}"));
+                report_mirror_failure(|| format!("no table info for table {table_id}"));
                 return None;
             };
             match row_timestamps(rows, &table_info.meta.schema) {
                 Ok(timestamps) => Some(timestamps),
                 Err(error) => {
-                    report_mirror_failure(format!("table {table_id} is not notified: {error}"));
+                    report_mirror_failure(|| format!("table {table_id} is not notified: {error}"));
                     None
                 }
             }
@@ -3738,13 +3743,18 @@ impl FlowMirrorTask {
             by_table.entry(table_id).or_default().extend(timestamps);
         }
         let mut requests: HashMap<Peer, DirtyWindowRequests> = HashMap::new();
-        for (table_id, timestamps) in by_table {
+        for (table_id, mut timestamps) in by_table {
             let Some(peers) = self.flows.get(&table_id) else {
                 continue;
             };
-            for peer in peers {
+            // The last peer takes the collected vector and the others get a copy, so
+            // a single flownode never pays for a clone of the whole marker payload.
+            let Some((last, others)) = peers.split_last() else {
+                continue;
+            };
+            for peer in others {
                 requests
-                    .entry(peer.clone())
+                    .entry((*peer).clone())
                     .or_default()
                     .requests
                     .push(DirtyWindowRequest {
@@ -3753,6 +3763,15 @@ impl FlowMirrorTask {
                         time_ranges: Vec::new(),
                     });
             }
+            requests
+                .entry(last.clone())
+                .or_default()
+                .requests
+                .push(DirtyWindowRequest {
+                    table_id,
+                    timestamps: std::mem::take(&mut timestamps),
+                    time_ranges: Vec::new(),
+                });
         }
         notify_flows(requests, node_manager, mirror_pending_rows);
     }
@@ -3775,9 +3794,9 @@ async fn resolve_flow_peers(
         let peers = match result {
             Ok(peers) => peers.unwrap_or_default(),
             Err(err) => {
-                report_mirror_failure(format!(
-                    "failed to look up the flows of table {table_id}: {err}"
-                ));
+                report_mirror_failure(|| {
+                    format!("failed to look up the flows of table {table_id}: {err}")
+                });
                 continue;
             }
         };
@@ -3840,10 +3859,13 @@ fn notify_flows(
                     crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
                 }
                 Err(err) => {
-                    report_mirror_failure(format!(
-                        "flownode {} ({}) rejected the dirty windows: {err}",
-                        peer.id, peer.addr
-                    ));
+                    if let Some(events) = claim_mirror_failure_report() {
+                        error!(
+                            err;
+                            "Failed to mark flow windows dirty on flownode {} ({}), {} notification failures since last report",
+                            peer.id, peer.addr, events
+                        );
+                    }
                 }
             }
             // Release the reservation on both the success and the failure
@@ -3853,11 +3875,19 @@ fn notify_flows(
     }
 }
 
+/// Claims the failure report interval, returning the events since the last report.
+///
+/// Callers must claim before formatting, so a suppressed report costs nothing.
+fn claim_mirror_failure_report() -> Option<u64> {
+    MIRROR_FAILURE_LOG.claim_report(mirror_drop_log_millis())
+}
+
 /// Reports a failed best-effort flow notification at most once per interval.
-fn report_mirror_failure(message: impl std::fmt::Display) {
-    if let Some(events) = MIRROR_FAILURE_LOG.claim_report(mirror_drop_log_millis()) {
+fn report_mirror_failure(message: impl FnOnce() -> String) {
+    if let Some(events) = claim_mirror_failure_report() {
         error!(
-            "Failed to mark flow windows dirty: {message} ({events} notification failures since last report)"
+            "Failed to mark flow windows dirty: {} ({events} notification failures since last report)",
+            message()
         );
     }
 }
@@ -3955,14 +3985,16 @@ fn row_timestamps(rows: &Rows, schema: &Schema) -> Result<Vec<i64>> {
 
 /// Reads a protobuf timestamp value.
 ///
-/// Only the timestamp variants are accepted: the generic protobuf conversion
-/// rejects nothing else safely, so an invalid column type is a preparation error
-/// instead of a panic.
+/// Only the timestamp variants are accepted, so a malformed composite column is a
+/// preparation error instead of a panic.
 fn pb_timestamp(value: &api::v1::Value) -> Option<Timestamp> {
     match value.value_data.as_ref()? {
         ValueData::TimestampSecondValue(value) => Some(Timestamp::new_second(*value)),
         ValueData::TimestampMillisecondValue(value) => Some(Timestamp::new_millisecond(*value)),
-        ValueData::TimestampMicrosecondValue(value) => Some(Timestamp::new_microsecond(*value)),
+        // `Datetime` is the legacy microsecond precision timestamp.
+        ValueData::DatetimeValue(value) | ValueData::TimestampMicrosecondValue(value) => {
+            Some(Timestamp::new_microsecond(*value))
+        }
         ValueData::TimestampNanosecondValue(value) => Some(Timestamp::new_nanosecond(*value)),
         _ => None,
     }
@@ -6021,6 +6053,9 @@ mod tests {
         }
     }
 
+    /// Rejected payload entries of one attempt, with their storage errors.
+    type AttemptRejections = Vec<(usize, common_meta::error::Error)>;
+
     #[derive(Clone)]
     struct RecordingNodeManager {
         datanode_dispatch: tokio::sync::mpsc::UnboundedSender<usize>,
@@ -6031,9 +6066,7 @@ mod tests {
         /// Region the datanode reports as a partial failure while storing the rest.
         reject_region: Option<u64>,
         /// Entry indices rejected on each attempt, with their storage errors.
-        reject_entries: Arc<
-            std::sync::Mutex<std::collections::VecDeque<Vec<(usize, common_meta::error::Error)>>>,
-        >,
+        reject_entries: Arc<std::sync::Mutex<std::collections::VecDeque<AttemptRejections>>>,
         /// Acknowledge the request without storing any row.
         zero_ack: bool,
     }
@@ -6434,6 +6467,64 @@ mod tests {
         let mut peers = task.flows[&1].clone();
         peers.sort_by_key(|peer| peer.id);
         assert_eq!(vec![peer1, peer2], peers);
+    }
+
+    #[tokio::test]
+    async fn flow_mirror_sends_the_same_markers_to_every_peer_of_a_source() {
+        let _guard = lock_mirror_metrics().await;
+        let kv_backend = prepare_mocked_backend().await;
+        let (inserter, _datanode_rx, mut flownode_rx) =
+            ack_test_inserter(&kv_backend, 0, None, Vec::new(), false).await;
+        let peer1 = flownode_peer();
+        let peer2 = Peer {
+            id: 2,
+            addr: "127.0.0.1:4002".to_string(),
+        };
+        cache_test_flow(
+            &inserter.table_flownode_set_cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, peer1.clone()), (1, peer2.clone())],
+            },
+        )
+        .await;
+        let mut info = new_test_table_info(1, "source", [1].into_iter());
+        info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
+        info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
+        let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+        inserter
+            .do_request(
+                InstantAndNormalInsertRequests {
+                    normal_requests: timestamp_inserts(1, &[10, 70_000]),
+                    instant_requests: RegionInsertRequests::default(),
+                },
+                &table_infos,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        // Every peer of the source receives the same payload exactly once.
+        let mut received = HashMap::new();
+        for _ in 0..2 {
+            let (peer, notified) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(1, notified.requests.len());
+            assert_eq!(1, notified.requests[0].table_id);
+            received.insert(peer.id, notified.requests[0].timestamps.clone());
+        }
+        let mut expected = HashMap::new();
+        expected.insert(peer1.id, vec![10, 70_000]);
+        expected.insert(peer2.id, vec![10, 70_000]);
+        assert_eq!(expected, received);
+        settle_flow_budget(&inserter).await;
+        assert!(flownode_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -6976,10 +7067,11 @@ mod tests {
                     info.catalog_name = DEFAULT_CATALOG_NAME.to_string();
                     info.schema_name = DEFAULT_SCHEMA_NAME.to_string();
                     let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
-                    let ctx = Arc::new(QueryContext::with(
-                        DEFAULT_CATALOG_NAME,
-                        DEFAULT_SCHEMA_NAME,
+                    let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+                    ctx.set_write_progress(Arc::new(
+                        session::write_progress::WriteProgress::default(),
                     ));
+                    let ctx = Arc::new(ctx);
                     let progress = ctx.write_progress().cloned();
                     let ctx = if confirmed {
                         Arc::new(ctx.with_confirmed_writes())
@@ -6989,7 +7081,16 @@ mod tests {
                     let result = inserter
                         .do_request(request(entries()), &table_infos, &ctx)
                         .await;
-                    let mut expected = vec![if reject == 0 { 70_000 } else { 10 }];
+                    // Without retries a confirmed write sends one request per entry, so the
+                    // harness rejection (a payload index inside that single entry) removes the
+                    // first entry. Retrying stores the rejection too, so both entries are then
+                    // reported once each: no entry is marked twice.
+                    let rejected = if confirmed && max_retries == 0 {
+                        0
+                    } else {
+                        reject
+                    };
+                    let mut expected = vec![if rejected == 0 { 70_000 } else { 10 }];
                     if max_retries == 0 {
                         if confirmed {
                             let output = result.unwrap();
@@ -7010,7 +7111,7 @@ mod tests {
                             assert_eq!(progress.affected_rows, 2);
                             assert!(progress.error.is_none());
                         }
-                        expected.extend(expected.clone());
+                        expected.push(if rejected == 0 { 10 } else { 70_000 });
                     }
                     while datanode_rx.try_recv().is_ok() {}
                     let (_, mut notified) =
@@ -7326,6 +7427,31 @@ mod tests {
                 &info.meta.schema
             )
             .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_marker_reads_legacy_datetime_timestamps_as_microseconds() {
+        let info = new_test_table_info(1, "source", [1].into_iter());
+        // `Datetime` is the legacy microsecond timestamp a pre-upgrade peer can send.
+        let rows = Rows {
+            schema: vec![
+                field_column_schema("a", ColumnDataType::Int32),
+                time_index_column_schema("ts", ColumnDataType::Datetime),
+            ],
+            rows: vec![-1_000, 0, 42_000, 42_000]
+                .into_iter()
+                .map(|timestamp| Row {
+                    values: vec![
+                        ValueData::I32Value(1).into(),
+                        ValueData::DatetimeValue(timestamp).into(),
+                    ],
+                })
+                .collect(),
+        };
+        assert_eq!(
+            vec![-1, 0, 42, 42],
+            row_timestamps(&rows, &info.meta.schema).unwrap()
         );
     }
 

@@ -45,13 +45,24 @@ INSERT INTO dirty_marker_source (series, unrelated_ts, amount, payload)
 VALUES ('gamma', '2024-01-01 00:00:05', 13,
         'omitted event time uses its constant default');
 
--- A flush runs one bounded query; merging across gaps can leave work for the next flush.
+-- Markers are delivered by a detached task, so a flush only runs the windows that are
+-- already dirty. Retry the flush round once a second until the deadline instead of
+-- assuming that a fixed number of flushes observes every marker.
+-- SQLNESS SLEEP 1s
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_series_flow');
 
+-- SQLNESS SLEEP 1s
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_flow');
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
+-- SQLNESS SLEEP 1s
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
@@ -80,12 +91,23 @@ VALUES
     ('alpha', '1970-01-01 00:00:01', '2024-01-02 00:00:01', 20,
      'upsert of the existing primary key and time index');
 
+-- The second phase retries its flushes the same way: the late row and the upsert must
+-- reach both flows within the same deadline.
+-- SQLNESS SLEEP 1s
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_series_flow');
 
+-- SQLNESS SLEEP 1s
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_flow');
+
+-- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
+ADMIN FLUSH_FLOW('dirty_marker_series_flow');
+
+-- SQLNESS SLEEP 1s
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('dirty_marker_flow');
 

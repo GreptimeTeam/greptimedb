@@ -538,10 +538,6 @@ impl WriteDispatcher {
             .await
             .map_err(BoxedError::new)
             .context(ExternalSnafu)?;
-        let writes = writes
-            .into_iter()
-            .map(|(peer, request, notifications)| (peer, request, notifications))
-            .collect();
         self.execute(writes, histogram, None).await
     }
 }
@@ -569,6 +565,9 @@ async fn prepare_with_notifications(
     let mut writes = Vec::new();
     // Preserve each original envelope and peer batching when retries are disabled.
     for (header, requests, notifications) in requests {
+        // A caller that requested no follow-up keeps the plain path: no placeholder
+        // entry, so the dispatcher does not switch this write to a notification send.
+        let wants_notifications = !notifications.is_empty();
         let mut by_peer: HashMap<PeerRef, (RegionRequest, EntryNotifications)> = HashMap::new();
         for (index, request) in requests.into_iter().enumerate() {
             let notification = notifications.get(index).cloned().flatten();
@@ -579,7 +578,11 @@ async fn prepare_with_notifications(
             .context(RequestRegionSnafu)?;
             match by_peer.entry(peer) {
                 Entry::Vacant(entry) => {
-                    entry.insert((request, vec![notification]));
+                    let mut entry_notifications = EntryNotifications::new();
+                    if wants_notifications {
+                        entry_notifications.push(notification);
+                    }
+                    entry.insert((request, entry_notifications));
                 }
                 Entry::Occupied(mut entry) => {
                     let (existing, existing_notifications) = entry.get_mut();
@@ -598,7 +601,9 @@ async fn prepare_with_notifications(
                             .context(RequestRegionSnafu);
                         }
                     }
-                    existing_notifications.push(notification);
+                    if wants_notifications {
+                        existing_notifications.push(notification);
+                    }
                 }
             }
         }
