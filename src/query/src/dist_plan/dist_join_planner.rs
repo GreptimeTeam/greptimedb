@@ -16,8 +16,9 @@
 //!
 //! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
 //! [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) then fetches the
-//! approximate disk sizes of the candidate tables into [`DistJoinStats`], a query-local config
-//! extension, and [`DistJoinStats::favors_right_build`] compares a candidate pair of tables.
+//! approximate disk sizes of the candidate tables of the analyzed plan into [`DistJoinStats`], a
+//! query-local config extension, and [`DistJoinStats::favors_right_build`] compares a candidate
+//! pair of tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +33,8 @@ use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableType};
 use table::table::adapter::DfTableProviderAdapter;
+
+use crate::dist_plan::MergeScanLogicalPlan;
 
 /// Region count and total disk size of a table, as the cost heuristic compares them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +76,9 @@ impl ExtensionOptions for DistJoinStats {
         Box::new(self.clone())
     }
 
-    fn set(&mut self, _key: &str, value: &str) -> DfResult<()> {
+    fn set(&mut self, key: &str, _value: &str) -> DfResult<()> {
         Err(datafusion_common::DataFusionError::NotImplemented(format!(
-            "DistJoinStats cannot be set (key: {value})"
+            "DistJoinStats cannot be set (key: {key})"
         )))
     }
 
@@ -123,17 +126,17 @@ pub(crate) struct CandidateJoin {
     pub build: TableId,
 }
 
-/// Returns the candidate joins of `plan`, i.e. of its `EXPLAIN`/`EXPLAIN ANALYZE` input: the
-/// `INNER` joins whose condition compares two sides that each resolve to a single physical base
-/// table, with two different tables on the two sides.
+/// Returns the candidate joins of the analyzed `plan`: the `INNER` joins whose condition
+/// compares two sides that each resolve to a single physical base table, with two different
+/// tables on the two sides.
 ///
 /// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
 /// is left out and its statistics are never fetched.
 ///
-/// The plan is the one before the analyzers run: DataFusion's SQL planner leaves the whole `ON`
-/// clause of `LogicalPlanBuilder::join_on` in `filter`, and `ExtractEquijoinPredicate` only
-/// moves the equijoin into `on` later, so both shapes count. This only decides whose statistics
-/// are worth fetching.
+/// The plan is the one the analyzer leaves: `EXISTS`/`IN` subqueries are decorrelated into the
+/// tree, so the joins they carry are part of the traversal, and the condition of a comma join or
+/// of an `ON` clause is pushed into the join, so it is in `on` or in `filter`. Both shapes count.
+/// This only decides whose statistics are worth fetching.
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
@@ -163,10 +166,10 @@ pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     candidates
 }
 
-/// Whether the join compares its two inputs with a hashable equality, in `on` or still in
-/// `filter`.
+/// Whether the join compares its two inputs with a hashable equality, in `on` or in `filter`.
 ///
-/// Mirrors `ExtractEquijoinPredicate`, the rule that fills `on`:
+/// Mirrors the rules that shape an analyzed join: `ExtractEquijoinPredicate` fills `on`, and
+/// `PushDownFilter` leaves the residual predicates in `filter`.
 /// [`find_valid_equijoin_key_pair`] rejects top-level equalities that do not compare the two
 /// inputs (constants, same-side columns), and `can_hash` rejects operand types a hash join
 /// cannot use.
@@ -213,6 +216,13 @@ pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
         LogicalPlan::Projection(projection) => side_base_table_id(&projection.input),
         LogicalPlan::Filter(filter) => side_base_table_id(&filter.input),
         LogicalPlan::SubqueryAlias(alias) => side_base_table_id(&alias.input),
+        // The analyzed plan of a distributed query reads each side of a join through a merge
+        // scan, which keeps its input out of `LogicalPlan::inputs`.
+        LogicalPlan::Extension(extension) => extension
+            .node
+            .as_any()
+            .downcast_ref::<MergeScanLogicalPlan>()
+            .and_then(|merge_scan| side_base_table_id(merge_scan.input())),
         _ => None,
     }
 }
@@ -350,7 +360,8 @@ mod tests {
             .unwrap()
     }
 
-    /// `t1 <join_type> JOIN t2` on `number`, i.e. the plan the distributed planner sees.
+    /// `t1 <join_type> JOIN t2` on `number`, with the whole `ON` clause in `filter` as
+    /// `LogicalPlanBuilder::join_on` builds it.
     fn join_plan(join_type: JoinType) -> LogicalPlan {
         LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
             .join_on(
@@ -361,6 +372,11 @@ mod tests {
             .unwrap()
             .build()
             .unwrap()
+    }
+
+    /// One read of the analyzed plan of a distributed query: the table under a merge scan.
+    fn merge_scan(input: LogicalPlan) -> LogicalPlan {
+        MergeScanLogicalPlan::new(input, false).into_logical_plan()
     }
 
     /// Builds an inner equi-join with the join keys in `on`, as the analyzer leaves them.
@@ -612,9 +628,8 @@ mod tests {
         );
     }
 
-    /// Both plan shapes the engine sees are covered: the equality in `on`, and the unanalyzed
-    /// `join_on` plan, whose whole `ON` clause is still in `filter`, including the input of an
-    /// EXPLAIN.
+    /// Both shapes of a join condition are covered: the equality in `on`, and the `join_on` shape,
+    /// whose whole `ON` clause is still in `filter`, including the input of an `EXPLAIN`.
     #[test]
     fn candidate_joins_of_both_plan_shapes() {
         // The equality in `on`.
@@ -638,7 +653,7 @@ mod tests {
         let filter_shape = join_plan(JoinType::Inner);
         assert!(
             matches!(&filter_shape, LogicalPlan::Join(join) if join.on.is_empty() && join.filter.is_some()),
-            "expected the unanalyzed join to carry its condition in `filter`, got: {filter_shape}"
+            "expected the join to carry its condition in `filter`, got: {filter_shape}"
         );
         assert_eq!(
             vec![CandidateJoin { probe: 1, build: 2 }],
@@ -697,6 +712,30 @@ mod tests {
                 CandidateJoin { probe: 3, build: 4 }
             ],
             candidate_joins(&nested)
+        );
+    }
+
+    /// The analyzed plan of a distributed query reads each side of a join through the merge scan
+    /// that keeps its input out of `LogicalPlan::inputs`: the side still resolves to its base
+    /// table, including below the filters a merge scan carries.
+    #[test]
+    fn candidate_joins_of_analyzed_plan() {
+        let analyzed = inner_join(
+            merge_scan(
+                LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                    .filter(col("t1.number").gt(lit(0u32)))
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ),
+            merge_scan(table_scan("t2", 2, "t2")),
+            col("t1.number"),
+            col("t2.number"),
+        );
+
+        assert_eq!(
+            vec![CandidateJoin { probe: 1, build: 2 }],
+            candidate_joins(&analyzed)
         );
     }
 

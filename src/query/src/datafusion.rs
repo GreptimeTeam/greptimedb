@@ -184,10 +184,11 @@ impl DatafusionQueryEngine {
         self.engine_context(query_ctx).unwrap()
     }
 
-    /// Statistics of the candidate tables of `logical_plan`, or `None` when they are not worth
-    /// fetching.
+    /// Statistics of the candidate tables of the analyzed `logical_plan`, or `None` when they are
+    /// not worth fetching.
     ///
-    /// Gated by the session opt-in.
+    /// Gated by the session opt-in and by the distributed rules: without a distributed plan no
+    /// broadcast join is built, so the statistics would have no reader.
     ///
     /// The candidate tables are resolved to their physical routes before the statistics of the
     /// query are fetched: the route must still describe the table the plan captured and at least
@@ -203,6 +204,10 @@ impl DatafusionQueryEngine {
         ctx: &QueryEngineContext,
         logical_plan: &LogicalPlan,
     ) -> Option<DistJoinStats> {
+        if !self.state.with_dist_planner() {
+            return None;
+        }
+
         if !ctx
             .query_ctx()
             .configuration_parameter()
@@ -2303,6 +2308,10 @@ mod tests {
                 memory_pool_size: MemoryLimit::Size(ReadableSize(node_bytes)),
                 ..Default::default()
             },
+        )
+        .query_engine()
+    }
+
     /// The table ids of the two tables of the join of the automatic tests.
     const PROBE_TABLE_ID: TableId = 1024;
     const BUILD_TABLE_ID: TableId = 1025;
@@ -2971,6 +2980,8 @@ mod tests {
                 "the entry must refuse {raw:?}"
             );
         }
+    }
+
     /// The statistics of the candidate tables: the engine resolves them to their physical routes
     /// and fetches the region statistics of the query once.
     #[tokio::test]
@@ -3030,6 +3041,28 @@ mod tests {
                 .is_none()
         );
         assert_eq!(0, calls.load(Ordering::SeqCst));
+
+        // Without the distributed rules the statistics have no reader.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls.clone(), false).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        assert!(
+            query_engine
+                .dist_join_stats(&ctx, &dist_join_test_plan())
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            0,
+            calls.load(Ordering::SeqCst),
+            "a local plan must not fetch any statistics"
+        );
     }
 
     /// An incomplete description of a candidate table (here a follower report instead of the
