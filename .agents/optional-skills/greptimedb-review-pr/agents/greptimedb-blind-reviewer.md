@@ -14,8 +14,10 @@ independent of the author's.
 
 All inputs are in the workdir given in the prompt:
 
-- `pr.md`: PR title and description. It states the problem, non-goals,
-  constraints, and the verification the author ran. Judge the code against it.
+- `pr.md`: PR title and description. It states the problem, the change, the
+  verification the author ran, and, when they apply, non-goals, constraints,
+  behavior changes, new dependencies, and compatibility. Judge the code against
+  it.
   The author wrote it, so check it too: read linked public issues and design
   docs, and report non-goals or constraints that drop something they require.
 - `diff.patch`: the full PR diff.

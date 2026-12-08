@@ -88,18 +88,20 @@ template's subsections in its order:
   `Storage/API impact:` summary and every matrix row, each with evidence (a
   test name, a manual check, or "not verified"); state rows that do not hold.
   Follow invariant 1 in `.agents/architecture-invariants.md`.
-- Non-goals: what the PR deliberately leaves out that a reviewer would expect;
-  "None." otherwise.
-- Constraints: interface contracts and performance requirements the change
-  must hold, and known limitations; "None." otherwise. Compatibility belongs in
+- Non-goals: only when the PR deliberately leaves out something a reviewer
+  would expect.
+- Constraints: only when the change must hold an interface contract or a
+  performance requirement, or has a known limitation. Compatibility belongs in
   the matrix.
 - Verification: what was run and the result, one line each: tests, sqlness
-  cases, benchmarks, manual scenarios.
+  cases, benchmarks, manual scenarios. Evidence already cited in the matrix is
+  not repeated here.
 
-Delete the three conditional subsections when they do not apply; never leave an
-empty heading, an empty table row, or "N/A". A small PR answers each field in
-one line. Check every claim against the diff or the linked issue; mark what you
-could not check as "not verified".
+Problem, Change, and Verification are always present. Delete every other
+subsection that does not apply; never leave an empty heading, an empty table
+row, "None.", or "N/A". A small PR answers each field in one line. Check every
+claim against the diff or the linked issue; mark what you could not check as
+"not verified".
 
 Do not write design reasoning and do not argue correctness. No "we chose X
 because", "this is safe because", rejected alternatives, or how the bug was
@@ -135,7 +137,8 @@ the diff next. Plain means precise and restrained, not casual.
 
 - Short declarative sentences, present tense for what the code does.
 - Concrete nouns in code spans: types, functions, config keys.
-- Do not restate the title, the diff, or the previous sentence.
+- Do not restate the title, the diff, or the previous sentence; do not defend
+  or grade the change.
 - Banned: "This PR aims to", "In order to", "comprehensive", "robust",
   "seamless", "leverage", "significantly", "enhance", "streamline", "ensure",
   "crucial", "effectively", "It's worth noting", "Additionally", "Furthermore",
@@ -149,8 +152,7 @@ the diff next. Plain means precise and restrained, not casual.
 >
 > Good: The bloom creator copied every element into a `HashSet<Vec<u8>>` to deduplicate. It now deduplicates by the `u64` bloom hash.
 
-Reread the body and delete every sentence a reviewer would skip, that restates
-something, that defends or grades the change, or that contains a banned word.
+Reread the body and delete every sentence that breaks a rule above.
 
 ## Step 5: Create or update
 
