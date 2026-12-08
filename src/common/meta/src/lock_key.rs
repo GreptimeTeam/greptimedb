@@ -14,7 +14,6 @@
 
 use std::fmt::Display;
 
-use common_catalog::format_schema_name;
 use common_procedure::StringKey;
 use store_api::storage::{RegionId, TableId};
 
@@ -54,6 +53,13 @@ impl From<CatalogLock<'_>> for StringKey {
     }
 }
 
+/// Joins catalog and schema with `/`, which DDL rejects inside a name component
+/// (`NAME_PATTERN_REG`). A `.` is legal inside a component, so joining with `.` lets two
+/// different databases share one lock key.
+fn schema_lock_key(catalog: &str, schema: &str) -> String {
+    format!("{catalog}/{schema}")
+}
+
 /// [SchemaLock] acquires the lock on the database level.
 pub enum SchemaLock {
     Read(String),
@@ -62,11 +68,11 @@ pub enum SchemaLock {
 
 impl SchemaLock {
     pub fn read(catalog: &str, schema: &str) -> Self {
-        Self::Read(format_schema_name(catalog, schema))
+        Self::Read(schema_lock_key(catalog, schema))
     }
 
     pub fn write(catalog: &str, schema: &str) -> Self {
-        Self::Write(format_schema_name(catalog, schema))
+        Self::Write(schema_lock_key(catalog, schema))
     }
 }
 
@@ -96,9 +102,9 @@ pub enum TableNameLock {
 
 impl TableNameLock {
     pub fn new(catalog: &str, schema: &str, table: &str) -> Self {
-        // Join with `/`, the one character DDL rejects inside a name component, so the
-        // joined key is unambiguous. A `.` is a legal character in a component
-        // (`NAME_PATTERN_REG`), so `.`-joined names of different tables can collide.
+        // Join with `/`, which DDL rejects inside a name component
+        // (`NAME_PATTERN_REG`), so the joined key is unambiguous. A `.` is legal in a
+        // component, so `.`-joined names of different tables can collide.
         Self::Write(format!("{catalog}/{schema}/{table}"))
     }
 }
@@ -125,6 +131,9 @@ pub enum FlowNameLock {
 
 impl FlowNameLock {
     pub fn new(catalog: &str, flow_name: &str) -> Self {
+        // Still joined with `.` on purpose: flow names are only unquoted, not validated
+        // against `NAME_PATTERN_REG`, so a quoted flow name may contain `/` and switching
+        // to `/` here would introduce a new collision. Fix the flow-name validation first.
         Self::Write(format!("{catalog}.{flow_name}"))
     }
 }
@@ -283,12 +292,12 @@ mod tests {
         let string_key: StringKey = SchemaLock::read("foo", "bar").into();
         assert_eq!(
             string_key,
-            StringKey::Share(format!("{}/{}", SCHEMA_LOCK_PREFIX, "foo.bar"))
+            StringKey::Share(format!("{}/{}", SCHEMA_LOCK_PREFIX, "foo/bar"))
         );
         let string_key: StringKey = SchemaLock::write("foo", "bar").into();
         assert_eq!(
             string_key,
-            StringKey::Exclusive(format!("{}/{}", SCHEMA_LOCK_PREFIX, "foo.bar"))
+            StringKey::Exclusive(format!("{}/{}", SCHEMA_LOCK_PREFIX, "foo/bar"))
         );
         // The table lock
         let string_key: StringKey = TableLock::Read(1024).into();
@@ -353,6 +362,19 @@ mod tests {
     fn table_name_lock_key(catalog: &str, schema: &str, table: &str) -> String {
         let key: StringKey = TableNameLock::new(catalog, schema, table).into();
         key.as_string().clone()
+    }
+
+    #[test]
+    fn test_schema_lock_distinguishes_dotted_components() {
+        let left: StringKey = SchemaLock::write("a", "b.c").into();
+        let right: StringKey = SchemaLock::write("a.b", "c").into();
+        assert_ne!(left, right);
+
+        // Database-level DDL takes a schema write lock while table-level DDL takes a read
+        // lock on its own database, so these two must not contend either.
+        let left: StringKey = SchemaLock::write("greptime", "b.c").into();
+        let right: StringKey = SchemaLock::read("greptime.b", "c").into();
+        assert_ne!(left, right);
     }
 
     #[test]
