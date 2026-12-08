@@ -1,12 +1,14 @@
 # Phase 2: compare with the author's rationale
 
 Read this only after `record-blind` succeeded and `open` downloaded the
-rationale. The blind review is final: do not edit it. Everything from here is
+rationale or the "Why this approach" section (`why.md`); compare against
+whichever exists, both when both do. The blind review is final: do not edit it. Everything from here is
 appended.
 
 ## Compare
 
-Read `<workdir>/private/rationale.md` and `<workdir>/blind.md`. On a
+Read `<workdir>/private/rationale.md` and/or `<workdir>/private/why.md`, and
+`<workdir>/blind.md`. On a
 re-review, the `## Revision N` sections after the head you last reviewed are
 what changed; read them first. Write
 `<workdir>/compare.md` in the user's language, with these sections (headings
@@ -44,7 +46,7 @@ Problems the rationale led you to that the blind review missed. Mark each
 
 Omit a section that has nothing in it.
 
-## Look up a session (only for a specific question)
+## Look up a session (only for a specific question, when sessions were published)
 
 When one question cannot be answered from the code and rationale, for example
 "why not reuse `X`?", fetch the session that covers it:
@@ -69,4 +71,5 @@ python3 $S record-compare --workdir <workdir>
 ```
 
 It appends `compare.md` to your review file in the private repository, after
-the blind review. Then continue with Step 4 of the skill.
+the blind review. Then continue with Step 4 of the skill. In `blind-only` mode
+there is nothing to record; keep `compare.md` local.

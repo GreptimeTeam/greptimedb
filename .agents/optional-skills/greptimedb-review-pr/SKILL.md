@@ -1,6 +1,6 @@
 ---
 name: greptimedb-review-pr
-description: Review a GreptimeDB pull request in two phases - a blind review from the PR description, diff, and documented invariants, then a comparison against the author's private rationale. Drafts inline comments in plain English; posts a pending review only when asked. Use when asked to review a GreptimeDB PR.
+description: Review a GreptimeDB pull request in two phases - a blind review from the PR description, diff, and documented invariants, then a comparison against the author's rationale when one exists. Drafts inline comments in plain English; posts a pending review only when asked. Use when asked to review a GreptimeDB PR.
 argument-hint: "<PR number or URL>"
 ---
 
@@ -36,46 +36,59 @@ Until `record-blind` succeeds:
 
 - do not run `open`, `fetch`, or any `gh`/`git` command against the
   private review repository;
-- do not read PR comments or review threads, which often carry the author's
-  reasoning;
+- do not read PR comments, review threads, or the PR description on GitHub
+  (its "Why this approach" section); they carry the author's reasoning;
 - do not pass the reviewer anything beyond the workdir path and the language.
 
 ## Step 1: Prepare
 
 ```
-python3 $S prepare --pr <n>
+python3 $S prepare --pr <n> [--incremental]
 ```
 
-It prints `workdir`, `head`, `mode`, and `preferences`. The workdir holds `pr.md` (title and
-description), `diff.patch`, `src/` (a worktree at the PR head), and
-`criteria.md`, plus `preferences.md` when `.local/review.md` exists. `mode`
-is `full` when you can access the private repository and
-`blind-only` otherwise (external contributors). In `blind-only` mode the review
-ends after Step 2; nothing is written to the private repository.
+It prints `workdir`, `head`, `mode`, `incremental_from`, and `preferences`. The
+workdir holds `pr.md` (title and description, without its "Why this approach"
+section), `diff.patch` (built from local git, so very large PRs work), `src/`
+(a worktree at the PR head), and `criteria.md`, plus `preferences.md` when
+`.local/review.md` exists. `mode` is `full` when you can access the private
+repository and `blind-only` otherwise (external contributors). In `blind-only`
+mode nothing is written to the private repository.
+
+`--incremental` is for a re-review after you recorded a blind review of an
+earlier head. It adds `increment.patch` (the changes since that head, limited to
+files the PR touches, so merges from the base branch drop out) and
+`previous-blind.md` (that blind review). It refuses when the earlier head is not
+an ancestor (a force-push); run a full `prepare` then.
 
 ## Step 2: Blind review
 
-Run the `greptimedb-blind-reviewer` instructions
-(`agents/greptimedb-blind-reviewer.md` in this skill) in an isolated reviewer that
-has no GitHub credentials, then record its output.
+```
+python3 $S blind-run --workdir <workdir> --agent <claude|codex|opencode> --language <user's language>
+```
 
-| Agent | Run | `--isolation` |
-|---|---|---|
-| Claude Code | Agent tool, `subagent_type: greptimedb-blind-reviewer`, prompt exactly `Workdir: <workdir>` and `Language: <user's language>` on two lines. Write the returned text to `<workdir>/blind.md` unchanged. | `claude-subagent` |
-| Codex | `python3 $S blind-run --workdir <workdir> --agent codex --language <user's language>` (writes `blind.md`) | `codex-exec` |
-| OpenCode | `python3 $S blind-run --workdir <workdir> --agent opencode --language <user's language>` (writes `blind.md`; not yet verified) | `opencode-run` |
+`--agent` is the agent you are running in. It runs
+`references/blind-reviewer.md` in a separate process and writes
+`<workdir>/blind.md`. The process has no GitHub credentials and does not load
+the reviewer's own instructions, memory, or MCP servers, which can carry the
+author's reasoning: Claude Code runs as `claude -p` with project settings only
+and read-only tools; Codex runs `codex exec` with a fresh `CODEX_HOME` holding
+only the login; OpenCode runs with an empty config directory (not yet
+verified). Before starting, it checks from `src/` that `gh` and git over HTTPS
+cannot reach the private repository, and aborts if either can. Git over SSH is
+refused by protocol. Network access stays on, so the reviewer can read public
+upstream code. This keeps the reviewer from reading ahead; it is not a
+filesystem sandbox.
 
-`blind-run` strips every GitHub credential from the subprocess environment,
-does not load the agent's user configuration (and so its MCP servers), and
-first checks that the private repository is unreachable through `gh`, git over
-HTTPS, and git over SSH. If any of them still connects, it aborts. Network
-access stays on, so the reviewer can read public upstream code. This keeps the
-reviewer from reading ahead; it is not a filesystem sandbox, so local session
-files on the reviewer's machine stay readable.
+| `--agent` | `--isolation` for `record-blind` |
+|---|---|
+| `claude` | `claude-exec` |
+| `codex` | `codex-exec` |
+| `opencode` | `opencode-run` |
 
-If none of these can run, do the blind review yourself following the same
-instructions, reading only the workdir, and record it with `--isolation none`.
-The review file then says the blind phase was not isolated.
+If `blind-run` cannot run, do the blind review yourself following
+`references/blind-reviewer.md`, reading only the workdir, and record it with
+`--isolation none`. The review file then says the blind phase was not
+isolated.
 
 Record it:
 
@@ -87,20 +100,38 @@ It requires non-empty `## Findings` and `## Reconstructed intent` sections and
 accepts one blind review per reviewer per head. In `full` mode it commits the
 review to the private repository; that commit is the record that the findings
 came before the rationale was read. If the workdir is lost after recording,
-run `prepare` again and continue at Step 3.
+run `prepare` again and continue at Step 3; `open` restores the recorded blind
+review and ignores any newer local draft.
 
-## Step 3: Compare (full mode only)
+## Step 3: Compare
+
+In `full` mode:
 
 ```
 python3 $S open --workdir <workdir>
 ```
 
-Then read `references/phase2-compare.md` and follow it. If `open` reports no
-rationale (for example an external contributor's PR), skip to Step 4. If
-`rationale_head` differs from `reviewed_head`, the author republished for a
-newer head; say so in the comparison.
+It prints `rationale` (the published rationale, if any) and `why` (the PR
+description's "Why this approach" section, if any). Read
+`references/phase2-compare.md` and follow it with whichever exists. If neither
+exists, skip to Step 4. If `rationale_head` differs from `reviewed_head`, the
+author republished for a newer head; say so in the comparison.
 
-## Step 4: Draft inline comments
+In `blind-only` mode, after `record-blind`, read the "Why this approach"
+section of the PR description with `gh pr view <n>` if it has one, and compare
+as in `references/phase2-compare.md` without recording.
+
+## Step 4: Verify
+
+Before drafting anything, check every finding yourself against `src/`; the
+blind reviewer can be wrong, and some findings rest on facts it did not verify.
+Read the cited code, trace the failure path, and reproduce it when a short
+script or test can (outside `src/` or in a scratch copy). Mark each finding
+confirmed, refuted (drop it and say why in the report), or unverified (keep it
+only if the failure is credible, and say what would settle it). Apply
+`preferences.md` here as well.
+
+## Step 5: Draft inline comments
 
 Now read existing PR feedback so the drafts do not repeat it:
 
@@ -110,7 +141,7 @@ gh api repos/GreptimeTeam/greptimedb/pulls/<n>/reviews --paginate
 gh api repos/GreptimeTeam/greptimedb/issues/<n>/comments --paginate
 ```
 
-For each finding worth posting, draft one inline comment. For each existing
+For each confirmed finding worth posting, draft one inline comment. For each existing
 comment on the same spot: agree, extend, or skip; do not restate it.
 
 Anchoring:
@@ -147,7 +178,7 @@ English only. The problem, why it breaks, what to do. Nothing else.
 >
 > Good: A cancelled flush returns at the `?` without releasing `permit`. After a few cancellations writes stall. Hold it in a guard.
 
-## Step 5: Report
+## Step 6: Report
 
 Report in the user's language; inline comment and review body drafts stay in
 English.
@@ -156,11 +187,14 @@ English.
    sentences, from the code and the PR description (and the rationale in full
    mode). Describe, do not judge; a reader who has not opened the PR should
    know what it is about.
-2. Conclusion: approve / request changes / comment, and the main reason.
-3. Findings by severity, each with `path:line`, the problem, the evidence, and
-   its invariant class. Mark anything unverified.
-4. Comparison result (full mode): intent mismatches and what they say about the
-   code.
+2. Conclusion: approve / request changes / comment, and the main reason. Add
+   the CI state from `gh pr checks <n>`; for each failing check, say whether
+   the PR caused it.
+3. Findings by severity, each with `path:line`, the problem, the evidence, its
+   invariant class, and the Step 4 result. List refuted findings separately in
+   one line each.
+4. Comparison result (when Step 3 ran): intent mismatches and what they say
+   about the code.
 5. Proposed invariants: the rule text and target file for each `undocumented`
    finding.
 6. Inline comment drafts and, if needed, a two-to-five-line review body draft.
@@ -168,7 +202,7 @@ English.
 
 Then `python3 $S cleanup --workdir <workdir>`.
 
-## Step 6: Post (only when asked)
+## Step 7: Post (only when asked)
 
 Create a pending review the user can edit and submit (omit `event`):
 
@@ -193,7 +227,8 @@ the user says so.
 
 ## Re-review
 
-A new head needs a new blind review: run Step 1 again; it removes earlier
-workdirs for the PR, including any downloaded rationale. The blind reviewer
-sees the full diff at the new head. In Step 3, `open` also lists earlier review
-files; fetch your previous one to check which findings were fixed.
+A new head needs a new blind review. Run Step 1 with `--incremental`; it
+removes earlier workdirs for the PR, including any downloaded rationale. The
+blind reviewer reviews the increment against the full code and says which
+earlier findings are fixed. In Step 3, read the rationale's revisions after the
+head you last reviewed first.

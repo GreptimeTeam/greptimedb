@@ -39,11 +39,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 GITLEAKS_CONFIG = SCRIPT_DIR / "gitleaks.toml"
 REVIEW_SKILL = REPO_ROOT / ".agents" / "optional-skills" / "greptimedb-review-pr"
-BLIND_REVIEWER = REVIEW_SKILL / "agents" / "greptimedb-blind-reviewer.md"
+BLIND_REVIEWER = REVIEW_SKILL / "references" / "blind-reviewer.md"
 REVIEW_CRITERIA = REVIEW_SKILL / "references" / "review-criteria.md"
+REVIEW_ROOT = Path(tempfile.gettempdir()) / "greptimedb-review"
 GH_CREDENTIAL_HELPER = "!gh auth git-credential"
 BLIND_SECTIONS = ("## Findings", "## Reconstructed intent")
-ISOLATION_MODES = ("claude-subagent", "codex-exec", "opencode-run", "none")
+ISOLATION_MODES = ("claude-exec", "codex-exec", "opencode-run", "none")
+BLIND_TOOLS = "Read,Grep,Glob,WebFetch,WebSearch"
+WHY_HEADING = "### Why this approach"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -51,12 +54,13 @@ class Abort(Exception):
     pass
 
 
-def run(cmd, *, cwd=None, env=None, check=True, timeout=600, binary=False):
+def run(cmd, *, cwd=None, env=None, check=True, timeout=600, binary=False, input=None):
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
             env=env,
+            input=input,
             capture_output=True,
             text=not binary,
             timeout=timeout,
@@ -79,12 +83,13 @@ def now():
 
 def has_private_access():
     # GitHub answers 404 for a private repo the user cannot see. Any other
-    # failure (expired login, rate limit, network) must not be mistaken for
-    # "no access", or publish silently skips and review drops to blind-only.
+    # failure (expired login, rate limit or missing SSO authorization, both
+    # 403, network) must not be mistaken for "no access", or publish silently
+    # skips and review drops to blind-only.
     proc = run(["gh", "api", f"repos/{PRIVATE}"], check=False, timeout=60)
     if proc.returncode == 0:
         return True
-    if "HTTP 404" in proc.stderr or "HTTP 403" in proc.stderr:
+    if "HTTP 404" in proc.stderr:
         return False
     raise Abort(f"cannot determine access to {PRIVATE}: {proc.stderr.strip()}")
 
@@ -96,7 +101,7 @@ def gh_login():
 def pr_info(pr):
     return gh_json(
         "pr", "view", str(pr), "--repo", UPSTREAM,
-        "--json", "number,title,body,headRefOid,url",
+        "--json", "number,title,body,headRefOid,baseRefOid,url",
     )
 
 
@@ -145,6 +150,15 @@ class PrivateCheckout:
         return run(["git", *args], cwd=self.dir, check=check)
 
     def __enter__(self):
+        try:
+            return self._checkout()
+        except BaseException:
+            # `__exit__` does not run when `__enter__` raises, and a sparse
+            # checkout may already hold the rationale.
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
+
+    def _checkout(self):
         url = f"https://github.com/{PRIVATE}.git"
         run([
             "git", "-c", "credential.helper=", "-c", f"credential.helper={GH_CREDENTIAL_HELPER}",
@@ -172,8 +186,15 @@ class PrivateCheckout:
     def path(self, rel):
         return self.dir / self.pr_dir / rel
 
+    def _blob(self, rev, path):
+        if rev is None:
+            return None
+        proc = self.git("rev-parse", "--verify", "--quiet", f"{rev}:{path}", check=False)
+        return proc.stdout.strip() or None
+
     def commit_and_push(self, message, rels):
         paths = [f"{self.pr_dir}/{rel}" for rel in rels]
+        base = self.git("rev-parse", "--verify", "--quiet", "HEAD", check=False).stdout.strip() or None
         for _ in range(3):
             self.git("add", "--", *paths)
             if self.git("diff", "--cached", "--quiet", check=False).returncode == 0:
@@ -181,10 +202,17 @@ class PrivateCheckout:
             self.git("commit", "--quiet", "-m", message)
             if self.git("push", "--quiet", "origin", f"HEAD:refs/heads/{self.branch}", check=False).returncode == 0:
                 return self.git("rev-parse", "HEAD").stdout.strip()
-            # Someone pushed in between. Only the listed files are ours, so
-            # rebuild the commit on the new tip instead of rebasing shallow history.
+            # Someone pushed in between. Our files were built from `base`; if
+            # any of them changed upstream, committing them on the new tip would
+            # drop that change (a revision, a blind review for the same head).
             self.git("fetch", "--quiet", "--depth", "1", "origin", self.branch)
+            changed = [p for p in paths if self._blob(base, p) != self._blob("FETCH_HEAD", p)]
+            if changed:
+                raise Abort(f"{', '.join(changed)} changed in {PRIVATE} while this ran; nothing pushed, run it again")
+            # Only the listed files are ours, so rebuild the commit on the new
+            # tip instead of rebasing shallow history.
             self.git("reset", "--quiet", "--mixed", "FETCH_HEAD")
+            base = self.git("rev-parse", "FETCH_HEAD").stdout.strip()
         raise Abort(f"push to {PRIVATE} kept failing after 3 attempts")
 
 
@@ -260,13 +288,6 @@ def parse_time(value):
     return parsed if parsed.tzinfo else parsed.astimezone()
 
 
-def before(stamp, since):
-    try:
-        return parse_time(stamp) < since
-    except ValueError:
-        return False
-
-
 def compact_record(agent, record):
     """Return the record with reviewer-irrelevant parts removed, or None to drop it."""
     kind = record.get("type")
@@ -297,16 +318,29 @@ def compact_session(path, agent, since):
             raise Abort("--since is not supported for OpenCode sessions; leave the session out instead")
         return
     kept = []
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        for line in f:
+    # A session is appended in time order, but metadata records carry no
+    # timestamp. Cut by position: drop everything before the first record
+    # dated at or after `since`, keep everything from there on.
+    started = since is None
+    # Split on LF only: U+2028 and friends are legal inside JSON strings.
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        for lineno, line in enumerate(f, 1):
             try:
                 record = json.loads(line)
             except ValueError:
-                kept.append(line.rstrip("\n"))
+                if started:
+                    kept.append(line.rstrip("\n"))
                 continue
-            stamp = record.get("timestamp")
-            if since and isinstance(stamp, str) and before(stamp, since):
-                continue
+            if not started:
+                stamp = record.get("timestamp") if isinstance(record, dict) else None
+                if stamp is None:
+                    continue
+                try:
+                    if parse_time(stamp) < since:
+                        continue
+                except (TypeError, ValueError):
+                    raise Abort(f"{path.name}:{lineno}: cannot parse timestamp {stamp!r} for --since")
+                started = True
             record = compact_record(agent, record)
             if record is not None:
                 kept.append(json.dumps(record, ensure_ascii=False))
@@ -332,7 +366,7 @@ def truncate_session(path, limit):
         out = json.dumps(truncate_strings(json.loads(text), limit), ensure_ascii=False)
     else:
         lines = []
-        for line in text.splitlines():
+        for line in text.rstrip("\n").split("\n"):
             try:
                 lines.append(json.dumps(truncate_strings(json.loads(line), limit), ensure_ascii=False))
             except ValueError:
@@ -361,7 +395,8 @@ def redact_once(staging, findings):
     replaced = []
     for path, hits in by_file.items():
         path = (path if path.is_absolute() else staging / path).resolve()
-        lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True)
+        # gitleaks counts lines by LF; `splitlines` would also break on U+2028.
+        lines = re.split(r"(?<=\n)", path.read_text(encoding="utf-8", errors="surrogateescape"))
         for hit in hits:
             # Replace only inside the reported match on the reported lines. A
             # file-wide replace of a short secret such as `pass` would also
@@ -522,16 +557,51 @@ def review_rel(state):
 
 
 def remove_workdir(workdir):
-    workdir = Path(workdir)
+    workdir = Path(workdir).resolve()
+    # Only <tmp>/greptimedb-review/<pr>/<head7>, as created by `prepare`.
+    if not (workdir.parent.parent == REVIEW_ROOT.resolve()
+            and workdir.parent.name.isdigit()
+            and re.fullmatch(r"[0-9a-f]{7}", workdir.name)):
+        raise Abort(f"{workdir} is not a review workdir created by `prepare`; not removing it")
     if (workdir / "src").exists():
-        run(["git", "worktree", "remove", "--force", str(workdir / "src")], cwd=REPO_ROOT, check=False)
-    shutil.rmtree(workdir, ignore_errors=True)
+        run(["git", "worktree", "remove", "--force", str(workdir / "src")], cwd=REPO_ROOT)
+    shutil.rmtree(workdir)
+
+
+def split_why(body):
+    """Return (body without the "Why this approach" section, that section or None)."""
+    match = re.search(rf"^{re.escape(WHY_HEADING)}[ \t]*$(.*?)(?=^#{{1,3}} |\Z)", body, re.M | re.S)
+    if not match:
+        return body, None
+    return body[:match.start()] + body[match.end():], match.group(1).strip() or None
+
+
+def phase_one(review):
+    """The blind review part of a recorded review file."""
+    _, body = split_front_matter(review)
+    return body.split("\n# Phase 2:", 1)[0].strip()
+
+
+def previous_blind(state):
+    """The reviewer's latest blind review of this PR at another head, or None."""
+    pr_dir = f"{state['prefix']}/{state['pr']}"
+    latest = None
+    for path in private_list(f"{pr_dir}/reviews"):
+        if not re.fullmatch(rf"{re.escape(state['login'])}-[0-9a-f]{{7}}\.md", path.rsplit("/", 1)[-1]):
+            continue
+        text = private_raw(path).decode("utf-8")
+        front, _ = split_front_matter(text)
+        if front.get("head") == state["head"]:
+            continue
+        if latest is None or front.get("blind_recorded_at", "") > latest[0].get("blind_recorded_at", ""):
+            latest = (front, text)
+    return latest
 
 
 def cmd_prepare(args):
     info = pr_info(args.pr)
     head = info["headRefOid"]
-    root = Path(tempfile.gettempdir()) / "greptimedb-review" / str(info["number"])
+    root = REVIEW_ROOT / str(info["number"])
     # Earlier rounds may have downloaded the rationale; a blind reviewer with
     # plain file access must not find it.
     if root.exists():
@@ -540,17 +610,18 @@ def cmd_prepare(args):
     workdir = root / head[:7]
     workdir.mkdir(parents=True)
 
-    body = info["body"] or ""
-    (workdir / "pr.md").write_text(f"# {info['title']}\n\n{body}\n", encoding="utf-8")
-    diff = run(["gh", "pr", "diff", str(info["number"]), "--repo", UPSTREAM]).stdout
-    (workdir / "diff.patch").write_text(diff, encoding="utf-8")
     run(["git", "fetch", "--quiet", "--no-tags", f"https://github.com/{UPSTREAM}.git",
-         f"pull/{info['number']}/head"], cwd=REPO_ROOT)
+         f"pull/{info['number']}/head", info["baseRefOid"]], cwd=REPO_ROOT)
     fetched = run(["git", "rev-parse", "FETCH_HEAD"], cwd=REPO_ROOT).stdout.strip()
     if fetched != head:
-        # The diff above may belong to either head; start over rather than mix them.
         shutil.rmtree(workdir, ignore_errors=True)
         raise Abort(f"PR head moved from {head[:7]} to {fetched[:7]} during prepare; run prepare again")
+    # Built locally rather than with `gh pr diff`, which GitHub refuses for very large PRs.
+    merge_base = run(["git", "merge-base", info["baseRefOid"], head], cwd=REPO_ROOT).stdout.strip()
+    (workdir / "diff.patch").write_bytes(git_diff(merge_base, head))
+    # The author's public reasoning is released with the rationale in `open`.
+    body, _ = split_why(info["body"] or "")
+    (workdir / "pr.md").write_text(f"# {info['title']}\n\n{body}\n", encoding="utf-8")
     run(["git", "worktree", "add", "--quiet", "--detach", str(workdir / "src"), head], cwd=REPO_ROOT)
     shutil.copyfile(REVIEW_CRITERIA, workdir / "criteria.md")
     # Personal review preferences live in the reviewer's own checkout, which
@@ -568,23 +639,65 @@ def cmd_prepare(args):
         "login": gh_login(),
         "prefix": args.prefix,
     }
+    if args.incremental:
+        state["incremental_from"] = prepare_increment(workdir, state, info["baseRefOid"])
     save_state(workdir, state)
     print(json.dumps({
         "workdir": str(workdir),
         "head": head,
         "mode": mode,
+        "incremental_from": state.get("incremental_from"),
         "preferences": str(preferences) if preferences.is_file() else None,
     }, indent=2))
+
+
+def git_diff(old, new, paths=()):
+    cmd = ["git", "-c", "diff.noprefix=false", "diff", "--no-color", "--no-ext-diff", old, new]
+    return run(cmd + (["--", *paths] if paths else []), cwd=REPO_ROOT, binary=True).stdout
+
+
+def pr_files(base, head):
+    merge_base = run(["git", "merge-base", base, head], cwd=REPO_ROOT).stdout.strip()
+    names = run(["git", "diff", "--name-only", "--no-renames", "-z", merge_base, head], cwd=REPO_ROOT).stdout
+    return {n for n in names.split("\0") if n}
+
+
+def prepare_increment(workdir, state, base):
+    """Write the reviewer's previous blind review and the diff since its head."""
+    if state["mode"] != "full":
+        raise Abort(f"--incremental needs the previous review in {PRIVATE}, which you cannot access")
+    previous = previous_blind(state)
+    if previous is None:
+        raise Abort("no earlier blind review of yours for this PR; run prepare without --incremental")
+    front, text = previous
+    old = front["head"]
+    fetch = run(["git", "fetch", "--quiet", "--no-tags", f"https://github.com/{UPSTREAM}.git", old],
+                cwd=REPO_ROOT, check=False)
+    ancestor = fetch.returncode == 0 and run(
+        ["git", "merge-base", "--is-ancestor", old, state["head"]], cwd=REPO_ROOT, check=False
+    ).returncode == 0
+    if not ancestor:
+        raise Abort(f"the previously reviewed head {old[:7]} is not an ancestor of {state['head'][:7]} "
+                    "(force-pushed?); run prepare without --incremental")
+    # Only files the PR touches in either round: a merge from the base branch
+    # in between would otherwise pull the whole base history into the increment.
+    files = sorted(pr_files(base, old) | pr_files(base, state["head"]))
+    (workdir / "increment.patch").write_bytes(git_diff(old, state["head"], files))
+    (workdir / "previous-blind.md").write_text(phase_one(text) + "\n", encoding="utf-8")
+    return old
 
 
 def credential_free_env(workdir, agent):
     """Environment with no GitHub credentials, but with network access.
 
     The blind reviewer may read public code (e.g. Prometheus) but must not
-    reach the private repo. Every credential source gh and git consult is cut
-    here; `assert_private_unreachable` verifies the result instead of trusting
-    this list. This keeps a well-behaved agent from reading ahead; it is not a
-    filesystem sandbox.
+    reach the private repo, and must not load the reviewer's own instructions,
+    memory, or MCP servers, which can carry the author's reasoning. Every
+    credential source gh and git consult is cut here;
+    `assert_private_unreachable` verifies the result instead of trusting this
+    list. Git over SSH is refused by `GIT_ALLOW_PROTOCOL`; a direct `ssh` call
+    with keys on disk is not blocked. This keeps a well-behaved agent from
+    reading ahead; it is not a filesystem sandbox.
     """
     home = Path.home()
     fake_home = Path(workdir) / ".blind-home"
@@ -607,12 +720,26 @@ def credential_free_env(workdir, agent):
         "CARGO_HOME": os.environ.get("CARGO_HOME", str(home / ".cargo")),
         "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(home / ".rustup")),
     })
+    if agent == "claude":
+        # Claude Code finds its login through the real home. User instructions,
+        # memory, and MCP servers are kept out by the flags in `cmd_blind_run`.
+        env["HOME"] = str(home)
+        env["USERPROFILE"] = str(home)
     if agent == "codex":
-        env["CODEX_HOME"] = os.environ.get("CODEX_HOME", str(home / ".codex"))
+        # `--ignore-user-config` still loads `$CODEX_HOME/AGENTS.md` and
+        # memories, so give Codex a fresh home holding only the login.
+        real = Path(os.environ.get("CODEX_HOME", home / ".codex"))
+        if not (real / "auth.json").is_file():
+            raise Abort(f"{real / 'auth.json'} not found; log in to Codex first")
+        codex_home = fake_home / "codex"
+        codex_home.mkdir(exist_ok=True)
+        shutil.copyfile(real / "auth.json", codex_home / "auth.json")
+        env["CODEX_HOME"] = str(codex_home)
     if agent == "opencode":
         # Login lives in the data dir. The config dir stays in the empty fake
-        # home so user-configured MCP servers are not loaded.
+        # home so user instructions and MCP servers are not loaded.
         env["XDG_DATA_HOME"] = os.environ.get("XDG_DATA_HOME", str(home / ".local" / "share"))
+        env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
     return env
 
 
@@ -620,7 +747,6 @@ def assert_private_unreachable(env, cwd):
     probes = {
         "gh api": ["gh", "api", f"repos/{PRIVATE}"],
         "git https": ["git", "ls-remote", f"https://github.com/{PRIVATE}.git"],
-        "git ssh": ["git", "ls-remote", f"git@github.com:{PRIVATE}.git"],
     }
     for name, cmd in probes.items():
         try:
@@ -644,10 +770,20 @@ def cmd_blind_run(args):
     workdir = Path(args.workdir).resolve()
     load_state(workdir)
     env = credential_free_env(workdir, args.agent)
-    assert_private_unreachable(env, workdir)
+    # Probe where the reviewer runs git: `src/` also reads the repository's
+    # own config (url.insteadOf, http.extraheader).
+    assert_private_unreachable(env, workdir / "src")
     out = workdir / "blind.md"
     prompt = blind_prompt(workdir, args.language)
-    if args.agent == "codex":
+    if args.agent == "claude":
+        proc = run([
+            # `project` leaves out the user's CLAUDE.md and settings; the workdir
+            # has no project settings. No Bash, so no gh or git at all.
+            "claude", "-p", "--setting-sources", "project", "--strict-mcp-config",
+            "--tools", BLIND_TOOLS, "--allowedTools", BLIND_TOOLS, "--no-session-persistence",
+        ], cwd=workdir, env=env, timeout=3600, input=prompt)
+        out.write_text(proc.stdout, encoding="utf-8")
+    elif args.agent == "codex":
         run([
             # The user config and ChatGPT app connectors add MCP tools (session
             # search, GitHub) that can reach the private repo or local sessions.
@@ -692,7 +828,8 @@ def cmd_record_blind(args):
     rel = review_rel(state)
     pr_dir = f"{state['prefix']}/{state['pr']}"
     if private_raw(f"{pr_dir}/{rel}") is not None:
-        raise Abort(f"a blind review for this head is already recorded at {pr_dir}/{rel}; continue with `open`")
+        raise Abort(f"a blind review for this head is already recorded at {pr_dir}/{rel}; continue with `open`, "
+                    "which uses the recorded review, not the local blind.md")
     with PrivateCheckout(pr_dir) as repo:
         target = repo.path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -712,10 +849,14 @@ def cmd_open(args):
     review = private_raw(f"{pr_dir}/{review_rel(state)}")
     if review is None:
         raise Abort("record the blind review for the current head first (`record-blind`)")
-    if not (workdir / "blind.md").exists():
-        (workdir / "blind.md").write_bytes(review)
+    # The recorded text, not a later local draft for the same head, is what
+    # phase two compares against.
+    (workdir / "blind.md").write_text(phase_one(review.decode("utf-8")) + "\n", encoding="utf-8")
     private = workdir / "private"
     private.mkdir(exist_ok=True)
+    _, why = split_why(pr_info(state["pr"])["body"] or "")
+    if why:
+        (private / "why.md").write_text(why + "\n", encoding="utf-8")
     rationale = private_raw(f"{pr_dir}/rationale.md")
     files = [p[len(pr_dir) + 1:] for p in private_list(pr_dir)]
     rationale_head = None
@@ -727,6 +868,7 @@ def cmd_open(args):
     save_state(workdir, state)
     print(json.dumps({
         "rationale": str(private / "rationale.md") if rationale is not None else None,
+        "why": str(private / "why.md") if why else None,
         "rationale_head": rationale_head,
         "reviewed_head": state["head"],
         "files": [f for f in files if f != "rationale.md"],
@@ -802,11 +944,13 @@ def main():
 
     p = sub.add_parser("prepare", help="create a review workdir for a PR")
     p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--incremental", action="store_true",
+                   help="also write the diff since your last recorded blind review and that review")
     p.set_defaults(func=cmd_prepare)
 
     p = sub.add_parser("blind-run", help="run the blind reviewer in a credential-free subprocess")
     p.add_argument("--workdir", required=True)
-    p.add_argument("--agent", choices=("codex", "opencode"), required=True)
+    p.add_argument("--agent", choices=("claude", "codex", "opencode"), required=True)
     p.add_argument("--language", default="English", help="language of the blind review, e.g. Chinese")
     p.set_defaults(func=cmd_blind_run)
 

@@ -16,10 +16,8 @@ automatically. `greptimedb-review-pr` is one of them; to install it, run from
 the repository root:
 
 ```bash
-# Claude Code: the skill and the blind reviewer subagent it runs
+# Claude Code
 ln -s "$PWD/.agents/optional-skills/greptimedb-review-pr" ~/.claude/skills/
-mkdir -p ~/.claude/agents
-ln -s "$PWD/.agents/optional-skills/greptimedb-review-pr/agents/greptimedb-blind-reviewer.md" ~/.claude/agents/
 # Codex
 ln -s "$PWD/.agents/optional-skills/greptimedb-review-pr" ~/.codex/skills/
 ```
