@@ -218,9 +218,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Unsupported native JSON data type: {data_type}"))]
+    #[snafu(display("Unsupported native JSON data type: {data_type} at {path}"))]
     InvalidJsonNativeType {
         data_type: String,
+        path: String,
         #[snafu(implicit)]
         location: Location,
     },

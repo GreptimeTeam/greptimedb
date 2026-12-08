@@ -154,7 +154,7 @@ impl TryFrom<ColumnDataTypeWrapper> for ConcreteDataType {
                             datatype_ext: type_ext.datatype_extension.clone().map(|d| *d),
                         };
                         let inner_type = ConcreteDataType::try_from(inner_type)?;
-                        let native_type = JsonNativeType::try_from_concrete_type(&inner_type)
+                        let native_type = JsonNativeType::try_from(&inner_type)
                             .context(error::InvalidJsonNativeTypeSnafu)?;
                         ConcreteDataType::json2(native_type)
                     }
@@ -939,7 +939,7 @@ pub fn is_semantic_type_eq(type_value: i32, semantic_type: SemanticType) -> bool
     type_value == semantic_type as i32
 }
 
-/// Returns true if the pb type value is valid.
+/// Returns whether the protobuf column type decodes to `expect_type`.
 pub fn is_column_type_value_eq(
     type_value: i32,
     type_extension: Option<ColumnDataTypeExtension>,
@@ -1247,6 +1247,8 @@ pub fn to_pb_time_ranges(time_ranges: &[(Timestamp, Timestamp)]) -> Result<v1::T
 mod tests {
     use std::sync::Arc;
 
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_time::interval::IntervalUnit;
     use datatypes::scalars::ScalarVector;
     use datatypes::types::json_type::JsonObjectType;
@@ -1395,6 +1397,45 @@ mod tests {
                 .unwrap(),
                 datatype
             );
+        }
+    }
+
+    #[test]
+    fn test_native_json_rejects_unsupported_inner_type() {
+        let date = || ColumnDataTypeWrapper::new(ColumnDataType::Date, None);
+        for (inner, path) in [
+            (date(), "$"),
+            (
+                ColumnDataTypeWrapper::struct_datatype(vec![(
+                    "items".to_string(),
+                    ColumnDataTypeWrapper::list_datatype(date()),
+                )]),
+                r#"$["items"][]"#,
+            ),
+        ] {
+            let (inner_type, inner_ext) = inner.into_parts();
+            let wrapper = ColumnDataTypeWrapper::new(
+                ColumnDataType::Json,
+                Some(ColumnDataTypeExtension {
+                    type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                        datatype: inner_type.into(),
+                        datatype_extension: inner_ext.map(Box::new),
+                    }))),
+                }),
+            );
+            let (datatype, extension) = wrapper.to_parts();
+
+            let error = ConcreteDataType::try_from(wrapper).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+            assert_eq!(
+                error.output_msg(),
+                format!("Unsupported native JSON data type: Date at {path}")
+            );
+            assert!(!is_column_type_value_eq(
+                datatype.into(),
+                extension,
+                &ConcreteDataType::json_datatype(),
+            ));
         }
     }
 

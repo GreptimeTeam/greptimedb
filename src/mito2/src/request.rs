@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use api::helper::{
-    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, pb_value_to_value_ref,
-    proto_value_type, proto_value_type_match,
+    ColumnDataTypeWrapper, is_semantic_type_eq, pb_value_to_value_ref, proto_value_type,
+    proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
 use api::v1::value::ValueData;
@@ -118,15 +118,7 @@ impl WriteRequest {
             );
             // Converting the type checks its extensions (e.g. decimal precision and scale) on
             // every path, including sparse writes that skip `check_schema`.
-            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
-                .and_then(ConcreteDataType::try_from)
-                .map_err(|err| {
-                    InvalidRequestSnafu {
-                        region_id,
-                        reason: format!("invalid type for column {}: {err}", column.column_name),
-                    }
-                    .build()
-                })?;
+            decode_column_type(region_id, column)?;
         }
 
         let mut has_null = vec![false; rows.schema.len()];
@@ -428,7 +420,7 @@ impl WriteRequest {
 /// A column of a write request, as [check_request_columns] sees it.
 trait RequestColumn {
     /// Returns whether the column has the data type of `column`.
-    fn has_type_of(&self, column: &ColumnMetadata) -> bool;
+    fn has_type_of(&self, column: &ColumnMetadata) -> Result<bool>;
 
     /// Describes the data type of the column in errors.
     fn type_name(&self) -> String;
@@ -460,7 +452,7 @@ fn check_request_columns<C: RequestColumn>(
         };
         // Check data type.
         ensure!(
-            input_col.has_type_of(column),
+            input_col.has_type_of(column)?,
             InvalidRequestSnafu {
                 region_id,
                 reason: format!(
@@ -537,22 +529,23 @@ struct RowColumn<'a> {
 }
 
 impl RequestColumn for RowColumn<'_> {
-    fn has_type_of(&self, column: &ColumnMetadata) -> bool {
-        is_column_type_value_eq(
-            self.schema.datatype,
-            self.schema.datatype_extension.clone(),
-            &column.column_schema.data_type,
-        )
+    fn has_type_of(&self, column: &ColumnMetadata) -> Result<bool> {
+        let input_type = decode_column_type(self.request.region_id, self.schema)?;
+        Ok(input_type == column.column_schema.data_type)
     }
 
     fn type_name(&self) -> String {
-        format!(
+        let type_name = format!(
             "{}({})",
             ColumnDataType::try_from(self.schema.datatype)
                 .map(|v| v.as_str_name())
                 .unwrap_or("Unknown"),
             self.schema.datatype,
-        )
+        );
+        match &self.schema.datatype_extension {
+            Some(extension) => format!("{type_name}, extension: {extension:?}"),
+            None => type_name,
+        }
     }
 
     fn semantic_type(&self) -> Option<i32> {
@@ -565,6 +558,18 @@ impl RequestColumn for RowColumn<'_> {
     }
 }
 
+fn decode_column_type(region_id: RegionId, schema: &ColumnSchema) -> Result<ConcreteDataType> {
+    ColumnDataTypeWrapper::try_new(schema.datatype, schema.datatype_extension.clone())
+        .and_then(ConcreteDataType::try_from)
+        .map_err(|err| {
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!("invalid type for column {}: {err}", schema.column_name),
+            }
+            .build()
+        })
+}
+
 /// A column of the batch of a bulk insert.
 struct BulkColumn<'a> {
     array: &'a ArrayRef,
@@ -572,22 +577,24 @@ struct BulkColumn<'a> {
 }
 
 impl RequestColumn for BulkColumn<'_> {
-    fn has_type_of(&self, column: &ColumnMetadata) -> bool {
+    fn has_type_of(&self, column: &ColumnMetadata) -> Result<bool> {
         let actual = self.array.data_type();
         let data_type = &column.column_schema.data_type;
         // The memtables convert tags of any string encoding.
         if column.semantic_type == SemanticType::Tag && data_type.is_string() {
-            return match actual {
+            return Ok(match actual {
                 ArrowDataType::Dictionary(key, value) => key.is_integer() && value.is_string(),
                 actual => actual.is_string(),
-            };
+            });
         }
         if data_type.is_json2() && datatypes::extension::json::is_json2_extension_type(self.field) {
-            return matches!(actual, ArrowDataType::Struct(_) | ArrowDataType::Null)
-                && datatypes::extension::json::json2_remainder_field(self.field).is_ok()
-                && datatypes::types::json_type::JsonNativeType::try_from(actual).is_ok();
+            return Ok(
+                matches!(actual, ArrowDataType::Struct(_) | ArrowDataType::Null)
+                    && datatypes::extension::json::json2_remainder_field(self.field).is_ok()
+                    && datatypes::types::json_type::JsonNativeType::try_from(actual).is_ok(),
+            );
         }
-        *actual == data_type.as_arrow_type()
+        Ok(*actual == data_type.as_arrow_type())
     }
 
     fn type_name(&self) -> String {
@@ -1785,10 +1792,14 @@ pub(crate) struct CopyRegionFromRequest {
 
 #[cfg(test)]
 mod tests {
+    use api::v1::column_data_type_extension::TypeExt;
     use api::v1::value::ValueData;
-    use api::v1::{Row, SemanticType};
+    use api::v1::{ColumnDataTypeExtension, JsonNativeTypeExtension, Row, SemanticType};
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnDefaultConstraint;
+    use datatypes::types::json_type::JsonNativeType;
     use mito_codec::test_util::i64_value;
     use store_api::metadata::RegionMetadataBuilder;
     use tokio::sync::oneshot;
@@ -2097,6 +2108,88 @@ mod tests {
 
         let request = WriteRequest::new(RegionId::new(1, 1), OpType::Put, rows, None).unwrap();
         request.check_schema(&metadata).unwrap();
+    }
+
+    #[test]
+    fn test_write_request_native_json_type_errors() {
+        let expected_type = ConcreteDataType::json2(JsonNativeType::object());
+        let mut builder = builder_with_ts_tag();
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: datatypes::schema::ColumnSchema::new("d", expected_type.clone(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 3,
+        });
+        let metadata = builder.build().unwrap();
+
+        let (datatype, expected_extension) = ColumnDataTypeWrapper::try_from(expected_type.clone())
+            .unwrap()
+            .into_parts();
+        let rows = |datatype_extension| Rows {
+            schema: vec![
+                new_column_schema(
+                    "ts",
+                    ColumnDataType::TimestampMillisecond,
+                    SemanticType::Timestamp,
+                ),
+                new_column_schema("k0", ColumnDataType::Int64, SemanticType::Tag),
+                ColumnSchema {
+                    datatype_extension,
+                    ..new_column_schema("d", datatype, SemanticType::Field)
+                },
+            ],
+            rows: vec![Row {
+                values: vec![ts_ms_value(1), i64_value(2), Value::default()],
+            }],
+        };
+        let mut request = WriteRequest::new(
+            metadata.region_id,
+            OpType::Put,
+            rows(expected_extension),
+            None,
+        )
+        .unwrap();
+        request.check_schema(&metadata).unwrap();
+
+        let (_, mismatched_extension) =
+            ColumnDataTypeWrapper::try_from(ConcreteDataType::json2(JsonNativeType::Null))
+                .unwrap()
+                .into_parts();
+        request.rows.schema[2].datatype_extension = mismatched_extension.clone();
+        let err = request.check_schema(&metadata).unwrap_err();
+        check_invalid_request(
+            &err,
+            &format!(
+                "column d expect type {expected_type:?}, given: {}({}), extension: {:?}",
+                datatype.as_str_name(),
+                i32::from(datatype),
+                mismatched_extension.unwrap(),
+            ),
+        );
+
+        let unsupported_extension = Some(ColumnDataTypeExtension {
+            type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                datatype: ColumnDataType::Date.into(),
+                datatype_extension: None,
+            }))),
+        });
+        let admission_error = WriteRequest::new(
+            metadata.region_id,
+            OpType::Put,
+            rows(unsupported_extension.clone()),
+            None,
+        )
+        .unwrap_err();
+
+        // Exercise the schema recheck independently of validation in WriteRequest::new.
+        request.rows.schema[2].datatype_extension = unsupported_extension;
+        let recheck_error = request.maybe_fill_missing_columns(&metadata).unwrap_err();
+        for err in [admission_error, recheck_error] {
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            check_invalid_request(
+                &err,
+                "invalid type for column d: Invalid native JSON type extension: Unsupported native JSON data type: Date at $",
+            );
+        }
     }
 
     #[test]

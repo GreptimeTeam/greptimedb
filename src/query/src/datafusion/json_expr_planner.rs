@@ -267,13 +267,14 @@ fn json_type_hint(field: &Field, path: &[String]) -> Result<Option<JsonNativeTyp
             .map_err(|e| plan_datafusion_err!("invalid JSON2 extension metadata: {e}"))?
     };
 
-    Ok(settings.and_then(|settings| {
-        settings
-            .type_hints()
-            .iter()
-            .find(|hint| hint.path == path)
-            .map(|hint| JsonNativeType::from(&hint.data_type))
-    }))
+    settings
+        .as_ref()
+        .and_then(|settings| settings.type_hints().iter().find(|hint| hint.path == path))
+        .map(|hint| {
+            JsonNativeType::try_from(&hint.data_type)
+                .map_err(|e| plan_datafusion_err!("invalid JSON2 type hint at {path:?}: {e}"))
+        })
+        .transpose()
 }
 
 /// Quotes field names containing JSONPath punctuation, preserving literal keys.

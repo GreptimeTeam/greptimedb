@@ -137,11 +137,7 @@ impl JsonNativeType {
                 ArrowDataType::List(Arc::new(Field::new("item", array.as_arrow_type(), true)))
             }
             JsonNativeType::Object(object) => {
-                let fields = object
-                    .iter()
-                    .map(|(k, v)| Arc::new(Field::new(k, v.as_arrow_type(), true)))
-                    .collect::<Vec<_>>();
-                ArrowDataType::Struct(Fields::from(fields))
+                ArrowDataType::Struct(json_object_arrow_fields(object))
             }
             JsonNativeType::Variant => ArrowDataType::Binary,
         }
@@ -155,8 +151,10 @@ impl JsonNativeType {
         )
     }
 
-    /// Converts a concrete data type to native JSON, returning an error for unsupported types.
-    pub fn try_from_concrete_type(data_type: &ConcreteDataType) -> Result<Self> {
+    fn try_from_concrete_type(
+        data_type: &ConcreteDataType,
+        path: &JsonNativeTypePath<'_>,
+    ) -> Result<Self> {
         let native_type = match data_type {
             ConcreteDataType::Null(_) => JsonNativeType::Null,
             ConcreteDataType::Boolean(_) => JsonNativeType::Bool,
@@ -170,13 +168,19 @@ impl JsonNativeType {
             | ConcreteDataType::Int8(_) => JsonNativeType::i64(),
             ConcreteDataType::Float64(_) | ConcreteDataType::Float32(_) => JsonNativeType::f64(),
             ConcreteDataType::String(_) => JsonNativeType::String,
-            ConcreteDataType::List(list_type) => JsonNativeType::Array(Box::new(
-                Self::try_from_concrete_type(list_type.item_type())?,
-            )),
+            ConcreteDataType::List(list_type) => {
+                JsonNativeType::Array(Box::new(Self::try_from_concrete_type(
+                    list_type.item_type(),
+                    &JsonNativeTypePath::ListItem(path),
+                )?))
+            }
             ConcreteDataType::Struct(struct_type) => {
                 let mut object = JsonObjectType::new();
                 for field in struct_type.fields().iter() {
-                    let native_type = Self::try_from_concrete_type(field.data_type())?;
+                    let native_type = Self::try_from_concrete_type(
+                        field.data_type(),
+                        &JsonNativeTypePath::Field(path, field.name()),
+                    )?;
                     object.insert(field.name().to_string(), native_type);
                 }
                 JsonNativeType::Object(object)
@@ -186,6 +190,7 @@ impl JsonNativeType {
             _ => {
                 return InvalidJsonNativeTypeSnafu {
                     data_type: data_type.name(),
+                    path: path.to_string(),
                 }
                 .fail();
             }
@@ -194,16 +199,38 @@ impl JsonNativeType {
     }
 }
 
-impl From<&ConcreteDataType> for JsonNativeType {
-    /// Converts an already validated type, such as a JSON2 type hint.
-    ///
-    /// Panics if the type is unsupported. Use [Self::try_from_concrete_type] for unchecked types.
-    fn from(value: &ConcreteDataType) -> Self {
-        match Self::try_from_concrete_type(value) {
-            Ok(native_type) => native_type,
-            Err(error) => unreachable!("{error}"),
+impl TryFrom<&ConcreteDataType> for JsonNativeType {
+    type Error = Error;
+
+    /// Converts a concrete data type to native JSON and reports unsupported types with their path.
+    fn try_from(data_type: &ConcreteDataType) -> Result<Self> {
+        Self::try_from_concrete_type(data_type, &JsonNativeTypePath::Root)
+    }
+}
+
+enum JsonNativeTypePath<'a> {
+    Root,
+    Field(&'a Self, &'a str),
+    ListItem(&'a Self),
+}
+
+impl Display for JsonNativeTypePath<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root => f.write_str("$"),
+            Self::Field(parent, name) => write!(f, "{parent}[{name:?}]"),
+            Self::ListItem(parent) => write!(f, "{parent}[]"),
         }
     }
+}
+
+/// Returns the Arrow fields for a native JSON object.
+pub(crate) fn json_object_arrow_fields(object: &JsonObjectType) -> Fields {
+    let fields = object
+        .iter()
+        .map(|(name, data_type)| Arc::new(Field::new(name, data_type.as_arrow_type(), true)))
+        .collect::<Vec<_>>();
+    Fields::from(fields)
 }
 
 impl TryFrom<&ArrowDataType> for JsonNativeType {
@@ -629,12 +656,13 @@ mod tests {
                 true,
             )])));
 
-        for data_type in [&unsupported, &nested] {
-            let error = JsonNativeType::try_from_concrete_type(data_type).unwrap_err();
+        for (data_type, expected_path) in [(&unsupported, "$"), (&nested, r#"$["items"][]"#)] {
+            let error = JsonNativeType::try_from(data_type).unwrap_err();
             assert_eq!(error.status_code(), StatusCode::InvalidArguments);
             assert!(matches!(
                 error,
-                Error::InvalidJsonNativeType { data_type, .. } if data_type == unsupported.name()
+                Error::InvalidJsonNativeType { data_type, path, .. }
+                    if data_type == unsupported.name() && path == expected_path
             ));
         }
     }

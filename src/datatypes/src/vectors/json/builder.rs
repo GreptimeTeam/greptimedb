@@ -34,7 +34,7 @@ use crate::json::{
 };
 use crate::prelude::{ValueRef, Vector, VectorRef};
 use crate::types::StructType;
-use crate::types::json_type::{JsonNativeType, is_include};
+use crate::types::json_type::{JsonNativeType, is_include, json_object_arrow_fields};
 use crate::value::{ListValue, ListValueRef, StructValue, StructValueRef, Value};
 use crate::vectors::json::variant::{append_json_variant, append_json_variant_ref, variant_field};
 use crate::vectors::{Helper, MutableVector, NullVector, StructVectorBuilder};
@@ -224,9 +224,7 @@ impl JsonVectorBuilderState {
 
 /// Returns the fixed v2 Arrow physical type produced from `settings`.
 pub fn json2_physical_data_type(settings: &JsonSettings) -> DataType {
-    let DataType::Struct(fields) = explicit_type(settings).as_arrow_type() else {
-        unreachable!("JSON2 explicit type must map to Arrow Struct")
-    };
+    let fields = json_object_arrow_fields(settings.explicit_type());
     let mut fields = fields
         .iter()
         .cloned()
@@ -237,14 +235,6 @@ pub fn json2_physical_data_type(settings: &JsonSettings) -> DataType {
         .collect::<Vec<_>>();
     fields.sort_unstable_by(|x, y| x.name().cmp(y.name()));
     DataType::Struct(fields.into())
-}
-
-fn explicit_type(settings: &JsonSettings) -> JsonNativeType {
-    let mut explicit_type = JsonNativeType::Object(Default::default());
-    for hint in settings.type_hints() {
-        insert_dynamic_type(&mut explicit_type, &hint.path, (&hint.data_type).into());
-    }
-    explicit_type
 }
 
 impl JsonVectorBuilder {
@@ -264,11 +254,9 @@ impl JsonVectorBuilder {
 
     /// Creates a builder bounded by the JSON settings and their type hints.
     pub(crate) fn with_settings(settings: &JsonSettings, capacity: usize) -> Self {
-        let explicit_type = explicit_type(settings);
+        let explicit_type = JsonNativeType::Object(settings.explicit_type().clone());
         let state = if settings.max_auto_expanded_paths() == Some(0) {
-            let DataType::Struct(fields) = explicit_type.as_arrow_type() else {
-                unreachable!("JSON2 explicit type must map to Arrow Struct")
-            };
+            let fields = json_object_arrow_fields(settings.explicit_type());
             let struct_type = StructType::from(&fields);
             JsonVectorBuilderState::ExplicitOnly {
                 explicit_type,
