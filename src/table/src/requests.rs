@@ -42,9 +42,10 @@ use store_api::mito_engine_options::{
     MEMTABLE_BULK_ENCODE_BYTES_THRESHOLD, MEMTABLE_BULK_ENCODE_ROW_THRESHOLD,
     MEMTABLE_BULK_MAX_MERGE_GROUPS, MEMTABLE_BULK_MERGE_THRESHOLD, MEMTABLE_TYPE, MERGE_MODE_KEY,
     SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
-    TWCS_FALLBACK_TO_LOCAL, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
-    TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
-    TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_twcs_trigger_options,
+    TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW, TWCS_FALLBACK_TO_LOCAL,
+    TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
+    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key,
+    normalize_twcs_trigger_options,
 };
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
@@ -206,6 +207,7 @@ static VALID_DB_OPT_KEYS: Lazy<HashSet<&str>> = Lazy::new(|| {
     set.insert(TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER);
     set.insert(TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM);
     set.insert(TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER);
+    set.insert(TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW);
     set.insert(TWCS_MAX_OUTPUT_FILE_SIZE);
     set.insert(SST_FORMAT_KEY);
     set.insert(INGEST_ROWS_RATE_LIMIT_KEY);
@@ -236,6 +238,9 @@ pub fn validate_database_option_value(
         }
         TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => {
             (2, "expected an integer greater than or equal to 2")
+        }
+        TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => {
+            (1, "expected a positive integer fitting in usize")
         }
         _ => return Ok(()),
     };
@@ -1165,6 +1170,9 @@ mod tests {
         assert!(validate_database_option(
             "compaction.twcs.inactive_window.l1_merge_trigger"
         ));
+        assert!(validate_database_option(
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
+        ));
         assert!(validate_database_option(INGEST_ROWS_RATE_LIMIT_KEY));
         assert!(validate_database_option("ingest_rows_rate_limit"));
         assert!(!validate_database_option("foo"));
@@ -1217,6 +1225,7 @@ mod tests {
             (TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, 0),
             (TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, 2),
             (TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, 2),
+            (TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW, 1),
         ] {
             for invalid in [
                 None,
@@ -1236,10 +1245,10 @@ mod tests {
                     "{key}: {valid}"
                 );
             }
-            for boundary in ["0", "1"] {
+            for (number, boundary) in [(0, "0"), (1, "1")] {
                 assert_eq!(
                     validate_database_option_value(key, Some(boundary)).is_ok(),
-                    minimum == 0,
+                    number >= minimum,
                     "{key}: {boundary}"
                 );
             }
