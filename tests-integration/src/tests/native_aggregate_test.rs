@@ -2648,6 +2648,7 @@ async fn native_aggregate_merges_partial_state_from_two_regions() {
         &format!(
             "INSERT INTO {table} (ts, job, instance, v) VALUES \
              ({first}, 'api', 'a', 0), ({second}, 'api', 'a', 120), \
+             ({first}, 'api', 'b', 0), ({second}, 'api', 'b', 180), \
              ({first}, 'api', 'z', 0), ({second}, 'api', 'z', 240), \
              ({first}, 'db', 'a', 0), ({second}, 'db', 'a', 60), \
              ({first}, 'db', 'z', 0), ({second}, 'db', 'z', 120)"
