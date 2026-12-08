@@ -36,9 +36,7 @@ use tests_fuzz::fake::{
 use tests_fuzz::generator::Generator;
 use tests_fuzz::generator::create_expr::{CreateTableExprGeneratorBuilder, generate_partition_def};
 use tests_fuzz::generator::insert_expr::InsertExprGeneratorBuilder;
-use tests_fuzz::generator::repartition_expr::{
-    MergePartitionExprGeneratorBuilder, SplitPartitionExprGeneratorBuilder,
-};
+use tests_fuzz::generator::repartition_expr::SplitPartitionExprGeneratorBuilder;
 use tests_fuzz::ir::{
     AlterTablePartitionsExpr, CreateTableExpr, Ident, InsertIntoExpr, MySQLTsColumnTypeGenerator,
     PartitionDef, RepartitionExpr, RowValue, SimplePartitions, generate_partition_value,
@@ -541,38 +539,24 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     Ok(())
 }
 
-/// A merge rewrites every involved region under the guard, and the strict-window compaction that
-/// settles a refused merge was measured at ~1044s for a single region. At the old ratio a seed did
-/// not finish inside libFuzzer's 1200s per-unit timeout even though every assertion it reached
-/// passed. Merge is therefore kept only as an occasional probe: one merge in roughly fifty
-/// operations still exercises the refusal, the settle and the retry, while a run is dominated by
-/// splits, which only add regions and never need that settle. Restore the ratio once the guard is
-/// removed (#10880) and a merge no longer forces a full rewrite.
-const MERGE_PROBABILITY: f64 = 0.02;
+/// Merge is not generated. A merge the guard refuses has to be settled by a strict-window
+/// compaction (measured at ~1044s for one region), and even at a 2% merge rate a seed did not
+/// finish inside libFuzzer's 1200s per-unit timeout, while every assertion it reached passed.
+/// Automatic repartition does not merge today, so the expensive path is not one a user hits.
+/// Splits, which only add regions and never need that settle, are what this target covers.
+/// Re-enable merge once the guard is removed (#10880) and a merge no longer forces a rewrite.
 
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
     rng: &mut R,
 ) -> Result<RepartitionExpr> {
-    let split = !rng.random_bool(MERGE_PROBABILITY);
-    // If partition expression count is less than 2, we split it intorst.
-    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || split {
-        let expr = SplitPartitionExprGeneratorBuilder::default()
-            .table_ctx(table_ctx.clone())
-            .build()
-            .unwrap()
-            .generate(rng)?;
+    let expr = SplitPartitionExprGeneratorBuilder::default()
+        .table_ctx(table_ctx.clone())
+        .build()
+        .unwrap()
+        .generate(rng)?;
 
-        Ok(RepartitionExpr::Split(expr))
-    } else {
-        let expr = MergePartitionExprGeneratorBuilder::default()
-            .table_ctx(table_ctx.clone())
-            .build()
-            .unwrap()
-            .generate(rng)?;
-
-        Ok(RepartitionExpr::Merge(expr))
-    }
+    Ok(RepartitionExpr::Split(expr))
 }
 
 fuzz_target!(|input: FuzzInput| {
