@@ -46,7 +46,7 @@ previous behavior too, not only the new one. -->
 
 <!-- Delete if none. One row per new crate, tool, or service. -->
 
-| Dependency | Source (crates.io / git / vendored fork) | Why existing deps don't cover it | Maintenance (last release, recent activity, open issues) | License |
+| Dependency | Source (crates.io / git / vendored fork) | Why existing deps don't cover it | Latest release | License |
 | --- | --- | --- | --- | --- |
 |  |  |  |  |  |
 

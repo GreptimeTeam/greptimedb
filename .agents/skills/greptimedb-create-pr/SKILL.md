@@ -80,9 +80,9 @@ template's subsections in its order:
 - Behavior changes: only when a user or operator can observe a difference. The
   template's `Case | Before | After` table; the previous behavior is required.
 - New dependencies: only when the PR adds a crate, tool, or service. One table
-  row each with source, why existing dependencies do not cover it, last
-  release, recent activity, open issues, and license, checked on crates.io or
-  the repository rather than recalled.
+  row each with source, why existing dependencies do not cover it, latest
+  release date, and license, checked on crates.io or the repository rather
+  than recalled.
 - Storage format or public API changes: only when a persisted format, wire
   protocol, SQL/HTTP/gRPC surface, or configuration changes. The bold
   `Storage/API impact:` summary and every matrix row, each with evidence (a
@@ -98,9 +98,8 @@ template's subsections in its order:
 
 Delete the three conditional subsections when they do not apply; never leave an
 empty heading, an empty table row, or "N/A". A small PR answers each field in
-one line. These rules do not relax because an agent drafts the text: the author
-is accountable for every claim, so check each one against the diff or the
-linked issue and mark what you could not check as "not verified".
+one line. Check every claim against the diff or the linked issue; mark what you
+could not check as "not verified".
 
 Do not write design reasoning and do not argue correctness. No "we chose X
 because", "this is safe because", rejected alternatives, or how the bug was
@@ -122,9 +121,8 @@ regressions in the same table; no numbers you did not measure.
 Checklist: tick only what you can point to evidence for; the compatibility
 matrix is the evidence for the two compatibility items. The docs box refers to
 the docs site repository (`GreptimeTeam/docs`); tick it only when that site
-would be wrong or incomplete without a matching change, and keep its text
-byte-identical, because `.github/workflows/docbot.yml` matches it. Backport
-labels only when asked.
+would be wrong or incomplete without a matching change. Backport labels only
+when asked.
 
 The PR body is public and keeps edit history. Never mention the private review
 repository, people's permissions, internal infrastructure, private benchmarks,
