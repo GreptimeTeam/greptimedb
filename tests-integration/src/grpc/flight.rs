@@ -861,9 +861,9 @@ mod test {
         client
             .sql(
                 "CREATE TABLE widen_ts (host STRING, ts TIMESTAMP TIME INDEX) \
-                 PARTITION ON COLUMNS (ts) (\
-                   ts < '2024-01-02 00:00:00', \
-                   ts >= '2024-01-02 00:00:00'\
+                 PARTITION ON COLUMNS (host) (\
+                   host < 'b', \
+                   host >= 'b'\
                  )",
             )
             .await

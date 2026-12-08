@@ -5402,9 +5402,9 @@ async fn distributed_native_promql_physical_table_merges_label_sets_across_regio
     physical_table_fixture(
         &instance,
         "dist_phy",
-        "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:01:00', \
-         ts >= '1970-01-01 00:01:00' AND ts < '1970-01-01 00:03:00', \
-         ts >= '1970-01-01 00:03:00')",
+        "PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, \
+         iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, \
+         iceberg_hash(host) >= 1073741824)",
     )
     .await;
     for query in PHYSICAL_TABLE_QUERIES {
@@ -5452,7 +5452,7 @@ async fn distributed_native_promql_cross_region_targets_match_expected_values() 
     let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE dist_native_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_native_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -5696,7 +5696,7 @@ fn distributed_native_promql_deep_binary_over_real_grpc() {
                         .build(false)
                         .await;
                     let instance = cluster.fe_instance().clone();
-                    execute_all(&instance, "CREATE TABLE deep_dist_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true'); CREATE TABLE deep_dist_b (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='deep_dist_phy'); INSERT INTO deep_dist_b (host,val,ts) VALUES ('x',1,60000),('x',2,120000),('x',3,180000),('x',4,240000),('y',2,60000),('y',3,120000),('y',4,180000),('y',5,240000)", QueryContext::arc()).await;
+                    execute_all(&instance, "CREATE TABLE deep_dist_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true'); CREATE TABLE deep_dist_b (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='deep_dist_phy'); INSERT INTO deep_dist_b (host,val,ts) VALUES ('x',1,60000),('x',2,120000),('x',3,180000),('x',4,240000),('y',2,60000),('y',3,120000),('y',4,180000),('y',5,240000)", QueryContext::arc()).await;
                     let query = PromQuery {
                         query: format!("clamp(deep_dist_b{}, 0, 1000)", " + 1".repeat(80)),
                         start: "180".to_string(),
@@ -6898,7 +6898,7 @@ async fn distributed_native_promql_repeated_selector_over_partitioned_table() {
     let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE dist_repeat_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_repeat_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -7745,7 +7745,7 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     // is exactly the ordering a union would otherwise claim for the whole input.
     execute_all(
         &instance,
-        "CREATE TABLE dist_native_disc_a_frag_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_native_disc_a_frag_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -7950,7 +7950,7 @@ async fn distributed_native_promql_remote_answers_a_name_grouping_over_a_native_
     let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE dist_native_refuse_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_native_refuse_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < 0, iceberg_hash(host) >= 0) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -11902,8 +11902,8 @@ async fn native_promql_window_over_a_time_partitioned_table_keeps_whole_series()
     execute_all(
         &instance,
         "CREATE TABLE native_time_partitioned (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:30', \
-         ts >= '1970-01-01 00:02:30')",
+         PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < 0, \
+         iceberg_hash(host) >= 0)",
         QueryContext::arc(),
     )
     .await;
@@ -20298,7 +20298,7 @@ async fn setup_time_split_database(instance: &Arc<Instance>, db: &str, narthex: 
     let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
     let (partition, storage) = if narthex {
         (
-            "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:05:00', ts >= '1970-01-01 00:05:00') ",
+            "PARTITION ON COLUMNS (job) (iceberg_hash(job) < 0, iceberg_hash(job) >= 0) ",
             ", 'sst_format'='narthex'",
         )
     } else {
