@@ -1550,6 +1550,31 @@ pub fn input_locality(root: &NativeNode) -> InputLocality {
 /// records it as it descends, so a `quantile(time(), v)` above a grouped `Final` reads every owner
 /// instead of one, and one whose parameter is the state itself reads it at all.
 fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
+    if let NativeExpr::Aggregate { input, op } = &root.expr
+        && op.stage == AggregateStage::Complete
+        && let NativeExpr::Aggregate { op: inner, .. } = &input.expr
+        && inner.stage == AggregateStage::Final
+        && let (Grouping::By(outer_labels), Grouping::By(inner_labels)) = (&op.group, &inner.group)
+        && !outer_labels.is_empty()
+        && outer_labels
+            .iter()
+            .all(|label| inner_labels.contains(label))
+    {
+        // State rows already carry the Final's labels. Their outer group is a projection
+        // of those labels, so routing by it keeps every inner and outer group together.
+        let excluded: Vec<_> = inner_labels
+            .iter()
+            .filter(|label| !outer_labels.contains(label))
+            .cloned()
+            .collect();
+        let policy = if excluded.is_empty() {
+            SeriesRouting::CanonicalLabels
+        } else {
+            SeriesRouting::CanonicalLabelsExcept(excluded.into())
+        };
+        return Some((StateGroup::Grouped, policy));
+    }
+
     /// `gathered` says whether a node passed on the way down reads more than one group at a time.
     fn find(node: &NativeNode, histogram: bool, gathered: bool) -> Option<(&Grouping, bool, bool)> {
         match &node.expr {

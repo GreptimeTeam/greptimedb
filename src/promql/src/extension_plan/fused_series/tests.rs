@@ -9145,6 +9145,105 @@ fn a_ranking_above_the_final_gathers_the_state_it_ranks() {
     );
 }
 
+#[tokio::test]
+async fn nested_aggregate_folds_inner_groups_before_the_outer_aggregate_grouped() {
+    check_nested_aggregate(true).await;
+}
+
+#[tokio::test]
+async fn nested_aggregate_folds_inner_groups_before_the_outer_aggregate_ungrouped() {
+    check_nested_aggregate(false).await;
+}
+
+async fn check_nested_aggregate(grouped: bool) {
+    let aggregate = |input: NativeNode, kind, labels: &[&str]| NativeNode {
+        output: input.output.clone(),
+        expr: NativeExpr::Aggregate {
+            input: Box::new(input),
+            op: BoundAggregate {
+                kind,
+                group: Grouping::By(labels.iter().map(|&name| Arc::from(name)).collect()),
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+    };
+    let maximum = aggregate(rate_tree().root().clone(), AggregateKind::Max, &[JOB, HOST]);
+    let outer_labels: &[&str] = if grouped { &[JOB] } else { &[] };
+    let tree = NativeTree::try_new(aggregate(maximum, AggregateKind::Sum, outer_labels)).unwrap();
+    let (partial, final_tree) = FusedSeries::split_aggregate(&tree, TIME).unwrap().unwrap();
+    let routing = if grouped {
+        (
+            super::StateGroup::Grouped,
+            SeriesRouting::CanonicalLabelsExcept(Arc::from([Arc::from(HOST)])),
+        )
+    } else {
+        (super::StateGroup::Single, SeriesRouting::CanonicalLabels)
+    };
+    assert_eq!(Some(routing), super::state_routing(final_tree.root()));
+
+    let chunk = |key: &str, job: &str, host: &str, rate| {
+        labelled_chunk(
+            key,
+            &[(JOB, job), (HOST, host)],
+            &series_samples(rate),
+            true,
+        )
+    };
+    let partitions = vec![
+        frames(&[
+            chunk("a-1", "api", "a", 1.0),
+            chunk("b-1", "api", "b", 5.0),
+            chunk("c-1", "batch", "a", 2.0),
+        ]),
+        frames(&[
+            chunk("a-2", "api", "a", 4.0),
+            chunk("b-2", "api", "b", 2.0),
+            chunk("c-2", "batch", "a", 8.0),
+        ]),
+    ];
+    let reference = plan_of(frame_node(&tree), memory_exec(partitions.concat())).unwrap();
+    let producer = plan_of(
+        state_export_node(&partial),
+        memory_exec_partitioned(partitions),
+    )
+    .unwrap();
+    let split = plan_of(final_node(&partial, &final_tree), producer).unwrap();
+    assert_eq!(
+        split.properties().partitioning.partition_count(),
+        if grouped { 2 } else { 1 }
+    );
+
+    let values = |frames: Vec<(Series, bool)>| {
+        let mut result = frames
+            .into_iter()
+            .map(|(series, complete)| {
+                assert!(complete);
+                assert_eq!(series.metric.get(HOST), None);
+                let values = series
+                    .fields
+                    .get(0)
+                    .unwrap()
+                    .iter()
+                    .map(|value| {
+                        let SampleRef::Float(value) = value else {
+                            panic!("expected a float value");
+                        };
+                        value.to_bits()
+                    })
+                    .collect::<Vec<_>>();
+                assert!(!values.is_empty());
+                (series.metric.get(JOB).map(str::to_owned), values)
+            })
+            .collect::<Vec<_>>();
+        result.sort_unstable();
+        result
+    };
+    let expected = values(frame_decode(reference).await);
+    assert_eq!(expected.len(), if grouped { 2 } else { 1 });
+    assert_eq!(values(frame_decode(split).await), expected);
+}
+
 #[test]
 fn histogram_final_replaces_incompatible_state_router() {
     for (group, old_width, target_width, required_width, old_policy, reuse) in [

@@ -60,13 +60,12 @@ pub(crate) fn histogram_group_is_single(group: &Grouping) -> bool {
 
 /// Splits the innermost aggregate out of `node`; `Ok(None)` when `node` holds no aggregate.
 ///
-/// The suffix may hold maps, constant-sided binaries, subquery windows, one histogram function and a
-/// ranking (`topk`/`bottomk`). A label rewrite below a histogram function can split one histogram
-/// into two, so it is refused alongside a partitioned histogram when it touches the routing key; a
-/// rewrite above the function renames the answer it already folded and is admitted. A ranking reads
-/// the cut's answer as a whole - `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))` - so ranking
-/// the merged groups once is the query's ranking. Anything answered above the cut (a histogram
-/// parameter, a ranking's `k`) must read no series.
+/// The suffix may hold maps, constant-sided binaries, subquery windows, complete aggregates,
+/// one histogram function and a ranking (`topk`/`bottomk`). A label rewrite below a histogram
+/// function can split one histogram into two. A partitioned histogram therefore refuses a rewrite
+/// that touches its routing key below the function. A rewrite above the function can rename the
+/// folded answer. A ranking reads the cut's answer as a whole, so it ranks the merged groups once.
+/// A histogram parameter or a ranking's `k` above the cut must read no series.
 pub(crate) fn split(
     node: &NativeNode,
     fields: &[FieldSpec],
@@ -107,7 +106,17 @@ pub(crate) fn split(
         NativeExpr::Aggregate { input, op } => {
             let (kind, components) = check_cut(op, fields, time_index)?;
             match split(input, fields, time_index)? {
-                Some(_) => Err(declined("an aggregate above a split aggregate")),
+                Some(mut inner) => {
+                    // The state router gathers every inner group for the outer aggregate.
+                    inner.suffix = NativeNode {
+                        expr: NativeExpr::Aggregate {
+                            input: Box::new(inner.suffix),
+                            op: op.clone(),
+                        },
+                        output: node.output.clone(),
+                    };
+                    Ok(Some(inner))
+                }
                 None => {
                     admit_prefix(input)?;
                     let NativeType::Samples(schema) = &node.output else {
@@ -520,6 +529,10 @@ fn enter_suffix(node: NativeNode, merged: &NativeNode) -> DfResult<NativeNode> {
             op,
         },
         NativeExpr::Map { input, op } => NativeExpr::Map {
+            input: Box::new(enter_suffix(*input, merged)?),
+            op,
+        },
+        NativeExpr::Aggregate { input, op } => NativeExpr::Aggregate {
             input: Box::new(enter_suffix(*input, merged)?),
             op,
         },
