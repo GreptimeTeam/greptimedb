@@ -38,9 +38,8 @@ use futures::future;
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
 use prometheus::Histogram;
 use session::write_progress::WriteProgress;
-use snafu::{IntoError, OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt};
 use store_api::storage::RegionId;
-use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
 pub use self::attribution::WriteAttribution;
@@ -605,13 +604,13 @@ impl WriteRetry {
             .map(|write| write_region_id(&write.request))
             .collect::<Result<Vec<_>>>()?;
         self.invalidate_routes(&regions).await?;
-        let mut table_names = HashMap::new();
+        let mut partitioners = HashMap::new();
         for table_id in regions
             .iter()
             .map(|region| region.table_id())
             .collect::<HashSet<_>>()
         {
-            // Raw metadata is only used to recover the name of the failed request's table.
+            // A prepared write stays bound to the table ID in its region request.
             let table_info = self
                 .catalog_manager
                 .table_info_by_id(table_id)
@@ -621,50 +620,6 @@ impl WriteRetry {
                 .with_context(|| TableInfoNotFoundSnafu {
                     table: table_id.to_string(),
                 })?;
-            table_names.insert(
-                table_id,
-                TableName::new(
-                    &table_info.catalog_name,
-                    &table_info.schema_name,
-                    &table_info.name,
-                ),
-            );
-        }
-        // TableCache is keyed by name. Recheck the name-to-ID binding before rebuilding.
-        let caches = table_names
-            .values()
-            .cloned()
-            .map(CacheIdent::TableName)
-            .collect::<Vec<_>>();
-        self.cache_invalidator
-            .invalidate(&Context::default(), &caches)
-            .await?;
-        let mut partitioners = HashMap::new();
-        for (table_id, name) in table_names {
-            let table = self
-                .catalog_manager
-                .table(
-                    &name.catalog_name,
-                    &name.schema_name,
-                    &name.table_name,
-                    None,
-                )
-                .await
-                .map_err(BoxedError::new)
-                .context(ExternalSnafu)?
-                .with_context(|| TableInfoNotFoundSnafu {
-                    table: name.to_string(),
-                })?;
-            let table_info = table.table_info();
-            ensure!(
-                table_info.table_id() == table_id,
-                UnexpectedSnafu {
-                    err_msg: format!(
-                        "Table {name} changed ID from {table_id} to {} while retrying writes",
-                        table_info.table_id()
-                    ),
-                }
-            );
             let partitioner = TablePartitioner::try_new(&self.partition_manager, &table_info)
                 .await
                 .map_err(BoxedError::new)

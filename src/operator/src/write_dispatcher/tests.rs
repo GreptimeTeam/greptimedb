@@ -216,16 +216,8 @@ impl CacheInvalidator for RecordingCacheInvalidator {
             let (txn, _) = storage.build_update_txn(1, &current, &updated)?;
             assert!(backend.txn(txn).await?.succeeded);
         }
-        let rename_and_recreate = if caches
-            .iter()
-            .any(|cache| matches!(cache, CacheIdent::TableName(_)))
-        {
-            self.rename_and_recreate.lock().unwrap().take()
-        } else {
-            None
-        };
+        let rename_and_recreate = self.rename_and_recreate.lock().unwrap().take();
         if let Some(backend) = rename_and_recreate {
-            // Reuse the name after the retry has recovered it from the original table ID.
             let metadata = TableMetadataManager::new(backend);
             let current = metadata.table_info_manager().get(1).await?.unwrap();
             metadata
@@ -881,7 +873,10 @@ async fn check_tracked_cancellation_during_route_refresh_stops_retries(inputs: u
         .execute_tracked(writes, progress, None, Some(&cancellation))
         .await;
     assert!(cancellation.is_cancelled());
-    assert_eq!(invalidator.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        *invalidator.calls.lock().unwrap(),
+        vec![vec![CacheIdent::TableRoute(1)]]
+    );
     assert_eq!(progress[0].affected_rows, 1);
     assert_eq!(progress[0].error.is_none(), inputs == 2);
     if inputs == 2 {
@@ -983,12 +978,7 @@ async fn test_finish_retries_initial_failures_in_one_round() {
     );
     assert_eq!(
         *invalidator.calls.lock().unwrap(),
-        vec![
-            vec![CacheIdent::TableRoute(1)],
-            vec![CacheIdent::TableName(TableName::new(
-                "greptime", "public", "table_1"
-            ))],
-        ]
+        vec![vec![CacheIdent::TableRoute(1)]]
     );
 }
 
@@ -1067,12 +1057,7 @@ async fn test_write_retry_refreshes_stale_route_and_sends_only_failed_region_to_
         );
         assert_eq!(
             *invalidator.calls.lock().unwrap(),
-            vec![
-                vec![CacheIdent::TableRoute(1)],
-                vec![CacheIdent::TableName(TableName::new(
-                    "greptime", "public", "table_1"
-                ))],
-            ]
+            vec![vec![CacheIdent::TableRoute(1)]]
         );
     }
 }
@@ -1350,12 +1335,7 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh() {
         );
         assert_eq!(
             *invalidator.calls.lock().unwrap(),
-            vec![
-                vec![CacheIdent::TableRoute(1)],
-                vec![CacheIdent::TableName(TableName::new(
-                    "greptime", "public", "table_1"
-                ))],
-            ]
+            vec![vec![CacheIdent::TableRoute(1)]]
         );
     }
 }
@@ -1485,12 +1465,7 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
         );
         assert_eq!(
             *invalidator.calls.lock().unwrap(),
-            vec![
-                vec![CacheIdent::TableRoute(1)],
-                vec![CacheIdent::TableName(TableName::new(
-                    "greptime", "public", "table_1"
-                ))],
-            ]
+            vec![vec![CacheIdent::TableRoute(1)]]
         );
     }
 }
@@ -1656,12 +1631,7 @@ async fn test_write_retry_restores_changed_partition_tags_for_failed_regions() {
     assert_eq!(new_server.attempt_counts(), counts);
     assert_eq!(
         *invalidator.calls.lock().unwrap(),
-        vec![
-            vec![CacheIdent::TableRoute(1)],
-            vec![CacheIdent::TableName(TableName::new(
-                "greptime", "public", "physical"
-            ))],
-        ]
+        vec![vec![CacheIdent::TableRoute(1)]]
     );
     // Retry uses the new route expression even while TableInfo retains the old partition key.
     let cached_info_after_retry = table_info_cache.get(1).await.unwrap().unwrap();
@@ -2167,23 +2137,14 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
     }
     assert_eq!(requests, expected, "{kind:?}");
     let calls = invalidator.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2, "{kind:?}");
+    assert_eq!(calls.len(), 1, "{kind:?}");
     assert_eq!(calls[0].len(), 2, "{kind:?}");
     assert!(calls[0].contains(&CacheIdent::TableRoute(1)));
     assert!(calls[0].contains(&CacheIdent::TableRoute(42)));
-    assert_eq!(
-        calls[1],
-        vec![CacheIdent::TableName(TableName::new(
-            "greptime",
-            "public",
-            "retry_logical"
-        ))],
-        "{kind:?}"
-    );
 }
 
 #[tokio::test]
-async fn test_write_retry_rejects_reused_table_name() {
+async fn test_write_retry_keeps_original_table_id_when_name_is_reused() {
     let server = RegionTestServer::start().await;
     server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
     let backend = test_util::prepare_mocked_backend().await;
@@ -2204,7 +2165,7 @@ async fn test_write_retry_rejects_reused_table_name() {
     });
     let dispatcher = WriteDispatcher::new(Arc::new(NodeClients::default()), partition_manager)
         .with_retry(build_retry_options(1), catalog_manager.clone(), invalidator);
-    let error = dispatcher
+    let response = dispatcher
         .dispatch(vec![build_partitioned_request(
             WriteKind::Insert,
             2,
@@ -2212,21 +2173,22 @@ async fn test_write_retry_rejects_reused_table_name() {
             &[20],
         )])
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(response.affected_rows, 1);
+    let attempts = server.attempt_counts();
+    assert_eq!(attempts.values().sum::<usize>(), 2);
     assert!(
-        error.to_string().contains("changed ID from 1 to 42"),
-        "{error:?}"
+        attempts
+            .keys()
+            .all(|id| RegionId::from(*id).table_id() == 1)
     );
-    assert_eq!(
-        server.attempt_counts(),
-        HashMap::from([(RegionId::new(1, 2).as_u64(), 1)])
-    );
-    let replacement = catalog_manager
+    // A route refresh leaves the name-keyed TableCache entry intact.
+    let cached = catalog_manager
         .table("greptime", "public", "table_1", None)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(replacement.table_info().table_id(), 42);
+    assert!(Arc::ptr_eq(&original, &cached));
 }
 
 #[tokio::test]
