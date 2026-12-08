@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::arrow::array::builder::NullBufferBuilder;
@@ -49,16 +50,7 @@ pub(crate) fn series_bytes(series: &Series) -> usize {
             segments.saturating_mul(std::mem::size_of::<Samples>() + std::mem::size_of::<usize>()),
         )
         .saturating_add(fields_bytes(&series.fields))
-        .saturating_add(series.metric.name().map_or(0, str::len))
-        .saturating_add(std::mem::size_of_val(series.metric.tags()))
-        .saturating_add(
-            series
-                .metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
+        .saturating_add(series.metric.logical_owned_bytes())
 }
 
 pub(crate) fn fields_bytes(fields: &SeriesFields) -> usize {
@@ -211,35 +203,83 @@ impl GridSeriesBuilder {
         indices: &[usize],
         values: &[Option<f64>],
     ) -> Result<()> {
+        self.push_float_positions(indices.iter().copied(), values, false)
+    }
+
+    /// Appends one float column on a contiguous span of the shared grid.
+    pub(crate) fn push_float_span(
+        &mut self,
+        positions: Range<usize>,
+        values: &[Option<f64>],
+    ) -> Result<()> {
+        self.push_float_positions(positions, values, true)
+    }
+
+    fn push_float_positions(
+        &mut self,
+        indices: impl DoubleEndedIterator<Item = usize> + ExactSizeIterator + Clone,
+        values: &[Option<f64>],
+        contiguous: bool,
+    ) -> Result<()> {
         if self.schema.fields.len() != 1 || values.len() != indices.len() {
             return Err(DataFusionError::Execution(
                 "float column length or field count does not match grid series".to_string(),
             ));
         }
-        let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
+        let (Some(first), Some(last)) = (indices.clone().next(), indices.clone().next_back())
+        else {
             return Ok(());
         };
-        if first < self.next
-            || last >= self.grid.spec().len as usize
-            || !indices.is_sorted_by(|a, b| a < b)
-        {
+        if first < self.next || last >= self.grid.spec().len as usize {
             return Err(DataFusionError::Execution(
                 "float column indices must increase within the grid".to_string(),
             ));
         }
-        self.next = last + 1;
+        let dense = values.len() >= 32
+            && last.checked_sub(first) == Some(values.len() - 1)
+            && values[values.len() - 1].is_some()
+            && if contiguous {
+                values.iter().all(Option::is_some)
+            } else {
+                indices
+                    .clone()
+                    .zip(values)
+                    .enumerate()
+                    .all(|(offset, (index, value))| index == first + offset && value.is_some())
+            };
+        if !contiguous && !dense && !indices.clone().is_sorted_by(|a, b| a < b) {
+            return Err(DataFusionError::Execution(
+                "float column indices must increase within the grid".to_string(),
+            ));
+        }
         if self.fields.is_empty() {
-            if values.iter().all(Option::is_none) {
+            if !dense && values.iter().all(Option::is_none) {
+                self.next = last + 1;
                 return Ok(());
             }
             self.fields.push(FieldBuilder::new(0));
         }
         let field = &mut self.fields[0];
         let previous = field.values.len();
-        for (&index, &value) in indices.iter().zip(values) {
-            if let Some(value) = value {
-                append_grid_position(&mut self.current_span, &mut self.spans, index);
-                field.values.push(value);
+        if dense {
+            field.values.try_reserve(values.len()).map_err(|error| {
+                DataFusionError::Execution(format!("cannot reserve grid values: {error}"))
+            })?;
+            append_grid_span(
+                &mut self.current_span,
+                &mut self.spans,
+                GridSpan::new(first, values.len()),
+            );
+            // Every value is present in a dense span. Keep the iterator's exact length.
+            field
+                .values
+                .extend(values.iter().map(|value| value.unwrap_or_default()));
+        } else {
+            for (index, &value) in indices.zip(values) {
+                if let Some(value) = value {
+                    append_grid_position(&mut self.current_span, &mut self.spans, index);
+                    field.values.push(value);
+                }
             }
         }
         let appended = field.values.len() - previous;
@@ -249,6 +289,7 @@ impl GridSeriesBuilder {
                 .indices
                 .resize(histograms.indices.len() + appended, None);
         }
+        self.next = last + 1;
         Ok(())
     }
 
@@ -419,12 +460,16 @@ impl GridSeriesBuilder {
 }
 
 fn append_grid_position(current: &mut Option<GridSpan>, spans: &mut Vec<GridSpan>, index: usize) {
+    append_grid_span(current, spans, GridSpan::new(index, 1));
+}
+
+fn append_grid_span(current: &mut Option<GridSpan>, spans: &mut Vec<GridSpan>, next: GridSpan) {
     match current {
-        Some(span) if span.start() + span.len() == index => {
-            *span = GridSpan::new(span.start(), span.len() + 1);
+        Some(span) if span.start() + span.len() == next.start() => {
+            *span = GridSpan::new(span.start(), span.len() + next.len());
         }
         _ => {
-            if let Some(span) = current.replace(GridSpan::new(index, 1)) {
+            if let Some(span) = current.replace(next) {
                 spans.push(span);
             }
         }
@@ -523,6 +568,10 @@ pub(crate) fn label_set(metric: &SeriesLabels) -> LabelSet {
 /// Values are sliced from their segments rather than copied. Merged series keep the order of their
 /// first member; the first member's metric names the result.
 pub fn merge_same_labelset(schema: &Arc<SeriesSchema>, series: Vec<Series>) -> Result<Vec<Series>> {
+    if series.len() < 2 {
+        return Ok(series);
+    }
+
     let mut groups: HashMap<LabelSet, Vec<usize>> = HashMap::with_capacity(series.len());
     let mut collided = false;
     for (index, series) in series.iter().enumerate() {

@@ -39,7 +39,8 @@ use rand::{Rng, SeedableRng};
 
 use super::{
     CounterReset, FieldSamples, FloatWindow, POSITION_COMPARISONS, PendingBatch, RangeEvaluator,
-    RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, subquery_grid,
+    RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, expired_float_samples,
+    subquery_grid,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
@@ -61,18 +62,22 @@ use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 type Row = (i64, Vec<Option<f64>>);
 
 #[test]
-fn expire_float_samples_at_timestamp_limits() {
-    let timestamps = [i64::MIN, -1, 0, i64::MAX];
-    for (bound, expired) in [
-        (i128::from(i64::MIN) - 1, 0),
-        (i128::from(i64::MIN), 1),
-        (-1, 2),
-        (0, 3),
-        (i128::from(i64::MAX) - 1, 3),
-        (i128::from(i64::MAX), 4),
-        (i128::from(i64::MAX) + 1, 4),
-    ] {
-        assert_eq!(super::expired_float_samples(&timestamps, bound), expired);
+fn expiration_probe_matches_full_search() {
+    let mut timestamps = vec![i64::MIN];
+    timestamps.extend((-128..=128).map(|i| i / 2 * 3));
+    timestamps.push(i64::MAX);
+    let limits = [i128::from(i64::MIN) - 1, i128::from(i64::MIN)]
+        .into_iter()
+        .chain(-193..=193)
+        .chain([i128::from(i64::MAX), i128::from(i64::MAX) + 1]);
+    for lower in limits {
+        for count in 0..=timestamps.len() {
+            let times = &timestamps[..count];
+            assert_eq!(
+                expired_float_samples(times, lower),
+                times.partition_point(|&timestamp| i128::from(timestamp) <= lower),
+            );
+        }
     }
 }
 
@@ -84,7 +89,7 @@ fn accumulate_positioning_comparison_counts() {
             ..Default::default()
         };
         let mut pending = PendingBatch::with_fields(1);
-        POSITION_COMPARISONS.store(0, std::sync::atomic::Ordering::Relaxed);
+        POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
             accumulate(&mut pending, point, eval_ts, std::slice::from_ref(&field));
@@ -92,7 +97,7 @@ fn accumulate_positioning_comparison_counts() {
                 pending.clear_points();
             }
         }
-        POSITION_COMPARISONS.load(std::sync::atomic::Ordering::Relaxed)
+        POSITION_COMPARISONS.with(std::cell::Cell::get)
     }
 
     assert_eq!(count(100_000, 100_000, 6, 1), 200_005);
@@ -2591,6 +2596,7 @@ fn retains_only_samples_later_windows_need() {
     }
 }
 
+/// Resets are released with the samples they reach back to.
 #[test]
 fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
     for len in [63, 64, 65, 66, 154, 611] {
@@ -2637,7 +2643,6 @@ fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
     }
 }
 
-/// Resets are released with the samples they reach back to.
 #[test]
 fn reset_index_is_released_with_the_samples_it_reaches_back_to() {
     let window = RangeWindow {
