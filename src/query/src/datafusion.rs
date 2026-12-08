@@ -182,11 +182,33 @@ fn query_stat_counters(plan: &Arc<dyn ExecutionPlan>) -> Option<RegionQueryStatC
 /// local child reads the build side on the frontend, so only a plan with that stage can fail on the
 /// materialization. `allow_broadcast_fallback` is `false` for a statement that consumes the stream
 /// itself, as the retry replays the query from its start.
+///
+/// A plan that runs an async UDF keeps its error instead: the retry replays the query from its
+/// start, and an admin UDF such as `flush_table`, `compact_table` or `migrate_region` would run
+/// its side effect a second time. Nothing distinguishes such a function in the plan - they are
+/// registered as `Volatility::Immutable` - so every async UDF of the plan is treated as
+/// side-effecting.
 fn needs_broadcast_fallback(
     physical_plan: &Arc<dyn ExecutionPlan>,
     allow_broadcast_fallback: bool,
 ) -> bool {
-    allow_broadcast_fallback && MaterializeExec::is_in_plan(physical_plan)
+    allow_broadcast_fallback
+        && !runs_async_function(physical_plan)
+        && MaterializeExec::is_in_plan(physical_plan)
+}
+
+/// Whether `plan` runs an async UDF anywhere below it, which the physical planner runs as an
+/// [`AsyncFuncExec`](datafusion::physical_plan::async_func::AsyncFuncExec).
+fn runs_async_function(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan
+        .downcast_ref::<datafusion::physical_plan::async_func::AsyncFuncExec>()
+        .is_some()
+    {
+        return true;
+    }
+    plan.children()
+        .iter()
+        .any(|child| runs_async_function(child))
 }
 
 /// Whether `schema` describes a JSON2 column at a distributed boundary.
@@ -601,6 +623,13 @@ impl DatafusionQueryEngine {
             .configuration_parameter()
             .experimental_dist_join()
         {
+            return None;
+        }
+
+        // The fallback of a failed broadcast materialization replans the query with the rewrite
+        // switched off, and the rewrite discards these statistics: resolving the routes and
+        // fetching the region statistics of a query that cannot use them is wasted work.
+        if ctx.query_ctx().disable_broadcast_materialize() {
             return None;
         }
 
@@ -1312,6 +1341,9 @@ struct BroadcastFallbackStream {
 enum FallbackStream {
     Streaming(SendableRecordBatchStream),
     Replanning(BoxFuture<'static, Result<SendableRecordBatchStream>>),
+    /// The current stream is drained. It is kept instead of being dropped, so the terminal metrics
+    /// of the plan that produced the output stay readable; it is never polled again.
+    Finished(SendableRecordBatchStream),
     /// The original plan failed to start; the query has nothing left to yield.
     Failed,
 }
@@ -1331,7 +1363,7 @@ impl BroadcastFallbackStream {
 impl RecordBatchStream for BroadcastFallbackStream {
     fn name(&self) -> &str {
         match &self.current {
-            FallbackStream::Streaming(stream) => stream.name(),
+            FallbackStream::Streaming(stream) | FallbackStream::Finished(stream) => stream.name(),
             _ => "BroadcastFallbackStream",
         }
     }
@@ -1342,14 +1374,18 @@ impl RecordBatchStream for BroadcastFallbackStream {
 
     fn output_ordering(&self) -> Option<&[OrderOption]> {
         match &self.current {
-            FallbackStream::Streaming(stream) => stream.output_ordering(),
+            FallbackStream::Streaming(stream) | FallbackStream::Finished(stream) => {
+                stream.output_ordering()
+            }
             _ => None,
         }
     }
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         match &self.current {
-            FallbackStream::Streaming(stream) => stream.metrics(),
+            FallbackStream::Streaming(stream) | FallbackStream::Finished(stream) => {
+                stream.metrics()
+            }
             _ => None,
         }
     }
@@ -1370,7 +1406,11 @@ impl Stream for BroadcastFallbackStream {
                             return Poll::Pending;
                         }
                         Poll::Ready(Some(Ok(batch))) => {
-                            this.policy.yielded += 1;
+                            // A zero-row batch (e.g. from a sibling `UNION ALL` branch) hands
+                            // nothing to the client, so it does not close the retry window.
+                            if batch.num_rows() > 0 {
+                                this.policy.yielded += 1;
+                            }
                             this.current = FallbackStream::Streaming(stream);
                             return Poll::Ready(Some(Ok(batch)));
                         }
@@ -1389,7 +1429,10 @@ impl Stream for BroadcastFallbackStream {
                             // anything, so the client has not seen the failed plan.
                             this.current = FallbackStream::Replanning(this.fallback.replan());
                         }
-                        Poll::Ready(None) => return Poll::Ready(None),
+                        Poll::Ready(None) => {
+                            this.current = FallbackStream::Finished(stream);
+                            return Poll::Ready(None);
+                        }
                     }
                 }
                 FallbackStream::Replanning(mut replan) => match replan.as_mut().poll(cx) {
@@ -1411,6 +1454,10 @@ impl Stream for BroadcastFallbackStream {
                             .into_error(BoxedError::new(err)))));
                     }
                 },
+                FallbackStream::Finished(stream) => {
+                    this.current = FallbackStream::Finished(stream);
+                    return Poll::Ready(None);
+                }
                 FallbackStream::Failed => return Poll::Ready(None),
             }
         }
@@ -1740,6 +1787,7 @@ mod tests {
     #[cfg(feature = "enterprise")]
     use datafusion::execution::memory_pool::MemoryPool;
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit as DfMemoryLimit};
+    use datafusion::physical_plan::async_func::AsyncFuncExec;
     use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
     use datafusion::physical_plan::expressions::PhysicalSortExpr;
     use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, JoinOn, PartitionMode};
@@ -1750,6 +1798,10 @@ mod tests {
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_common::{DataFusionError, JoinType, NullEquality, ScalarValue};
     use datafusion_expr::LogicalPlanBuilder;
+    use datafusion_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+    use datafusion_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    };
     use datafusion_physical_expr::expressions::Column;
     use datatypes::extension::json::Json2ExtensionType;
     use datatypes::prelude::ConcreteDataType;
@@ -3944,6 +3996,25 @@ mod tests {
         explain_logical_plan(query_engine, &mut ctx, &plan).await;
         assert_eq!(0, calls.load(Ordering::SeqCst));
 
+        // The fallback of a failed broadcast materialization replans with the rewrite switched
+        // off, so the retry neither resolves the routes nor calls `region_stats` for statistics
+        // the rewrite discards.
+        let mut retry_ctx = QueryContextBuilder::default().build();
+        retry_ctx
+            .configuration_parameter()
+            .set_experimental_dist_join(true);
+        retry_ctx.set_disable_broadcast_materialize();
+        let ctx = query_engine.engine_context(Arc::new(retry_ctx)).unwrap();
+        assert!(
+            query_engine.dist_join_stats(&ctx, &plan).await.is_none(),
+            "the statistics have no reader when the rewrite is off"
+        );
+        assert_eq!(
+            0,
+            calls.load(Ordering::SeqCst),
+            "the retry must not pay for a region stats call"
+        );
+
         // Without the distributed rules the statistics have no reader.
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = dist_join_engine(dist_join_reports(), calls.clone(), false).await;
@@ -4332,8 +4403,86 @@ mod tests {
     /// The error a broadcast materialization reports when the memory pool of the query refuses the
     /// build side.
     fn broadcast_materialize_error() -> DataFusionError {
-        let marker = BroadcastMaterializeError::ExceededMemoryPool { requested: 8 };
+        let marker = BroadcastMaterializeError::ExceededMemoryPool {
+            requested: 8,
+            source: DataFusionError::ResourcesExhausted("the pool is full".to_string()),
+        };
         DataFusionError::Shared(Arc::new(DataFusionError::External(Box::new(marker))))
+    }
+
+    /// The error the engine reports for a failed stream item of `err`.
+    fn record_batch_error(err: DataFusionError) -> common_recordbatch::error::Error {
+        common_recordbatch::error::Error::from(err)
+    }
+
+    /// A batch of `num_rows` rows and no columns, enough for the policy of the fallback.
+    fn row_count_batch(num_rows: usize) -> common_recordbatch::RecordBatch {
+        common_recordbatch::RecordBatch::new_with_count(
+            Arc::new(datatypes::schema::Schema::new(vec![])),
+            num_rows,
+        )
+        .unwrap()
+    }
+
+    /// A stream of `items` that reports fixed metrics and counts its polls.
+    struct TestStream {
+        items:
+            std::vec::IntoIter<common_recordbatch::error::Result<common_recordbatch::RecordBatch>>,
+        schema: SchemaRef,
+        polls: Arc<AtomicUsize>,
+        metrics: RecordBatchMetrics,
+    }
+
+    impl TestStream {
+        fn boxed(
+            items: Vec<common_recordbatch::error::Result<common_recordbatch::RecordBatch>>,
+            metrics: RecordBatchMetrics,
+        ) -> (SendableRecordBatchStream, Arc<AtomicUsize>) {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let schema = Arc::new(datatypes::schema::Schema::new(vec![]));
+            let stream = Self {
+                items: items.into_iter(),
+                schema,
+                polls: polls.clone(),
+                metrics,
+            };
+            (Box::pin(stream), polls)
+        }
+    }
+
+    impl Stream for TestStream {
+        type Item = common_recordbatch::error::Result<common_recordbatch::RecordBatch>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(self.items.next())
+        }
+    }
+
+    impl RecordBatchStream for TestStream {
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn output_ordering(&self) -> Option<&[OrderOption]> {
+            None
+        }
+
+        fn metrics(&self) -> Option<RecordBatchMetrics> {
+            Some(self.metrics.clone())
+        }
+    }
+
+    /// The fallback of `stream` over `SELECT 1`.
+    fn broadcast_fallback_stream(stream: SendableRecordBatchStream) -> BroadcastFallbackStream {
+        BroadcastFallbackStream::new(
+            stream,
+            BroadcastFallback {
+                engine: broadcast_fallback_engine(),
+                plan: one_row_plan(),
+                query_ctx: QueryContext::arc(),
+            },
+        )
     }
 
     /// The output stream of a query whose first poll fails with `err`, as the record batch adapter
@@ -4427,6 +4576,95 @@ mod tests {
         assert_eq!(1, stream.policy.yielded);
     }
 
+    /// A drained stream keeps the metrics of the plan that produced the output, and is never
+    /// polled again: its terminal metrics are what a client reads at the end of a query.
+    #[tokio::test]
+    async fn test_broadcast_fallback_keeps_the_metrics_of_a_drained_stream() {
+        let (stream, polls) = TestStream::boxed(
+            vec![Ok(row_count_batch(1))],
+            RecordBatchMetrics {
+                elapsed_compute: 42,
+                ..Default::default()
+            },
+        );
+        let mut stream = broadcast_fallback_stream(stream);
+
+        assert_eq!(1, stream.next().await.unwrap().unwrap().num_rows());
+        assert_eq!(1, polls.load(Ordering::SeqCst));
+
+        assert!(stream.next().await.is_none(), "one batch and then the end");
+        assert_eq!(2, polls.load(Ordering::SeqCst));
+        assert_eq!(
+            Some(42),
+            stream.metrics().map(|metrics| metrics.elapsed_compute),
+            "the metrics of the plan that produced the output stay readable after the end"
+        );
+
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            2,
+            polls.load(Ordering::SeqCst),
+            "a drained stream is not polled again"
+        );
+        assert_eq!(
+            Some(42),
+            stream.metrics().map(|metrics| metrics.elapsed_compute)
+        );
+    }
+
+    /// A zero-row batch hands nothing to the client, so it does not close the retry window: a
+    /// broadcast materialization that fails after one is still replaced by the original plan.
+    #[tokio::test]
+    async fn test_broadcast_fallback_retries_after_a_zero_row_batch() {
+        let (stream, _) = TestStream::boxed(
+            vec![
+                Ok(row_count_batch(0)),
+                Err(record_batch_error(broadcast_materialize_error())),
+            ],
+            RecordBatchMetrics::default(),
+        );
+        let mut stream = broadcast_fallback_stream(stream);
+
+        assert_eq!(
+            0,
+            stream.next().await.unwrap().unwrap().num_rows(),
+            "the zero-row batch of the sibling branch reaches the client"
+        );
+        assert_eq!(0, stream.policy.yielded);
+
+        let batch = stream
+            .next()
+            .await
+            .expect("the failure of the materialization is replaced by the original plan")
+            .unwrap();
+        assert_eq!(1, batch.num_rows());
+        assert!(stream.policy.retried, "the query must be replayed once");
+    }
+
+    /// A build side that no region request can carry is a failure of the broadcast stage, so the
+    /// query runs without it instead of failing in the transport.
+    #[tokio::test]
+    async fn test_broadcast_fallback_retries_an_oversized_payload() {
+        let (stream, _) = TestStream::boxed(
+            vec![Err(record_batch_error(DataFusionError::External(
+                Box::new(BroadcastMaterializeError::PayloadTooLarge {
+                    payload: 2,
+                    limit: 1,
+                }),
+            )))],
+            RecordBatchMetrics::default(),
+        );
+        let mut stream = broadcast_fallback_stream(stream);
+
+        let batch = stream
+            .next()
+            .await
+            .expect("the oversized payload is replaced by the original plan")
+            .unwrap();
+        assert_eq!(1, batch.num_rows());
+        assert!(stream.policy.retried, "the query must be replayed once");
+    }
+
     /// Any other failure of the query, and a failure of the original plan itself, reach the client:
     /// the fallback neither swallows an error nor loops.
     #[tokio::test]
@@ -4454,12 +4692,15 @@ mod tests {
         plan: &LogicalPlan,
     ) -> LogicalPlan {
         let mut ctx = engine.engine_context(query_ctx).unwrap();
-        let stats = engine.dist_join_stats(&ctx, plan).await.unwrap();
-        ctx.state_mut()
-            .config_mut()
-            .options_mut()
-            .extensions
-            .insert(stats);
+        // A query whose rewrite is switched off has no statistics to insert: the rewrite comes
+        // back with `None` when it runs on such a plan.
+        if let Some(stats) = engine.dist_join_stats(&ctx, plan).await {
+            ctx.state_mut()
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(stats);
+        }
 
         let state = ctx.state();
         let analyzed = state
@@ -5108,5 +5349,88 @@ mod tests {
             !needs_broadcast_fallback(&memory_exec(), true),
             "a plan without the stage has nothing to fall back from"
         );
+
+        // The admin functions (`flush_table`, `compact_table`, `migrate_region`) are async UDFs
+        // registered as immutable, so nothing in the plan but the node marks them as
+        // side-effecting: replaying the query would run their side effect again.
+        let with_async_udf: Arc<dyn ExecutionPlan> =
+            Arc::new(AsyncFuncExec::try_new(vec![], materialized.clone()).unwrap());
+        assert!(
+            !needs_broadcast_fallback(&with_async_udf, true),
+            "a plan that runs an async UDF keeps its error instead of being replayed"
+        );
+    }
+
+    /// The physical planner runs an async UDF as a node of its own, which is the structural signal
+    /// the fallback uses to keep the error of a plan that may have a side effect.
+    #[tokio::test]
+    async fn test_async_udf_is_a_node_of_the_physical_plan() {
+        let udf = AsyncScalarUDF::new(Arc::new(TestAsyncUdf {
+            signature: Signature::exact(vec![arrow_schema::DataType::Int64], Volatility::Immutable),
+        }))
+        .into_scalar_udf();
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![udf.call(vec![lit(1i64)])])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let engine = broadcast_fallback_engine();
+        let ctx = engine.engine_context(QueryContext::arc()).unwrap();
+        let physical = ctx.state().create_physical_plan(&plan).await.unwrap();
+
+        assert!(
+            runs_async_function(&physical),
+            "an async UDF has to be visible in the plan, got: {physical:?}"
+        );
+    }
+
+    /// An async scalar UDF whose call has a side effect, in the shape the `#[admin_fn]` functions
+    /// are registered with.
+    #[derive(PartialEq, Eq, Hash)]
+    struct TestAsyncUdf {
+        signature: Signature,
+    }
+
+    impl std::fmt::Debug for TestAsyncUdf {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TestAsyncUdf")
+                .field("signature", &self.signature)
+                .finish()
+        }
+    }
+
+    impl ScalarUDFImpl for TestAsyncUdf {
+        fn name(&self) -> &str {
+            "test_async_udf"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow_schema::DataType],
+        ) -> datafusion_common::Result<arrow_schema::DataType> {
+            Ok(arrow_schema::DataType::UInt64)
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion_common::Result<ColumnarValue> {
+            unimplemented!("the test only plans the async UDF")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for TestAsyncUdf {
+        async fn invoke_async_with_args(
+            &self,
+            _args: ScalarFunctionArgs,
+        ) -> datafusion_common::Result<ColumnarValue> {
+            unimplemented!("the test only plans the async UDF")
+        }
     }
 }

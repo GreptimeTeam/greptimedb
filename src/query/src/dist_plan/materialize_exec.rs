@@ -29,10 +29,10 @@
 //! The materialization collects every batch of the build side and has no run-time row limit of its
 //! own: whether a build side is small enough to broadcast is a planning decision, taken from the
 //! table statistics (`MAX_BROADCAST_BUILD_BYTES` of the materialized broadcast join planner). The
-//! collected batches are charged to the query's memory pool as they arrive, so a pool that refuses
-//! the growth fails the materialization. That failure is reported as
-//! [`BroadcastMaterializeError`], which identifies the stage in an error chain: the query then
-//! falls back to the plan it would have run without the broadcast
+//! collected batches are charged to the query's memory pool as they arrive, and stay charged for
+//! as long as the stage caches them, so a pool that refuses the growth fails the materialization.
+//! That failure is reported as [`BroadcastMaterializeError`], which identifies the stage in an
+//! error chain: the query then falls back to the plan it would have run without the broadcast
 //! (`DatafusionQueryEngine::exec_query_plan`), because nothing of this stage has been shipped to
 //! the client yet.
 
@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
-use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -51,6 +51,7 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_physical_expr::EquivalenceProperties;
 use futures_util::future::{BoxFuture, Shared};
@@ -58,24 +59,54 @@ use futures_util::{FutureExt, StreamExt};
 use tokio::sync::OnceCell;
 
 /// The terminal outcome of the build side: the batches, or the error every caller observes.
-type Evaluation = std::result::Result<Vec<RecordBatch>, Arc<DataFusionError>>;
+type Evaluation = std::result::Result<Arc<MaterializedBuild>, Arc<DataFusionError>>;
 
 /// One evaluation, cloned by every caller, so a waiter that is dropped resumes it instead of
 /// starting the build side again.
 type SharedEvaluation = Shared<BoxFuture<'static, Evaluation>>;
 
+/// The build side collected on the frontend, and the memory it holds in the pool of the query.
+///
+/// The batches outlive the call that collected them: they stay in the evaluation cell of the
+/// stage and are read by every later consumer. The reservation is kept with them, so the pool
+/// accounts for the build side for as long as the stage holds it - a concurrent query cannot pass
+/// admission against the same headroom - and returns the bytes only when the stage is dropped.
+struct MaterializedBuild {
+    batches: Vec<RecordBatch>,
+    /// Returned to the pool of the query when the stage drops the cached build side.
+    _reservation: MemoryReservation,
+}
+
 /// The failure of a broadcast materialization, as opposed to a failure of the rest of the query.
 ///
 /// The resource failure of a time series query is reported as
 /// [`DataFusionError::ResourcesExhausted`], which the query level fallback cannot tell apart from
-/// any other resource failure. The materialization therefore reports its own pool rejection, so
-/// that the consumer of the output stream can recognize the stage in the error chain
+/// any other resource failure, and an unencodable or oversized payload is a plain
+/// [`DataFusionError::External`]. The materialization therefore reports its own failures, so that
+/// the consumer of the output stream can recognize the stage in the error chain
 /// ([`BroadcastMaterializeError::is_in_chain`]) and retry the query with the plan it would have
 /// run without the broadcast.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BroadcastMaterializeError {
     /// The memory pool of the query refused to hold another batch of the build side.
-    ExceededMemoryPool { requested: usize },
+    ExceededMemoryPool {
+        /// The bytes the stage asked the pool for.
+        requested: usize,
+        /// The rejection of the pool itself, so its message stays in the chain.
+        source: DataFusionError,
+    },
+    /// The remote join with the bound build side could not be encoded.
+    Encode {
+        /// The failure of the encoder.
+        message: String,
+    },
+    /// The encoded remote join is larger than one region request can carry.
+    PayloadTooLarge {
+        /// The size of the encoded remote join.
+        payload: usize,
+        /// The size one region request can carry.
+        limit: usize,
+    },
 }
 
 impl BroadcastMaterializeError {
@@ -99,16 +130,32 @@ impl BroadcastMaterializeError {
 impl fmt::Display for BroadcastMaterializeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ExceededMemoryPool { requested } => write!(
+            Self::ExceededMemoryPool { requested, source } => write!(
                 f,
                 "broadcast materialize exceeded the memory pool: cannot reserve {requested} bytes \
-                 of the build side"
+                 of the build side: {source}"
+            ),
+            Self::Encode { message } => write!(
+                f,
+                "broadcast materialize could not encode the remote join: {message}"
+            ),
+            Self::PayloadTooLarge { payload, limit } => write!(
+                f,
+                "the encoded broadcast build side is {payload} bytes, above the {limit} bytes one \
+                 region request can carry"
             ),
         }
     }
 }
 
-impl std::error::Error for BroadcastMaterializeError {}
+impl std::error::Error for BroadcastMaterializeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ExceededMemoryPool { source, .. } => Some(source),
+            Self::Encode { .. } | Self::PayloadTooLarge { .. } => None,
+        }
+    }
+}
 
 /// Materializes the build side of a broadcast join and shares the batches with the
 /// merge stage that publishes them.
@@ -178,6 +225,7 @@ impl MaterializeExec {
 
         evaluation
             .await
+            .map(|build| build.batches.clone())
             .map_err(|error| DataFusionError::from(&error))
     }
 
@@ -198,22 +246,30 @@ impl MaterializeExec {
         // Charging the batches to the pool of the query keeps the read inside the query's memory
         // budget: a pool that refuses the growth fails the stage with the marker error, which the
         // query level fallback recognizes and answers by replanning without the broadcast. The
-        // reservation covers the read itself; the consumers of the shared batches then read the
-        // memory the pool admitted.
+        // reservation is returned with the batches it holds, not with this read, so the pool
+        // accounts for the build side for as long as the stage caches it.
         let reservation = MemoryConsumer::new("MaterializeExec").register(context.memory_pool());
+
+        // One counter for the whole read: the columns of a batch decoded from one IPC or Flight
+        // buffer are slices of that buffer, so summing the capacity of every column would charge
+        // the same bytes once per column.
+        let mut counter = RecordBatchMemoryCounter::new();
 
         let mut batches = Vec::new();
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(Arc::new)?;
-            let requested = batch.get_array_memory_size();
-            reservation.try_grow(requested).map_err(|_| {
+            let requested = counter.count_batch(&batch);
+            reservation.try_grow(requested).map_err(|source| {
                 Arc::new(DataFusionError::External(Box::new(
-                    BroadcastMaterializeError::ExceededMemoryPool { requested },
+                    BroadcastMaterializeError::ExceededMemoryPool { requested, source },
                 )))
             })?;
             batches.push(batch);
         }
-        Ok(batches)
+        Ok(Arc::new(MaterializedBuild {
+            batches,
+            _reservation: reservation,
+        }))
     }
 }
 
@@ -610,6 +666,12 @@ mod tests {
         Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)))
     }
 
+    /// The memory `batches` hold, counting each buffer once.
+    fn counted_memory(batches: &[RecordBatch]) -> usize {
+        let mut counter = RecordBatchMemoryCounter::new();
+        batches.iter().map(|batch| counter.count_batch(batch)).sum()
+    }
+
     #[tokio::test]
     async fn materializes_the_build_side_once() {
         let (exec, executions) = materialize_exec(vec![batch(vec![1, 2]), batch(vec![3])]);
@@ -748,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn fails_with_the_marker_error_when_the_pool_refuses_the_build_side() {
         let build = batch(vec![1i64; 10_001]);
-        let requested = build.get_array_memory_size();
+        let requested = RecordBatchMemoryCounter::new().count_batch(&build);
         let (exec, _) = materialize_exec(vec![build]);
 
         let err = exec
@@ -766,15 +828,12 @@ mod tests {
         );
     }
 
-    /// A pool that holds the build side changes nothing: the batches are collected completely and
-    /// the reservation is returned to the pool once the read is done.
+    /// A pool that holds the build side changes nothing: the batches are collected completely, and
+    /// the stage keeps the reservation until it drops the cached build side.
     #[tokio::test]
-    async fn collects_the_build_side_the_pool_holds() {
+    async fn keeps_the_build_side_reserved_until_the_stage_is_dropped() {
         let build = vec![batch(vec![1i64; 128]), batch(vec![2i64; 128])];
-        let held: usize = build
-            .iter()
-            .map(|batch| batch.get_array_memory_size())
-            .sum();
+        let held = counted_memory(&build);
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(GreedyMemoryPool::new(held)))
             .build()
@@ -784,25 +843,81 @@ mod tests {
         let (exec, _) = materialize_exec(build.clone());
 
         assert_eq!(0, pool.reserved());
-        assert_eq!(build, exec.materialize(context).await.unwrap());
+        let batches = exec.materialize(context).await.unwrap();
+        assert_eq!(build, batches);
+        assert_eq!(
+            held,
+            pool.reserved(),
+            "the build side stays charged to the pool while the stage caches it"
+        );
+
+        // The caller holds its own copy of the batches, but the reservation belongs to the stage.
+        drop(exec);
         assert_eq!(
             0,
             pool.reserved(),
-            "the reservation of the stage is returned to the pool"
+            "dropping the stage returns the reservation to the pool"
         );
+        assert_eq!(build, batches);
+    }
+
+    /// The columns of a batch decoded from one buffer are slices of that buffer: the stage charges
+    /// the shared bytes once, so a pool that holds them is not refused a build side that fits.
+    #[tokio::test]
+    async fn charges_a_buffer_shared_by_the_columns_of_a_batch_once() {
+        let values = Int64Array::from(vec![1i64, 2, 3, 4]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(values.slice(0, 2)), Arc::new(values.slice(2, 2))],
+        )
+        .unwrap();
+
+        let over_counted = batch.get_array_memory_size();
+        let counted = counted_memory(std::slice::from_ref(&batch));
+        assert!(
+            counted < over_counted,
+            "both columns share one buffer, so counting them separately over-charges it: \
+             {counted} vs {over_counted}"
+        );
+
+        let (exec, _) = materialize_exec(vec![batch.clone()]);
+        let batches = exec
+            .materialize(context_with_memory_limit(counted))
+            .await
+            .expect("the pool holds the shared buffer of the batch");
+        assert_eq!(vec![batch], batches);
     }
 
     /// The marker error is found through the wrapping of a failed evaluation, which is how a
     /// failure of the build side reaches the consumer of the output stream.
     #[test]
     fn marker_error_is_found_through_the_error_chain() {
-        let marker =
-            DataFusionError::External(Box::new(BroadcastMaterializeError::ExceededMemoryPool {
-                requested: 8,
-            }));
-        let err = DataFusionError::Context("executing the stage".to_string(), Box::new(marker));
+        let marker = BroadcastMaterializeError::ExceededMemoryPool {
+            requested: 8,
+            source: DataFusionError::ResourcesExhausted("the pool is full".to_string()),
+        };
+        assert_eq!(
+            Some("Resources exhausted: the pool is full"),
+            std::error::Error::source(&marker)
+                .map(ToString::to_string)
+                .as_deref(),
+            "the rejection of the pool stays reachable through the marker"
+        );
 
+        let err = DataFusionError::Context(
+            "executing the stage".to_string(),
+            Box::new(DataFusionError::External(Box::new(marker))),
+        );
         assert!(BroadcastMaterializeError::is_in_chain(&err));
+        assert!(BroadcastMaterializeError::is_in_chain(
+            &DataFusionError::External(Box::new(BroadcastMaterializeError::Encode {
+                message: "the producer rejected the plan".to_string(),
+            }))
+        ));
         assert!(!BroadcastMaterializeError::is_in_chain(
             &DataFusionError::ResourcesExhausted("the pool is full".to_string())
         ));
