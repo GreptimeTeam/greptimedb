@@ -207,11 +207,12 @@ async fn create_target_with_expr(engine: &MitoEngine, target: RegionId, partitio
         .unwrap();
 }
 
-/// Creates an append-only source region wide enough to hold the series `1`, `4` and `7`, writes
-/// one row of each and flushes them.
+/// Creates an append-only source region that states the domain `[0, 6)` — wider than the window
+/// a child of its split owns — and writes one row of the series `1`, `4` and `7`, numbered 1, 2
+/// and 3 by the region that allocated them.
 ///
-/// The file holds rows of several regions' value domains — the shared SST these tests need —
-/// numbered 1, 2 and 3 by the region that allocated them.
+/// The file therefore holds rows of several regions' value domains, which is the shared SST these
+/// tests need, and it states a domain of its own, which is what a dispatch has to describe.
 async fn build_shared_source_file(
     engine: &MitoEngine,
     source: RegionId,
@@ -219,7 +220,7 @@ async fn build_shared_source_file(
     let request = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
         .insert_option("preserve_row_sequence", "true")
-        .partition_expr_json(Some(piece_identity("0", "8")))
+        .partition_expr_json(Some(piece_identity("0", "6")))
         .build();
     let schema = test_util::rows_schema(&request);
     engine
@@ -300,7 +301,7 @@ async fn test_piece_scan_fails_for_adopted_rows_without_a_creator_cursor() {
     )])));
     let err = scan_error(&engine, target, request).await;
     assert!(
-        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        matches!(err, Error::PieceLayoutMismatch { .. }),
         "an adopted file without a cursor of its creator must fail the read: {err}"
     );
     assert!(
@@ -617,9 +618,10 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
     adopt_file(&engine, target, source_file.clone()).await;
     adopt_file(&engine, sibling, source_file).await;
 
-    // Two pieces, cursors 0 and 1: the row of series 1 (number 1) is owed by `[0, 3)`, the row of
-    // series 4 (number 2) by `[3, 5)`, and the row of series 7 belongs to another region's domain.
-    let shards = || vec![piece_cursor("0", "3", 0), piece_cursor("3", "5", 1)];
+    // Two pieces of the domain the file states, cursors 0 and 1: the row of series 1 (number 1)
+    // and the row of series 4 (number 2) are owed by both, while the row of series 7 falls outside
+    // the domain the file states, so no piece accounts for it.
+    let shards = || vec![piece_cursor("0", "6", 0), piece_cursor("0", "6", 1)];
     let rows = scan_row_sequences(&engine, target, piece_scan(source, shards(), 0, 10)).await;
     assert_eq!(
         vec![(0, 1), (1000, 2)],
@@ -628,8 +630,8 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
          before anything attributes it to a piece"
     );
 
-    // The same file read through a region window that owns the row of series 7 as well: no cursor
-    // selects it, so the read still refuses instead of delivering it.
+    // The same file read through a region window that owns the row of series 7 as well: no piece
+    // selects it and the candidates disagree, so the read refuses instead of guessing a bound.
     let err = scan_error(&engine, sibling, piece_scan(source, shards(), 0, 10)).await;
     assert!(
         matches!(err, Error::SequenceRangeUnsupported { .. }),
@@ -721,5 +723,271 @@ async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
     assert!(
         matches!(err, Error::SequenceRangeUnsupported { .. }),
         "a map with no entry states no cursor either, so the read must refuse: {err}"
+    );
+}
+
+/// Creates a region that states the value domain `partition_expr` it holds, writes one row per
+/// `(series, timestamp index)` and flushes them, returning the file a repartition publishes.
+///
+/// Each row is numbered by the region that wrote it: the row of the `idx`-th entry is numbered
+/// `idx + 1`.
+async fn build_domain_file(
+    engine: &MitoEngine,
+    region: RegionId,
+    partition_expr: String,
+    rows_of: &[(&str, usize)],
+) -> crate::sst::file::FileMeta {
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .partition_expr_json(Some(partition_expr))
+        .build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for (idx, (key, ts)) in rows_of.iter().enumerate() {
+        let start = *ts;
+        rows.extend(test_util::build_rows_for_key(key, start, start + 1, idx));
+    }
+    test_util::put_rows(engine, region, Rows { schema, rows }).await;
+    test_util::flush_region(engine, region, None).await;
+
+    only_file(engine, region)
+}
+
+/// A split hands both children the source's file, so what each of them holds of the source's
+/// domain is stated by the file rather than by the window the child now owns. A dispatch that
+/// describes the children's windows instead is refused by both holders, each stating the layout
+/// it holds, and the corrected dispatch reads the rows each window owns and no others.
+#[tokio::test]
+async fn test_split_makes_both_holders_state_the_layout_they_hold() {
+    let mut env = TestEnv::with_prefix("test_split_holders_state_layout").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    // The source holds the domain `[0, 9)`: one file, three rows numbered 1..3.
+    let source = RegionId::new(1, 1);
+    let domain = piece_identity("0", "9");
+    let file = build_domain_file(
+        &engine,
+        source,
+        domain.clone(),
+        &[("1", 0), ("4", 1), ("7", 2)],
+    )
+    .await;
+    assert_eq!(
+        Some(domain.clone()),
+        file.partition_expr
+            .as_ref()
+            .map(|expr| expr.as_json_str().unwrap()),
+        "the file states the domain it was written under"
+    );
+
+    // The split hands the same file to both children: the left one owns `[0, 5)` of it, the right
+    // one `[5, 9)`.
+    let left = RegionId::new(1, 2);
+    let right = RegionId::new(1, 3);
+    create_target_with_expr(&engine, left, piece_identity("0", "5")).await;
+    create_target_with_expr(&engine, right, piece_identity("5", "9")).await;
+    adopt_file(&engine, left, file.clone()).await;
+    adopt_file(&engine, right, file).await;
+
+    // The left holder is dispatched the window it owns, while the file it holds states the
+    // source's domain.
+    let err = scan_error(
+        &engine,
+        left,
+        piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+    )
+    .await;
+    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+        panic!(
+            "a holder whose data does not fit the dispatched layout must refuse the round: {err}"
+        );
+    };
+    assert_eq!(
+        BTreeMap::from([(
+            source.as_u64(),
+            vec![CursorShard::new(Some(domain.clone()), 0)]
+        )]),
+        *discovered,
+        "the refusal states the layout the holder holds, under a sequence that states nothing"
+    );
+
+    // The right holder is not in the dispatch at all, yet it holds data of the source.
+    let err = scan_error(
+        &engine,
+        right,
+        piece_scan(right, vec![CursorShard::whole_domain(0)], 0, 10),
+    )
+    .await;
+    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+        panic!("a holder the dispatch does not name must refuse the round: {err}");
+    };
+    assert_eq!(
+        BTreeMap::from([(source.as_u64(), vec![CursorShard::new(Some(domain), 0)])]),
+        *discovered,
+        "a holder states the creator it holds, not the creator the dispatch names"
+    );
+
+    // Corrected, each holder reads the rows its own window owns: the windows keep them apart, so
+    // the same file read by both delivers no row twice.
+    let rows = scan_row_sequences(
+        &engine,
+        left,
+        piece_scan(source, vec![piece_cursor("0", "9", 0)], 0, 10),
+    )
+    .await;
+    assert_eq!(
+        vec![(0, 1), (1000, 2)],
+        rows,
+        "the left window owns the rows below it"
+    );
+    let rows = scan_row_sequences(
+        &engine,
+        right,
+        piece_scan(source, vec![piece_cursor("0", "9", 0)], 0, 10),
+    )
+    .await;
+    assert_eq!(
+        vec![(2000, 3)],
+        rows,
+        "the right window owns the row above it"
+    );
+}
+
+/// A merge gathers several creators under one holder, so a dispatch that describes only one of
+/// them describes a layout of the previous shape: a partly matching layout is not a match, and the
+/// refusal states every domain the holder inherited. The corrected dispatch reads them all.
+#[tokio::test]
+async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
+    let mut env = TestEnv::with_prefix("test_merge_partly_matching_layout").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let first = RegionId::new(1, 2);
+    let second = RegionId::new(1, 3);
+    let first_domain = piece_identity("0", "5");
+    let second_domain = piece_identity("5", "9");
+    let first_file = build_domain_file(&engine, first, first_domain.clone(), &[("1", 0)]).await;
+    let second_file = build_domain_file(
+        &engine,
+        second,
+        second_domain.clone(),
+        &[("6", 1), ("8", 2)],
+    )
+    .await;
+
+    // The merged holder inherited both creators' files.
+    let merged = RegionId::new(1, 1);
+    create_target(&engine, merged).await;
+    adopt_file(&engine, merged, first_file).await;
+    adopt_file(&engine, merged, second_file).await;
+
+    let err = scan_error(
+        &engine,
+        merged,
+        piece_scan(first, vec![piece_cursor("0", "5", 0)], 0, 20),
+    )
+    .await;
+    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+        panic!("a partly matching layout is not a match, so the round must refuse: {err}");
+    };
+    assert_eq!(
+        BTreeMap::from([
+            (
+                first.as_u64(),
+                vec![CursorShard::new(Some(first_domain.clone()), 0)]
+            ),
+            (
+                second.as_u64(),
+                vec![CursorShard::new(Some(second_domain.clone()), 0)]
+            ),
+        ]),
+        *discovered,
+        "the refusal states both domains the holder inherited"
+    );
+
+    // Corrected, the holder reads the rows of both creators.
+    let mut request = piece_scan(first, vec![piece_cursor("0", "5", 0)], 0, 20);
+    request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
+        (first.as_u64(), vec![piece_cursor("0", "5", 0)]),
+        (second.as_u64(), vec![piece_cursor("5", "9", 0)]),
+    ])));
+    let rows = scan_row_sequences(&engine, merged, request).await;
+    assert_eq!(
+        vec![(0, 1), (1000, 1), (2000, 2)],
+        rows,
+        "the rows of both inherited creators are read, each numbered by its own creator"
+    );
+}
+
+/// A piece read has no place to start a region's own rows from when the dispatch states no cursor
+/// of them: reading them whole would deliver every row the caller already consumed.
+#[tokio::test]
+async fn test_piece_scan_refuses_the_regions_own_rows_without_a_cursor() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_own_rows_without_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    test_util::put_rows(
+        &engine,
+        region,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 3, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region, None).await;
+
+    // The dispatch states a cursor of another region's data only.
+    let err = scan_error(
+        &engine,
+        region,
+        piece_scan(
+            RegionId::new(1, 2),
+            vec![CursorShard::whole_domain(0)],
+            0,
+            20,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "the region's own rows have no cursor, so the read must refuse: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("no cursor for the rows this region"),
+        "the refusal must name the missing start of the region's own rows: {err}"
+    );
+}
+
+/// A creator whose pieces are all read out owes no row, so its cursor is dropped from the
+/// dispatch while the holder may still hold its files. Its absence is not a layout difference and
+/// the holder states nothing of it again.
+#[tokio::test]
+async fn test_piece_scan_ignores_a_creator_whose_pieces_are_read_out() {
+    let mut env = TestEnv::with_prefix("test_piece_scan_read_out_creator").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    let source_file = build_source_file(&engine, source, 3).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, source_file).await;
+
+    // Every piece of the creator is read out: `(3, 3]` owes no row of the file it holds.
+    let request = piece_scan(
+        source,
+        vec![CursorShard::whole_domain(3).with_until(3)],
+        0,
+        10,
+    );
+    let rows = scan_row_sequences(&engine, target, request).await;
+    assert!(
+        rows.is_empty(),
+        "a creator whose pieces are read out delivers no row again"
     );
 }

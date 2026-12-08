@@ -19,7 +19,7 @@ pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
@@ -73,7 +73,8 @@ use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    PieceLayoutMismatchSnafu, RegionSequenceDomainBrokenSnafu, Result,
+    SequenceRangeUnsupportedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -584,6 +585,148 @@ impl ScanRegion {
         Ok(Some(Arc::new(normalized)))
     }
 
+    /// The value domains this region holds, keyed by the region that created the data.
+    ///
+    /// A domain is the identity of the partition expression a file was written under, and `None`
+    /// for a file that states none. It is read from the file metadata of the manifest only, so
+    /// stating the layout costs no scan and no row.
+    fn held_piece_layout(&self) -> BTreeMap<u64, BTreeSet<Option<String>>> {
+        let mut held: BTreeMap<u64, BTreeSet<Option<String>>> = BTreeMap::new();
+        for file in self
+            .version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+        {
+            let meta = file.meta_ref();
+            held.entry(meta.region_id.as_u64())
+                .or_default()
+                .insert(file_domain(meta.partition_expr.as_deref()));
+        }
+        held
+    }
+
+    /// The layout this region holds, shaped as the caller's own dispatch is: one entry per
+    /// creator, one shard per domain it holds of that creator.
+    ///
+    /// The shards state no sequence: the report proves which domains a creator's data lives in,
+    /// not how far a read of it has come, so every entry states 0. A file that holds no row is
+    /// part of the layout too, because the layout is about where a creator's data lives, not
+    /// about how many rows are left in it.
+    fn discovered_piece_layout(&self) -> CreatorCursorShards {
+        Arc::new(
+            self.held_piece_layout()
+                .into_iter()
+                .map(|(creator, domains)| {
+                    let shards = domains
+                        .into_iter()
+                        .map(|domain| CursorShard::new(domain, 0))
+                        .collect();
+                    (creator, shards)
+                })
+                .collect(),
+        )
+    }
+
+    /// Compares the layout the request states with the data this region actually holds, before a
+    /// file is selected or a row is read.
+    ///
+    /// A request of a piece read states, per creator, the pieces it expects to read; a piece is a
+    /// value domain the creator's data was written under. This region holds, per creator, the
+    /// domains its files were written under, which a repartition can change under the caller: a
+    /// split hands a target files of the source's domain, and a merge gathers several creators
+    /// under one holder. The stated layout then describes a previous shape, and reading on would
+    /// deliver rows no piece of it accounts for — or deliver a domain's rows twice, once per
+    /// holder that inherited it.
+    ///
+    /// So a layout that does not describe the data held fails the round instead of reading it,
+    /// and the refusal names the layout the region holds, which is what the caller corrects the
+    /// next round with.
+    ///
+    /// Three shapes state no claim to compare, and pass:
+    ///
+    /// 1. a creator's pieces are all read out (their upper bound sits at or below their own
+    ///    cursor), because such a piece owes no row: a caller that dropped the cursor of a
+    ///    creator whose data it has read delivers nothing of it again, and its absence from the
+    ///    layout is not a difference;
+    /// 2. a piece that names no expression selects the creator's whole domain, which holds every
+    ///    domain this region holds of it;
+    /// 3. a file that states no domain makes no claim about where the creator's data lives, so
+    ///    there is nothing for the request to disagree with.
+    ///
+    /// Every other held creator must be stated, and every stated domain must name a domain this
+    /// region holds. Only one direction needs checking for the remaining one: a stated domain the
+    /// region does not hold selects no row of it, so it delivers nothing.
+    ///
+    /// A creator that states no piece at all is different from all of those: it does not describe
+    /// the data this region holds of it but omits it. A held creator that is not this region is
+    /// then a mismatch, and this region's own rows are refused outright — a piece read with no
+    /// cursor of them has no place to start, and reading them whole would deliver every row the
+    /// caller already consumed.
+    fn validate_piece_layout(&self) -> Result<()> {
+        let Some(stated) = self.request.creator_cursor_shards.as_ref() else {
+            // A piece read without a cursor map is refused by `exact_creator_cursor_shards`.
+            return Ok(());
+        };
+        if !self.request.read_row_sequence {
+            return Ok(());
+        }
+        let own = self.region_id().as_u64();
+        let mut mismatch = None;
+        for (creator, domains) in self.held_piece_layout() {
+            let shards = stated.get(&creator).map(Vec::as_slice).unwrap_or_default();
+            if shards.is_empty() {
+                if creator == own {
+                    return SequenceRangeUnsupportedSnafu {
+                        region_id: self.region_id(),
+                        min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
+                        max_seq: self.request.memtable_max_sequence.unwrap_or_default(),
+                        reason: "a piece read states no cursor for the rows this region \
+                                 allocated itself, so it has no place to start reading them from"
+                            .to_string(),
+                    }
+                    .fail();
+                }
+                mismatch = Some(format!(
+                    "it holds data of region {creator}, but the request has no cursor of its \
+                     creator region for it"
+                ));
+                break;
+            }
+            if shards
+                .iter()
+                .all(|shard| shard.until.is_some_and(|until| until <= shard.seq))
+            {
+                continue;
+            }
+            if shards.iter().any(|shard| stated_domain(shard).is_none()) {
+                continue;
+            }
+            let stated_domains: BTreeSet<&str> = shards.iter().filter_map(stated_domain).collect();
+            if let Some(unstated) = domains
+                .iter()
+                .flatten()
+                .find(|domain| !stated_domains.contains(domain.as_str()))
+            {
+                mismatch = Some(format!(
+                    "it holds data of region {creator} under the domain {unstated}, which the \
+                     request does not state"
+                ));
+                break;
+            }
+        }
+        let Some(reason) = mismatch else {
+            return Ok(());
+        };
+        PieceLayoutMismatchSnafu {
+            region_id: self.region_id(),
+            reason,
+            discovered: self.discovered_piece_layout(),
+        }
+        .fail()
+    }
+
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
@@ -599,6 +742,7 @@ impl ScanRegion {
             }
             .fail();
         }
+        self.validate_piece_layout()?;
         // Only SeqScan consumes a split. Other scanners can still use a
         // full count when every source is covered.
         let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
@@ -2441,6 +2585,23 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
         MergeMode::LastRow => PreFilterMode::SkipFields,
         MergeMode::LastNonNull => PreFilterMode::SkipFields,
     }
+}
+
+/// The value domain a file states, as the identity a request states a piece by: `None` when the
+/// file states no expression, which is the creator's whole domain.
+fn file_domain(expr: Option<&PartitionExpr>) -> Option<String> {
+    // An expression this build cannot write back is not one a request could have stated, so the
+    // file states no domain to compare rather than a domain no request can name.
+    expr.and_then(|expr| expr.as_json_str().ok())
+}
+
+/// The value domain a shard states, as it names it: `None` when it names no expression, which
+/// selects the creator's whole domain.
+fn stated_domain(shard: &CursorShard) -> Option<&str> {
+    shard
+        .partition_expr
+        .as_deref()
+        .filter(|identity| !identity.is_empty())
 }
 
 /// Selects the SST files for a scan and, when requested, determines whether

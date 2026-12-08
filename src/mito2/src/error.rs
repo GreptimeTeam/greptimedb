@@ -32,7 +32,7 @@ use prost::DecodeError;
 use snafu::{Location, Snafu};
 use store_api::ManifestVersion;
 use store_api::logstore::provider::Provider;
-use store_api::storage::{FileId, RegionId};
+use store_api::storage::{CreatorCursorShards, FileId, RegionId};
 use tokio::time::error::Elapsed;
 
 use crate::cache::file_cache::FileType;
@@ -364,6 +364,22 @@ pub enum Error {
         min_seq: u64,
         max_seq: u64,
         reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "PIECE_LAYOUT_MISMATCH: the piece layout the request states does not describe the data region {} holds: {}, retry_hint: REDISCOVER_LAYOUT",
+        region_id,
+        reason
+    ))]
+    PieceLayoutMismatch {
+        region_id: RegionId,
+        reason: String,
+        /// The layout the region holds, keyed by the region that created the data: the value
+        /// domains the files it holds were written under. It states no sequence, because it
+        /// proves a relation between holders and creators rather than a read boundary.
+        discovered: CreatorCursorShards,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1769,6 +1785,8 @@ impl ErrorExt for Error {
             IncrementalQueryStale { .. } | SnapshotFenceStale { .. } => StatusCode::RequestOutdated,
 
             SequenceRangeUnsupported { .. } => StatusCode::Unsupported,
+
+            PieceLayoutMismatch { .. } => StatusCode::RequestOutdated,
 
             RegionSequenceDomainBroken { .. }
             | RegionMetadataNotFound { .. }
