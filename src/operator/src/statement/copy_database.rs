@@ -278,14 +278,14 @@ async fn list_files_to_copy(
     .await
     .context(error::BuildBackendSnafu)?;
 
-    let pattern = Regex::try_from(format!(".*{}", suffix)).context(error::BuildRegexSnafu)?;
-    let lister = Lister::new(
-        object_store.clone(),
-        Source::Dir,
-        "/".to_string(),
-        Some(pattern),
-    );
-    lister.list().await.context(error::ListObjectsSnafu)
+    let pattern =
+        Regex::new(&format!("{}$", regex::escape(suffix))).context(error::BuildRegexSnafu)?;
+    let lister = Lister::new(object_store, Source::Dir, "/".to_string(), Some(pattern));
+    let entries = lister.list().await.context(error::ListObjectsSnafu)?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.metadata().is_file())
+        .collect())
 }
 
 #[cfg(test)]
@@ -351,6 +351,184 @@ mod tests {
                 .into_iter()
                 .collect::<HashSet<_>>(),
             listed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_files_to_copy_ignores_non_matching_suffix_and_non_files() {
+        let dir = common_test_util::temp_dir::create_temp_dir("test_list_files_to_copy_filter");
+        for file in [
+            "cpu.parquet",
+            "e.f.parquet",
+            "cpu.parquet.bak",
+            "other_parquet",
+            "upper.PARQUET",
+            "metrics.csv",
+            "metrics.csv.tmp",
+            "other_csv",
+        ] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        for (subdir, nested) in [
+            ("old_parquet", "inside.parquet"),
+            ("sub.parquet", "nested.parquet"),
+        ] {
+            let nested_dir = dir.path().join(subdir);
+            std::fs::create_dir(&nested_dir).unwrap();
+            std::fs::write(nested_dir.join(nested), "").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("cpu.parquet", dir.path().join("link.parquet")).unwrap();
+
+        #[cfg(not(windows))]
+        let native_location = normalize_dir(&dir.path().to_slash().unwrap());
+        #[cfg(windows)]
+        let native_location = format!("{}\\", dir.path().display());
+        let file_url = url::Url::from_directory_path(dir.path())
+            .unwrap()
+            .to_string();
+        let local_file_access = LocalFileAccess::sandboxed(dir.path()).unwrap();
+
+        for location in [native_location, file_url] {
+            let parquet_req = CopyDatabaseRequest {
+                catalog_name: "catalog_0".to_string(),
+                schema_name: "schema_0".to_string(),
+                location: location.clone(),
+                with: [("FORMAT".to_string(), "parquet".to_string())]
+                    .into_iter()
+                    .collect(),
+                connection: Default::default(),
+                time_range: None,
+            };
+            let entries = list_files_to_copy(
+                &parquet_req,
+                ".parquet",
+                &local_file_access,
+                &RemoteStorageAccess::unrestricted(),
+            )
+            .await
+            .unwrap();
+            let mut paths = entries
+                .iter()
+                .map(|e| e.path().to_string())
+                .collect::<Vec<_>>();
+            paths.sort();
+            assert_eq!(paths, vec!["cpu.parquet", "e.f.parquet"]);
+            assert!(entries.iter().all(|e| e.metadata().is_file()));
+            let tables = entries
+                .iter()
+                .map(|e| {
+                    database_import_source(&parquet_req.location, e.path())
+                        .unwrap()
+                        .0
+                })
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                tables,
+                ["cpu".to_string(), "e.f".to_string()]
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            );
+
+            let csv_req = CopyDatabaseRequest {
+                with: [("FORMAT".to_string(), "csv".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..parquet_req
+            };
+            let csv_entries = list_files_to_copy(
+                &csv_req,
+                ".csv",
+                &local_file_access,
+                &RemoteStorageAccess::unrestricted(),
+            )
+            .await
+            .unwrap();
+            let csv_paths = csv_entries
+                .iter()
+                .map(|e| e.path().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(csv_paths, vec!["metrics.csv"]);
+            assert!(csv_entries.iter().all(|e| e.metadata().is_file()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_files_to_copy_s3_filters_directories_and_non_matching_keys() {
+        use std::collections::HashMap;
+
+        use axum::Router;
+        use axum::http::{Method, Uri};
+        use axum::response::IntoResponse;
+
+        let app = Router::new().fallback(move |method: Method, uri: Uri| async move {
+            assert_eq!(method, Method::GET);
+            let query =
+                axum::extract::Query::<HashMap<String, String>>::try_from_uri(&uri).unwrap();
+            assert_eq!(query.get("prefix").unwrap(), "backup/schema/");
+            assert_eq!(query.get("list-type").unwrap(), "2");
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>backup/schema/cpu.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+             <Contents><Key>backup/schema/a%23b.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+             <Contents><Key>backup/schema/cpu.parquet.bak</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+             <Contents><Key>backup/schema/other_parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+             <Contents><Key>backup/schema/sub.parquet/</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+             <CommonPrefixes><Prefix>backup/schema/old_parquet/</Prefix></CommonPrefixes>\
+             <CommonPrefixes><Prefix>backup/schema/dir.parquet/</Prefix></CommonPrefixes>\
+             </ListBucketResult>"
+                .into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let connection = HashMap::from([
+            ("endpoint".into(), endpoint),
+            ("region".into(), "us-east-1".into()),
+            ("access_key_id".into(), "test".into()),
+            ("secret_access_key".into(), "test".into()),
+            ("disable_ec2_metadata".into(), "true".into()),
+        ]);
+        let request = CopyDatabaseRequest {
+            catalog_name: "catalog_0".to_string(),
+            schema_name: "schema_0".to_string(),
+            location: "s3://bucket/backup/schema/".to_string(),
+            with: [("FORMAT".to_string(), "parquet".to_string())]
+                .into_iter()
+                .collect(),
+            connection,
+            time_range: None,
+        };
+
+        let entries = list_files_to_copy(
+            &request,
+            ".parquet",
+            &LocalFileAccess::Disabled,
+            &RemoteStorageAccess::unrestricted(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let mut paths = entries
+            .iter()
+            .map(|e| e.path().to_string())
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, vec!["a%23b.parquet", "cpu.parquet"]);
+        assert!(entries.iter().all(|e| e.metadata().is_file()));
+        let tables = entries
+            .iter()
+            .map(|e| {
+                database_import_source(&request.location, e.path())
+                    .unwrap()
+                    .0
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            tables,
+            ["a#b".to_string(), "cpu".to_string()]
+                .into_iter()
+                .collect::<HashSet<_>>()
         );
     }
 }
