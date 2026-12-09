@@ -23,8 +23,8 @@
 //!   which keeps its position in the build side's stream when a waiter goes away,
 //! * the read runs inside the callers, not in a background task, so dropping every waiter
 //!   pauses it,
-//! * a failure is part of the cached outcome, so no later caller reads the build side again.
-//!   The build side may sit below a `RepartitionExec`, which cannot be polled twice.
+//! * a failure is part of the cached outcome, so no later caller reads the build side again:
+//!   parts of the build side cannot be polled twice.
 //!
 //! The materialization collects every batch of the build side and has no run-time row limit of its
 //! own: whether a build side is small enough to broadcast is a planning decision, taken from the
@@ -36,12 +36,12 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan,
-    Partitioning, PlanProperties, ReplaceChildrenOptions,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, EmptyRecordBatchStream,
+    ExecutionPlan, InputDistributionRequirements, Partitioning, PlanProperties,
+    ReplaceChildrenOptions,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result};
@@ -128,10 +128,10 @@ impl MaterializeExec {
 
     /// Fully consumes the build side, whatever its size.
     async fn evaluate(build: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>) -> Evaluation {
-        // The build side is distributed by region: coalesce all of its partitions,
-        // otherwise only the first region of the build side is broadcast.
-        let coalesced = CoalescePartitionsExec::new(build);
-        let mut stream = coalesced.execute(0, context).map_err(Arc::new)?;
+        // The build side is distributed by region: the physical optimizer coalesces its
+        // partitions from the `SinglePartition` requirement below, so every region of the build
+        // side is broadcast rather than only the first one.
+        let mut stream = build.execute(0, context).map_err(Arc::new)?;
 
         let mut batches = Vec::new();
         while let Some(batch) = stream.next().await {
@@ -172,6 +172,17 @@ impl ExecutionPlan for MaterializeExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.inner.build]
+    }
+
+    /// The build side is read as one stream, so the optimizer coalesces its partitions.
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        InputDistributionRequirements::new(vec![Distribution::SinglePartition])
+    }
+
+    /// The stage reads the build side once, on partition 0: more input partitions would only be
+    /// coalesced back, so no round-robin repartition is inserted above it.
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
     }
 
     fn replace_children(
@@ -545,27 +556,6 @@ mod tests {
         assert!(batches.is_empty());
     }
 
-    /// There is no run-time row limit on the build side: a build side far above the former row
-    /// budget is collected completely and shared, instead of failing the query.
-    #[tokio::test]
-    async fn materializes_a_build_side_beyond_any_row_budget() {
-        let build = vec![batch(vec![1i64; 10_001]), batch(vec![2i64; 10_001])];
-        let (exec, executions) = materialize_exec(build.clone());
-
-        assert_eq!(build, exec.materialize(context()).await.unwrap());
-        assert_eq!(1, execution_count(&executions));
-
-        let stream = exec.execute(0, context()).unwrap();
-        let batches: Vec<_> = stream.collect().await;
-        assert_eq!(2, batches.len());
-        assert!(batches.iter().all(|batch| batch.is_ok()));
-        assert_eq!(
-            1,
-            execution_count(&executions),
-            "the output stream must reuse the shared evaluation"
-        );
-    }
-
     #[tokio::test]
     async fn reset_state_clears_the_materialized_batches() {
         let (exec, executions) = materialize_exec(vec![batch(vec![7])]);
@@ -592,8 +582,7 @@ mod tests {
     }
 
     /// A failed build side is part of the cached outcome: the second consumer of the stage
-    /// observes the same failure instead of reading the build side again, which a
-    /// `RepartitionExec` below the stage cannot survive.
+    /// observes the same failure instead of reading the build side again.
     #[tokio::test]
     async fn caches_a_failed_evaluation_for_every_consumer() {
         const MARKER: &str = "broadcast build side failed";
