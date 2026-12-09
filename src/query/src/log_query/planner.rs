@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_schema::DataType;
 use catalog::table_source::DfTableSourceProvider;
 use common_function::utils::escape_like_pattern;
 use datafusion::datasource::DefaultTableSource;
@@ -41,12 +41,19 @@ pub struct LogQueryPlanner {
 
 /// The column a request names, as the plan binds it.
 ///
-/// A name stored exactly as the request spells it is taken whole: the exact match is what makes a
-/// stored name containing a dot unambiguous, since parsing `Tag.X` as an identifier reads the dot
-/// as a qualifier separator. Every other spelling keeps the identifier parsing requests have always
-/// used, so `logs.message` and `"Tag.X"` keep naming the columns they named before.
+/// A name stored exactly as the request spells it is taken whole, since parsing `Tag.X` as an
+/// identifier reads the dot as a qualifier separator. A spelling that also names a column by its
+/// qualifier is ambiguous, and keeps the qualified reading: `logs.message` reads the `message`
+/// column of the table named `logs`, while the quoted spelling `"logs.message"` reads the stored
+/// name containing the dot. Every other spelling keeps the identifier parsing requests have always
+/// used.
 fn request_column(schema: &DFSchema, name: &str) -> Expr {
-    if schema.fields().iter().any(|field| field.name() == name) {
+    let names_a_stored_column = schema.has_column_with_unqualified_name(name);
+    let names_a_qualified_column = matches!(
+        col(name),
+        Expr::Column(column) if column.relation.is_some() && schema.is_column_from_schema(&column)
+    );
+    if names_a_stored_column && !names_a_qualified_column {
         ident(name)
     } else {
         col(name)
@@ -89,7 +96,7 @@ impl LogQueryPlanner {
         // Time filter
         filters.push(self.build_time_filter(&query.time_filter, &schema)?);
 
-        if let Some(filters_expr) = self.build_filters(&query.filters, df_schema.as_arrow())? {
+        if let Some(filters_expr) = self.build_filters(&query.filters, &df_schema)? {
             filters.push(filters_expr);
         }
 
@@ -155,7 +162,7 @@ impl LogQueryPlanner {
     fn build_filters(
         &self,
         filters: &log_query::Filters,
-        schema: &ArrowSchema,
+        schema: &DFSchema,
     ) -> Result<Option<Expr>> {
         match filters {
             log_query::Filters::And(filters) => {
@@ -198,17 +205,15 @@ impl LogQueryPlanner {
     fn build_column_filter(
         &self,
         column_filter: &log_query::ColumnFilters,
-        schema: &ArrowSchema,
+        schema: &DFSchema,
     ) -> Result<Option<Expr>> {
-        // Convert ArrowSchema to DFSchema for the more generic function
-        let df_schema = DFSchema::try_from(schema.clone()).context(DataFusionPlanningSnafu)?;
-        let col_expr = self.log_expr_to_df_expr(&column_filter.expr, &df_schema)?;
+        let col_expr = self.log_expr_to_df_expr(&column_filter.expr, schema)?;
 
         let filter_exprs = column_filter
             .filters
             .iter()
             .filter_map(|filter| {
-                self.build_content_filter_with_expr(col_expr.clone(), filter, &df_schema)
+                self.build_content_filter_with_expr(col_expr.clone(), filter, schema)
                     .transpose()
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -527,7 +532,7 @@ impl LogQueryPlanner {
             }
             LogExpr::Filter { filter } => {
                 let schema = plan_builder.schema();
-                if let Some(filter_expr) = self.build_column_filter(filter, schema.as_arrow())? {
+                if let Some(filter_expr) = self.build_column_filter(filter, schema)? {
                     plan_builder = plan_builder
                         .filter(filter_expr)
                         .context(DataFusionPlanningSnafu)?;
@@ -575,6 +580,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    use arrow_schema::Schema as ArrowSchema;
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
@@ -584,7 +590,7 @@ mod tests {
     use datafusion_common::Column;
     use datafusion_expr::col;
     use datafusion_expr::utils::expr_to_columns;
-    use datatypes::arrow::array::{Array, ArrayRef, StringArray};
+    use datatypes::arrow::array::{Array, ArrayRef, StringArray, TimestampMillisecondArray};
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaRef};
@@ -937,6 +943,28 @@ mod tests {
         ]))
     }
 
+    /// A table of logs that stores `message` and a column named `logs.message`.
+    fn mock_schema_with_dotted_name_beside_its_column() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                "message".to_string(),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+            ColumnSchema::new(
+                "logs.message".to_string(),
+                ConcreteDataType::string_datatype(),
+                true,
+            ),
+        ]))
+    }
+
     /// A log query over `table` selecting `columns`.
     fn log_query_selecting(table: &str, columns: &[&str]) -> LogQuery {
         LogQuery {
@@ -955,6 +983,33 @@ mod tests {
             columns: columns.iter().map(|column| column.to_string()).collect(),
             exprs: vec![],
         }
+    }
+
+    /// The schema a filter resolves against: the table's columns, as a table with no qualifier
+    /// spells them.
+    fn filter_schema(schema: &SchemaRef) -> DFSchema {
+        DFSchema::try_from(schema.arrow_schema().clone()).unwrap()
+    }
+
+    /// The string values a projection or a filter answers, in row order.
+    fn string_values(batches: &[RecordBatch], column: usize) -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let array = batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("the column is Utf8");
+                (0..array.len())
+                    .map(|row| array.value(row).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn row_count(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(RecordBatch::num_rows).sum()
     }
 
     /// The column references a plan's projection binds, in order, as `qualifier.name`.
@@ -1044,6 +1099,92 @@ mod tests {
         assert_eq!(plan.schema().field(0).name(), "message");
     }
 
+    /// A request for `logs.message` reads the `message` column of the table named `logs`, even when
+    /// that table also stores a column named `logs.message`: the projection answers the values of
+    /// `message` and the filter keeps the rows it selects. The quoted spelling names the stored
+    /// column instead.
+    #[tokio::test]
+    async fn test_qualified_request_beside_the_stored_dotted_name() {
+        let table_provider = build_test_table_provider_with_schema(
+            &[("public".to_string(), "logs".to_string())],
+            mock_schema_with_dotted_name_beside_its_column(),
+        )
+        .await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let mut planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                arrow_schema::Field::new(
+                    "timestamp",
+                    DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+                    false,
+                ),
+                arrow_schema::Field::new("message", DataType::Utf8, true),
+                arrow_schema::Field::new("logs.message", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    1_609_459_200_000,
+                    1_609_459_200_000,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["plain", "noise"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["stored", "stored"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_batch("logs", batch).unwrap();
+        let table = ctx.table("logs").await.unwrap();
+
+        // Each request, the value that only the column it reads carries, the values it projects,
+        // the name it gives that column, and the number of rows its filter keeps.
+        for (request, value, projected, name, matched) in [
+            ("logs.message", "plain", ["plain", "noise"], "message", 1),
+            (
+                r#""logs.message""#,
+                "stored",
+                ["stored", "stored"],
+                "logs.message",
+                2,
+            ),
+        ] {
+            let mut log_query = log_query_selecting("logs", &[request]);
+            log_query.time_filter.end = Some("2022-01-01T00:00:00Z".to_string());
+            log_query.filters = Filters::Single(ColumnFilters {
+                expr: Box::new(LogExpr::NamedIdent(request.to_string())),
+                filters: vec![ContentFilter::Equal(EqualValue::String(value.to_string()))],
+            });
+
+            let plan = planner.query_to_plan(log_query).await.unwrap();
+            let LogicalPlan::Projection(projection) = &plan else {
+                panic!("the plan projects: {plan}");
+            };
+            let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+                panic!("the request filters: {plan}");
+            };
+            assert_eq!(plan.schema().field(0).name(), name, "{request}: {plan}");
+
+            let read = table
+                .clone()
+                .select(projection.expr.clone())
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(string_values(&read, 0), projected, "{request}: {plan}");
+
+            let selected = table
+                .clone()
+                .filter(filter.predicate.clone())
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(row_count(&selected), matched, "{request}: {plan}");
+        }
+    }
+
     /// A request that names no stored column still fails to plan instead of selecting nothing.
     #[tokio::test]
     async fn test_unknown_request_fails_to_plan() {
@@ -1129,7 +1270,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1318,7 +1459,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1400,7 +1541,7 @@ mod tests {
             ],
         };
         let expr = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap()
             .unwrap();
 
@@ -1422,7 +1563,7 @@ mod tests {
             )],
         };
         let expr = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap()
             .unwrap();
 
@@ -1450,7 +1591,7 @@ mod tests {
             )],
         };
         let expr = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap()
             .unwrap();
 
@@ -1482,7 +1623,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1501,7 +1642,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1529,7 +1670,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1548,7 +1689,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1577,7 +1718,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1609,7 +1750,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1642,7 +1783,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1675,7 +1816,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1710,7 +1851,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1749,7 +1890,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 
@@ -1781,7 +1922,7 @@ mod tests {
         };
 
         let expr_option = planner
-            .build_column_filter(&column_filter, schema.arrow_schema())
+            .build_column_filter(&column_filter, &filter_schema(&schema))
             .unwrap();
         assert!(expr_option.is_some());
 

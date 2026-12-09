@@ -772,6 +772,13 @@ impl DfLogicalPlanner {
         planner_context: &mut PlannerContext,
     ) -> Result<()> {
         let hybrid_cte = query.hybrid_cte.as_ref().unwrap();
+        let ident_normalizer = IdentNormalizer::new(
+            self.derive_session_state_with_scheduled_time(query_ctx.clone())?
+                .state()
+                .config_options()
+                .sql_parser
+                .enable_ident_normalization,
+        );
 
         for cte in &hybrid_cte.cte_tables {
             match &cte.content {
@@ -805,7 +812,7 @@ impl DfLogicalPlanner {
                                         .0
                                         .iter()
                                         .filter_map(|part| part.as_ident())
-                                        .map(|ident| ident.value.clone())
+                                        .map(|ident| ident_normalizer.normalize(ident.clone()))
                                         .collect::<Vec<_>>()
                                         .join(".");
                                     ident(field.name()).alias(name)
@@ -2942,6 +2949,142 @@ mod tests {
             vec![("Tag", DataType::Utf8), ("tag", DataType::Utf8)],
             answered,
             "the answer carries the aliased columns: {physical:?}"
+        );
+    }
+
+    /// A TQL CTE's declared column list holds the outer SQL's identifiers: an unquoted `Foo` and a
+    /// quoted `"Foo"` name two different columns, and each binds the source column at its position.
+    #[tokio::test]
+    async fn a_tql_cte_declaration_normalizes_like_the_outer_sql() {
+        let engine = create_promql_test_engine_with_tags(
+            crate::options::QueryOptions::default(),
+            false,
+            ["Tag", "tag"],
+        );
+        let query_ctx = QueryContext::arc();
+        let prom_query = PromQuery {
+            query: "1".to_string(),
+            start: "0".to_string(),
+            end: "10".to_string(),
+            step: "5s".to_string(),
+            lookback: "300s".to_string(),
+            alias: None,
+        };
+
+        let tql_stmt = QueryLanguageParser::parse_promql(&prom_query, &query_ctx).unwrap();
+        let fields = engine
+            .planner()
+            .plan(&tql_stmt, query_ctx.clone())
+            .await
+            .unwrap()
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(vec!["time", "value"], fields);
+
+        let count_stmt = QueryLanguageParser::parse_sql(
+            r#"WITH c(Foo, "Foo") AS (TQL EVAL (0, 10, '5s') 1) SELECT count(*) FROM c"#,
+            &query_ctx,
+        )
+        .unwrap();
+        let count_plan = engine
+            .planner()
+            .plan(&count_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(1, count_plan.schema().fields().len(), "{count_plan}");
+
+        let stmt = QueryLanguageParser::parse_sql(
+            r#"WITH c(Foo, "Foo") AS (TQL EVAL (0, 10, '5s') 1) SELECT foo, "Foo" FROM c"#,
+            &query_ctx,
+        )
+        .unwrap();
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
+
+        let cte = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::SubqueryAlias(alias) if alias.alias.table() == "c" => {
+                    Some(alias.input.clone())
+                }
+                _ => None,
+            })
+            .expect("the CTE is registered under its own name");
+        let LogicalPlan::Projection(projection) = cte.as_ref() else {
+            panic!("the CTE aliases its columns: {cte}");
+        };
+        let aliases = projection
+            .expr
+            .iter()
+            .map(|expr| match expr {
+                DfExpr::Alias(alias) => {
+                    let DfExpr::Column(column) = alias.expr.as_ref() else {
+                        panic!("the CTE projects a column, not {}", alias.expr);
+                    };
+                    (alias.name.clone(), column.name().to_string())
+                }
+                other => panic!("the CTE aliases every column: {other}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![
+                ("foo".to_string(), fields[0].clone()),
+                ("Foo".to_string(), fields[1].clone()),
+            ],
+            aliases,
+            "each declared name binds the column at its position: {cte}"
+        );
+
+        let selected = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::Projection(projection)
+                    if projection
+                        .expr
+                        .iter()
+                        .all(|expr| matches!(expr, DfExpr::Column(_))) =>
+                {
+                    Some(
+                        projection
+                            .expr
+                            .iter()
+                            .map(|expr| match expr {
+                                DfExpr::Column(column) => column.flat_name(),
+                                other => panic!("the select reads a column: {other}"),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => None,
+            })
+            .expect("the select projects its columns");
+        assert_eq!(
+            vec!["c.foo".to_string(), "c.Foo".to_string()],
+            selected,
+            "the select resolves to the names it spells: {plan}"
+        );
+
+        let (_, batches) = execute_plan(&engine, plan, &query_ctx).await;
+        let time = batches
+            .first()
+            .expect("the answer carries rows")
+            .column_by_name("foo")
+            .expect("the answer names the declared column");
+        assert!(
+            matches!(time.data_type(), DataType::Timestamp(..)),
+            "the first declared name carries the time column: {:?}",
+            time.data_type()
+        );
+        assert_eq!(
+            vec![1.0, 1.0, 1.0],
+            numeric_values(&batches, "Foo"),
+            "the second declared name carries the value column"
         );
     }
 
