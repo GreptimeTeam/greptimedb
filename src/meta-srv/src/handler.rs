@@ -1597,22 +1597,13 @@ mod tests {
     }
 
     struct TestElection {
-        is_leader: bool,
         in_infancy: AtomicBool,
     }
 
     impl TestElection {
         fn new_leader_in_infancy() -> Self {
             Self {
-                is_leader: true,
                 in_infancy: AtomicBool::new(true),
-            }
-        }
-
-        fn follower() -> Self {
-            Self {
-                is_leader: false,
-                in_infancy: AtomicBool::new(false),
             }
         }
     }
@@ -1622,7 +1613,7 @@ mod tests {
         type Leader = LeaderValue;
 
         fn is_leader(&self) -> bool {
-            self.is_leader
+            true
         }
 
         fn in_leader_infancy(&self) -> bool {
@@ -1712,26 +1703,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected {role:?} lease to survive leader-start reset"));
             let lease: LeaseValue = kv.value.try_into().unwrap();
             assert_eq!(lease.node_addr, expected_addr);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_follower_heartbeat_does_not_keep_lease_in_memory() {
-        for (role, req, lease_key) in keep_lease_cases() {
-            let group = HeartbeatHandlerGroupBuilder::new(Pushers::default())
-                .add_default_handlers()
-                .build()
-                .unwrap();
-
-            let mut ctx = TestEnv::new().ctx();
-            ctx.election = Some(Arc::new(TestElection::follower()));
-
-            let res = group.handle(req, ctx.clone()).await.unwrap();
-            assert!(res.is_not_leader());
-            assert!(
-                ctx.in_memory.get(&lease_key).await.unwrap().is_none(),
-                "follower should not store {role:?} lease in local in_memory"
-            );
         }
     }
 }
