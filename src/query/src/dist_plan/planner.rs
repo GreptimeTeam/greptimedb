@@ -25,6 +25,7 @@ use common_telemetry::debug;
 use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::datasource::DefaultTableSource;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -186,51 +187,16 @@ impl ExtensionPlanner for DistExtensionPlanner {
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(materialized) = node.as_any().downcast_ref::<MaterializedInput>() {
-            use datafusion::physical_plan::memory::{LazyBatchGenerator, LazyMemoryExec};
-            use parking_lot::RwLock;
-            use std::fmt;
-
-            #[derive(Debug)]
-            struct VecBatchGenerator {
-                batches: Vec<arrow::array::RecordBatch>,
-                next: usize,
-            }
-            impl fmt::Display for VecBatchGenerator {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    write!(f, "VecBatchGenerator")
-                }
-            }
-            impl LazyBatchGenerator for VecBatchGenerator {
-                fn as_any(&self) -> &dyn std::any::Any {
-                    self
-                }
-                fn generate_next_batch(&mut self) -> Result<Option<arrow::array::RecordBatch>> {
-                    let batch = self.batches.get(self.next).cloned();
-                    self.next += usize::from(batch.is_some());
-                    Ok(batch)
-                }
-                fn reset_state(&self) -> Arc<RwLock<dyn LazyBatchGenerator>> {
-                    Arc::new(RwLock::new(Self {
-                        batches: self.batches.clone(),
-                        next: 0,
-                    }))
-                }
-            }
-
             let schema = materialized
                 .batches()
                 .first()
                 .map(|batch| batch.schema())
                 .unwrap_or_else(|| materialized.arrow_schema());
-            let generator: Arc<RwLock<dyn LazyBatchGenerator>> =
-                Arc::new(RwLock::new(VecBatchGenerator {
-                    batches: materialized.batches().to_vec(),
-                    next: 0,
-                }));
-            return Ok(Some(Arc::new(LazyMemoryExec::try_new(
+            return Ok(Some(MemorySourceConfig::try_new_exec(
+                &[materialized.batches().to_vec()],
                 schema,
-                vec![generator],
-            )?)));
+                None,
+            )?));
         }
         // The local stage of a broadcast merge: the build side is evaluated once by this
         // node, and the merge stage owns it as its only child.
@@ -258,11 +224,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             // instance), while pruning matches bare column names against the physical table and
             // would keep the wrong regions. An ordinary `MergeScan` of the same side routes on
             // exactly this plan, so the broadcast stage keeps the same region set.
-            let Some(routing_plan) = broadcast_join.probe_routing() else {
-                return Err(DataFusionError::Plan(
-                    "a materialized broadcast join has no probe routing plan".to_string(),
-                ));
-            };
+            let routing_plan = broadcast_join.probe_routing();
             let Some(table_name) = Self::extract_full_table_name(routing_plan)? else {
                 return Err(DataFusionError::Plan(
                     "a materialized broadcast join has no region route table".to_string(),
@@ -1530,7 +1492,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let node = MaterializeBroadcastJoin::new(template, build);
+        let node = MaterializeBroadcastJoin::new(template, build, probe.clone());
 
         let (template_regions, _) = planner
             .get_regions(&table_name, node.remote_input())
@@ -1538,13 +1500,9 @@ mod tests {
             .unwrap();
         assert_all_logical_regions(template_regions);
 
-        let probe_fragment = node
-            .probe_input()
-            .expect("the template joins the data slot with the probe fragment");
-        let (regions, _) = planner
-            .get_regions(&table_name, probe_fragment)
-            .await
-            .unwrap();
+        // The fragment the stage ships still prunes on its own, i.e. routing on the template
+        // rather than on the probe side would lose the pruning.
+        let (regions, _) = planner.get_regions(&table_name, &probe).await.unwrap();
         assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
     }
 
@@ -1608,8 +1566,8 @@ mod tests {
         let node = MaterializeBroadcastJoin::new(
             template,
             MaterializeLogicalPlan::new(build).into_logical_plan(),
-        )
-        .with_probe_routing(routing_plan);
+            routing_plan,
+        );
 
         // The stage keeps the whole route: planning it on the fragment would drop the rows of the
         // regions the shell's predicate excludes.

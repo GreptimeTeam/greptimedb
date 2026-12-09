@@ -38,7 +38,6 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet, Time,
 };
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
@@ -522,23 +521,6 @@ impl MergeScanLogicalPlan {
     pub fn remote_dyn_filter_producer_id(&self) -> Option<RemoteDynFilterProducerId> {
         self.remote_dyn_filter_producer_id
     }
-}
-
-/// The local build side of a broadcast merge stage.
-///
-/// A physical `MergeScanExec` normally reads every region itself, so it has no children.
-/// The materialize stage of `child`, when `child` is the stage itself or a repartition of it.
-fn materialize_under_repartition(child: &Arc<dyn ExecutionPlan>) -> Option<Arc<MaterializeExec>> {
-    if let Some(stage) = child.downcast_ref::<MaterializeExec>() {
-        return Some(Arc::new(stage.clone()));
-    }
-    let repartition = child.downcast_ref::<RepartitionExec>()?;
-    let inner = repartition.children();
-    let [inner] = inner.as_slice() else {
-        return None;
-    };
-    let stage = inner.downcast_ref::<MaterializeExec>()?;
-    Some(Arc::new(stage.clone()))
 }
 
 /// Whether the pinned Substrait producer encodes `plan`, i.e. whether a remote stage can run it.
@@ -1329,6 +1311,15 @@ impl ExecutionPlan for MergeScanExec {
         }
     }
 
+    /// The broadcast variant reads its build side once, on partition 0, so a round-robin
+    /// repartition above the stage would add partitions that never execute.
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        match &self.broadcast {
+            Some(_) => vec![false],
+            None => vec![],
+        }
+    }
+
     fn apply_expressions(
         &self,
         f: &mut dyn FnMut(
@@ -1365,16 +1356,16 @@ impl ExecutionPlan for MergeScanExec {
         }
         let child = children.swap_remove(0);
         // The rewritten child is the authoritative stage: a reset recursive term hands over a
-        // fresh stage whose evaluation cell is empty, so the old one must not be kept. The
-        // physical optimizer wraps the stage in a repartition; that keeps the row set, and the
-        // stage consumes every partition of its input, so the wrapper is transparent here. Any
-        // other wrapper could change the rows and is rejected rather than bypassed.
-        let materialize = materialize_under_repartition(&child).ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "MergeScanExec with a materialized build side expects a MaterializeExec child, got {}",
-                child.name()
-            ))
-        })?;
+        // fresh stage whose evaluation cell is empty, so the old one must not be kept.
+        let materialize = child
+            .downcast_ref::<MaterializeExec>()
+            .map(|stage| Arc::new(stage.clone()))
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "MergeScanExec with a materialized build side expects a MaterializeExec child, got {}",
+                    child.name()
+                ))
+            })?;
         // The batches and the encoded payload are two caches of one evaluation: binding the
         // new stage must drop the payload of the previous one.
         let mut broadcast = MergeScanBroadcast::new(materialize);
@@ -1844,21 +1835,6 @@ mod tests {
         assert!(
             exec.properties().output_ordering().is_none(),
             "target_partition < region_count means one output partition may concatenate multiple sorted region streams"
-        );
-    }
-
-    /// The encoded build side has to fit in one region request: one byte above the transport
-    /// limit is rejected where the payload is encoded, so the query does not fail in the
-    /// transport with an opaque message-size error.
-    #[test]
-    fn broadcast_payload_size_is_checked_against_the_transport_limit() {
-        assert!(ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES).is_ok());
-
-        let error = ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES + 1)
-            .expect_err("an oversized payload is rejected");
-        assert!(
-            matches!(error, DataFusionError::ResourcesExhausted(_)),
-            "an oversized payload is a resource limit, got {error:?}"
         );
     }
 

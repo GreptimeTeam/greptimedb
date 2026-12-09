@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Materialized broadcast join rewrite for `INNER` joins of two distributed scans.
+//! Cost statistics of the materialized broadcast join rewrite for `INNER` joins of two
+//! distributed scans.
 //!
-//! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
-//! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine)
-//! then fetches the approximate disk sizes of the candidate tables of the analyzed plan into
-//! [`DistJoinStats`], a query-local config extension, and the heuristic rewrites the join only
-//! when those statistics favor the right build side and the build table's bytes stay under
-//! `MAX_BROADCAST_BUILD_BYTES`. Runs after `DistPlannerAnalyzer`, which wraps the remote scans in
-//! `MergeScan` and assigns the remote dynamic filter producer ids preserved here.
+//! The rewrite itself lives in
+//! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine),
+//! which runs it on the optimized plan when the session sets `experimental_dist_join`. This module
+//! collects the candidate joins of a plan ([`candidate_joins`]), prices them from the region
+//! statistics of the query ([`DistJoinStats`]) and decides whether those statistics favor a
+//! broadcast build side ([`DistJoinStats::favors_right_build`]) of at most
+//! `MAX_BROADCAST_BUILD_BYTES`. The plan it runs on already carries the `MergeScan` boundaries
+//! `DistPlannerAnalyzer` assigns; the broadcast stage the rewrite builds publishes no remote
+//! dynamic filter producer id.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -52,9 +55,10 @@ pub(crate) struct DistJoinTableStats {
 
 /// Per-table statistics fetched for the cost heuristic of one query.
 ///
-/// A query-local `ConfigOptions` extension, built when
+/// Built when
 /// [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine)
-/// sees the session opt-in (`SET experimental_dist_join = true`) on a plausible candidate join.
+/// sees the session opt-in (`SET experimental_dist_join = true`) on a plausible candidate join,
+/// and passed to the rewrite of the same call.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DistJoinStats {
     /// Statistics per table id of the candidate tables of the query. A table is only usable as
@@ -241,8 +245,7 @@ pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
     }
 }
 
-/// The table id of a scan of a physical base table, the only tables [`DistJoinPlanner`]
-/// captures.
+/// The table id of a scan of a physical base table, the only tables the cost heuristic prices.
 fn physical_base_table_id(scan: &TableScan) -> Option<TableId> {
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
     let provider = source
