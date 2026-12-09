@@ -73,8 +73,8 @@ impl RegionServerRequestHandler {
         //     From its docs, `JoinHandle` is cancel safe. The task keeps running even it's handle been dropped.
         // 2. avoid the handler blocks the gRPC runtime incidentally.
         //
-        // The error itself is not logged here: the tonic status conversion in
-        // `RegionServer::handle` logs it once.
+        // The gRPC response path logs the errors it receives during `tonic::Status`
+        // conversion. Standalone calls `RegionServerHandler` directly.
         let handle = self.runtime.spawn(async move {
             handler
                 .handle_region_request(request)
