@@ -56,7 +56,8 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
-    PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
+    MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
+    TimeRangeFingerprint,
 };
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
@@ -657,18 +658,20 @@ impl ScanRegion {
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
         if self.experimental_metadata_aggr
-            && self.request.metadata_aggr_hint
-            && !(input.append_mode
+            && let Some(hint) = self.request.metadata_aggr_hint.as_ref()
+            && !hint.is_empty()
+            && !(hint.required_columns.is_empty()
+                && input.append_mode
                 && input.predicate_group().predicate_without_region().is_none()
                 && input.source_row_counts_are_exact())
         {
             // Reuse the scan's manifest time pruning, even for manifests from
             // older offline tools.
-            match aggr::prepare(&input, &self.request, allow_partial)
+            match aggr::prepare(&input, &self.request, hint, allow_partial)
                 .boxed()
                 .await
             {
-                Some(aggr::MetadataAggr::Exact(rows)) => input.exact_num_rows = Some(rows),
+                Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
                 Some(aggr::MetadataAggr::Split(plan)) => input.statistics_split = Some(plan),
                 None => {}
             }
@@ -968,11 +971,11 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 
 /// Common input for different scanners.
 pub struct ScanInput {
-    /// Count proven against this read view and the complete static predicate.
-    pub(crate) exact_num_rows: Option<usize>,
+    /// Statistics proven against this read view and the complete static predicate.
+    pub(crate) metadata_aggr_stats: Option<MetadataAggrStats>,
     /// Whether the request leaves the source rows visible before predicates.
     row_preserving_request: bool,
-    /// Exact and residual sources of a hinted COUNT, taken by the scanner.
+    /// Exact and residual sources of a hinted metadata aggregate, taken by the scanner.
     pub(crate) statistics_split: Option<StatisticsSplitPlan>,
     /// Pinned series-index snapshot and its storage, when configured.
     /// Whether to ignore range indexes while retaining series-index candidate discovery.
@@ -1081,7 +1084,7 @@ impl ScanInput {
             return None;
         }
         Some(Self {
-            exact_num_rows: None,
+            metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
             access_layer: self.access_layer.clone(),
@@ -1130,7 +1133,7 @@ impl ScanInput {
     ) -> ScanInputBuilder {
         ScanInputBuilder {
             input: ScanInput {
-                exact_num_rows: None,
+                metadata_aggr_stats: None,
                 row_preserving_request: true,
                 statistics_split: None,
                 access_layer,
@@ -1942,7 +1945,7 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_exact_num_rows(self.exact_num_rows);
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }

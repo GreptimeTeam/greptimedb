@@ -757,7 +757,7 @@ mod test {
             .handle_query(
                 region_id,
                 ScanRequest {
-                    metadata_aggr_hint: true,
+                    metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
                     ..Default::default()
                 },
             )
@@ -814,7 +814,7 @@ mod test {
             .handle_query(
                 logical,
                 ScanRequest {
-                    metadata_aggr_hint: true,
+                    metadata_aggr_hint: Some(store_api::storage::MetadataAggrHint::row_count()),
                     ..Default::default()
                 },
             )
@@ -829,6 +829,172 @@ mod test {
             split.residual.properties().query_load_region_id(),
             Some(data_region_id)
         );
+    }
+
+    #[tokio::test]
+    async fn test_metadata_aggr_logical_time_extrema_isolates_tables() {
+        use store_api::region_engine::ExactValueStat;
+        use store_api::storage::{ColumnStatFlags, MetadataAggrHint};
+
+        let env = TestEnv::with_mito_config(
+            "test_metadata_aggr_logical_extrema",
+            MitoConfig {
+                experimental_metadata_aggr: true,
+                min_compaction_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            EngineConfig::default(),
+        )
+        .await;
+        let physical_region_id = env.default_physical_region_id();
+        env.create_physical_region(physical_region_id, &TestEnv::default_table_dir(), vec![])
+            .await;
+        let logical_a = RegionId::new(3, 2);
+        let logical_b = RegionId::new(4, 2);
+        for id in [logical_a, logical_b] {
+            env.create_logical_region(physical_region_id, id).await;
+        }
+
+        let put_with_offset = |base_ms: i64, count: usize| {
+            let mut rows = build_rows(1, count);
+            for (idx, row) in rows.iter_mut().enumerate() {
+                row.values[0].value_data = Some(ValueData::TimestampMillisecondValue(
+                    base_ms + idx as i64 * 1_000,
+                ));
+            }
+            RegionRequest::Put(RegionPutRequest {
+                skip_wal: false,
+                rows: Rows {
+                    schema: row_schema_with_tags(&["job"]),
+                    rows,
+                },
+                hint: None,
+                partition_expr_version: None,
+            })
+        };
+
+        // Flush logical_a ([10_000..=12_000]) and logical_b ([1_000..=25_000])
+        // into separate SSTs first: each file belongs to one logical table.
+        env.metric()
+            .handle_request(logical_a, put_with_offset(10_000, 3))
+            .await
+            .unwrap();
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let mut b_rows = build_rows(1, 2);
+        b_rows[0].values[0].value_data = Some(ValueData::TimestampMillisecondValue(1_000));
+        b_rows[1].values[0].value_data = Some(ValueData::TimestampMillisecondValue(25_000));
+        env.metric()
+            .handle_request(
+                logical_b,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["job"]),
+                        rows: b_rows,
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let ts_id = env
+            .metric()
+            .get_metadata(logical_a)
+            .await
+            .unwrap()
+            .time_index_column()
+            .column_id;
+        let hint = MetadataAggrHint::row_count()
+            .with_column(ts_id, ColumnStatFlags::min().union(ColumnStatFlags::max()));
+        let mut scanner = env
+            .metric()
+            .handle_query(
+                logical_a,
+                ScanRequest {
+                    metadata_aggr_hint: Some(hint.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // logical_a's SST is answered from metadata (`[10_000..=12_000]`),
+        // while logical_b's disjoint SST stays residual without leaking `[1_000..=25_000]`.
+        let split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.stats.exact_rows, Some(3));
+        assert_eq!(
+            split.stats.columns[&ts_id].min_value,
+            ExactValueStat::Value(ScalarValue::TimestampMillisecond(Some(10_000), None))
+        );
+        assert_eq!(
+            split.stats.columns[&ts_id].max_value,
+            ExactValueStat::Value(ScalarValue::TimestampMillisecond(Some(12_000), None))
+        );
+
+        // Now flush both tables together into one shared SST: neither logical
+        // table owns the shared file, so no shared SST bounds may be claimed.
+        env.metric()
+            .handle_request(logical_a, put_with_offset(30_000, 1))
+            .await
+            .unwrap();
+        env.metric()
+            .handle_request(logical_b, put_with_offset(500, 1))
+            .await
+            .unwrap();
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+        let data_region_id = utils::to_data_region_id(physical_region_id);
+        env.mito()
+            .handle_request(data_region_id, RegionRequest::Compact(Default::default()))
+            .await
+            .unwrap();
+        let region = env.mito().find_region(data_region_id).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (files, _) = region.all_manifest_files().await;
+                if files.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut shared_scanner = env
+            .metric()
+            .handle_query(
+                logical_a,
+                ScanRequest {
+                    metadata_aggr_hint: Some(hint),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(shared_scanner.properties().metadata_aggr_stats().is_none());
+        assert!(shared_scanner.take_statistics_split().is_none());
     }
 
     #[tokio::test]
