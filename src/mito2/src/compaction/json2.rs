@@ -265,6 +265,10 @@ fn select_dynamic_hints(
                 // that are safe to write to Parquet, as flush does. Or better, unite the two
                 // selection process.
                 && stat.data_type.is_primitive()
+                // Object keys are not validated on write, but hint paths are.
+                && path
+                    .iter()
+                    .all(|key| !key.is_empty() && *key != JSON2_REMAINDER_FIELD_NAME)
                 && !has_ancestor_path(path)
                 && !has_descendant_path(path)
         })
