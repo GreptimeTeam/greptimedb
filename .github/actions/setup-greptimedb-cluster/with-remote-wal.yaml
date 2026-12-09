@@ -16,7 +16,6 @@ meta:
     timeout = "10s"
     num_topics = 3
     auto_prune_interval = "30s"
-    trigger_flush_threshold = 100
 
     [datanode]
     [datanode.client]

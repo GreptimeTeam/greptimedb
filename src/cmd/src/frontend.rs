@@ -31,7 +31,7 @@ use clap::Parser;
 use client::client_manager::NodeClients;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
-use common_config::{Configurable, DEFAULT_DATA_HOME};
+use common_config::DEFAULT_DATA_HOME;
 use common_error::ext::BoxedError;
 use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
 use common_query::prelude::set_default_prefix;
@@ -57,6 +57,7 @@ use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::config::{FRONTEND_ENV_PREFIX, load_server_options};
 use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
@@ -239,17 +240,13 @@ pub struct StartCommand {
     user_provider: Option<SecretString>,
     #[clap(long)]
     disable_dashboard: Option<bool>,
-    #[clap(long, default_value = "GREPTIMEDB_FRONTEND")]
+    #[clap(long, default_value = FRONTEND_ENV_PREFIX)]
     pub env_prefix: String,
 }
 
 impl StartCommand {
     fn load_options(&self, global_options: &GlobalOptions) -> Result<FrontendOptions> {
-        let mut opts = FrontendOptions::load_layered_options(
-            self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(error::LoadLayeredConfigSnafu)?;
+        let mut opts = load_server_options(self.config_file.as_deref(), &self.env_prefix)?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
 

@@ -28,7 +28,7 @@ use clap::Parser;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
 use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
-use common_config::{Configurable, metadata_store_dir};
+use common_config::metadata_store_dir;
 use common_datasource::object_store::{LocalFileAccess, configured_local_path};
 use common_error::ext::BoxedError;
 use common_meta::DatanodeId;
@@ -80,6 +80,7 @@ use standalone::{
 };
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::config::{STANDALONE_ENV_PREFIX, load_server_options};
 use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile};
@@ -363,7 +364,7 @@ pub struct StartCommand {
     tls_watch: bool,
     #[clap(long)]
     user_provider: Option<SecretString>,
-    #[clap(long, default_value = "GREPTIMEDB_STANDALONE")]
+    #[clap(long, default_value = STANDALONE_ENV_PREFIX)]
     pub env_prefix: String,
     /// The working home directory of this standalone instance.
     #[clap(long)]
@@ -391,11 +392,8 @@ impl StartCommand {
         &self,
         global_options: &GlobalOptions,
     ) -> Result<GreptimeOptions<StandaloneOptions>> {
-        let mut opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
-            self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(error::LoadLayeredConfigSnafu)?;
+        let mut opts: GreptimeOptions<StandaloneOptions> =
+            load_server_options(self.config_file.as_deref(), &self.env_prefix)?;
 
         self.merge_with_cli_options(global_options, &mut opts.component)?;
         opts.component.sanitize();
@@ -1114,7 +1112,7 @@ mod tests {
     use auth::{Identity, Password, UserProviderRef};
     use clap::{CommandFactory, Parser};
     use common_base::readable_size::ReadableSize;
-    use common_config::ENV_VAR_SEP;
+    use common_config::{Configurable, ENV_VAR_SEP};
     use common_meta::ddl::allocator::wal_options::WalOptionsAllocator;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_options::plugin_options::StandaloneFlag;
@@ -1363,7 +1361,6 @@ mod tests {
     fn test_read_from_config_file() {
         let mut file = create_named_temp_file();
         let toml_str = r#"
-            enable_memory_catalog = true
             max_concurrent_queries = 8
             concurrent_query_limiter_timeout = "250ms"
 
@@ -1389,15 +1386,6 @@ mod tests {
             type = "S3"
             access_key_id = "access_key_id"
             secret_access_key = "secret_access_key"
-
-            [storage.compaction]
-            max_inflight_tasks = 3
-            max_files_in_level0 = 7
-            max_purge_tasks = 32
-
-            [storage.manifest]
-            checkpoint_margin = 9
-            gc_duration = '7s'
 
             [http]
             addr = "127.0.0.1:4000"

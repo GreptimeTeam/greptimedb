@@ -83,6 +83,20 @@ Or skip the install and try the [Live Demo](https://live.greptime.cloud/dashboar
 
 Next: [Quickstart](https://docs.greptime.com/getting-started/quick-start), the [full Install Guide](https://docs.greptime.com/getting-started/installation/overview), [Demo Scenes](https://github.com/GreptimeTeam/demo-scene), and the [FAQ](https://docs.greptime.com/faq-and-others/faq).
 
+### Check a configuration file
+
+GreptimeDB rejects unknown server settings in the TOML file at startup. The
+error identifies the file and the keys that aren't valid in their section,
+without printing their values. Check a file before deploying it with:
+
+```shell
+greptime check-config standalone -c ./standalone.toml
+```
+
+For a distributed deployment, replace `standalone` with `datanode`, `flownode`,
+`frontend`, or `metasrv`. Use `--env-prefix` if the deployment uses a custom
+prefix. Plugin options are handled separately by the build's plugin parser.
+
 ## Why You Might Use It
 
 - You run Prometheus plus Loki or Elasticsearch and want one backend instead of three

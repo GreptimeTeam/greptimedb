@@ -15,13 +15,14 @@
 #![recursion_limit = "256"]
 #![doc = include_str!("../../../../README.md")]
 
+use ::standalone::options::StandaloneOptions;
 use clap::{Parser, Subcommand};
 use cmd::datanode::builder::InstanceBuilder;
 #[cfg(unix)]
 use cmd::error::DaemonizeSnafu;
 use cmd::error::{InitTlsProviderSnafu, Result};
-use cmd::options::GlobalOptions;
-use cmd::{App, cli, datanode, flownode, frontend, metasrv, standalone, user};
+use cmd::options::{GlobalOptions, GreptimeOptions};
+use cmd::{App, cli, config, datanode, flownode, frontend, metasrv, standalone, user};
 use common_base::Plugins;
 use common_version::{product_name, verbose_version, version};
 use servers::install_default_crypto_provider;
@@ -66,7 +67,12 @@ enum SubCommand {
     /// Manage user credentials.
     #[clap(name = "user")]
     User(user::Command),
+
+    /// Check a server configuration file without starting the server.
+    CheckConfig(config::CheckConfigCommand),
 }
+
+type DaemonOptions = GreptimeOptions<StandaloneOptions>;
 
 #[cfg(not(windows))]
 #[global_allocator]
@@ -77,7 +83,7 @@ fn main() -> Result<()> {
     use snafu::ResultExt;
 
     let cli = Command::parse();
-    maybe_daemonize(&cli)?;
+    let daemon_options = maybe_daemonize(&cli)?;
 
     // Set the stack size to 8MB for the thread so it wouldn't overflow on large stack usage in debug mode
     // see https://github.com/GreptimeTeam/greptimedb/pull/4317
@@ -92,7 +98,7 @@ fn main() -> Result<()> {
                     .enable_all()
                     .build()
                     .expect("Failed building the Runtime")
-                    .block_on(main_body(cli))
+                    .block_on(main_body(cli, daemon_options))
             }
         })
         .context(cmd::error::SpawnThreadSnafu)?
@@ -103,32 +109,34 @@ fn main() -> Result<()> {
 #[cfg(not(debug_assertions))]
 fn main() -> Result<()> {
     let cli = Command::parse();
-    maybe_daemonize(&cli)?;
+    let daemon_options = maybe_daemonize(&cli)?;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("Failed building the Runtime")
-        .block_on(main_body(cli))
+        .block_on(main_body(cli, daemon_options))
 }
 
-async fn main_body(cli: Command) -> Result<()> {
+async fn main_body(cli: Command, daemon_options: Option<DaemonOptions>) -> Result<()> {
     setup_human_panic();
     install_default_crypto_provider().map_err(|msg| InitTlsProviderSnafu { msg }.build())?;
-    start(cli).await
+    start(cli, daemon_options).await
 }
 
-/// If `--daemon` was passed for `standalone start`, fork into the background
-/// before any Tokio runtime is built. On non-Unix platforms the `--daemon`
-/// flag does not exist, so this is a no-op.
-fn maybe_daemonize(cli: &Command) -> Result<()> {
-    let daemon = matches!(&cli.subcmd, SubCommand::Standalone(cmd) if cmd.is_daemon());
-    if !daemon {
-        return Ok(());
+/// Loads daemon options before stderr is redirected and forks before building a Tokio runtime.
+/// On non-Unix platforms `--daemon` is not available.
+fn maybe_daemonize(cli: &Command) -> Result<Option<DaemonOptions>> {
+    let SubCommand::Standalone(cmd) = &cli.subcmd else {
+        return Ok(None);
+    };
+    if !cmd.is_daemon() {
+        return Ok(None);
     }
 
     #[cfg(unix)]
     {
+        let options = cmd.load_options(&cli.global_options)?;
         let cwd = std::env::current_dir().map_err(|e| {
             DaemonizeSnafu {
                 msg: format!("failed to read current working directory: {e}"),
@@ -145,12 +153,14 @@ fn maybe_daemonize(cli: &Command) -> Result<()> {
                 }
                 .build()
             })?;
+        Ok(Some(options))
     }
 
-    Ok(())
+    #[cfg(not(unix))]
+    Ok(None)
 }
 
-async fn start(cli: Command) -> Result<()> {
+async fn start(cli: Command, daemon_options: Option<DaemonOptions>) -> Result<()> {
     match cli.subcmd {
         SubCommand::Datanode(cmd) => match cmd.subcmd {
             datanode::SubCommand::Start(ref start) => {
@@ -188,10 +198,11 @@ async fn start(cli: Command) -> Result<()> {
                 .await
         }
         SubCommand::Standalone(cmd) => {
-            cmd.build(cmd.load_options(&cli.global_options)?)
-                .await?
-                .run()
-                .await
+            let options = match daemon_options {
+                Some(options) => options,
+                None => cmd.load_options(&cli.global_options)?,
+            };
+            cmd.build(options).await?.run().await
         }
         SubCommand::Cli(cmd) => {
             cmd.build(cmd.load_options(&cli.global_options)?)
@@ -200,6 +211,7 @@ async fn start(cli: Command) -> Result<()> {
                 .await
         }
         SubCommand::User(cmd) => cmd.run(),
+        SubCommand::CheckConfig(cmd) => cmd.run(),
     }
 }
 

@@ -35,7 +35,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::Parser;
-use common_config::Configurable;
 use common_telemetry::logging::{DEFAULT_LOGGING_DIR, TracingOptions};
 use common_telemetry::{info, warn};
 use common_wal::config::DatanodeWalConfig;
@@ -47,6 +46,7 @@ use snafu::{ResultExt, ensure};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::App;
+use crate::config::{DATANODE_ENV_PREFIX, load_server_options};
 use crate::datanode::builder::InstanceBuilder;
 use crate::datanode::objbench::ObjbenchCommand;
 #[cfg(feature = "dev-tools")]
@@ -57,9 +57,7 @@ use crate::datanode::parquetbench::ParquetbenchCommand;
 use crate::datanode::scanbench::ScanbenchCommand;
 #[cfg(feature = "dev-tools")]
 use crate::datanode::sst_replace::SstReplaceCommand;
-use crate::error::{
-    LoadLayeredConfigSnafu, MissingConfigSnafu, Result, ShutdownDatanodeSnafu, StartDatanodeSnafu,
-};
+use crate::error::{MissingConfigSnafu, Result, ShutdownDatanodeSnafu, StartDatanodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 
 pub const APP_NAME: &str = "greptime-datanode";
@@ -279,17 +277,13 @@ pub struct StartCommand {
     http_addr: Option<String>,
     #[clap(long)]
     http_timeout: Option<u64>,
-    #[clap(long, default_value = "GREPTIMEDB_DATANODE")]
+    #[clap(long, default_value = DATANODE_ENV_PREFIX)]
     env_prefix: String,
 }
 
 impl StartCommand {
     pub fn load_options(&self, global_options: &GlobalOptions) -> Result<DatanodeOptions> {
-        let mut opts = DatanodeOptions::load_layered_options(
-            self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(LoadLayeredConfigSnafu)?;
+        let mut opts = load_server_options(self.config_file.as_deref(), &self.env_prefix)?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
         opts.component.sanitize();
@@ -436,7 +430,6 @@ mod tests {
         common_telemetry::init_default_ut_logging();
         let mut file = create_named_temp_file();
         let toml_str = r#"
-            enable_memory_catalog = false
             node_id = 42
 
             rpc_addr = "127.0.0.1:4001"
@@ -462,7 +455,6 @@ mod tests {
     fn test_read_from_config_file() {
         let mut file = create_named_temp_file();
         let toml_str = r#"
-            enable_memory_catalog = false
             node_id = 42
 
             [grpc]
@@ -622,7 +614,6 @@ mod tests {
     fn test_config_precedence_order() {
         let mut file = create_named_temp_file();
         let toml_str = r#"
-            enable_memory_catalog = false
             node_id = 42
             rpc_addr = "127.0.0.1:3001"
             rpc_runtime_size = 8
