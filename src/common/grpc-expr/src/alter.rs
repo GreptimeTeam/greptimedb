@@ -69,7 +69,12 @@ fn json_settings_from_proto(settings: api::v1::JsonSettings) -> Result<JsonSetti
         .map(|hint| {
             let data_type = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
                 .and_then(ConcreteDataType::try_from)
-                .context(error::ColumnDataTypeSnafu)?;
+                .map_err(|err| {
+                    InvalidJsonSettingsSnafu {
+                        err: err.to_string(),
+                    }
+                    .build()
+                })?;
 
             Ok(JsonTypeHint {
                 path: hint.path,
