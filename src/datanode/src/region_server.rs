@@ -1266,11 +1266,8 @@ impl RegionServer {
                 debug!(request_index = index, err = ?error, "Failed to handle batch write");
                 return Err(BoxedError::new(error)).context(ExecuteGrpcRequestSnafu);
             }
-            // Failures carried inside a successful partial response never reach the gRPC
-            // boundary as an error, so log each one here.
-            for (index, error) in &result.failures {
-                log_batch_write_error(error, *index);
-            }
+            // Failures in a partial response do not reach the gRPC boundary as errors.
+            log_partial_write_failures(&result.failures);
         }
         Ok(encode_batch_write_response(result))
     }
@@ -1411,14 +1408,29 @@ fn encode_batch_write_response(result: BatchRegionResponse<error::Error>) -> Reg
     }
 }
 
-fn log_batch_write_error(error: &error::Error, index: usize) {
+fn log_partial_write_failures(failures: &[(usize, error::Error)]) {
+    let mut groups = HashMap::new();
+    for (index, error) in failures {
+        if let error::Error::BatchWrite { source } = error {
+            // Each entry has its own response status, but a failed group shares one source.
+            let (_, indices) = groups
+                .entry(Arc::as_ptr(source))
+                .or_insert((source.as_ref(), Vec::new()));
+            indices.push(*index);
+        } else {
+            log_batch_write_error(error, std::slice::from_ref(index));
+        }
+    }
+    for (error, indices) in groups.into_values() {
+        log_batch_write_error(error, &indices);
+    }
+}
+
+fn log_batch_write_error(error: &error::Error, request_indices: &[usize]) {
     if error.status_code().should_log_error() {
-        error!(error; "Failed to handle batch entry, request_index: {}", index);
+        error!(error; ?request_indices, "Failed to handle batch entries");
     } else {
-        debug!(
-            "Failed to handle batch entry, request_index: {}, err: {}",
-            index, error
-        );
+        debug!(?request_indices, err = %error, "Failed to handle batch entries");
     }
 }
 
@@ -2581,9 +2593,9 @@ mod tests {
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
-        PathType, RegionCleanUpRequest, RegionCompactRequest, RegionCreateRequest,
-        RegionDeleteRequest, RegionDropRequest, RegionOpenRequest, RegionPutRequest,
-        RegionTruncateRequest,
+        EnterStagingRequest, PathType, RegionCleanUpRequest, RegionCompactRequest,
+        RegionCreateRequest, RegionDeleteRequest, RegionDropRequest, RegionOpenRequest,
+        RegionPutRequest, RegionTruncateRequest, StagingPartitionDirective,
     };
     use store_api::storage::RegionId;
     use tokio::sync::Notify;
@@ -3394,6 +3406,7 @@ mod tests {
             region_id: success_region.as_u64(),
             ..insert.clone()
         };
+        let (dispatch, mut logs) = capture_write_logs();
         let response = mock_region_server
             .handle_region_request(RegionRequestV1 {
                 header: Some(api::v1::region::RegionRequestHeader {
@@ -3415,6 +3428,7 @@ mod tests {
                     ],
                 })),
             })
+            .with_subscriber(dispatch)
             .await
             .unwrap();
         assert_eq!(response.affected_rows, 5);
@@ -3446,6 +3460,11 @@ mod tests {
                         && status.retry_hint == RetryHint::NonRetryable.as_str()
                 }))
         );
+        // These failures came from two independent writes to the same region.
+        let error_count = std::iter::from_fn(|| logs.try_recv().ok())
+            .filter(|log| log.contains("ERROR ") && log.contains("request_indices="))
+            .count();
+        assert_eq!(error_count, 2);
     }
 
     /// A region that fails to close is reported in the result of the stop,
@@ -4340,9 +4359,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_metric_batch_failure_indices() {
-        let mut env = TestEnv::with_prefix("region-server-metric-results").await;
+    async fn metric_batch_test_regions(
+        env: &mut TestEnv,
+    ) -> (RegionServer, Arc<MetricEngine>, Vec<InsertRequest>) {
         let mito = env.create_engine(MitoConfig::default()).await;
         let metric = Arc::new(
             MetricEngine::try_new(mito.clone(), metric_engine::config::EngineConfig::default())
@@ -4389,6 +4408,13 @@ mod tests {
                 ..Default::default()
             });
         }
+        (server, metric, inserts)
+    }
+
+    #[tokio::test]
+    async fn test_metric_batch_failure_indices() {
+        let mut env = TestEnv::with_prefix("region-server-metric-results").await;
+        let (server, metric, inserts) = metric_batch_test_regions(&mut env).await;
         // Both entries of the second physical group fail at write_data.
         metric
             .set_region_role(RegionId::new(20, 0), RegionRole::Follower)
@@ -4463,6 +4489,73 @@ mod tests {
                     assert_eq!(error.status_code(), StatusCode::RegionNotReady);
                     assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partial_metric_write_logs_once_per_failed_group() {
+        let mut env = TestEnv::with_prefix("region-server-metric-failure-logs").await;
+        let (server, _, inserts) = metric_batch_test_regions(&mut env).await;
+        for table_id in [10, 20] {
+            server
+                .handle_request(
+                    RegionId::new(table_id, 0),
+                    RegionRequest::EnterStaging(EnterStagingRequest {
+                        partition_directive: StagingPartitionDirective::RejectAllWrites,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        for (second_group, expected_indices) in [(0, vec!["[1, 3]"]), (1, vec!["[1]", "[3]"])] {
+            let mut header = api::v1::region::RegionRequestHeader::default();
+            api::region::set_accept_partial_result(&mut header);
+            let (dispatch, mut logs) = capture_write_logs();
+            let response = server
+                .handle_region_request(RegionRequestV1 {
+                    header: Some(header),
+                    body: Some(region_request::Body::Inserts(InsertRequests {
+                        requests: vec![
+                            InsertRequest::default(),
+                            inserts[0].clone(),
+                            InsertRequest::default(),
+                            inserts[second_group].clone(),
+                        ],
+                    })),
+                })
+                .with_subscriber(dispatch)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.header.unwrap().status.unwrap().status_code,
+                StatusCode::PartialFailure as u32
+            );
+            let mut rejected_indices = Vec::new();
+            for failure in response.failures {
+                let status = failure.status.unwrap();
+                assert_eq!(status.status_code, StatusCode::StorageUnavailable as u32);
+                assert_eq!(
+                    status.retry_hint,
+                    RetryHint::RetryAfterRouteRefresh.as_str()
+                );
+                rejected_indices.push(failure.request_index);
+            }
+            rejected_indices.sort_unstable();
+            assert_eq!(rejected_indices, [1, 3]);
+
+            let errors = std::iter::from_fn(|| logs.try_recv().ok())
+                .filter(|log| log.contains("ERROR "))
+                .collect::<Vec<_>>();
+            assert_eq!(errors.len(), expected_indices.len(), "{errors:?}");
+            for indices in expected_indices {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|log| log.contains(&format!("request_indices={indices}"))),
+                    "{errors:?}"
+                );
             }
         }
     }
