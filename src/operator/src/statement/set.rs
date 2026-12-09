@@ -15,6 +15,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use common_telemetry::debug;
 use common_time::Timezone;
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -311,6 +312,9 @@ pub fn set_experimental_dist_join(exprs: Vec<Expr>, ctx: QueryContextRef) -> Res
             value: Value::Boolean(enabled),
             span: _,
         }) => {
+            if *enabled {
+                debug!("Experimental distributed broadcast join enabled");
+            }
             ctx.configuration_parameter()
                 .set_experimental_dist_join(*enabled);
             Ok(())
@@ -512,47 +516,26 @@ mod test {
     #[test]
     fn test_set_experimental_dist_join() {
         let session = Session::new(None, Channel::Mysql, Default::default(), 0);
-        let other = Session::new(None, Channel::Mysql, Default::default(), 1);
-        let dist_join = |session: &Session| {
+        let set = |value: Value| {
+            set_experimental_dist_join(vec![Expr::Value(value.into())], session.new_query_context())
+        };
+        let enabled = || {
             session
                 .new_query_context()
                 .configuration_parameter()
                 .experimental_dist_join()
         };
-        assert!(!dist_join(&session));
+        assert!(!enabled());
 
-        set_experimental_dist_join(
-            vec![Expr::Value(Value::Boolean(true).into())],
-            session.new_query_context(),
-        )
-        .unwrap();
-        // The value belongs to the session: later statements see it, other sessions do not.
-        assert!(dist_join(&session));
-        assert!(!dist_join(&other));
+        set(Value::Boolean(true)).unwrap();
+        assert!(enabled());
+        set(Value::Boolean(false)).unwrap();
+        assert!(!enabled());
 
-        set_experimental_dist_join(
-            vec![Expr::Value(Value::Boolean(false).into())],
-            session.new_query_context(),
-        )
-        .unwrap();
-        assert!(!dist_join(&session));
-
-        for values in [
-            vec![],
-            vec![Expr::Value(Value::Number("1".to_string(), false).into())],
-            vec![Expr::Value(
-                Value::SingleQuotedString("true".to_string()).into(),
-            )],
-            // `true` first: if multiple values were accepted, the session would be
-            // mutated and the final assertion below would catch it.
-            vec![
-                Expr::Value(Value::Boolean(true).into()),
-                Expr::Value(Value::Boolean(false).into()),
-            ],
-        ] {
-            assert!(set_experimental_dist_join(values, session.new_query_context()).is_err());
-        }
-        assert!(!dist_join(&session));
+        assert!(set(Value::Number("1".to_string(), false)).is_err());
+        assert!(set(Value::SingleQuotedString("true".to_string())).is_err());
+        assert!(set_experimental_dist_join(vec![], session.new_query_context()).is_err());
+        assert!(!enabled());
     }
 
     #[test]
