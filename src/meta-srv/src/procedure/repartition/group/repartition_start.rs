@@ -19,7 +19,7 @@ use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::{debug, info};
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ensure};
 
 use crate::error::{self, Result};
 use crate::procedure::repartition::group::repartition_end::RepartitionEnd;
@@ -30,6 +30,7 @@ use crate::procedure::repartition::group::{
     Context, GroupId, GroupPrepareResult, State, region_routes,
 };
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
+use crate::procedure::repartition::utils::is_group_committed;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RepartitionStart;
@@ -53,43 +54,6 @@ fn ensure_source_region_route_expr_match(
 }
 
 impl RepartitionStart {
-    /// Returns whether the group already exited staging: every target carries its new expression
-    /// outside staging, and some source changed its expression. A target allocated for the group
-    /// carries its new expression from allocation on, so the targets alone don't tell.
-    pub(crate) fn is_finished(
-        region_routes: &[RegionRoute],
-        sources: &[SourceRegionDescriptor],
-        targets: &[TargetRegionDescriptor],
-    ) -> Result<bool> {
-        let region_routes_map = region_routes
-            .iter()
-            .map(|r| (r.region.id, r))
-            .collect::<HashMap<_, _>>();
-        let mut source_changed = false;
-        for source in sources {
-            if let Some(route) = region_routes_map.get(&source.region_id()) {
-                source_changed |=
-                    route.region.partition_expr() != source.route_expr_for_rollback()?;
-            }
-        }
-        if !source_changed {
-            return Ok(false);
-        }
-        for target in targets {
-            let Some(route) = region_routes_map.get(&target.region_id) else {
-                return Ok(false);
-            };
-            let expr = target
-                .partition_expr
-                .as_json_str()
-                .context(error::SerializePartitionExprSnafu)?;
-            if route.is_leader_staging() || route.region.partition_expr() != expr {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Ensures that both source and target regions are present in the region routes.
     ///
     /// Both source and target regions must be present in the region routes (target regions should be allocated before repartitioning).
@@ -197,14 +161,13 @@ impl State for RepartitionStart {
         let group_id = ctx.persistent_ctx.group_id;
         let table_route_value = ctx.get_table_route_value().await?.into_inner();
         let region_routes = region_routes(table_id, &table_route_value)?;
-        // ExitStaging records everything before its route update, so a group that got this far
-        // has nothing left to do; checking the old expressions below would fail it and make the
-        // parent roll back a finished group.
-        if Self::is_finished(
+        // ExitStaging records everything before its route update, so a committed group has
+        // nothing left to do; checking the old expressions below would fail it and make the
+        // parent roll it back after its retired sources are gone.
+        if is_group_committed(
             region_routes,
-            &ctx.persistent_ctx.sources,
-            &ctx.persistent_ctx.targets,
-        )? {
+            &ctx.persistent_ctx.pending_deallocate_region_ids,
+        ) {
             info!(
                 "Repartition group {} already finished before it was dispatched again, table_id: {}",
                 group_id, table_id
@@ -278,6 +241,7 @@ mod tests {
     use crate::procedure::repartition::test_util::{
         TestingEnv, new_persistent_context, range_expr, test_region_route,
     };
+    use crate::procedure::repartition::utils::is_group_committed;
 
     #[test]
     fn test_ensure_route_present_missing_source_region() {
@@ -479,19 +443,22 @@ mod tests {
             region_id: RegionId::new(table_id, 3),
             partition_expr: range_expr("x", 0, 100),
         }];
-        let mut merged = test_region_route(RegionId::new(table_id, 3), &json(0, 100));
-        merged.set_leader_staging();
+        // A migration ended staging on the merged route after ApplyStaging; the group has not
+        // committed while the retiring source is still routed.
+        let merged = test_region_route(RegionId::new(table_id, 3), &json(0, 100));
         let mut retiring = test_region_route(RegionId::new(table_id, 4), &json(50, 100));
         retiring.set_leader_staging();
-        let mut routes = vec![merged, retiring];
-        // Published but still staging: not finished.
-        assert!(!RepartitionStart::is_finished(&routes, &sources, &targets).unwrap());
+        let retiring_region_ids = [RegionId::new(table_id, 4)];
+        assert!(!is_group_committed(
+            &[merged.clone(), retiring],
+            &retiring_region_ids
+        ));
 
-        // ExitStaging ended staging and removed the retiring source.
-        routes.pop();
-        routes[0].clear_leader_staging();
-        env.create_physical_table_metadata(table_id, routes).await;
-        let mut ctx = env.create_context(new_persistent_context(table_id, sources, targets));
+        env.create_physical_table_metadata(table_id, vec![merged])
+            .await;
+        let mut persistent_ctx = new_persistent_context(table_id, sources, targets);
+        persistent_ctx.pending_deallocate_region_ids = retiring_region_ids.to_vec();
+        let mut ctx = env.create_context(persistent_ctx);
 
         let (state, _) = RepartitionStart
             .next(&mut ctx, &TestingEnv::procedure_context())

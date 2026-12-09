@@ -105,16 +105,16 @@ impl PartitionMetadataUpdate {
     }
 
     /// Returns the partition key indices rollback restores, or `None` if the table already has
-    /// them. When some group committed, its routes keep their new expressions while the rolled
+    /// them. When some group is kept, its routes keep their new expressions while the rolled
     /// back ones get their old expressions back, so the table keeps the columns of both.
     pub fn rollback_partition_key_indices(
         &self,
         table_id: TableId,
         current_partition_key_indices: &[usize],
-        some_group_committed: bool,
+        some_group_kept: bool,
     ) -> Result<Option<Vec<usize>>> {
         self.validate_target_partition_key_indices()?;
-        let restored = if some_group_committed {
+        let restored = if some_group_kept {
             let mut indices = self.target_partition_key_indices.clone();
             for index in &self.original_partition_key_indices {
                 if !indices.contains(index) {

@@ -64,14 +64,13 @@ use crate::event::repartition::{REPARTITION_EVENT_TYPE, RepartitionEvent};
 use crate::procedure::repartition::collect::ProcedureMeta;
 use crate::procedure::repartition::deallocate_region::DeallocateRegion;
 use crate::procedure::repartition::gc_requirement::RepartitionGcRequirementManagerRef;
-use crate::procedure::repartition::group::repartition_start::RepartitionStart as GroupStart;
 use crate::procedure::repartition::group::{
     Context as RepartitionGroupContext, RepartitionGroupProcedure, region_routes,
 };
 use crate::procedure::repartition::plan::RepartitionPlanEntry;
 use crate::procedure::repartition::repartition_start::{RepartitionFrom, RepartitionStart};
 use crate::procedure::repartition::update_partition_metadata::PartitionMetadataUpdate;
-use crate::procedure::repartition::utils::rollback_group_metadata_routes;
+use crate::procedure::repartition::utils::{is_group_committed, rollback_group_metadata_routes};
 use crate::service::mailbox::MailboxRef;
 
 #[cfg(test)]
@@ -541,17 +540,20 @@ impl RepartitionProcedure {
             || self.state.as_any().is::<collect::Collect>()
     }
 
-    /// Returns the plans whose group exited staging. That route update is the group's commit
-    /// point: rollback keeps their routes and allocated regions, whatever state the procedure
-    /// recorded for the group, since their retired sources may already be dropped.
-    fn committed_plan_indices(&self, region_routes: &[RegionRoute]) -> Result<HashSet<usize>> {
-        let mut committed = HashSet::new();
-        for (index, plan) in self.context.persistent_ctx.plans.iter().enumerate() {
-            if GroupStart::is_finished(region_routes, &plan.source_regions, &plan.target_regions)? {
-                committed.insert(index);
-            }
-        }
-        Ok(committed)
+    /// Returns the plans whose group committed according to `region_routes`. Rollback leaves
+    /// them alone, whatever state the procedure recorded for the group: their retired sources
+    /// may already be dropped.
+    fn committed_plan_indices(&self, region_routes: &[RegionRoute]) -> HashSet<usize> {
+        self.context
+            .persistent_ctx
+            .plans
+            .iter()
+            .enumerate()
+            .filter(|(_, plan)| {
+                is_group_committed(region_routes, &plan.pending_deallocate_region_ids)
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Returns the plans rollback restores and whose allocated regions it removes:
@@ -577,26 +579,14 @@ impl RepartitionProcedure {
             .collect()
     }
 
-    fn rollback_allocated_region_ids(
-        &self,
-        committed: &HashSet<usize>,
-    ) -> HashSet<store_api::storage::RegionId> {
-        let plans = &self.context.persistent_ctx.plans;
-        self.rollback_plan_indices(committed)
-            .into_iter()
-            .flat_map(|plan_index| plans[plan_index].allocated_region_ids.iter().copied())
-            .collect()
-    }
-
     /// Restores group-level staging metadata for the plans rollback selects.
     ///
     /// The helper mutates `region_routes` in memory.
     async fn rollback_group_metadata_for_selected_plans(
         &mut self,
         region_routes: &mut [RegionRoute],
-        committed: &HashSet<usize>,
+        rollback_plan_indices: &HashSet<usize>,
     ) -> Result<()> {
-        let rollback_plan_indices = self.rollback_plan_indices(committed);
         if rollback_plan_indices.is_empty() {
             return Ok(());
         }
@@ -605,7 +595,7 @@ impl RepartitionProcedure {
             .iter_mut()
             .map(|route| (route.region.id, route))
             .collect::<HashMap<_, _>>();
-        for plan_index in rollback_plan_indices {
+        for &plan_index in rollback_plan_indices {
             let plan = &self.context.persistent_ctx.plans[plan_index];
             rollback_group_metadata_routes(
                 plan.group_id,
@@ -620,7 +610,7 @@ impl RepartitionProcedure {
         Ok(())
     }
 
-    async fn rollback_partition_metadata(&mut self, some_group_committed: bool) -> Result<()> {
+    async fn rollback_partition_metadata(&mut self, some_group_kept: bool) -> Result<()> {
         let Some(update) = self
             .context
             .persistent_ctx
@@ -634,7 +624,7 @@ impl RepartitionProcedure {
         let Some(new_partition_key_indices) = update.rollback_partition_key_indices(
             self.context.persistent_ctx.table_id,
             current_partition_key_indices,
-            some_group_committed,
+            some_group_kept,
         )?
         else {
             return Ok(());
@@ -666,13 +656,21 @@ impl RepartitionProcedure {
 
         let table_route_value = self.context.get_table_route_value().await?;
         let original_region_routes = region_routes(table_id, table_route_value.get_inner_ref())?;
-        let committed = self.committed_plan_indices(original_region_routes)?;
-        let allocated_region_ids = self.rollback_allocated_region_ids(&committed);
-        self.rollback_partition_metadata(!committed.is_empty())
-            .await?;
+        let committed = self.committed_plan_indices(original_region_routes);
+        let rollback_plan_indices = self.rollback_plan_indices(&committed);
+        let plans = &self.context.persistent_ctx.plans;
+        let some_group_kept = rollback_plan_indices.len() < plans.len();
+        let allocated_region_ids = rollback_plan_indices
+            .iter()
+            .flat_map(|&plan_index| plans[plan_index].allocated_region_ids.iter().copied())
+            .collect();
+        self.rollback_partition_metadata(some_group_kept).await?;
         let mut current_region_routes = original_region_routes.clone();
-        self.rollback_group_metadata_for_selected_plans(&mut current_region_routes, &committed)
-            .await?;
+        self.rollback_group_metadata_for_selected_plans(
+            &mut current_region_routes,
+            &rollback_plan_indices,
+        )
+        .await?;
         let allocated_region_routes = DeallocateRegion::filter_deallocatable_region_routes(
             table_id,
             &current_region_routes,
@@ -1501,71 +1499,77 @@ mod tests {
         assert_eq!(region_routes[1].region.id, RegionId::new(table_id, 2));
     }
 
-    fn split_plan(
-        table_id: TableId,
-        source: u32,
-        allocated: u32,
-        start: i64,
-        original_region_routes: &[RegionRoute],
-    ) -> RepartitionPlanEntry {
-        let mid = start + 50;
-        let end = start + 100;
-        let source_id = RegionId::new(table_id, source);
-        let allocated_id = RegionId::new(table_id, allocated);
-        RepartitionPlanEntry {
-            group_id: Uuid::new_v4(),
-            source_regions: vec![SourceRegionDescriptor::partitioned(
-                source_id,
-                range_expr("x", start, end),
-            )],
-            target_regions: vec![
-                TargetRegionDescriptor {
-                    region_id: source_id,
-                    partition_expr: range_expr("x", start, mid),
-                },
-                TargetRegionDescriptor {
-                    region_id: allocated_id,
-                    partition_expr: range_expr("x", mid, end),
-                },
-            ],
-            allocated_region_ids: vec![allocated_id],
-            pending_deallocate_region_ids: vec![],
-            transition_map: vec![vec![0, 1]],
-            original_target_routes: vec![
-                region_route_by_id(original_region_routes, source_id).clone(),
-                region_route_by_id(original_region_routes, allocated_id).clone(),
-            ],
-        }
-    }
-
-    /// Rolls back a repartition whose first group committed and whose second one is staging,
-    /// with both groups recorded as failed when `state` is Collect.
+    /// Rolls back a repartition with two groups: a merge of regions 1 and 2 into 1 that
+    /// committed, and a split of region 3 into 3 and 4 that a migration took out of staging
+    /// after ApplyStaging. Both are recorded as failed when `state` is Collect.
     async fn assert_rollback_keeps_the_committed_group(state: Box<dyn State>) {
         let env = TestingEnv::new();
         let table_id = 1024;
         let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
+        let route = |region_number, expr: &str| {
+            test_region_route(RegionId::new(table_id, region_number), expr)
+        };
+        let json = |start, end| range_expr("x", start, end).as_json_str().unwrap();
         let original_region_routes = vec![
-            test_region_route(
-                RegionId::new(table_id, 1),
-                &range_expr("x", 0, 100).as_json_str().unwrap(),
-            ),
-            test_region_route(RegionId::new(table_id, 2), ""),
-            test_region_route(
-                RegionId::new(table_id, 3),
-                &range_expr("x", 100, 200).as_json_str().unwrap(),
-            ),
-            test_region_route(RegionId::new(table_id, 4), ""),
+            route(1, &json(0, 50)),
+            route(2, &json(50, 100)),
+            route(3, &json(100, 200)),
+            route(4, ""),
         ];
-        let committed = split_plan(table_id, 1, 2, 0, &original_region_routes);
-        let staging = split_plan(table_id, 3, 4, 100, &original_region_routes);
-        let committed_region_routes = exit_group_staging(
-            &committed,
-            &apply_group_staging(&committed, &original_region_routes),
+        let merge = RepartitionPlanEntry {
+            group_id: Uuid::new_v4(),
+            source_regions: vec![
+                SourceRegionDescriptor::partitioned(
+                    RegionId::new(table_id, 1),
+                    range_expr("x", 0, 50),
+                ),
+                SourceRegionDescriptor::partitioned(
+                    RegionId::new(table_id, 2),
+                    range_expr("x", 50, 100),
+                ),
+            ],
+            target_regions: vec![TargetRegionDescriptor {
+                region_id: RegionId::new(table_id, 1),
+                partition_expr: range_expr("x", 0, 100),
+            }],
+            allocated_region_ids: vec![],
+            pending_deallocate_region_ids: vec![RegionId::new(table_id, 2)],
+            transition_map: vec![vec![0], vec![0]],
+            original_target_routes: vec![original_region_routes[0].clone()],
+        };
+        let split = RepartitionPlanEntry {
+            group_id: Uuid::new_v4(),
+            source_regions: vec![SourceRegionDescriptor::partitioned(
+                RegionId::new(table_id, 3),
+                range_expr("x", 100, 200),
+            )],
+            target_regions: vec![
+                TargetRegionDescriptor {
+                    region_id: RegionId::new(table_id, 3),
+                    partition_expr: range_expr("x", 100, 150),
+                },
+                TargetRegionDescriptor {
+                    region_id: RegionId::new(table_id, 4),
+                    partition_expr: range_expr("x", 150, 200),
+                },
+            ],
+            allocated_region_ids: vec![RegionId::new(table_id, 4)],
+            pending_deallocate_region_ids: vec![],
+            transition_map: vec![vec![0, 1]],
+            original_target_routes: original_region_routes[2..].to_vec(),
+        };
+        let merged_region_routes = exit_group_staging(
+            &merge,
+            &apply_group_staging(&merge, &original_region_routes),
         );
+        let mut current_region_routes = apply_group_staging(&split, &merged_region_routes);
+        current_region_routes
+            .iter_mut()
+            .for_each(|route| route.clear_leader_staging());
         env.create_physical_table_metadata_with_wal_options(
             table_id,
-            apply_group_staging(&staging, &committed_region_routes),
+            current_region_routes,
             test_region_wal_options(&[1, 2, 3, 4]),
         )
         .await;
@@ -1576,7 +1580,7 @@ mod tests {
             None,
         );
         if state.as_any().is::<Collect>() {
-            persistent_ctx.failed_procedures = [&committed, &staging]
+            persistent_ctx.failed_procedures = [&merge, &split]
                 .iter()
                 .enumerate()
                 .map(|(plan_index, plan)| ProcedureMeta {
@@ -1586,7 +1590,7 @@ mod tests {
                 })
                 .collect();
         }
-        persistent_ctx.plans = vec![committed, staging];
+        persistent_ctx.plans = vec![merge, split];
         persistent_ctx.partition_metadata_update =
             Some(PartitionMetadataUpdate::from_partitioned(vec![1], vec![0]));
         let context = Context::new(
@@ -1609,7 +1613,7 @@ mod tests {
             .await
             .unwrap();
 
-        let expected: Vec<_> = committed_region_routes
+        let expected: Vec<_> = merged_region_routes
             .into_iter()
             .filter(|route| route.region.id != RegionId::new(table_id, 4))
             .collect();

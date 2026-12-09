@@ -188,6 +188,20 @@ pub fn merge_and_validate_region_wal_options(
     Ok(new_region_wal_options)
 }
 
+/// Returns whether a repartition group committed, which only a merge leaves evidence of: its
+/// ExitStaging removes the routes of the retiring sources, and nothing else removes them
+/// while the parent runs. Expressions and staging flags can't tell: after a restart releases
+/// the group's locks, a migration can end staging on a route that ApplyStaging updated.
+pub(crate) fn is_group_committed(
+    region_routes: &[RegionRoute],
+    retiring_region_ids: &[RegionId],
+) -> bool {
+    !retiring_region_ids.is_empty()
+        && retiring_region_ids
+            .iter()
+            .all(|region_id| !region_routes.iter().any(|r| r.region.id == *region_id))
+}
+
 /// Restores group staging metadata in-place for parent repartition rollback.
 ///
 /// This helper lives in repartition utilities instead of the group subprocedure
