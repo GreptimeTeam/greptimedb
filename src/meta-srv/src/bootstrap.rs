@@ -145,41 +145,23 @@ impl MetasrvInstance {
         self.signal_sender = Some(tx);
 
         // Start gRPC server with admin services for backward compatibility
-        let grpc_start = async {
-            let mut router = router(self.metasrv.clone());
-            if let Some(configurator) = self
-                .metasrv
-                .plugins()
-                .get::<GrpcRouterConfiguratorRef<()>>()
-            {
-                router = configurator
-                    .configure_grpc_router(router, ())
-                    .await
-                    .context(OtherSnafu)?;
-            }
-
-            let (serve_state_tx, serve_state_rx) = oneshot::channel();
-
-            let socket_addr = bootstrap_metasrv_with_router(
-                &self.opts.grpc.bind_addr,
-                router,
-                serve_state_tx,
-                rx,
-            )
-            .await?;
-
-            Ok((socket_addr, serve_state_rx))
+        let mut router = router(self.metasrv.clone());
+        if let Some(configurator) = self
+            .metasrv
+            .plugins()
+            .get::<GrpcRouterConfiguratorRef<()>>()
+        {
+            router = configurator
+                .configure_grpc_router(router, ())
+                .await
+                .context(OtherSnafu)?;
         }
-        .await;
 
-        let (socket_addr, serve_state_rx) = match grpc_start {
-            Ok(started) => started,
-            Err(err) => {
-                self.metasrv.stop_leadership_change_notifier().await;
-                return Err(err);
-            }
-        };
+        let (serve_state_tx, serve_state_rx) = oneshot::channel();
 
+        let socket_addr =
+            bootstrap_metasrv_with_router(&self.opts.grpc.bind_addr, router, serve_state_tx, rx)
+                .await?;
         self.bind_addr = Some(socket_addr);
 
         *self.serve_state.lock().await = Some(serve_state_rx);
@@ -192,14 +174,11 @@ impl MetasrvInstance {
         {
             common_telemetry::error!(err; "Metasrv start failed")
         }
-        if let Some(signal) = &self.signal_sender
-            && let Err(err) = signal
+        if let Some(signal) = &self.signal_sender {
+            signal
                 .send(())
                 .await
-                .context(error::SendShutdownSignalSnafu)
-        {
-            self.metasrv.stop_leadership_change_notifier().await;
-            return Err(err);
+                .context(error::SendShutdownSignalSnafu)?;
         }
         self.metasrv.shutdown().await?;
 
@@ -610,150 +589,5 @@ mod tests {
         assert_eq!(StatusCode::NO_CONTENT, response.status());
         instance.shutdown().await?;
         Ok(())
-    }
-
-    async fn build_no_election_instance_with_listener(
-        grpc_bind_addr: String,
-    ) -> (
-        MetasrvInstance,
-        Arc<crate::test_util::RecordingLeadershipListener>,
-        crate::gc::GcTickerRef,
-    ) {
-        use common_meta::leadership_notifier::{
-            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeNotifierCustomizerRef,
-        };
-
-        let mut opts = MetasrvOptions {
-            enable_telemetry: false,
-            ..Default::default()
-        };
-        opts.grpc.bind_addr = grpc_bind_addr;
-        opts.http.addr = "127.0.0.1:0".to_string();
-        opts.gc.enable = true;
-
-        let listener = Arc::new(crate::test_util::RecordingLeadershipListener::default());
-        let customizer: LeadershipChangeNotifierCustomizerRef =
-            Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
-        customizer.add_listener(listener.clone());
-        let plugins = Plugins::new();
-        plugins.insert(customizer);
-
-        let metasrv = MetasrvBuilder::new()
-            .options(opts)
-            .plugins(plugins)
-            .build()
-            .await
-            .unwrap();
-        let gc_ticker = metasrv.gc_ticker().unwrap();
-        let instance = MetasrvInstance::new(metasrv).await.unwrap();
-        (instance, listener, gc_ticker)
-    }
-
-    #[tokio::test]
-    async fn test_metasrv_instance_stops_listeners_when_grpc_bind_fails() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let occupied_addr = occupied.local_addr().unwrap();
-
-        let (mut instance, listener, gc_ticker) =
-            build_no_election_instance_with_listener(occupied_addr.to_string()).await;
-
-        let err = instance.start().await.unwrap_err();
-        assert!(matches!(err, error::Error::TcpBind { .. }));
-        assert!(instance.get_inner().started().load(Ordering::Acquire));
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 1);
-        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-
-        let shutdown_err = instance.shutdown().await.unwrap_err();
-        assert!(matches!(
-            shutdown_err,
-            error::Error::SendShutdownSignal { .. }
-        ));
-        assert!(instance.get_inner().started().load(Ordering::Acquire));
-        assert_eq!(listener.stops(), 1);
-
-        instance.get_inner().shutdown().await.unwrap();
-        instance.http_server().unwrap().shutdown().await.unwrap();
-        assert!(!instance.get_inner().started().load(Ordering::Acquire));
-        assert_eq!(listener.stops(), 1);
-        drop(occupied);
-    }
-
-    #[tokio::test]
-    async fn test_metasrv_instance_stops_listeners_when_grpc_configurator_fails() {
-        struct FailingGrpcRouterConfigurator;
-
-        #[async_trait::async_trait]
-        impl servers::configurator::GrpcRouterConfigurator<()> for FailingGrpcRouterConfigurator {
-            async fn configure_grpc_router(
-                &self,
-                _route: Router,
-                _ctx: (),
-            ) -> std::result::Result<Router, common_error::ext::BoxedError> {
-                Err(common_error::ext::BoxedError::new(
-                    error::UnexpectedSnafu {
-                        violated: "injected grpc router configurator failure",
-                    }
-                    .build(),
-                ))
-            }
-        }
-
-        let (mut instance, listener, gc_ticker) =
-            build_no_election_instance_with_listener("127.0.0.1:0".to_string()).await;
-        instance
-            .plugins()
-            .insert::<GrpcRouterConfiguratorRef<()>>(Arc::new(FailingGrpcRouterConfigurator));
-
-        let err = instance.start().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                error::Error::Other { ref source, .. }
-                    if source
-                        .to_string()
-                        .contains("injected grpc router configurator failure")
-            ),
-            "unexpected error: {err:?}"
-        );
-        assert!(instance.get_inner().started().load(Ordering::Acquire));
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 1);
-        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-
-        instance.get_inner().shutdown().await.unwrap();
-        instance.http_server().unwrap().shutdown().await.unwrap();
-        assert_eq!(listener.stops(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_metasrv_instance_shutdown_stops_listeners_when_grpc_signal_channel_closed() {
-        let (mut instance, listener, gc_ticker) =
-            build_no_election_instance_with_listener("127.0.0.1:0".to_string()).await;
-
-        instance.start().await.unwrap();
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 0);
-        assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
-
-        let signal_sender = instance
-            .signal_sender
-            .as_ref()
-            .expect("start should install gRPC shutdown signal sender");
-        signal_sender.send(()).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), signal_sender.closed())
-            .await
-            .expect("gRPC shutdown receiver should close after receiving signal");
-
-        let err = instance.shutdown().await.unwrap_err();
-        assert!(matches!(err, error::Error::SendShutdownSignal { .. }));
-        assert!(instance.get_inner().started().load(Ordering::Acquire));
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 1);
-        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-
-        instance.get_inner().shutdown().await.unwrap();
-        instance.http_server().unwrap().shutdown().await.unwrap();
-        assert_eq!(listener.stops(), 1);
     }
 }

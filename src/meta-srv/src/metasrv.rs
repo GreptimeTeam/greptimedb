@@ -822,7 +822,10 @@ impl Metasrv {
             return Ok(());
         }
 
-        self.stop_leadership_change_notifier().await;
+        let leadership_change_notifier = self.leadership_change_notifier.lock().unwrap().take();
+        if let Some(leadership_change_notifier) = leadership_change_notifier {
+            leadership_change_notifier.notify_on_leader_stop().await;
+        }
 
         self.node_expiry_listener.stop();
         self.procedure_manager
@@ -833,13 +836,6 @@ impl Metasrv {
         info!("Metasrv stopped");
 
         Ok(())
-    }
-
-    pub(crate) async fn stop_leadership_change_notifier(&self) {
-        let leadership_change_notifier = self.leadership_change_notifier.lock().unwrap().take();
-        if let Some(leadership_change_notifier) = leadership_change_notifier {
-            leadership_change_notifier.notify_on_leader_stop().await;
-        }
     }
 
     pub fn start_time_ms(&self) -> u64 {
@@ -1094,12 +1090,38 @@ mod tests {
 
     #[tokio::test]
     async fn test_metasrv_starts_and_stops_leadership_listeners_without_election() {
-        use common_meta::leadership_notifier::DefaultLeadershipChangeNotifierCustomizer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_meta::leadership_notifier::{
+            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeListener,
+        };
 
         use crate::metasrv::builder::MetasrvBuilder;
         use crate::procedure::wal_prune::manager::WalPruneTicker;
         use crate::region::flush_trigger::RegionFlushTicker;
-        use crate::test_util::RecordingLeadershipListener;
+
+        #[derive(Default)]
+        struct RecordingListener {
+            starts: AtomicUsize,
+            stops: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LeadershipChangeListener for RecordingListener {
+            fn name(&self) -> &str {
+                "RecordingListener"
+            }
+
+            async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
 
         let mut options = MetasrvOptions {
             enable_region_failover: true,
@@ -1130,30 +1152,27 @@ mod tests {
         let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
         let gc_ticker = metasrv.gc_ticker.clone().unwrap();
 
-        let listener = Arc::new(RecordingLeadershipListener::default());
+        let listener = Arc::new(RecordingListener::default());
         let customizer: LeadershipChangeNotifierCustomizerRef =
             Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
         customizer.add_listener(listener.clone());
-        metasrv.plugins().insert(customizer.clone());
+        metasrv.plugins().insert(customizer);
 
         assert!(!region_supervisor_ticker.has_tick_handle());
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-        assert_eq!(listener.starts(), 0);
-        assert_eq!(listener.stops(), 0);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
 
         metasrv.try_start().await.unwrap();
-
-        let late_listener = Arc::new(RecordingLeadershipListener::default());
-        customizer.add_listener(late_listener.clone());
 
         assert!(region_supervisor_ticker.has_tick_handle());
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_some());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_some());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 0);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
 
         metasrv.shutdown().await.unwrap();
 
@@ -1161,15 +1180,7 @@ mod tests {
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 1);
-        assert_eq!(late_listener.starts(), 0);
-        assert_eq!(late_listener.stops(), 0);
-
-        metasrv.shutdown().await.unwrap();
-
-        assert_eq!(listener.starts(), 1);
-        assert_eq!(listener.stops(), 1);
-        assert_eq!(late_listener.stops(), 0);
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
     }
 }
