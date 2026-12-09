@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, is_builtin_count_or_state};
+use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, classify_builtin_stat_aggr};
 use common_function::function_registry::FUNCTION_REGISTRY;
 use datafusion::catalog::Session;
 use datafusion::datasource::TableProvider;
@@ -95,9 +95,7 @@ fn count_context() -> SessionContext {
         .unwrap();
     rules.insert(
         index + 1,
-        Arc::new(PartialStatAggrRule::with_count_state(
-            is_builtin_count_or_state,
-        )),
+        Arc::new(PartialStatAggrRule::new(classify_builtin_stat_aggr)),
     );
     let state = datafusion::execution::session_state::SessionStateBuilder::new()
         .with_default_features()
@@ -1197,7 +1195,7 @@ async fn test_metadata_aggr_replacement_with_stale_bounds_falls_back(
             let split = scanner
                 .take_statistics_split()
                 .expect("disjoint SST bounds");
-            assert_eq!(split.exact_rows, rows_per_file);
+            assert_eq!(split.exact_rows(), Some(rows_per_file));
         }
     }
 
@@ -1442,7 +1440,7 @@ async fn test_metadata_aggr_discards_split_after_range_subset() {
     let split = reordered
         .take_statistics_split()
         .expect("the full range set is preserved");
-    assert_eq!(split.exact_rows, 3);
+    assert_eq!(split.exact_rows(), Some(3));
     assert_eq!(scanned_rows(split.residual, request.clone()).await, 1);
 
     let mut scanner = engine
@@ -1807,7 +1805,7 @@ async fn split_rows(
         .unwrap();
     let split = scanner.take_statistics_split()?;
     Some((
-        split.exact_rows,
+        split.exact_rows()?,
         scanned_rows(split.residual, request).await,
     ))
 }
@@ -1944,7 +1942,7 @@ async fn test_metadata_aggr_fourteen_day_workload(
     scanner.set_logical_region(true);
     scanner.set_query_load_region_id(RegionId::new(2, 7));
     let split = scanner.take_statistics_split().unwrap();
-    assert_eq!(Some(split.exact_rows), splits.whole.map(|(exact, _)| exact));
+    assert_eq!(split.exact_rows(), splits.whole.map(|(exact, _)| exact));
     assert!(split.residual.properties().is_logical_region());
     assert_eq!(
         split.residual.properties().query_load_region_id(),
@@ -2116,7 +2114,7 @@ async fn test_metadata_aggr_split_bounds_memtables_by_container(
 
     let actual = match prepared {
         Some(prepared) => Some((
-            prepared.exact_rows,
+            prepared.exact_rows().unwrap(),
             scanned_rows(prepared.residual, request.clone()).await,
         )),
         None => None,

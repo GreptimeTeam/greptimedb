@@ -822,7 +822,7 @@ mod test {
             .unwrap();
         assert_eq!(scanner.properties().exact_num_rows(), None);
         let split = scanner.take_statistics_split().unwrap();
-        assert_eq!(split.exact_rows, 10);
+        assert_eq!(split.exact_rows(), Some(10));
         let data_region_id = utils::to_data_region_id(env.default_physical_region_id());
         assert!(split.residual.properties().is_logical_region());
         assert_eq!(
