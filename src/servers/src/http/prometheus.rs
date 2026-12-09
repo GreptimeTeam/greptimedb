@@ -4686,6 +4686,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_record_batches_to_series_omits_null_tags() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("job", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("az", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(StringVector::from(vec![Some("late"), None])) as _,
+                Arc::new(StringVector::from(vec![None::<&str>, None])) as _,
+            ],
+        )
+        .unwrap();
+        let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
+        let tag_columns = HashSet::from(["job".to_string(), "az".to_string()]);
+        let mut series = Vec::new();
+
+        record_batches_to_series(batches, &mut series, "series_api", &tag_columns).unwrap();
+
+        assert_eq!(
+            series,
+            vec![
+                HashMap::from([
+                    (Column::from("__name__"), "series_api".to_string()),
+                    (Column::from("job"), "late".to_string()),
+                ]),
+                HashMap::from([(Column::from("__name__"), "series_api".to_string())]),
+            ]
+        );
+    }
+
     fn prometheus_metric_table_info(table_id: u32, name: &str) -> TableInfo {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
