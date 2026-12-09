@@ -5042,11 +5042,13 @@ enable = true
 enable = true
 trace_ingest_chunk_size = 512
 experimental_enable_resource_info = true
+store_exemplars = false
 
 [prom_store]
 enable = true
 with_metric_engine = true
 prom_validation_mode = "strict"
+store_exemplars = false
 pending_rows_flush_interval = "0s"
 max_batch_rows = 100000
 max_concurrent_flushes = 256
@@ -14023,11 +14025,22 @@ pub async fn test_otlp_metrics_new(store_type: StorageType) {
 
 #[tokio::test]
 async fn test_otlp_cumulative_histogram_with_exemplars() {
-    let (app, mut guard) =
-        setup_test_http_app_with_frontend(StorageType::File, "cumulative_histogram_exemplars")
-            .await;
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "cumulative_histogram_exemplars",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_otlp_store_exemplars(true)
+    .build()
+    .await;
+    let http_server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(instance.fe_instance().clone())
+        .with_otlp_handler(instance.fe_instance().clone(), true)
+        .with_prometheus_handler(instance.fe_instance().clone())
+        .build();
+    let app = http_server.build(http_server.make_app()).unwrap();
     let client = TestClient::new(app).await;
     test_otlp_cumulative_histogram_validation(&client, true).await;
+    let mut guard = instance.guard;
     guard.remove_all().await;
 }
 
@@ -19854,7 +19867,14 @@ async fn check_http_skip_wal(name: &str, cases: &[HttpWalCase], distributed: boo
         .with_log_ingest_handler(fe.clone(), None, None)
         .with_otlp_handler(fe.clone(), true)
         // The pending batcher uses BulkInsert, deliberately outside this PR.
-        .with_prom_handler(fe.clone(), Some(fe), true, PromValidationMode::Strict, None)
+        .with_prom_handler(
+            fe.clone(),
+            Some(fe),
+            true,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
         .build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
     for case in cases {
