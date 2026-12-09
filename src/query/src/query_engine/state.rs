@@ -1695,8 +1695,8 @@ mod tests {
             )
             .unwrap(),
         );
-        // Run both physical optimizer rules twice to verify no empty residual
-        // scan exists for `AggregateStatistics` to mis-fold on a second pass.
+        // Run both physical optimizer rules twice to verify that the first
+        // pass removes the residual scan before `AggregateStatistics` runs again.
         for _ in 0..2 {
             for rule in &rules {
                 plan = rule.optimize(plan, session.config().options()).unwrap();
