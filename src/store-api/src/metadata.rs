@@ -1023,8 +1023,8 @@ impl RegionMetadataBuilder {
                     current_fulltext_options,
                 )?;
             }
-            UnsetIndexOption::Sketch { options, .. } => {
-                options.apply(&mut column_metadata.column_schema)?;
+            UnsetIndexOption::Sketch { kind, .. } => {
+                kind.apply(&mut column_metadata.column_schema)?;
             }
             UnsetIndexOption::Inverted { .. } => {
                 column_metadata.column_schema.set_inverted_index(false)
@@ -1464,7 +1464,7 @@ mod test {
         };
         let unset = |kind| UnsetIndexOption::Sketch {
             column_name: "a".into(),
-            options: kind,
+            kind,
         };
         builder
             .alter(AlterKind::SetIndexes {

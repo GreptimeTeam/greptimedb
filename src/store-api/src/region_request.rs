@@ -956,7 +956,7 @@ impl TryFrom<v1::UnsetSketch> for UnsetIndexOption {
         #[cfg(feature = "enterprise")]
         {
             use v1::unset_sketch::Kind;
-            let options = match Kind::try_from(sketch.kind).context(DecodeProtoSnafu)? {
+            let kind = match Kind::try_from(sketch.kind).context(DecodeProtoSnafu)? {
                 Kind::Hll => SketchIndexKind::Hll,
                 Kind::Kll => SketchIndexKind::Kll,
                 Kind::Mg => SketchIndexKind::Mg,
@@ -969,7 +969,7 @@ impl TryFrom<v1::UnsetSketch> for UnsetIndexOption {
             };
             Ok(Self::Sketch {
                 column_name: sketch.column_name,
-                options,
+                kind,
             })
         }
     }
@@ -1126,7 +1126,8 @@ pub enum UnsetIndexOption {
     },
     Sketch {
         column_name: String,
-        options: SketchIndexKind,
+        #[serde(rename = "options")]
+        kind: SketchIndexKind,
     },
 }
 

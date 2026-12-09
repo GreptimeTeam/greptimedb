@@ -762,11 +762,8 @@ impl TableMeta {
                     current_fulltext_options.clone(),
                 )?
             }
-            UnsetIndexOption::Sketch {
-                column_name,
-                options,
-            } => {
-                options.apply(column_schema).map_err(|error| {
+            UnsetIndexOption::Sketch { column_name, kind } => {
+                kind.apply(column_schema).map_err(|error| {
                     error::InvalidColumnOptionSnafu {
                         column_name,
                         msg: error.to_string(),
@@ -3317,6 +3314,95 @@ mod tests {
         assert_eq!(&[1, 0, 3], &new_meta.primary_key_indices[..]);
         assert_eq!(&[2, 4, 5], &new_meta.value_indices[..]);
         assert_eq!(&[1, 5], &new_meta.partition_key_indices[..]);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_alter_sketch_window() {
+        use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
+        use store_api::mito_engine_options::SKETCH_TIME_WINDOW;
+
+        let mut meta = semantic_test_meta();
+        let option = api::v1::Option {
+            key: SKETCH_TIME_WINDOW.into(),
+            value: "10m".into(),
+        };
+        let set = AlterKind::SetTableOptions {
+            options: vec![SetRegionOption::try_from(&option).unwrap()],
+        };
+        let updated = meta
+            .builder_with_alter_kind("metrics", &set)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            updated
+                .options
+                .extra_options
+                .get(SKETCH_TIME_WINDOW)
+                .map(String::as_str),
+            Some("600000ms")
+        );
+
+        let unset = AlterKind::UnsetTableOptions {
+            keys: vec![UnsetRegionOption::SketchWindow],
+        };
+        let reset = updated
+            .builder_with_alter_kind("metrics", &unset)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!reset.options.extra_options.contains_key(SKETCH_TIME_WINDOW));
+
+        meta.options
+            .extra_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        let err = meta.builder_with_alter_kind("logical", &set).err().unwrap();
+        assert_matches!(err, Error::PhysicalTableOption { key, .. } if key == SKETCH_TIME_WINDOW);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_alter_sketch_indexes() {
+        use store_api::region_request::{SketchIndexKind, SketchIndexOptions};
+
+        let meta = semantic_test_meta();
+        let set = AlterKind::SetIndexes {
+            options: [
+                SketchIndexOptions::Hll(12),
+                SketchIndexOptions::Kll(128),
+                SketchIndexOptions::Mg(32),
+            ]
+            .into_iter()
+            .map(|options| SetIndexOption::Sketch {
+                column_name: "host".into(),
+                options,
+            })
+            .collect(),
+        };
+        let updated = meta
+            .builder_with_alter_kind("metrics", &set)
+            .unwrap()
+            .build()
+            .unwrap();
+        let host = updated.schema.column_schema_by_name("host").unwrap();
+        assert_eq!(host.kll_options().unwrap().unwrap().capacity, 128);
+
+        let unset = AlterKind::UnsetIndexes {
+            options: vec![UnsetIndexOption::Sketch {
+                column_name: "host".into(),
+                kind: SketchIndexKind::Kll,
+            }],
+        };
+        let updated = updated
+            .builder_with_alter_kind("metrics", &unset)
+            .unwrap()
+            .build()
+            .unwrap();
+        let host = updated.schema.column_schema_by_name("host").unwrap();
+        assert!(host.kll_options().unwrap().is_none());
+        assert_eq!(host.hll_options().unwrap().unwrap().precision, 12);
+        assert_eq!(host.mg_options().unwrap().unwrap().capacity, 32);
     }
 
     #[test]
