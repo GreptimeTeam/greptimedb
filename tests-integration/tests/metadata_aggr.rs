@@ -283,6 +283,120 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
     );
 }
 
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enabled: bool) {
+    let cluster = GreptimeDbClusterBuilder::new("metadata_min_max_ts_dist")
+        .await
+        .with_datanodes(2)
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: enabled,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let frontend = cluster.fe_instance();
+    execute_sql(
+        frontend,
+        "CREATE TABLE ts_extrema (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+        ENGINE=mito WITH (append_mode = 'false', 'memtable.type' = 'bulk')",
+    )
+    .await;
+
+    async fn query_triple(frontend: &Instance, sql: &str) -> (i64, Option<i64>, Option<i64>) {
+        use datatypes::arrow::array::{Array, TimestampMillisecondArray};
+
+        let output = execute_sql(frontend, sql).await;
+        let batches = match output.data {
+            OutputData::RecordBatches(batches) => batches,
+            OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
+            OutputData::AffectedRows(rows) => panic!("unexpected affected rows: {rows}"),
+        };
+        let batch = &batches.iter().next().unwrap();
+        let cnt = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        let min_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
+        let max_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
+        let min_ts = (!min_col.is_null(0)).then(|| min_col.value(0));
+        let max_ts = (!max_col.is_null(0)).then(|| max_col.value(0));
+        (cnt, min_ts, max_ts)
+    }
+
+    // 1. Empty distributed table: `(0, NULL, NULL)`.
+    let all_sql = "SELECT count(*), min(ts), max(ts) FROM ts_extrema";
+    assert_eq!(query_triple(frontend, all_sql).await, (0, None, None));
+    let empty_plan = explain_count(frontend, all_sql).await;
+    assert_eq!(
+        empty_plan.contains("SeqScan:"),
+        !enabled,
+        "unexpected empty plan:\n{empty_plan}"
+    );
+
+    // 2. Settled SSTs across 2 regions: answered without scanning SSTs when enabled.
+    execute_sql(
+        frontend,
+        "INSERT INTO ts_extrema VALUES ('a', 500, 0), ('z', 600, 0)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ts_extrema')").await;
+    execute_sql(
+        frontend,
+        "INSERT INTO ts_extrema VALUES
+            ('a', 1000, 1), ('a', 2000, 2), ('z', 1500, 3), ('z', 2500, 4)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ts_extrema')").await;
+
+    assert_eq!(
+        query_triple(frontend, all_sql).await,
+        (6, Some(500), Some(2500))
+    );
+    let exact_plan = explain_count(frontend, all_sql).await;
+    assert_eq!(
+        exact_plan.contains("SeqScan:"),
+        !enabled,
+        "unexpected settled plan:\n{exact_plan}"
+    );
+
+    // 3. Active memtable rows + filtered range: PartialStatAggrExec on both datanodes.
+    execute_sql(
+        frontend,
+        "INSERT INTO ts_extrema VALUES ('a', 900, 5), ('z', 3500, 6)",
+    )
+    .await;
+    let filtered_sql = "SELECT count(*), min(ts), max(ts) FROM ts_extrema WHERE ts >= 800";
+    assert_eq!(
+        query_triple(frontend, filtered_sql).await,
+        (6, Some(900), Some(3500))
+    );
+    let split_plan = explain_count(frontend, filtered_sql).await;
+    assert!(split_plan.contains("__count_state"), "{split_plan}");
+    assert!(split_plan.contains("__min_state"), "{split_plan}");
+    assert!(split_plan.contains("__max_state"), "{split_plan}");
+    assert_eq!(
+        split_plan.matches("PartialStatAggrExec").count(),
+        if enabled { 2 } else { 0 },
+        "{split_plan}"
+    );
+}
+
 async fn execute_sql(frontend: &Instance, sql: &str) -> Output {
     SqlQueryHandler::do_query(frontend, sql, QueryContext::arc())
         .await
