@@ -6897,26 +6897,28 @@ mod tests {
         assert_eq!(1, notified.requests[0].table_id);
         assert_eq!(vec![-1, 3], notified.requests[0].timestamps);
         assert!(notified.requests[0].time_ranges.is_empty());
-        // The spawned notification publishes its metrics before it hands its
-        // reservation back; wait for that so no update leaks past this test.
-        let pending = inserter.mirror_pending_rows.clone();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while pending.load(Ordering::Relaxed) != 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the notification did not settle"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Let the spawned notification publish its metrics before the next phase.
+        settle_flow_budget(&inserter).await;
 
-        // A write the datanode rejected notifies nothing.
+        // The same flow watches the failing inserter, so its rejected write would have a
+        // marker to send if the acknowledgement were skipped.
         let failing = inserter_with(node_manager(true));
+        cache_test_flow(
+            &failing.table_flownode_set_cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, peer.clone())],
+            },
+        )
+        .await;
         let error = failing
             .do_request(make_request(), &table_infos, &ctx)
             .await
             .unwrap_err();
         assert_eq!(error.status_code(), StatusCode::Unexpected);
         assert_eq!(2, datanode_rx.try_recv().unwrap());
+        settle_flow_budget(&failing).await;
         assert!(flownode_rx.try_recv().is_err());
     }
 
@@ -8371,9 +8373,10 @@ mod tests {
             subscribed.row_notifications(&requests).len()
         );
 
-        // Without a subscriber there is no placeholder entry that would switch the
-        // write to the partial-result send path.
+        // Table 2 has no flow: its own writes get no placeholder entry that would switch
+        // them to the partial-result send path.
         let unsubscribed = FlowMirrorTask::new(&cache, table_infos, std::iter::once(2)).await;
-        assert!(unsubscribed.row_notifications(&requests).is_empty());
+        let plain_requests = vec![timestamp_insert(2, 1, &[10]), timestamp_insert(2, 2, &[70])];
+        assert!(unsubscribed.row_notifications(&plain_requests).is_empty());
     }
 }

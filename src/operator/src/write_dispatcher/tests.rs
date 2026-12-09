@@ -702,11 +702,12 @@ async fn test_entry_notifications_follow_the_acknowledged_entry() {
 #[tokio::test]
 async fn test_entry_notifications_require_exact_acknowledgements() {
     for max_retries in [0, 1] {
-        for rows in [0, 1, 3] {
+        for rows in [0, 1, 2, 3] {
             let server = RegionTestServer::start().await;
             *server.service.response_rows.lock().unwrap() = Some(rows);
             let dispatcher = server.create_dispatcher(max_retries).await;
-            let request = build_insert_request(&[2, 2]);
+            // Two stored rows in one region: both entries carry a marker to withhold.
+            let request = two_entry_request([2, 2], [20, 40]);
             let acknowledged = Arc::new(Mutex::new(Vec::new()));
             let notifications = split_request(request.clone())
                 .iter()
@@ -720,19 +721,29 @@ async fn test_entry_notifications_require_exact_acknowledgements() {
             let response = dispatcher
                 .execute_with_progress(writes, None, None, Some(progress.clone()))
                 .await;
-            // A short acknowledgement withholds the markers; the write itself stays
-            // whatever storage reported, with or without retries enabled.
+            // Only the exact acknowledgement of both rows releases the markers; the write
+            // itself stays whatever storage reported, with or without retries enabled.
             assert_eq!(response.unwrap().affected_rows, rows);
             assert_eq!(progress.written(), rows as u64);
-            assert!(acknowledged.lock().unwrap().is_empty());
+            if rows == 2 {
+                assert_eq!(*acknowledged.lock().unwrap(), vec![20, 40]);
+            } else {
+                assert!(acknowledged.lock().unwrap().is_empty());
+            }
 
+            // Without retries each entry travels in its own request; with retries both are
+            // merged into one, so the exact acknowledgement differs per send shape.
+            let exact = if max_retries == 0 { 1 } else { 2 };
+            let tracked_acknowledged = Arc::new(Mutex::new(Vec::new()));
             let requests = [2, 2].map(|region| TrackedWrite {
                 request: build_partitioned_request(WriteKind::Insert, region, None, &[20]),
                 owners: vec![0],
             });
             let notifications = requests
                 .iter()
-                .map(|write| PayloadNotification::reading(&write.request, acknowledged.clone()))
+                .map(|write| {
+                    PayloadNotification::reading(&write.request, tracked_acknowledged.clone())
+                })
                 .collect();
             let (writes, progress) = dispatcher
                 .prepare_tracked_with(Vec::from(requests), 1, notifications)
@@ -740,16 +751,14 @@ async fn test_entry_notifications_require_exact_acknowledgements() {
             let progress = dispatcher
                 .execute_tracked(writes, progress, None, None)
                 .await;
-            if max_retries == 0 && rows == 1 {
-                // One acknowledged row is exactly the single row of each entry, so the
-                // tracked path attributes both writes and reports both markers.
+            if rows == exact {
                 assert_eq!(progress[0].affected_rows, 2);
                 assert!(progress[0].error.is_none());
-                assert_eq!(*acknowledged.lock().unwrap(), vec![20, 20]);
+                assert_eq!(*tracked_acknowledged.lock().unwrap(), vec![20, 20]);
             } else {
                 assert_eq!(progress[0].affected_rows, 0);
                 assert!(progress[0].error.is_some());
-                assert!(acknowledged.lock().unwrap().is_empty());
+                assert!(tracked_acknowledged.lock().unwrap().is_empty());
             }
         }
     }
