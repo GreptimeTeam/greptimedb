@@ -82,8 +82,8 @@ struct ElectionSqlSet {
     // SQL to get all values with expire time with the given key prefix.
     //
     // Parameters:
-    // First `?`: key prefix (inclusive)
-    // Second `?`: prefix end key (exclusive)
+    // `$1`: key prefix (inclusive)
+    // `$2`: prefix end key (exclusive)
     //
     // Returns:
     // column 0: value,
