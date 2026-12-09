@@ -21,7 +21,7 @@ use api::v1::region::build_index_request;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_expr::{col, lit};
+use datafusion_expr::{col, ident, lit};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
@@ -829,7 +829,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
     let (_env, engine, region) = fixture().await;
     build(&engine, &region).await;
     let metadata = region.version().metadata.clone();
-    let time = col(&metadata.time_index_column().column_schema.name);
+    let time = ident(&metadata.time_index_column().column_schema.name);
     let range_start = Timestamp::new_millisecond(1000);
     let range_end = Timestamp::new_millisecond(3000);
     let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
@@ -840,7 +840,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         .iter()
         .find(|column| column.semantic_type == api::v1::SemanticType::Field)
         .unwrap();
-    let field_filter = col(&field.column_schema.name).gt(lit(0.0f64));
+    let field_filter = ident(&field.column_schema.name).gt(lit(0.0f64));
     for (scan_start, residuals, covered) in [
         (
             range_start,

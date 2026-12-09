@@ -844,9 +844,58 @@ mod test {
 
     #[tokio::test]
     async fn test_plan_time_window_lower_bound() {
-        use datafusion_expr::{col, lit};
+        use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+        use common_recordbatch::RecordBatch;
+        use datafusion_expr::{ident, lit};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{ColumnSchema, Schema};
+        use table::test_util::MemTable;
+
         let query_engine = create_test_query_engine();
         let ctx = QueryContext::arc();
+
+        // `col()` would re-parse `Tag.X` as the qualified column `tag."x"`.
+        query_engine
+            .engine_state()
+            .catalog_manager()
+            .as_any()
+            .downcast_ref::<catalog::memory::MemoryCatalogManager>()
+            .unwrap()
+            .register_table_sync(catalog::RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "quoted_ts".to_string(),
+                table_id: 4099,
+                table: {
+                    let columns: Vec<datatypes::vectors::VectorRef> = vec![
+                        Arc::new(datatypes::vectors::UInt32Vector::from_vec(vec![1, 2, 3])),
+                        Arc::new(datatypes::vectors::TimestampMillisecondVector::from_vec(
+                            vec![1, 2, 3],
+                        )),
+                    ];
+                    MemTable::table(
+                        "quoted_ts",
+                        RecordBatch::new(
+                            Arc::new(Schema::new(vec![
+                                ColumnSchema::new(
+                                    "number",
+                                    ConcreteDataType::uint32_datatype(),
+                                    false,
+                                ),
+                                ColumnSchema::new(
+                                    "Tag.X",
+                                    ConcreteDataType::timestamp_millisecond_datatype(),
+                                    false,
+                                )
+                                .with_time_index(true),
+                            ])),
+                            columns,
+                        )
+                        .unwrap(),
+                    )
+                },
+            })
+            .unwrap();
 
         let testcases = [
             // same alias is not same column
@@ -999,6 +1048,16 @@ mod test {
                 ),
                 "SELECT sum(cte.number), cte.number, date_bin('5 minutes', cte.ts) AS time_window, cte.bucket_name FROM (SELECT numbers_with_ts.number, numbers_with_ts.ts, CASE WHEN (numbers_with_ts.number < 5) THEN 'bucket_0_5' WHEN (numbers_with_ts.number >= 5) THEN 'bucket_5_inf' END AS bucket_name FROM numbers_with_ts WHERE ((ts >= CAST('1970-01-01 00:00:00' AS TIMESTAMP)) AND (ts <= CAST('1970-01-01 00:05:00' AS TIMESTAMP)))) AS cte GROUP BY cte.number, date_bin('5 minutes', cte.ts), cte.bucket_name",
             ),
+            (
+                r#"SELECT date_bin('5 minutes', "Tag.X") AS time_window FROM quoted_ts GROUP BY time_window;"#,
+                Timestamp::new(23, TimeUnit::Millisecond),
+                (
+                    "Tag.X".to_string(),
+                    Some(Timestamp::new(0, TimeUnit::Millisecond)),
+                    Some(Timestamp::new(300000, TimeUnit::Millisecond)),
+                ),
+                r#"SELECT date_bin('5 minutes', quoted_ts."Tag.X") AS time_window FROM quoted_ts WHERE (("Tag.X" >= CAST('1970-01-01 00:00:00' AS TIMESTAMP)) AND ("Tag.X" <= CAST('1970-01-01 00:05:00' AS TIMESTAMP))) GROUP BY date_bin('5 minutes', quoted_ts."Tag.X")"#,
+            ),
         ];
 
         for (sql, current, expected, expected_unparsed) in testcases {
@@ -1024,9 +1083,9 @@ mod test {
                 };
                 let lower = to_df_literal(lower);
                 let upper = to_df_literal(upper.unwrap());
-                let expr = col(&col_name)
+                let expr = ident(&col_name)
                     .gt_eq(lit(lower))
-                    .and(col(&col_name).lt_eq(lit(upper)));
+                    .and(ident(&col_name).lt_eq(lit(upper)));
                 let mut add_filter = AddFilterRewriter::new(expr);
                 let plan = plan.rewrite(&mut add_filter).unwrap().data;
                 df_plan_to_sql(&plan).unwrap()
