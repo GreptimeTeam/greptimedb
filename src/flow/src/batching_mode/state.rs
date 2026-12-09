@@ -1195,8 +1195,7 @@ mod test {
             assert_eq!(expected_filter_expr, to_sql.as_deref());
         }
 
-        // The time index name must reach the predicate verbatim: `col()` parses
-        // `Tag.X` into the qualified column `tag."x"`, which no plan can bind.
+        // `col()` would parse `Tag.X` into the qualified column `tag."x"`.
         let mut dirty = DirtyTimeWindows::default();
         dirty.add_window(Timestamp::new_second(0), Some(Timestamp::new_second(300)));
         let filter_expr = dirty

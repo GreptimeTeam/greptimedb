@@ -870,8 +870,7 @@ mod test {
         let query_engine = create_test_query_engine();
         let ctx = QueryContext::arc();
 
-        // A dotted, mixed-case time index column exercises the verbatim-name path:
-        // `col()` would re-parse `Tag.X` as `tag."x"`.
+        // `col()` would re-parse `Tag.X` as the qualified column `tag."x"`.
         query_engine
             .engine_state()
             .catalog_manager()
@@ -1065,7 +1064,6 @@ mod test {
                 ),
                 "SELECT sum(cte.number), cte.number, date_bin('5 minutes', cte.ts) AS time_window, cte.bucket_name FROM (SELECT numbers_with_ts.number, numbers_with_ts.ts, CASE WHEN (numbers_with_ts.number < 5) THEN 'bucket_0_5' WHEN (numbers_with_ts.number >= 5) THEN 'bucket_5_inf' END AS bucket_name FROM numbers_with_ts WHERE ((ts >= CAST('1970-01-01 00:00:00' AS TIMESTAMP)) AND (ts <= CAST('1970-01-01 00:05:00' AS TIMESTAMP)))) AS cte GROUP BY cte.number, date_bin('5 minutes', cte.ts), cte.bucket_name",
             ),
-            // dotted, mixed-case time index column
             (
                 r#"SELECT date_bin('5 minutes', "Tag.X") AS time_window FROM quoted_ts GROUP BY time_window;"#,
                 Timestamp::new(23, TimeUnit::Millisecond),
