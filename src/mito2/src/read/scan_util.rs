@@ -1414,11 +1414,7 @@ mod split_tests {
             .with_files(files)
             .build();
 
-        StreamContext {
-            input,
-            ranges: vec![],
-            query_start: std::time::Instant::now(),
-        }
+        StreamContext::with_ranges(input, vec![], std::time::Instant::now())
     }
 
     fn single_file_range_meta() -> RangeMeta {
@@ -1625,6 +1621,14 @@ pub fn build_flat_file_range_scan_stream(
             ..Default::default()
         };
         for range in ranges {
+            // The numbers a file carries are what its footer states; the handle only states when
+            // the holder admitted it. Only a physical read reports them, and the footer is walked
+            // once per file however many of its ranges take part in this stream.
+            if stream_ctx.input.read_row_sequence {
+                stream_ctx
+                    .input
+                    .record_footer_sequence(range.file_handle(), range.footer_max_sequence());
+            }
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
                 .flat_reader(
@@ -1931,11 +1935,11 @@ mod tests {
             .with_files(files)
             .build();
 
-        Arc::new(StreamContext {
+        Arc::new(StreamContext::with_ranges(
             input,
-            ranges: Vec::new(),
-            query_start: Instant::now(),
-        })
+            Vec::new(),
+            Instant::now(),
+        ))
     }
 
     fn new_test_file(num_rows: u64, num_series: u64) -> FileHandle {
@@ -2085,11 +2089,7 @@ mod tests {
                 .with_sequence_range(sequence)
                 .with_memtables(vec![MemRangeBuilder::new(range, stats)])
                 .build();
-            let context = Arc::new(StreamContext {
-                input,
-                ranges: vec![],
-                query_start: Instant::now(),
-            });
+            let context = Arc::new(StreamContext::with_ranges(input, vec![], Instant::now()));
             let metrics = PartitionMetrics::new(
                 metadata.region_id,
                 0,

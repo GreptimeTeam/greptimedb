@@ -13,16 +13,20 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use api::v1::{ColumnSchema, Rows};
+use common_recordbatch::adapter::ShardWatermark;
+use datafusion_expr::{col, lit};
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, SetRegionOption};
-use store_api::storage::{CursorShard, RegionId, ScanRequest};
+use store_api::storage::{CreatorCursorShards, CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, scan_error, scan_open_error, scan_row_sequences, shard,
-    shard_cursor, shard_identity, shard_scan, with_own_shard, withdraw_row_sequence_proof,
+    collect_row_sequences, create_region, legacy_scan, scan_error, scan_open_error,
+    scan_row_sequences, scan_shard_watermarks, shard, shard_cursor, shard_identity, shard_scan,
+    whole_domain_shard, with_own_shard, withdraw_row_sequence_proof,
 };
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -39,12 +43,23 @@ use crate::test_util::{CreateRequestBuilder, TestEnv};
 /// Returns the flushed file's metadata, which is what a repartition publishes in the target
 /// region: the bytes keep the numbers their writer allocated, while the handle is re-marked at the
 /// holder's barrier.
-async fn build_source_file(
+pub(crate) async fn build_source_file(
     engine: &MitoEngine,
     source: RegionId,
     num_rows: usize,
 ) -> crate::sst::file::FileMeta {
     build_source_file_at(engine, source, "1", 0, num_rows).await
+}
+
+/// [`build_source_file`] for a source that writes one row group per `row_group_rows` rows, so a
+/// test can read a file whose footer holds several row groups.
+pub(crate) async fn build_source_file_in_row_groups(
+    engine: &MitoEngine,
+    source: RegionId,
+    num_rows: usize,
+    row_group_rows: usize,
+) -> crate::sst::file::FileMeta {
+    build_source_file_with(engine, source, "1", 0, num_rows, Some(row_group_rows)).await
 }
 
 /// [`build_source_file`] with the series and the time window of the rows chosen by the caller: the
@@ -56,10 +71,24 @@ async fn build_source_file_at(
     start: usize,
     end: usize,
 ) -> crate::sst::file::FileMeta {
-    let request = CreateRequestBuilder::new()
+    build_source_file_with(engine, source, key, start, end, None).await
+}
+
+async fn build_source_file_with(
+    engine: &MitoEngine,
+    source: RegionId,
+    key: &str,
+    start: usize,
+    end: usize,
+    max_row_group_row_count: Option<usize>,
+) -> crate::sst::file::FileMeta {
+    let mut builder = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
-        .insert_option("preserve_row_sequence", "true")
-        .build();
+        .insert_option("preserve_row_sequence", "true");
+    if let Some(rows) = max_row_group_row_count {
+        builder = builder.insert_option("max_row_group_row_count", &rows.to_string());
+    }
+    let request = builder.build();
     let schema = test_util::rows_schema(&request);
     engine
         .handle_request(source, RegionRequest::Create(request))
@@ -160,7 +189,7 @@ fn only_file(engine: &MitoEngine, region: RegionId) -> crate::sst::file::FileMet
 
 /// Adopts `source_file` into `target` the way a repartition publishes it: the bytes stay
 /// source-owned and the holder re-marks the handle at its own admission barrier.
-async fn adopt_file(
+pub(crate) async fn adopt_file(
     engine: &MitoEngine,
     target: RegionId,
     source_file: crate::sst::file::FileMeta,
@@ -238,7 +267,7 @@ fn with_substituted_cut(
 }
 
 /// Creates the target region of a repartition, with the same preserved-sequence option.
-async fn create_target(engine: &MitoEngine, target: RegionId) {
+pub(crate) async fn create_target(engine: &MitoEngine, target: RegionId) {
     let request = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
         .insert_option("preserve_row_sequence", "true")
@@ -1685,5 +1714,526 @@ async fn test_exact_read_refuses_an_adopted_file_that_states_a_cut() {
         vec![0, 1_000, 2_000, 61_000, 62_000, 63_000],
         seen,
         "the ordinary read still sees every adopted row"
+    );
+}
+
+/// Writes the rows of `key` at the timestamps of `[start, end)` seconds.
+async fn put_rows_at(
+    engine: &MitoEngine,
+    region: RegionId,
+    schema: &[api::v1::ColumnSchema],
+    key: &str,
+    start: usize,
+    end: usize,
+) {
+    test_util::put_rows(
+        engine,
+        region,
+        Rows {
+            schema: schema.to_vec(),
+            rows: test_util::build_rows_for_key(key, start, end, 0),
+        },
+    )
+    .await;
+}
+
+/// A cursor map stating one creator's whole-domain shard at `cursor`.
+pub(crate) fn cursor_of(region: RegionId, cursor: u64) -> Option<CreatorCursorShards> {
+    Some(Arc::new(BTreeMap::from([(
+        region.as_u64(),
+        vec![CursorShard::whole_domain(region.as_u64(), cursor)],
+    )])))
+}
+
+/// A shard of a region's own numbering consumed up to 0 owes every row the region numbered itself:
+/// the read of its own files starts at 0, so the rows below every number it wrote are delivered
+/// too, and it stops at the snapshot it binds — which is also the watermark the caller advances its
+/// cursor to.
+#[tokio::test]
+async fn test_own_shard_at_zero_reads_every_row_it_numbered() {
+    let mut env = TestEnv::with_prefix("test_own_shard_at_zero").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    // Two files: the first holds the numbers 1..4, the second the numbers 5..9.
+    put_rows_at(&engine, region, &schema, "1", 0, 4).await;
+    test_util::flush_region(&engine, region, None).await;
+    put_rows_at(&engine, region, &schema, "1", 10, 15).await;
+    test_util::flush_region(&engine, region, None).await;
+
+    let request = ScanRequest {
+        exact_sequence_range: true,
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        creator_cursor_shards: cursor_of(region, 0),
+        ..Default::default()
+    };
+    let scanner = engine.scanner(region, request).await.unwrap();
+    let bound = scanner
+        .snapshot_sequence()
+        .expect("an incremental delta binds the snapshot it reads up to");
+    assert_eq!(
+        engine.get_committed_sequence(region).await.unwrap(),
+        bound,
+        "the watermark the read reports is the snapshot it applied"
+    );
+    let rows = collect_row_sequences(scanner.scan_batch().unwrap()).await;
+    assert_eq!(
+        vec![
+            (0, 1),
+            (1_000, 2),
+            (2_000, 3),
+            (3_000, 4),
+            (10_000, 5),
+            (11_000, 6),
+            (12_000, 7),
+            (13_000, 8),
+            (14_000, 9),
+        ],
+        rows,
+        "a shard consumed up to 0 owes every row the region numbered itself, in both of its files"
+    );
+}
+
+/// A file a region adopted carries the numbers of the region that wrote it, and a map that names
+/// no cursor of that creator leaves no way to split its rows into consumed and live ones: a round
+/// whose dispatch states only the holder's own shard leaves that creator out, and the layout gate
+/// refuses it before a row is read, naming the domain the holder inherited.
+#[tokio::test]
+async fn test_foreign_creator_without_cursor_still_refuses() {
+    let mut env = TestEnv::with_prefix("test_foreign_creator_without_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let other = RegionId::new(1, 3);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 2).await;
+    test_util::flush_region(&engine, region, None).await;
+    let other_file = build_source_file(&engine, other, 3).await;
+    adopt_file(&engine, region, other_file).await;
+
+    let err = scan_open_error(
+        &engine,
+        region,
+        ScanRequest {
+            exact_sequence_range: true,
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(region, 0),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The layout gate now refuses an omitted creator before the per-file cursor check runs.
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
+        panic!("an adopted file without a cursor of its creator must fail the read, got {err}");
+    };
+    assert_eq!(
+        BTreeMap::from([
+            (
+                region.as_u64(),
+                vec![CursorShard::whole_domain(region.as_u64(), 0)]
+            ),
+            (
+                other.as_u64(),
+                vec![CursorShard::whole_domain(other.as_u64(), 0)]
+            ),
+        ]),
+        *discovered,
+        "the refusal states the creator whose data the holder inherited, and the holder itself"
+    );
+}
+
+/// The child of a split reads files of two creators with one map: the rows of the region that
+/// stayed behind are bounded by that region's cursor, and the child's own rows — which no cursor
+/// has ever consumed — are all delivered up to the snapshot.
+#[tokio::test]
+async fn test_split_child_mixed_files() {
+    let mut env = TestEnv::with_prefix("test_split_child_mixed_files").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let creator = RegionId::new(1, 2);
+    let child = RegionId::new(1, 1);
+
+    // The creator's file holds seven rows, numbered 1..7.
+    let creator_schema = create_region(&engine, creator, "primary_key").await;
+    put_rows_at(&engine, creator, &creator_schema, "1", 0, 7).await;
+    test_util::flush_region(&engine, creator, None).await;
+    let creator_file = only_file(&engine, creator);
+
+    // The child's own rows are the numbers 1 and 2, and the file it was handed keeps the numbers
+    // its creator allocated.
+    create_target(&engine, child).await;
+    let child_schema = test_util::rows_schema(&CreateRequestBuilder::new().build());
+    put_rows_at(&engine, child, &child_schema, "1", 10, 12).await;
+    test_util::flush_region(&engine, child, None).await;
+    adopt_file(&engine, child, creator_file).await;
+
+    // The creator consumed its rows up to 6, so only the row it numbered 7 is still owed.
+    let rows = scan_row_sequences(
+        &engine,
+        child,
+        with_own_shard(
+            ScanRequest {
+                exact_sequence_range: true,
+                read_row_sequence: true,
+                snapshot_on_scan: true,
+                creator_cursor_shards: cursor_of(creator, 6),
+                ..Default::default()
+            },
+            child,
+            vec![whole_domain_shard(child, 0)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        vec![(6_000, 7), (10_000, 1), (11_000, 2)],
+        rows,
+        "the creator's row above its cursor is delivered, and every row the child numbered \
+         itself is delivered because no cursor has consumed any of them"
+    );
+}
+
+/// A full or bootstrap round states its shards to name what it reads, not to bound it: a shard
+/// consumed up to 0 reads every row of the round, and the round reports the boundary the file of
+/// the creator it adopted states, which is what its next delta starts from.
+#[tokio::test]
+async fn test_full_round_reads_and_reports_a_creator_it_consumed_nothing_of() {
+    let mut env = TestEnv::with_prefix("test_full_round_unconsumed_creator").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let other = RegionId::new(1, 3);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 2).await;
+    test_util::flush_region(&engine, region, None).await;
+    let other_file = build_source_file_at(&engine, other, "1", 10, 13).await;
+    adopt_file(&engine, region, other_file).await;
+
+    let request = with_own_shard(
+        ScanRequest {
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(other, 0),
+            ..Default::default()
+        },
+        region,
+        vec![whole_domain_shard(region, 0)],
+    );
+
+    assert_eq!(
+        vec![(0, 1), (1_000, 2), (10_000, 1), (11_000, 2), (12_000, 3),],
+        scan_row_sequences(&engine, region, request.clone()).await,
+        "a full round delivers the adopted rows of a shard consumed up to 0, from 0"
+    );
+
+    assert_eq!(
+        vec![
+            ShardWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: None,
+                seq_h: 3,
+            },
+            ShardWatermark {
+                scanned_region: region.as_u64(),
+                creator: other.as_u64(),
+                partition_expr: None,
+                seq_h: 3,
+            },
+        ],
+        scan_shard_watermarks(&engine, region, request).await,
+        "the round states what it read — the holder's own clock advanced to 3 when the adoption \
+         was applied and the boundary the creator's file ends at"
+    );
+}
+
+/// The number a row carries is the one the footer of its file states, not the barrier the holder
+/// admitted that file at: a full round reports the boundary its creator's file ends at, so the
+/// next round's cursor starts where those rows stop instead of below every one of them.
+#[tokio::test]
+async fn test_full_round_reports_an_adopted_file_by_its_footer_sequence() {
+    let mut env = TestEnv::with_prefix("test_full_round_adopted_footer").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 2);
+
+    // Three rows their creator numbered 1, 2 and 3, moved to a holder that numbered nothing yet.
+    let source_file = build_source_file(&engine, creator, 3).await;
+    create_target(&engine, holder).await;
+    adopt_file(&engine, holder, source_file).await;
+    let adopted = only_file(&engine, holder);
+    assert_eq!(
+        Some(NonZeroU64::new(1).unwrap()),
+        adopted.sequence,
+        "the holder admits the file at its own first barrier, which is no number of its creator"
+    );
+
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        vec![(0, 1), (1_000, 2), (2_000, 3)],
+        scan_row_sequences(&engine, holder, request.clone()).await,
+        "the round delivers every row the file holds"
+    );
+
+    let watermarks = scan_shard_watermarks(&engine, holder, request).await;
+    assert_eq!(
+        Some(3),
+        watermarks
+            .iter()
+            .find(|watermark| watermark.creator == creator.as_u64())
+            .map(|watermark| watermark.seq_h),
+        "the round states the boundary the creator's footer ends at, not the barrier of 1 the \
+         holder admitted the file at: {watermarks:?}"
+    );
+}
+
+/// A round proves a creator's boundary from a file it read, and from nothing else: a file the
+/// round pruned before opening it states no number, so its creator is left unstated rather than
+/// signed at the barrier the holder admitted the file at.
+#[tokio::test]
+async fn test_full_round_does_not_state_a_creator_whose_file_it_pruned() {
+    let mut env = TestEnv::with_prefix("test_full_round_pruned_creator_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let holder = RegionId::new(1, 1);
+    let creator = RegionId::new(1, 2);
+
+    let source_file = build_source_file(&engine, creator, 3).await;
+    create_target(&engine, holder).await;
+    adopt_file(&engine, holder, source_file).await;
+
+    // No row of the file holds the tag the round asks for, so its ranges are pruned unread.
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        filters: vec![col("tag_0").eq(lit("9"))],
+        ..Default::default()
+    };
+    assert!(
+        scan_row_sequences(&engine, holder, request.clone())
+            .await
+            .is_empty(),
+        "the round delivers no row of the file"
+    );
+
+    let watermarks = scan_shard_watermarks(&engine, holder, request).await;
+    assert!(
+        !watermarks
+            .iter()
+            .any(|watermark| watermark.creator == creator.as_u64()),
+        "a round that never read the file states nothing of its creator: {watermarks:?}"
+    );
+}
+
+/// The same round with a cursor of that creator in its map: the shards of a full round name where
+/// a read row belongs rather than bounding it, so the rows below the stated cursor are still read.
+/// The report states the boundary the creator's file ends at, which is what the round covered of
+/// it. Bounding those rows away — which is what an exact read does — would leave the round's
+/// aggregate short of the rows it skipped.
+#[tokio::test]
+async fn test_full_round_reads_rows_below_a_stated_cursor() {
+    let mut env = TestEnv::with_prefix("test_full_round_below_cursor").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let other = RegionId::new(1, 3);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 2).await;
+    test_util::flush_region(&engine, region, None).await;
+    let other_file = build_source_file_at(&engine, other, "1", 10, 13).await;
+    adopt_file(&engine, region, other_file).await;
+
+    let request = with_own_shard(
+        ScanRequest {
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(other, 2),
+            ..Default::default()
+        },
+        region,
+        vec![whole_domain_shard(region, 0)],
+    );
+
+    assert_eq!(
+        vec![(0, 1), (1_000, 2), (10_000, 1), (11_000, 2), (12_000, 3),],
+        scan_row_sequences(&engine, region, request.clone()).await,
+        "an exact read drops the creator's rows at or below its cursor 2, a full round reads them"
+    );
+
+    assert_eq!(
+        vec![
+            ShardWatermark {
+                scanned_region: region.as_u64(),
+                creator: region.as_u64(),
+                partition_expr: None,
+                seq_h: 3,
+            },
+            ShardWatermark {
+                scanned_region: region.as_u64(),
+                creator: other.as_u64(),
+                partition_expr: None,
+                seq_h: 3,
+            },
+        ],
+        scan_shard_watermarks(&engine, region, request).await,
+        "the boundary the creator's file states is what the round covered of it, above the cursor \
+         it was given, and the holder's own domain states what it committed"
+    );
+}
+
+/// A round that states its shards only to report what it delivers bounds no row by them, so a file
+/// whose numbers no cursor can bound is still readable: it delivers every row its filters select.
+/// The same table read as an exact delta has no way to say which of a substituted file's rows a
+/// cursor already consumed, and keeps refusing it.
+#[tokio::test]
+async fn test_report_only_round_reads_a_file_that_states_a_cut() {
+    let mut env = TestEnv::with_prefix("test_report_only_round_substituted_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 2);
+    let target = RegionId::new(1, 1);
+
+    // A creator's file whose numbers 1 and 2 may be values a writer substituted.
+    let source_file = build_source_file(&engine, source, 3).await;
+    create_target(&engine, target).await;
+    adopt_file(&engine, target, with_substituted_cut(source_file, 2)).await;
+
+    let full_round = with_own_shard(
+        ScanRequest {
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(source, 0),
+            ..Default::default()
+        },
+        target,
+        vec![whole_domain_shard(target, 0)],
+    );
+    assert_eq!(
+        vec![(0, 1), (1000, 2), (2000, 3)],
+        scan_row_sequences(&engine, target, full_round.clone()).await,
+        "a round that bounds no row by its shards reports the rows a substituted file holds"
+    );
+
+    let watermarks = scan_shard_watermarks(&engine, target, full_round).await;
+    assert!(
+        !watermarks
+            .iter()
+            .any(|watermark| watermark.creator == source.as_u64()),
+        "the footer of a substituted file states the numbers of whoever wrote them, not its \
+         creator's, so the round states no boundary of the creator's domain: {watermarks:?}"
+    );
+
+    let err = scan_error(
+        &engine,
+        target,
+        with_own_shard(
+            shard_scan(
+                source,
+                vec![whole_domain_shard(source, 0).with_until(2)],
+                0,
+                2,
+            ),
+            target,
+            vec![whole_domain_shard(target, 0)],
+        ),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. })
+            && err.to_string().contains("up to 2"),
+        "the exact read of the same file is still refused for the cut it states: {err}"
+    );
+}
+
+/// The same for a file that proves nothing about its numbers — the bytes a legacy import or a
+/// pre-option flush leaves — read by a round that states no cursor shard at all.
+#[tokio::test]
+async fn test_report_only_round_reads_a_file_without_a_proof() {
+    let mut env = TestEnv::with_prefix("test_report_only_round_unproved_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 3).await;
+    test_util::flush_region(&engine, region, None).await;
+    withdraw_row_sequence_proof(&engine, region);
+
+    let full_round = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        vec![(0, 1), (1000, 2), (2000, 3)],
+        scan_row_sequences(&engine, region, full_round).await,
+        "a round that states no shard reads the rows of a file it cannot bound"
+    );
+
+    let err = scan_error(
+        &engine,
+        region,
+        shard_scan(region, vec![whole_domain_shard(region, 3)], 3, 20),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. })
+            && err
+                .to_string()
+                .contains("cannot prove that its bytes carry the numbers"),
+        "the exact read of the same file is still refused for the proof it states: {err}"
+    );
+}
+
+/// A round that states no cursor shard reads every row and reports the domains it covered: the
+/// whole domain of its own numbering up to what it committed, and the creator of every file it
+/// read from. Without them the next delta has no cursor to start from.
+#[tokio::test]
+async fn test_full_round_without_a_cursor_map_reports_the_domains_it_read() {
+    let mut env = TestEnv::with_prefix("test_full_round_without_cursor_map").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region = RegionId::new(1, 1);
+    let other = RegionId::new(1, 3);
+
+    let schema = create_region(&engine, region, "primary_key").await;
+    put_rows_at(&engine, region, &schema, "1", 0, 2).await;
+    test_util::flush_region(&engine, region, None).await;
+    let other_file = build_source_file_at(&engine, other, "1", 10, 13).await;
+    adopt_file(&engine, region, other_file).await;
+
+    let request = ScanRequest {
+        read_row_sequence: true,
+        snapshot_on_scan: true,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        vec![(0, 1), (1_000, 2), (10_000, 1), (11_000, 2), (12_000, 3),],
+        scan_row_sequences(&engine, region, request.clone()).await,
+        "a round with no shard map reads every row its filters select"
+    );
+
+    let committed = engine.get_committed_sequence(region).await.unwrap();
+    let watermarks = scan_shard_watermarks(&engine, region, request).await;
+    assert_eq!(
+        Some(&ShardWatermark {
+            scanned_region: region.as_u64(),
+            creator: region.as_u64(),
+            partition_expr: None,
+            seq_h: committed,
+        }),
+        watermarks
+            .iter()
+            .find(|watermark| watermark.creator == region.as_u64()),
+        "the round states the whole domain of its own numbering up to what it committed"
+    );
+    assert!(
+        watermarks
+            .iter()
+            .any(|watermark| watermark.creator == other.as_u64()),
+        "the round states the creator of the file it read from, so the next delta has a cursor of \
+         it: {watermarks:?}"
     );
 }

@@ -39,7 +39,7 @@ use futures::TryStreamExt;
 use query::QueryEngineRef;
 use query::options::{
     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-    FLOW_RETURN_REGION_SEQ,
+    FLOW_READ_ROW_SEQUENCE, FLOW_RETURN_REGION_SEQ,
 };
 use query::query_engine::DefaultSerializer;
 use session::context::QueryContextRef;
@@ -142,6 +142,27 @@ fn scheduled_time_millis(scheduled_time_secs: i64) -> Result<i64, Error> {
         }
         .build()
     })
+}
+
+/// Whether `plan` can finish without draining every source it reads: a limit, a sort that keeps
+/// only its first rows, or a scan bounded by a fetch. A fenced round must not dispatch one, since
+/// the round is complete only when every source branch it fenced was drained.
+fn plan_can_stop_early(plan: &LogicalPlan) -> bool {
+    let mut early = false;
+    let _ = plan.apply(|node| {
+        early = match node {
+            LogicalPlan::Limit(_) => true,
+            LogicalPlan::Sort(sort) => sort.fetch.is_some(),
+            LogicalPlan::TableScan(scan) => scan.fetch.is_some(),
+            _ => false,
+        };
+        Ok(if early {
+            datafusion_common::tree_node::TreeNodeRecursion::Stop
+        } else {
+            datafusion_common::tree_node::TreeNodeRecursion::Continue
+        })
+    });
+    early
 }
 
 /// The task's config, immutable once created
@@ -352,6 +373,21 @@ pub struct PlanInfo {
     pub coverage: QueryCoverage,
 }
 
+/// One shard a caller fences an incremental delta to: the holder that must read it, the region
+/// that allocated the rows it covers, the expression it is held in, and the half-open range
+/// `(after, until]` of the creator's numbering it owes.
+///
+/// `after == until` is an empty shard: it owes no row, and the read states it as read to the end
+/// rather than turning it into an open scan.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FencedShard {
+    pub scanned_region: u64,
+    pub creator: u64,
+    pub partition_expr: Option<String>,
+    pub after: u64,
+    pub until: u64,
+}
+
 #[derive(Clone)]
 pub enum QueryCoverage {
     /// Explicit full-query snapshot coverage, e.g. TQL or evaluation-interval
@@ -375,6 +411,14 @@ pub enum QueryCoverage {
     /// execution guard and every checkpoint transition. Default execution
     /// rejects it, and its bounds are validated before dispatch.
     FencedIncrementalDelta { high: BTreeMap<u64, u64> },
+    /// A caller-fenced incremental delta over the shards `shards` states, each read by the
+    /// holder it names of `(after, until]` in its creator's numbering.
+    ///
+    /// Raw [`BatchingTask::execute_plan_unlocked`] only: the caller owns the execution guard and
+    /// every checkpoint transition. Nothing is read from or written to the task's checkpoints —
+    /// the shards are the whole fence — and a round succeeds only when every shard is reported
+    /// read to the end of exactly the range it was fenced with.
+    ShardFencedIncrementalDelta { shards: Vec<FencedShard> },
 }
 
 impl QueryCoverage {
@@ -383,7 +427,9 @@ impl QueryCoverage {
     fn is_incremental_delta(&self) -> bool {
         matches!(
             self,
-            Self::IncrementalDelta | Self::FencedIncrementalDelta { .. }
+            Self::IncrementalDelta
+                | Self::FencedIncrementalDelta { .. }
+                | Self::ShardFencedIncrementalDelta { .. }
         )
     }
 
@@ -993,7 +1039,7 @@ impl BatchingTask {
         let participating = metrics.participating_regions().context(UnexpectedSnafu {
             reason: "Recovery timestamp projection has no participating-region proof".to_string(),
         })?;
-        let high = metrics.region_watermark_map().context(UnexpectedSnafu {
+        let high = metrics.holder_watermark_map().context(UnexpectedSnafu {
             reason: "Recovery timestamp projection has no terminal watermark proof".to_string(),
         })?;
         if participating.len() != lower.len()
@@ -1281,7 +1327,11 @@ impl BatchingTask {
         coverage: &QueryCoverage,
     ) -> Result<Option<(usize, Duration)>, Error> {
         let flow_id = self.config.flow_id;
-        if matches!(coverage, QueryCoverage::FencedIncrementalDelta { .. }) {
+        if matches!(
+            coverage,
+            QueryCoverage::FencedIncrementalDelta { .. }
+                | QueryCoverage::ShardFencedIncrementalDelta { .. }
+        ) {
             return InvalidQuerySnafu {
                 reason: format!(
                     "Flow {flow_id} fenced incremental delta is raw-only: its caller owns checkpoint transitions"
@@ -1322,8 +1372,11 @@ impl BatchingTask {
     /// still restores the supplied dirty work before returning `Ok(None)`.
     ///
     /// This is the only entry point that accepts
-    /// [`QueryCoverage::FencedIncrementalDelta`]; it validates the fence against
-    /// the live checkpoints before dispatch and leaves advancement to its caller.
+    /// [`QueryCoverage::FencedIncrementalDelta`] and
+    /// [`QueryCoverage::ShardFencedIncrementalDelta`]; it validates the fence before dispatch
+    /// and leaves advancement to its caller. A shard-fenced delta succeeds only as a whole
+    /// round: its plan must drain every holder it fenced, and a round whose holders were not all
+    /// accounted for is returned as a failure, not as a success with a fence nobody enforced.
     pub async fn execute_plan_unlocked(
         &self,
         engine: &QueryEngineRef,
@@ -1334,6 +1387,34 @@ impl BatchingTask {
     ) -> Result<Option<(Result<OutputWithMetrics, Error>, Duration)>, Error> {
         let instant = Instant::now();
         let flow_id = self.config.flow_id;
+
+        // A shard-fenced delta carries its whole fence: the shards, their holders and their
+        // bounds. It reads nothing from the task's checkpoints, so no checkpoint state can make
+        // it dispatch a different range than the caller fenced, and an empty fence executes
+        // nothing at all.
+        if let QueryCoverage::ShardFencedIncrementalDelta { shards } = coverage {
+            if shards.is_empty() {
+                debug!(
+                    "Flow {flow_id} shard-fenced incremental delta states no shard; not executing"
+                );
+                self.restore_dirty_windows(dirty_restore);
+                return Ok(None);
+            }
+            for shard in shards {
+                if shard.until < shard.after {
+                    return InvalidQuerySnafu {
+                        reason: format!(
+                            "Flow {flow_id} fenced shard of region {} creator {} states an upper bound {} below its own cursor {}, which owes no row at all",
+                            shard.scanned_region,
+                            shard.creator,
+                            shard.until,
+                            shard.after
+                        ),
+                    }
+                    .fail();
+                }
+            }
+        }
 
         // A caller-fenced incremental delta reads `(checkpoints, high]` on every
         // source region, so its fence is proved before any rewrite or dispatch.
@@ -1412,10 +1493,38 @@ impl BatchingTask {
             Some(execution) => execution.rewrite_plan(self, plan)?,
             None => plan,
         };
+        // A shard-fenced round is complete only when every source branch it fenced is drained.
+        // An operator that can stop early would let the insert succeed with a branch never read,
+        // so such a plan is not dispatched at all: it is not executed, which is not a success.
+        if matches!(coverage, QueryCoverage::ShardFencedIncrementalDelta { .. })
+            && plan_can_stop_early(&plan)
+        {
+            debug!(
+                "Flow {flow_id} skipped the shard-fenced incremental delta because its plan can stop before every fenced source branch is drained"
+            );
+            self.restore_dirty_windows(dirty_restore);
+            return Ok(None);
+        }
 
-        let extensions = self
-            .build_flow_query_extensions(incremental_safe, coverage.is_incremental_delta())
-            .await?;
+        let extensions = match coverage {
+            // A shard-fenced delta states its own shards instead of reading the task's
+            // checkpoints or the previous round's deliveries: it neither supplements a shard
+            // from a watermark nor falls back to region-level cursors.
+            QueryCoverage::ShardFencedIncrementalDelta { shards } => {
+                let Some(extensions) = self.build_shard_fenced_extensions(shards).await? else {
+                    debug!(
+                        "Flow {flow_id} skipped the shard-fenced incremental delta because its source tables cannot prove an exact sequence-range read"
+                    );
+                    self.restore_dirty_windows(dirty_restore);
+                    return Ok(None);
+                };
+                extensions
+            }
+            _ => {
+                self.build_flow_query_extensions(incremental_safe, coverage.is_incremental_delta())
+                    .await?
+            }
+        };
         // The builder owns capability discovery; an exact fence additionally
         // requires the extensions it actually emitted to scan a sequence range.
         if matches!(coverage, QueryCoverage::FencedIncrementalDelta { .. })
@@ -1430,7 +1539,55 @@ impl BatchingTask {
             }
             .fail();
         }
+        if matches!(coverage, QueryCoverage::ShardFencedIncrementalDelta { .. }) {
+            if !extensions.iter().any(|(key, value)| {
+                *key == FLOW_INCREMENTAL_MODE && *value == FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
+            }) {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {flow_id} shard-fenced incremental delta requires {FLOW_INCREMENTAL_MODE}={FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE}"
+                    ),
+                }
+                .fail();
+            }
+            if !extensions
+                .iter()
+                .any(|(key, value)| *key == FLOW_READ_ROW_SEQUENCE && value == "true")
+            {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {flow_id} shard-fenced incremental delta requires {FLOW_READ_ROW_SEQUENCE}=true"
+                    ),
+                }
+                .fail();
+            }
+            if !extensions
+                .iter()
+                .any(|(key, _)| *key == FLOW_INCREMENTAL_AFTER_SEQS)
+            {
+                return InvalidQuerySnafu {
+                    reason: format!(
+                        "Flow {flow_id} shard-fenced incremental delta requires {FLOW_INCREMENTAL_AFTER_SEQS}"
+                    ),
+                }
+                .fail();
+            }
+        }
         let frontend_extensions = self.frontend_extensions();
+        // The scheduled-time extension travels beside the flow extensions; one that names a
+        // key they already state would shadow the fence itself.
+        if let Some(key) = extensions
+            .iter()
+            .find(|(emitted, _)| frontend_extensions.contains_key(*emitted))
+            .map(|(emitted, _)| *emitted)
+        {
+            return InvalidQuerySnafu {
+                reason: format!(
+                    "Flow {flow_id} cannot override the reserved extension {key} from its query context"
+                ),
+            }
+            .fail();
+        }
         let extension_refs = extensions
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
@@ -1571,10 +1728,19 @@ impl BatchingTask {
                 if let Some(error) = res.metrics.completion_error() {
                     warn!("Flow {flow_id} completed with terminal metrics error: {error}");
                 }
+                // A shard-fenced round is a success only when every shard it fenced was read to
+                // the end of exactly that range. Nothing else counts: rows affected, a delivery
+                // bound, or a heartbeat snapshot that is not yet final all leave the round
+                // unproved, and the caller must retry it rather than advance past the shards.
+                if let QueryCoverage::ShardFencedIncrementalDelta { shards } = coverage
+                    && let Some(reason) = Self::shard_round_failure(&res, shards)
+                {
+                    return Ok(Some((Err(UnexpectedSnafu { reason }.build()), elapsed)));
+                }
                 debug!(
                     "Flow {flow_id} executed, affected_rows: {affected_rows:?}, elapsed: {:?}, watermark: {:?}",
                     elapsed,
-                    res.region_watermark_map()
+                    res.holder_watermark_map()
                 );
                 METRIC_FLOW_ROWS
                     .with_label_values(&[format!("{}-out-batching", flow_id).as_str()])
@@ -1583,6 +1749,69 @@ impl BatchingTask {
             }
             Err(err) => Ok(Some((Err(err), elapsed))),
         }
+    }
+
+    /// Why a shard-fenced round does not count as a fenced success, if it does not.
+    ///
+    /// The proof is the round's, not each shard's: the query must have completed without a
+    /// terminal error and its terminal metrics must be final, which rules out a branch cut short
+    /// by an early stop, a result that failed after delivering part of it, and a cancelled round.
+    ///
+    /// On top of that, every shard the caller fenced must be reported read to the very bound it
+    /// was fenced with: a holder that took part says nothing about the shards of it, so the report
+    /// is matched shard by shard — the creator, the expression and the bound — and one missing
+    /// entry fails the whole round. A shard a plan legitimately pruned (no group, no range, no row)
+    /// still states its bound, because the bound is what the round read, not what it returned.
+    ///
+    /// Taking part is read from the reports, not from the plan: the plan of a fenced round names
+    /// the holders it was built for, so a plan-level set would count a holder whose branch never
+    /// reported as having taken part.
+    ///
+    /// A shard is proved read only when the reports state exactly one boundary for it and that
+    /// boundary is the fenced one. Two boundaries for one shard of one holder are two statements
+    /// about the same rows, and the one that matches the fence is not made true by the other: a
+    /// round that states both proved neither.
+    fn shard_round_failure(res: &OutputWithMetrics, shards: &[FencedShard]) -> Option<String> {
+        if let Some(error) = res.metrics.completion_error() {
+            return Some(format!("the fenced query did not complete: {error}"));
+        }
+        if !res.metrics.is_ready() {
+            return Some(
+                "the fenced query's terminal metrics are not final, so a snapshot taken while it runs cannot state that it completed"
+                    .to_string(),
+            );
+        }
+        let mut stated = BTreeMap::<(u64, u64, Option<String>), BTreeSet<u64>>::new();
+        for watermark in res.shard_watermarks().unwrap_or_default() {
+            stated
+                .entry((
+                    watermark.scanned_region,
+                    watermark.creator,
+                    watermark.partition_expr,
+                ))
+                .or_default()
+                .insert(watermark.seq_h);
+        }
+        let unproved = shards
+            .iter()
+            .filter(|shard| {
+                stated
+                    .get(&(
+                        shard.scanned_region,
+                        shard.creator,
+                        shard.partition_expr.clone(),
+                    ))
+                    .is_none_or(|boundaries| {
+                        boundaries.len() != 1 || !boundaries.contains(&shard.until)
+                    })
+            })
+            .collect::<Vec<_>>();
+        if unproved.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "the shard-fenced round did not read every shard it fenced to its bound: shards {unproved:?} were reported by nobody, at a boundary other than the one they were fenced with, or at more than one boundary"
+        ))
     }
 
     /// Restore dirty windows consumed by a failed query so they are retried on

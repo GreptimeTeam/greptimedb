@@ -66,12 +66,19 @@ use store_api::storage::{
 use table::table::scan::RegionScanExec;
 
 use crate::config::MitoConfig;
+use crate::engine::scan_slice_fail_closed_test::{
+    adopt_file, build_source_file, build_source_file_in_row_groups, cursor_of,
+};
+use crate::engine::scan_slice_test::{
+    scan_row_sequences, shard_watermarks_of, whole_domain_shard, with_own_shard,
+};
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::read::read_columns::ReadColumns;
 use crate::read::scan_region::Scanner;
 use crate::series_index::format::{FormatReader, SamplesFormatReader};
-use crate::sst::file::{FileHandle, FileMeta};
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
+use crate::sst::parquet::file_range::footer_walks_of;
 use crate::test_util;
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
@@ -6265,6 +6272,197 @@ async fn test_reset_state_discards_dynamic_field_pruning() {
         values.sort_by(f64::total_cmp);
         assert_eq!(vec![1.0, 2.0, 3.0, 4.0, 5.0], values);
     }
+}
+
+/// A scanner that runs again reports only the shards the new execution read: the execution before
+/// it left a report and a count of streams behind, and a consumer that read them would advance its
+/// cursor past rows nobody read.
+#[tokio::test]
+async fn test_reset_state_discards_the_shard_report() {
+    let mut env = TestEnv::with_prefix("test_reset_state_discards_shard_report").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let target = RegionId::new(1, 1);
+    let source = RegionId::new(1, 2);
+
+    // Two rows the holder numbered itself and a file another region created: the report states a
+    // shard of each.
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    engine
+        .handle_request(target, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        target,
+        Rows {
+            schema,
+            rows: test_util::build_rows_for_key("1", 0, 2, 0),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, target, None).await;
+    let source_file = build_source_file(&engine, source, 3).await;
+    adopt_file(&engine, target, source_file).await;
+
+    let request = with_own_shard(
+        ScanRequest {
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(source, 0),
+            ..Default::default()
+        },
+        target,
+        vec![whole_domain_shard(target, 0)],
+    );
+    let Scanner::Unordered(mut scanner) = engine.scanner(target, request).await.unwrap() else {
+        panic!("an append-only region scans unordered");
+    };
+    // A partial drain needs more than one stream to leave undrained: split the file ranges into
+    // one partition per file.
+    let ranges: Vec<_> = scanner
+        .properties()
+        .partitions
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert!(
+        ranges.len() >= 2,
+        "two files give two ranges, got {ranges:?}"
+    );
+    let (left, right) = ranges.split_at(ranges.len() - 1);
+    scanner
+        .prepare(
+            PrepareRequest::default()
+                .with_ranges(vec![left.to_vec(), right.to_vec()])
+                .with_target_partitions(2),
+        )
+        .unwrap();
+    assert_eq!(
+        2,
+        scanner.properties().num_partitions(),
+        "the drain below leaves one partition undrained"
+    );
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let committed = engine.get_region(target).unwrap().find_committed_sequence();
+
+    let first = scan_shard_report(&scanner, &metrics_set).await;
+    assert_eq!(
+        vec![(target.as_u64(), committed), (source.as_u64(), 3)],
+        first,
+        "the round states what it read of the holder's own numbering and of the creator's"
+    );
+
+    scanner.reset_state();
+    assert!(
+        shard_watermarks_of(&metrics_set).is_empty(),
+        "a reset scanner states nothing of the execution before it: {:?}",
+        shard_watermarks_of(&metrics_set)
+    );
+
+    let second = scan_shard_report(&scanner, &metrics_set).await;
+    assert_eq!(
+        first, second,
+        "the re-executed scan states the shards it read again"
+    );
+
+    scanner.reset_state();
+    let partitions = scanner.properties().num_partitions();
+    assert!(
+        partitions > 1,
+        "a partial drain needs more than one partition, got {partitions}"
+    );
+    for partition in 0..partitions - 1 {
+        let mut stream = scanner
+            .scan_partition(&Default::default(), &metrics_set, partition)
+            .unwrap();
+        while stream.try_next().await.unwrap().is_some() {}
+    }
+    assert!(
+        shard_watermarks_of(&metrics_set).is_empty(),
+        "a round that did not read every partition states nothing: {:?}",
+        shard_watermarks_of(&metrics_set)
+    );
+}
+
+/// Drains every partition of `scanner` and returns the `(creator, seq_h)` its round reported.
+async fn scan_shard_report(
+    scanner: &dyn RegionScanner,
+    metrics_set: &ExecutionPlanMetricsSet,
+) -> Vec<(u64, u64)> {
+    for partition in 0..scanner.properties().num_partitions() {
+        let mut stream = scanner
+            .scan_partition(&Default::default(), metrics_set, partition)
+            .unwrap();
+        while stream.try_next().await.unwrap().is_some() {}
+    }
+    shard_watermarks_of(metrics_set)
+        .into_iter()
+        .map(|watermark| (watermark.creator, watermark.seq_h))
+        .collect()
+}
+
+/// The footer walk a shard report costs is paid once per file, and only by a round that reports:
+/// an ordinary scan never pays it, and a file of several row groups is not walked once per group.
+#[tokio::test]
+async fn test_footer_walks_once_per_file_only_when_reporting() {
+    let mut env = TestEnv::with_prefix("test_footer_walks_per_file").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let target = RegionId::new(1, 1);
+    let source = RegionId::new(1, 2);
+
+    // A sequential scan reads every row group of a file in one partition, so a walk per row group
+    // would show as three walks of the same file.
+    let create = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(target, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let source_file = build_source_file_in_row_groups(&engine, source, 6, 2).await;
+    assert_eq!(
+        3, source_file.num_row_groups,
+        "the file has three row groups"
+    );
+    let file_id = RegionFileId::new(source_file.region_id, source_file.file_id);
+    adopt_file(&engine, target, source_file).await;
+
+    scan_row_sequences(&engine, target, ScanRequest::default()).await;
+    assert_eq!(
+        0,
+        footer_walks_of(file_id),
+        "a round that reports no shard walks no footer, however many ranges it reads"
+    );
+
+    let report_only = with_own_shard(
+        ScanRequest {
+            read_row_sequence: true,
+            snapshot_on_scan: true,
+            creator_cursor_shards: cursor_of(source, 0),
+            ..Default::default()
+        },
+        target,
+        vec![whole_domain_shard(target, 0)],
+    );
+    let Scanner::Seq(scanner) = engine.scanner(target, report_only).await.unwrap() else {
+        panic!("a region that dedups scans sequentially");
+    };
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let report = scan_shard_report(&scanner, &metrics_set).await;
+    assert!(
+        report
+            .iter()
+            .any(|(creator, _)| *creator == source.as_u64()),
+        "the round states the boundary it read of the creator's file: {report:?}"
+    );
+    assert_eq!(
+        1,
+        footer_walks_of(file_id),
+        "the file's footer is walked once, however many row groups its ranges cover"
+    );
 }
 
 fn scan_field_values(batches: &[common_recordbatch::RecordBatch]) -> Vec<f64> {

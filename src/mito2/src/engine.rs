@@ -1495,7 +1495,8 @@ impl EngineInner {
             "not_requested"
         } else if request.skip_sst_files {
             "sst_files_skipped"
-        } else if request.memtable_min_sequence.is_none() {
+        } else if request.memtable_min_sequence.is_none() && !request.read_row_sequence {
+            // A physical read states its own floor as each creator's shards instead.
             "missing_lower_bound"
         } else if request.memtable_max_sequence.is_none() {
             "missing_upper_bound"
@@ -1539,6 +1540,7 @@ impl EngineInner {
             CacheStrategy::EnableAll(cache_manager),
         )
         .with_query_stat_counters(region.region_stats.query_stat_counters())
+        .with_committed_sequence(version_data.committed_sequence)
         .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
         .with_scan_memory_tracker(self.scan_memory_tracker.clone())
         .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)

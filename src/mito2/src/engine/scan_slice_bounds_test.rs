@@ -16,8 +16,8 @@ use api::v1::Rows;
 use store_api::storage::{CursorShard, RegionId};
 
 use super::scan_slice_test::{
-    create_region, create_region_in_domain, put_two_shards, scan_error, scan_row_sequences, shard,
-    shard_cursor, shard_scan,
+    create_region, create_region_in_domain, put_two_shards, scan_error, scan_row_sequences,
+    scan_shard_watermarks, shard, shard_cursor, shard_scan,
 };
 use crate::config::MitoConfig;
 use crate::test_util;
@@ -174,7 +174,8 @@ async fn test_shard_scan_whole_domain_shard_bounds_the_file() {
 
 /// The read's own snapshot `H` caps every effective bound of this region's rows: a row this
 /// region numbered above `H` does not exist yet in this read, so no shard owes it. A shard that
-/// states a looser bound (`(1, 6]` with `H = 4`) must not deliver the row at 5.
+/// states a looser bound (`(1, 6]` with `H = 4`) must not deliver the row at 5, and the round must
+/// not state 6 either: the rows committed into that range later would be skipped.
 #[tokio::test]
 async fn test_shard_scan_caps_own_upper_bound_by_the_snapshot() {
     let mut env = TestEnv::with_prefix("test_shard_scan_caps_by_snapshot").await;
@@ -185,21 +186,28 @@ async fn test_shard_scan_caps_own_upper_bound_by_the_snapshot() {
     put_left_shard_only(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
-    let rows = scan_row_sequences(
-        &engine,
+    let request = shard_scan(
         region,
-        shard_scan(
-            region,
-            vec![CursorShard::whole_domain(region.as_u64(), 1).with_until(6)],
-            0,
-            4,
-        ),
-    )
-    .await;
+        vec![CursorShard::whole_domain(region.as_u64(), 1).with_until(6)],
+        0,
+        4,
+    );
+    let rows = scan_row_sequences(&engine, region, request.clone()).await;
     assert_eq!(
         vec![(1000, 2), (2000, 3), (3000, 4)],
         rows,
         "the read's own snapshot caps what its shards may owe"
+    );
+
+    let report = scan_shard_watermarks(&engine, region, request).await;
+    assert_eq!(
+        vec![(region.as_u64(), 4)],
+        report
+            .iter()
+            .map(|watermark| (watermark.creator, watermark.seq_h))
+            .collect::<Vec<_>>(),
+        "the round states the 4 it read, never the 6 the shard stated and the region never \
+         committed"
     );
 }
 

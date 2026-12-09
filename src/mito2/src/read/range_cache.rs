@@ -568,11 +568,7 @@ mod tests {
             num_rows: 10,
         };
         let partition_range = range_meta.new_partition_range(0);
-        let stream_ctx = StreamContext {
-            input,
-            ranges: vec![range_meta],
-            query_start: Instant::now(),
-        };
+        let stream_ctx = StreamContext::with_ranges(input, vec![range_meta], Instant::now());
 
         (stream_ctx, partition_range)
     }
