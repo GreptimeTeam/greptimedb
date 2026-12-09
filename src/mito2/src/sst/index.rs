@@ -4083,6 +4083,10 @@ mod tests {
         assert!(empty.is_current(&file, &context));
     }
 
+    fn json_rebuild_bloom_options() -> SkippingIndexOptions {
+        SkippingIndexOptions::new(1, 0.0001, SkippingIndexType::BloomFilter).unwrap()
+    }
+
     // The source SST stores j.a as an integer. Maintenance sees the new region hints.
     async fn json_rebuild_task(
         env: &SchedulerEnv,
@@ -4094,7 +4098,7 @@ mod tests {
         mpsc::Receiver<WorkerRequestWithTime>,
     ) {
         use crate::test_util::sst_util::new_json2_record_batch_with_settings;
-        use datatypes::arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+        use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
         use datatypes::arrow::datatypes::{DataType, Field};
         use datatypes::json::{JsonSettings, JsonTypeHint};
 
@@ -4102,18 +4106,29 @@ mod tests {
         let physical_hint = JsonTypeHint {
             data_type: ConcreteDataType::int64_datatype(),
             inverted_index: !background,
+            skipping_index: (!background).then(json_rebuild_bloom_options),
             ..json_hint("a")
         };
         let (mut metadata, batch) = new_json2_record_batch_with_settings(
-            JsonSettings::try_new(vec![physical_hint, json_hint("message")], Some(0)).unwrap(),
+            JsonSettings::try_new(
+                vec![
+                    physical_hint,
+                    JsonTypeHint {
+                        data_type: ConcreteDataType::int64_datatype(),
+                        ..json_hint("code")
+                    },
+                ],
+                Some(0),
+            )
+            .unwrap(),
             StructArray::from(vec![
                 (
                     Arc::new(Field::new("a", DataType::Int64, true)),
                     Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
                 ),
                 (
-                    Arc::new(Field::new("message", DataType::Utf8, true)),
-                    Arc::new(StringArray::from(vec!["alpha", "beta"])) as ArrayRef,
+                    Arc::new(Field::new("code", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
                 ),
             ]),
         )
@@ -4144,16 +4159,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(file.indexes.len(), 1);
-        assert_eq!(
-            file.indexes[0].created_indexes.as_slice(),
-            &[IndexType::InvertedIndex]
-        );
         if background {
             assert_eq!(file.indexes[0].json_path, None);
+            assert_eq!(
+                file.indexes[0].created_indexes.as_slice(),
+                &[IndexType::InvertedIndex]
+            );
             file.json_path_index_skips
                 .push(skip("previous", IndexType::FulltextIndex));
         } else {
             assert_eq!(file.indexes[0].json_path.as_deref().unwrap(), ["a"]);
+            assert_eq!(
+                file.indexes[0].created_indexes.as_slice(),
+                &[IndexType::InvertedIndex, IndexType::BloomFilterIndex]
+            );
         }
 
         set_json_hints(&mut metadata, target_hints);
@@ -4206,66 +4225,74 @@ mod tests {
     #[tokio::test]
     async fn test_json_path_rebuild_publishes_skips(
         #[case] reason: IndexBuildType,
-        #[case] keep_inverted: bool,
+        #[case] keep_path_indexes: bool,
     ) {
-        use fulltext_index::applier::FulltextIndexApplier;
-        use fulltext_index::applier::builder::{FulltextQuery, FulltextRequest};
+        use common_function::scalars::json::json_get::JsonGetWithType;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::expr::ScalarFunction;
+        use datafusion_expr::{Expr, col, lit};
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use table::predicate::Predicate;
+
+        use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplierBuilder;
+        use crate::sst::parquet::reader::ReaderMetrics;
 
         let env = SchedulerEnv::new().await;
         let mut hints = vec![fulltext_hint("missing")];
-        if keep_inverted {
-            let mut hint = fulltext_hint("a");
+        if keep_path_indexes {
+            let mut hint = json_hint("a");
+            hint.data_type = ConcreteDataType::int64_datatype();
             hint.inverted_index = true;
+            hint.skipping_index = Some(json_rebuild_bloom_options());
             hints.push(hint);
-            let mut message = fulltext_hint("message");
-            message.fulltext_index.as_mut().unwrap().backend =
-                datatypes::schema::FulltextBackend::Tantivy;
-            hints.push(message);
+            hints.push(fulltext_hint("code"));
         }
         let (mut task, version, _rx) = json_rebuild_task(&env, hints, reason).await;
         let original = task.file.meta_ref().clone();
         task.index_build(version.clone()).await.unwrap();
         let after = task.manifest_ctx.manifest().await.files[&original.file_id].clone();
         assert_eq!(after.index_version, original.index_version + 1);
-        assert_eq!(after.exists_index(), keep_inverted);
-        if keep_inverted {
-            let mut expected = original.indexes.clone();
-            expected.push(ColumnIndexMetadata {
-                column_id: 0,
-                json_path: Some(vec!["message".into()]),
-                created_indexes: smallvec![IndexType::FulltextIndex],
-                ..Default::default()
-            });
-            assert_eq!(after.indexes, expected);
-            let requests = std::collections::BTreeMap::from([(
-                IndexTarget::new_json_path(0, vec!["message".into()]).unwrap(),
-                FulltextRequest {
-                    queries: vec![FulltextQuery("beta".into())],
-                    ..Default::default()
-                },
-            )]);
-            let applier = FulltextIndexApplier::new(
+        assert_eq!(after.exists_index(), keep_path_indexes);
+        if keep_path_indexes {
+            assert_eq!(after.indexes, original.indexes);
+            let predicate = Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), lit("$.a"), lit(ScalarValue::Int64(None))],
+            ))
+            .eq(lit(2_i64));
+            let applier = BloomFilterIndexApplierBuilder::new(
                 env.access_layer.table_dir().to_string(),
                 env.access_layer.path_type(),
                 env.access_layer.object_store().clone(),
-                requests.clone(),
-                env.access_layer.puffin_manager_factory().clone(),
                 &task.target_region_metadata,
-            );
-            let rows = applier
-                .apply_fine(
-                    after.index_id(),
-                    Some(after.index_file_size),
-                    &requests,
-                    None,
-                )
+                env.access_layer.puffin_manager_factory().clone(),
+            )
+            .build(std::slice::from_ref(&predicate))
+            .unwrap()
+            .unwrap();
+            let mut metrics = ReaderMetrics::default();
+            let (_context, selection) = env
+                .access_layer
+                .read_sst(task.file.with_updated_index(after.clone()))
+                .expected_metadata(Some(task.target_region_metadata.clone()))
+                .predicate(Some(Predicate::new(vec![predicate])))
+                .bloom_filter_index_appliers([None, Some(Arc::new(applier))])
+                .build_reader_input(&mut metrics)
                 .await
+                .unwrap()
                 .unwrap();
-            assert_eq!(rows, Some([1].into_iter().collect()));
+            assert_eq!(metrics.filter_metrics.rows_bloom_filtered, 1);
+            assert_eq!(
+                selection.get(0),
+                Some(&RowSelection::from(vec![
+                    RowSelector::skip(1),
+                    RowSelector::select(1)
+                ])),
+            );
             assert_eq!(
                 after.json_path_index_skips,
                 [
-                    skip("a", IndexType::FulltextIndex),
+                    skip("code", IndexType::FulltextIndex),
                     skip("missing", IndexType::FulltextIndex)
                 ]
             );
