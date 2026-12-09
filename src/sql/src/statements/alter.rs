@@ -203,13 +203,27 @@ impl Display for RepartitionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub enum SetIndexOperation {
+    Mg {
+        column_name: Ident,
+        capacity: u32,
+    },
+    Kll {
+        column_name: Ident,
+        capacity: u16,
+    },
+    Hll {
+        column_name: Ident,
+        precision: u8,
+    },
     /// `MODIFY COLUMN <column_name> SET FULLTEXT INDEX [WITH <options>]`
     Fulltext {
         column_name: Ident,
         options: FulltextOptions,
     },
     /// `MODIFY COLUMN <column_name> SET INVERTED INDEX`
-    Inverted { column_name: Ident },
+    Inverted {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> SET SKIPPING INDEX`
     Skipping {
         column_name: Ident,
@@ -219,12 +233,27 @@ pub enum SetIndexOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub enum UnsetIndexOperation {
+    Mg {
+        column_name: Ident,
+    },
+    Kll {
+        column_name: Ident,
+    },
+    Hll {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> UNSET FULLTEXT INDEX`
-    Fulltext { column_name: Ident },
+    Fulltext {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> UNSET INVERTED INDEX`
-    Inverted { column_name: Ident },
+    Inverted {
+        column_name: Ident,
+    },
     /// `MODIFY COLUMN <column_name> UNSET SKIPPING INDEX`
-    Skipping { column_name: Ident },
+    Skipping {
+        column_name: Ident,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
@@ -315,6 +344,27 @@ impl Display for AlterTableOperation {
                         options.analyzer, options.case_sensitive, options.backend
                     )
                 }
+                SetIndexOperation::Hll {
+                    column_name,
+                    precision,
+                } => write!(
+                    f,
+                    "MODIFY COLUMN {column_name} SET HLL INDEX WITH(precision={precision})"
+                ),
+                SetIndexOperation::Kll {
+                    column_name,
+                    capacity,
+                } => write!(
+                    f,
+                    "MODIFY COLUMN {column_name} SET KLL INDEX WITH(capacity={capacity})"
+                ),
+                SetIndexOperation::Mg {
+                    column_name,
+                    capacity,
+                } => write!(
+                    f,
+                    "MODIFY COLUMN {column_name} SET MG INDEX WITH(capacity={capacity})"
+                ),
                 SetIndexOperation::Inverted { column_name } => {
                     write!(f, "MODIFY COLUMN {column_name} SET INVERTED INDEX")
                 }
@@ -332,6 +382,15 @@ impl Display for AlterTableOperation {
             AlterTableOperation::UnsetIndex { options } => match options {
                 UnsetIndexOperation::Fulltext { column_name } => {
                     write!(f, "MODIFY COLUMN {column_name} UNSET FULLTEXT INDEX")
+                }
+                UnsetIndexOperation::Hll { column_name } => {
+                    write!(f, "MODIFY COLUMN {column_name} UNSET HLL INDEX")
+                }
+                UnsetIndexOperation::Kll { column_name } => {
+                    write!(f, "MODIFY COLUMN {column_name} UNSET KLL INDEX")
+                }
+                UnsetIndexOperation::Mg { column_name } => {
+                    write!(f, "MODIFY COLUMN {column_name} UNSET MG INDEX")
                 }
                 UnsetIndexOperation::Inverted { column_name } => {
                     write!(f, "MODIFY COLUMN {column_name} UNSET INVERTED INDEX")

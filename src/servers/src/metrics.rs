@@ -504,3 +504,41 @@ pub(crate) async fn http_metrics_layer(req: Request, next: Next) -> impl IntoRes
 
     response
 }
+
+/// Re-executes the calling test in an isolated child process when running under a
+/// multi-test runner (such as `cargo test` or direct test-binary execution) so
+/// assertions on process-global Prometheus counters cannot race with sibling tests.
+/// Returns `true` in the parent wrapper after verifying the isolated child passed.
+#[cfg(any(test, feature = "testing"))]
+pub fn isolate_process_global_counter_test(module_path: &str, test_name: &str) -> bool {
+    const ISOLATED_ENV: &str = "GREPTIME_TEST_ISOLATED_COUNTER";
+    if std::env::var_os("NEXTEST_EXECUTION_MODE").as_deref()
+        == Some(std::ffi::OsStr::new("process-per-test"))
+    {
+        return false;
+    }
+    let relative_module = module_path
+        .split_once("::")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let exact = if relative_module.is_empty() {
+        test_name.to_string()
+    } else {
+        format!("{relative_module}::{test_name}")
+    };
+    if std::env::var(ISOLATED_ENV).as_deref() == Ok(exact.as_str()) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &exact, "--test-threads=1"])
+        .env(ISOLATED_ENV, &exact)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated counter test `{exact}` failed\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}

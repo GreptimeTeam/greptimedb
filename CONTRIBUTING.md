@@ -94,9 +94,12 @@ like `feat`/`fix`/`docs`, with a concise summary of code change following. AVOID
 
 ### Description
 
+Fill the fields of the [pull request template](.github/pull_request_template.md):
+
 - Feel free to go brief if your pull request is small, like a typo fix.
-- But if it contains large code change, make sure to state the motivation/design details of this PR so that reviewers can understand what you're trying to do.
-- If the PR contains any breaking change or API change, make sure that is clearly listed in your description.
+- If it contains a large code change, explain the design under "Why this approach", or in a rationale published with the `greptimedb-create-pr` skill for reviewers (then leave the section out).
+- List assumptions the change relies on, including ones you have not verified, under "Constraints".
+- List breaking changes and API changes under "Storage format or public API changes".
 
 ### Commit Messages
 

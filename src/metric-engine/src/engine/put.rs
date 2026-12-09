@@ -1051,14 +1051,14 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Recreate the wrapper as well, discarding its metadata cache.
-            MetricEngine::try_new(env.mito(), Default::default()).unwrap()
+            engine
         } else {
             // Bypass Close to retain coverage of rows lost without WAL protection.
             env.reopen_engine(Default::default()).await;
-            env.metric()
+            let reopened = env.metric();
+            reopened.inner.flush_task.stop().await.unwrap();
+            reopened
         };
-        reopened.inner.flush_task.stop().await.unwrap();
         reopened
             .handle_request(
                 physical_region_id,

@@ -62,9 +62,10 @@ Mito2 data region. Queries against a physical region pass straight through.
   `store-api`'s metric engine consts; keep them in sync with `engine.rs`.
 - **Metadata K-V encoding** (`metadata_region.rs`): changes the on-disk metadata layout.
 - **RegionId group mapping** (`utils.rs`): data vs metadata region derivation.
-- **Physical column rules** (`engine/alter/`): ordinary metric fields stay on
-  logical tables; shared physical field adds are only for the native histogram
-  Struct field.
+- **Physical column rules** (`engine/create/`, `engine/alter/`): auto-created
+  physical tables start with both `greptime_value` and `greptime_native_histogram`;
+  logical `CREATE` may still add the native histogram `Struct` field to explicit
+  1-field physical tables, while logical `ALTER` only adds tag columns.
 - **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names the source;
   where the manifest is published conditionally (object store WAL with write leases), a
   metadata-path region replays the source's tail before it is writable (see mito2), and a source WAL

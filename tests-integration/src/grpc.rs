@@ -1943,6 +1943,7 @@ CREATE TABLE {table_name} (
             [
                 "__table_id",
                 "__tsid",
+                "greptime_native_histogram",
                 "greptime_timestamp",
                 "greptime_value",
                 "host",
