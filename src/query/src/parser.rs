@@ -219,7 +219,17 @@ impl QueryLanguageParser {
             }
             Ok(secs) => Duration::try_from_secs_f64(secs)
                 .map_err(|e| format!("cannot parse {step:?} to a valid duration: {e}"))?,
-            Err(_) => promql_parser::util::parse_duration(step)?,
+            Err(_) => {
+                // `parse_duration` skips a component whose number doesn't fit in u32, which
+                // would shorten the step (`4294967296y1s` parses as 1s).
+                let has_overflowing_component = step
+                    .split(|c: char| !c.is_ascii_digit())
+                    .any(|number| !number.is_empty() && number.parse::<u32>().is_err());
+                if has_overflowing_component {
+                    return Err(format!("cannot parse {step:?} to a valid duration"));
+                }
+                promql_parser::util::parse_duration(step)?
+            }
         };
         if duration < MIN_PROMQL_STEP {
             return Err(format!(
