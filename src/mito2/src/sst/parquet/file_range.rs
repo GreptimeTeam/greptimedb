@@ -43,8 +43,8 @@ use crate::error::{
 };
 use crate::read::compat::FlatCompatBatch;
 use crate::read::last_row::FlatRowGroupLastRowCachedReader;
-use crate::read::piece_cursor::agreed_piece_rows_or_refuse;
 use crate::read::prune::FlatPruneReader;
+use crate::read::shard_cursor::agreed_shard_rows_or_refuse;
 use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, sequence_column_index,
@@ -363,28 +363,28 @@ pub(crate) struct PartitionFilterContext {
     /// Schema containing only the columns referenced by the expressions of this context.
     /// This is used to build a minimal RecordBatch for partition filter evaluation.
     pub(crate) partition_schema: Arc<Schema>,
-    /// The piece cursors a physical-sequence read filters the file's rows with, compiled for
+    /// The shard cursors a physical-sequence read filters the file's rows with, compiled for
     /// per-row evaluation.
     ///
-    /// The pieces are slices of one region's value domain, so at most one of them selects a
-    /// given row, except a whole-domain piece ([`CreatorSliceFilter::filter`]), which selects
+    /// The shards are slices of one region's value domain, so at most one of them selects a
+    /// given row, except a whole-domain shard ([`CreatorSliceFilter::filter`]), which selects
     /// every row. Empty for every other read.
     pub(crate) creator_slices: Vec<CreatorSliceFilter>,
-    /// The sequence range a row of this file takes when no piece expression selects it: the
-    /// range every candidate piece carries, or `None` when the candidates disagree.
+    /// The sequence range a row of this file takes when no shard expression selects it: the
+    /// range every candidate shard carries, or `None` when the candidates disagree.
     ///
     /// `None` makes the read fail on such a row instead of bounding it by the least advanced
-    /// cursor, which would deliver the rows a more advanced piece has already consumed.
+    /// cursor, which would deliver the rows a more advanced shard has already consumed.
     pub(crate) fallback_range: Option<SequenceRange>,
 }
 
-/// One piece cursor of a file, compiled for per-row evaluation.
+/// One shard cursor of a file, compiled for per-row evaluation.
 pub(crate) struct CreatorSliceFilter {
-    /// Physical expression selecting the piece, or `None` for the region's whole value domain,
+    /// Physical expression selecting the shard, or `None` for the region's whole value domain,
     /// which selects every row of the file.
     pub(crate) filter: Option<Arc<dyn PhysicalExpr>>,
-    /// The rows the piece still owes: `cursor < number <= until`, or `cursor < number` when
-    /// the piece states no upper bound.
+    /// The rows the shard still owes: `cursor < number <= until`, or `cursor < number` when
+    /// the shard states no upper bound.
     pub(crate) range: SequenceRange,
 }
 
@@ -466,7 +466,7 @@ impl RangeBase {
                 mask = mask.bitand(&partition_mask);
             }
             // Which rows of the file this read has already consumed: decided per row by the
-            // piece the row belongs to, not by one bound for the whole file.
+            // shard the row belongs to, not by one bound for the whole file.
             if !partition_filter.creator_slices.is_empty() {
                 let sequence_mask =
                     self.evaluate_creator_slices(&input, &record_batch, partition_filter, &mask)?;
@@ -724,26 +724,26 @@ impl RangeBase {
         Ok(mask)
     }
 
-    /// Computes the mask of rows this read still owes, resolved per row by the piece the row
+    /// Computes the mask of rows this read still owes, resolved per row by the shard the row
     /// belongs to.
     ///
-    /// A file that straddles several pieces delivers each row once, from a piece that still owes
+    /// A file that straddles several shards delivers each row once, from a shard that still owes
     /// it. Bounding the whole file by one cursor cannot do that — the least advanced one
-    /// re-delivers the rows a more advanced piece has already consumed, the most advanced one
-    /// drops the rows a lagging piece still owes.
+    /// re-delivers the rows a more advanced shard has already consumed, the most advanced one
+    /// drops the rows a lagging shard still owes.
     ///
-    /// The pieces may overlap: two distinct expressions of one domain can select the same row,
-    /// and a piece that names no expression ([`CreatorSliceFilter::filter`]) selects every row. A
-    /// row is kept while **any** piece that selects it still owes it under its own range; one
-    /// piece's range never widens another's, and the ranges are never merged into one.
+    /// The shards may overlap: two distinct expressions of one domain can select the same row,
+    /// and a shard that names no expression ([`CreatorSliceFilter::filter`]) selects every row. A
+    /// row is kept while **any** shard that selects it still owes it under its own range; one
+    /// shard's range never widens another's, and the ranges are never merged into one.
     ///
-    /// A row no piece expression selects has no piece to attribute it to, so it takes
+    /// A row no shard expression selects has no shard to attribute it to, so it takes
     /// [`PartitionFilterContext::fallback_range`], which exists only when every candidate
     /// carries the same range. Otherwise the read fails rather than guessing.
     ///
     /// Only a row the read still delivers is attributed: `surviving` holds the rows the earlier
     /// filters of `precise_filter_flat` kept, and a row they excluded — another region's row in
-    /// a shared file, say — has no piece here because this region's shard map says nothing about
+    /// a shared file, say — has no shard here because this region's shard map says nothing about
     /// it.
     fn evaluate_creator_slices(
         &self,
@@ -756,8 +756,8 @@ impl RangeBase {
         let slices = &partition_filter.creator_slices;
         let sequence_column = input.column(sequence_column_index(input.num_columns()));
 
-        // Per piece, the rows its expression selects and the rows its own range still owes. A
-        // piece that names no expression is the region's whole value domain and selects every
+        // Per shard, the rows its expression selects and the rows its own range still owes. A
+        // shard that names no expression is the region's whole value domain and selects every
         // row, so it is materialized as such rather than special-cased per row.
         let mut selected = Vec::with_capacity(slices.len());
         let mut owed = Vec::with_capacity(slices.len());
@@ -786,10 +786,10 @@ impl RangeBase {
             None => None,
         };
 
-        // A row is kept while any piece that selects it still owes it: `attributed` holds the
-        // rows some expression selects, `kept` the rows a selecting piece still owes. Pieces may
-        // overlap and a whole-domain piece selects every row, so resolving a row to one piece, or
-        // merging the pieces' ranges into one, would drop rows another piece still owes.
+        // A row is kept while any shard that selects it still owes it: `attributed` holds the
+        // rows some expression selects, `kept` the rows a selecting shard still owes. Shards may
+        // overlap and a whole-domain shard selects every row, so resolving a row to one shard, or
+        // merging the shards' ranges into one, would drop rows another shard still owes.
         let mut attributed = BooleanBuffer::new_unset(num_rows);
         let mut kept = BooleanBuffer::new_unset(num_rows);
         for (selects, owes) in selected.iter().zip(&owed) {
@@ -797,8 +797,8 @@ impl RangeBase {
             kept.bitor_assign(&selects.bitand(owes));
         }
 
-        // A row the earlier filters excluded has no piece here: another region's row in a shared
-        // file is not this region's to deliver, however this region's pieces are bounded.
+        // A row the earlier filters excluded has no shard here: another region's row in a shared
+        // file is not this region's to deliver, however this region's shards are bounded.
         let mut unattributed = !&attributed;
         unattributed.bitand_assign(surviving);
         kept.bitand_assign(surviving);
@@ -809,11 +809,11 @@ impl RangeBase {
         } else if let Some(row) = unattributed.set_indices().next() {
             // The reader states no fallback exactly while the candidates disagree, which the
             // refusal proves.
-            agreed_piece_rows_or_refuse(
+            agreed_shard_rows_or_refuse(
                 region_id,
                 &format!("a file of region {region_id}"),
                 slices,
-                &format!("row {} of {num_rows} matches no candidate piece", row + 1),
+                &format!("row {} of {num_rows} matches no candidate shard", row + 1),
             )?;
         }
 
@@ -879,7 +879,7 @@ impl RangeBase {
         }
 
         if columns.is_empty() {
-            // A context carrying only whole-domain piece cursors references no column, so there is
+            // A context carrying only whole-domain shard cursors references no column, so there is
             // nothing to project: the row count has to be stated instead.
             return RecordBatch::try_new_with_options(
                 arrow_schema.clone(),
@@ -1205,7 +1205,7 @@ mod tests {
 
     /// A flat batch of `(tag_0, sequence)` rows, encoded the way a file states the numbers its
     /// allocating region assigned.
-    fn piece_batch(rows: &[(&str, u64)]) -> RecordBatch {
+    fn shard_batch(rows: &[(&str, u64)]) -> RecordBatch {
         let metadata = Arc::new(sst_region_metadata());
         let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
         let mut tag_0 = StringDictionaryBuilder::<UInt32Type>::new();
@@ -1245,12 +1245,12 @@ mod tests {
     /// what excludes the rows of the others. Those rows carry no cursor of this region's shard
     /// map, so attributing them would refuse a read whose own rows are all attributable.
     ///
-    /// The pieces `[0, 3)` and `[3, 5)` are cursors 0 and 1 of the region that allocated the file's
+    /// The shards `[0, 3)` and `[3, 5)` are cursors 0 and 1 of the region that allocated the file's
     /// numbers, which owns the series `1` and `4` but not the series `7`.
     #[test]
     fn test_precise_filter_flat_attributes_only_the_rows_the_filters_keep() {
         // The series `1`, `4` and `7`, numbered 1..3 by their creator.
-        let batch = piece_batch(&[("1", 1), ("4", 2), ("7", 3)]);
+        let batch = shard_batch(&[("1", 1), ("4", 2), ("7", 3)]);
 
         let batch_schema = batch.schema();
         let tag_field = batch_schema.field(0);
@@ -1259,7 +1259,7 @@ mod tests {
             ConcreteDataType::from_arrow_type(tag_field.data_type()),
             tag_field.is_nullable(),
         )]));
-        let piece = |lo: &str, hi: &str, seq: u64| CreatorSliceFilter {
+        let shard = |lo: &str, hi: &str, seq: u64| CreatorSliceFilter {
             filter: Some(
                 partition_col("tag_0")
                     .gt_eq(Value::String(lo.into()))
@@ -1280,14 +1280,14 @@ mod tests {
                         .unwrap(),
                 ),
                 partition_schema: partition_schema.clone(),
-                creator_slices: vec![piece("0", "3", 0), piece("3", "5", 1)],
+                creator_slices: vec![shard("0", "3", 0), shard("3", "5", 1)],
                 fallback_range: None,
             });
             base
         };
 
         // The region owns the series `1` and `4`: the row of series `7` is excluded before
-        // anything attributes it to a piece, so the read keeps the two rows it owes.
+        // anything attributes it to a shard, so the read keeps the two rows it owes.
         let filtered = base("5")
             .precise_filter_flat(batch.clone(), false, false)
             .unwrap()
@@ -1301,7 +1301,7 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err, crate::error::Error::SequenceRangeUnsupported { .. }),
-            "a row inside the region window that no piece selects must fail the read: {err}"
+            "a row inside the region window that no shard selects must fail the read: {err}"
         );
     }
 

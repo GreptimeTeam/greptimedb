@@ -35,7 +35,7 @@ use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows
 async fn test_copy_region_from_drops_the_row_sequence_proof() {
     use store_api::storage::CursorShard;
 
-    use crate::engine::scan_slice_test::{piece_scan, scan_error};
+    use crate::engine::scan_slice_test::{scan_error, shard_scan};
     use crate::test_util::{build_rows_for_key, flush_region};
 
     let mut env = TestEnv::with_prefix("copy-region-row-sequence-proof").await;
@@ -108,9 +108,9 @@ async fn test_copy_region_from_drops_the_row_sequence_proof() {
     let err = scan_error(
         &engine,
         target_id,
-        // The copy relabels the file under the target's own creator id, so the piece the target
+        // The copy relabels the file under the target's own creator id, so the shard the target
         // holds is its own and the dispatch states it as such; the bytes still carry no proof.
-        piece_scan(target_id, vec![CursorShard::whole_domain(0)], 0, 10),
+        shard_scan(target_id, vec![CursorShard::whole_domain(0)], 0, 10),
     )
     .await;
     assert!(

@@ -17,8 +17,8 @@ use datafusion_expr::{col, lit};
 use store_api::storage::{RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region_in_domain, legacy_scan, piece, piece_cursor, piece_scan, put_two_pieces,
-    scan_row_sequences,
+    create_region_in_domain, legacy_scan, put_two_shards, scan_row_sequences, shard, shard_cursor,
+    shard_scan,
 };
 use crate::config::MitoConfig;
 use crate::test_util;
@@ -31,12 +31,12 @@ fn tag_filtered(request: &mut ScanRequest) {
 }
 
 /// A range-cache entry produced by a legacy read must not answer a physical-sequence read: the
-/// merged batch set carries no record of which piece produced a row, so replaying it would hand
+/// merged batch set carries no record of which shard produced a row, so replaying it would hand
 /// the caller rows the read has already consumed. The two scans below state the same filter and
 /// the same exact range over the same file, so only the missing opt-in keeps them apart.
 #[tokio::test]
-async fn test_piece_scan_does_not_replay_a_legacy_cached_range() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_not_replay_legacy_cache").await;
+async fn test_shard_scan_does_not_replay_a_legacy_cached_range() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_not_replay_legacy_cache").await;
     let engine = env
         .create_engine(MitoConfig {
             range_result_cache_size: ReadableSize::mb(64),
@@ -45,9 +45,9 @@ async fn test_piece_scan_does_not_replay_a_legacy_cached_range() {
         .await;
     let region = RegionId::new(1, 1);
 
-    // The pieces the reads below name are slices of `[0, 5)`, which is what the region routes.
-    let schema = create_region_in_domain(&engine, region, &piece("0", "5")).await;
-    put_two_pieces(&engine, region, &schema).await;
+    // The shards the reads below name are slices of `[0, 5)`, which is what the region routes.
+    let schema = create_region_in_domain(&engine, region, &shard("0", "5")).await;
+    put_two_shards(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
     // Warms the range cache with the legacy read of the rows above the floor 1.
@@ -60,9 +60,9 @@ async fn test_piece_scan_does_not_replay_a_legacy_cached_range() {
         "the legacy read delivers every row above its floor"
     );
 
-    // The same filter and range, decided per piece: the rows 2 and 3 were consumed by the piece
+    // The same filter and range, decided per shard: the rows 2 and 3 were consumed by the shard
     // the remaining rows belong to, so the cached legacy answer must not be replayed.
-    let mut exact = piece_scan(region, vec![piece_cursor("0", "5", 3)], 1, 20);
+    let mut exact = shard_scan(region, vec![shard_cursor("0", "5", 3)], 1, 20);
     tag_filtered(&mut exact);
     let rows = scan_row_sequences(&engine, region, exact).await;
     assert_eq!(
@@ -75,8 +75,8 @@ async fn test_piece_scan_does_not_replay_a_legacy_cached_range() {
 /// The other direction: a physical-sequence read keeps no range-cache entry, so the legacy read
 /// that follows it still sees every row above its own floor instead of the exact read's answer.
 #[tokio::test]
-async fn test_piece_scan_does_not_fill_the_range_cache() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_does_not_fill_cache").await;
+async fn test_shard_scan_does_not_fill_the_range_cache() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_does_not_fill_cache").await;
     let engine = env
         .create_engine(MitoConfig {
             range_result_cache_size: ReadableSize::mb(64),
@@ -85,12 +85,12 @@ async fn test_piece_scan_does_not_fill_the_range_cache() {
         .await;
     let region = RegionId::new(1, 1);
 
-    // The pieces the reads below name are slices of `[0, 5)`, which is what the region routes.
-    let schema = create_region_in_domain(&engine, region, &piece("0", "5")).await;
-    put_two_pieces(&engine, region, &schema).await;
+    // The shards the reads below name are slices of `[0, 5)`, which is what the region routes.
+    let schema = create_region_in_domain(&engine, region, &shard("0", "5")).await;
+    put_two_shards(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
-    let mut exact = piece_scan(region, vec![piece_cursor("0", "5", 3)], 1, 20);
+    let mut exact = shard_scan(region, vec![shard_cursor("0", "5", 3)], 1, 20);
     tag_filtered(&mut exact);
     let rows = scan_row_sequences(&engine, region, exact).await;
     assert_eq!(vec![(3000, 4), (4000, 5)], rows);

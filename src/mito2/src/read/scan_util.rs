@@ -1196,11 +1196,11 @@ pub(crate) fn scan_flat_mem_ranges(
             part_metrics.inc_build_reader_cost(build_reader_start.elapsed());
 
             while let Some(record_batch) = iter.next().transpose()? {
-                // A physical-sequence read decides every own row against its piece before
-                // delivering it, so a row a piece already consumed is not output again.
+                // A physical-sequence read decides every own row against its shard before
+                // delivering it, so a row a shard already consumed is not output again.
                 let Some(record_batch) = stream_ctx
                     .input
-                    .strict_memtable_piece_filter(record_batch)?
+                    .strict_memtable_shard_filter(record_batch)?
                 else {
                     continue;
                 };
@@ -1646,7 +1646,7 @@ pub fn build_flat_file_range_scan_stream(
             part_metrics.inc_build_reader_cost(build_cost);
 
             // Which rows of this file the read has already consumed: whichever region allocated
-            // a row's number decides, through the cursor of the piece the row belongs to. Only a
+            // a row's number decides, through the cursor of the shard the row belongs to. Only a
             // file whose region states no cursor this scan can use falls back to the scan's own
             // `(C, H]`, which bounds a local file's numbering, and fails closed for a foreign one.
             let (file_sequence_range, file_sequence_trusted) =

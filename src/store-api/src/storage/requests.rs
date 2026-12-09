@@ -71,7 +71,7 @@ pub struct CursorShard {
     pub until: Option<SequenceNumber>,
 }
 
-/// The cursor of every piece a request reads, keyed by the region that allocated the sequence
+/// The cursor of every shard a request reads, keyed by the region that allocated the sequence
 /// numbers. Shared between the request and the reader that resolves it, so the type is named once.
 pub type CreatorCursorShards = Arc<BTreeMap<u64, Vec<CursorShard>>>;
 

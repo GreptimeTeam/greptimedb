@@ -76,8 +76,8 @@ use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     ComputeArrowSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
-    JoinSnafu, PieceLayoutMismatchSnafu, RegionSequenceDomainBrokenSnafu, Result,
-    SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
+    JoinSnafu, RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    ShardLayoutMismatchSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -85,13 +85,13 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
-use crate::read::piece_cursor::PieceCursorBound;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
 use crate::read::scan_util::PartitionMetricsList;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::SeriesScan;
+use crate::read::shard_cursor::ShardCursorBound;
 use crate::read::stream::ScanBatchStream;
 use crate::read::unordered_scan::UnorderedScan;
 use crate::read::{BoxedRecordBatchStream, RecordBatch};
@@ -472,7 +472,7 @@ impl ScanRegion {
     /// Four checks happen here, before any file is pruned or any row is read:
     ///
     /// 1. a shard whose upper bound sits below its own cursor is an invalid request, not an empty
-    ///    range: it would silently deliver nothing for a piece that claims to owe rows;
+    ///    range: it would silently deliver nothing for a shard that claims to owe rows;
     /// 2. a physical-sequence read needs the exact `(C, H]` it is a row-level form of, so a scan
     ///    that could not prove one fails closed instead of reading through the non-exact path;
     /// 3. the request floor `C` is the region-level lower bound used to prune files, and it is a
@@ -483,7 +483,7 @@ impl ScanRegion {
     ///    a malformed one fails the request itself instead of the pruning of a file later on.
     ///
     /// The own region's shards are then capped at `H`: a row this region numbered above the
-    /// read's own snapshot does not exist yet in this read, so no piece owes it. A creator's
+    /// read's own snapshot does not exist yet in this read, so no shard owes it. A creator's
     /// shards are left alone, because the holder's `H` states nothing about another region's
     /// numbers.
     fn exact_creator_cursor_shards(
@@ -602,21 +602,21 @@ impl ScanRegion {
     ///   wider domain than this region now routes in contributes no row outside the routing
     ///   domain anyway, because the region filter drops them.
     /// * An adopted file's rows are read under the domain its creator wrote it in, narrowed by
-    ///   the domain this holder routes in ([`narrow_piece_domain`]). Neither the holder's whole
+    ///   the domain this holder routes in ([`narrow_shard_domain`]). Neither the holder's whole
     ///   domain nor the creator's original one stands in for that: the first would claim rows of
     ///   other domains, the second rows this holder never delivers.
     ///
     /// This region states its own domain whether or not it holds a row of it yet: a holder that is
-    /// still empty writes into that domain, and a piece read of it has to state which piece of it
+    /// still empty writes into that domain, and a shard read of it has to state which shard of it
     /// the caller has already consumed. Only the creators of adopted files come and go with the
     /// files themselves.
     ///
     /// `None` states the whole value domain, which is what an unpartitioned region or a
     /// whole-domain file states.
-    fn held_piece_layout(version: &Version) -> BTreeMap<u64, Vec<PieceDomain>> {
+    fn held_shard_layout(version: &Version) -> BTreeMap<u64, Vec<ShardDomain>> {
         let own = version.metadata.region_id.as_u64();
-        let own_domain = Self::region_piece_domain(version);
-        let mut held: BTreeMap<u64, Vec<PieceDomain>> = BTreeMap::new();
+        let own_domain = Self::region_shard_domain(version);
+        let mut held: BTreeMap<u64, Vec<ShardDomain>> = BTreeMap::new();
         held.entry(own).or_default().push(own_domain.clone());
         for file in version
             .ssts
@@ -629,7 +629,7 @@ impl ScanRegion {
             if meta.region_id.as_u64() == own {
                 continue;
             }
-            let domain = narrow_piece_domain(meta.partition_expr.as_deref(), own_domain.as_ref());
+            let domain = narrow_shard_domain(meta.partition_expr.as_deref(), own_domain.as_ref());
             held.entry(meta.region_id.as_u64())
                 .or_default()
                 .push(domain);
@@ -638,7 +638,7 @@ impl ScanRegion {
     }
 
     /// The value domain this region routes and writes its own rows in, as its metadata states it.
-    fn region_piece_domain(version: &Version) -> PieceDomain {
+    fn region_shard_domain(version: &Version) -> ShardDomain {
         // A metadata expression this build cannot read back is not a domain to compare with: the
         // read fails when the layout is stated rather than reading under a domain nobody proved.
         crate::region::parse_partition_expr(version.metadata.partition_expr.as_deref())
@@ -653,12 +653,12 @@ impl ScanRegion {
     /// not how far a read of it has come, so every entry states 0. A domain a creator holds no
     /// row in any more is no part of the layout: this states where the data is, not what a
     /// previous shape left behind.
-    fn discovered_piece_layout(version: &Version) -> CreatorCursorShards {
+    fn discovered_shard_layout(version: &Version) -> CreatorCursorShards {
         Arc::new(
-            Self::held_piece_layout(version)
+            Self::held_shard_layout(version)
                 .into_iter()
                 .map(|(creator, domains)| {
-                    let shards = piece_domain_identities(&domains)
+                    let shards = shard_domain_identities(&domains)
                         .into_iter()
                         .map(|domain| CursorShard::new(domain, 0))
                         .collect();
@@ -671,27 +671,27 @@ impl ScanRegion {
     /// Compares the layout the request states with the data this region actually holds, per
     /// creator, before a file is selected or a row is read.
     ///
-    /// A request of a piece read states, per creator, the pieces it expects to read; a piece is a
+    /// A request of a shard read states, per creator, the shards it expects to read; a shard is a
     /// value domain the creator's data was written under. This region holds, per creator, the
     /// domains it actually reads rows in — its own routing domain and every adopted file's domain
-    /// narrowed by it ([`Self::held_piece_layout`]) — which a repartition changes under the
+    /// narrowed by it ([`Self::held_shard_layout`]) — which a repartition changes under the
     /// caller: a split hands a target files of the source's domain, a merge gathers several
     /// creators under one holder, and a re-routed region keeps writing rows the dispatch does not
     /// describe yet. The stated layout then describes a previous shape, and reading on would
-    /// deliver rows no piece of it accounts for — or deliver a domain's rows twice, once per
+    /// deliver rows no shard of it accounts for — or deliver a domain's rows twice, once per
     /// holder that inherited it.
     ///
     /// So the two must state the **same value domains**, in both directions, creator by creator:
     /// a creator this region holds rows of must be stated, a stated creator must be one this
     /// region holds rows of, and the domains on both sides must be the same set. The comparison
     /// is over the values the domains admit, not over the number of entries: one domain stated as
-    /// two adjacent pieces is the same domain, and the pieces then keep their own cursors.
+    /// two adjacent shards is the same domain, and the shards then keep their own cursors.
     ///
     /// A layout that does not describe the data held fails the round instead of reading it, and
     /// the refusal names the layout this region holds, which is what the caller corrects the next
-    /// round with. That includes a creator whose pieces are all read out: it is still a piece the
+    /// round with. That includes a creator whose shards are all read out: it is still a shard the
     /// caller states, and its absence from the data held is as much a disagreement as any other.
-    fn validate_piece_layout(request: &ScanRequest, version: &Version) -> Result<()> {
+    fn validate_shard_layout(request: &ScanRequest, version: &Version) -> Result<()> {
         if !request.read_row_sequence {
             return Ok(());
         }
@@ -700,7 +700,7 @@ impl ScanRegion {
             // stated layout to disagree with.
             return Ok(());
         };
-        let held = Self::held_piece_layout(version);
+        let held = Self::held_shard_layout(version);
         let mut creators: BTreeSet<u64> = held.keys().copied().collect();
         creators.extend(stated.keys().copied());
 
@@ -710,8 +710,8 @@ impl ScanRegion {
                 return Self::refuse_layout(
                     version,
                     format!(
-                        "it reads rows of region {creator}, but the request states no piece of \
-                         that region: a piece read that omits a creator it holds cannot tell \
+                        "it reads rows of region {creator}, but the request states no shard of \
+                         that region: a shard read that omits a creator it holds cannot tell \
                          which rows of it the caller already consumed"
                     ),
                 );
@@ -720,8 +720,8 @@ impl ScanRegion {
                 return Self::refuse_layout(
                     version,
                     format!(
-                        "it reads rows of region {creator}, but the request states no piece of it \
-                         (an empty creator group): a piece read that names no piece of a region it \
+                        "it reads rows of region {creator}, but the request states no shard of it \
+                         (an empty creator group): a shard read that names no shard of a region it \
                          holds cannot tell which rows of it the caller already consumed"
                     ),
                 );
@@ -730,13 +730,13 @@ impl ScanRegion {
                 return Self::refuse_layout(
                     version,
                     format!(
-                        "the request states a piece of region {creator}, which this region reads no \
-                         row of: a piece of a creator whose data is not here has nothing to read"
+                        "the request states a shard of region {creator}, which this region reads no \
+                         row of: a shard of a creator whose data is not here has nothing to read"
                     ),
                 );
             }
-            let stated_domains = piece_domain_set(shards)?;
-            if piece_domain_sets_equal(&stated_domains, actual) {
+            let stated_domains = shard_domain_set(shards)?;
+            if shard_domain_sets_equal(&stated_domains, actual) {
                 continue;
             }
             return Self::refuse_layout(
@@ -744,8 +744,8 @@ impl ScanRegion {
                 format!(
                     "the request states {} for region {creator}, but this region reads {}: the two \
                      must be the same value domains before a row is read",
-                    describe_piece_domains(&stated_domains),
-                    describe_piece_domains(actual)
+                    describe_shard_domains(&stated_domains),
+                    describe_shard_domains(actual)
                 ),
             );
         }
@@ -754,10 +754,10 @@ impl ScanRegion {
 
     /// Fails the round with the layout this region holds.
     fn refuse_layout(version: &Version, reason: String) -> Result<()> {
-        PieceLayoutMismatchSnafu {
+        ShardLayoutMismatchSnafu {
             region_id: version.metadata.region_id,
             reason,
-            discovered: Self::discovered_piece_layout(version),
+            discovered: Self::discovered_shard_layout(version),
         }
         .fail()
     }
@@ -767,7 +767,7 @@ impl ScanRegion {
     async fn scan_input(mut self) -> Result<ScanInput> {
         if self.request.read_row_sequence && self.use_series_scan() {
             // The series reader builds its own streams from the series it collects and never
-            // applies a per-piece cursor, so it cannot serve a physical-sequence read.
+            // applies a per-shard cursor, so it cannot serve a physical-sequence read.
             return SequenceRangeUnsupportedSnafu {
                 region_id: self.region_id(),
                 min_seq: self.request.memtable_min_sequence.unwrap_or_default(),
@@ -1056,7 +1056,7 @@ impl ScanRegion {
             expr.collect_column_names(&mut extra_col_names);
         }
 
-        // A physical-sequence read resolves a row's piece from the columns its expression
+        // A physical-sequence read resolves a row's shard from the columns its expression
         // references, so those columns must be read too. They are internal: the output projection
         // happens after the flat batch, so adding them does not change the result schema.
         if self.request.read_row_sequence
@@ -1068,7 +1068,7 @@ impl ScanRegion {
                 };
                 let Ok(Some(expr)) = PartitionExpr::from_json_str(identity) else {
                     // An unreadable identity keeps the conservative file-level bound; the reader
-                    // reaches the same conclusion when it compiles the pieces.
+                    // reaches the same conclusion when it compiles the shards.
                     continue;
                 };
                 expr.collect_column_names(&mut extra_col_names);
@@ -1376,12 +1376,12 @@ pub struct ScanInput {
     /// Whether the scan keeps the physical `__sequence` column of a file another region
     /// created and filters its rows by [`ScanInput::creator_slice_cursors`].
     pub(crate) read_row_sequence: bool,
-    /// Per-region piece cursors of a physical-sequence read, keyed by the region that allocated
+    /// Per-region shard cursors of a physical-sequence read, keyed by the region that allocated
     /// the numbers ([`ScanRequest::creator_cursor_shards`]).
     pub(crate) creator_slice_cursors: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
-    /// The compiled row selectors of the pieces this read attributes rows by, shared by every
+    /// The compiled row selectors of the shards this read attributes rows by, shared by every
     /// range reader that decides a batch of them.
-    piece_selectors: Arc<Mutex<PieceSelectors>>,
+    shard_selectors: Arc<Mutex<ShardSelectors>>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
@@ -1461,7 +1461,7 @@ impl ScanInput {
             sequence_range: self.sequence_range,
             read_row_sequence: self.read_row_sequence,
             creator_slice_cursors: self.creator_slice_cursors.clone(),
-            piece_selectors: self.piece_selectors.clone(),
+            shard_selectors: self.shard_selectors.clone(),
             compaction: self.compaction,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
@@ -1513,7 +1513,7 @@ impl ScanInput {
                 sequence_range: None,
                 read_row_sequence: false,
                 creator_slice_cursors: None,
-                piece_selectors: Arc::new(Mutex::new(PieceSelectors::default())),
+                shard_selectors: Arc::new(Mutex::new(ShardSelectors::default())),
                 compaction: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
@@ -1582,8 +1582,8 @@ impl ScanInputBuilder {
             self.input.scan_memory_tracker = None;
         }
         let input = &self.input;
-        // A physical-sequence read filters rows by the cursor of the piece each row belongs to,
-        // and a cached range result carries no record of which piece produced a row: replaying
+        // A physical-sequence read filters rows by the cursor of the shard each row belongs to,
+        // and a cached range result carries no record of which shard produced a row: replaying
         // one for a different (or no) cursor set would hand the caller rows this read already
         // consumed. Such a read therefore keeps no range-cache entry of its own and never reuses
         // one.
@@ -1873,7 +1873,7 @@ impl ScanInputBuilder {
         self
     }
 
-    /// Sets the per-region piece cursors a physical-sequence read filters with.
+    /// Sets the per-region shard cursors a physical-sequence read filters with.
     #[must_use]
     pub(crate) fn with_creator_slice_cursors(
         mut self,
@@ -2367,8 +2367,8 @@ impl ScanInput {
         self.mapper.metadata()
     }
 
-    /// The pieces of this region's own numbering the request states, if it states any.
-    fn own_piece_shards(&self) -> Option<Vec<CursorShard>> {
+    /// The shards of this region's own numbering the request states, if it states any.
+    fn own_shards(&self) -> Option<Vec<CursorShard>> {
         let own = self.region_metadata().region_id.as_u64();
         self.creator_slice_cursors
             .as_ref()
@@ -2377,19 +2377,19 @@ impl ScanInput {
             .cloned()
     }
 
-    /// Filters a batch of this region's own memtable rows down to the rows the pieces it was
+    /// Filters a batch of this region's own memtable rows down to the rows the shards it was
     /// given still owe, before any of them is delivered.
     ///
     /// A memtable range is bounded by one floor for the whole region, so a row a more advanced
-    /// piece has already consumed would otherwise be delivered by a lagging piece's read. Each row
-    /// is therefore decided against the piece whose expression selects it: it is delivered only
-    /// while that piece still owes its number, exactly as a file's rows are.
+    /// shard has already consumed would otherwise be delivered by a lagging shard's read. Each row
+    /// is therefore decided against the shard whose expression selects it: it is delivered only
+    /// while that shard still owes its number, exactly as a file's rows are.
     ///
-    /// A row no expression selects is kept while any piece still owes its number: the pieces need
+    /// A row no expression selects is kept while any shard still owes its number: the shards need
     /// not cover every value domain, they only keep the rows they do not owe out. A batch is left
-    /// alone only when the request states no piece of this region at all — then one region-level
+    /// alone only when the request states no shard of this region at all — then one region-level
     /// floor bounds every own row.
-    pub(crate) fn strict_memtable_piece_filter(
+    pub(crate) fn strict_memtable_shard_filter(
         &self,
         batch: RecordBatch,
     ) -> Result<Option<RecordBatch>> {
@@ -2399,7 +2399,7 @@ impl ScanInput {
         if batch.num_rows() == 0 {
             return Ok(None);
         }
-        let Some(shards) = self.own_piece_shards() else {
+        let Some(shards) = self.own_shards() else {
             return Ok(Some(batch));
         };
         let sequence_column = delivered_sequences(&batch).with_context(|| UnexpectedSnafu {
@@ -2409,20 +2409,20 @@ impl ScanInput {
                 self.region_metadata().region_id
             ),
         })?;
-        let selecting = self.piece_expression_masks(&shards, &batch)?;
-        let owed = owed_piece_rows(&shards, sequence_column)?;
+        let selecting = self.shard_expression_masks(&shards, &batch)?;
+        let owed = owed_shard_rows(&shards, sequence_column)?;
 
-        // A row is kept while a piece that selects it still owes its number, and the pieces may
-        // overlap, so every selecting piece is consulted instead of one piece per row.
-        let attributed = rows_selected_by_any_piece(&selecting, batch.num_rows());
+        // A row is kept while a shard that selects it still owes its number, and the shards may
+        // overlap, so every selecting shard is consulted instead of one shard per row.
+        let attributed = rows_selected_by_any_shard(&selecting, batch.num_rows());
         let mut kept = BooleanBuffer::new_unset(batch.num_rows());
         for (selects, owes) in selecting.iter().zip(&owed) {
             kept.bitor_assign(&selects.bitand(owes));
         }
-        // A row no expression selects has no piece to be delivered under.
+        // A row no expression selects has no shard to be delivered under.
         let unattributed = !&attributed;
         if unattributed.set_indices().next().is_some() {
-            // Such a row is kept while some piece still owes it: the pieces need not cover every
+            // Such a row is kept while some shard still owes it: the shards need not cover every
             // value domain, they only keep the rows they do not owe out.
             let mut owed_any = BooleanBuffer::new_unset(batch.num_rows());
             for owes in &owed {
@@ -2439,16 +2439,16 @@ impl ScanInput {
         Ok(Some(filtered))
     }
 
-    /// The rows of `batch` each piece expression selects, in shard order: a piece that names no
+    /// The rows of `batch` each shard expression selects, in shard order: a shard that names no
     /// expression selects every row, so its mask is stated as such.
-    fn piece_expression_masks(
+    fn shard_expression_masks(
         &self,
         shards: &[CursorShard],
         batch: &RecordBatch,
     ) -> Result<Vec<BooleanBuffer>> {
         let mut masks = Vec::with_capacity(shards.len());
         for shard in shards {
-            let Some(selector) = self.piece_selector(shard, &batch.schema())? else {
+            let Some(selector) = self.shard_selector(shard, &batch.schema())? else {
                 masks.push(BooleanBuffer::new_set(batch.num_rows()));
                 continue;
             };
@@ -2457,19 +2457,19 @@ impl ScanInput {
         Ok(masks)
     }
 
-    /// The compiled expression of the piece `shard` names, or `None` for a piece that selects the
-    /// whole domain.
+    /// The compiled expression of the domain `shard` names, or `None` for a shard that selects
+    /// the whole domain.
     ///
-    /// Every batch of every range this read delivers is attributed by the same handful of pieces,
+    /// Every batch of every range this read delivers is attributed by the same handful of shards,
     /// so an expression is compiled once for the batch schema it runs against — a converted batch
     /// that states another schema recompiles them — instead of once per batch.
-    fn piece_selector(
+    fn shard_selector(
         &self,
         shard: &CursorShard,
         schema: &datatypes::arrow::datatypes::SchemaRef,
     ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
         let mut selectors = self
-            .piece_selectors
+            .shard_selectors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         selectors.recompile_for(schema);
@@ -2489,7 +2489,7 @@ impl ScanInput {
                         expr: identity.to_string(),
                     })?;
                 // An identity that names no expression reads back as the whole domain, the way the
-                // reader collapses such a piece.
+                // reader collapses such a shard.
                 expr.map(|expr| {
                     expr.try_as_physical_expr(schema)
                         .context(InvalidPartitionExprSnafu {
@@ -2500,7 +2500,7 @@ impl ScanInput {
             }
             None => None,
         };
-        selectors.compiled.push(PieceSelector {
+        selectors.compiled.push(ShardSelector {
             identity: shard.partition_expr.clone(),
             filter: compiled.clone(),
         });
@@ -2513,17 +2513,17 @@ impl ScanInput {
         file.meta_ref().region_id != self.region_metadata().region_id
     }
 
-    /// The file-level row filter of a physical-sequence read of `file`: the piece cursors of the
+    /// The file-level row filter of a physical-sequence read of `file`: the shard cursors of the
     /// region that allocated its numbers, which is what bounds the file before any row is read.
     ///
-    /// The cursors are the pieces of the file's own region, and the filter is the *conservative*
+    /// The cursors are the shards of the file's own region, and the filter is the *conservative*
     /// one they allow: the least advanced cursor bounds the file from below, and from above only
-    /// when every piece states a bound — the greatest of them, since a row above its own piece's
-    /// bound is refused per row, but a row below another piece's bound must not be dropped here.
+    /// when every shard states a bound — the greatest of them, since a row above its own shard's
+    /// bound is refused per row, but a row below another shard's bound must not be dropped here.
     /// The per-row rule ([`ScanInput::creator_slice_cursors`]) is the exact one.
     ///
     /// A region's **own** files are bounded the same way, and additionally by the scan's own
-    /// `H`: their rows carry this region's numbers, so `H` bounds them whenever no piece states a
+    /// `H`: their rows carry this region's numbers, so `H` bounds them whenever no shard states a
     /// bound. A creator's numbers are not bounded by any statement of this region, so an adopted
     /// file stays unbounded above instead.
     ///
@@ -2578,11 +2578,11 @@ impl ScanInput {
         }))
     }
 
-    /// The piece cursors a physical-sequence read of `file` decides each row against: those of
+    /// The shard cursors a physical-sequence read of `file` decides each row against: those of
     /// the region that allocated its numbers.
     ///
     /// A file carrying this region's own numbers is read the same way — the cursors are then this
-    /// region's own pieces — so that a row is compared against the cursor of the piece it belongs
+    /// region's own shards — so that a row is compared against the cursor of the shard it belongs
     /// to rather than against one floor for the whole region.
     ///
     /// `None` means the per-row rule cannot narrow the file's floor any further: no cursor of the
@@ -2767,7 +2767,7 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
 }
 
 /// One value domain as this layer compares it: `None` is the whole domain.
-type PieceDomain = Option<PartitionExpr>;
+type ShardDomain = Option<PartitionExpr>;
 
 /// The rows a file is read with: the domain its creator wrote it in, narrowed by the domain this
 /// holder routes in, because the region filter drops the rows outside it.
@@ -2775,10 +2775,10 @@ type PieceDomain = Option<PartitionExpr>;
 /// The narrowing is [`PartitionExpr::and`], and the result is [`PartitionExpr::canonicalize`]d so
 /// that it is stated in the same form every parsed domain is, which is what makes the two
 /// comparable. `None` is the whole domain, which contributes nothing to narrow.
-fn narrow_piece_domain(
+fn narrow_shard_domain(
     file: Option<&PartitionExpr>,
     holder: Option<&PartitionExpr>,
-) -> PieceDomain {
+) -> ShardDomain {
     match (file, holder) {
         (None, holder) => holder.cloned(),
         (file, None) => file.cloned(),
@@ -2789,9 +2789,9 @@ fn narrow_piece_domain(
     }
 }
 
-/// The domains a creator's stated pieces name; a piece whose identity this build cannot read back
+/// The domains a creator's stated shards name; a shard whose identity this build cannot read back
 /// fails the request itself, because it names no domain to compare with the one held.
-fn piece_domain_set(shards: &[CursorShard]) -> Result<Vec<PieceDomain>> {
+fn shard_domain_set(shards: &[CursorShard]) -> Result<Vec<ShardDomain>> {
     shards
         .iter()
         .map(|shard| match shard.partition_expr.as_deref() {
@@ -2808,21 +2808,21 @@ fn piece_domain_set(shards: &[CursorShard]) -> Result<Vec<PieceDomain>> {
 
 /// Whether the two sets of domains state the same value domains.
 ///
-/// The pieces one creator states are the domains one read covers, so they are combined into the
+/// The shards one creator states are the domains one read covers, so they are combined into the
 /// single expression their disjunction states — with [`PartitionExpr`]'s own constructors — and
 /// handed to [`partition::simplify::simplify_merged_partition_expr`], which merges the adjacent
 /// ranges of a partitioned region and leaves every shape it cannot prove unchanged. The two sides
 /// are then compared by [`PartitionExpr`]'s own equality, so a domain a dispatch states as several
-/// adjacent pieces is the one domain it covers, while a pair the simplifier leaves different stays
+/// adjacent shards is the one domain it covers, while a pair the simplifier leaves different stays
 /// a disagreement: this layer proves nothing about what an expression admits.
 ///
-/// A domain a creator states once per cursor is one domain, so identical pieces are folded once
+/// A domain a creator states once per cursor is one domain, so identical shards are folded once
 /// before the disjunction is built.
 ///
 /// `None` states the whole value domain on both sides and is compared as such: it absorbs nothing
 /// it is not, and it equals only a side that also covers the whole domain.
-fn piece_domain_sets_equal(stated: &[PieceDomain], actual: &[PieceDomain]) -> bool {
-    piece_domain_union(stated) == piece_domain_union(actual)
+fn shard_domain_sets_equal(stated: &[ShardDomain], actual: &[ShardDomain]) -> bool {
+    shard_domain_union(stated) == shard_domain_union(actual)
 }
 
 /// The domain `domains` cover together, as the simplifier states their disjunction; `None` for the
@@ -2830,10 +2830,10 @@ fn piece_domain_sets_equal(stated: &[PieceDomain], actual: &[PieceDomain]) -> bo
 ///
 /// The domains are folded into the disjunction in canonical order, so the union a set states does
 /// not depend on the order its domains were listed in: the simplifier keeps a disjunction it cannot
-/// merge as written, and `held_piece_layout` lists a holder's files in hash order while
-/// `discovered_piece_layout` states them sorted — a caller that re-dispatches the exact layout a
+/// merge as written, and `held_shard_layout` lists a holder's files in hash order while
+/// `discovered_shard_layout` states them sorted — a caller that re-dispatches the exact layout a
 /// refusal reported must be compared against the same union the refusal was computed from.
-fn piece_domain_union(domains: &[PieceDomain]) -> PieceDomain {
+fn shard_domain_union(domains: &[ShardDomain]) -> ShardDomain {
     let mut distinct: Vec<PartitionExpr> = Vec::with_capacity(domains.len());
     for domain in domains {
         let Some(expr) = domain else {
@@ -2858,7 +2858,7 @@ fn piece_domain_union(domains: &[PieceDomain]) -> PieceDomain {
 }
 
 /// The canonical identities of `domains`, deduplicated, for stating a layout back.
-fn piece_domain_identities(domains: &[PieceDomain]) -> Vec<Option<String>> {
+fn shard_domain_identities(domains: &[ShardDomain]) -> Vec<Option<String>> {
     let mut identities: Vec<Option<String>> = domains
         .iter()
         .map(|domain| domain.as_ref().and_then(|expr| expr.as_json_str().ok()))
@@ -2869,33 +2869,33 @@ fn piece_domain_identities(domains: &[PieceDomain]) -> Vec<Option<String>> {
 }
 
 /// `domains` rendered for a refusal: the value domains it names.
-fn describe_piece_domains(domains: &[PieceDomain]) -> String {
-    let names: Vec<String> = piece_domain_identities(domains)
+fn describe_shard_domains(domains: &[ShardDomain]) -> String {
+    let names: Vec<String> = shard_domain_identities(domains)
         .into_iter()
         .map(|identity| identity.unwrap_or_else(|| "whole value domain".to_string()))
         .collect();
     format!("[{}]", names.join(", "))
 }
 
-/// One piece this read attributes rows by, compiled for the schema of the batches it decides.
-struct PieceSelector {
-    /// The identity of the piece ([`CursorShard::partition_expr`]), `None` for a piece that names
+/// One shard this read attributes rows by, compiled for the schema of the batches it decides.
+struct ShardSelector {
+    /// The identity of the shard ([`CursorShard::partition_expr`]), `None` for a shard that names
     /// no expression and therefore selects every row.
     identity: Option<String>,
-    /// The expression selecting the piece's rows; `None` for the piece above.
+    /// The expression selecting the shard's rows; `None` for the shard above.
     filter: Option<Arc<dyn PhysicalExpr>>,
 }
 
-/// The pieces this read attributes rows by, compiled for the schema its batches carry.
+/// The shards this read attributes rows by, compiled for the schema its batches carry.
 #[derive(Default)]
-struct PieceSelectors {
+struct ShardSelectors {
     /// The schema the selectors below were compiled against; a batch that states another one
     /// replaces every one of them.
     schema: Option<datatypes::arrow::datatypes::SchemaRef>,
-    compiled: Vec<PieceSelector>,
+    compiled: Vec<ShardSelector>,
 }
 
-impl PieceSelectors {
+impl ShardSelectors {
     /// Compiles every selector again when `schema` is not the one they were compiled for.
     fn recompile_for(&mut self, schema: &datatypes::arrow::datatypes::SchemaRef) {
         if self.schema.as_ref().is_some_and(|compiled| {
@@ -2909,7 +2909,7 @@ impl PieceSelectors {
 }
 
 /// The rows of `batch` that `selector` selects, a null result counting as unselected the way the
-/// reader's own piece filter counts it.
+/// reader's own shard filter counts it.
 fn selected_rows(selector: &dyn PhysicalExpr, batch: &RecordBatch) -> Result<BooleanBuffer> {
     let selected = selector
         .evaluate(batch)
@@ -2920,7 +2920,7 @@ fn selected_rows(selector: &dyn PhysicalExpr, batch: &RecordBatch) -> Result<Boo
         .as_any()
         .downcast_ref::<BooleanArray>()
         .with_context(|| UnexpectedSnafu {
-            reason: format!("the piece expression {selector} does not select a boolean column"),
+            reason: format!("the shard expression {selector} does not select a boolean column"),
         })?;
     let mut mask = selected.values().clone();
     if let Some(nulls) = selected.nulls() {
@@ -2929,11 +2929,11 @@ fn selected_rows(selector: &dyn PhysicalExpr, batch: &RecordBatch) -> Result<Boo
     Ok(mask)
 }
 
-/// The rows of a batch some piece expression selects.
+/// The rows of a batch some shard expression selects.
 ///
-/// This is the union over the pieces: two distinct expressions of one domain can select the same
-/// row, and a piece that names no expression selects every row.
-fn rows_selected_by_any_piece(selecting: &[BooleanBuffer], num_rows: usize) -> BooleanBuffer {
+/// This is the union over the shards: two distinct expressions of one domain can select the same
+/// row, and a shard that names no expression selects every row.
+fn rows_selected_by_any_shard(selecting: &[BooleanBuffer], num_rows: usize) -> BooleanBuffer {
     let mut selected = BooleanBuffer::new_unset(num_rows);
     for selects in selecting {
         selected.bitor_assign(selects);
@@ -2941,8 +2941,8 @@ fn rows_selected_by_any_piece(selecting: &[BooleanBuffer], num_rows: usize) -> B
     selected
 }
 
-/// The rows each piece still owes, one mask per piece in shard order.
-fn owed_piece_rows(
+/// The rows each shard still owes, one mask per shard, in the order the shards are stated.
+fn owed_shard_rows(
     shards: &[CursorShard],
     sequence_column: &UInt64Array,
 ) -> Result<Vec<BooleanBuffer>> {
@@ -3009,7 +3009,7 @@ pub(crate) fn exact_sequence_range(
     // same snapshot the files are selected from before any file capability is: the refusal
     // states the layout this region actually holds, which is what repairs a dispatch, while a
     // per-file proof failure cannot.
-    ScanRegion::validate_piece_layout(request, version)?;
+    ScanRegion::validate_shard_layout(request, version)?;
     if request.skip_sst_files {
         return Ok((Vec::new(), None));
     }
@@ -5201,7 +5201,7 @@ mod tests {
     /// refusal reports would otherwise be two different expressions of the same domains, and a
     /// caller re-dispatching the exact layout a refusal stated would be refused again.
     #[test]
-    fn test_piece_domain_union_is_independent_of_listing_order() {
+    fn test_shard_domain_union_is_independent_of_listing_order() {
         use datatypes::value::Value;
         use partition::expr::{Operand, RestrictedOp};
 
@@ -5223,10 +5223,10 @@ mod tests {
         let reported = [Some(tag_is_seven()), Some(tag_is_null())];
 
         assert!(
-            piece_domain_sets_equal(&listed, &reported),
+            shard_domain_sets_equal(&listed, &reported),
             "a refusal reports the held domains sorted; re-dispatching that layout must state \
              the same union the refusal was computed from"
         );
-        assert_eq!(piece_domain_union(&listed), piece_domain_union(&reported));
+        assert_eq!(shard_domain_union(&listed), shard_domain_union(&reported));
     }
 }

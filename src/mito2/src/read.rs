@@ -21,7 +21,6 @@ pub mod flat_dedup;
 pub mod flat_merge;
 pub mod flat_projection;
 pub mod last_row;
-pub(crate) mod piece_cursor;
 pub mod projection;
 pub(crate) mod prune;
 pub(crate) mod pruner;
@@ -35,6 +34,7 @@ pub mod scan_region;
 pub mod scan_util;
 pub(crate) mod seq_scan;
 pub mod series_scan;
+pub(crate) mod shard_cursor;
 pub mod stream;
 pub(crate) mod unordered_scan;
 

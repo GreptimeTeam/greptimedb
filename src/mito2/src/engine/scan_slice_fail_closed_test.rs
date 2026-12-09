@@ -21,8 +21,8 @@ use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, Se
 use store_api::storage::{CursorShard, RegionId, ScanRequest};
 
 use super::scan_slice_test::{
-    create_region, legacy_scan, piece, piece_cursor, piece_identity, piece_scan, scan_error,
-    scan_open_error, scan_row_sequences, with_own_piece,
+    create_region, legacy_scan, scan_error, scan_open_error, scan_row_sequences, shard,
+    shard_cursor, shard_identity, shard_scan, with_own_shard,
 };
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -218,7 +218,7 @@ async fn reported_range(
     probe: ScanRequest,
 ) -> String {
     let err = scan_open_error(engine, region, probe).await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a dispatch that does not describe the data held must refuse the round: {err}");
     };
     discovered
@@ -228,10 +228,10 @@ async fn reported_range(
         .expect("the reported layout names the creator and its expression")
 }
 
-/// Two cursors, 0 and 1, on the same stated domain: the row each piece owes still comes from its
+/// Two cursors, 0 and 1, on the same stated domain: the row each shard owes still comes from its
 /// own lower bound.
-fn piece_shards(lo: &str, hi: &str) -> Vec<CursorShard> {
-    vec![piece_cursor(lo, hi, 0), piece_cursor(lo, hi, 1)]
+fn cursor_shards(lo: &str, hi: &str) -> Vec<CursorShard> {
+    vec![shard_cursor(lo, hi, 0), shard_cursor(lo, hi, 1)]
 }
 
 /// Creates the target region of a repartition in `partition_expr`, returning its schema.
@@ -288,7 +288,7 @@ async fn build_shared_source_file(
     let request = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
         .insert_option("preserve_row_sequence", "true")
-        .partition_expr_json(Some(piece_identity("0", "6")))
+        .partition_expr_json(Some(shard_identity("0", "6")))
         .build();
     let schema = test_util::rows_schema(&request);
     engine
@@ -304,16 +304,16 @@ async fn build_shared_source_file(
     only_file(engine, source)
 }
 
-/// An unpartitioned region reads its whole value domain, so pieces that only slice a window of
+/// An unpartitioned region reads its whole value domain, so shards that only slice a window of
 /// it leave the rest of the rows unaccounted for: the round is refused before a row is read, and
 /// the refusal states the domain the region actually reads.
 #[tokio::test]
-async fn test_piece_scan_fails_when_no_piece_selects_a_row() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_fails_unattributed_row").await;
+async fn test_shard_scan_fails_when_no_shard_selects_a_row() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_fails_unattributed_row").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    // The rows of the pieces `[0, 5)` and `[5, 9)`, plus one series outside both of them.
+    // The rows of the shards `[0, 5)` and `[5, 9)`, plus one series outside both of them.
     let schema = create_region(&engine, region, "primary_key").await;
     let mut rows = test_util::build_rows_for_key("1", 0, 5, 0);
     rows.extend(test_util::build_rows_for_key("6", 5, 6, 0));
@@ -332,16 +332,16 @@ async fn test_piece_scan_fails_when_no_piece_selects_a_row() {
     let err = scan_open_error(
         &engine,
         region,
-        piece_scan(
+        shard_scan(
             region,
-            vec![piece_cursor("0", "5", 5), piece_cursor("5", "9", 2)],
+            vec![shard_cursor("0", "5", 5), shard_cursor("5", "9", 2)],
             1,
             20,
         ),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
-        panic!("pieces that leave the region's whole domain uncovered must fail the read: {err}");
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
+        panic!("shards that leave the region's whole domain uncovered must fail the read: {err}");
     };
     assert_eq!(
         BTreeMap::from([(region.as_u64(), vec![CursorShard::whole_domain(0)])]),
@@ -351,11 +351,11 @@ async fn test_piece_scan_fails_when_no_piece_selects_a_row() {
 }
 
 /// An adopted file's rows belong to the region that allocated them, so a dispatch that names no
-/// piece of that creator describes none of the rows the holder inherited: the round is refused
+/// shard of that creator describes none of the rows the holder inherited: the round is refused
 /// before a row is read, rather than reading them whole.
 #[tokio::test]
-async fn test_piece_scan_fails_for_adopted_rows_without_a_creator_cursor() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_fails_adopted_without_cursor").await;
+async fn test_shard_scan_fails_for_adopted_rows_without_a_creator_cursor() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_fails_adopted_without_cursor").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let target = RegionId::new(1, 1);
@@ -366,7 +366,7 @@ async fn test_piece_scan_fails_for_adopted_rows_without_a_creator_cursor() {
 
     // The only cursor this read states belongs to the holder, which allocated none of the file's
     // numbers.
-    let mut request = piece_scan(target, vec![CursorShard::whole_domain(0)], 0, 10);
+    let mut request = shard_scan(target, vec![CursorShard::whole_domain(0)], 0, 10);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([(
         target.as_u64(),
         vec![CursorShard::whole_domain(0)],
@@ -377,8 +377,8 @@ async fn test_piece_scan_fails_for_adopted_rows_without_a_creator_cursor() {
             .contains(&format!("region {}", source.as_u64())),
         "the refusal names the creator the dispatch omits: {err}"
     );
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
-        panic!("a dispatch that names no piece of the inherited creator must fail: {err}");
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
+        panic!("a dispatch that names no shard of the inherited creator must fail: {err}");
     };
     assert_eq!(
         BTreeMap::from([
@@ -394,8 +394,8 @@ async fn test_piece_scan_fails_for_adopted_rows_without_a_creator_cursor() {
 /// admission barrier the holder virtualizes every row to: the barrier says when the file was
 /// admitted, so it cannot tell a consumed row from a live one.
 #[tokio::test]
-async fn test_piece_scan_reads_the_creator_numbers_not_the_barrier() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_creator_numbers").await;
+async fn test_shard_scan_reads_the_creator_numbers_not_the_barrier() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_creator_numbers").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let target = RegionId::new(1, 1);
@@ -409,8 +409,8 @@ async fn test_piece_scan_reads_the_creator_numbers_not_the_barrier() {
     let rows = scan_row_sequences(
         &engine,
         target,
-        with_own_piece(
-            piece_scan(source, vec![CursorShard::whole_domain(0)], 0, 10),
+        with_own_shard(
+            shard_scan(source, vec![CursorShard::whole_domain(0)], 0, 10),
             target,
             vec![CursorShard::whole_domain(0)],
         ),
@@ -426,8 +426,8 @@ async fn test_piece_scan_reads_the_creator_numbers_not_the_barrier() {
     let rows = scan_row_sequences(
         &engine,
         target,
-        with_own_piece(
-            piece_scan(source, vec![CursorShard::whole_domain(2)], 0, 10),
+        with_own_shard(
+            shard_scan(source, vec![CursorShard::whole_domain(2)], 0, 10),
             target,
             vec![CursorShard::whole_domain(0)],
         ),
@@ -449,11 +449,11 @@ async fn test_piece_scan_reads_the_creator_numbers_not_the_barrier() {
     );
 }
 
-/// A piece expression this build cannot read back cannot decide a row's piece, and guessing would
+/// A shard expression this build cannot read back cannot decide a row's shard, and guessing would
 /// drop rows, so the read fails instead of falling back to a bound of another domain.
 #[tokio::test]
-async fn test_piece_scan_fails_on_an_unreadable_piece_expression() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_unreadable_expression").await;
+async fn test_shard_scan_fails_on_an_unreadable_shard_expression() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_unreadable_expression").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -486,7 +486,7 @@ async fn test_piece_scan_fails_on_an_unreadable_piece_expression() {
     let err = scan_error(&engine, region, request).await;
     assert!(
         matches!(err, Error::InvalidPartitionExpr { .. }),
-        "a piece expression that cannot be read back must fail the read: {err}"
+        "a shard expression that cannot be read back must fail the read: {err}"
     );
 }
 
@@ -495,8 +495,8 @@ async fn test_piece_scan_fails_on_an_unreadable_piece_expression() {
 /// the creator's shard states above the holder's `H` still holds. Capping such a file with the
 /// holder's `H` would silently drop rows the creator numbered above it.
 #[tokio::test]
-async fn test_piece_scan_does_not_cap_adopted_rows_by_the_holder_snapshot() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_adopted_holder_snapshot").await;
+async fn test_shard_scan_does_not_cap_adopted_rows_by_the_holder_snapshot() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_adopted_holder_snapshot").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let target = RegionId::new(1, 1);
@@ -510,8 +510,8 @@ async fn test_piece_scan_does_not_cap_adopted_rows_by_the_holder_snapshot() {
     let rows = scan_row_sequences(
         &engine,
         target,
-        with_own_piece(
-            piece_scan(
+        with_own_shard(
+            shard_scan(
                 source,
                 vec![CursorShard::whole_domain(1).with_until(6)],
                 0,
@@ -534,8 +534,8 @@ async fn test_piece_scan_does_not_cap_adopted_rows_by_the_holder_snapshot() {
 /// row of it and report the delta as complete, while the caller may still owe them. The read
 /// refuses the file instead of ending empty.
 #[tokio::test]
-async fn test_piece_scan_refuses_an_adopted_file_without_original_numbers() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_adopted_without_original_numbers").await;
+async fn test_shard_scan_refuses_an_adopted_file_without_original_numbers() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_adopted_without_original_numbers").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let target = RegionId::new(1, 1);
@@ -544,12 +544,12 @@ async fn test_piece_scan_refuses_an_adopted_file_without_original_numbers() {
     create_target(&engine, target).await;
     adopt_file(&engine, target, source_file).await;
 
-    // A dispatch that names no piece at all is refused for the layout it does not state,
+    // A dispatch that names no shard at all is refused for the layout it does not state,
     // before file selection: the refusal reports every domain this holder reads, which is
-    // what repairs the next dispatch, while a file-proof error names no piece to repair.
+    // what repairs the next dispatch, while a file-proof error names no shard to repair.
     let empty_dispatch = ScanRequest {
         creator_cursor_shards: Some(Arc::new(BTreeMap::new())),
-        ..piece_scan(
+        ..shard_scan(
             source,
             vec![CursorShard::whole_domain(0).with_until(2)],
             0,
@@ -557,7 +557,7 @@ async fn test_piece_scan_refuses_an_adopted_file_without_original_numbers() {
         )
     };
     let err = scan_open_error(&engine, target, empty_dispatch).await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!(
             "an empty dispatch must be refused for the layout it does not describe, not for a \
              file that cannot prove its numbers: {err}"
@@ -576,8 +576,8 @@ async fn test_piece_scan_refuses_an_adopted_file_without_original_numbers() {
     let err = scan_error(
         &engine,
         target,
-        with_own_piece(
-            piece_scan(
+        with_own_shard(
+            shard_scan(
                 source,
                 vec![CursorShard::whole_domain(0).with_until(2)],
                 0,
@@ -612,8 +612,8 @@ async fn test_piece_scan_refuses_an_adopted_file_without_original_numbers() {
 /// cannot make the old file's bytes state the number each row was allocated, so the read must
 /// refuse it rather than prune it at its barrier and report the delta as complete.
 #[tokio::test]
-async fn test_piece_scan_refuses_a_local_file_without_original_numbers() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_local_without_original_numbers").await;
+async fn test_shard_scan_refuses_a_local_file_without_original_numbers() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_local_without_original_numbers").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -664,7 +664,7 @@ async fn test_piece_scan_refuses_a_local_file_without_original_numbers() {
     let err = scan_error(
         &engine,
         region,
-        piece_scan(region, vec![CursorShard::whole_domain(3)], 3, 20),
+        shard_scan(region, vec![CursorShard::whole_domain(3)], 3, 20),
     )
     .await;
     assert!(
@@ -683,16 +683,16 @@ async fn test_piece_scan_refuses_a_local_file_without_original_numbers() {
 }
 
 /// Adding up the candidate ranges and filtering the rows afterwards would deliver a row none of
-/// the pieces selects: the union of `(5, +inf)` and `(0, +inf)` covers the number 7, but the row
-/// carrying it belongs to neither piece's value domain. The request is refused before a row is
-/// read, because its pieces do not describe the whole domain the region reads.
+/// the shards selects: the union of `(5, +inf)` and `(0, +inf)` covers the number 7, but the row
+/// carrying it belongs to neither shard's value domain. The request is refused before a row is
+/// read, because its shards do not describe the whole domain the region reads.
 #[tokio::test]
-async fn test_piece_scan_refuses_an_unattributed_row_inside_the_union_of_the_ranges() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_unattributed_in_union").await;
+async fn test_shard_scan_refuses_an_unattributed_row_inside_the_union_of_the_ranges() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_unattributed_in_union").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
-    // The rows of the pieces `[0, 5)` and `[5, 9)`, plus one series outside both of them, flushed
+    // The rows of the shards `[0, 5)` and `[5, 9)`, plus one series outside both of them, flushed
     // so that a file is the only source of the read.
     let schema = create_region(&engine, region, "primary_key").await;
     let mut rows = test_util::build_rows_for_key("1", 0, 5, 0);
@@ -704,17 +704,17 @@ async fn test_piece_scan_refuses_an_unattributed_row_inside_the_union_of_the_ran
     let err = scan_open_error(
         &engine,
         region,
-        piece_scan(
+        shard_scan(
             region,
-            vec![piece_cursor("0", "5", 5), piece_cursor("5", "9", 0)],
+            vec![shard_cursor("0", "5", 5), shard_cursor("5", "9", 0)],
             0,
             20,
         ),
     )
     .await;
     assert!(
-        matches!(err, Error::PieceLayoutMismatch { .. }),
-        "pieces that leave the region's whole domain uncovered must fail the read: {err}"
+        matches!(err, Error::ShardLayoutMismatch { .. }),
+        "shards that leave the region's whole domain uncovered must fail the read: {err}"
     );
     assert!(
         err.to_string().contains("the same value domains"),
@@ -723,11 +723,11 @@ async fn test_piece_scan_refuses_an_unattributed_row_inside_the_union_of_the_ran
 }
 
 /// A shared file holds the rows of several regions' value domains, and the region filter is what
-/// excludes the rows of the others. Those rows have no piece in this region's shard map, so
+/// excludes the rows of the others. Those rows have no shard in this region's shard map, so
 /// attributing them would refuse a read whose own rows are all attributable.
 #[tokio::test]
-async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_region_filter_excluded_rows").await;
+async fn test_shard_scan_exempts_the_rows_the_region_filter_excludes() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_region_filter_excluded_rows").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 3);
     let target = RegionId::new(1, 1);
@@ -736,14 +736,14 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
     let sibling = RegionId::new(1, 2);
 
     let source_file = build_shared_source_file(&engine, source).await;
-    create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
-    create_target_with_expr(&engine, sibling, piece_identity("0", "9")).await;
+    create_target_with_expr(&engine, target, shard_identity("0", "5")).await;
+    create_target_with_expr(&engine, sibling, shard_identity("0", "9")).await;
     adopt_file(&engine, target, source_file.clone()).await;
     adopt_file(&engine, sibling, source_file).await;
 
-    // Two pieces of the window each holder reads, cursors 0 and 1: the row of series 1 (number 1)
+    // Two shards of the window each holder reads, cursors 0 and 1: the row of series 1 (number 1)
     // and the row of series 4 (number 2) are owed by both, while the row of series 7 falls outside
-    // the window, so the region filter drops it before anything attributes it to a piece.
+    // the window, so the region filter drops it before anything attributes it to a shard.
     //
     // The range this holder reads of the file's domain is the range the refusal reports — the
     // file's domain narrowed by the window — so the read is stated with exactly that range.
@@ -751,7 +751,7 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
         &engine,
         target,
         source,
-        piece_scan(source, piece_shards("0", "5"), 0, 10),
+        shard_scan(source, cursor_shards("0", "5"), 0, 10),
     )
     .await;
     let shards = |domain: String| {
@@ -763,10 +763,10 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
     let rows = scan_row_sequences(
         &engine,
         target,
-        with_own_piece(
-            piece_scan(source, shards(target_range.clone()), 0, 10),
+        with_own_shard(
+            shard_scan(source, shards(target_range.clone()), 0, 10),
             target,
-            vec![piece_cursor("0", "5", 0)],
+            vec![shard_cursor("0", "5", 0)],
         ),
     )
     .await;
@@ -774,31 +774,31 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
         vec![(0, 1), (1000, 2)],
         rows,
         "the rows of the region's own domain are delivered, and the sibling's row is excluded \
-         before anything attributes it to a piece"
+         before anything attributes it to a shard"
     );
 
-    // The same file read through a region window that owns the row of series 7 as well: no piece
+    // The same file read through a region window that owns the row of series 7 as well: no shard
     // selects it and the candidates disagree, so the read refuses instead of guessing a bound.
     let sibling_range = reported_range(
         &engine,
         sibling,
         source,
-        piece_scan(source, piece_shards("0", "6"), 0, 10),
+        shard_scan(source, cursor_shards("0", "6"), 0, 10),
     )
     .await;
     let err = scan_error(
         &engine,
         sibling,
-        with_own_piece(
-            piece_scan(source, shards(sibling_range), 0, 10),
+        with_own_shard(
+            shard_scan(source, shards(sibling_range), 0, 10),
             sibling,
-            vec![piece_cursor("0", "9", 0)],
+            vec![shard_cursor("0", "9", 0)],
         ),
     )
     .await;
     assert!(
         matches!(err, Error::SequenceRangeUnsupported { .. }),
-        "a row inside the region window that no piece selects must fail the read: {err}"
+        "a row inside the region window that no shard selects must fail the read: {err}"
     );
 }
 
@@ -806,14 +806,14 @@ async fn test_piece_scan_exempts_the_rows_the_region_filter_excludes() {
 /// than the window this holder reads of it: the layout refuses it instead of widening the read to
 /// the rows of another region, and the window itself reads only its own rows.
 #[tokio::test]
-async fn test_piece_scan_keeps_the_region_filter_for_an_identity_without_an_expression() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_identity_without_expression").await;
+async fn test_shard_scan_keeps_the_region_filter_for_an_identity_without_an_expression() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_identity_without_expression").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let target = RegionId::new(1, 1);
 
     let source_file = build_shared_source_file(&engine, source).await;
-    create_target_with_expr(&engine, target, piece_identity("0", "5")).await;
+    create_target_with_expr(&engine, target, shard_identity("0", "5")).await;
     adopt_file(&engine, target, source_file).await;
 
     // A cursor of 0 over the range the holder reads owes every row of it, and only those. The
@@ -824,16 +824,16 @@ async fn test_piece_scan_keeps_the_region_filter_for_an_identity_without_an_expr
         &engine,
         target,
         source,
-        piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+        shard_scan(source, vec![shard_cursor("0", "5", 0)], 0, 10),
     )
     .await;
     let rows = scan_row_sequences(
         &engine,
         target,
-        with_own_piece(
-            piece_scan(source, vec![CursorShard::new(Some(held_range), 0)], 0, 10),
+        with_own_shard(
+            shard_scan(source, vec![CursorShard::new(Some(held_range), 0)], 0, 10),
             target,
-            vec![piece_cursor("0", "5", 0)],
+            vec![shard_cursor("0", "5", 0)],
         ),
     )
     .await;
@@ -848,27 +848,27 @@ async fn test_piece_scan_keeps_the_region_filter_for_an_identity_without_an_expr
         let err = scan_error(
             &engine,
             target,
-            with_own_piece(
-                piece_scan(source, vec![identity], 0, 10),
+            with_own_shard(
+                shard_scan(source, vec![identity], 0, 10),
                 target,
-                vec![piece_cursor("0", "5", 0)],
+                vec![shard_cursor("0", "5", 0)],
             ),
         )
         .await;
         assert!(
-            matches!(err, Error::PieceLayoutMismatch { .. }),
-            "a piece that claims the whole domain must not widen the read to the sibling's rows: \
+            matches!(err, Error::ShardLayoutMismatch { .. }),
+            "a shard that claims the whole domain must not widen the read to the sibling's rows: \
              {err}"
         );
     }
 }
 
-/// A request that states a cursor-shard map holding no shard states no piece of the region it
+/// A request that states a cursor-shard map holding no shard states no shard of the region it
 /// reads, so it cannot tell which rows it already consumed: the layout refuses it instead of
 /// reading them unfiltered.
 #[tokio::test]
-async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_shard_map_without_shard").await;
+async fn test_shard_scan_refuses_a_shard_map_without_a_shard() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_shard_map_without_shard").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -885,11 +885,11 @@ async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
     .await;
 
     // One entry whose vector holds no shard.
-    let mut request = piece_scan(region, Vec::new(), 1, 20);
+    let mut request = shard_scan(region, Vec::new(), 1, 20);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([(region.as_u64(), Vec::new())])));
     let err = scan_error(&engine, region, request.clone()).await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
-        panic!("an empty creator group states no piece, so the read must refuse: {err}");
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
+        panic!("an empty creator group states no shard, so the read must refuse: {err}");
     };
     assert_eq!(
         BTreeMap::from([(region.as_u64(), vec![CursorShard::whole_domain(0)])]),
@@ -901,8 +901,8 @@ async fn test_piece_scan_refuses_a_shard_map_without_a_shard() {
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::new()));
     let err = scan_error(&engine, region, request).await;
     assert!(
-        matches!(err, Error::PieceLayoutMismatch { .. }),
-        "a map with no entry states no piece either, so the read must refuse: {err}"
+        matches!(err, Error::ShardLayoutMismatch { .. }),
+        "a map with no entry states no shard either, so the read must refuse: {err}"
     );
 }
 
@@ -948,7 +948,7 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let engine = env.create_engine(MitoConfig::default()).await;
     // The source holds the domain `[0, 9)`: one file, three rows numbered 1..3.
     let source = RegionId::new(1, 1);
-    let domain = piece_identity("0", "9");
+    let domain = shard_identity("0", "9");
     let file = build_domain_file(
         &engine,
         source,
@@ -968,8 +968,8 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     // one `[5, 9)`.
     let left = RegionId::new(1, 2);
     let right = RegionId::new(1, 3);
-    create_target_with_expr(&engine, left, piece_identity("0", "5")).await;
-    create_target_with_expr(&engine, right, piece_identity("5", "9")).await;
+    create_target_with_expr(&engine, left, shard_identity("0", "5")).await;
+    create_target_with_expr(&engine, right, shard_identity("5", "9")).await;
     adopt_file(&engine, left, file.clone()).await;
     adopt_file(&engine, right, file).await;
 
@@ -978,23 +978,23 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let err = scan_open_error(
         &engine,
         left,
-        piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+        shard_scan(source, vec![shard_cursor("0", "5", 0)], 0, 10),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!(
             "a holder whose data does not fit the dispatched layout must refuse the round: {err}"
         );
     };
     // The range the holder reads of the source's domain is the conjunction of the two
     // expressions, which is what `PartitionExpr` states: no API narrows it to the window alone.
-    let left_range = piece("0", "9").and(piece("0", "5")).canonicalize();
+    let left_range = shard("0", "9").and(shard("0", "5")).canonicalize();
     let left_range_identity = left_range.as_json_str().unwrap();
     assert_eq!(
         BTreeMap::from([
             (
                 left.as_u64(),
-                vec![CursorShard::new(Some(piece_identity("0", "5")), 0)]
+                vec![CursorShard::new(Some(shard_identity("0", "5")), 0)]
             ),
             (
                 source.as_u64(),
@@ -1015,19 +1015,19 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let err = scan_open_error(
         &engine,
         right,
-        piece_scan(right, vec![CursorShard::whole_domain(0)], 0, 10),
+        shard_scan(right, vec![CursorShard::whole_domain(0)], 0, 10),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a holder the dispatch does not name must refuse the round: {err}");
     };
-    let right_range = piece("0", "9").and(piece("5", "9")).canonicalize();
+    let right_range = shard("0", "9").and(shard("5", "9")).canonicalize();
     let right_range_identity = right_range.as_json_str().unwrap();
     assert_eq!(
         BTreeMap::from([
             (
                 right.as_u64(),
-                vec![CursorShard::new(Some(piece_identity("5", "9")), 0)]
+                vec![CursorShard::new(Some(shard_identity("5", "9")), 0)]
             ),
             (
                 source.as_u64(),
@@ -1050,15 +1050,15 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let rows = scan_row_sequences(
         &engine,
         left,
-        with_own_piece(
-            piece_scan(
+        with_own_shard(
+            shard_scan(
                 source,
                 vec![CursorShard::new(Some(left_reported), 0)],
                 0,
                 10,
             ),
             left,
-            vec![piece_cursor("0", "5", 0)],
+            vec![shard_cursor("0", "5", 0)],
         ),
     )
     .await;
@@ -1070,15 +1070,15 @@ async fn test_split_makes_both_holders_state_the_layout_they_hold() {
     let rows = scan_row_sequences(
         &engine,
         right,
-        with_own_piece(
-            piece_scan(
+        with_own_shard(
+            shard_scan(
                 source,
                 vec![CursorShard::new(Some(right_reported), 0)],
                 0,
                 10,
             ),
             right,
-            vec![piece_cursor("5", "9", 0)],
+            vec![shard_cursor("5", "9", 0)],
         ),
     )
     .await;
@@ -1098,7 +1098,7 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
     let mut env = TestEnv::with_prefix("test_new_holder_old_layout_committed_cursor").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 1);
-    let domain = piece_identity("0", "9");
+    let domain = shard_identity("0", "9");
     let file = build_domain_file(
         &engine,
         source,
@@ -1117,10 +1117,10 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
     let err = scan_open_error(
         &engine,
         holder,
-        piece_scan(source, vec![piece_cursor("0", "5", 0)], 0, 10),
+        shard_scan(source, vec![shard_cursor("0", "5", 0)], 0, 10),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a holder whose data does not fit the dispatched layout must refuse: {err}");
     };
     assert_eq!(
@@ -1137,8 +1137,8 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
     let rows = scan_row_sequences(
         &engine,
         holder,
-        with_own_piece(
-            piece_scan(source, vec![piece_cursor("0", "9", 2)], 0, 10),
+        with_own_shard(
+            shard_scan(source, vec![shard_cursor("0", "9", 2)], 0, 10),
             holder,
             vec![CursorShard::whole_domain(0)],
         ),
@@ -1156,14 +1156,14 @@ async fn test_new_holder_refuses_the_old_layout_and_reads_from_the_committed_cur
 /// are still in a memtable or already flushed, so a layout can only be read from the region's own
 /// metadata. Nothing is read, and the refusal states the domain the region writes in.
 #[tokio::test]
-async fn test_piece_scan_refuses_a_dispatch_of_the_previous_routing() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_previous_routing").await;
+async fn test_shard_scan_refuses_a_dispatch_of_the_previous_routing() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_previous_routing").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
     // The region routes `[0, 5)` now, and every row it holds is still in the memtable: no flushed
     // file states a domain at all.
-    let schema = create_target_in_domain(&engine, region, piece_identity("0", "5")).await;
+    let schema = create_target_in_domain(&engine, region, shard_identity("0", "5")).await;
     test_util::put_rows(
         &engine,
         region,
@@ -1177,16 +1177,16 @@ async fn test_piece_scan_refuses_a_dispatch_of_the_previous_routing() {
     let err = scan_open_error(
         &engine,
         region,
-        piece_scan(region, vec![piece_cursor("0", "9", 0)], 0, 10),
+        shard_scan(region, vec![shard_cursor("0", "9", 0)], 0, 10),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a dispatch of the previous routing must be refused: {err}");
     };
     assert_eq!(
         BTreeMap::from([(
             region.as_u64(),
-            vec![CursorShard::new(Some(piece_identity("0", "5")), 0)]
+            vec![CursorShard::new(Some(shard_identity("0", "5")), 0)]
         )]),
         *discovered,
         "the layout states the domain the region writes in, never the one the dispatch names"
@@ -1194,8 +1194,8 @@ async fn test_piece_scan_refuses_a_dispatch_of_the_previous_routing() {
 }
 
 /// A holder that inherited another creator's data and keeps writing its own rows holds both
-/// domains: a dispatch that states no piece of it reads nothing, and one that carries the cursors
-/// the caller committed reads only the rows each piece still owes.
+/// domains: a dispatch that states no shard of it reads nothing, and one that carries the cursors
+/// the caller committed reads only the rows each shard still owes.
 #[tokio::test]
 async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
     let mut env = TestEnv::with_prefix("test_new_holder_states_both_domains").await;
@@ -1203,7 +1203,7 @@ async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
     // The creator of the adopted file, and the holder that inherited it.
     let source = RegionId::new(1, 2);
     let holder = RegionId::new(1, 1);
-    let domain = piece_identity("0", "9");
+    let domain = shard_identity("0", "9");
 
     let file = build_domain_file(&engine, source, domain.clone(), &[("1", 0), ("4", 1)]).await;
     let schema = create_target_in_domain(&engine, holder, domain.clone()).await;
@@ -1220,11 +1220,11 @@ async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
     .await;
 
     // A holder that takes part but is not listed in the dispatch arrives as an empty map: it
-    // states no piece of the domain it writes in, and none of the domain it inherited.
-    let mut request = piece_scan(holder, Vec::new(), 0, 1000);
+    // states no shard of the domain it writes in, and none of the domain it inherited.
+    let mut request = shard_scan(holder, Vec::new(), 0, 1000);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::new()));
     let err = scan_open_error(&engine, holder, request).await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a dispatch that lists no holder must be refused, not read: {err}");
     };
     assert_eq!(
@@ -1239,12 +1239,12 @@ async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
         "the refusal states the inherited domain and the holder's own one"
     );
 
-    // The caller re-reads with what it committed for each piece: the inherited row at or below
+    // The caller re-reads with what it committed for each shard: the inherited row at or below
     // the creator's cursor stays consumed, and the holder's own rows start from its own cursor.
-    let mut request = piece_scan(holder, Vec::new(), 0, 1000);
+    let mut request = shard_scan(holder, Vec::new(), 0, 1000);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
-        (source.as_u64(), vec![piece_cursor("0", "9", 1)]),
-        (holder.as_u64(), vec![piece_cursor("0", "9", 0)]),
+        (source.as_u64(), vec![shard_cursor("0", "9", 1)]),
+        (holder.as_u64(), vec![shard_cursor("0", "9", 0)]),
     ])));
     let rows = scan_row_sequences(&engine, holder, request).await;
     assert_eq!(
@@ -1256,24 +1256,24 @@ async fn test_new_holder_states_both_its_own_and_the_inherited_domain() {
 }
 
 /// A creator whose file this region no longer holds is no part of the data read here. A dispatch
-/// that still names it — even with a piece read out long ago — is refused, never skipped over.
+/// that still names it — even with a shard read out long ago — is refused, never skipped over.
 #[tokio::test]
-async fn test_piece_scan_refuses_a_read_out_creator_whose_file_is_gone() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_read_out_creator_gone").await;
+async fn test_shard_scan_refuses_a_read_out_creator_whose_file_is_gone() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_read_out_creator_gone").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let holder = RegionId::new(1, 1);
 
-    let file = build_domain_file(&engine, source, piece_identity("0", "9"), &[("1", 0)]).await;
+    let file = build_domain_file(&engine, source, shard_identity("0", "9"), &[("1", 0)]).await;
     create_target(&engine, holder).await;
     adopt_file(&engine, holder, file.clone()).await;
     remove_file(&engine, holder, file).await;
 
-    // The piece of the creator is read out, which states nothing about where its data lives.
+    // The shard of the creator is read out, which states nothing about where its data lives.
     let err = scan_open_error(
         &engine,
         holder,
-        piece_scan(
+        shard_scan(
             source,
             vec![CursorShard::whole_domain(3).with_until(3)],
             0,
@@ -1281,7 +1281,7 @@ async fn test_piece_scan_refuses_a_read_out_creator_whose_file_is_gone() {
         ),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a creator this region no longer holds must be refused, not skipped: {err}");
     };
     assert_eq!(
@@ -1300,8 +1300,8 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     let engine = env.create_engine(MitoConfig::default()).await;
     let first = RegionId::new(1, 2);
     let second = RegionId::new(1, 3);
-    let first_domain = piece_identity("0", "5");
-    let second_domain = piece_identity("5", "9");
+    let first_domain = shard_identity("0", "5");
+    let second_domain = shard_identity("5", "9");
     let first_file = build_domain_file(&engine, first, first_domain.clone(), &[("1", 0)]).await;
     let second_file = build_domain_file(
         &engine,
@@ -1320,10 +1320,10 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     let err = scan_error(
         &engine,
         merged,
-        piece_scan(first, vec![piece_cursor("0", "5", 0)], 0, 20),
+        shard_scan(first, vec![shard_cursor("0", "5", 0)], 0, 20),
     )
     .await;
-    let Error::PieceLayoutMismatch { discovered, .. } = err else {
+    let Error::ShardLayoutMismatch { discovered, .. } = err else {
         panic!("a partly matching layout is not a match, so the round must refuse: {err}");
     };
     assert_eq!(
@@ -1343,11 +1343,11 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     );
 
     // Corrected, the holder reads the rows of both creators.
-    let mut request = piece_scan(first, vec![piece_cursor("0", "5", 0)], 0, 20);
+    let mut request = shard_scan(first, vec![shard_cursor("0", "5", 0)], 0, 20);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
         (merged.as_u64(), vec![CursorShard::whole_domain(0)]),
-        (first.as_u64(), vec![piece_cursor("0", "5", 0)]),
-        (second.as_u64(), vec![piece_cursor("5", "9", 0)]),
+        (first.as_u64(), vec![shard_cursor("0", "5", 0)]),
+        (second.as_u64(), vec![shard_cursor("5", "9", 0)]),
     ])));
     let rows = scan_row_sequences(&engine, merged, request).await;
     assert_eq!(
@@ -1357,12 +1357,12 @@ async fn test_merge_makes_a_partly_matching_layout_a_refusal() {
     );
 }
 
-/// A piece read has no place to start a region's own rows from when the dispatch states no piece
+/// A shard read has no place to start a region's own rows from when the dispatch states no shard
 /// of them: the layout refuses it, because reading them whole would deliver every row the caller
 /// already consumed.
 #[tokio::test]
-async fn test_piece_scan_refuses_the_regions_own_rows_without_a_cursor() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_own_rows_without_cursor").await;
+async fn test_shard_scan_refuses_the_regions_own_rows_without_a_cursor() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_own_rows_without_cursor").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -1382,7 +1382,7 @@ async fn test_piece_scan_refuses_the_regions_own_rows_without_a_cursor() {
     let err = scan_open_error(
         &engine,
         region,
-        piece_scan(
+        shard_scan(
             RegionId::new(1, 2),
             vec![CursorShard::whole_domain(0)],
             0,
@@ -1391,21 +1391,21 @@ async fn test_piece_scan_refuses_the_regions_own_rows_without_a_cursor() {
     )
     .await;
     assert!(
-        matches!(err, Error::PieceLayoutMismatch { .. }),
-        "the region's own rows have no piece stated, so the read must refuse: {err}"
+        matches!(err, Error::ShardLayoutMismatch { .. }),
+        "the region's own rows have no shard stated, so the read must refuse: {err}"
     );
     assert!(
         err.to_string()
-            .contains("the request states no piece of that region"),
-        "the refusal must name the missing piece of the region's own rows: {err}"
+            .contains("the request states no shard of that region"),
+        "the refusal must name the missing shard of the region's own rows: {err}"
     );
 }
 
-/// A creator whose pieces are all read out owes no row, and a piece read out is still a piece the
+/// A creator whose shards are all read out owes no row, and a shard read out is still a shard the
 /// dispatch states: the layout is proven first, and the read then owes nothing of it.
 #[tokio::test]
-async fn test_piece_scan_ignores_a_creator_whose_pieces_are_read_out() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_read_out_creator").await;
+async fn test_shard_scan_ignores_a_creator_whose_shards_are_read_out() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_read_out_creator").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let source = RegionId::new(1, 2);
     let target = RegionId::new(1, 1);
@@ -1414,9 +1414,9 @@ async fn test_piece_scan_ignores_a_creator_whose_pieces_are_read_out() {
     create_target(&engine, target).await;
     adopt_file(&engine, target, source_file).await;
 
-    // Every piece of the creator is read out: `(3, 3]` owes no row of the file it holds.
-    let request = with_own_piece(
-        piece_scan(
+    // Every shard of the creator is read out: `(3, 3]` owes no row of the file it holds.
+    let request = with_own_shard(
+        shard_scan(
             source,
             vec![CursorShard::whole_domain(3).with_until(3)],
             0,
@@ -1428,6 +1428,6 @@ async fn test_piece_scan_ignores_a_creator_whose_pieces_are_read_out() {
     let rows = scan_row_sequences(&engine, target, request).await;
     assert!(
         rows.is_empty(),
-        "a creator whose pieces are read out delivers no row again"
+        "a creator whose shards are read out delivers no row again"
     );
 }

@@ -369,11 +369,11 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "PIECE_LAYOUT_MISMATCH: the piece layout the request states does not describe the data region {} holds: {}, retry_hint: REDISCOVER_LAYOUT",
+        "SHARD_LAYOUT_MISMATCH: the shard layout the request states does not describe the data region {} holds: {}, retry_hint: REDISCOVER_LAYOUT",
         region_id,
         reason
     ))]
-    PieceLayoutMismatch {
+    ShardLayoutMismatch {
         region_id: RegionId,
         reason: String,
         /// The layout the region holds, keyed by the region that created the data: the value
@@ -1786,7 +1786,7 @@ impl ErrorExt for Error {
 
             SequenceRangeUnsupported { .. } => StatusCode::Unsupported,
 
-            PieceLayoutMismatch { .. } => StatusCode::RequestOutdated,
+            ShardLayoutMismatch { .. } => StatusCode::RequestOutdated,
 
             RegionSequenceDomainBroken { .. }
             | RegionMetadataNotFound { .. }

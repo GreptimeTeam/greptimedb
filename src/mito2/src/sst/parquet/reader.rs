@@ -62,9 +62,9 @@ use crate::error::{
     SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
-use crate::read::piece_cursor::{PieceCursorBound, agreed_piece_rows, agreed_piece_rows_or_refuse};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
+use crate::read::shard_cursor::{ShardCursorBound, agreed_shard_rows, agreed_shard_rows_or_refuse};
 use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierRef, BloomFilterIndexApplyMetrics,
@@ -223,12 +223,12 @@ pub struct ParquetReaderBuilder {
     /// of that region. Every other reader leaves it `false`: compaction and ordinary queries
     /// depend on the substitution.
     read_row_sequence: bool,
-    /// Candidate piece cursors of a physical-sequence read, keyed by the region that allocated
-    /// the numbers ([`ScanRequest::creator_cursor_shards`]) and already narrowed to the pieces
+    /// Candidate shard cursors of a physical-sequence read, keyed by the region that allocated
+    /// the numbers ([`ScanRequest::creator_cursor_shards`]) and already narrowed to the shards
     /// that may hold a row of this file.
     ///
     /// The reader compiles each identity into a row filter and keeps a row only when its own
-    /// sequence lies in the range of the piece its values fall into
+    /// sequence lies in the range of the shard its values fall into
     /// (`PartitionFilterContext::creator_slices`).
     creator_slice_cursors: Option<Arc<Vec<CursorShard>>>,
     /// Mode to pre-filter columns.
@@ -381,11 +381,11 @@ impl ParquetReaderBuilder {
         self
     }
 
-    /// Sets the candidate piece cursors of a physical-sequence read.
+    /// Sets the candidate shard cursors of a physical-sequence read.
     ///
-    /// The reader keeps a row only when its own sequence lies in the range of the piece its
+    /// The reader keeps a row only when its own sequence lies in the range of the shard its
     /// values fall into (`PartitionFilterContext::creator_slices`), so the file's rows are split
-    /// by the piece they belong to instead of by one bound for the whole file.
+    /// by the shard they belong to instead of by one bound for the whole file.
     #[must_use]
     pub(crate) fn creator_slice_cursors(mut self, cursors: Option<Arc<Vec<CursorShard>>>) -> Self {
         self.creator_slice_cursors = cursors;
@@ -745,7 +745,7 @@ impl ParquetReaderBuilder {
     /// Compare partition expressions from expected metadata and file metadata,
     /// and build a partition filter if they differ.
     ///
-    /// It also compiles the candidate piece cursors of a physical-sequence read
+    /// It also compiles the candidate shard cursors of a physical-sequence read
     /// (`Self::creator_slice_cursors`) into row filters: both are per-row expressions over the
     /// same minimal schema, so one projection of the batch serves all of them.
     fn build_partition_filter(
@@ -763,7 +763,7 @@ impl ParquetReaderBuilder {
             Self::is_same_region_partition(region_partition_expr_str, file_partition_expr_ref)?;
 
         // A file stating this region's own expression holds only this region's rows, so it needs
-        // no region filter; the piece cursors below are independent of that.
+        // no region filter; the shard cursors below are independent of that.
         let region_partition_expr = if is_same_region_partition {
             None
         } else {
@@ -790,13 +790,13 @@ impl ParquetReaderBuilder {
             .map(|metadata| metadata.region_id)
             .unwrap_or_else(|| read_format.metadata().region_id);
         let meta = self.file_handle.meta_ref();
-        let mut piece_exprs = Vec::with_capacity(cursors.len());
+        let mut shard_exprs = Vec::with_capacity(cursors.len());
         for cursor in cursors {
             // A whole-domain cursor selects every row: it takes part in the per-row rule as a
             // filter of its own, so its range is credited to a row without widening the range of
-            // the piece whose expression also selects it.
+            // the shard whose expression also selects it.
             let Some(identity) = cursor.partition_expr.as_deref() else {
-                piece_exprs.push((None, cursor.rows_owed()));
+                shard_exprs.push((None, cursor.rows_owed()));
                 continue;
             };
             let Some(expr) = PartitionExpr::from_json_str(identity).with_context(|_| {
@@ -805,23 +805,23 @@ impl ParquetReaderBuilder {
                 }
             })?
             else {
-                // The identity names no piece this build can read back, so no row can be
-                // attributed to one: collapse the candidates into the single whole-domain piece
+                // The identity names no shard this build can read back, so no row can be
+                // attributed to one: collapse the candidates into the single whole-domain shard
                 // they agree on, the way the memtable side does, and keep the region filter. A
                 // file another region shares holds rows this region's cursors say nothing about,
                 // and only that filter can exclude them.
-                let agreed = agreed_piece_rows_or_refuse(
+                let agreed = agreed_shard_rows_or_refuse(
                     scan_region_id,
                     &format!("file {} of region {}", meta.file_id, meta.region_id),
                     cursors,
-                    "it cannot read back the partition expression of one of its candidate pieces",
+                    "it cannot read back the partition expression of one of its candidate shards",
                 )?;
-                piece_exprs.clear();
-                piece_exprs.extend(agreed.map(|range| (None, range)));
+                shard_exprs.clear();
+                shard_exprs.extend(agreed.map(|range| (None, range)));
                 break;
             };
             expr.collect_column_names(&mut referenced_columns);
-            piece_exprs.push((Some(expr), cursor.rows_owed()));
+            shard_exprs.push((Some(expr), cursor.rows_owed()));
         }
 
         // Build a partition_schema containing only referenced columns.
@@ -856,7 +856,7 @@ impl ParquetReaderBuilder {
             .map(|expr| expr.try_as_physical_expr(partition_schema.arrow_schema()))
             .transpose()
             .context(SerializePartitionExprSnafu)?;
-        let creator_slices = piece_exprs
+        let creator_slices = shard_exprs
             .into_iter()
             .map(|(expr, range)| {
                 Ok(CreatorSliceFilter {
@@ -868,7 +868,7 @@ impl ParquetReaderBuilder {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let fallback_range = agreed_piece_rows(cursors);
+        let fallback_range = agreed_shard_rows(cursors);
 
         Ok(Some(PartitionFilterContext {
             region_partition_physical_expr,
@@ -3014,12 +3014,12 @@ mod tests {
     }
 
     /// A shared file holds the rows of several regions' value domains, and the region filter is
-    /// what excludes the rows of the others. A candidate piece whose identity the parser reads
-    /// back as no expression cannot decide a piece, so the file is bounded by the rows every
+    /// what excludes the rows of the others. A candidate shard whose identity the parser reads
+    /// back as no expression cannot decide a shard, so the file is bounded by the rows every
     /// candidate agrees on — but the region filter must survive that fallback: it is the only
-    /// thing that keeps another region's rows out, and a whole-domain piece cannot replace it.
+    /// thing that keeps another region's rows out, and a whole-domain shard cannot replace it.
     #[tokio::test]
-    async fn test_partition_filter_keeps_the_region_filter_when_a_piece_states_no_expression() {
+    async fn test_partition_filter_keeps_the_region_filter_when_a_shard_states_no_expression() {
         let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
             PrimaryKeyEncoding::Sparse,
         );
