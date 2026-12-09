@@ -366,11 +366,21 @@ impl BulkPart {
     }
 }
 
+/// Number of pushed parts [`UnorderedPart::coalesce_pending`] merges into one.
+///
+/// Every query concatenates all buffered parts across all columns, so its cost grows
+/// with the part count. Small writes to a table with many regions leave each region
+/// with thousands of tiny fragments before `compact_threshold` rows seal them; merging
+/// every this many keeps the count near `compact_threshold / 64 + 64` or below.
+const UNORDERED_COALESCE_PARTS: usize = 64;
+
 /// A collection of small unordered bulk parts.
 /// Used to batch small parts together before merging them into a sorted part.
 pub struct UnorderedPart {
-    /// Small bulk parts that haven't been sorted yet.
+    /// Small bulk parts, each sorted, in no order relative to each other. The first
+    /// `num_coalesced` parts are merges of pushed parts.
     parts: Vec<BulkPart>,
+    num_coalesced: usize,
     /// Total number of rows across all parts.
     total_rows: usize,
     /// Total estimated uncompressed bytes across all parts.
@@ -400,6 +410,7 @@ impl UnorderedPart {
     pub fn new() -> Self {
         Self {
             parts: Vec::new(),
+            num_coalesced: 0,
             total_rows: 0,
             total_bytes: 0,
             min_timestamp: i64::MAX,
@@ -477,45 +488,48 @@ impl UnorderedPart {
         self.parts.len()
     }
 
+    /// Returns true if enough parts were pushed since the last merge to merge them.
+    pub(crate) fn should_coalesce(&self) -> bool {
+        self.parts.len() - self.num_coalesced >= UNORDERED_COALESCE_PARTS
+    }
+
+    /// Merges the parts pushed since the last merge into one sorted part.
+    ///
+    /// Returns the number of parts replaced and the estimated size of the new part.
+    pub(crate) fn coalesce_pending(
+        &mut self,
+        metadata: &RegionMetadataRef,
+    ) -> Result<(usize, usize)> {
+        debug_assert!(self.should_coalesce());
+        let pending = &self.parts[self.num_coalesced..];
+        let batch = concat_and_sort_parts(pending, metadata)?;
+        let part = BulkPart {
+            batch,
+            max_timestamp: pending.iter().map(|x| x.max_timestamp).max().unwrap(),
+            min_timestamp: pending.iter().map(|x| x.min_timestamp).min().unwrap(),
+            sequence: pending.iter().map(|x| x.sequence).max().unwrap(),
+            min_sequence: pending.iter().map(|x| x.min_sequence).min().unwrap(),
+            timestamp_index: pending[0].timestamp_index,
+            raw_data: None,
+        };
+        let replaced = pending.len();
+        let replaced_bytes = pending.iter().map(|x| x.estimated_size()).sum::<usize>();
+        let size = part.estimated_size();
+
+        self.parts.truncate(self.num_coalesced);
+        self.parts.push(part);
+        self.num_coalesced += 1;
+        self.total_bytes = self.total_bytes.saturating_sub(replaced_bytes) + size;
+        Ok((replaced, size))
+    }
+
     /// Concatenates and sorts all parts into a single RecordBatch.
     /// Returns None if the collection is empty.
     pub fn concat_and_sort(&self, metadata: &RegionMetadataRef) -> Result<Option<RecordBatch>> {
         if self.parts.is_empty() {
             return Ok(None);
         }
-
-        if self.parts.len() == 1 {
-            // If there's only one part, return its batch directly
-            return Ok(Some(self.parts[0].batch.clone()));
-        }
-
-        let schemas = self
-            .parts
-            .iter()
-            .map(|x| (x.batch.schema(), x.num_rows() as u64))
-            .collect::<Vec<_>>();
-        let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
-
-        debug_assert!(self.parts.windows(2).all(|w| rewrite_json2_schema(
-            &w[0].batch.schema(),
-            &plans
-        ) == rewrite_json2_schema(
-            &w[1].batch.schema(),
-            &plans
-        )));
-        let schema = rewrite_json2_schema(&self.parts[0].batch.schema(), &plans);
-
-        let batches = self
-            .parts
-            .iter()
-            .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
-            .collect::<Result<Vec<_>>>()?;
-        let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
-
-        // Sort the concatenated batch
-        let sorted_batch = sort_primary_key_record_batch(&concatenated)?;
-
-        Ok(Some(sorted_batch))
+        concat_and_sort_parts(&self.parts, metadata).map(Some)
     }
 
     /// Converts all parts into a single sorted BulkPart.
@@ -541,6 +555,7 @@ impl UnorderedPart {
     /// Clears all parts from this collection.
     pub fn clear(&mut self) {
         self.parts.clear();
+        self.num_coalesced = 0;
         self.total_rows = 0;
         self.total_bytes = 0;
         self.min_timestamp = i64::MAX;
@@ -548,6 +563,37 @@ impl UnorderedPart {
         self.max_sequence = 0;
         self.min_sequence = SequenceNumber::MAX;
     }
+}
+
+/// Concatenates non-empty sorted `parts` and sorts the result.
+fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Result<RecordBatch> {
+    if parts.len() == 1 {
+        // If there's only one part, return its batch directly
+        return Ok(parts[0].batch.clone());
+    }
+
+    let schemas = parts
+        .iter()
+        .map(|x| (x.batch.schema(), x.num_rows() as u64))
+        .collect::<Vec<_>>();
+    let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
+
+    debug_assert!(
+        parts
+            .windows(2)
+            .all(|w| rewrite_json2_schema(&w[0].batch.schema(), &plans)
+                == rewrite_json2_schema(&w[1].batch.schema(), &plans))
+    );
+    let schema = rewrite_json2_schema(&parts[0].batch.schema(), &plans);
+
+    let batches = parts
+        .iter()
+        .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
+        .collect::<Result<Vec<_>>>()?;
+    let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
+
+    // Sort the concatenated batch
+    sort_primary_key_record_batch(&concatenated)
 }
 
 /// More accurate estimation of the size of a record batch.
