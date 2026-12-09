@@ -5619,14 +5619,12 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
                 .await
                 .with_datanodes(3)
                 .with_otlp_store_exemplars(true)
-                .with_prom_store_exemplars(true)
                 .with_table_batcher(table_batcher),
         )
     } else {
         MockInstanceBuilder::Standalone(
             GreptimeDbStandaloneBuilder::new(&name)
                 .with_otlp_store_exemplars(true)
-                .with_prom_store_exemplars(true)
                 .with_table_batcher(table_batcher),
         )
     };

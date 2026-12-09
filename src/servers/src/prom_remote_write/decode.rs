@@ -24,7 +24,7 @@ use common_query::prelude::{greptime_timestamp, greptime_value};
 use pipeline::{ContextReq, GreptimePipelineParams, PipelineContext, PipelineDefinition};
 use prost::DecodeError;
 use prost::encoding::message::merge;
-use prost::encoding::{WireType, decode_key, decode_varint};
+use prost::encoding::{WireType, check_wire_type, decode_key, decode_varint};
 use session::context::QueryContextRef;
 use snafu::OptionExt;
 use vrl::prelude::NotNan;
@@ -155,11 +155,9 @@ impl PromTimeSeries {
                     merge(wire_type, &mut exemplar, buf, Default::default())?;
                     self.exemplars.push(exemplar);
                 } else {
+                    check_wire_type(WireType::LengthDelimited, wire_type)?;
                     prost::encoding::skip_field(wire_type, tag, buf, Default::default())?;
-                    self.dropped_exemplars =
-                        self.dropped_exemplars.checked_add(1).ok_or_else(|| {
-                            DecodeError::new("remote write v1 dropped exemplar count overflow")
-                        })?;
+                    self.dropped_exemplars += 1;
                 }
                 Ok(())
             }
@@ -220,12 +218,7 @@ impl PromTimeSeries {
                 let observation = match observation {
                     Ok(observation) => observation,
                     Err(_) => {
-                        table_builders.dropped_exemplars = table_builders
-                            .dropped_exemplars
-                            .checked_add(1)
-                            .ok_or_else(|| {
-                                DecodeError::new("remote write v1 dropped exemplar count overflow")
-                            })?;
+                        table_builders.dropped_exemplars += 1;
                         continue;
                     }
                 };
@@ -372,13 +365,7 @@ impl<'a> PromWriteRequest<'a> {
             }
 
             if decoded_timeseries {
-                self.table_data.dropped_exemplars = self
-                    .table_data
-                    .dropped_exemplars
-                    .checked_add(self.series.dropped_exemplars)
-                    .ok_or_else(|| {
-                        DecodeError::new("remote write v1 dropped exemplar count overflow")
-                    })?;
+                self.table_data.dropped_exemplars += self.series.dropped_exemplars;
                 self.series.clear();
             }
         }
@@ -790,6 +777,25 @@ mod tests {
                 .to_string()
                 .contains("pipelines with exemplars")
         );
+    }
+
+    #[test]
+    fn test_exemplar_field_requires_length_delimited_wire_type() {
+        for store_exemplars in [false, true] {
+            let mut series = PromTimeSeries::default();
+            let mut value = [0].as_slice();
+            let error = series
+                .merge_field(
+                    3,
+                    WireType::Varint,
+                    &mut value,
+                    PromValidationMode::Strict,
+                    store_exemplars,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("expected LengthDelimited"));
+            assert_eq!(series.dropped_exemplars, 0);
+        }
     }
 
     #[test]

@@ -2730,38 +2730,26 @@ async fn quota_test_server_with_otlp_exemplars(
 ) -> std::sync::Arc<Box<dyn servers::server::Server>> {
     start_custom_pg_server(
         name,
-        Some(servers::request_memory_limiter::ServerMemoryLimiter::new(
-            64 * 1024,
-            policy,
-        )),
+        servers::request_memory_limiter::ServerMemoryLimiter::new(64 * 1024, policy),
         otlp_store_exemplars,
-        false,
     )
     .await
-    .1
 }
 
 async fn quota_test_server_with_limiter(
     name: &str,
     limiter: servers::request_memory_limiter::ServerMemoryLimiter,
 ) -> std::sync::Arc<Box<dyn servers::server::Server>> {
-    start_custom_pg_server(name, Some(limiter), false, false)
-        .await
-        .1
+    start_custom_pg_server(name, limiter, false).await
 }
 
 async fn start_custom_pg_server(
     name: &str,
-    limiter: Option<servers::request_memory_limiter::ServerMemoryLimiter>,
+    limiter: servers::request_memory_limiter::ServerMemoryLimiter,
     otlp_store_exemplars: bool,
-    prom_store_exemplars: bool,
-) -> (
-    crate::standalone::GreptimeDbStandalone,
-    std::sync::Arc<Box<dyn servers::server::Server>>,
-) {
+) -> std::sync::Arc<Box<dyn servers::server::Server>> {
     let instance = crate::standalone::GreptimeDbStandaloneBuilder::new(name)
         .with_otlp_store_exemplars(otlp_store_exemplars)
-        .with_prom_store_exemplars(prom_store_exemplars)
         .build()
         .await;
     let fe = instance.fe_instance().clone();
@@ -2780,7 +2768,7 @@ async fn start_custom_pg_server(
         builder.thread_name("pg-runtime");
         builder.build().unwrap()
     };
-    let mut pg_server = servers::postgres::PostgresServer::new(
+    let pg_server = servers::postgres::PostgresServer::new(
         fe.clone(),
         fe.clone(),
         opts.tls.should_force_tls(),
@@ -2792,24 +2780,15 @@ async fn start_custom_pg_server(
     )
     .with_influxdb_handler(fe.clone())
     .with_otlp_handler(fe.clone(), true)
-    .with_prom_remote_write(
-        fe.clone(),
-        Some(fe.clone()),
-        true,
-        prom_store_exemplars,
-        Default::default(),
-        None,
-    );
-    if let Some(limiter) = limiter {
-        pg_server = pg_server.with_memory_limiter(limiter);
-    }
+    .with_prom_remote_write(fe.clone(), Some(fe), true, false, Default::default(), None)
+    .with_memory_limiter(limiter);
     use servers::server::Server;
     let mut pg_server = Box::new(pg_server) as Box<dyn Server>;
     pg_server
         .start(fe_pg_addr.parse::<std::net::SocketAddr>().unwrap())
         .await
         .unwrap();
-    (instance, std::sync::Arc::new(pg_server))
+    std::sync::Arc::new(pg_server)
 }
 
 /// HTTP and COPY preserve the v1/v2 pipeline+exemplars contract across `store_exemplars`:
@@ -2825,9 +2804,10 @@ async fn test_postgres_copy_in_prom_write_v2_pipeline_exemplar_rejection() {
         Exemplar, Histogram, Request, Sample, TimeSeries,
     };
     use api::prom_store::remote;
+    use frontend::server::Services;
     use http::StatusCode;
     use prost::Message;
-    use servers::http::HttpServerBuilder;
+    use servers::http::HTTP_SERVER;
     use servers::http::test_helpers::TestClient;
     use servers::query_handler::PipelineHandler;
     use session::context::QueryContext;
@@ -2963,12 +2943,10 @@ transform:
         servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
 
     for store_exemplars in [false, true] {
-        let (instance, server) = start_custom_pg_server(
-            &format!("pg_copy_in_pw_v2_pipex_{store_exemplars}"),
-            None,
-            false,
-            store_exemplars,
-        )
+        let mut instance = crate::standalone::GreptimeDbStandaloneBuilder::new(&format!(
+            "pg_copy_in_pw_v2_pipex_{store_exemplars}"
+        ))
+        .build()
         .await;
         let fe = instance.fe_instance().clone();
         fe.insert_pipeline(
@@ -2979,19 +2957,16 @@ transform:
         )
         .await
         .unwrap();
-        let http_server = HttpServerBuilder::new(Default::default())
-            .with_prom_handler(
-                fe.clone(),
-                Some(fe.clone()),
-                true,
-                store_exemplars,
-                Default::default(),
-                None,
-            )
-            .build();
-        let http_client = TestClient::new(http_server.build(http_server.make_app()).unwrap()).await;
-        let port = server.bind_addr().unwrap().port();
-        let client = connect(port).await;
+        let mut opts = instance.opts.clone();
+        opts.http.addr = "127.0.0.1:0".into();
+        opts.postgres.addr = "127.0.0.1:0".into();
+        opts.grpc.bind_addr = "127.0.0.1:0".into();
+        opts.mysql.enable = false;
+        opts.prom_store.store_exemplars = store_exemplars;
+        let mut servers = Services::new(opts, fe, Default::default()).build().unwrap();
+        servers.start_all().await.unwrap();
+        let http_client = TestClient::from_addr(servers.addr(HTTP_SERVER).unwrap());
+        let client = connect(servers.addr("POSTGRES_SERVER").unwrap().port()).await;
 
         let v2_body = build_v2_body(1_700_000_000_000);
         if !store_exemplars {
@@ -3109,7 +3084,10 @@ transform:
             assert_eq!(rows, 4);
         }
 
-        server.shutdown().await.unwrap();
+        drop(client);
+        drop(http_client);
+        servers.shutdown_all().await.unwrap();
+        instance.guard.remove_all().await;
     }
 }
 

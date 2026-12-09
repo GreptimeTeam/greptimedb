@@ -1214,7 +1214,7 @@ fn encode_histogram(
             }
             values
         };
-        let mut by_bucket = vec![Vec::new(); bucket_values.len()];
+        let mut by_bucket = Vec::new();
         if !data_point.exemplars.is_empty()
             && (!metric_ctx.store_exemplars || !metric_ctx.with_metric_engine)
         {
@@ -1240,10 +1240,14 @@ fn encode_histogram(
                         .inc();
                     continue;
                 };
+                if by_bucket.is_empty() {
+                    by_bucket.resize_with(bucket_values.len(), Vec::new);
+                }
                 by_bucket[bucket].push(exemplar);
             }
         }
-        for ((bound, value), bucket_exemplars) in bucket_values.into_iter().zip(by_bucket) {
+        let mut by_bucket = by_bucket.into_iter();
+        for (bound, value) in bucket_values {
             let mut bucket_row = bucket_table.alloc_one_row();
             write_tags_and_timestamp(
                 bucket_table,
@@ -1259,13 +1263,15 @@ fn encode_histogram(
             row_writer::write_tag(bucket_table, HISTOGRAM_LE_COLUMN, bound, &mut bucket_row)?;
             row_writer::write_f64(bucket_table, greptime_value(), value, &mut bucket_row)?;
 
-            exemplars::append(
-                exemplars,
-                bucket_exemplars,
-                &bucket_table_name,
-                bucket_table.num_rows(),
-                metric_ctx,
-            );
+            if let Some(bucket_exemplars) = by_bucket.next() {
+                exemplars::append(
+                    exemplars,
+                    bucket_exemplars,
+                    &bucket_table_name,
+                    bucket_table.num_rows(),
+                    metric_ctx,
+                );
+            }
             bucket_table.add_row(bucket_row);
         }
 
@@ -3004,6 +3010,7 @@ mod tests {
             .unwrap();
             assert_eq!(disabled.outcome.accepted_data_points, 2, "{mode}");
             assert_eq!(disabled.outcome.rejected_data_points, 1, "{mode}");
+            assert_eq!(disabled.rows, conversion.rows, "{mode}");
             assert!(disabled.exemplars.is_empty(), "{mode}");
             assert_eq!(dropped.get() - before, 8, "{mode}");
 
