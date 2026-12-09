@@ -29,9 +29,13 @@ use crate::error::Error;
 use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
 
 /// A physical copy relabels the bytes under a new creator, so the target inherits no proof of the
-/// numbers inside them: the copy states nothing about the numbering it carries.
+/// numbers inside them: an exact physical read refuses the copied file instead of replaying the
+/// source's numbering as this region's.
 #[tokio::test]
 async fn test_copy_region_from_drops_the_row_sequence_proof() {
+    use store_api::storage::CursorShard;
+
+    use crate::engine::scan_slice_test::{scan_error, shard_scan};
     use crate::test_util::{build_rows_for_key, flush_region};
 
     let mut env = TestEnv::with_prefix("copy-region-row-sequence-proof").await;
@@ -99,6 +103,19 @@ async fn test_copy_region_from_drops_the_row_sequence_proof() {
     assert_eq!(
         None,
         manifest.files[&source_file.file_id].row_sequence_provenance
+    );
+
+    let err = scan_error(
+        &engine,
+        target_id,
+        // The copy relabels the file under the target's own creator id, so the shard the target
+        // holds is its own and the dispatch states it as such; the bytes still carry no proof.
+        shard_scan(target_id, vec![CursorShard::whole_domain(0)], 0, 10),
+    )
+    .await;
+    assert!(
+        matches!(err, Error::SequenceRangeUnsupported { .. }),
+        "a copied file states nothing about its numbers, so the exact read must refuse it: {err}"
     );
 }
 
