@@ -130,25 +130,15 @@ impl EnsureGlobalLimitForFetch {
             .global_fetch
             .is_some_and(|parent_fetch| parent_fetch <= fetch)
             || !should_enforce_global_fetch(&plan)
-            || effective_partition_count(&plan) <= 1
+            || plan.output_partitioning().partition_count() <= 1
         {
             return Ok(plan);
         }
 
-        let required_ordering = parent.required_ordering.or_else(|| {
-            plan.is::<SortExec>()
-                .then(|| {
-                    plan.output_ordering()
-                        .cloned()
-                        .map(OrderingRequirements::from)
-                })
-                .flatten()
-        });
-
         add_global_fetch(
             plan,
             fetch,
-            required_ordering,
+            parent.required_ordering,
             parent.partitioning_to_restore,
         )
     }
@@ -179,13 +169,6 @@ fn should_enforce_global_fetch(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<FilterExec>() || plan.is::<SortExec>()
 }
 
-fn effective_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
-    if let Some(sort) = plan.downcast_ref::<SortExec>() {
-        return sort.input().output_partitioning().partition_count();
-    }
-    plan.output_partitioning().partition_count()
-}
-
 fn provided_global_fetch(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     let fetch = plan.fetch()?;
     (plan.is::<GlobalLimitExec>()
@@ -201,9 +184,12 @@ fn add_global_fetch(
     required_ordering: Option<OrderingRequirements>,
     partitioning_to_restore: Option<Partitioning>,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let plan = if required_ordering.is_some()
-        && let Some(ordering) = plan.output_ordering().cloned()
-    {
+    let ordering = if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        Some(sort.expr().clone())
+    } else {
+        required_ordering.and_then(|_| plan.output_ordering().cloned())
+    };
+    let plan = if let Some(ordering) = ordering {
         Arc::new(SortPreservingMergeExec::new(ordering, plan).with_fetch(Some(fetch)))
             as Arc<dyn ExecutionPlan>
     } else {
@@ -582,6 +568,63 @@ mod tests {
         assert_eq!(values, vec![101, 100]);
     }
 
+    #[tokio::test]
+    async fn multi_partition_sort_fetch_uses_sort_key_when_other_ordering_is_advertised() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let make_batch = |a: Vec<i32>, b: Vec<i32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(a)), Arc::new(Int32Array::from(b))],
+            )
+            .unwrap()
+        };
+        let a_ordering =
+            PhysicalSortExpr::new(col("a", schema.as_ref()).unwrap(), SortOptions::default());
+        let b_ordering =
+            PhysicalSortExpr::new(col("b", schema.as_ref()).unwrap(), SortOptions::default());
+        let ordering_ab = LexOrdering::new([a_ordering.clone(), b_ordering.clone()]).unwrap();
+        let ordering_b = LexOrdering::new([b_ordering]).unwrap();
+        let partitions = vec![
+            vec![make_batch(vec![1, 2], vec![100, 101])],
+            vec![make_batch(vec![3, 4], vec![10, 11])],
+        ];
+        let input = Arc::new(
+            TestMemoryExec::try_new(&partitions, schema, None)
+                .unwrap()
+                .try_with_sort_information(vec![ordering_ab])
+                .unwrap(),
+        );
+        let sort = Arc::new(
+            SortExec::new(ordering_b, input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+        let batches =
+            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+
+        assert_eq!(values, vec![10]);
+    }
+
     #[test]
     fn still_visits_subtree_under_global_limit() {
         let filter = filter_fetch(unordered_input(), 5);
@@ -680,26 +723,6 @@ mod tests {
         assert!(optimized.is::<SortPreservingMergeExec>());
         assert!(child.is::<SortPreservingMergeExec>());
         assert_eq!(child.fetch(), Some(1));
-    }
-
-    #[test]
-    fn preserves_parent_ordering_for_multi_partition_sort_fetch() {
-        let (input, ordering) = ordered_input();
-        let sort = Arc::new(
-            SortExec::new(ordering.clone(), input)
-                .with_preserve_partitioning(true)
-                .with_fetch(Some(2)),
-        ) as Arc<dyn ExecutionPlan>;
-        let merge =
-            Arc::new(SortPreservingMergeExec::new(ordering, sort)) as Arc<dyn ExecutionPlan>;
-
-        let optimized =
-            EnsureGlobalLimitForFetch::optimize_plan(merge, ParentContext::default()).unwrap();
-        let child = optimized.children()[0];
-
-        assert!(optimized.is::<SortPreservingMergeExec>());
-        assert!(child.is::<SortPreservingMergeExec>());
-        assert_eq!(child.fetch(), Some(2));
     }
 
     #[test]
