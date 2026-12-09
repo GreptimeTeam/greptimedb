@@ -467,7 +467,8 @@ impl StatementExecutor {
                     .into_inner()
                     .into();
 
-                self.show_create_database(&database, opts.into()).await
+                self.show_create_database(&database, opts.into(), &query_ctx)
+                    .await
             }
             Statement::ShowCreateTable(show) => {
                 let (catalog, schema, table) =
