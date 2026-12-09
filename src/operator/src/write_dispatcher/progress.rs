@@ -26,7 +26,7 @@ use prometheus::Histogram;
 use tokio_util::sync::CancellationToken;
 
 use crate::write_dispatcher::{
-    EntryNotification, RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer,
+    EntryNotifications, RoutedWrite, WriteAttempt, WriteAttribution, WriteDispatcher, get_peer,
     write_region_id,
 };
 
@@ -41,7 +41,7 @@ pub struct TrackedWrite {
 struct TrackedBatch {
     request: RegionRequest,
     owners: Vec<Vec<usize>>,
-    notifications: Vec<Option<Arc<dyn EntryNotification>>>,
+    notifications: EntryNotifications,
 }
 
 impl WriteDispatcher {
@@ -73,7 +73,7 @@ impl WriteDispatcher {
         &self,
         requests: Vec<TrackedWrite>,
         inputs: usize,
-        notifications: Vec<Option<Arc<dyn EntryNotification>>>,
+        notifications: EntryNotifications,
     ) -> (Vec<RoutedWrite>, Vec<WriteProgress>) {
         let mut progress = vec![WriteProgress::default(); inputs];
         if requests

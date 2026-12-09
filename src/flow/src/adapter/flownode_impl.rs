@@ -1079,33 +1079,36 @@ mod tests {
         }
     }
 
-    /// The wait retries every second up to three times, so this takes ~3s until
-    /// it reports the flownode is still recovering.
+    /// The handler waits a full interval while recovery is still running, then
+    /// applies the marker. Exhausting that wait is covered by
+    /// `test_recover_wait_fails_when_recovery_never_finishes` on the same helper.
     #[tokio::test]
     async fn test_mark_window_dirty_waits_for_recovery() {
-        let engine = new_test_engine().await;
+        let engine = Arc::new(new_test_engine().await);
         assert!(!engine.is_recover_done());
 
         // Markers applied before recovery finished would dirty windows that are
         // about to be rebuilt, so the RPC path waits instead of accepting them.
-        let err = FlowEngine::handle_mark_window_dirty(
-            &engine,
-            api::v1::flow::DirtyWindowRequests::default(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Error::FlowNotRecovered { .. }),
-            "unexpected: {err}"
-        );
-
-        engine.set_done_recovering();
+        let recovering = {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                engine.set_done_recovering();
+            })
+        };
+        let started = std::time::Instant::now();
         FlowEngine::handle_mark_window_dirty(
-            &engine,
+            engine.as_ref(),
             api::v1::flow::DirtyWindowRequests::default(),
         )
         .await
         .unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the handler accepted the marker before its first recovery wait elapsed"
+        );
+        recovering.await.unwrap();
+        assert!(engine.is_recover_done());
     }
 
     #[tokio::test]

@@ -86,7 +86,7 @@ impl Datanode for RegionInvoker {
             .context(meta_error::ExternalSnafu)?;
         // The local region service already answers per-entry write results, so the
         // response is decoded with the same negotiation the remote requester uses.
-        let write_entries = region::partial_write_entries(&request);
+        let write_entries = region::partial_write_entry_count(&request);
         let span = request
             .header
             .as_ref()

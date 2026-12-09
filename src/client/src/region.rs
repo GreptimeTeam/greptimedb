@@ -185,7 +185,7 @@ impl RegionRequester {
             .body
             .as_ref()
             .context(MissingFieldSnafu { field: "body" })?;
-        let write_entries = partial_write_entries(request.borrow());
+        let write_entries = partial_write_entry_count(request.borrow());
         let is_insert = matches!(
             request_body,
             region_request::Body::Inserts(_) | region_request::Body::BulkInsert(_)
@@ -425,7 +425,7 @@ pub fn decode_region_response(response: PbRegionResponse) -> Result<RegionRespon
 /// Number of write entries when `request` opted into per-entry partial results
 /// through its header. `None` for other requests, including legacy callers whose
 /// header keeps failing the whole RPC.
-pub fn partial_write_entries(request: &RegionRequest) -> Option<usize> {
+pub fn partial_write_entry_count(request: &RegionRequest) -> Option<usize> {
     let entry_count = match request.body.as_ref()? {
         region_request::Body::Inserts(requests) => requests.requests.len(),
         region_request::Body::Deletes(requests) => requests.requests.len(),
@@ -440,13 +440,13 @@ pub fn partial_write_entries(request: &RegionRequest) -> Option<usize> {
     accept_partial_result.then_some(entry_count)
 }
 
-/// Decodes a region response for the write described by [`partial_write_entries`].
+/// Decodes a region response for the write described by [`partial_write_entry_count`].
 /// Callers that did not negotiate per-entry results must pass `None`.
 pub fn decode_region_response_for_write(
     response: PbRegionResponse,
-    partial_write_entries: Option<usize>,
+    partial_entry_count: Option<usize>,
 ) -> Result<RegionResponse> {
-    match partial_write_entries {
+    match partial_entry_count {
         Some(entry_count) => decode_write_response(response, entry_count),
         None => decode_region_response(response),
     }
@@ -1441,17 +1441,17 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_write_entries_requires_header_opt_in() {
+    fn test_partial_write_entry_count_requires_header_opt_in() {
         let mut request = build_insert_request();
-        assert_eq!(None, partial_write_entries(&request));
+        assert_eq!(None, partial_write_entry_count(&request));
         request = with_partial_result(request);
-        assert_eq!(Some(1), partial_write_entries(&request));
+        assert_eq!(Some(1), partial_write_entry_count(&request));
         if let Some(region_request::Body::Inserts(inserts)) = &mut request.body {
             inserts.requests.push(inserts.requests[0].clone());
         }
-        assert_eq!(Some(2), partial_write_entries(&request));
+        assert_eq!(Some(2), partial_write_entry_count(&request));
         request.body = Some(region_request::Body::BulkInsert(Default::default()));
-        assert_eq!(None, partial_write_entries(&request));
+        assert_eq!(None, partial_write_entry_count(&request));
 
         // A negotiated count is enforced: an index outside the entries is not a notification.
         let response = PbRegionResponse {

@@ -138,8 +138,8 @@ pub struct Inserter {
     conversion_memory_limiter: Option<Arc<dyn ConversionMemoryLimiter>>,
     /// Timestamps handed to detached flow dirty-window notifications that have
     /// not finished yet. Bounds how much marker data in-flight notifications may
-    /// keep alive, see [`MAX_MIRROR_PENDING_ROWS`].
-    mirror_pending_rows: Arc<AtomicU64>,
+    /// keep alive, see [`MAX_PENDING_NOTIFICATION_TIMESTAMPS`].
+    notification_pending_timestamps: Arc<AtomicU64>,
 }
 
 pub type InserterRef = Arc<Inserter>;
@@ -360,7 +360,7 @@ impl Inserter {
             auto_create_physical_table_timestamp_unit: TimeUnit::Millisecond,
             pending_rows_batcher: None,
             conversion_memory_limiter: None,
-            mirror_pending_rows: Arc::new(AtomicU64::new(0)),
+            notification_pending_timestamps: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -657,41 +657,24 @@ impl Inserter {
     }
 
     /// Meters the exemplar rows before they are persisted or discarded.
-    async fn meter_and_mirror_exemplars(
+    async fn meter_exemplars(
         &self,
         exemplars: &ExemplarBatch,
         resolved_table_ids: &HashMap<String, TableId>,
         destination: &TableInfoRef,
         is_instant: bool,
-        has_flow: bool,
         ctx: &QueryContextRef,
     ) -> Result<u64> {
         let catalog = destination.catalog_name.as_str();
         let schema = destination.schema_name.clone();
         let rows_to_admit = ctx.write_rows_to_admit(catalog, &schema, exemplars.len() as u64);
-        let channel = ctx.channel() as u8;
-        if has_flow {
-            let metered = build_exemplar_metered_requests(
-                exemplars.to_unpadded_region_requests(resolved_table_ids, destination)?,
-                is_instant,
-            );
-            return write_meter!(catalog, schema, metered, rows_to_admit, channel)
-                .await
-                .context(WriteRejectedSnafu);
-        }
-
-        write_meter!(
-            catalog,
-            schema,
-            build_exemplar_metered_requests(
-                exemplars.to_unpadded_region_requests(resolved_table_ids, destination)?,
-                is_instant,
-            ),
-            rows_to_admit,
-            channel
-        )
-        .await
-        .context(WriteRejectedSnafu)
+        let metered = build_exemplar_metered_requests(
+            exemplars.to_unpadded_region_requests(resolved_table_ids, destination)?,
+            is_instant,
+        );
+        write_meter!(catalog, schema, metered, rows_to_admit, ctx.channel() as u8)
+            .await
+            .context(WriteRejectedSnafu)
     }
 
     async fn execute_exemplar_write(
@@ -713,14 +696,7 @@ impl Inserter {
                 exemplars.validate_for_destination(&resolved_table_ids, &destination)?;
             }
             let write_cost = self
-                .meter_and_mirror_exemplars(
-                    &exemplars,
-                    &resolved_table_ids,
-                    &destination,
-                    true,
-                    has_flow,
-                    &ctx,
-                )
+                .meter_exemplars(&exemplars, &resolved_table_ids, &destination, true, &ctx)
                 .await?;
             return Ok(Output::new(
                 OutputData::AffectedRows(0),
@@ -743,14 +719,7 @@ impl Inserter {
             let batch =
                 exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
             let write_cost = self
-                .meter_and_mirror_exemplars(
-                    &exemplars,
-                    &resolved_table_ids,
-                    &destination,
-                    false,
-                    false,
-                    &ctx,
-                )
+                .meter_exemplars(&exemplars, &resolved_table_ids, &destination, false, &ctx)
                 .await?;
 
             let mut target_ctx = ctx.fork();
@@ -769,14 +738,7 @@ impl Inserter {
         let batch =
             exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
         let write_cost = self
-            .meter_and_mirror_exemplars(
-                &exemplars,
-                &resolved_table_ids,
-                &destination,
-                false,
-                has_flow,
-                &ctx,
-            )
+            .meter_exemplars(&exemplars, &resolved_table_ids, &destination, false, &ctx)
             .await?;
 
         self.dispatch_sparse_bulk_batch(
@@ -1378,7 +1340,7 @@ impl Inserter {
             );
         }
         if !dense_inserts.requests.is_empty() {
-            let flow_mirror_task = FlowMirrorTask::new(
+            let flow_notification_task = FlowNotificationTask::new(
                 &self.table_flownode_set_cache,
                 table_infos.clone(),
                 dense_inserts
@@ -1387,13 +1349,13 @@ impl Inserter {
                     .map(|request| RegionId::from_u64(request.region_id).table_id()),
             )
             .await;
-            let notifications = flow_mirror_task.row_notifications(&dense_inserts.requests);
+            let notifications = flow_notification_task.row_notifications(&dense_inserts.requests);
             results.push(
                 self.dispatch_normal_region_requests(
                     dense_inserts,
                     0,
                     ctx,
-                    flow_mirror_task,
+                    flow_notification_task,
                     notifications,
                 )
                 .await,
@@ -1414,7 +1376,7 @@ impl Inserter {
         let partitioner = TablePartitioner::try_new(&self.partition_manager, table_info)
             .await
             .context(crate::error::InvalidPartitionSnafu)?;
-        let flow_mirror_task = FlowMirrorTask::new(
+        let flow_notification_task = FlowNotificationTask::new(
             &self.table_flownode_set_cache,
             HashMap::from_iter([(table_info.table_id(), table_info.clone())]),
             std::iter::once(table_info.table_id()),
@@ -1429,14 +1391,14 @@ impl Inserter {
         // up by the region of the request it was extracted from, so neither the mask
         // nor the marker order can attach a marker to another region's payload.
         let masks = partitioner.bulk_insert_masks(&batch)?;
-        let markers = if flow_mirror_task.has_subscribers() {
+        let markers = if flow_notification_task.has_subscribers() {
             masks
                 .iter()
                 .filter(|(_, mask)| !mask.select_none())
                 .map(|(region, mask)| {
                     (
                         RegionId::new(table_info.table_id(), *region),
-                        flow_mirror_task.bulk_entry(table_info.table_id(), &batch, mask),
+                        flow_notification_task.bulk_entry(table_info.table_id(), &batch, mask),
                     )
                 })
                 .collect::<HashMap<_, _>>()
@@ -1478,7 +1440,7 @@ impl Inserter {
                     ctx,
                     write_cost,
                     permit,
-                    flow_mirror_task,
+                    flow_notification_task,
                     notifications,
                 )
                 .await;
@@ -1498,7 +1460,7 @@ impl Inserter {
                 )
             })
             .collect();
-        self.execute_untracked_writes(requests, ctx, write_cost, permit, flow_mirror_task)
+        self.execute_untracked_writes(requests, ctx, write_cost, permit, flow_notification_task)
             .await
     }
 
@@ -1740,7 +1702,7 @@ impl Inserter {
         } = requests;
 
         // Instant rows are discarded instead of stored and are never notified.
-        let flow_mirror_task = FlowMirrorTask::new(
+        let flow_notification_task = FlowNotificationTask::new(
             &self.table_flownode_set_cache,
             table_infos.clone(),
             normal_requests
@@ -1749,13 +1711,13 @@ impl Inserter {
                 .map(|request| RegionId::from_u64(request.region_id).table_id()),
         )
         .await;
-        let notifications = flow_mirror_task.row_notifications(&normal_requests.requests);
+        let notifications = flow_notification_task.row_notifications(&normal_requests.requests);
 
         self.dispatch_normal_region_requests(
             normal_requests,
             write_cost as _,
             ctx,
-            flow_mirror_task,
+            flow_notification_task,
             notifications,
         )
         .await
@@ -1767,7 +1729,7 @@ impl Inserter {
         ctx: &QueryContextRef,
         write_cost: usize,
         permit: Option<PendingRowsPermit>,
-        flow_mirror_task: FlowMirrorTask,
+        flow_notification_task: FlowNotificationTask,
         notifications: crate::write_dispatcher::EntryNotifications,
     ) -> Result<Output> {
         let dispatcher = self.write_dispatcher.clone();
@@ -1778,7 +1740,7 @@ impl Inserter {
         let _guard = cancellation.clone().drop_guard();
         let counter = ctx.write_progress().cloned();
         let node_manager = self.node_manager.clone();
-        let mirror_pending_rows = self.mirror_pending_rows.clone();
+        let notification_pending_timestamps = self.notification_pending_timestamps.clone();
         let progress = common_runtime::spawn_global(async move {
             let _permit = permit;
             let progress = dispatcher
@@ -1789,7 +1751,8 @@ impl Inserter {
             }
             // Dispatch work outlives the caller, so acknowledged entries are
             // notified here instead of after the caller folds the output.
-            flow_mirror_task.notify_acknowledged(node_manager, mirror_pending_rows);
+            flow_notification_task
+                .notify_acknowledged(node_manager, notification_pending_timestamps);
             progress
         })
         .await
@@ -1820,7 +1783,7 @@ impl Inserter {
         ctx: &QueryContextRef,
         write_cost: usize,
         permit: Option<PendingRowsPermit>,
-        flow_mirror_task: FlowMirrorTask,
+        flow_notification_task: FlowNotificationTask,
     ) -> Result<Output> {
         let dispatcher = self.write_dispatcher.clone();
         let writes = dispatcher.prepare_with(requests).await?;
@@ -1829,14 +1792,15 @@ impl Inserter {
         let _guard = cancellation.clone().drop_guard();
         let progress = ctx.write_progress().cloned();
         let node_manager = self.node_manager.clone();
-        let mirror_pending_rows = self.mirror_pending_rows.clone();
+        let notification_pending_timestamps = self.notification_pending_timestamps.clone();
         let result = common_runtime::spawn_global(async move {
             let _permit = permit;
             let result = dispatcher
                 .execute_with_progress(writes, None, Some(&cancellation), progress)
                 .await;
             // A partly failed request still persists the entries it acknowledged.
-            flow_mirror_task.notify_acknowledged(node_manager, mirror_pending_rows);
+            flow_notification_task
+                .notify_acknowledged(node_manager, notification_pending_timestamps);
             result
         })
         .await
@@ -1856,7 +1820,7 @@ impl Inserter {
         normal_requests: RegionInsertRequests,
         write_cost: usize,
         ctx: &QueryContextRef,
-        flow_mirror_task: FlowMirrorTask,
+        flow_notification_task: FlowNotificationTask,
         notifications: crate::write_dispatcher::EntryNotifications,
     ) -> Result<Output> {
         let request_factory = RegionRequestFactory::new(RegionRequestHeader {
@@ -1884,7 +1848,7 @@ impl Inserter {
                     ctx,
                     write_cost,
                     None,
-                    flow_mirror_task,
+                    flow_notification_task,
                     notifications,
                 )
                 .await;
@@ -1895,7 +1859,7 @@ impl Inserter {
             ctx,
             write_cost,
             None,
-            flow_mirror_task,
+            flow_notification_task,
         )
         .await
     }
@@ -3235,7 +3199,8 @@ pub fn validate_trace_table_model(table_info: &TableInfo, ctx: &QueryContextRef)
 
 /// Copies a retention `ttl` hint onto a physical metric table being created.
 /// Only `ttl` is copied: other ingest hints must not land on the shared physical
-/// table, and `ttl=instant` stays on the logical table for flow forwarding.
+/// table, and `ttl=instant` stays on the logical table, so an instant write is
+/// discarded instead of persisted.
 /// Once the physical table exists, the hint has no effect.
 pub fn apply_retention_ttl_hint(
     table_options: &mut std::collections::HashMap<String, String>,
@@ -3422,21 +3387,21 @@ struct CreateAlterTableResult {
 /// Timestamps retained by in-flight marker RPCs count against this bound. A
 /// notification that would exceed it is best-effort dropped while the source
 /// write continues, because the write has already been acknowledged.
-const MAX_MIRROR_PENDING_ROWS: usize = 1_000_000;
+const MAX_PENDING_NOTIFICATION_TIMESTAMPS: usize = 1_000_000;
 
 /// How often at most each notification event is reported.
-const MIRROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
-const MIRROR_LOG_NEVER_REPORTED: u64 = u64::MAX;
+const NOTIFICATION_LOG_INTERVAL: Duration = Duration::from_secs(10);
+const NOTIFICATION_LOG_NEVER_REPORTED: u64 = u64::MAX;
 
-struct MirrorLog {
+struct NotificationLog {
     last_log_millis: AtomicU64,
     events: AtomicU64,
 }
 
-impl MirrorLog {
+impl NotificationLog {
     const fn new() -> Self {
         Self {
-            last_log_millis: AtomicU64::new(MIRROR_LOG_NEVER_REPORTED),
+            last_log_millis: AtomicU64::new(NOTIFICATION_LOG_NEVER_REPORTED),
             events: AtomicU64::new(0),
         }
     }
@@ -3446,8 +3411,8 @@ impl MirrorLog {
     fn claim_report(&self, now_millis: u64) -> Option<u64> {
         self.events.fetch_add(1, Ordering::Relaxed);
         let last = self.last_log_millis.load(Ordering::Relaxed);
-        if last != MIRROR_LOG_NEVER_REPORTED
-            && now_millis.saturating_sub(last) < MIRROR_LOG_INTERVAL.as_millis() as u64
+        if last != NOTIFICATION_LOG_NEVER_REPORTED
+            && now_millis.saturating_sub(last) < NOTIFICATION_LOG_INTERVAL.as_millis() as u64
         {
             return None;
         }
@@ -3462,12 +3427,12 @@ impl MirrorLog {
     }
 }
 
-static MIRROR_DROP_LOG: MirrorLog = MirrorLog::new();
-static MIRROR_FAILURE_LOG: MirrorLog = MirrorLog::new();
+static NOTIFICATION_DROP_LOG: NotificationLog = NotificationLog::new();
+static NOTIFICATION_FAILURE_LOG: NotificationLog = NotificationLog::new();
 
 /// Milliseconds since the first call, so the drop log is rate limited on a
 /// monotonic clock instead of the wall clock, which can jump.
-fn mirror_drop_log_millis() -> u64 {
+fn notification_log_millis() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_millis() as u64
 }
@@ -3475,26 +3440,21 @@ fn mirror_drop_log_millis() -> u64 {
 // A cold table needs a prefix scan to discover its flow partitions.
 const MAX_CONCURRENT_FLOW_LOOKUPS: usize = 8;
 
-/// Dirty-window notification data for one persisted write group.
-///
-/// Flows are resolved before any timestamp is extracted, so a write to a table
-/// without subscribers never pays for extraction, and each region entry keeps its
-/// own timestamps until storage reports which entries it acknowledged.
 /// Collects the markers of the entries storage acknowledged in one write group.
 #[derive(Default)]
 struct FlowAckSink {
-    acknowledged: std::sync::Mutex<Vec<(TableId, Vec<i64>)>>,
+    acknowledged: std::sync::Mutex<Vec<(TableId, Arc<[i64]>)>>,
 }
 
 impl FlowAckSink {
-    fn record(&self, table_id: TableId, timestamps: &[i64]) {
+    fn record(&self, table_id: TableId, timestamps: Arc<[i64]>) {
         self.acknowledged
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((table_id, timestamps.to_vec()));
+            .push((table_id, timestamps));
     }
 
-    fn take(&self) -> Vec<(TableId, Vec<i64>)> {
+    fn take(&self) -> Vec<(TableId, Arc<[i64]>)> {
         std::mem::take(
             &mut *self
                 .acknowledged
@@ -3502,11 +3462,6 @@ impl FlowAckSink {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
     }
-}
-
-/// Table metadata of one persisted write group, used to extract bulk markers.
-struct FlowMarkerContext {
-    table_infos: HashMap<TableId, Arc<TableInfo>>,
 }
 
 /// Expected rows and, for a subscribed table, the timestamps of a rebuilt
@@ -3528,7 +3483,7 @@ fn rebuilt_entry(
                 match row_timestamps(rows, &table_info.meta.schema) {
                     Ok(timestamps) => Some(timestamps),
                     Err(error) => {
-                        report_mirror_failure(|| {
+                        report_notification_failure(|| {
                             format!("table {table_id} is not notified: {error}")
                         });
                         None
@@ -3550,9 +3505,9 @@ struct FlowEntryNotification {
     expected_rows: usize,
     /// `None` when the table has no Flow subscriber: the entry only validates the
     /// acknowledgement group.
-    timestamps: Option<Vec<i64>>,
+    timestamps: Option<Arc<[i64]>>,
     sink: Arc<FlowAckSink>,
-    context: Arc<FlowMarkerContext>,
+    context: Arc<HashMap<TableId, Arc<TableInfo>>>,
 }
 
 impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
@@ -3562,11 +3517,11 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
 
     fn acknowledge(&self) {
         if let Some(timestamps) = &self.timestamps {
-            self.sink.record(self.table_id, timestamps);
+            self.sink.record(self.table_id, Arc::clone(timestamps));
         }
     }
 
-    fn rebuilt(
+    fn rebuild(
         &self,
         body: &api::v1::region::region_request::Body,
         table_info: &TableInfo,
@@ -3576,7 +3531,7 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
         Some(Arc::new(Self {
             table_id: self.table_id,
             expected_rows,
-            timestamps,
+            timestamps: timestamps.map(Arc::from),
             sink: self.sink.clone(),
             context: self.context.clone(),
         }))
@@ -3593,7 +3548,7 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
         >,
     > {
         let subscribed = self.timestamps.is_some();
-        let table_info = self.context.table_infos.get(&self.table_id)?;
+        let table_info = self.context.get(&self.table_id)?;
         let time_index = if subscribed {
             table_info.meta.schema.timestamp_column()
         } else {
@@ -3605,7 +3560,9 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
                 .filter(|(_, mask)| !mask.select_none())
                 .map(|(region, mask)| {
                     let timestamps = time_index.and_then(|time_index| {
-                        batch_row_timestamps(batch, &time_index.name, Some(mask.array())).ok()
+                        batch_row_timestamps(batch, &time_index.name, Some(mask.array()))
+                            .ok()
+                            .map(Arc::from)
                     });
                     let notification: Arc<dyn crate::write_dispatcher::EntryNotification> =
                         Arc::new(Self {
@@ -3627,14 +3584,14 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
 /// Flows are resolved before any timestamp is extracted, so a write to a table
 /// without subscribers never pays for extraction, and each write entry keeps its
 /// own markers until storage acknowledges exactly it.
-struct FlowMirrorTask {
+struct FlowNotificationTask {
     /// Distinct flownode peers per source table with a subscribed flow.
     flows: HashMap<TableId, Vec<Peer>>,
     sink: Arc<FlowAckSink>,
-    context: Arc<FlowMarkerContext>,
+    context: Arc<HashMap<TableId, Arc<TableInfo>>>,
 }
 
-impl FlowMirrorTask {
+impl FlowNotificationTask {
     async fn new(
         cache: &TableFlownodeSetCacheRef,
         table_infos: HashMap<TableId, Arc<TableInfo>>,
@@ -3644,7 +3601,7 @@ impl FlowMirrorTask {
         Self {
             flows,
             sink: Arc::new(FlowAckSink::default()),
-            context: Arc::new(FlowMarkerContext { table_infos }),
+            context: Arc::new(table_infos),
         }
     }
 
@@ -3688,14 +3645,16 @@ impl FlowMirrorTask {
             if !subscribed {
                 return None;
             }
-            let Some(table_info) = self.context.table_infos.get(&table_id) else {
-                report_mirror_failure(|| format!("no table info for table {table_id}"));
+            let Some(table_info) = self.context.get(&table_id) else {
+                report_notification_failure(|| format!("no table info for table {table_id}"));
                 return None;
             };
             match row_timestamps(rows, &table_info.meta.schema) {
-                Ok(timestamps) => Some(timestamps),
+                Ok(timestamps) => Some(Arc::from(timestamps)),
                 Err(error) => {
-                    report_mirror_failure(|| format!("table {table_id} is not notified: {error}"));
+                    report_notification_failure(|| {
+                        format!("table {table_id} is not notified: {error}")
+                    });
                     None
                 }
             }
@@ -3718,18 +3677,17 @@ impl FlowMirrorTask {
     ) -> Arc<dyn crate::write_dispatcher::EntryNotification> {
         let subscribed = self.is_subscribed(table_id);
         let timestamps = if subscribed {
-            self.context
-                .table_infos
-                .get(&table_id)
-                .and_then(|table_info| {
-                    table_info
-                        .meta
-                        .schema
-                        .timestamp_column()
-                        .and_then(|time_index| {
-                            batch_row_timestamps(batch, &time_index.name, Some(mask.array())).ok()
-                        })
-                })
+            self.context.get(&table_id).and_then(|table_info| {
+                table_info
+                    .meta
+                    .schema
+                    .timestamp_column()
+                    .and_then(|time_index| {
+                        batch_row_timestamps(batch, &time_index.name, Some(mask.array()))
+                            .ok()
+                            .map(Arc::from)
+                    })
+            })
         } else {
             None
         };
@@ -3754,44 +3712,35 @@ impl FlowMirrorTask {
     fn notify_acknowledged(
         self,
         node_manager: NodeManagerRef,
-        mirror_pending_rows: Arc<AtomicU64>,
+        notification_pending_timestamps: Arc<AtomicU64>,
     ) {
-        let mut by_table: HashMap<TableId, Vec<i64>> = HashMap::new();
+        let mut by_table: HashMap<TableId, Vec<Arc<[i64]>>> = HashMap::new();
         for (table_id, timestamps) in self.sink.take() {
-            by_table.entry(table_id).or_default().extend(timestamps);
+            by_table.entry(table_id).or_default().push(timestamps);
         }
         let mut requests: HashMap<Peer, DirtyWindowRequests> = HashMap::new();
-        for (table_id, mut timestamps) in by_table {
+        for (table_id, timestamps) in by_table {
             let Some(peers) = self.flows.get(&table_id) else {
                 continue;
             };
-            // The last peer takes the collected vector and the others get a copy, so
-            // a single flownode never pays for a clone of the whole marker payload.
-            let Some((last, others)) = peers.split_last() else {
-                continue;
-            };
-            for peer in others {
+            // Acknowledged markers stay shared while they are buffered; each peer
+            // materializes its own vector only here, when the RPC is built.
+            for peer in peers {
                 requests
-                    .entry((*peer).clone())
+                    .entry(peer.clone())
                     .or_default()
                     .requests
                     .push(DirtyWindowRequest {
                         table_id,
-                        timestamps: timestamps.clone(),
+                        timestamps: timestamps
+                            .iter()
+                            .flat_map(|timestamps| timestamps.iter().copied())
+                            .collect(),
                         time_ranges: Vec::new(),
                     });
             }
-            requests
-                .entry(last.clone())
-                .or_default()
-                .requests
-                .push(DirtyWindowRequest {
-                    table_id,
-                    timestamps: std::mem::take(&mut timestamps),
-                    time_ranges: Vec::new(),
-                });
         }
-        notify_flows(requests, node_manager, mirror_pending_rows);
+        notify_flows(requests, node_manager, notification_pending_timestamps);
     }
 }
 
@@ -3812,7 +3761,7 @@ async fn resolve_flow_peers(
         let peers = match result {
             Ok(peers) => peers.unwrap_or_default(),
             Err(err) => {
-                report_mirror_failure(|| {
+                report_notification_failure(|| {
                     format!("failed to look up the flows of table {table_id}: {err}")
                 });
                 continue;
@@ -3835,12 +3784,12 @@ async fn resolve_flow_peers(
 /// Sends one best-effort notification per peer.
 ///
 /// A notification that would push the shared budget past
-/// [`MAX_MIRROR_PENDING_ROWS`] is dropped, never rejected: the source rows are
+/// [`MAX_PENDING_NOTIFICATION_TIMESTAMPS`] is dropped, never rejected: the source rows are
 /// already persisted.
 fn notify_flows(
     requests: HashMap<Peer, DirtyWindowRequests>,
     node_manager: NodeManagerRef,
-    mirror_pending_rows: Arc<AtomicU64>,
+    notification_pending_timestamps: Arc<AtomicU64>,
 ) {
     for (peer, requests) in requests {
         let num_timestamps = dirty_timestamps_len(&requests);
@@ -3850,21 +3799,27 @@ fn notify_flows(
 
         // Reserve the cloned per-peer payload before spawning, so the budget
         // covers every timestamp this notification keeps alive.
-        let pending = reserve_mirror_pending_rows(&mirror_pending_rows, num_timestamps);
-        if pending > MAX_MIRROR_PENDING_ROWS as u64 {
-            release_mirror_pending_rows(&mirror_pending_rows, num_timestamps);
+        let pending = reserve_notification_pending_timestamps(
+            &notification_pending_timestamps,
+            num_timestamps,
+        );
+        if pending > MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64 {
+            release_notification_pending_timestamps(
+                &notification_pending_timestamps,
+                num_timestamps,
+            );
             crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.inc_by(num_timestamps);
-            if let Some(events) = MIRROR_DROP_LOG.claim_report(mirror_drop_log_millis()) {
+            if let Some(events) = NOTIFICATION_DROP_LOG.claim_report(notification_log_millis()) {
                 warn!(
                     "Flow dirty-window notification dropped: {} pending timestamps exceeds limit {}, {} drop events since last report",
-                    pending, MAX_MIRROR_PENDING_ROWS, events
+                    pending, MAX_PENDING_NOTIFICATION_TIMESTAMPS, events
                 );
             }
             continue;
         }
 
         let node_manager = node_manager.clone();
-        let mirror_pending_rows = mirror_pending_rows.clone();
+        let notification_pending_timestamps = notification_pending_timestamps.clone();
         common_runtime::spawn_global(async move {
             let result = node_manager
                 .flownode(&peer)
@@ -3877,7 +3832,7 @@ fn notify_flows(
                     crate::metrics::DIST_MIRROR_ROW_COUNT.inc_by(num_timestamps);
                 }
                 Err(err) => {
-                    if let Some(events) = claim_mirror_failure_report() {
+                    if let Some(events) = claim_notification_failure_report() {
                         error!(
                             err;
                             "Failed to mark flow windows dirty on flownode {} ({}), {} notification failures since last report",
@@ -3888,7 +3843,10 @@ fn notify_flows(
             }
             // Release the reservation on both the success and the failure
             // path, otherwise a broken flownode would fill the budget forever.
-            release_mirror_pending_rows(&mirror_pending_rows, num_timestamps);
+            release_notification_pending_timestamps(
+                &notification_pending_timestamps,
+                num_timestamps,
+            );
         });
     }
 }
@@ -3896,13 +3854,13 @@ fn notify_flows(
 /// Claims the failure report interval, returning the events since the last report.
 ///
 /// Callers must claim before formatting, so a suppressed report costs nothing.
-fn claim_mirror_failure_report() -> Option<u64> {
-    MIRROR_FAILURE_LOG.claim_report(mirror_drop_log_millis())
+fn claim_notification_failure_report() -> Option<u64> {
+    NOTIFICATION_FAILURE_LOG.claim_report(notification_log_millis())
 }
 
 /// Reports a failed best-effort flow notification at most once per interval.
-fn report_mirror_failure(message: impl FnOnce() -> String) {
-    if let Some(events) = claim_mirror_failure_report() {
+fn report_notification_failure(message: impl FnOnce() -> String) {
+    if let Some(events) = claim_notification_failure_report() {
         error!(
             "Failed to mark flow windows dirty: {} ({events} notification failures since last report)",
             message()
@@ -4049,11 +4007,15 @@ fn batch_row_timestamps(
 }
 
 /// Reserves `timestamps` of the pending notification budget and returns the
-/// resulting pending count. The caller must [`release_mirror_pending_rows`]
+/// resulting pending count. The caller must [`release_pending_notification_timestamps`]
 /// exactly these timestamps once they are no longer buffered, whether it spawns
 /// the notification or drops it.
-fn reserve_mirror_pending_rows(mirror_pending_rows: &AtomicU64, timestamps: u64) -> u64 {
-    let pending = mirror_pending_rows.fetch_add(timestamps, Ordering::Relaxed) + timestamps;
+fn reserve_notification_pending_timestamps(
+    notification_pending_timestamps: &AtomicU64,
+    timestamps: u64,
+) -> u64 {
+    let pending =
+        notification_pending_timestamps.fetch_add(timestamps, Ordering::Relaxed) + timestamps;
     // Keep the gauge in step by applying the same increment, never by setting an
     // absolute value: another task may move the budget in between.
     crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.add(timestamps as i64);
@@ -4065,14 +4027,17 @@ fn reserve_mirror_pending_rows(mirror_pending_rows: &AtomicU64, timestamps: u64)
 /// Every release mirrors the reservation it hands back, so a well-behaved
 /// release never subtracts more than is pending; the saturating update only
 /// keeps a duplicated release from wrapping the shared budget around.
-fn release_mirror_pending_rows(mirror_pending_rows: &AtomicU64, timestamps: u64) {
-    let prev = mirror_pending_rows
+fn release_notification_pending_timestamps(
+    notification_pending_timestamps: &AtomicU64,
+    timestamps: u64,
+) {
+    let prev = notification_pending_timestamps
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
             Some(pending.saturating_sub(timestamps))
         })
         .unwrap_or_else(|prev| prev);
     // Subtract from the gauge with the opposite sign of
-    // [`reserve_mirror_pending_rows`]; reading the budget here and `set`-ting it
+    // [`reserve_notification_pending_timestamps`]; reading the budget here and `set`-ting it
     // would publish a stale value whenever another task releases concurrently.
     let released = timestamps.min(prev);
     if released > 0 {
@@ -5037,7 +5002,7 @@ mod tests {
             assert!(dispatched.try_recv().is_err());
             assert!(
                 !flow_cache.contains_key(&1),
-                "rejected write reached flow mirroring"
+                "rejected write reached flow notification"
             );
             assert_eq!(meter.accepted_value.load(Ordering::Relaxed), 17);
             let attempts = meter.attempts.lock().unwrap();
@@ -6329,22 +6294,22 @@ mod tests {
         )])
     }
 
-    /// Serializes the mirror metric tests below: the metrics are process-wide
+    /// Serializes the notification metric tests below: the metrics are process-wide
     /// singletons, so these tests would otherwise observe each other's updates
     /// when the test binary runs tests in parallel (they are isolated per
     /// process only under nextest).
     static MIRROR_METRIC_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    async fn lock_mirror_metrics() -> tokio::sync::MutexGuard<'static, ()> {
+    async fn lock_notification_metrics() -> tokio::sync::MutexGuard<'static, ()> {
         MIRROR_METRIC_TEST_LOCK.lock().await
     }
 
-    // The tests below share the process-wide mirror metrics, so they take
+    // The tests below share the process-wide notification metrics, so they take
     // `MIRROR_METRIC_TEST_LOCK` and assert on the difference their own budget
     // publishes instead of on absolute values.
     #[tokio::test]
-    async fn flow_mirror_budget_drops_markers_without_failing_the_write() {
-        let _guard = lock_mirror_metrics().await;
+    async fn flow_notification_budget_drops_markers_without_failing_the_write() {
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
         let (datanode_tx, mut datanode_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6406,9 +6371,13 @@ mod tests {
         };
 
         // A full budget drops the notification of a persisted write; the write itself succeeds.
-        let pending = inserter.mirror_pending_rows.clone();
-        crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.add(MAX_MIRROR_PENDING_ROWS as i64);
-        pending.store(MAX_MIRROR_PENDING_ROWS as u64, Ordering::Relaxed);
+        let pending = inserter.notification_pending_timestamps.clone();
+        crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT
+            .add(MAX_PENDING_NOTIFICATION_TIMESTAMPS as i64);
+        pending.store(
+            MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64,
+            Ordering::Relaxed,
+        );
         let gauge_with_full_budget = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
         let dropped_before = crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get();
         let result = inserter
@@ -6425,7 +6394,7 @@ mod tests {
         );
         // The dropped notification must not leak its reservation.
         assert_eq!(
-            MAX_MIRROR_PENDING_ROWS as u64,
+            MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64,
             pending.load(Ordering::Relaxed)
         );
         assert_eq!(
@@ -6434,7 +6403,8 @@ mod tests {
             "a dropped notification must not change the pending gauge"
         );
         pending.store(0, Ordering::Relaxed);
-        crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.sub(MAX_MIRROR_PENDING_ROWS as i64);
+        crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT
+            .sub(MAX_PENDING_NOTIFICATION_TIMESTAMPS as i64);
 
         // Instant rows are discarded instead of stored, so they are never notified.
         let result = inserter
@@ -6451,7 +6421,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_mirror_new_counts_regions_and_peer_clones() {
+    async fn flow_notification_new_counts_regions_and_peer_clones() {
         let peer1 = flownode_peer();
         let peer2 = Peer {
             id: 2,
@@ -6478,7 +6448,7 @@ mod tests {
             timestamp_insert(1, 0, &[5]),
         ];
         let table_infos = HashMap::from_iter([(1, source_table_info(1))]);
-        let task = FlowMirrorTask::new(
+        let task = FlowNotificationTask::new(
             &cache,
             table_infos,
             requests
@@ -6489,15 +6459,15 @@ mod tests {
         for request in &requests {
             task.row_entry(request).acknowledge();
         }
-        assert_eq!(vec![(1, vec![-3, 1]), (1, vec![5])], task.sink.take());
+        assert_eq!(vec![(1, vec![-3, 1]), (1, vec![5])], drained_markers(&task));
         let mut peers = task.flows[&1].clone();
         peers.sort_by_key(|peer| peer.id);
         assert_eq!(vec![peer1, peer2], peers);
     }
 
     #[tokio::test]
-    async fn flow_mirror_sends_the_same_markers_to_every_peer_of_a_source() {
-        let _guard = lock_mirror_metrics().await;
+    async fn flow_notification_sends_the_same_markers_to_every_peer_of_a_source() {
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let (inserter, _datanode_rx, mut flownode_rx) =
             ack_test_inserter(&kv_backend, 0, None, Vec::new(), false).await;
@@ -6554,7 +6524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_mirror_bounds_and_deduplicates_cold_lookups() {
+    async fn flow_notification_bounds_and_deduplicates_cold_lookups() {
         let (started, mut loads) = tokio::sync::mpsc::unbounded_channel();
         let cache = Arc::new(common_meta::cache::CacheContainer::new(
             "test".into(),
@@ -6573,7 +6543,7 @@ mod tests {
         let requests: Vec<_> = (1..=12)
             .flat_map(|id| (0..2).map(move |region| timestamp_insert(id, region, &[7])))
             .collect();
-        let mut task = Box::pin(FlowMirrorTask::new(
+        let mut task = Box::pin(FlowNotificationTask::new(
             &cache,
             table_infos,
             requests
@@ -6682,7 +6652,7 @@ mod tests {
                 ..Default::default()
             };
             let table_infos = HashMap::from_iter([(1, Arc::new(info))]);
-            let task = FlowMirrorTask::new(
+            let task = FlowNotificationTask::new(
                 &cache,
                 table_infos,
                 std::iter::once(RegionId::from_u64(request.region_id).table_id()),
@@ -6691,7 +6661,7 @@ mod tests {
             task.row_entry(&request).acknowledge();
             assert_eq!(vec![peer.clone()], task.flows[&1]);
             // Negative, repeated and unsorted timestamps survive in row order.
-            assert_eq!(vec![(1, expected)], task.sink.take());
+            assert_eq!(vec![(1, expected)], drained_markers(&task));
         }
     }
 
@@ -6757,14 +6727,14 @@ mod tests {
         let constant = source_info(Some(ColumnDefaultConstraint::Value(DataValue::Timestamp(
             Timestamp::new_millisecond(197_000),
         ))));
-        let task = FlowMirrorTask::new(
+        let task = FlowNotificationTask::new(
             &cache,
             HashMap::from_iter([(1, constant.clone())]),
             std::iter::once(1),
         )
         .await;
         task.row_entry(&omitted).acknowledge();
-        assert_eq!(vec![(1, vec![197_000])], task.sink.take());
+        assert_eq!(vec![(1, vec![197_000])], drained_markers(&task));
 
         // An impure default is filled before the write, so the row carries the value.
         let impure = source_info(Some(ColumnDefaultConstraint::Function("now()".into())));
@@ -6775,45 +6745,45 @@ mod tests {
                 timestamp_value(TimeUnit::Millisecond, 123_456_789),
             ],
         );
-        let task = FlowMirrorTask::new(
+        let task = FlowNotificationTask::new(
             &cache,
             HashMap::from_iter([(1, impure.clone())]),
             std::iter::once(1),
         )
         .await;
         task.row_entry(&supplied).acknowledge();
-        assert_eq!(vec![(1, vec![123_456_789])], task.sink.take());
+        assert_eq!(vec![(1, vec![123_456_789])], drained_markers(&task));
 
         // An explicit null is invalid rather than defaulted: only its notification is skipped.
         let explicit_null = request(
             vec![field.clone(), timestamp_column],
             vec![field_value, Value::default()],
         );
-        let task = FlowMirrorTask::new(
+        let task = FlowNotificationTask::new(
             &cache,
             HashMap::from_iter([(1, constant)]),
             std::iter::once(1),
         )
         .await;
         task.row_entry(&explicit_null).acknowledge();
-        assert!(task.sink.take().is_empty());
+        assert!(drained_markers(&task).is_empty());
 
         // A missing time index without a filled default is skipped as well.
         for no_default in [source_info(None), impure] {
-            let task = FlowMirrorTask::new(
+            let task = FlowNotificationTask::new(
                 &cache,
                 HashMap::from_iter([(1, no_default)]),
                 std::iter::once(1),
             )
             .await;
             task.row_entry(&omitted).acknowledge();
-            assert!(task.sink.take().is_empty());
+            assert!(drained_markers(&task).is_empty());
         }
     }
 
     #[tokio::test]
     async fn do_request_marks_dirty_only_after_storage_ack() {
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let partition_manager = create_partition_rule_manager(kv_backend.clone()).await;
         let (datanode_tx, mut datanode_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6979,7 +6949,11 @@ mod tests {
 
     async fn settle_flow_budget(inserter: &Inserter) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while inserter.mirror_pending_rows.load(Ordering::Relaxed) != 0 {
+        while inserter
+            .notification_pending_timestamps
+            .load(Ordering::Relaxed)
+            != 0
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the notification did not settle"
@@ -6988,9 +6962,18 @@ mod tests {
         }
     }
 
+    /// Drains a task's acknowledged markers into plain vectors for comparison.
+    fn drained_markers(task: &FlowNotificationTask) -> Vec<(TableId, Vec<i64>)> {
+        task.sink
+            .take()
+            .into_iter()
+            .map(|(table_id, timestamps)| (table_id, timestamps.to_vec()))
+            .collect()
+    }
+
     #[tokio::test]
     async fn entry_identity_marks_only_acknowledged_entries() {
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         // Two entries of the SAME region in distinct windows: a region id cannot tell
         // them apart, entry identity must.
         let entries = || {
@@ -7209,7 +7192,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_write_notifies_nothing() {
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let (inserter, _datanode_rx, mut flownode_rx) =
             ack_test_inserter(&kv_backend, 0, None, Vec::new(), true).await;
@@ -7260,7 +7243,7 @@ mod tests {
         use api::v1::helper::tag_column_schema;
         use datatypes::schema::{ColumnDefaultConstraint, Schema};
 
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         // Row inserts of an unpartitioned table are split to region 0.
         let rejected = RegionId::new(11, 0).as_u64();
@@ -7390,7 +7373,7 @@ mod tests {
         let requests = [timestamp_insert(1, 0, &[10]), timestamp_insert(2, 0, &[20])];
         let table_infos =
             HashMap::from_iter([(1, source_table_info(1)), (2, source_table_info(2))]);
-        let task = FlowMirrorTask::new(
+        let task = FlowNotificationTask::new(
             &cache,
             table_infos,
             requests
@@ -7403,7 +7386,7 @@ mod tests {
         for request in &requests {
             task.row_entry(request).acknowledge();
         }
-        assert_eq!(vec![(1, vec![10])], task.sink.take());
+        assert_eq!(vec![(1, vec![10])], drained_markers(&task));
     }
 
     #[tokio::test]
@@ -7546,9 +7529,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_mirror_dropped_when_pending_exceeds_limit() {
-        let _guard = lock_mirror_metrics().await;
-        let pending = Arc::new(AtomicU64::new(MAX_MIRROR_PENDING_ROWS as u64));
+    async fn flow_notification_dropped_when_pending_exceeds_limit() {
+        let _guard = lock_notification_metrics().await;
+        let pending = Arc::new(AtomicU64::new(MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64));
         let dropped_before = crate::metrics::DIST_MIRROR_DROPPED_ROW_COUNT.get();
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
         let num_timestamps = 100;
@@ -7566,7 +7549,7 @@ mod tests {
         );
         // The dropped notification must not leak its reservation.
         assert_eq!(
-            MAX_MIRROR_PENDING_ROWS as u64,
+            MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64,
             pending.load(Ordering::Relaxed)
         );
         // The reservation taken before the limit check is released again, so the
@@ -7582,12 +7565,12 @@ mod tests {
     /// so the reservation must cover every clone and each spawned task must hand
     /// back exactly its own share; otherwise the shared budget drifts.
     #[tokio::test]
-    async fn flow_mirror_reserves_and_releases_per_peer_shares() {
-        let _guard = lock_mirror_metrics().await;
+    async fn flow_notification_reserves_and_releases_per_peer_shares() {
+        let _guard = lock_notification_metrics().await;
         let per_peer_rows = 10;
         let total_rows = (2 * per_peer_rows) as u64;
         // Exactly enough room for the whole batch, cloned rows included.
-        let start = MAX_MIRROR_PENDING_ROWS as u64 - total_rows;
+        let start = MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64 - total_rows;
         let pending = Arc::new(AtomicU64::new(start));
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let node_manager = Arc::new(MockFlownodeManager::new(GatedFlownodeHandler {
@@ -7609,13 +7592,13 @@ mod tests {
         // Both per-peer payloads are counted, so the budget is exactly full
         // instead of over-reserved by the duplicated markers.
         assert_eq!(
-            MAX_MIRROR_PENDING_ROWS as u64,
+            MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64,
             pending.load(Ordering::Relaxed)
         );
 
         // Let both tasks finish and check that the budget lands back on its
         // starting value: over-releasing a shared reservation would saturate it.
-        // The gauge is checked too because `release_mirror_pending_rows` moves
+        // The gauge is checked too because `release_notification_pending_timestamps` moves
         // the budget before the gauge; exiting on the budget alone could leak a
         // pending `gauge.sub` into the next test holding the metrics lock.
         gate.add_permits(2);
@@ -7625,15 +7608,15 @@ mod tests {
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the mirror tasks must release exactly their own shares"
+                "the notification tasks must release exactly their own shares"
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
     #[tokio::test]
-    async fn flow_mirror_fast_peer_releases_only_its_share_before_drop() {
-        let _guard = lock_mirror_metrics().await;
+    async fn flow_notification_fast_peer_releases_only_its_share_before_drop() {
+        let _guard = lock_notification_metrics().await;
         let peer1 = flownode_peer();
         let peer2 = Peer {
             id: 2,
@@ -7657,7 +7640,9 @@ mod tests {
             reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
             zero_ack: false,
         });
-        let pending = Arc::new(AtomicU64::new(MAX_MIRROR_PENDING_ROWS as u64 - 20));
+        let pending = Arc::new(AtomicU64::new(
+            MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64 - 20,
+        ));
         let gauge_before = crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get();
         let mut requests = dirty_window_requests(&peer1, 10);
         requests.extend(dirty_window_requests(&peer2, 10));
@@ -7683,7 +7668,7 @@ mod tests {
         };
         fast_gate.add_permits(1);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while pending.load(Ordering::Relaxed) != MAX_MIRROR_PENDING_ROWS as u64 - 10 {
+        while pending.load(Ordering::Relaxed) != MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64 - 10 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "fast peer did not release"
@@ -7702,7 +7687,7 @@ mod tests {
         );
         assert!(flownode_rx.try_recv().is_err());
         slow_gate.add_permits(1);
-        while pending.load(Ordering::Relaxed) != MAX_MIRROR_PENDING_ROWS as u64 - 20
+        while pending.load(Ordering::Relaxed) != MAX_PENDING_NOTIFICATION_TIMESTAMPS as u64 - 20
             || crate::metrics::DIST_MIRROR_PENDING_ROW_COUNT.get() != gauge_before
         {
             assert!(
@@ -7714,8 +7699,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_mirror_failure_releases_budget_and_gauge() {
-        let _guard = lock_mirror_metrics().await;
+    async fn flow_notification_failure_releases_budget_and_gauge() {
+        let _guard = lock_notification_metrics().await;
         let (datanode_tx, _datanode_rx) = tokio::sync::mpsc::unbounded_channel();
         let (flownode_tx, mut flownode_rx) = tokio::sync::mpsc::unbounded_channel();
         let node_manager = Arc::new(RecordingNodeManager {
@@ -7753,8 +7738,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_mirror_pending_counter_consistent() {
-        let _guard = lock_mirror_metrics().await;
+    async fn flow_notification_pending_counter_consistent() {
+        let _guard = lock_notification_metrics().await;
         let pending = Arc::new(AtomicU64::new(0));
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let node_manager = Arc::new(MockFlownodeManager::new(GatedFlownodeHandler {
@@ -7803,15 +7788,15 @@ mod tests {
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the mirror task did not release its pending reservation"
+                "the notification task did not release its pending reservation"
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
     #[test]
-    fn mirror_logs_are_rate_limited() {
-        let log = Arc::new(MirrorLog::new());
+    fn notification_logs_are_rate_limited() {
+        let log = Arc::new(NotificationLog::new());
         assert_eq!(Some(1), log.claim_report(1_000));
         assert_eq!(None, log.claim_report(1_500));
         assert_eq!(None, log.claim_report(10_999));
@@ -7819,7 +7804,7 @@ mod tests {
         assert_eq!(None, log.claim_report(11_001));
         assert_eq!(Some(2), log.claim_report(21_000));
 
-        let concurrent = Arc::new(MirrorLog::new());
+        let concurrent = Arc::new(NotificationLog::new());
         assert_eq!(Some(1), concurrent.claim_report(50_000));
         let barrier = Arc::new(std::sync::Barrier::new(8));
         let threads = (0..8)
@@ -7889,7 +7874,7 @@ mod tests {
         use common_time::ttl::TimeToLive;
         use datatypes::schema::{ColumnDefaultConstraint, Schema};
 
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let (inserter, mut datanode_rx, mut flownode_rx) = recording_inserter(&kv_backend).await;
         let mut stored = new_test_table_info(10, "stored", std::iter::empty());
@@ -7977,7 +7962,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_exemplar_dirty_marker_and_instant_ttl_bypass() {
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         let kv_backend = prepare_mocked_backend().await;
         let (inserter, mut datanode_rx, mut flownode_rx) = recording_inserter(&kv_backend).await;
         let inserter = inserter.with_pending_rows_batcher(Some(Arc::new(UnexpectedBatcher {
@@ -8127,7 +8112,7 @@ mod tests {
         use arrow::array::{Int32Array, TimestampMillisecondArray};
         use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 
-        let _guard = lock_mirror_metrics().await;
+        let _guard = lock_notification_metrics().await;
         let table_id = 20;
         let batch = || {
             let schema = Arc::new(ArrowSchema::new(vec![
@@ -8240,25 +8225,25 @@ mod tests {
         };
 
         // The marker follows the payload the rebuilt entry will receive.
-        let task = FlowMirrorTask::new(&cache, table_infos.clone(), std::iter::once(1)).await;
+        let task = FlowNotificationTask::new(&cache, table_infos.clone(), std::iter::once(1)).await;
         let entry = task.row_entry(&timestamp_insert(1, 1, &[10]));
         let rebuilt = entry
-            .rebuilt(&body(1, &[70, 71]), &table_infos[&1])
+            .rebuild(&body(1, &[70, 71]), &table_infos[&1])
             .expect("a subscribed entry is notified");
         assert_eq!(2, rebuilt.expected_rows());
         rebuilt.acknowledge();
-        assert_eq!(vec![(1, vec![70, 71])], task.sink.take());
+        assert_eq!(vec![(1, vec![70, 71])], drained_markers(&task));
 
         // A table without a subscriber only keeps validating its acknowledgement size.
         let unsubscribed =
-            FlowMirrorTask::new(&cache, table_infos.clone(), std::iter::once(2)).await;
+            FlowNotificationTask::new(&cache, table_infos.clone(), std::iter::once(2)).await;
         let entry = unsubscribed.row_entry(&timestamp_insert(2, 1, &[10]));
         let rebuilt = entry
-            .rebuilt(&body(2, &[70]), &table_infos[&2])
+            .rebuild(&body(2, &[70]), &table_infos[&2])
             .expect("an unsubscribed entry still groups its acknowledgement");
         assert_eq!(1, rebuilt.expected_rows());
         rebuilt.acknowledge();
-        assert!(unsubscribed.sink.take().is_empty());
+        assert!(drained_markers(&unsubscribed).is_empty());
     }
 
     #[tokio::test]
@@ -8319,7 +8304,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let task = FlowMirrorTask::new(
+        let task = FlowNotificationTask::new(
             &cache,
             HashMap::from_iter([(1, original)]),
             std::iter::once(1),
@@ -8330,12 +8315,12 @@ mod tests {
             requests: vec![omitted],
         });
         let rebuilt = entry
-            .rebuilt(&body, &refreshed)
+            .rebuild(&body, &refreshed)
             .expect("the refreshed entry is notified");
         assert_eq!(1, rebuilt.expected_rows());
         rebuilt.acknowledge();
         // The marker takes the refreshed default, not the stale one of the first attempt.
-        assert_eq!(vec![(1, vec![297_000])], task.sink.take());
+        assert_eq!(vec![(1, vec![297_000])], drained_markers(&task));
     }
 
     #[tokio::test]
@@ -8367,7 +8352,8 @@ mod tests {
         ]);
         let requests = vec![timestamp_insert(1, 1, &[10]), timestamp_insert(1, 2, &[70])];
 
-        let subscribed = FlowMirrorTask::new(&cache, table_infos.clone(), std::iter::once(1)).await;
+        let subscribed =
+            FlowNotificationTask::new(&cache, table_infos.clone(), std::iter::once(1)).await;
         assert_eq!(
             requests.len(),
             subscribed.row_notifications(&requests).len()
@@ -8375,7 +8361,7 @@ mod tests {
 
         // Table 2 has no flow: its own writes get no placeholder entry that would switch
         // them to the partial-result send path.
-        let unsubscribed = FlowMirrorTask::new(&cache, table_infos, std::iter::once(2)).await;
+        let unsubscribed = FlowNotificationTask::new(&cache, table_infos, std::iter::once(2)).await;
         let plain_requests = vec![timestamp_insert(2, 1, &[10]), timestamp_insert(2, 2, &[70])];
         assert!(unsubscribed.row_notifications(&plain_requests).is_empty());
     }

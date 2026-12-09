@@ -616,7 +616,7 @@ impl crate::write_dispatcher::EntryNotification for PayloadNotification {
             .extend_from_slice(&self.marker);
     }
 
-    fn rebuilt(
+    fn rebuild(
         &self,
         body: &Body,
         _table_info: &TableInfo,

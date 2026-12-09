@@ -73,7 +73,7 @@ pub(crate) trait EntryNotification: Send + Sync {
     /// the region it came from. `table_info` is the refreshed metadata the rebuilt
     /// payload will be stored with, never the metadata of the original request.
     /// `None` skips the follow-up for this entry.
-    fn rebuilt(&self, body: &Body, table_info: &TableInfo) -> Option<Arc<dyn EntryNotification>>;
+    fn rebuild(&self, body: &Body, table_info: &TableInfo) -> Option<Arc<dyn EntryNotification>>;
 
     /// Observes the decoded batch and exact masks of a changed bulk route. The
     /// partitioner owns the rebuild; this only replaces process-local markers.
@@ -925,10 +925,10 @@ impl WriteRetry {
 ///
 /// A whole response only confirms its entries when it acknowledged exactly the rows
 /// they carry; a partial response names its failed entries by payload index, so the
-/// remaining ones are validated as a group and recorded individually. An entry whose
-/// notification is missing (no follow-up requested) still contributes its size to the
-/// group only through the notifications that exist, so callers attach one notification
-/// per entry whenever a follow-up is active.
+/// remaining ones are validated as a group and recorded individually. A missing
+/// notification on any non-failed entry aborts recording for the whole group rather
+/// than contributing its size, which is why callers attach one notification per entry
+/// whenever a follow-up is active.
 fn record_entry_notifications(
     notifications: &EntryNotifications,
     failures: Option<&[(usize, Error)]>,

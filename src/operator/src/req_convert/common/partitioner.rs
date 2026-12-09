@@ -448,7 +448,7 @@ impl TablePartitioner {
                 .into_iter()
                 .map(|body| {
                     let notification = notification
-                        .and_then(|notification| notification.rebuilt(&body, table_info));
+                        .and_then(|notification| notification.rebuild(&body, table_info));
                     (body, notification)
                 })
                 .collect::<Vec<_>>(),
@@ -457,7 +457,7 @@ impl TablePartitioner {
                 .into_iter()
                 .map(|body| {
                     let notification = notification
-                        .and_then(|notification| notification.rebuilt(&body, table_info));
+                        .and_then(|notification| notification.rebuild(&body, table_info));
                     (body, notification)
                 })
                 .collect(),
