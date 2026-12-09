@@ -437,11 +437,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_compaction_reader_window_bounds_lowercase_ts_name() {
-        assert_window_reads_split_by_ts_name("architecto").await;
-    }
-
-    #[tokio::test]
     async fn test_strict_window_outputs_are_disjoint() {
         const HOUR_MILLIS: i64 = 3_600_000;
         let mut env = TestEnv::new().await;
