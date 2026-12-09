@@ -322,7 +322,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Here it assumes the leader has backfilled the partition_expr of the metadata.
         let metadata = manifest.metadata.clone();
 
-        let version_builder = version_builder_from_manifest(
+        let (version_builder, _) = version_builder_from_manifest(
             &manifest,
             metadata,
             region.file_purger.clone(),

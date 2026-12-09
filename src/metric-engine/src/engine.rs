@@ -394,6 +394,14 @@ impl RegionEngine for MetricEngine {
         }
     }
 
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        if self.inner.is_physical_region(region_id) {
+            utils::metric_region_statistic(region_id, |id| self.inner.mito.heartbeat_statistic(id))
+        } else {
+            None
+        }
+    }
+
     /// Stops the engine
     async fn stop(&self) -> Result<(), BoxedError> {
         // don't need to stop the underlying mito engine
@@ -1580,7 +1588,18 @@ mod test {
         let physical_region_id = env.default_physical_region_id();
 
         assert!(env.metric().region_statistic(logical_region_id).is_none());
-        assert!(env.metric().region_statistic(physical_region_id).is_some());
+        let physical = env.metric().region_statistic(physical_region_id).unwrap();
+        assert!(
+            env.metric()
+                .heartbeat_statistic(logical_region_id)
+                .is_none()
+        );
+        let heartbeat = env
+            .metric()
+            .heartbeat_statistic(physical_region_id)
+            .unwrap();
+        assert_eq!(heartbeat.manifest, physical.manifest);
+        assert_eq!(heartbeat.memtable_size, physical.memtable_size);
     }
 
     #[tokio::test]

@@ -74,6 +74,7 @@ use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::FileMeta;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
+use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 
 /// This is the approximate factor to estimate the size of wal.
@@ -300,6 +301,7 @@ pub struct MitoRegion {
 /// Runtime statistics of a region.
 #[derive(Debug)]
 pub(crate) struct RegionStats {
+    pub(crate) initial_ssts: SstStatistics,
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
     /// Parquet bytes committed by flushes since this region instance was opened.
@@ -313,6 +315,7 @@ pub(crate) struct RegionStats {
 impl RegionStats {
     pub(crate) fn new() -> Self {
         Self {
+            initial_ssts: SstStatistics::default(),
             written_bytes: Arc::new(AtomicU64::new(0)),
             ingested_parquet_bytes: AtomicU64::new(0),
             query_cpu_time: Arc::new(AtomicU64::new(0)),
@@ -1059,10 +1062,18 @@ impl MitoRegion {
     /// Returns the region statistic.
     pub(crate) fn region_statistic(&self) -> RegionStatistic {
         let version = self.version();
+        let ssts = version.ssts.statistics(self.region_id);
+        self.statistic_with_ssts(&version, ssts)
+    }
+
+    pub(crate) fn statistic_with_ssts(
+        &self,
+        version: &VersionRef,
+        sst_stats: SstStatistics,
+    ) -> RegionStatistic {
         let memtables = &version.memtables;
         let memtable_usage = (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
 
-        let sst_stats = version.ssts.statistics(self.region_id);
         let flushed_entry_id = version.flushed_entry_id;
 
         let wal_usage = self.estimated_wal_usage(memtables.decoded_bytes() as u64);

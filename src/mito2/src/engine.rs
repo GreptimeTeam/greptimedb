@@ -108,7 +108,7 @@ mod puffin_index;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -179,13 +179,14 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::sst::location::region_dir_from_table_dir;
+use crate::sst::version::SstStatistics;
 use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
 };
@@ -285,6 +286,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             scan_memory_tracker,
             region_hook,
             heartbeat_request: Arc::new(Notify::new()),
+            heartbeat_ssts: RwLock::default(),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
         };
@@ -558,6 +560,27 @@ impl MitoEngine {
     pub fn get_region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
         self.find_region(region_id)
             .map(|region| region.region_statistic())
+    }
+
+    /// Refreshes SST usage for heartbeats, including both halves of physical metric regions.
+    pub fn refresh_heartbeat_ssts(&self) {
+        let mut snapshot = self
+            .inner
+            .workers
+            .all_regions()
+            .map(|region| {
+                let sample = HeartbeatSstSample {
+                    region: Arc::downgrade(&region),
+                    stats: region.version().ssts.statistics(region.region_id),
+                };
+                (region.region_id, sample)
+            })
+            .collect();
+        // Drop the previous round after releasing the lock.
+        std::mem::swap(
+            &mut *self.inner.heartbeat_ssts.write().unwrap(),
+            &mut snapshot,
+        );
     }
 
     /// Returns primary key encoding of the region.
@@ -1003,6 +1026,12 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
         && edit.wal_recovery == WalRecoveryEdit::default()
 }
 
+struct HeartbeatSstSample {
+    // A closed region can reopen under the same ID during a scan.
+    region: Weak<MitoRegion>,
+    stats: SstStatistics,
+}
+
 /// Inner struct of [MitoEngine].
 struct EngineInner {
     /// Region workers group.
@@ -1020,6 +1049,7 @@ struct EngineInner {
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
+    heartbeat_ssts: RwLock<HashMap<RegionId, HeartbeatSstSample>>,
     #[cfg(feature = "enterprise")]
     extension_range_provider_factory: Option<BoxedExtensionRangeProviderFactory>,
 }
@@ -1975,6 +2005,19 @@ impl RegionEngine for MitoEngine {
         self.get_region_statistic(region_id)
     }
 
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        let region = self.find_region(region_id)?;
+        let stats = self
+            .inner
+            .heartbeat_ssts
+            .read()
+            .unwrap()
+            .get(&region_id)
+            .filter(|sample| std::ptr::eq(sample.region.as_ptr(), Arc::as_ptr(&region)))
+            .map_or(region.region_stats.initial_ssts, |sample| sample.stats);
+        Some(region.statistic_with_ssts(&region.version(), stats))
+    }
+
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<(), BoxedError> {
         self.inner
             .set_region_role(region_id, role)
@@ -2204,6 +2247,7 @@ impl MitoEngine {
                 scan_memory_tracker,
                 region_hook: None,
                 heartbeat_request: Arc::new(Notify::new()),
+                heartbeat_ssts: RwLock::default(),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,
             }),

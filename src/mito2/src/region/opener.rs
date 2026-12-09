@@ -86,6 +86,7 @@ use crate::sst::index::registry::IndexRegistryRef;
 use crate::sst::location::{self, region_dir_from_table_dir};
 use crate::sst::parquet::metadata::{MetadataLoader, extract_primary_key_range};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
 use crate::wal::{EntryId, Wal};
@@ -629,7 +630,7 @@ impl RegionOpener {
             TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
 
         // Updates region options by manifest before creating version.
-        let version_builder = version_builder_from_manifest(
+        let (version_builder, initial_ssts) = version_builder_from_manifest(
             &manifest,
             metadata,
             file_purger.clone(),
@@ -730,7 +731,10 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(topic_latest_entry_id),
-            region_stats: RegionStats::new(),
+            region_stats: RegionStats {
+                initial_ssts,
+                ..RegionStats::new()
+            },
             stats: self.stats.clone(),
         };
 
@@ -817,20 +821,35 @@ pub(crate) fn version_builder_from_manifest(
     file_purger: FilePurgerRef,
     mutable: TimePartitions,
     region_options: RegionOptions,
-) -> VersionBuilder {
-    VersionBuilder::new(metadata, mutable)
+) -> (VersionBuilder, SstStatistics) {
+    // Seed the first heartbeat while rebuilding file handles, before publishing the region.
+    let mut stats = SstStatistics::default();
+    let region_id = metadata.region_id;
+    let builder = VersionBuilder::new(metadata, mutable)
         .add_series_indexes(
             file_purger.clone(),
-            manifest.series_indexes.values().cloned(),
+            manifest
+                .series_indexes
+                .values()
+                .inspect(|meta| stats.add_series_index(region_id, meta))
+                .cloned(),
         )
-        .add_files(file_purger, manifest.files.values().cloned())
+        .add_files(
+            file_purger,
+            manifest
+                .files
+                .values()
+                .inspect(|meta| stats.add_file(region_id, meta))
+                .cloned(),
+        )
         .flushed_entry_id(manifest.flushed_entry_id)
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
         .compaction_time_window(manifest.compaction_time_window)
         .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
-        .pending_tails(manifest.pending_tails.clone())
+        .pending_tails(manifest.pending_tails.clone());
+    (builder, stats)
 }
 
 /// Updates region options by persistent options.

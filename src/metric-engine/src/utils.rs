@@ -41,11 +41,18 @@ pub fn to_data_region_id(region_id: RegionId) -> RegionId {
 
 /// Get the region statistic of the given [RegionId].
 pub fn get_region_statistic(mito: &MitoEngine, region_id: RegionId) -> Option<RegionStatistic> {
+    metric_region_statistic(region_id, |id| mito.region_statistic(id))
+}
+
+pub(crate) fn metric_region_statistic(
+    region_id: RegionId,
+    statistic: impl Fn(RegionId) -> Option<RegionStatistic>,
+) -> Option<RegionStatistic> {
     let metadata_region_id = to_metadata_region_id(region_id);
     let data_region_id = to_data_region_id(region_id);
 
-    let metadata_stat = mito.region_statistic(metadata_region_id);
-    let data_stat = mito.region_statistic(data_region_id);
+    let metadata_stat = statistic(metadata_region_id);
+    let data_stat = statistic(data_region_id);
 
     match (&metadata_stat, &data_stat) {
         (Some(metadata_stat), Some(data_stat)) => {

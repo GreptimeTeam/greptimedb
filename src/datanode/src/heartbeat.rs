@@ -317,6 +317,31 @@ impl HeartbeatTask {
         let requested_heartbeat = mito_engine.heartbeat_request();
 
         common_runtime::spawn_hb(async move {
+            // Dropping the sender task also stops scheduling refreshes.
+            let mut background = tokio::task::JoinSet::new();
+            metrics::HEARTBEAT_SST_SNAPSHOT_TIMESTAMP.set(0);
+            background.spawn(async move {
+                loop {
+                    let engine = mito_engine.clone();
+                    let submitted = Instant::now();
+                    let refresh = common_runtime::spawn_blocking_global(move || {
+                        metrics::HEARTBEAT_STAGE_ELAPSED
+                            .with_label_values(&["refresh_queue"])
+                            .observe(submitted.elapsed().as_secs_f64());
+                        let _timer = metrics::HEARTBEAT_STAGE_ELAPSED
+                            .with_label_values(&["refresh_scan"])
+                            .start_timer();
+                        let sampled_at = common_time::util::current_time_millis() / 1000;
+                        engine.refresh_heartbeat_ssts();
+                        metrics::HEARTBEAT_SST_SNAPSHOT_TIMESTAMP.set(sampled_at);
+                    });
+                    if let Err(e) = refresh.await {
+                        error!(e; "Failed to refresh heartbeat SST statistics");
+                    }
+                    tokio::time::sleep(Duration::from_millis(interval)).await;
+                }
+            });
+            let mut last_region_report = None;
             let sleep = tokio::time::sleep(Duration::from_millis(0));
             tokio::pin!(sleep);
 
@@ -356,6 +381,7 @@ impl HeartbeatTask {
                     info!("shutdown heartbeat task");
                     break;
                 }
+                let mut region_report = false;
                 let req = tokio::select! {
                     // The engine needs the leases of a heartbeat sent from now on.
                     _ = requested_heartbeat.notified() => {
@@ -392,10 +418,18 @@ impl HeartbeatTask {
                         }
                     }
                     _ = &mut sleep => {
+                        metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["timer_lag"])
+                            .observe(sleep.deadline().elapsed().as_secs_f64());
+                        let build = metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["build_report"]).start_timer();
                         // Read opening first so a completed open is covered by either snapshot.
                         let opening_regions = region_server_clone.opening_regions();
                         let region_server = region_server_clone.clone();
+                        let submitted = Instant::now();
                         let region_stats = match common_runtime::spawn_blocking_hb(move || {
+                            metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["report_queue"])
+                                .observe(submitted.elapsed().as_secs_f64());
+                            let _timer = metrics::HEARTBEAT_STAGE_ELAPSED
+                                .with_label_values(&["region_stats"]).start_timer();
                             Self::load_region_stats(&region_server)
                         }).await {
                             Ok(stats) => stats,
@@ -443,9 +477,11 @@ impl HeartbeatTask {
                         let next = if std::mem::take(&mut pending_followup) {
                             now + Duration::from_millis(1)
                         } else {
-                            now + Duration::from_millis(interval)
+                            next_periodic_report(sleep.deadline(), now, Duration::from_millis(interval))
                         };
                         sleep.as_mut().reset(next);
+                        build.observe_duration();
+                        region_report = true;
                         Some(req)
                     }
                     // If the heartbeat stream is broken, send a dummy heartbeat request to re-create the heartbeat stream.
@@ -461,7 +497,12 @@ impl HeartbeatTask {
                     last_sent = Instant::now();
                     let mailbox_message_id = req.mailbox_message.as_ref().map(|msg| msg.id);
                     debug!(?mailbox_message_id, "Sending heartbeat request");
-                    if let Err(e) = tx.send(req).await {
+                    let enqueue = metrics::HEARTBEAT_STAGE_ELAPSED
+                        .with_label_values(&["enqueue"])
+                        .start_timer();
+                    let result = tx.send(req).await;
+                    enqueue.observe_duration();
+                    if let Err(e) = result {
                         error!(e; "Failed to send heartbeat to metasrv");
                         match Self::create_streams(
                             &meta_client,
@@ -497,6 +538,13 @@ impl HeartbeatTask {
                             }
                         }
                     } else {
+                        if region_report {
+                            let now = Instant::now();
+                            if let Some(previous) = last_region_report.replace(now) {
+                                metrics::HEARTBEAT_REGION_REPORT_INTERVAL
+                                    .observe(now.duration_since(previous).as_secs_f64());
+                            }
+                        }
                         HEARTBEAT_SENT_COUNT.inc();
                     }
                 }
@@ -512,7 +560,7 @@ impl HeartbeatTask {
             .into_iter()
             .map(|stat| {
                 let region_stat = region_server
-                    .region_statistic(stat.region_id)
+                    .heartbeat_statistic(stat.region_id)
                     .unwrap_or_default();
                 let mut extensions = HashMap::new();
                 if let Some(serialized) = region_stat.serialize_to_vec() {
@@ -548,6 +596,12 @@ impl HeartbeatTask {
 
         Ok(())
     }
+}
+
+/// Keep the configured cadence across report construction and skip missed periods.
+fn next_periodic_report(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = scheduled + interval;
+    if next > now { next } else { now + interval }
 }
 
 /// Returns when to send the next heartbeat once one is requested at `now`, given the one
@@ -593,6 +647,18 @@ mod tests {
         assert_eq!((now, true), requested_heartbeat_at(now, now, false));
         let later = now + Duration::from_micros(500);
         assert_eq!((soon, true), requested_heartbeat_at(later, soon, false));
+    }
+
+    #[test]
+    fn test_next_periodic_report() {
+        let tick = Instant::now();
+        let period = Duration::from_secs(3);
+        assert_eq!(
+            next_periodic_report(tick, tick + Duration::from_millis(250), period),
+            tick + period
+        );
+        let late = tick + Duration::from_secs(10);
+        assert_eq!(next_periodic_report(tick, late, period), late + period);
     }
 
     const NODE_ID: u64 = 7;

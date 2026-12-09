@@ -632,6 +632,17 @@ impl RegionServer {
         }
     }
 
+    pub(crate) fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        let engine = self
+            .inner
+            .region_map
+            .get(&region_id)?
+            .value()
+            .clone()
+            .into_engine();
+        engine.heartbeat_statistic(region_id)
+    }
+
     /// Stop the region server.
     pub async fn stop(&self) -> Result<()> {
         self.inner.stop().await
