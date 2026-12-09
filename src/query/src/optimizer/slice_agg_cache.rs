@@ -34,7 +34,7 @@ use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -368,14 +368,6 @@ fn ineligible(
         || request.exact_sequence_range
     {
         return Some("scan_request");
-    }
-    // A FilterExec absorbs the dynamic filters its input does not take, and they are keyed
-    // by their value at planning time.
-    if exprs.iter().any(|expr| {
-        expr.exists(|e| Ok(e.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
-            .unwrap_or(true)
-    }) {
-        return Some("dynamic_filter");
     }
     if has_non_immutable_expr(agg, exprs) {
         return Some("not_immutable");

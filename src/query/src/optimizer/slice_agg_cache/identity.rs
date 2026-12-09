@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::ScalarFunctionExpr;
-use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -27,6 +27,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_expr::{Expr, Volatility};
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use table::table::scan::RegionScanExec;
@@ -76,6 +77,8 @@ pub(super) fn plan_exprs(agg: &AggregateExec) -> Vec<Arc<dyn PhysicalExpr>> {
 /// Returns true if an expression of the plan can return different values in later
 /// queries for the same input, which a cached state would not reflect. Calls that the
 /// planner folded into literals, such as `now()`, are compared by value in the key.
+/// Scalar subqueries and dynamic filters, which a FilterExec absorbs when its input does
+/// not take them, get their values only at execution, so the key cannot hold them.
 pub(super) fn has_non_immutable_expr(agg: &AggregateExec, exprs: &[Arc<dyn PhysicalExpr>]) -> bool {
     if agg
         .aggr_expr()
@@ -86,8 +89,10 @@ pub(super) fn has_non_immutable_expr(agg: &AggregateExec, exprs: &[Arc<dyn Physi
     }
     exprs.iter().any(|expr| {
         expr.exists(|e| {
-            Ok(e.downcast_ref::<ScalarFunctionExpr>()
-                .is_some_and(|f| f.fun().signature().volatility != Volatility::Immutable))
+            Ok(e.is::<ScalarSubqueryExpr>()
+                || e.is::<DynamicFilterPhysicalExpr>()
+                || e.downcast_ref::<ScalarFunctionExpr>()
+                    .is_some_and(|f| f.fun().signature().volatility != Volatility::Immutable))
         })
         .unwrap_or(true)
     })
