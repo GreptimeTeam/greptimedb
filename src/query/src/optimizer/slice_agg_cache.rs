@@ -77,6 +77,10 @@ use crate::options::{QueryOptions, SliceAggCacheExtension};
 
 const SLICE_SECONDS: i64 = 3600;
 const MAX_SLICES: i64 = 10_000;
+/// Distinct plans [SliceCacheStore::seen] remembers within the idle timeout.
+const SEEN_PLANS_CAPACITY: u64 = 10_000;
+/// Distinct plans [SliceCacheStore::oversized] remembers within the idle timeout.
+const OVERSIZED_PLANS_CAPACITY: u64 = 1024;
 const SLICE_COLUMN: &str = "__slice_start";
 const SLICE_TS_COLUMN: &str = "__slice_ts";
 
@@ -130,6 +134,23 @@ pub(crate) struct SliceCacheStore {
     reported_bytes: AtomicU64,
 }
 
+impl fmt::Debug for SliceCacheStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self.entries.policy();
+        f.debug_struct("SliceCacheStore")
+            .field("capacity_bytes", &entries.max_capacity())
+            .field("size_bytes", &self.entries.weighted_size())
+            .field("entries", &self.entries.entry_count())
+            .field("idle_timeout", &entries.time_to_idle())
+            .field("max_collect_bytes", &self.max_collect_bytes)
+            .field("seen_plans", &self.seen.entry_count())
+            .field("seen_capacity", &SEEN_PLANS_CAPACITY)
+            .field("oversized_plans", &self.oversized.entry_count())
+            .field("oversized_capacity", &OVERSIZED_PLANS_CAPACITY)
+            .finish()
+    }
+}
+
 impl SliceCacheStore {
     fn new(options: &QueryOptions) -> Self {
         let idle_timeout = options.experimental_slice_agg_cache_idle_timeout;
@@ -149,11 +170,11 @@ impl SliceCacheStore {
                 .time_to_idle(idle_timeout)
                 .build(),
             oversized: Cache::builder()
-                .max_capacity(1024)
+                .max_capacity(OVERSIZED_PLANS_CAPACITY)
                 .time_to_live(idle_timeout)
                 .build(),
             seen: Cache::builder()
-                .max_capacity(10_000)
+                .max_capacity(SEEN_PLANS_CAPACITY)
                 .time_to_live(idle_timeout)
                 .build(),
             max_collect_bytes: options
@@ -185,7 +206,9 @@ impl SliceAggCache {
 
 impl fmt::Debug for SliceAggCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SliceAggCache").finish()
+        f.debug_struct("SliceAggCache")
+            .field("store", &self.store)
+            .finish()
     }
 }
 
