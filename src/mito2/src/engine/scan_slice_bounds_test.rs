@@ -16,8 +16,8 @@ use api::v1::Rows;
 use store_api::storage::{CursorShard, RegionId};
 
 use super::scan_slice_test::{
-    create_region, create_region_in_domain, put_two_shards, scan_error, scan_piece_watermarks,
-    scan_row_sequences, shard, shard_cursor, shard_scan,
+    create_region, create_region_in_domain, put_two_shards, scan_error, scan_row_sequences,
+    scan_shard_watermarks, shard, shard_cursor, shard_scan,
 };
 use crate::config::MitoConfig;
 use crate::test_util;
@@ -199,7 +199,7 @@ async fn test_shard_scan_caps_own_upper_bound_by_the_snapshot() {
         "the read's own snapshot caps what its shards may owe"
     );
 
-    let report = scan_piece_watermarks(&engine, region, request).await;
+    let report = scan_shard_watermarks(&engine, region, request).await;
     assert_eq!(
         vec![(region.as_u64(), 4)],
         report

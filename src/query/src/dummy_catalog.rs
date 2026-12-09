@@ -1912,7 +1912,7 @@ mod tests {
     /// physical sequence so each delivered row is reported under its shard, and states no exact
     /// range, so no row is bounded by a cursor it states.
     #[test]
-    fn test_scan_request_from_a_full_round_context_states_pieces_without_a_bound() {
+    fn test_scan_request_from_a_full_round_context_states_shards_without_a_bound() {
         let region_id = test_region_id();
         let low = slice_expr(0, 50);
         let query_ctx = QueryContextBuilder::default()

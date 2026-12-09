@@ -897,7 +897,7 @@ mod tests {
                 schema,
                 batch: Some(batch),
                 metrics: RecordBatchMetrics {
-                    piece_watermarks: vec![common_recordbatch::adapter::PieceWatermark {
+                    shard_watermarks: vec![common_recordbatch::adapter::ShardWatermark {
                         scanned_region: 42,
                         creator: 42,
                         partition_expr: None,

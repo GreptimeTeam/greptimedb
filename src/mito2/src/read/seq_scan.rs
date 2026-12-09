@@ -467,7 +467,7 @@ impl SeqScan {
 
         let metrics = self.new_partition_metrics(ctx.explain_verbose, metrics_set, partition);
         let input = &self.stream_ctx.input;
-        input.register_piece_watermarks(metrics_set);
+        input.register_shard_watermarks(metrics_set);
 
         let batch_stream = self.scan_flat_batch_in_partition(partition, metrics.clone(), ctx)?;
         let record_batch_stream = ConvertBatchStream::new(
@@ -477,7 +477,7 @@ impl SeqScan {
             metrics,
         );
 
-        Ok(self.stream_ctx.state_pieces_on_completion(
+        Ok(self.stream_ctx.state_shards_on_completion(
             Box::pin(RecordBatchStreamWrapper::new(
                 input.mapper.output_schema(),
                 Box::pin(record_batch_stream),
@@ -770,7 +770,7 @@ impl RegionScanner for SeqScan {
 
     fn reset_state(&mut self) {
         self.stream_ctx.input.predicate.clear_dyn_filters();
-        self.stream_ctx.reset_piece_report();
+        self.stream_ctx.reset_shard_report();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.metrics_list = PartitionMetricsList::default();

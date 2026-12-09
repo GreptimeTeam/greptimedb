@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
+use common_recordbatch::adapter::{RecordBatchMetrics, ShardWatermark};
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
@@ -229,8 +229,8 @@ impl RecordBatchStream for RegionWatermarkMetricsStream {
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         let mut metrics = self.stream.metrics()?;
         let report = collect_plan_scan_report(self.plan.clone());
-        if !report.piece_watermarks.is_empty() {
-            metrics.piece_watermarks = report.piece_watermarks;
+        if !report.shard_watermarks.is_empty() {
+            metrics.shard_watermarks = report.shard_watermarks;
         }
         if let Some(scanned_regions) = report.scanned_regions {
             metrics.scanned_regions = Some(scanned_regions);
@@ -276,11 +276,11 @@ pub fn terminal_recordbatch_metrics_from_plan(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Option<RecordBatchMetrics> {
     let report = collect_plan_scan_report(plan);
-    if report.piece_watermarks.is_empty() {
+    if report.shard_watermarks.is_empty() {
         None
     } else {
         Some(RecordBatchMetrics {
-            piece_watermarks: report.piece_watermarks,
+            shard_watermarks: report.shard_watermarks,
             scanned_regions: report.scanned_regions,
             ..Default::default()
         })
@@ -299,14 +299,14 @@ pub fn terminal_recordbatch_metrics_from_plan_if_requested(
     }
 }
 
-/// The key of one piece: the region that ran the scan, the region that allocated the delivered
+/// The key of one shard: the region that ran the scan, the region that allocated the delivered
 /// rows' sequences, and the creator-side expression those rows belong to.
-type PieceKey = (u64, u64, Option<String>);
+type ShardKey = (u64, u64, Option<String>);
 
 /// What a plan proves about the regions it read, independently of what those regions reported.
 struct PlanScanReport {
-    /// What each region scan delivered, piece by piece, across the plan's merge scans.
-    piece_watermarks: Vec<PieceWatermark>,
+    /// What each region scan delivered, shard by shard, across the plan's merge scans.
+    shard_watermarks: Vec<ShardWatermark>,
     /// The regions the plan asked for a scan of, or `None` when the plan holds no merge scan to
     /// state them with.
     scanned_regions: Option<Vec<u64>>,
@@ -314,12 +314,12 @@ struct PlanScanReport {
 
 /// Collects the plan's own statement of the regions it read together with what they delivered.
 ///
-/// The two are one walk because they are two views of one plan: `piece_watermarks` comes from what
+/// The two are one walk because they are two views of one plan: `shard_watermarks` comes from what
 /// the branches reported, `scanned_regions` from the regions the merge scans were built over. The
 /// second does not shrink when a branch reports nothing, which is what lets a consumer of the
 /// first see a region that went unstated instead of reading the report as complete.
 fn collect_plan_scan_report(plan: Arc<dyn ExecutionPlan>) -> PlanScanReport {
-    let mut merged = BTreeMap::<PieceKey, BTreeSet<u64>>::new();
+    let mut merged = BTreeMap::<ShardKey, BTreeSet<u64>>::new();
     let mut scanned_regions = BTreeSet::<u64>::new();
     let mut states_plan = false;
     let mut stack = vec![plan];
@@ -330,34 +330,34 @@ fn collect_plan_scan_report(plan: Arc<dyn ExecutionPlan>) -> PlanScanReport {
         {
             states_plan = true;
             scanned_regions.extend(merge_scan.regions().iter().map(|region| region.as_u64()));
-            merge_merge_scan_piece_watermarks(&mut merged, merge_scan.sub_stage_metrics());
+            merge_merge_scan_shard_watermarks(&mut merged, merge_scan.sub_stage_metrics());
         }
         stack.extend(plan.children().into_iter().cloned());
     }
 
     PlanScanReport {
-        piece_watermarks: finalize_piece_watermarks(merged),
+        shard_watermarks: finalize_shard_watermarks(merged),
         scanned_regions: states_plan.then(|| scanned_regions.into_iter().collect()),
     }
 }
 
-/// Merges a batch of piece watermarks into the merged state, keeping every stated boundary.
+/// Merges a batch of shard watermarks into the merged state, keeping every stated boundary.
 ///
 /// Two reports of one `(scanned_region, creator, partition_expr)` are two statements about the
 /// same rows, and nothing in them says which of the two this plan covered: the greater would
 /// claim delivery of a range one branch never read, and the lesser would shrink the range the
 /// other branch did read. Both are therefore kept as stated, so a consumer that needs one
-/// boundary for a piece sees the disagreement and refuses it instead of folding it away here.
-fn merge_piece_watermarks(
-    merged: &mut BTreeMap<PieceKey, BTreeSet<u64>>,
-    pieces: impl IntoIterator<Item = PieceWatermark>,
+/// boundary for a shard sees the disagreement and refuses it instead of folding it away here.
+fn merge_shard_watermarks(
+    merged: &mut BTreeMap<ShardKey, BTreeSet<u64>>,
+    shards: impl IntoIterator<Item = ShardWatermark>,
 ) {
-    for PieceWatermark {
+    for ShardWatermark {
         scanned_region,
         creator,
         partition_expr,
         seq_h,
-    } in pieces
+    } in shards
     {
         merged
             .entry((scanned_region, creator, partition_expr))
@@ -368,27 +368,27 @@ fn merge_piece_watermarks(
 
 /// Merges what the branches of one merge scan reported.
 ///
-/// A region the merge scan read whose branches reported no piece of it states nothing: it either
+/// A region the merge scan read whose branches reported no shard of it states nothing: it either
 /// delivered nothing *and* proved so, or it never reported through this protocol at all (an older
-/// datanode in a rolling upgrade sends region-keyed watermarks, which decode to no piece). A
+/// datanode in a rolling upgrade sends region-keyed watermarks, which decode to no shard). A
 /// number invented for it — 0 or otherwise — would be accepted as delivery proven up to that
 /// number, so the region is left unstated and the consumer sees a region it cannot place instead
 /// of a bound it never proved. [`PlanScanReport::scanned_regions`] is what names that region for
 /// the consumer: the plan still lists it, so "unstated" is visible rather than self-consistent.
-fn merge_merge_scan_piece_watermarks(
-    merged: &mut BTreeMap<PieceKey, BTreeSet<u64>>,
+fn merge_merge_scan_shard_watermarks(
+    merged: &mut BTreeMap<ShardKey, BTreeSet<u64>>,
     sub_stage_metrics: impl IntoIterator<Item = RecordBatchMetrics>,
 ) {
     for metrics in sub_stage_metrics {
-        merge_piece_watermarks(merged, metrics.piece_watermarks);
+        merge_shard_watermarks(merged, metrics.shard_watermarks);
     }
 }
 
-fn finalize_piece_watermarks(merged: BTreeMap<PieceKey, BTreeSet<u64>>) -> Vec<PieceWatermark> {
+fn finalize_shard_watermarks(merged: BTreeMap<ShardKey, BTreeSet<u64>>) -> Vec<ShardWatermark> {
     let mut report = Vec::with_capacity(merged.len());
     for ((scanned_region, creator, partition_expr), boundaries) in merged {
         for seq_h in boundaries {
-            report.push(PieceWatermark {
+            report.push(ShardWatermark {
                 scanned_region,
                 creator,
                 partition_expr: partition_expr.clone(),
@@ -408,7 +408,7 @@ mod tests {
     use async_trait::async_trait;
     use common_meta::peer::Peer;
     use common_query::request::QueryRequest;
-    use common_recordbatch::adapter::PieceWatermarkAccumulator;
+    use common_recordbatch::adapter::ShardWatermarkAccumulator;
     use datafusion::arrow::datatypes::Schema as ArrowSchema;
     use datafusion::execution::{SessionStateBuilder, TaskContext};
     use datafusion::physical_plan::empty::EmptyExec;
@@ -466,9 +466,9 @@ mod tests {
     /// One report of a scan of `region` that delivered its own numbers up to each stated bound.
     fn metrics_claiming_own_watermarks(entries: &[(u64, u64)]) -> RecordBatchMetrics {
         RecordBatchMetrics {
-            piece_watermarks: entries
+            shard_watermarks: entries
                 .iter()
-                .map(|(region_id, seq_h)| PieceWatermark {
+                .map(|(region_id, seq_h)| ShardWatermark {
                     scanned_region: *region_id,
                     creator: *region_id,
                     partition_expr: None,
@@ -479,8 +479,8 @@ mod tests {
         }
     }
 
-    fn own_piece(region_id: u64, seq_h: u64) -> PieceWatermark {
-        PieceWatermark {
+    fn own_shard(region_id: u64, seq_h: u64) -> ShardWatermark {
+        ShardWatermark {
             scanned_region: region_id,
             creator: region_id,
             partition_expr: None,
@@ -544,7 +544,7 @@ mod tests {
     }
 
     /// A scan of another table is a source of the flow and is not skipped. No branch of it
-    /// reported a piece, so it states no bound at all: a region whose delivery nothing proved is
+    /// reported a shard, so it states no bound at all: a region whose delivery nothing proved is
     /// left unnamed instead of being named with a number no scan delivered.
     #[test]
     fn terminal_metrics_keep_source_merge_scan_regions_with_sink_extension() {
@@ -561,19 +561,19 @@ mod tests {
     /// delivery that was never proved, and a consumer advancing its cursor to `0` reads its rows
     /// again.
     #[test]
-    fn merge_merge_scan_piece_watermarks_leaves_unreported_regions_unstated() {
+    fn merge_merge_scan_shard_watermarks_leaves_unreported_regions_unstated() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(&mut merged, std::iter::empty());
+        merge_merge_scan_shard_watermarks(&mut merged, std::iter::empty());
 
-        assert!(finalize_piece_watermarks(merged).is_empty());
+        assert!(finalize_shard_watermarks(merged).is_empty());
     }
 
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_matching_delivered_values() {
+    fn merge_merge_scan_shard_watermarks_keeps_matching_delivered_values() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(
+        merge_merge_scan_shard_watermarks(
             &mut merged,
             [
                 metrics_claiming_own_watermarks(&[(42, 7)]),
@@ -581,20 +581,20 @@ mod tests {
             ],
         );
 
-        assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(42, 7)]);
+        assert_eq!(finalize_shard_watermarks(merged), vec![own_shard(42, 7)]);
     }
 
     /// Two branches of one holder state that holder's numbering read to 7 and to 9, which is two
     /// statements about the same rows: the report keeps both, so a consumer that needs one bound
-    /// for the piece sees the disagreement and refuses the round instead of skipping rows only one
+    /// for the shard sees the disagreement and refuses the round instead of skipping rows only one
     /// branch read.
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_a_divergent_own_bound() {
+    fn merge_merge_scan_shard_watermarks_keeps_a_divergent_own_bound() {
         let branch = |seq_h: u64| {
-            let report = Arc::new(PieceWatermarkAccumulator::new(9));
+            let report = Arc::new(ShardWatermarkAccumulator::new(9));
             report.state(9, None, seq_h);
             RecordBatchMetrics {
-                piece_watermarks: report.report(),
+                shard_watermarks: report.report(),
                 ..Default::default()
             }
         };
@@ -602,29 +602,29 @@ mod tests {
         for reports in [[7, 9], [9, 7]] {
             let mut merged = BTreeMap::new();
 
-            merge_merge_scan_piece_watermarks(&mut merged, reports.map(branch));
+            merge_merge_scan_shard_watermarks(&mut merged, reports.map(branch));
 
             assert_eq!(
-                finalize_piece_watermarks(merged),
-                vec![own_piece(9, 7), own_piece(9, 9)],
-                "two boundaries of one piece are kept as stated, in either order"
+                finalize_shard_watermarks(merged),
+                vec![own_shard(9, 7), own_shard(9, 9)],
+                "two boundaries of one shard are kept as stated, in either order"
             );
         }
     }
 
-    /// Two reports of one foreign piece state delivery of `(C, 7]` and `(C, 9]` of the creator's
+    /// Two reports of one foreign shard state delivery of `(C, 7]` and `(C, 9]` of the creator's
     /// numbering. Nothing in them says which of the two the plan covered, so the report keeps both
-    /// rather than claiming the union: a consumer refusing one piece with two boundaries can retry,
+    /// rather than claiming the union: a consumer refusing one shard with two boundaries can retry,
     /// a consumer handed the greater one would skip the rows only the lesser read.
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_a_divergent_foreign_delivery() {
+    fn merge_merge_scan_shard_watermarks_keeps_a_divergent_foreign_delivery() {
         for reports in [[7, 9], [9, 7]] {
             let mut merged = BTreeMap::new();
 
-            merge_merge_scan_piece_watermarks(
+            merge_merge_scan_shard_watermarks(
                 &mut merged,
                 reports.map(|seq_h| RecordBatchMetrics {
-                    piece_watermarks: vec![PieceWatermark {
+                    shard_watermarks: vec![ShardWatermark {
                         scanned_region: 3,
                         creator: 1,
                         partition_expr: None,
@@ -634,16 +634,16 @@ mod tests {
                 }),
             );
 
-            let divergent = |seq_h: u64| PieceWatermark {
+            let divergent = |seq_h: u64| ShardWatermark {
                 scanned_region: 3,
                 creator: 1,
                 partition_expr: None,
                 seq_h,
             };
             assert_eq!(
-                finalize_piece_watermarks(merged),
+                finalize_shard_watermarks(merged),
                 vec![divergent(7), divergent(9)],
-                "two reports of one foreign piece are kept as stated, in either order"
+                "two reports of one foreign shard are kept as stated, in either order"
             );
         }
     }
@@ -651,46 +651,46 @@ mod tests {
     /// A foreign delivery never stands in for the holder's own bound: an own bound a branch left
     /// unproved stays unproved, however far the other creator got.
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_an_unproved_own_bound_unproved() {
+    fn merge_merge_scan_shard_watermarks_keeps_an_unproved_own_bound_unproved() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(
+        merge_merge_scan_shard_watermarks(
             &mut merged,
             [RecordBatchMetrics {
-                piece_watermarks: vec![
-                    PieceWatermark {
+                shard_watermarks: vec![
+                    ShardWatermark {
                         scanned_region: 3,
                         creator: 1,
                         partition_expr: None,
                         seq_h: 9,
                     },
-                    own_piece(3, 0),
+                    own_shard(3, 0),
                 ],
                 ..Default::default()
             }],
         );
 
         assert_eq!(
-            finalize_piece_watermarks(merged),
+            finalize_shard_watermarks(merged),
             vec![
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 1,
                     partition_expr: None,
                     seq_h: 9,
                 },
-                own_piece(3, 0),
+                own_shard(3, 0),
             ],
             "the greater rule of a foreign delivery does not widen an unproved own bound"
         );
     }
 
-    /// Two creators of one holder are two pieces: what one delivered says nothing about the other.
+    /// Two creators of one holder are two shards: what one delivered says nothing about the other.
     #[test]
-    fn merge_merge_scan_piece_watermarks_keeps_creators_apart() {
+    fn merge_merge_scan_shard_watermarks_keeps_creators_apart() {
         let mut merged = BTreeMap::new();
-        let pieces = |creator: u64, seq_h: u64| RecordBatchMetrics {
-            piece_watermarks: vec![PieceWatermark {
+        let shards = |creator: u64, seq_h: u64| RecordBatchMetrics {
+            shard_watermarks: vec![ShardWatermark {
                 scanned_region: 3,
                 creator,
                 partition_expr: None,
@@ -699,18 +699,18 @@ mod tests {
             ..Default::default()
         };
 
-        merge_merge_scan_piece_watermarks(&mut merged, [pieces(1, 9), pieces(3, 2)]);
+        merge_merge_scan_shard_watermarks(&mut merged, [shards(1, 9), shards(3, 2)]);
 
         assert_eq!(
-            finalize_piece_watermarks(merged),
+            finalize_shard_watermarks(merged),
             vec![
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 1,
                     partition_expr: None,
                     seq_h: 9,
                 },
-                own_piece(3, 2),
+                own_shard(3, 2),
             ]
         );
     }
@@ -718,16 +718,16 @@ mod tests {
     /// A region one merge scan read but a branch of it did not report states nothing, and stating
     /// nothing never lowers what another branch of the same region delivered.
     #[test]
-    fn merge_merge_scan_piece_watermarks_missing_branch_does_not_lower_a_delivery() {
+    fn merge_merge_scan_shard_watermarks_missing_branch_does_not_lower_a_delivery() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(
+        merge_merge_scan_shard_watermarks(
             &mut merged,
             [metrics_claiming_own_watermarks(&[(9, 21)])],
         );
-        merge_merge_scan_piece_watermarks(&mut merged, std::iter::empty());
+        merge_merge_scan_shard_watermarks(&mut merged, std::iter::empty());
 
-        assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(9, 21)]);
+        assert_eq!(finalize_shard_watermarks(merged), vec![own_shard(9, 21)]);
     }
 
     /// A region branch that states terminal metrics when it ends, without delivering a row.
@@ -817,7 +817,7 @@ mod tests {
     /// The plan read two regions; region 1's branch states its own delivery up to 10, and region
     /// 2's branch states nothing at all, as a datanode that still answers in the pre-upgrade shape
     /// does. The plan is the only side that still names region 2, and it does: the terminal
-    /// report keeps it in `scanned_regions` while the pieces state only what region 1 delivered.
+    /// report keeps it in `scanned_regions` while the shards state only what region 1 delivered.
     ///
     /// Without that statement a consumer comparing the two reported sets finds them equal and
     /// advances past region 2, which is the hole this test holds shut.
@@ -834,7 +834,7 @@ mod tests {
             reported: HashMap::from([(
                 reported_region,
                 RecordBatchMetrics {
-                    piece_watermarks: vec![own_piece(reported_region, 10)],
+                    shard_watermarks: vec![own_shard(reported_region, 10)],
                     ..Default::default()
                 },
             )]),
@@ -864,8 +864,8 @@ mod tests {
 
         let metrics = terminal_recordbatch_metrics_from_plan(exec).unwrap();
         assert_eq!(
-            metrics.piece_watermarks,
-            vec![own_piece(reported_region, 10)],
+            metrics.shard_watermarks,
+            vec![own_shard(reported_region, 10)],
             "only the branch that reported states a delivery"
         );
         assert_eq!(
@@ -876,15 +876,15 @@ mod tests {
     }
 
     #[test]
-    fn merge_merge_scan_piece_watermarks_missing_branch_does_not_lower_a_delivery_in_any_order() {
+    fn merge_merge_scan_shard_watermarks_missing_branch_does_not_lower_a_delivery_in_any_order() {
         let mut merged = BTreeMap::new();
 
-        merge_merge_scan_piece_watermarks(&mut merged, std::iter::empty());
-        merge_merge_scan_piece_watermarks(
+        merge_merge_scan_shard_watermarks(&mut merged, std::iter::empty());
+        merge_merge_scan_shard_watermarks(
             &mut merged,
             [metrics_claiming_own_watermarks(&[(9, 21)])],
         );
 
-        assert_eq!(finalize_piece_watermarks(merged), vec![own_piece(9, 21)]);
+        assert_eq!(finalize_shard_watermarks(merged), vec![own_shard(9, 21)]);
     }
 }

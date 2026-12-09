@@ -229,7 +229,7 @@ impl BatchingTask {
                     }
                 }
                 QueryCoverage::FencedIncrementalDelta { .. }
-                | QueryCoverage::PieceFencedIncrementalDelta { .. } => unreachable!(
+                | QueryCoverage::ShardFencedIncrementalDelta { .. } => unreachable!(
                     "a fenced incremental delta is rejected by the default wrapper; only the raw execute_plan_unlocked dispatches it under a caller-owned guard"
                 ),
             }

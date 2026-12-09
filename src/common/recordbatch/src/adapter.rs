@@ -622,15 +622,15 @@ impl ExecutionPlanVisitor for MetricCollector {
                 }
                 continue;
             }
-            // Likewise a region scan reports the boundary it read each piece to, which is a set of
+            // Likewise a region scan reports the boundary it read each shard to, which is a set of
             // bounds and not a figure to add up with the rest.
             if let MetricValue::Custom { name, value } = m.value()
-                && name.as_ref() == PIECE_WATERMARK_METRIC
+                && name.as_ref() == SHARD_WATERMARK_METRIC
             {
-                if let Some(pieces) = value.as_any().downcast_ref::<PieceWatermarkAccumulator>() {
+                if let Some(shards) = value.as_any().downcast_ref::<ShardWatermarkAccumulator>() {
                     self.record_batch_metrics
-                        .piece_watermarks
-                        .extend(pieces.report());
+                        .shard_watermarks
+                        .extend(shards.report());
                 }
                 continue;
             }
@@ -701,7 +701,7 @@ pub struct RecordBatchMetrics {
     pub query_load_region_id: Option<u64>,
     /// Fine-grained watermarks for incremental-read checkpoint advancement.
     ///
-    /// Each entry states a boundary one scanned region read one piece to. A consumer
+    /// Each entry states a boundary one scanned region read one shard to. A consumer
     /// advancing an incremental read compares `creator` with `scanned_region`: they are
     /// equal in a normal round, and differ after a region was split or merged, because
     /// a file keeps the numbers of the region that allocated its rows.
@@ -721,7 +721,7 @@ pub struct RecordBatchMetrics {
     ///
     /// Omitted when empty for backward compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub piece_watermarks: Vec<PieceWatermark>,
+    pub shard_watermarks: Vec<ShardWatermark>,
     /// The regions the query's plan scanned, whatever each of them reported.
     ///
     /// Stated by a reader that knows its own plan: every region the plan asked a scan of, in
@@ -737,23 +737,23 @@ pub struct RecordBatchMetrics {
     pub scanned_regions: Option<Vec<u64>>,
 }
 
-/// One piece a region's scan read, and the boundary it read that piece to.
+/// One shard a region's scan read, and the boundary it read that shard to.
 ///
 /// `scanned_region` is the holder that ran the scan; `creator` is the region that allocated the
-/// sequence numbers of the piece; `seq_h` is the boundary the round completed the piece at, in
-/// the creator's own clock; `partition_expr` is the piece — the expression of the cursor shard the
+/// sequence numbers of the shard; `seq_h` is the boundary the round completed the shard at, in
+/// the creator's own clock; `partition_expr` is the shard — the expression of the cursor shard the
 /// scan was asked for, `None` for a whole domain.
 ///
 /// The figure states what the round **read**, not what it returned: a round that reads a range and
 /// finds no row in it has still read the range, and the rows written into it later are above the
-/// boundary it states. A piece the round did not prove it read to a boundary has no entry: a
+/// boundary it states. A shard the round did not prove it read to a boundary has no entry: a
 /// figure invented for it would be accepted as proof the round read rows it never saw.
 ///
 /// A holder states its own whole domain when the round read that domain as a whole — which is a
-/// round that dispatched no piece of the holder's own numbering — and the pieces it dispatched
+/// round that dispatched no shard of the holder's own numbering — and the shards it dispatched
 /// otherwise.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct PieceWatermark {
+pub struct ShardWatermark {
     pub scanned_region: u64,
     pub creator: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,44 +761,44 @@ pub struct PieceWatermark {
     pub seq_h: u64,
 }
 
-/// The name a scan registers its [`PieceWatermarkAccumulator`] under inside its plan metrics.
-pub const PIECE_WATERMARK_METRIC: &str = "piece_watermarks";
+/// The name a scan registers its [`ShardWatermarkAccumulator`] under inside its plan metrics.
+pub const SHARD_WATERMARK_METRIC: &str = "shard_watermarks";
 
-/// States the boundaries one scanned region proved it read, per piece, and reports them when read.
+/// States the boundaries one scanned region proved it read, per shard, and reports them when read.
 ///
 /// A scan registers this as one of its plan metrics ([`Self::register`]) and states the boundary
-/// of every piece it dispatches before it runs ([`Self::state`]). The plan's metrics are only
+/// of every shard it dispatches before it runs ([`Self::state`]). The plan's metrics are only
 /// final once the scan ran to its end, which is when a consumer reads the report: a round that
 /// failed or stopped early never has its report read, so what a consumer sees is a round that
-/// completed every piece it stated.
+/// completed every shard it stated.
 #[derive(Debug)]
-pub struct PieceWatermarkAccumulator {
+pub struct ShardWatermarkAccumulator {
     /// The region that ran the scan.
     scanned_region: u64,
-    state: Mutex<PieceWatermarkState>,
+    state: Mutex<ShardWatermarkState>,
 }
 
 #[derive(Debug, Default)]
-struct PieceWatermarkState {
-    /// The boundary this scan read each piece to, keyed by the region that allocated the piece's
-    /// numbers and the expression of the piece. A whole domain is the `None` expression.
-    pieces: BTreeMap<(u64, Option<String>), u64>,
+struct ShardWatermarkState {
+    /// The boundary this scan read each shard to, keyed by the region that allocated the shard's
+    /// numbers and the expression of the shard. A whole domain is the `None` expression.
+    shards: BTreeMap<(u64, Option<String>), u64>,
 }
 
-impl PieceWatermarkAccumulator {
+impl ShardWatermarkAccumulator {
     /// Creates an accumulator for a scan of `scanned_region`.
     pub fn new(scanned_region: u64) -> Self {
         Self {
             scanned_region,
-            state: Mutex::new(PieceWatermarkState::default()),
+            state: Mutex::new(ShardWatermarkState::default()),
         }
     }
 
-    /// States that this scan reads the piece `(creator, partition_expr)` to `seq_h`.
+    /// States that this scan reads the shard `(creator, partition_expr)` to `seq_h`.
     pub fn state(&self, creator: u64, partition_expr: Option<&str>, seq_h: u64) {
         let mut state = self.lock();
         let stated = state
-            .pieces
+            .shards
             .entry((creator, partition_expr.map(str::to_string)))
             .or_default();
         *stated = (*stated).max(seq_h);
@@ -806,21 +806,21 @@ impl PieceWatermarkAccumulator {
 
     /// Whether this scan states no boundary at all.
     pub fn is_empty(&self) -> bool {
-        self.lock().pieces.is_empty()
+        self.lock().shards.is_empty()
     }
 
-    /// Forgets every boundary stated so far, so a scan that runs its pieces again reports only
+    /// Forgets every boundary stated so far, so a scan that runs its shards again reports only
     /// what the new execution read.
     pub fn clear(&self) {
-        self.lock().pieces.clear();
+        self.lock().shards.clear();
     }
 
-    /// The report this scan states: one entry per piece, in creator and expression order.
-    pub fn report(&self) -> Vec<PieceWatermark> {
+    /// The report this scan states: one entry per shard, in creator and expression order.
+    pub fn report(&self) -> Vec<ShardWatermark> {
         self.lock()
-            .pieces
+            .shards
             .iter()
-            .map(|((creator, partition_expr), seq_h)| PieceWatermark {
+            .map(|((creator, partition_expr), seq_h)| ShardWatermark {
                 scanned_region: self.scanned_region,
                 creator: *creator,
                 partition_expr: partition_expr.clone(),
@@ -832,31 +832,31 @@ impl PieceWatermarkAccumulator {
     /// Registers this scan's report as one of `metrics_set`'s metrics.
     pub fn register(self: &Arc<Self>, metrics_set: &ExecutionPlanMetricsSet) {
         MetricBuilder::new(metrics_set).build(MetricValue::Custom {
-            name: PIECE_WATERMARK_METRIC.into(),
+            name: SHARD_WATERMARK_METRIC.into(),
             value: Arc::clone(self) as Arc<dyn CustomMetricValue>,
         });
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, PieceWatermarkState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ShardWatermarkState> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-impl Display for PieceWatermarkAccumulator {
+impl Display for ShardWatermarkAccumulator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pieces of region {}", self.scanned_region)
+        write!(f, "shards of region {}", self.scanned_region)
     }
 }
 
-impl CustomMetricValue for PieceWatermarkAccumulator {
+impl CustomMetricValue for ShardWatermarkAccumulator {
     fn new_empty(&self) -> Arc<dyn CustomMetricValue> {
         Arc::new(Self::new(self.scanned_region))
     }
 
-    /// Combining takes the greatest boundary of each piece: every registration of one scan shares
-    /// the same accumulator, and a piece stated twice states the same boundary or a wider one.
+    /// Combining takes the greatest boundary of each shard: every registration of one scan shares
+    /// the same accumulator, and a shard stated twice states the same boundary or a wider one.
     fn aggregate(&self, other: Arc<dyn CustomMetricValue + 'static>) {
         let Some(other) = other.as_any().downcast_ref::<Self>() else {
             return;
@@ -865,10 +865,10 @@ impl CustomMetricValue for PieceWatermarkAccumulator {
             return;
         }
         // Read the other side first so the two sides are never locked at once.
-        let pieces = other.lock().pieces.clone();
+        let shards = other.lock().shards.clone();
         let mut state = self.lock();
-        for (piece, seq_h) in pieces {
-            let stated = state.pieces.entry(piece).or_default();
+        for (shard, seq_h) in shards {
+            let stated = state.shards.entry(shard).or_default();
             *stated = (*stated).max(seq_h);
         }
     }
@@ -1993,7 +1993,7 @@ mod test {
     }
 
     #[test]
-    fn test_recordbatch_metrics_deserializes_without_piece_watermarks() {
+    fn test_recordbatch_metrics_deserializes_without_shard_watermarks() {
         let metrics: RecordBatchMetrics = serde_json::from_value(json!({
             "elapsed_compute": 12,
             "memory_usage": 34,
@@ -2001,7 +2001,7 @@ mod test {
         }))
         .unwrap();
 
-        assert!(metrics.piece_watermarks.is_empty());
+        assert!(metrics.shard_watermarks.is_empty());
         assert_eq!(metrics.elapsed_compute, 12);
         assert_eq!(metrics.memory_usage, 34);
     }
@@ -2017,7 +2017,7 @@ mod test {
         }))
         .unwrap();
 
-        assert!(metrics.piece_watermarks.is_empty());
+        assert!(metrics.shard_watermarks.is_empty());
     }
 
     #[test]
@@ -2037,16 +2037,16 @@ mod test {
     }
 
     #[test]
-    fn test_recordbatch_metrics_piece_watermarks_serde_roundtrip() {
+    fn test_recordbatch_metrics_shard_watermarks_serde_roundtrip() {
         let metrics = RecordBatchMetrics {
-            piece_watermarks: vec![
-                PieceWatermark {
+            shard_watermarks: vec![
+                ShardWatermark {
                     scanned_region: 7,
                     creator: 7,
                     partition_expr: None,
                     seq_h: 100,
                 },
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 1,
                     partition_expr: Some(r#"{"Expr":{"op":"GtEq"}}"#.to_string()),
@@ -2058,7 +2058,7 @@ mod test {
 
         let value = serde_json::to_value(&metrics).unwrap();
         assert_eq!(
-            value.get("piece_watermarks").unwrap(),
+            value.get("shard_watermarks").unwrap(),
             &json!([
                 { "scanned_region": 7, "creator": 7, "seq_h": 100 },
                 { "scanned_region": 3, "creator": 1, "partition_expr": r#"{"Expr":{"op":"GtEq"}}"#, "seq_h": 9 }
@@ -2066,7 +2066,7 @@ mod test {
         );
 
         let decoded: RecordBatchMetrics = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.piece_watermarks, metrics.piece_watermarks);
+        assert_eq!(decoded.shard_watermarks, metrics.shard_watermarks);
     }
 
     /// What the plan read and what the scans reported are two statements: a reader that states
@@ -2080,7 +2080,7 @@ mod test {
         };
         let value = serde_json::to_value(&metrics).unwrap();
         assert_eq!(value.get("scanned_regions").unwrap(), &json!([3, 7]));
-        assert!(value.get("piece_watermarks").is_none());
+        assert!(value.get("shard_watermarks").is_none());
 
         let decoded: RecordBatchMetrics = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.scanned_regions, Some(vec![3, 7]));
@@ -2210,10 +2210,10 @@ mod test {
     }
 
     /// A scan states its report as one of its own metrics: a reader of the plan reads the boundary
-    /// of every piece the scan completed, without the report entering the flat figures of the plan
+    /// of every shard the scan completed, without the report entering the flat figures of the plan
     /// line.
     #[test]
-    fn a_piece_watermark_metric_reports_what_each_piece_read() {
+    fn a_shard_watermark_metric_reports_what_each_shard_read() {
         let plan = TestMetricsExec::new(
             Schema::new(vec![ColumnSchema::new(
                 "a",
@@ -2223,48 +2223,48 @@ mod test {
             .arrow_schema()
             .clone(),
         );
-        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
-        pieces.state(1, None, 9);
-        pieces.state(1, None, 4);
-        pieces.state(3, Some("piece"), 2);
-        pieces.register(&plan.metrics);
+        let shards = Arc::new(ShardWatermarkAccumulator::new(3));
+        shards.state(1, None, 9);
+        shards.state(1, None, 4);
+        shards.state(3, Some("shard"), 2);
+        shards.register(&plan.metrics);
 
         let metrics = collect_full_metrics(&plan, false, None);
         assert_eq!(
-            metrics.piece_watermarks,
+            metrics.shard_watermarks,
             vec![
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 1,
                     partition_expr: None,
                     seq_h: 9,
                 },
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 3,
-                    partition_expr: Some("piece".to_string()),
+                    partition_expr: Some("shard".to_string()),
                     seq_h: 2,
                 },
             ],
-            "each piece states one boundary, in creator and expression order, and of two \
+            "each shard states one boundary, in creator and expression order, and of two \
              statements of one key the greater is the one that holds"
         );
         assert!(
             metrics.plan_metrics[0]
                 .metrics
                 .iter()
-                .all(|(name, _)| name != PIECE_WATERMARK_METRIC),
+                .all(|(name, _)| name != SHARD_WATERMARK_METRIC),
             "the report is not one of the plan line's figures"
         );
 
-        // A scan that dispatched no piece of its own states one boundary for its whole domain.
-        let whole_domain = Arc::new(PieceWatermarkAccumulator::new(3));
+        // A scan that dispatched no shard of its own states one boundary for its whole domain.
+        let whole_domain = Arc::new(ShardWatermarkAccumulator::new(3));
         whole_domain.state(3, None, 12);
         let whole_domain_plan = TestMetricsExec::new(Schema::new(vec![]).arrow_schema().clone());
         whole_domain.register(&whole_domain_plan.metrics);
         assert_eq!(
-            collect_full_metrics(&whole_domain_plan, false, None).piece_watermarks,
-            vec![PieceWatermark {
+            collect_full_metrics(&whole_domain_plan, false, None).shard_watermarks,
+            vec![ShardWatermark {
                 scanned_region: 3,
                 creator: 3,
                 partition_expr: None,
@@ -2273,11 +2273,11 @@ mod test {
         );
     }
 
-    /// Every piece a scan dispatched has its own entry: a scan of two pieces of its own numbering
+    /// Every shard a scan dispatched has its own entry: a scan of two shards of its own numbering
     /// states both, and the whole domain it is held in is not one of them, because the round did
     /// not read that domain as a whole.
     #[test]
-    fn a_piece_watermark_metric_states_one_entry_per_dispatched_piece() {
+    fn a_shard_watermark_metric_states_one_entry_per_dispatched_shard() {
         let plan = TestMetricsExec::new(
             Schema::new(vec![ColumnSchema::new(
                 "a",
@@ -2287,34 +2287,34 @@ mod test {
             .arrow_schema()
             .clone(),
         );
-        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
-        pieces.state(3, Some("left"), 7);
-        pieces.state(3, Some("right"), 20);
-        pieces.register(&plan.metrics);
+        let shards = Arc::new(ShardWatermarkAccumulator::new(3));
+        shards.state(3, Some("left"), 7);
+        shards.state(3, Some("right"), 20);
+        shards.register(&plan.metrics);
 
         assert_eq!(
-            collect_full_metrics(&plan, false, None).piece_watermarks,
+            collect_full_metrics(&plan, false, None).shard_watermarks,
             vec![
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 3,
                     partition_expr: Some("left".to_string()),
                     seq_h: 7,
                 },
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 3,
                     creator: 3,
                     partition_expr: Some("right".to_string()),
                     seq_h: 20,
                 },
             ],
-            "two dispatched pieces state two entries, each at the boundary read under it"
+            "two dispatched shards state two entries, each at the boundary read under it"
         );
     }
 
-    /// A scan that states no piece registers no report, so a plan line carries no empty statement.
+    /// A scan that states no shard registers no report, so a plan line carries no empty statement.
     #[test]
-    fn a_piece_watermark_metric_reports_nothing_when_the_scan_states_no_piece() {
+    fn a_shard_watermark_metric_reports_nothing_when_the_scan_states_no_shard() {
         let plan = TestMetricsExec::new(
             Schema::new(vec![ColumnSchema::new(
                 "a",
@@ -2324,20 +2324,20 @@ mod test {
             .arrow_schema()
             .clone(),
         );
-        let pieces = Arc::new(PieceWatermarkAccumulator::new(3));
-        assert!(pieces.is_empty());
-        pieces.register(&plan.metrics);
+        let shards = Arc::new(ShardWatermarkAccumulator::new(3));
+        assert!(shards.is_empty());
+        shards.register(&plan.metrics);
 
         assert!(
             collect_full_metrics(&plan, false, None)
-                .piece_watermarks
+                .shard_watermarks
                 .is_empty()
         );
     }
 
     #[test]
-    fn test_recordbatch_metrics_skips_empty_piece_watermarks_on_serialize() {
+    fn test_recordbatch_metrics_skips_empty_shard_watermarks_on_serialize() {
         let value = serde_json::to_value(RecordBatchMetrics::default()).unwrap();
-        assert!(value.get("piece_watermarks").is_none());
+        assert!(value.get("shard_watermarks").is_none());
     }
 }

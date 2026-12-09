@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use common_recordbatch::adapter::PieceWatermark;
 use datafusion_expr::LogicalPlan;
 use query::QueryEngineRef;
 use table::TableRef;
@@ -44,16 +43,6 @@ pub trait BatchingExecution: Send + Sync + 'static {
     /// Rewrite the completed query plan after incremental merging and before execution.
     fn rewrite_plan(&self, _task: &BatchingTask, plan: LogicalPlan) -> Result<LogicalPlan> {
         Ok(plan)
-    }
-
-    /// The piece-granularity watermarks this execution retained for `task`'s next delta, as its
-    /// scans reported them: per holder region id, which creator region allocated the rows'
-    /// sequences, the holder-side domain they are held in, and how far the creator is consumed.
-    ///
-    /// `None` reads the next delta with the task's region-keyed checkpoints alone, which is the
-    /// bound a region's own numbering states and nothing finer.
-    fn piece_watermarks(&self, _task: &BatchingTask) -> Option<Vec<PieceWatermark>> {
-        None
     }
 
     /// Retire this execution instance, rejecting new work and requesting that any

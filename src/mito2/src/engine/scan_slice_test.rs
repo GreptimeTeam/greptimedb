@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use api::v1::{ColumnSchema, Row, Rows};
 use common_recordbatch::adapter::{
-    PIECE_WATERMARK_METRIC, PieceWatermark, PieceWatermarkAccumulator,
+    SHARD_WATERMARK_METRIC, ShardWatermark, ShardWatermarkAccumulator,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
 use datafusion_expr::{col, lit};
@@ -103,7 +103,7 @@ pub(crate) fn shard_scan(
 }
 
 /// A physical-sequence read of several creators at once, each bounded by its own shards.
-pub(crate) fn piece_scan_creators(
+pub(crate) fn shard_scan_creators(
     creators: impl IntoIterator<Item = (RegionId, Vec<CursorShard>)>,
     min: u64,
     max: u64,
@@ -273,36 +273,34 @@ pub(crate) fn with_own_shard(
     request
 }
 
-pub(crate) use self::with_own_shard as with_own_piece;
-
 /// Drains a scan the way a plan node runs one, and returns the shard watermarks it reported.
-pub(crate) async fn scan_piece_watermarks(
+pub(crate) async fn scan_shard_watermarks(
     engine: &MitoEngine,
     region: RegionId,
     request: ScanRequest,
-) -> Vec<PieceWatermark> {
+) -> Vec<ShardWatermark> {
     let scanner = engine.handle_query(region, request).await.unwrap();
     let metrics_set = ExecutionPlanMetricsSet::new();
     let mut stream = scanner
         .scan_partition(&QueryScanContext::default(), &metrics_set, 0)
         .unwrap();
     while stream.try_next().await.unwrap().is_some() {}
-    piece_watermarks_of(&metrics_set)
+    shard_watermarks_of(&metrics_set)
 }
 
 /// The report the scan registered among `metrics_set`, read the way a consumer of the plan's
 /// metrics reads it.
-pub(crate) fn piece_watermarks_of(metrics_set: &ExecutionPlanMetricsSet) -> Vec<PieceWatermark> {
+pub(crate) fn shard_watermarks_of(metrics_set: &ExecutionPlanMetricsSet) -> Vec<ShardWatermark> {
     metrics_set
         .clone_inner()
         .aggregate_by_name()
         .iter()
         .filter_map(|metric| match metric.value() {
-            MetricValue::Custom { name, value } if name.as_ref() == PIECE_WATERMARK_METRIC => Some(
+            MetricValue::Custom { name, value } if name.as_ref() == SHARD_WATERMARK_METRIC => Some(
                 value
                     .as_any()
-                    .downcast_ref::<PieceWatermarkAccumulator>()
-                    .map(PieceWatermarkAccumulator::report)
+                    .downcast_ref::<ShardWatermarkAccumulator>()
+                    .map(ShardWatermarkAccumulator::report)
                     .unwrap_or_default(),
             ),
             _ => None,
@@ -552,7 +550,7 @@ async fn test_shard_scan_reports_the_boundary_the_region_committed() {
     test_util::flush_region(&engine, region, None).await;
 
     // Consumed up to 3, read up to 20, and the region committed 7: the round completed (3, 7].
-    let report = scan_piece_watermarks(
+    let report = scan_shard_watermarks(
         &engine,
         region,
         shard_scan(region, vec![whole_domain_shard(region, 3)], 0, 20),
@@ -560,7 +558,7 @@ async fn test_shard_scan_reports_the_boundary_the_region_committed() {
     .await;
 
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: region.as_u64(),
             creator: region.as_u64(),
             partition_expr: None,
@@ -613,13 +611,13 @@ async fn test_shard_scan_caps_an_own_bound_at_the_snapshot() {
     );
 
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: region.as_u64(),
             creator: region.as_u64(),
             partition_expr: None,
             seq_h: 3,
         }],
-        scan_piece_watermarks(&engine, region, request).await,
+        scan_shard_watermarks(&engine, region, request).await,
         "an own shard states the 3 the region had committed, never the 10 it was given: the rows \
          the region commits into that range later would be skipped"
     );
@@ -669,9 +667,9 @@ async fn test_shard_scan_reports_the_memtable_shard_at_the_committed_boundary() 
         "the file delivers 1..=5 and the memtable 6..=10"
     );
 
-    let report = scan_piece_watermarks(&engine, region, first.clone()).await;
+    let report = scan_shard_watermarks(&engine, region, first.clone()).await;
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: region.as_u64(),
             creator: region.as_u64(),
             partition_expr: None,
@@ -692,13 +690,13 @@ async fn test_shard_scan_reports_the_memtable_shard_at_the_committed_boundary() 
     );
 
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: region.as_u64(),
             creator: region.as_u64(),
             partition_expr: None,
             seq_h: 10,
         }],
-        scan_piece_watermarks(&engine, region, second).await,
+        scan_shard_watermarks(&engine, region, second).await,
         "a round that started above everything the region committed still states 10: the region \
          has written nothing above it, so a cursor at the snapshot it was given would skip the \
          rows committed into that range later"
@@ -744,7 +742,7 @@ async fn test_shard_scan_reports_an_adopted_file_in_its_creators_clock() {
 
     // The creator consumed up to 5, so 6..=9 is what its file delivered. This region holds a
     // whole-domain shard of its own numbering too, consumed up to 0.
-    let report = scan_piece_watermarks(
+    let report = scan_shard_watermarks(
         &engine,
         region,
         with_own_shard(
@@ -757,13 +755,13 @@ async fn test_shard_scan_reports_an_adopted_file_in_its_creators_clock() {
 
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: None,
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: None,
@@ -822,7 +820,7 @@ async fn test_shard_scan_reports_a_foreign_file_under_the_requested_shard() {
     let holder_identity = holder_domain.as_json_str().unwrap();
 
     // The creator consumed up to 5, so 6..=9 is what its file delivered.
-    let report = scan_piece_watermarks(
+    let report = scan_shard_watermarks(
         &engine,
         region,
         with_own_shard(
@@ -840,13 +838,13 @@ async fn test_shard_scan_reports_a_foreign_file_under_the_requested_shard() {
 
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(held_identity),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(holder_identity),
@@ -906,22 +904,22 @@ async fn test_shard_scan_reports_each_requested_shard_of_one_creator() {
          of `[5, 9)`"
     );
 
-    let report = scan_piece_watermarks(&engine, region, round).await;
+    let report = scan_shard_watermarks(&engine, region, round).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left),
                 seq_h: 6,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(right),
                 seq_h: 6,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(holder_domain.as_json_str().unwrap()),
@@ -947,9 +945,9 @@ async fn test_legacy_scan_reports_one_whole_domain_bound() {
     put_two_shards(&engine, region, &schema).await;
     test_util::flush_region(&engine, region, None).await;
 
-    let report = scan_piece_watermarks(&engine, region, legacy_scan(1, 20)).await;
+    let report = scan_shard_watermarks(&engine, region, legacy_scan(1, 20)).await;
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: region.as_u64(),
             creator: region.as_u64(),
             partition_expr: None,
@@ -963,9 +961,9 @@ async fn test_legacy_scan_reports_one_whole_domain_bound() {
     // The same holds when the scan delivers nothing at all.
     let empty = RegionId::new(1, 2);
     create_region(&engine, empty, "primary_key").await;
-    let report = scan_piece_watermarks(&engine, empty, legacy_scan(0, 11)).await;
+    let report = scan_shard_watermarks(&engine, empty, legacy_scan(0, 11)).await;
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: empty.as_u64(),
             creator: empty.as_u64(),
             partition_expr: None,
@@ -1047,16 +1045,16 @@ async fn test_split_round_advances_by_the_reported_watermarks() {
         "the round delivers exactly the rows above the creator's cursor: 1..=5 are consumed and \
          not replayed, 6..=9 are live and not lost"
     );
-    let report = scan_piece_watermarks(&engine, holder, round1).await;
+    let report = scan_shard_watermarks(&engine, holder, round1).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(held_expr.clone()),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(holder_expr.clone()),
@@ -1092,16 +1090,16 @@ async fn test_split_round_advances_by_the_reported_watermarks() {
         "a round that starts where the reported watermark stopped has nothing to replay, got \
          {rows:?}"
     );
-    let report = scan_piece_watermarks(&engine, holder, round2).await;
+    let report = scan_shard_watermarks(&engine, holder, round2).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(held_expr.clone()),
                 seq_h: reported_creator,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(holder_expr.clone()),
@@ -1131,7 +1129,7 @@ async fn test_split_round_advances_by_the_reported_watermarks() {
     );
 
     // The next round states both cursors: the creator's reported watermark and the holder's own.
-    let round3 = piece_scan_creators(
+    let round3 = shard_scan_creators(
         [
             (creator, vec![creator_shard(reported_creator)]),
             (holder, vec![own_shard(reported_own)]),
@@ -1146,16 +1144,16 @@ async fn test_split_round_advances_by_the_reported_watermarks() {
         "the next round delivers only the rows the holder wrote after the split, in its own \
          numbering, and replays nothing of the creator's file"
     );
-    let report = scan_piece_watermarks(&engine, holder, round3).await;
+    let report = scan_shard_watermarks(&engine, holder, round3).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(held_expr),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(holder_expr),
@@ -1231,16 +1229,16 @@ async fn test_shard_scan_keeps_each_own_shard_cursor_across_rounds() {
          `[5, 9)`"
     );
 
-    let report = scan_piece_watermarks(&engine, region, first).await;
+    let report = scan_shard_watermarks(&engine, region, first).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(left.clone()),
                 seq_h: 10,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(right.clone()),
@@ -1253,8 +1251,8 @@ async fn test_shard_scan_keeps_each_own_shard_cursor_across_rounds() {
     );
 
     let second = round(
-        watermark_of_piece(&report, region, &left),
-        watermark_of_piece(&report, region, &right),
+        watermark_of_shard(&report, region, &left),
+        watermark_of_shard(&report, region, &right),
     );
     let rows = scan_row_sequences(&engine, region, second.clone()).await;
     assert!(
@@ -1264,20 +1262,20 @@ async fn test_shard_scan_keeps_each_own_shard_cursor_across_rounds() {
 
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(left),
                 seq_h: 10,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(right),
                 seq_h: 10,
             },
         ],
-        scan_piece_watermarks(&engine, region, second).await,
+        scan_shard_watermarks(&engine, region, second).await,
         "the round names the shards it dispatched again, each at the boundary it was read to"
     );
 }
@@ -1405,7 +1403,7 @@ async fn test_shard_scan_keeps_each_creator_cursor_of_two_adopted_files() {
 
     let round = |first_seq: u64, second_seq: u64| {
         with_own_shard(
-            piece_scan_creators(
+            shard_scan_creators(
                 [
                     (
                         first_creator,
@@ -1444,22 +1442,22 @@ async fn test_shard_scan_keeps_each_creator_cursor_of_two_adopted_files() {
          first and 3, 4 of the second"
     );
 
-    let report = scan_piece_watermarks(&engine, holder, first).await;
+    let report = scan_shard_watermarks(&engine, holder, first).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: first_creator.as_u64(),
                 partition_expr: Some(narrowed.clone()),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(expr.clone()),
                 seq_h: 0,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: second_creator.as_u64(),
                 partition_expr: Some(expr.clone()),
@@ -1482,26 +1480,26 @@ async fn test_shard_scan_keeps_each_creator_cursor_of_two_adopted_files() {
     );
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: first_creator.as_u64(),
                 partition_expr: Some(narrowed),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(expr.clone()),
                 seq_h: 0,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: second_creator.as_u64(),
                 partition_expr: Some(expr),
                 seq_h: 4,
             },
         ],
-        scan_piece_watermarks(&engine, holder, second).await,
+        scan_shard_watermarks(&engine, holder, second).await,
         "the round that read nothing new states the same boundaries, in creator order"
     );
 }
@@ -1548,7 +1546,7 @@ async fn test_shard_scan_keeps_two_creators_of_one_shard_apart() {
     adopt_file(&engine, holder, only_file(&engine, creator));
 
     let round = |holder_seq: u64, creator_seq: u64| {
-        piece_scan_creators(
+        shard_scan_creators(
             [
                 (
                     holder,
@@ -1580,16 +1578,16 @@ async fn test_shard_scan_keeps_two_creators_of_one_shard_apart() {
          creator's cursor"
     );
 
-    let report = scan_piece_watermarks(&engine, holder, first).await;
+    let report = scan_shard_watermarks(&engine, holder, first).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left.clone()),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(left.clone()),
@@ -1611,20 +1609,20 @@ async fn test_shard_scan_keeps_two_creators_of_one_shard_apart() {
     );
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left.clone()),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: holder.as_u64(),
                 partition_expr: Some(left),
                 seq_h: 5,
             },
         ],
-        scan_piece_watermarks(&engine, holder, second).await,
+        scan_shard_watermarks(&engine, holder, second).await,
         "the round that read nothing new states each creator's boundary under the shard it named"
     );
 }
@@ -1704,9 +1702,9 @@ async fn test_shard_scan_reports_the_same_rows_before_and_after_a_repartition() 
         before_rows,
         "the one domain delivers the rows of both halves above its single cursor"
     );
-    let report = scan_piece_watermarks(&engine, source, before).await;
+    let report = scan_shard_watermarks(&engine, source, before).await;
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: source.as_u64(),
             creator: source.as_u64(),
             partition_expr: Some(whole.clone()),
@@ -1753,9 +1751,9 @@ async fn test_shard_scan_reports_the_same_rows_before_and_after_a_repartition() 
         kept_rows,
         "the source delivers the rows of the half it kept, above the same cursor"
     );
-    let report = scan_piece_watermarks(&engine, source, kept).await;
+    let report = scan_shard_watermarks(&engine, source, kept).await;
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: source.as_u64(),
             creator: source.as_u64(),
             partition_expr: Some(left.clone()),
@@ -1781,13 +1779,13 @@ async fn test_shard_scan_reports_the_same_rows_before_and_after_a_repartition() 
         "the round started from the watermark of the kept half replays nothing, got {rows:?}"
     );
     assert_eq!(
-        vec![PieceWatermark {
+        vec![ShardWatermark {
             scanned_region: source.as_u64(),
             creator: source.as_u64(),
             partition_expr: Some(left),
             seq_h: 9,
         }],
-        scan_piece_watermarks(&engine, source, next).await,
+        scan_shard_watermarks(&engine, source, next).await,
         "the narrowed domain states its terminal under its new expression"
     );
 
@@ -1808,16 +1806,16 @@ async fn test_shard_scan_reports_the_same_rows_before_and_after_a_repartition() 
         given_up_rows,
         "the other half delivers the rows its creator numbered above the same cursor"
     );
-    let report = scan_piece_watermarks(&engine, other, given_up).await;
+    let report = scan_shard_watermarks(&engine, other, given_up).await;
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: other.as_u64(),
                 creator: source.as_u64(),
                 partition_expr: Some(moved_range.clone()),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: other.as_u64(),
                 creator: other.as_u64(),
                 partition_expr: Some(right.clone()),
@@ -1850,20 +1848,20 @@ async fn test_shard_scan_reports_the_same_rows_before_and_after_a_repartition() 
     );
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: other.as_u64(),
                 creator: source.as_u64(),
                 partition_expr: Some(moved_range),
                 seq_h: 9,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: other.as_u64(),
                 creator: other.as_u64(),
                 partition_expr: Some(right),
                 seq_h: 0,
             },
         ],
-        scan_piece_watermarks(&engine, other, next).await,
+        scan_shard_watermarks(&engine, other, next).await,
         "the round that read nothing new states the boundary the adopted file still ends at, and \
          the terminal of the new holder's own empty domain"
     );
@@ -1928,7 +1926,7 @@ fn committed_sequence(engine: &MitoEngine, region: RegionId) -> u64 {
 }
 
 /// The greatest sequence `report` states for the numbers `creator` allocated.
-fn watermark_of(report: &[PieceWatermark], creator: RegionId) -> u64 {
+fn watermark_of(report: &[ShardWatermark], creator: RegionId) -> u64 {
     report
         .iter()
         .find(|watermark| watermark.creator == creator.as_u64())
@@ -1938,7 +1936,7 @@ fn watermark_of(report: &[PieceWatermark], creator: RegionId) -> u64 {
 
 /// The greatest sequence `report` states for the numbers `creator` allocated under the shard
 /// `partition_expr`.
-fn watermark_of_piece(report: &[PieceWatermark], creator: RegionId, partition_expr: &str) -> u64 {
+fn watermark_of_shard(report: &[ShardWatermark], creator: RegionId, partition_expr: &str) -> u64 {
     report
         .iter()
         .find(|watermark| {
@@ -2296,20 +2294,20 @@ async fn test_full_round_reads_rows_below_a_shard_cursor() {
 
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(left),
                 seq_h: 6,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: Some(right),
                 seq_h: 6,
             },
         ],
-        scan_piece_watermarks(&engine, region, request).await,
+        scan_shard_watermarks(&engine, region, request).await,
         "both shards state the 6 the region had committed, not the 9 they were given, whether or \
          not a row below their cursor was returned"
     );
@@ -2347,7 +2345,7 @@ async fn test_full_round_states_each_shard_of_a_retired_creator_at_its_file() {
 
     let round = |seq: u64| {
         with_own_shard(
-            piece_scan_creators(
+            shard_scan_creators(
                 [(
                     creator,
                     vec![
@@ -2362,7 +2360,7 @@ async fn test_full_round_states_each_shard_of_a_retired_creator_at_its_file() {
             vec![cursor_shard(holder, Some(domain.as_json_str().unwrap()), 0)],
         )
     };
-    let shards_of = |report: &[PieceWatermark]| -> Vec<PieceWatermark> {
+    let shards_of = |report: &[ShardWatermark]| -> Vec<ShardWatermark> {
         report
             .iter()
             .filter(|watermark| watermark.creator == creator.as_u64())
@@ -2379,20 +2377,20 @@ async fn test_full_round_states_each_shard_of_a_retired_creator_at_its_file() {
     );
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left.clone()),
                 seq_h: 6,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(right.clone()),
                 seq_h: 6,
             },
         ],
-        shards_of(&scan_piece_watermarks(&engine, holder, request).await),
+        shards_of(&scan_shard_watermarks(&engine, holder, request).await),
         "a shard is stated at the boundary its file proves, never lifted to the cursor the caller \
          gave: the cursor says what was consumed before, not what this round read"
     );
@@ -2407,20 +2405,20 @@ async fn test_full_round_states_each_shard_of_a_retired_creator_at_its_file() {
     );
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left),
                 seq_h: 6,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(right),
                 seq_h: 6,
             },
         ],
-        shards_of(&scan_piece_watermarks(&engine, holder, request).await),
+        shards_of(&scan_shard_watermarks(&engine, holder, request).await),
         "a bound above the cursor of its shard advances it to what the file proves"
     );
 }
@@ -2454,7 +2452,7 @@ async fn test_full_round_states_no_shard_of_a_creator_it_holds_nothing_of() {
         "the round reads the rows of this region's own numbering"
     );
 
-    let report = scan_piece_watermarks(&engine, holder, request).await;
+    let report = scan_shard_watermarks(&engine, holder, request).await;
     assert!(
         report
             .iter()
@@ -2501,7 +2499,7 @@ async fn test_full_round_states_no_shard_it_read_no_footer_for() {
 
     let round = || {
         with_own_shard(
-            piece_scan_creators(
+            shard_scan_creators(
                 [(
                     creator,
                     vec![
@@ -2516,7 +2514,7 @@ async fn test_full_round_states_no_shard_it_read_no_footer_for() {
             vec![cursor_shard(holder, Some(domain.as_json_str().unwrap()), 0)],
         )
     };
-    let shards_of = |report: &[PieceWatermark]| -> Vec<PieceWatermark> {
+    let shards_of = |report: &[ShardWatermark]| -> Vec<ShardWatermark> {
         report
             .iter()
             .filter(|watermark| watermark.creator == creator.as_u64())
@@ -2527,20 +2525,20 @@ async fn test_full_round_states_no_shard_it_read_no_footer_for() {
     // Reading the file proves the boundary its numbers end at.
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(left.clone()),
                 seq_h: 6,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: holder.as_u64(),
                 creator: creator.as_u64(),
                 partition_expr: Some(right.clone()),
                 seq_h: 6,
             },
         ],
-        shards_of(&scan_piece_watermarks(&engine, holder, round()).await),
+        shards_of(&scan_shard_watermarks(&engine, holder, round()).await),
         "a file this round opened states the boundary of the shards it holds"
     );
 
@@ -2554,9 +2552,9 @@ async fn test_full_round_states_no_shard_it_read_no_footer_for() {
             .is_empty(),
         "the predicate selects no row of the file"
     );
-    let report = scan_piece_watermarks(&engine, holder, request).await;
+    let report = scan_shard_watermarks(&engine, holder, request).await;
     assert_eq!(
-        Vec::<PieceWatermark>::new(),
+        Vec::<ShardWatermark>::new(),
         shards_of(&report),
         "a shard this region holds but proves no boundary for is not stated at all: stating it at \
          the cursor it was given would sign the range above that cursor as read"
@@ -2647,7 +2645,7 @@ async fn test_report_only_round_keeps_a_foreign_file_the_sst_hint_would_prune() 
     assert_eq!(
         6,
         watermark_of(
-            &scan_piece_watermarks(&engine, holder, round).await,
+            &scan_shard_watermarks(&engine, holder, round).await,
             creator
         ),
         "the report states the greatest sequence both files prove, not the one left after the \

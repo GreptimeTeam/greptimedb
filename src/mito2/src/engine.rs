@@ -1496,7 +1496,7 @@ impl EngineInner {
         } else if request.skip_sst_files {
             "sst_files_skipped"
         } else if request.memtable_min_sequence.is_none() && !request.read_row_sequence {
-            // A physical read states its own floor as each creator's pieces instead.
+            // A physical read states its own floor as each creator's shards instead.
             "missing_lower_bound"
         } else if request.memtable_max_sequence.is_none() {
             "missing_upper_bound"

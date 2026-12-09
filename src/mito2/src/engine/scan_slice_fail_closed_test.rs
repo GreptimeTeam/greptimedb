@@ -17,7 +17,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use api::v1::{ColumnSchema, Rows};
-use common_recordbatch::adapter::PieceWatermark;
+use common_recordbatch::adapter::ShardWatermark;
 use datafusion_expr::{col, lit};
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{AlterKind, RegionAlterRequest, RegionRequest, SetRegionOption};
@@ -25,7 +25,7 @@ use store_api::storage::{CreatorCursorShards, CursorShard, RegionId, ScanRequest
 
 use super::scan_slice_test::{
     collect_row_sequences, create_region, legacy_scan, scan_error, scan_open_error,
-    scan_piece_watermarks, scan_row_sequences, shard, shard_cursor, shard_identity, shard_scan,
+    scan_row_sequences, scan_shard_watermarks, shard, shard_cursor, shard_identity, shard_scan,
     whole_domain_shard, with_own_shard, withdraw_row_sequence_proof,
 };
 use crate::config::MitoConfig;
@@ -1929,20 +1929,20 @@ async fn test_full_round_reads_and_reports_a_creator_it_consumed_nothing_of() {
 
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: None,
                 seq_h: 3,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: other.as_u64(),
                 partition_expr: None,
                 seq_h: 3,
             },
         ],
-        scan_piece_watermarks(&engine, region, request).await,
+        scan_shard_watermarks(&engine, region, request).await,
         "the round states what it read — the holder's own clock advanced to 3 when the adoption \
          was applied and the boundary the creator's file ends at"
     );
@@ -1980,7 +1980,7 @@ async fn test_full_round_reports_an_adopted_file_by_its_footer_sequence() {
         "the round delivers every row the file holds"
     );
 
-    let watermarks = scan_piece_watermarks(&engine, holder, request).await;
+    let watermarks = scan_shard_watermarks(&engine, holder, request).await;
     assert_eq!(
         Some(3),
         watermarks
@@ -2020,7 +2020,7 @@ async fn test_full_round_does_not_state_a_creator_whose_file_it_pruned() {
         "the round delivers no row of the file"
     );
 
-    let watermarks = scan_piece_watermarks(&engine, holder, request).await;
+    let watermarks = scan_shard_watermarks(&engine, holder, request).await;
     assert!(
         !watermarks
             .iter()
@@ -2066,20 +2066,20 @@ async fn test_full_round_reads_rows_below_a_stated_cursor() {
 
     assert_eq!(
         vec![
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: region.as_u64(),
                 partition_expr: None,
                 seq_h: 3,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: region.as_u64(),
                 creator: other.as_u64(),
                 partition_expr: None,
                 seq_h: 3,
             },
         ],
-        scan_piece_watermarks(&engine, region, request).await,
+        scan_shard_watermarks(&engine, region, request).await,
         "the boundary the creator's file states is what the round covered of it, above the cursor \
          it was given, and the holder's own domain states what it committed"
     );
@@ -2117,7 +2117,7 @@ async fn test_report_only_round_reads_a_file_that_states_a_cut() {
         "a round that bounds no row by its shards reports the rows a substituted file holds"
     );
 
-    let watermarks = scan_piece_watermarks(&engine, target, full_round).await;
+    let watermarks = scan_shard_watermarks(&engine, target, full_round).await;
     assert!(
         !watermarks
             .iter()
@@ -2216,9 +2216,9 @@ async fn test_full_round_without_a_cursor_map_reports_the_domains_it_read() {
     );
 
     let committed = engine.get_committed_sequence(region).await.unwrap();
-    let watermarks = scan_piece_watermarks(&engine, region, request).await;
+    let watermarks = scan_shard_watermarks(&engine, region, request).await;
     assert_eq!(
-        Some(&PieceWatermark {
+        Some(&ShardWatermark {
             scanned_region: region.as_u64(),
             creator: region.as_u64(),
             partition_expr: None,

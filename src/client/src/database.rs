@@ -45,7 +45,7 @@ use common_grpc::flight::{
     FLOW_EXTENSIONS_METADATA_KEY, FlightDecoder, FlightMessage, SNAPSHOT_SEQS_METADATA_KEY,
 };
 use common_query::Output;
-use common_recordbatch::adapter::{PieceWatermark, RecordBatchMetrics};
+use common_recordbatch::adapter::{RecordBatchMetrics, ShardWatermark};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, RecordBatchStreamWrapper};
 use common_telemetry::tracing::Span;
@@ -179,25 +179,25 @@ impl OutputMetrics {
         self.inner.metrics.read().unwrap().clone()
     }
 
-    /// Returns what each scanned region delivered, piece by piece.
+    /// Returns what each scanned region delivered, shard by shard.
     ///
     /// An entry's `creator` is the region that allocated the delivered rows' sequences, which
     /// differs from `scanned_region` after a split or merge moved a file.
-    pub fn piece_watermarks(&self) -> Option<Vec<PieceWatermark>> {
-        Some(self.get()?.piece_watermarks)
+    pub fn shard_watermarks(&self) -> Option<Vec<ShardWatermark>> {
+        Some(self.get()?.shard_watermarks)
     }
 
     /// Returns the terminal sequence bound of each scanned region.
     ///
     /// A holder's bound is the one its own entry states — `creator == scanned_region`, whatever
-    /// `partition_expr` the holder is held in — never a piece of another creator: a foreign
+    /// `partition_expr` the holder is held in — never a shard of another creator: a foreign
     /// `seq_h` is in the numbering of the region that allocated it, and folding it in would drag
-    /// the holder's bound down. A holder whose own entries of one piece disagree states no bound
+    /// the holder's bound down. A holder whose own entries of one shard disagree states no bound
     /// here, so a caller comparing this with [`Self::participating_regions`] refuses the round
-    /// instead of advancing over the range the lesser of them never read. Foreign pieces stay
-    /// readable through [`Self::piece_watermarks`].
+    /// instead of advancing over the range the lesser of them never read. Foreign shards stay
+    /// readable through [`Self::shard_watermarks`].
     pub fn holder_watermark_map(&self) -> Option<std::collections::HashMap<u64, u64>> {
-        let (bounds, _) = own_piece_bounds(&self.get()?.piece_watermarks);
+        let (bounds, _) = own_shard_bounds(&self.get()?.shard_watermarks);
         Some(bounds.into_iter().collect())
     }
 
@@ -205,7 +205,7 @@ impl OutputMetrics {
     ///
     /// The plan states them ([`RecordBatchMetrics::scanned_regions`]), so this set is not the set
     /// of regions that spoke: a region the plan read but whose branch reported nothing — an older
-    /// datanode in a rolling upgrade answers with region-keyed watermarks that carry no piece —
+    /// datanode in a rolling upgrade answers with region-keyed watermarks that carry no shard —
     /// stays in it, and a caller comparing it with [`Self::holder_watermark_map`] sees the gap.
     /// Comparing a reported set with a reported set is what let such a round look complete.
     ///
@@ -235,9 +235,9 @@ impl OutputMetrics {
 /// The regions that stated a watermark, whatever the plan read.
 fn reported_regions(metrics: &RecordBatchMetrics) -> std::collections::BTreeSet<u64> {
     metrics
-        .piece_watermarks
+        .shard_watermarks
         .iter()
-        .map(|piece| piece.scanned_region)
+        .map(|shard| shard.scanned_region)
         .collect()
 }
 
@@ -248,17 +248,17 @@ fn reported_regions(metrics: &RecordBatchMetrics) -> std::collections::BTreeSet<
 /// says which of the two the round covered: the greater would claim delivery of a range one branch
 /// never read, the lesser would shrink the range the other branch did read. Such a holder is
 /// returned as disagreeing rather than folded to one of the two. Entries of one holder in different
-/// pieces state different rows, so the greater of those stands.
-fn own_piece_bounds(pieces: &[PieceWatermark]) -> (BTreeMap<u64, u64>, BTreeSet<u64>) {
+/// shards state different rows, so the greater of those stands.
+fn own_shard_bounds(shards: &[ShardWatermark]) -> (BTreeMap<u64, u64>, BTreeSet<u64>) {
     let mut stated = BTreeMap::<(u64, Option<String>), BTreeSet<u64>>::new();
-    for piece in pieces {
-        if piece.creator != piece.scanned_region {
+    for shard in shards {
+        if shard.creator != shard.scanned_region {
             continue;
         }
         stated
-            .entry((piece.scanned_region, piece.partition_expr.clone()))
+            .entry((shard.scanned_region, shard.partition_expr.clone()))
             .or_default()
-            .insert(piece.seq_h);
+            .insert(shard.seq_h);
     }
 
     let mut bounds = BTreeMap::new();
@@ -268,7 +268,7 @@ fn own_piece_bounds(pieces: &[PieceWatermark]) -> (BTreeMap<u64, u64>, BTreeSet<
             1 => {
                 let seq_h = *boundaries
                     .first()
-                    .expect("one stated boundary of the piece");
+                    .expect("one stated boundary of the shard");
                 if !disagreed.contains(&region) {
                     bounds
                         .entry(region)
@@ -311,9 +311,9 @@ impl OutputWithMetrics {
         }
     }
 
-    /// Returns what each scanned region delivered, piece by piece, from the terminal metrics.
-    pub fn piece_watermarks(&self) -> Option<Vec<PieceWatermark>> {
-        self.metrics.piece_watermarks()
+    /// Returns what each scanned region delivered, shard by shard, from the terminal metrics.
+    pub fn shard_watermarks(&self) -> Option<Vec<ShardWatermark>> {
+        self.metrics.shard_watermarks()
     }
 
     /// Returns the terminal sequence bound of each scanned region from the terminal metrics.
@@ -344,11 +344,11 @@ fn parse_terminal_metrics(metrics_json: &str) -> Result<RecordBatchMetrics> {
         }
         .build()
     })?;
-    let (_, disagreed) = own_piece_bounds(&metrics.piece_watermarks);
+    let (_, disagreed) = own_shard_bounds(&metrics.shard_watermarks);
     if !disagreed.is_empty() {
         return IllegalFlightMessagesSnafu {
             reason: format!(
-                "Terminal metrics state more than one bound of the same piece of region(s) \
+                "Terminal metrics state more than one bound of the same shard of region(s) \
                  {disagreed:?}: no single bound of that holder's numbering was proved, so the \
                  round that reported it cannot be read as having read one"
             ),
@@ -1234,7 +1234,7 @@ mod tests {
 
     fn terminal_metrics_json_with_seq(seq: u64) -> String {
         serde_json::to_string(&RecordBatchMetrics {
-            piece_watermarks: vec![PieceWatermark {
+            shard_watermarks: vec![ShardWatermark {
                 scanned_region: 7,
                 creator: 7,
                 partition_expr: None,
@@ -1467,7 +1467,7 @@ mod tests {
             schema,
             batch: Some(batch),
             metrics: RecordBatchMetrics {
-                piece_watermarks: vec![PieceWatermark {
+                shard_watermarks: vec![ShardWatermark {
                     scanned_region: 7,
                     creator: 7,
                     partition_expr: None,
@@ -1802,20 +1802,20 @@ mod tests {
         );
     }
 
-    /// A foreign piece's `seq_h` counts in the numbering of the region that allocated its rows,
-    /// so it never moves the holder's bound; the pieces still stay readable one by one for a
+    /// A foreign shard's `seq_h` counts in the numbering of the region that allocated its rows,
+    /// so it never moves the holder's bound; the shards still stay readable one by one for a
     /// consumer that has to tell creators apart.
     #[test]
-    fn test_output_metrics_keeps_a_foreign_piece_out_of_the_holder_bound() {
+    fn test_output_metrics_keeps_a_foreign_shard_out_of_the_holder_bound() {
         let metrics = OutputMetrics::default();
-        let pieces = vec![
-            PieceWatermark {
+        let shards = vec![
+            ShardWatermark {
                 scanned_region: 1,
                 creator: 0,
                 partition_expr: None,
                 seq_h: 3,
             },
-            PieceWatermark {
+            ShardWatermark {
                 scanned_region: 1,
                 creator: 1,
                 partition_expr: None,
@@ -1823,7 +1823,7 @@ mod tests {
             },
         ];
         metrics.update(Some(RecordBatchMetrics {
-            piece_watermarks: pieces.clone(),
+            shard_watermarks: shards.clone(),
             ..Default::default()
         }));
 
@@ -1834,9 +1834,9 @@ mod tests {
         assert_eq!(
             metrics.holder_watermark_map(),
             Some(std::collections::HashMap::from([(1_u64, 20_u64)])),
-            "the foreign piece at 3 does not drag the holder's own bound down"
+            "the foreign shard at 3 does not drag the holder's own bound down"
         );
-        assert_eq!(metrics.piece_watermarks(), Some(pieces));
+        assert_eq!(metrics.shard_watermarks(), Some(shards));
     }
 
     /// A holder's own entry is told apart by its creator alone: the holder reads the same numbers
@@ -1845,10 +1845,10 @@ mod tests {
     fn test_output_metrics_reads_a_holders_own_entry_in_any_domain() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics {
-            piece_watermarks: vec![PieceWatermark {
+            shard_watermarks: vec![ShardWatermark {
                 scanned_region: 1,
                 creator: 1,
-                partition_expr: Some("piece".to_string()),
+                partition_expr: Some("shard".to_string()),
                 seq_h: 20,
             }],
             ..Default::default()
@@ -1860,20 +1860,20 @@ mod tests {
         );
     }
 
-    /// Two own entries of one holder in different pieces state delivery of different rows, so the
+    /// Two own entries of one holder in different shards state delivery of different rows, so the
     /// greater of them stands as what the holder is known to have read.
     #[test]
-    fn test_output_metrics_takes_the_greater_of_a_holders_two_pieces() {
+    fn test_output_metrics_takes_the_greater_of_a_holders_two_shards() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics {
-            piece_watermarks: vec![
-                PieceWatermark {
+            shard_watermarks: vec![
+                ShardWatermark {
                     scanned_region: 1,
                     creator: 1,
                     partition_expr: Some("left".to_string()),
                     seq_h: 7,
                 },
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 1,
                     creator: 1,
                     partition_expr: Some("right".to_string()),
@@ -1889,7 +1889,7 @@ mod tests {
         );
     }
 
-    /// Two own entries of one piece state delivery of the same rows up to 7 and up to 9. Nothing
+    /// Two own entries of one shard state delivery of the same rows up to 7 and up to 9. Nothing
     /// says which of the two this round covered, so the holder states no bound at all: the 9 one
     /// branch never proved is not stated in place of both, and a caller comparing this with
     /// `participating_regions` refuses the round instead of advancing over `(7, 9]`.
@@ -1897,14 +1897,14 @@ mod tests {
     fn test_output_metrics_refuses_a_holders_disagreeing_own_entries() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics {
-            piece_watermarks: vec![
-                PieceWatermark {
+            shard_watermarks: vec![
+                ShardWatermark {
                     scanned_region: 1,
                     creator: 1,
                     partition_expr: None,
                     seq_h: 7,
                 },
-                PieceWatermark {
+                ShardWatermark {
                     scanned_region: 1,
                     creator: 1,
                     partition_expr: None,
@@ -1919,7 +1919,7 @@ mod tests {
         assert_eq!(
             std::collections::HashMap::<u64, u64>::new(),
             watermarks,
-            "the piece is left unstated rather than stated at 9, {watermarks:?}"
+            "the shard is left unstated rather than stated at 9, {watermarks:?}"
         );
         assert_eq!(
             metrics.participating_regions(),
@@ -1929,18 +1929,18 @@ mod tests {
     }
 
     /// The same disagreement decoded from a frontend fails the round that carried it: the report
-    /// cannot be read as having covered one range of the piece, so its consumer is handed the
+    /// cannot be read as having covered one range of the shard, so its consumer is handed the
     /// error the client already raises for terminal metrics it cannot read.
     #[test]
     fn test_terminal_metrics_rejects_a_holders_disagreeing_own_entries() {
-        let divergent = |seq_h: u64| PieceWatermark {
+        let divergent = |seq_h: u64| ShardWatermark {
             scanned_region: 1,
             creator: 1,
             partition_expr: None,
             seq_h,
         };
         let metrics_json = serde_json::to_string(&RecordBatchMetrics {
-            piece_watermarks: vec![divergent(7), divergent(9)],
+            shard_watermarks: vec![divergent(7), divergent(9)],
             ..Default::default()
         })
         .unwrap();
@@ -1948,7 +1948,7 @@ mod tests {
         let err = parse_terminal_metrics(&metrics_json).unwrap_err();
         assert!(
             matches!(err, Error::IllegalFlightMessages { .. }),
-            "unexpected error for a report that states 7 and 9 of one piece: {err:?}"
+            "unexpected error for a report that states 7 and 9 of one shard: {err:?}"
         );
     }
 
@@ -1960,7 +1960,7 @@ mod tests {
     fn test_output_metrics_reads_participation_from_the_plan_statement() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics {
-            piece_watermarks: vec![PieceWatermark {
+            shard_watermarks: vec![ShardWatermark {
                 scanned_region: 1,
                 creator: 1,
                 partition_expr: None,
@@ -1990,7 +1990,7 @@ mod tests {
     fn test_output_metrics_falls_back_to_reports_without_a_plan_statement() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics {
-            piece_watermarks: vec![PieceWatermark {
+            shard_watermarks: vec![ShardWatermark {
                 scanned_region: 1,
                 creator: 1,
                 partition_expr: None,
@@ -2031,7 +2031,7 @@ mod tests {
     #[test]
     fn test_terminal_metrics_json_distinguishes_a_plan_statement_from_its_absence() {
         let absent = parse_terminal_metrics(
-            r#"{"elapsed_compute":0,"memory_usage":0,"plan_metrics":[],"piece_watermarks":[{"scanned_region":1,"creator":1,"seq_h":10}]}"#,
+            r#"{"elapsed_compute":0,"memory_usage":0,"plan_metrics":[],"shard_watermarks":[{"scanned_region":1,"creator":1,"seq_h":10}]}"#,
         )
         .unwrap();
         assert_eq!(absent.scanned_regions, None);
@@ -2050,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn test_output_metrics_distinguishes_empty_piece_watermarks_from_absence() {
+    fn test_output_metrics_distinguishes_empty_shard_watermarks_from_absence() {
         let metrics = OutputMetrics::default();
         metrics.update(Some(RecordBatchMetrics::default()));
 

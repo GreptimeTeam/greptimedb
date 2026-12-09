@@ -42,7 +42,7 @@ mod test {
     use common_grpc::flight::{FlightDecoder, FlightEncoder, FlightMessage};
     use common_meta::peer::Peer;
     use common_query::{Output, OutputData};
-    use common_recordbatch::adapter::PieceWatermark;
+    use common_recordbatch::adapter::ShardWatermark;
     use common_recordbatch::{
         RecordBatch, RecordBatchStreamWrapper, RecordBatches, SendableRecordBatchStream,
     };
@@ -1009,7 +1009,7 @@ mod test {
             batch.unwrap();
         }
         let metrics = stream.metrics().expect("expected terminal metrics");
-        assert!(metrics.piece_watermarks.is_empty());
+        assert!(metrics.shard_watermarks.is_empty());
 
         let result = client
             .sql_with_terminal_metrics(sql, &[("flow.return_region_seq", "true")])
@@ -1048,10 +1048,10 @@ mod test {
         assert_eq!(row_count, 9);
 
         let metrics = stream.metrics().expect("expected terminal metrics");
-        let region_watermarks = metrics.piece_watermarks;
+        let region_watermarks = metrics.shard_watermarks;
         assert_eq!(
             region_watermarks,
-            vec![PieceWatermark {
+            vec![ShardWatermark {
                 scanned_region: expected_watermark.0,
                 creator: expected_watermark.0,
                 partition_expr: None,

@@ -70,7 +70,7 @@ use crate::engine::scan_slice_fail_closed_test::{
     adopt_file, build_source_file, build_source_file_in_row_groups, cursor_of,
 };
 use crate::engine::scan_slice_test::{
-    piece_watermarks_of, scan_row_sequences, whole_domain_shard, with_own_piece,
+    scan_row_sequences, shard_watermarks_of, whole_domain_shard, with_own_shard,
 };
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
@@ -6274,18 +6274,18 @@ async fn test_reset_state_discards_dynamic_field_pruning() {
     }
 }
 
-/// A scanner that runs again reports only the pieces the new execution read: the execution before
+/// A scanner that runs again reports only the shards the new execution read: the execution before
 /// it left a report and a count of streams behind, and a consumer that read them would advance its
 /// cursor past rows nobody read.
 #[tokio::test]
-async fn test_reset_state_discards_the_piece_report() {
-    let mut env = TestEnv::with_prefix("test_reset_state_discards_piece_report").await;
+async fn test_reset_state_discards_the_shard_report() {
+    let mut env = TestEnv::with_prefix("test_reset_state_discards_shard_report").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let target = RegionId::new(1, 1);
     let source = RegionId::new(1, 2);
 
     // Two rows the holder numbered itself and a file another region created: the report states a
-    // piece of each.
+    // shard of each.
     let create = CreateRequestBuilder::new()
         .insert_option("append_mode", "true")
         .insert_option("preserve_row_sequence", "true")
@@ -6308,7 +6308,7 @@ async fn test_reset_state_discards_the_piece_report() {
     let source_file = build_source_file(&engine, source, 3).await;
     adopt_file(&engine, target, source_file).await;
 
-    let request = with_own_piece(
+    let request = with_own_shard(
         ScanRequest {
             read_row_sequence: true,
             snapshot_on_scan: true,
@@ -6350,7 +6350,7 @@ async fn test_reset_state_discards_the_piece_report() {
     let metrics_set = ExecutionPlanMetricsSet::new();
     let committed = engine.get_region(target).unwrap().find_committed_sequence();
 
-    let first = scan_piece_report(&scanner, &metrics_set).await;
+    let first = scan_shard_report(&scanner, &metrics_set).await;
     assert_eq!(
         vec![(target.as_u64(), committed), (source.as_u64(), 3)],
         first,
@@ -6359,15 +6359,15 @@ async fn test_reset_state_discards_the_piece_report() {
 
     scanner.reset_state();
     assert!(
-        piece_watermarks_of(&metrics_set).is_empty(),
+        shard_watermarks_of(&metrics_set).is_empty(),
         "a reset scanner states nothing of the execution before it: {:?}",
-        piece_watermarks_of(&metrics_set)
+        shard_watermarks_of(&metrics_set)
     );
 
-    let second = scan_piece_report(&scanner, &metrics_set).await;
+    let second = scan_shard_report(&scanner, &metrics_set).await;
     assert_eq!(
         first, second,
-        "the re-executed scan states the pieces it read again"
+        "the re-executed scan states the shards it read again"
     );
 
     scanner.reset_state();
@@ -6383,14 +6383,14 @@ async fn test_reset_state_discards_the_piece_report() {
         while stream.try_next().await.unwrap().is_some() {}
     }
     assert!(
-        piece_watermarks_of(&metrics_set).is_empty(),
+        shard_watermarks_of(&metrics_set).is_empty(),
         "a round that did not read every partition states nothing: {:?}",
-        piece_watermarks_of(&metrics_set)
+        shard_watermarks_of(&metrics_set)
     );
 }
 
 /// Drains every partition of `scanner` and returns the `(creator, seq_h)` its round reported.
-async fn scan_piece_report(
+async fn scan_shard_report(
     scanner: &dyn RegionScanner,
     metrics_set: &ExecutionPlanMetricsSet,
 ) -> Vec<(u64, u64)> {
@@ -6400,13 +6400,13 @@ async fn scan_piece_report(
             .unwrap();
         while stream.try_next().await.unwrap().is_some() {}
     }
-    piece_watermarks_of(metrics_set)
+    shard_watermarks_of(metrics_set)
         .into_iter()
         .map(|watermark| (watermark.creator, watermark.seq_h))
         .collect()
 }
 
-/// The footer walk a piece report costs is paid once per file, and only by a round that reports:
+/// The footer walk a shard report costs is paid once per file, and only by a round that reports:
 /// an ordinary scan never pays it, and a file of several row groups is not walked once per group.
 #[tokio::test]
 async fn test_footer_walks_once_per_file_only_when_reporting() {
@@ -6434,10 +6434,10 @@ async fn test_footer_walks_once_per_file_only_when_reporting() {
     assert_eq!(
         0,
         footer_walks_of(file_id),
-        "a round that reports no piece walks no footer, however many ranges it reads"
+        "a round that reports no shard walks no footer, however many ranges it reads"
     );
 
-    let report_only = with_own_piece(
+    let report_only = with_own_shard(
         ScanRequest {
             read_row_sequence: true,
             snapshot_on_scan: true,
@@ -6451,7 +6451,7 @@ async fn test_footer_walks_once_per_file_only_when_reporting() {
         panic!("a region that dedups scans sequentially");
     };
     let metrics_set = ExecutionPlanMetricsSet::new();
-    let report = scan_piece_report(&scanner, &metrics_set).await;
+    let report = scan_shard_report(&scanner, &metrics_set).await;
     assert!(
         report
             .iter()
