@@ -1736,7 +1736,8 @@ pub trait RegionEngine: Send + Sync {
     /// Retrieves region's statistic.
     fn region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic>;
 
-    /// Returns the current control fields and the latest sampled storage usage for a heartbeat.
+    /// Returns statistics for a heartbeat. Engines may use sampled storage usage while
+    /// reporting current control fields. By default this collects regular region statistics.
     fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
         self.region_statistic(region_id)
     }

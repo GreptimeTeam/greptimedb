@@ -319,7 +319,7 @@ impl HeartbeatTask {
         common_runtime::spawn_hb(async move {
             // Dropping the sender task also stops scheduling refreshes.
             let mut background = tokio::task::JoinSet::new();
-            metrics::HEARTBEAT_SST_SNAPSHOT_TIMESTAMP.set(0);
+            metrics::HEARTBEAT_STORAGE_STATS_SNAPSHOT_TIMESTAMP.set(0);
             background.spawn(async move {
                 loop {
                     let engine = mito_engine.clone();
@@ -332,8 +332,8 @@ impl HeartbeatTask {
                             .with_label_values(&["refresh_scan"])
                             .start_timer();
                         let sampled_at = common_time::util::current_time_millis() / 1000;
-                        engine.refresh_heartbeat_usage();
-                        metrics::HEARTBEAT_SST_SNAPSHOT_TIMESTAMP.set(sampled_at);
+                        engine.refresh_region_storage_stats();
+                        metrics::HEARTBEAT_STORAGE_STATS_SNAPSHOT_TIMESTAMP.set(sampled_at);
                     });
                     if let Err(e) = refresh.await {
                         error!(e; "Failed to refresh heartbeat storage usage");

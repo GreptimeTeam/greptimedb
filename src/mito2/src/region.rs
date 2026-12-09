@@ -24,7 +24,7 @@ use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use common_base::hash::partition_expr_version;
@@ -74,7 +74,7 @@ use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileMeta, FileTimeRange};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
-use crate::sst::version::SstStatistics;
+use crate::sst::version::{SstStatistics, SstVersion};
 use crate::time_provider::TimeProviderRef;
 
 /// This is the approximate factor to estimate the size of wal.
@@ -292,6 +292,8 @@ pub struct MitoRegion {
     /// There are no WAL entries in range [flushed_entry_id, topic_latest_entry_id] for current region,
     /// which means these WAL entries maybe able to be pruned up to `topic_latest_entry_id`.
     pub(crate) topic_latest_entry_id: AtomicU64,
+    /// Latest sampled storage usage for heartbeat reports.
+    storage_stats: Mutex<StorageStatsSnapshot>,
     /// Region stats.
     pub(crate) region_stats: RegionStats,
     /// manifest stats
@@ -300,7 +302,7 @@ pub struct MitoRegion {
 
 /// Storage usage sampled from one version, so a flush cannot move rows between samples.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct RegionStorageStats {
+struct RegionStorageStats {
     num_rows: u64,
     memtable_size: u64,
     wal_size: u64,
@@ -311,7 +313,7 @@ pub(crate) struct RegionStorageStats {
 }
 
 impl RegionStorageStats {
-    pub(crate) fn from_version(version: &VersionRef, ssts: SstStatistics) -> Self {
+    fn from_version(version: &VersionRef, ssts: SstStatistics) -> Self {
         let memtables = &version.memtables;
         let time_range = match (ssts.time_range, memtables.time_range()) {
             (Some((sst_min, sst_max)), Some((mem_min, mem_max))) => {
@@ -331,10 +333,31 @@ impl RegionStorageStats {
     }
 }
 
+#[derive(Debug, Default)]
+struct StorageStatsSnapshot {
+    // Keep the version identity without pinning obsolete SST files.
+    sst_version: Weak<SstVersion>,
+    ssts: SstStatistics,
+    usage: RegionStorageStats,
+}
+
+impl StorageStatsSnapshot {
+    fn new(version: &VersionRef, ssts: SstStatistics) -> Self {
+        Self {
+            sst_version: Arc::downgrade(&version.ssts),
+            ssts,
+            usage: RegionStorageStats::from_version(version, ssts),
+        }
+    }
+
+    fn cached_ssts(&self, version: &VersionRef) -> Option<SstStatistics> {
+        std::ptr::eq(self.sst_version.as_ptr(), Arc::as_ptr(&version.ssts)).then_some(self.ssts)
+    }
+}
+
 /// Runtime statistics of a region.
 #[derive(Debug)]
 pub(crate) struct RegionStats {
-    pub(crate) initial_usage: RegionStorageStats,
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
     /// Parquet bytes committed by flushes since this region instance was opened.
@@ -348,7 +371,6 @@ pub(crate) struct RegionStats {
 impl RegionStats {
     pub(crate) fn new() -> Self {
         Self {
-            initial_usage: RegionStorageStats::default(),
             written_bytes: Arc::new(AtomicU64::new(0)),
             ingested_parquet_bytes: AtomicU64::new(0),
             query_cpu_time: Arc::new(AtomicU64::new(0)),
@@ -1095,14 +1117,25 @@ impl MitoRegion {
     /// Returns the region statistic.
     pub(crate) fn region_statistic(&self) -> RegionStatistic {
         let version = self.version();
-        self.statistic_with_usage(&version, self.storage_usage(&version))
+        let ssts = version.ssts.statistics(self.region_id);
+        self.statistic_with_usage(&version, RegionStorageStats::from_version(&version, ssts))
     }
 
-    pub(crate) fn storage_usage(&self, version: &VersionRef) -> RegionStorageStats {
-        RegionStorageStats::from_version(version, version.ssts.statistics(self.region_id))
+    pub(crate) fn refresh_storage_stats(&self) {
+        let version = self.version();
+        let cached = self.storage_stats.lock().unwrap().cached_ssts(&version);
+        let ssts = cached.unwrap_or_else(|| version.ssts.statistics(self.region_id));
+        // Writes can change the mutable memtable without replacing the SST version.
+        let snapshot = StorageStatsSnapshot::new(&version, ssts);
+        *self.storage_stats.lock().unwrap() = snapshot;
     }
 
-    pub(crate) fn statistic_with_usage(
+    pub(crate) fn heartbeat_statistic(&self) -> RegionStatistic {
+        let usage = self.storage_stats.lock().unwrap().usage;
+        self.statistic_with_usage(&self.version(), usage)
+    }
+
+    fn statistic_with_usage(
         &self,
         version: &VersionRef,
         usage: RegionStorageStats,
@@ -3526,6 +3559,7 @@ mod tests {
             last_schedule_compaction_millis: Default::default(),
             time_provider: Arc::new(StdTimeProvider),
             topic_latest_entry_id: Default::default(),
+            storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             stats: ManifestStats::default(),
         }
@@ -4782,6 +4816,7 @@ mod tests {
             last_schedule_compaction_millis: Default::default(),
             time_provider: Arc::new(StdTimeProvider),
             topic_latest_entry_id: Default::default(),
+            storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             stats: ManifestStats::default(),
         };

@@ -66,9 +66,9 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref HEARTBEAT_SST_SNAPSHOT_TIMESTAMP: IntGauge = register_int_gauge!(
-        "greptime_datanode_heartbeat_sst_snapshot_timestamp_seconds",
-        "Unix start time in seconds of the latest published SST scan, zero until the first publication",
+    pub static ref HEARTBEAT_STORAGE_STATS_SNAPSHOT_TIMESTAMP: IntGauge = register_int_gauge!(
+        "greptime_datanode_heartbeat_storage_stats_snapshot_timestamp_seconds",
+        "Unix start time in seconds of the last completed storage statistics refresh, zero until the first refresh completes",
     )
     .unwrap();
     pub static ref LEASE_EXPIRED_REGION: IntGaugeVec = register_int_gauge_vec!(

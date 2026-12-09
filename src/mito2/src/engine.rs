@@ -108,7 +108,7 @@ mod puffin_index;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -179,9 +179,7 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{
-    MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState, RegionStorageStats,
-};
+use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
@@ -287,7 +285,6 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             scan_memory_tracker,
             region_hook,
             heartbeat_request: Arc::new(Notify::new()),
-            heartbeat_usage: RwLock::default(),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
         };
@@ -564,24 +561,10 @@ impl MitoEngine {
     }
 
     /// Refreshes SST and memtable usage for heartbeats, including both halves of physical metric regions.
-    pub fn refresh_heartbeat_usage(&self) {
-        let mut snapshot = self
-            .inner
-            .workers
-            .all_regions()
-            .map(|region| {
-                let sample = HeartbeatUsageSample {
-                    region: Arc::downgrade(&region),
-                    stats: region.storage_usage(&region.version()),
-                };
-                (region.region_id, sample)
-            })
-            .collect();
-        // Drop the previous round after releasing the lock.
-        std::mem::swap(
-            &mut *self.inner.heartbeat_usage.write().unwrap(),
-            &mut snapshot,
-        );
+    pub fn refresh_region_storage_stats(&self) {
+        for region in self.inner.workers.all_regions() {
+            region.refresh_storage_stats();
+        }
     }
 
     /// Returns primary key encoding of the region.
@@ -1027,12 +1010,6 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
         && edit.wal_recovery == WalRecoveryEdit::default()
 }
 
-struct HeartbeatUsageSample {
-    // A closed region can reopen under the same ID during a scan.
-    region: Weak<MitoRegion>,
-    stats: RegionStorageStats,
-}
-
 /// Inner struct of [MitoEngine].
 struct EngineInner {
     /// Region workers group.
@@ -1050,7 +1027,6 @@ struct EngineInner {
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
-    heartbeat_usage: RwLock<HashMap<RegionId, HeartbeatUsageSample>>,
     #[cfg(feature = "enterprise")]
     extension_range_provider_factory: Option<BoxedExtensionRangeProviderFactory>,
 }
@@ -2007,16 +1983,8 @@ impl RegionEngine for MitoEngine {
     }
 
     fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
-        let region = self.find_region(region_id)?;
-        let stats = self
-            .inner
-            .heartbeat_usage
-            .read()
-            .unwrap()
-            .get(&region_id)
-            .filter(|sample| std::ptr::eq(sample.region.as_ptr(), Arc::as_ptr(&region)))
-            .map_or(region.region_stats.initial_usage, |sample| sample.stats);
-        Some(region.statistic_with_usage(&region.version(), stats))
+        self.find_region(region_id)
+            .map(|region| region.heartbeat_statistic())
     }
 
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<(), BoxedError> {
@@ -2248,7 +2216,6 @@ impl MitoEngine {
                 scan_memory_tracker,
                 region_hook: None,
                 heartbeat_request: Arc::new(Notify::new()),
-                heartbeat_usage: RwLock::default(),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,
             }),
