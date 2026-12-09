@@ -1,0 +1,21 @@
+tests/cases/standalone/common/sketch/create_sketch.result
+  s_17057bba187655::t_d9031a1e3bba32 1-32
+tests/cases/standalone/common/sketch/create_sketch.sql
+  s_17057bba187655::t_d75f5f168db14d 1-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "80b9c6ac3f10bea75c2558865ea7d91fcc598dd9",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
