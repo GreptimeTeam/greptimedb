@@ -1,0 +1,30 @@
+src/mito2/src/compaction/compactor/remote_publication/tests.rs
+  s_5a35534c9e6de0::t_70d982e23f622f 194-254
+  s_5a35534c9e6de0::t_0c843f1aa46da1 193
+src/mito2/src/compaction/compactor/remote_publication.rs
+  s_9b843e2b1a64bd::t_d907371e30b990 253-256,258-261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "21edc6351f171c8642ac165fa1518895d8cd68d3",
+  "prompts": {},
+  "sessions": {
+    "s_5a35534c9e6de0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25478-1796-78d0-a315-327bfcd7579d",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
