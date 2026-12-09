@@ -839,6 +839,36 @@ impl CacheStrategy {
         }
     }
 
+    /// Loads SST metadata from the decoded or compact memory cache without storage I/O.
+    pub(crate) async fn load_sst_meta_from_memory(
+        &self,
+        file_id: RegionFileId,
+        page_index_policy: PageIndexPolicy,
+    ) -> Option<Arc<CachedSstMeta>> {
+        let manager = match self {
+            Self::EnableAll(manager) | Self::Compaction(manager) => manager,
+            Self::Disabled => return None,
+        };
+        match manager
+            .observe_sst_meta(
+                file_id,
+                page_index_policy,
+                &mut MetadataCacheMetrics::default(),
+            )
+            .await
+        {
+            SstMetaObservation::Decoded(decoded) => Some(decoded),
+            SstMetaObservation::Compact(compact) => {
+                let decoded = manager
+                    .decode_compact_sst_meta(file_id, &compact, &self.sst_meta_runtime())
+                    .await?;
+                manager.put_sst_meta_data(file_id, decoded.clone()).await;
+                Some(decoded)
+            }
+            SstMetaObservation::Miss => None,
+        }
+    }
+
     /// Resolves an observed metadata entry and updates this caller's cache metrics.
     pub(crate) async fn resolve_sst_meta(
         &self,
@@ -1260,13 +1290,14 @@ impl CacheManager {
     ) -> Option<Arc<CachedSstMeta>> {
         match observation {
             SstMetaObservation::Decoded(decoded) => return Some(decoded),
-            SstMetaObservation::Compact(compact) => match compact.decode(runtime).await {
-                Ok(decoded) => return Some(decoded),
-                Err(err) => {
-                    warn!(err; "Failed to decode compact SST metadata, region_id: {}, file_id: {}", file_id.region_id(), file_id.file_id());
-                    self.remove_parquet_meta_data(file_id).await;
+            SstMetaObservation::Compact(compact) => {
+                if let Some(decoded) = self
+                    .decode_compact_sst_meta(file_id, &compact, runtime)
+                    .await
+                {
+                    return Some(decoded);
                 }
-            },
+            }
             SstMetaObservation::Miss => {}
         }
 
@@ -1308,7 +1339,23 @@ impl CacheManager {
         None
     }
 
-    /// Gets cached fused SST metadata from in-memory cache.
+    async fn decode_compact_sst_meta(
+        &self,
+        file_id: RegionFileId,
+        compact: &CompactSstMeta,
+        runtime: &Runtime,
+    ) -> Option<Arc<CachedSstMeta>> {
+        match compact.decode(runtime).await {
+            Ok(decoded) => Some(decoded),
+            Err(err) => {
+                warn!(err; "Failed to decode compact SST metadata, region_id: {}, file_id: {}", file_id.region_id(), file_id.file_id());
+                self.remove_parquet_meta_data(file_id).await;
+                None
+            }
+        }
+    }
+
+    /// Gets already-decoded SST metadata from in-memory cache.
     /// This method does not perform I/O.
     pub(crate) async fn get_sst_meta_data_from_mem_cache(
         &self,

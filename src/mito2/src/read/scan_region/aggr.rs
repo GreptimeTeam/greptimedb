@@ -45,9 +45,8 @@ use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
 
-/// Maximum uncached SST footers fetched from object storage during one
-/// planning-time metadata aggregation pass. Warm footers already resident in
-/// `sst_meta_cache` do not consume this budget.
+/// Maximum SST footers missing from the decoded and compact memory caches
+/// that one metadata aggregation pass can fetch during planning.
 const MAX_COLD_FOOTER_READS: usize = 128;
 
 /// What the manifest and SST statistics prove about a hinted metadata
@@ -119,14 +118,16 @@ async fn prepare_with_cold_footer_budget(
         let file = &input.files[index];
         if let Some(sst) = input
             .cache_strategy
-            .get_sst_meta_data_from_mem_cache(file.file_id(), PageIndexPolicy::Skip)
+            .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
             .await
         {
             proven[pos] =
                 verify_candidate_sst(file, &sst, time_id, check_keys, input.append_mode).ok()?;
         } else if cold_candidates.len() < max_cold_footer_reads {
             cold_candidates.push((pos, file.clone()));
-        } else if !allow_partial {
+        } else if !allow_partial || (check_overlap && !input.can_manifest_prune_file(file)) {
+            // A non-append split requires verified bounds for every residual
+            // file that survives manifest pruning.
             return None;
         }
     }
@@ -284,7 +285,7 @@ async fn verify_residual_bounds(input: &ScanInput, remaining: &[usize]) -> Optio
         }
         let sst = input
             .cache_strategy
-            .get_sst_meta_data_from_mem_cache(file.file_id(), PageIndexPolicy::Skip)
+            .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
             .await?;
         if !bounds_match(file, &sst, time_id, true) {
             return None;
@@ -1496,15 +1497,20 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::cold(false)]
+    #[case::compact_only(true)]
     #[tokio::test]
-    async fn test_metadata_aggr_cold_footer_budget() {
+    async fn test_metadata_aggr_cold_footer_budget(#[case] compact_only: bool) {
         use api::v1::OpType;
         use datatypes::arrow::array::{TimestampMillisecondArray, UInt8Array};
         use datatypes::arrow::record_batch::RecordBatch;
         use store_api::storage::consts::OP_TYPE_COLUMN_NAME;
 
         use crate::access_layer::{Metrics, OperationType, SstWriteRequest, WriteType};
-        use crate::cache::{CacheManager, CacheStrategy};
+        use crate::cache::{
+            CacheManager, CacheStrategy, SstMetaPreparation, prepare_sst_meta_sync,
+        };
         use crate::region::options::MergeMode;
         use crate::sst::FormatType;
         use crate::sst::parquet::WriteOptions;
@@ -1524,8 +1530,12 @@ mod tests {
         let cache_strategy = CacheStrategy::EnableAll(cache.clone());
         let put = OpType::Put as u8;
         let mut files = Vec::new();
-        for (start_ts, end_ts) in [(1_000, 2_000), (10_000, 11_000), (20_000, 21_000)] {
-            let batch = new_record_batch_by_range(&["a", "b"], 0, 2);
+        for (tags, start_ts, end_ts) in [
+            (["a", "b"], 1_000, 2_000),
+            (["c", "d"], 10_000, 11_000),
+            (["a", "b"], 1_000, 2_000),
+        ] {
+            let batch = new_record_batch_by_range(&tags, 0, 2);
             let schema = batch.schema();
             let mut columns = batch.columns().to_vec();
             columns[schema.index_of("ts").unwrap()] =
@@ -1561,7 +1571,7 @@ mod tests {
             let info = &output[0];
             let footer = info.file_metadata.as_ref().unwrap();
             let (min, max) = extract_primary_key_range(footer, &metadata).unwrap();
-            files.push(FileHandle::new(
+            let file = FileHandle::new(
                 FileMeta {
                     region_id: metadata.region_id,
                     file_id: info.file_id,
@@ -1576,7 +1586,20 @@ mod tests {
                     ..Default::default()
                 },
                 new_noop_file_purger(),
-            ));
+            );
+            if compact_only {
+                let SstMetaPreparation::Prepared(prepared) = prepare_sst_meta_sync(
+                    "test.parquet",
+                    Arc::unwrap_or_clone(footer.clone()),
+                    Some(metadata.clone()),
+                    PageIndexPolicy::Skip,
+                )
+                .unwrap() else {
+                    panic!("expected a compact footer");
+                };
+                cache.put_compact_sst_meta(file.file_id(), prepared.compact);
+            }
+            files.push(file);
         }
         let hint = MetadataAggrHint::row_count()
             .with_column(ts_id, ColumnStatFlags::min().union(ColumnStatFlags::max()));
@@ -1593,6 +1616,24 @@ mod tests {
             .build();
         input.append_mode = true;
 
+        if compact_only {
+            for file in &files {
+                assert!(
+                    cache
+                        .get_parquet_meta_data_from_mem_cache(file.file_id())
+                        .await
+                        .is_none()
+                );
+            }
+            let Some(MetadataAggr::Exact(stats)) =
+                prepare_with_cold_footer_budget(&input, &request, &hint, false, 1).await
+            else {
+                panic!("compact footers should fit within the cold read budget");
+            };
+            assert_eq!(stats.exact_rows, Some(6));
+            return;
+        }
+
         // With `allow_partial = false` and budget = 1 over 3 cold files, abort
         // without issuing wasted cold footer fetches.
         assert!(
@@ -1608,6 +1649,30 @@ mod tests {
                     .is_none()
             );
         }
+
+        // Simulate an older offline replacement with stale key bounds. The third
+        // file appears disjoint in the manifest but duplicates the first file's
+        // rows. With a budget of one its footer is left unread.
+        input.append_mode = false;
+        input.files[2] = FileHandle::new(
+            FileMeta {
+                primary_key_min: files[1].meta_ref().primary_key_min.clone(),
+                primary_key_max: files[1].meta_ref().primary_key_max.clone(),
+                ..files[2].meta_ref().clone()
+            },
+            new_noop_file_purger(),
+        );
+        let classification = classify(&input, &request, true).unwrap();
+        assert_eq!(classification.exact, vec![0, 1, 2]);
+        assert!(classification.remaining.is_empty());
+        assert!(
+            prepare_with_cold_footer_budget(&input, &request, &hint, true, 1)
+                .await
+                .is_none(),
+            "an unread residual footer could hide an overlap with counted rows"
+        );
+        input.files[2] = files[2].clone();
+        input.append_mode = true;
 
         // With `allow_partial = true` and budget = 1, only the first cold file
         // is fetched into cache; the remaining two cold files stay residual.

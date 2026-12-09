@@ -46,6 +46,7 @@ use table::table::scan::{PartialStatAggrRule, RegionScanExec};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
+use crate::manifest::action::RegionManifest;
 use crate::sst::file::{FileHandle, RegionFileId};
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
 
@@ -1498,12 +1499,23 @@ async fn flush_disjoint_ssts(engine: &MitoEngine, region_id: RegionId) -> Region
             .values()
             .all(|file| file.dedup_marker_trusted)
     );
+    wait_for_sst_meta_prewarm(engine, &manifest).await;
+
+    let residual = manifest
+        .files
+        .values()
+        .min_by_key(|file| file.time_range.0)
+        .unwrap();
+    RegionFileId::new(region_id, residual.file_id)
+}
+
+async fn wait_for_sst_meta_prewarm(engine: &MitoEngine, manifest: &RegionManifest) {
     let cache = engine.cache_manager();
-    // Wait for both asynchronous flush prewarms before a query can load the
+    // Wait for asynchronous flush prewarming before a query can load the
     // same footer, or an eviction can race a late insertion.
     tokio::time::timeout(Duration::from_secs(10), async {
-        for file in manifest.files.values() {
-            let id = RegionFileId::new(region_id, file.file_id);
+        for &file_id in manifest.files.keys() {
+            let id = RegionFileId::new(manifest.metadata.region_id, file_id);
             while cache
                 .get_parquet_meta_data_from_mem_cache(id)
                 .await
@@ -1515,13 +1527,6 @@ async fn flush_disjoint_ssts(engine: &MitoEngine, region_id: RegionId) -> Region
     })
     .await
     .expect("flush metadata prewarming did not complete");
-
-    let residual = manifest
-        .files
-        .values()
-        .min_by_key(|file| file.time_range.0)
-        .unwrap();
-    RegionFileId::new(region_id, residual.file_id)
 }
 
 fn partial_time_request() -> ScanRequest {
@@ -2358,6 +2363,14 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     };
     put_and_flush_rows(&region, region_id, day_rows(1, 3)).await;
     put_and_flush_rows(&region, region_id, day_rows(2, 4)).await;
+    let manifest = region
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(manifest.files.len(), 2);
+    wait_for_sst_meta_prewarm(&region, &manifest).await;
     reads.store(0, Ordering::Relaxed);
 
     let (exact_plan, exact_vals) = sql_multi_aggregate(
