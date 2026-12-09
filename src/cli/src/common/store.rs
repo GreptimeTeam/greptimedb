@@ -186,6 +186,7 @@ impl StoreConfig {
                     Ok(meta_srv::utils::mysql::build_mysql_kv_backend(
                         store_addrs,
                         tls_config.as_ref(),
+                        &meta_srv::metasrv::MysqlPoolOptions::default(),
                         table_name,
                         max_txn_ops,
                     )

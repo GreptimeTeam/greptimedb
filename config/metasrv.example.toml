@@ -153,6 +153,27 @@ ca_cert_path = ""
 ## The connect timeout for backend client.
 #+ connect_timeout = "3s"
 
+## Connection pool options for the MySQL metadata backend.
+## Metasrv opens one pool for metadata and one for leader election, and both use these options,
+## so a metasrv holds up to twice `max_connections`.
+## Configuring this section with any other `backend` is rejected at startup.
+#+ [mysql_pool]
+## The maximum number of connections in each pool.
+#+ max_connections = 10
+## The minimum number of connections each pool keeps open.
+## It must not exceed `max_connections`.
+#+ min_connections = 0
+## The maximum time to wait for a connection from the pool.
+#+ acquire_timeout = "30s"
+## The maximum time an idle connection stays in the pool before it is closed.
+## Set to `0s` to keep idle connections until `max_lifetime` retires them.
+#+ idle_timeout = "10m"
+## The maximum lifetime of a connection. An expired connection is closed when it returns to the pool.
+## Set to `0s` to keep connections until `idle_timeout` closes them.
+#+ max_lifetime = "30m"
+## Whether to ping a connection before the pool hands it out.
+#+ test_before_acquire = true
+
 ## The gRPC server options.
 [grpc]
 ## The address to bind the gRPC server.

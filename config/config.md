@@ -515,6 +515,13 @@
 | `backend_client.keep_alive_timeout` | String | `3s` | The keep alive timeout for backend client. |
 | `backend_client.keep_alive_interval` | String | `10s` | The keep alive interval for backend client. |
 | `backend_client.connect_timeout` | String | `3s` | The connect timeout for backend client. |
+| `mysql_pool` | -- | -- | Connection pool options for the MySQL metadata backend.<br/>Metasrv opens one pool for metadata and one for leader election, and both use these options,<br/>so a metasrv holds up to twice `max_connections`.<br/>Configuring this section with any other `backend` is rejected at startup. |
+| `mysql_pool.max_connections` | Integer | `10` | The maximum number of connections in each pool. |
+| `mysql_pool.min_connections` | Integer | `0` | The minimum number of connections each pool keeps open.<br/>It must not exceed `max_connections`. |
+| `mysql_pool.acquire_timeout` | String | `30s` | The maximum time to wait for a connection from the pool. |
+| `mysql_pool.idle_timeout` | String | `10m` | The maximum time an idle connection stays in the pool before it is closed.<br/>Set to `0s` to keep idle connections until `max_lifetime` retires them. |
+| `mysql_pool.max_lifetime` | String | `30m` | The maximum lifetime of a connection. An expired connection is closed when it returns to the pool.<br/>Set to `0s` to keep connections until `idle_timeout` closes them. |
+| `mysql_pool.test_before_acquire` | Bool | `true` | Whether to ping a connection before the pool hands it out. |
 | `grpc` | -- | -- | The gRPC server options. |
 | `grpc.bind_addr` | String | `127.0.0.1:3002` | The address to bind the gRPC server. |
 | `grpc.server_addr` | String | Unset | The communication server address for the frontend and datanode to connect to metasrv.<br/>If left empty or unset, the server will automatically use the IP address of the first network interface<br/>on the host, with the same port number as the one specified in `grpc.bind_addr`. |
