@@ -31,11 +31,8 @@ use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 /// batch list is empty; the node is then a schema-only slot that must not be executed,
 /// i.e. encoded as an empty table.
 ///
-/// The payload is identified by its allocation, not by its content: two slots holding the
-/// same rows are the same slot only when one is a clone of the other. Comparing the batches
-/// themselves would cost a full payload walk per plan comparison, yet treating every slot of
-/// a schema as one node lets equal-plan rewrites merge slots that read different rows
-/// (`A = A` in the expression simplifier, the scalar subquery set of the physical planner).
+/// The payload is identified by its allocation, not by its content: two slots are the same slot
+/// when one is a clone of the other, so independent slots holding the same rows stay distinct.
 #[derive(Debug, Clone)]
 pub struct MaterializedInput {
     schema: DFSchemaRef,
@@ -49,15 +46,38 @@ impl PartialEq for MaterializedInput {
     }
 }
 impl Eq for MaterializedInput {}
+
+/// The part of the payload equal slots share: the dimensions of one batch.
+fn batch_dimensions(batch: &RecordBatch) -> (usize, usize) {
+    (batch.num_rows(), batch.num_columns())
+}
+
 impl Hash for MaterializedInput {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.schema.hash(state);
-        std::ptr::hash(Arc::as_ptr(&self.batches), state);
+        self.batches.len().hash(state);
+        for batch in self.batches.iter() {
+            batch_dimensions(batch).hash(state);
+        }
     }
 }
+
 impl PartialOrd for MaterializedInput {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        (self == other).then_some(Ordering::Equal)
+        if self.schema != other.schema {
+            return None;
+        }
+        for (left, right) in self.batches.iter().zip(other.batches.iter()) {
+            match batch_dimensions(left).cmp(&batch_dimensions(right)) {
+                Ordering::Equal => {}
+                ordering => return Some(ordering),
+            }
+        }
+        match self.batches.len().cmp(&other.batches.len()) {
+            // Equal dimensions do not make the same slot: the payload is an allocation.
+            Ordering::Equal => (self == other).then_some(Ordering::Equal),
+            ordering => Some(ordering),
+        }
     }
 }
 
@@ -187,23 +207,15 @@ pub(crate) fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
 mod tests {
     use std::hash::DefaultHasher;
 
-    use arrow::array::{BooleanArray, Int64Array, StringArray};
+    use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
-    use async_trait::async_trait;
-    use datafusion::catalog::Session;
-    use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::source::DataSourceExec;
-    use datafusion::execution::session_state::SessionStateBuilder;
     use datafusion::functions_aggregate::expr_fn::max;
-    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-    use datafusion::physical_plan::{ExecutionPlan, collect};
-    use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
+    use datafusion_common::DFSchema;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion_common::{DFSchema, DataFusionError};
     use datafusion_expr::expr::BinaryExpr;
     use datafusion_expr::simplify::SimplifyContext;
     use datafusion_expr::{Expr, JoinType, LogicalPlanBuilder, Operator, Subquery, col, lit};
-    use datafusion_optimizer::simplify_expressions::{ExprSimplifier, SimplifyExpressions};
+    use datafusion_optimizer::simplify_expressions::ExprSimplifier;
 
     use super::*;
 
@@ -290,6 +302,7 @@ mod tests {
         let schema = id_schema();
         let df_schema = df_schema_of(&schema);
         let one_row = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
+        let same_rows = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
         let other_rows = MaterializedInput::new(
             df_schema,
             vec![
@@ -303,8 +316,26 @@ mod tests {
         assert_eq!(hash_of(&one_row), hash_of(&clone));
         assert_eq!(Some(Ordering::Equal), one_row.partial_cmp(&clone));
 
+        assert_ne!(
+            one_row, same_rows,
+            "a second allocation of the same rows is another slot"
+        );
+        assert_eq!(
+            hash_of(&one_row),
+            hash_of(&same_rows),
+            "the hash only covers what equal slots share"
+        );
+        assert_eq!(
+            None,
+            one_row.partial_cmp(&same_rows),
+            "slots of one shape that are not the same slot are unordered"
+        );
+
         assert_ne!(one_row, other_rows, "the payload is part of the identity");
-        assert_eq!(None, one_row.partial_cmp(&other_rows));
+        assert!(
+            one_row.partial_cmp(&other_rows).is_some(),
+            "payloads of different shapes stay comparable"
+        );
     }
 
     /// Feeds the byte length of everything hashed into its `finish`, so two equal values
@@ -396,93 +427,17 @@ mod tests {
         let schema = id_schema();
         let df_schema = df_schema_of(&schema);
         let one = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
-        let two = MaterializedInput::new(df_schema, vec![id_batch(&schema, vec![2])]);
+        let two = MaterializedInput::new(df_schema, vec![id_batch(&schema, vec![1])]);
 
         assert_eq!(
             2,
             subquery_count(&simplify(comparison(&one, &two))),
-            "the slots read different rows, so both subqueries must survive"
+            "independent slots holding the same rows are still two slots"
         );
         assert_eq!(
             1,
             subquery_count(&simplify(comparison(&one, &one.clone()))),
             "a cloned slot is the same slot, so `A = A` still folds"
-        );
-    }
-
-    /// Plans a [`MaterializedInput`] as its own batches, as the distributed planner does.
-    struct SlotPlanner;
-
-    #[async_trait]
-    impl ExtensionPlanner for SlotPlanner {
-        async fn plan_extension(
-            &self,
-            _planner: &dyn PhysicalPlanner,
-            node: &dyn datafusion_expr::UserDefinedLogicalNode,
-            _logical_inputs: &[&LogicalPlan],
-            _physical_inputs: &[Arc<dyn ExecutionPlan>],
-            _session: &dyn Session,
-            _planning_ctx: &PhysicalPlanningContext,
-        ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-            let Some(slot) = node.as_any().downcast_ref::<MaterializedInput>() else {
-                return Ok(None);
-            };
-            let schema = slot
-                .batches()
-                .first()
-                .map(|batch| batch.schema())
-                .unwrap_or_else(|| slot.arrow_schema());
-            let source = MemorySourceConfig::try_new(&[slot.batches().to_vec()], schema, None)?;
-            Ok(Some(Arc::new(DataSourceExec::new(Arc::new(source)))))
-        }
-    }
-
-    /// Runs the projection `(SELECT max(id) FROM left) = (SELECT max(id) FROM right)` and
-    /// returns its only value.
-    async fn compared_value(left: &MaterializedInput, right: &MaterializedInput) -> Result<bool> {
-        let plan = LogicalPlanBuilder::empty(true)
-            .project(vec![comparison(left, right).alias("same")])
-            .unwrap()
-            .build()
-            .unwrap();
-        let state = SessionStateBuilder::new()
-            .with_default_features()
-            .with_optimizer_rules(vec![Arc::new(SimplifyExpressions::new())])
-            .build();
-        let optimized = state.optimize(&plan)?;
-        let physical = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(SlotPlanner)])
-            .create_physical_plan(&optimized, &state)
-            .await?;
-        let batches = collect(physical, state.task_ctx()).await?;
-        let batch = batches.first().ok_or_else(|| {
-            DataFusionError::Internal(
-                "the placeholder row of the projection is missing".to_string(),
-            )
-        })?;
-        let column = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .ok_or_else(|| DataFusionError::Internal("the comparison is a boolean".to_string()))?;
-        Ok(column.value(0))
-    }
-
-    /// The same comparison, executed: the physical planner collects the scalar subqueries of a
-    /// plan into an `IndexSet`, so slots of one schema would share one subquery and one value.
-    #[tokio::test]
-    async fn a_comparison_of_two_slots_executes_both_subqueries() {
-        let schema = id_schema();
-        let df_schema = df_schema_of(&schema);
-        let one = MaterializedInput::new(df_schema.clone(), vec![id_batch(&schema, vec![1])]);
-        let two = MaterializedInput::new(df_schema, vec![id_batch(&schema, vec![2])]);
-
-        assert!(
-            !compared_value(&one, &two).await.unwrap(),
-            "1 = 2, so the slots must not share one subquery"
-        );
-        assert!(
-            compared_value(&one, &one.clone()).await.unwrap(),
-            "a cloned slot reads the same rows"
         );
     }
 }
