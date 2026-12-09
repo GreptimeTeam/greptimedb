@@ -22,7 +22,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datatypes::value::{Value, ValueRef};
+use datatypes::value::Value;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
@@ -326,13 +326,11 @@ impl ColumnarReader {
                     tags.sort_unstable_by_key(|(name, _, _)| *name);
                     for (row, (tsid, count)) in tsids.into_iter().zip(counts).enumerate() {
                         encoded.clear();
-                        codec.encode_internal(block.table_id, tsid, &mut encoded)
-                            .map_err(|error| invalid(error.to_string()))?;
                         let labels = tags.iter().filter_map(|(_, id, dict)| {
                             let value = dict.values[dict.codes[row] as usize].as_deref()?;
-                            Some((*id, ValueRef::String(value)))
+                            Some((*id, value.as_bytes()))
                         });
-                        codec.encode_to_vec(labels, &mut encoded)
+                        codec.encode_raw(block.table_id, tsid, labels, &mut encoded)
                             .map_err(|error| invalid(error.to_string()))?;
                         yield (ExactSeriesKey::from_sparse_key(&encoded, &mut offsets)?, count);
                     }

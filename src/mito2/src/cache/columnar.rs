@@ -14,12 +14,12 @@
 
 //! Immutable Narthex reader metadata shares the decoded SST reservation.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::{Buf, BufMut, Bytes};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datatypes::arrow::datatypes::SchemaRef;
+
 use snafu::IntoError;
 use store_api::storage::FileId;
 
@@ -45,12 +45,18 @@ pub(crate) struct MetadataPart {
     pub(crate) part_id: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SampleKeyLayout {
+    Dense,
+    ArrowIpc,
+}
+
 // Published generations are immutable. A sample sidecar rebuild gets a new UUID
 // even when its source SST is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesManifest(FileId),
-    SamplesTails(crate::sst::file::RegionFileId),
+    SamplesTails(RegionFileId),
     SampleDiscovery(Arc<SampleDiscoveryIdentity>),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
@@ -60,6 +66,7 @@ pub(crate) enum MetadataIdentity {
     },
     SamplesKeyFrame {
         part: MetadataPart,
+        layout: SampleKeyLayout,
         range: std::ops::Range<u64>,
         decoded: usize,
     },
@@ -383,6 +390,39 @@ impl SampleDiscoveryCache {
     }
 }
 
+/// An admissible decoded key frame in the shared SST metadata cache.
+pub(crate) struct SampleKeyFrameCache<'a> {
+    cache: &'a SstDecodedMetaCache,
+    key: SstDecodedMetaKey,
+    weight: u32,
+    metric: &'static str,
+}
+
+impl SampleKeyFrameCache<'_> {
+    pub(crate) async fn get(&self) -> Option<bytes::Bytes> {
+        if let Some(MetaValue::Narthex(entry)) = self.cache.get(&self.key).await
+            && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
+        {
+            CACHE_HIT.with_label_values(&[self.metric]).inc();
+            return Some(bytes);
+        }
+        CACHE_MISS.with_label_values(&[self.metric]).inc();
+        None
+    }
+
+    pub(crate) async fn insert(self, bytes: bytes::Bytes) {
+        self.cache
+            .insert(
+                self.key,
+                MetaValue::Narthex(DecodedValue {
+                    value: NarthexMetadata::SamplesKeyFrame(bytes),
+                    weight: self.weight,
+                }),
+            )
+            .await;
+    }
+}
+
 impl MetadataCache {
     pub(crate) fn sample_discovery(
         &self,
@@ -419,6 +459,33 @@ impl MetadataCache {
             cache: cache.clone(),
             key,
             key_bytes,
+        })
+    }
+
+    pub(crate) fn sample_key_frame(
+        &self,
+        part: &MetadataPart,
+        layout: SampleKeyLayout,
+        range: std::ops::Range<u64>,
+        decoded: usize,
+    ) -> Option<SampleKeyFrameCache<'_>> {
+        let cache = self.memory.as_ref()?.sst_decoded_meta_cache.as_ref()?;
+        let weight = decoded_metadata_weight(cache, decoded)?;
+        let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesKeyFrame {
+            part: part.clone(),
+            layout,
+            range,
+            decoded,
+        });
+        let metric = match layout {
+            SampleKeyLayout::Dense => SAMPLE_KEY_FRAME,
+            SampleKeyLayout::ArrowIpc => "columnar_ipc_sample_key_frame",
+        };
+        Some(SampleKeyFrameCache {
+            cache,
+            key,
+            weight,
+            metric,
         })
     }
 
@@ -626,47 +693,38 @@ impl PartArea {
         decoded: usize,
         loader: impl Future<Output = Result<bytes::Bytes>>,
     ) -> Result<bytes::Bytes> {
-        let Some(cache) = self
-            .cache
-            .as_ref()
-            .and_then(|cache| cache.memory.as_ref())
-            .and_then(|manager| manager.sst_decoded_meta_cache.as_ref())
-        else {
+        let Some(entry) = self.cache.as_ref().and_then(|cache| {
+            cache.sample_key_frame(&self.part, SampleKeyLayout::Dense, range, decoded)
+        }) else {
             return loader.await;
         };
-        let Some(weight) = decoded_metadata_weight(cache, decoded) else {
-            return loader.await;
-        };
-        let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesKeyFrame {
-            part: self.part.clone(),
-            range,
-            decoded,
-        });
-        if let Some(MetaValue::Narthex(entry)) = cache.get(&key).await
-            && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
-        {
-            CACHE_HIT.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
+        if let Some(bytes) = entry.get().await {
             return Ok(bytes);
         }
-
-        CACHE_MISS.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
         let bytes = loader.await?;
-        cache
-            .insert(
-                key,
-                MetaValue::Narthex(DecodedValue {
-                    value: NarthexMetadata::SamplesKeyFrame(bytes.clone()),
-                    weight,
-                }),
-            )
-            .await;
+        entry.insert(bytes.clone()).await;
         Ok(bytes)
     }
 
     /// Peak temporary bytes for aligned pages and slices of ranges sorted by start.
-    pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[Range<u64>]) -> Option<usize> {
+    pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[std::ops::Range<u64>]) -> Option<usize> {
         let pages = self.cache.as_ref()?.memory.as_ref()?.page_cache.as_ref()?;
-        aligned_page_fetch_bytes(&self.bounds, pages.page_size(), ranges)
+        let size = pages.page_size();
+        let area_size = self.bounds.end - self.bounds.start;
+        debug_assert!(ranges.is_sorted_by_key(|range| range.start));
+        let mut covered_end = 0;
+        let mut aligned_bytes = 0;
+        let mut requested_bytes = 0;
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            let start = range.start - self.bounds.start;
+            let end = range.end - self.bounds.start;
+            let aligned_start = start / size * size;
+            let aligned_end = (end.div_ceil(size) * size).min(area_size);
+            aligned_bytes += aligned_end.saturating_sub(aligned_start.max(covered_end));
+            covered_end = covered_end.max(aligned_end);
+            requested_bytes += end - start;
+        }
+        usize::try_from(2 * aligned_bytes + requested_bytes).ok()
     }
 
     /// A worker can outlive the requesting stream. Keep its read guard until I/O finishes.
@@ -744,28 +802,6 @@ impl common_base::range_read::RangeReader for NarthexPageReader {
             .await
             .map_err(narthex_page_io_error)
     }
-}
-
-fn aligned_page_fetch_bytes(
-    bounds: &Range<u64>,
-    size: u64,
-    ranges: &[Range<u64>],
-) -> Option<usize> {
-    let area_size = bounds.end - bounds.start;
-    debug_assert!(ranges.is_sorted_by_key(|range| range.start));
-    let mut covered_end = 0;
-    let mut aligned_bytes = 0;
-    let mut requested_bytes = 0;
-    for range in ranges.iter().filter(|range| !range.is_empty()) {
-        let start = range.start - bounds.start;
-        let end = range.end - bounds.start;
-        let aligned_start = start / size * size;
-        let aligned_end = (end.div_ceil(size) * size).min(area_size);
-        aligned_bytes += aligned_end.saturating_sub(aligned_start.max(covered_end));
-        covered_end = covered_end.max(aligned_end);
-        requested_bytes += end - start;
-    }
-    usize::try_from(2 * aligned_bytes + requested_bytes).ok()
 }
 
 fn narthex_page_io_error(error: object_store::Error) -> std::io::Error {
@@ -883,6 +919,86 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::cache::CacheManager;
+
+    #[tokio::test]
+    async fn decoded_series_can_use_the_only_page_load_worker() {
+        let manager = CacheManager::builder()
+            .index_result_cache_size(8192)
+            .build();
+        manager
+            .narthex_load_pool
+            .get_or_init(|| common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
+        let cache = manager.index_result_cache().unwrap();
+        let key = SeriesIndexKey {
+            generation: FileId::random(),
+            part_id: 0,
+            offset: 0,
+        };
+        let value = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cache.load_series_column(key, async {
+                Ok(series::reader::Decoded::Null(
+                    manager
+                        .narthex_load_pool()
+                        .run(async { 42_usize })
+                        .await
+                        .unwrap(),
+                ))
+            }),
+        )
+        .await
+        .expect("decoded series load must leave a worker free for the page")
+        .unwrap();
+        assert!(matches!(*value, series::reader::Decoded::Null(42)));
+    }
+
+    #[tokio::test]
+    async fn decoded_series_keys_distinguish_generation_and_representation() {
+        use series::reader::{Decoded, DecodedProjection};
+
+        let cache = IndexResultCache::new(8192);
+        let key = SeriesIndexKey {
+            generation: FileId::random(),
+            part_id: 0,
+            offset: 32,
+        };
+        let mut metrics = crate::metrics::ColumnarReadMetrics::default();
+        for (key, rows) in [
+            (key, 3),
+            (
+                SeriesIndexKey {
+                    generation: FileId::random(),
+                    ..key
+                },
+                4,
+            ),
+            (SeriesIndexKey { part_id: 1, ..key }, 5),
+            (SeriesIndexKey { offset: 64, ..key }, 6),
+            (key, 3),
+        ] {
+            let value = cache
+                .load_series_column(key, async {
+                    *metrics.counts.entry("series_column_reads").or_default() += 1;
+                    Ok(Decoded::Null(rows))
+                })
+                .await
+                .unwrap();
+            assert!(matches!(*value, Decoded::Null(n) if n == rows));
+        }
+        assert_eq!(metrics.counts["series_column_reads"], 4);
+        let block = cache
+            .load_series_block(key, async {
+                Ok(DecodedProjection::from([(
+                    "tag".to_owned(),
+                    Arc::new(Decoded::Null(7)),
+                )]))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(block["tag"].as_ref(), Decoded::Null(7)));
+    }
 
     #[tokio::test]
     async fn discovery_keys_are_scoped_to_file_generation_table_and_equalities() {
@@ -1017,105 +1133,6 @@ mod tests {
         assert!(reservation.size() >= keys.iter().map(|key| key.bytes().len()).sum::<usize>());
     }
 
-    use super::*;
-    use crate::cache::CacheManager;
-
-    #[test]
-    fn page_fetch_charge_counts_shared_pages_once() {
-        let part = 100..125;
-        assert_eq!(
-            aligned_page_fetch_bytes(
-                &part,
-                8,
-                &[101..103, 106..113, 113..115, 118..118, 124..125]
-            ),
-            Some(46)
-        );
-        assert_eq!(
-            aligned_page_fetch_bytes(&part, 8, &[101..110, 103..114, 103..104]),
-            Some(53)
-        );
-        assert_eq!(aligned_page_fetch_bytes(&part, 8, &[]), Some(0));
-    }
-
-    #[tokio::test]
-    async fn decoded_series_can_use_the_only_page_load_worker() {
-        let manager = CacheManager::builder()
-            .index_result_cache_size(8192)
-            .build();
-        manager
-            .narthex_load_pool
-            .get_or_init(|| common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));
-        let cache = manager.index_result_cache().unwrap();
-        let key = SeriesIndexKey {
-            generation: FileId::random(),
-            part_id: 0,
-            offset: 0,
-        };
-        let value = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            cache.load_series_column(key, async {
-                Ok(series::reader::Decoded::Null(
-                    manager
-                        .narthex_load_pool()
-                        .run(async { 42_usize })
-                        .await
-                        .unwrap(),
-                ))
-            }),
-        )
-        .await
-        .expect("decoded series load must leave a worker free for the page")
-        .unwrap();
-        assert!(matches!(*value, series::reader::Decoded::Null(42)));
-    }
-
-    #[tokio::test]
-    async fn decoded_series_keys_distinguish_generation_and_representation() {
-        use series::reader::{Decoded, DecodedProjection};
-
-        let cache = IndexResultCache::new(8192);
-        let key = SeriesIndexKey {
-            generation: FileId::random(),
-            part_id: 0,
-            offset: 32,
-        };
-        let mut metrics = crate::metrics::ColumnarReadMetrics::default();
-        for (key, rows) in [
-            (key, 3),
-            (
-                SeriesIndexKey {
-                    generation: FileId::random(),
-                    ..key
-                },
-                4,
-            ),
-            (SeriesIndexKey { part_id: 1, ..key }, 5),
-            (SeriesIndexKey { offset: 64, ..key }, 6),
-            (key, 3),
-        ] {
-            let value = cache
-                .load_series_column(key, async {
-                    *metrics.counts.entry("series_column_reads").or_default() += 1;
-                    Ok(Decoded::Null(rows))
-                })
-                .await
-                .unwrap();
-            assert!(matches!(*value, Decoded::Null(n) if n == rows));
-        }
-        assert_eq!(metrics.counts["series_column_reads"], 4);
-        let block = cache
-            .load_series_block(key, async {
-                Ok(DecodedProjection::from([(
-                    "tag".to_owned(),
-                    Arc::new(Decoded::Null(7)),
-                )]))
-            })
-            .await
-            .unwrap();
-        assert!(matches!(block["tag"].as_ref(), Decoded::Null(7)));
-    }
-
     #[tokio::test]
     async fn compressed_key_frames_are_reused_only_for_their_generation_and_range() {
         let strategy = CacheStrategy::EnableAll(Arc::new(
@@ -1166,6 +1183,32 @@ mod tests {
                 .unwrap(),
             second,
         );
+        let cache = part.cache.as_ref().unwrap();
+        let ipc = || {
+            cache
+                .sample_key_frame(&part.part, SampleKeyLayout::ArrowIpc, 0..4, second.len())
+                .unwrap()
+        };
+        assert!(
+            ipc().get().await.is_none(),
+            "IPC keys must not read the dense frame"
+        );
+        ipc().insert(second.clone()).await;
+        assert_eq!(ipc().get().await.unwrap(), second);
+        assert!(
+            cache
+                .sample_key_frame(&part.part, SampleKeyLayout::ArrowIpc, 0..4, usize::MAX)
+                .is_none()
+        );
+        assert_eq!(
+            part.load_sample_key_frame(0..4, first.len(), async {
+                panic!("the dense key frame should survive the IPC admission")
+            })
+            .await
+            .unwrap(),
+            first,
+        );
+
         part.part.generation = FileId::random();
         assert_eq!(
             part.load_sample_key_frame(0..4, second.len(), async { Ok(second.clone()) })

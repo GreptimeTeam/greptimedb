@@ -18,7 +18,7 @@ mod narthex;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,7 +38,7 @@ use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32T
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
-use datatypes::value::{Value, ValueRef};
+use datatypes::value::Value;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
@@ -259,6 +259,46 @@ struct Candidate {
     metric: Option<SeriesLabels>,
 }
 
+/// Resolves the exact identity in an ordered stream. All blocks for a series share a key, and
+/// the following series often occupies the next prepared slot. A gap disables the shortcuts
+/// until a lookup finds the same or next slot again.
+struct OutputCandidateCursor {
+    ordinal: usize,
+    adjacent: bool,
+}
+
+impl OutputCandidateCursor {
+    fn new(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            adjacent: true,
+        }
+    }
+
+    fn find<'a>(&mut self, candidates: &'a [Candidate], key: &[u8]) -> Option<&'a Candidate> {
+        let next = self.ordinal + 1;
+        if self.adjacent {
+            if let Some(candidate) = candidates.get(self.ordinal)
+                && candidate.key.bytes() == key
+            {
+                return Some(candidate);
+            }
+            if let Some(candidate) = candidates.get(next)
+                && candidate.key.bytes() == key
+            {
+                self.ordinal = next;
+                return Some(candidate);
+            }
+        }
+        let ordinal = candidates
+            .binary_search_by(|candidate| candidate.key.bytes().cmp(key))
+            .ok()?;
+        self.adjacent = ordinal == self.ordinal || ordinal == next;
+        self.ordinal = ordinal;
+        Some(&candidates[ordinal])
+    }
+}
+
 pub(crate) struct ColumnarPreparedSource {
     context: Arc<StreamContext>,
     labels: RawLabelSource,
@@ -465,8 +505,13 @@ impl ColumnarPreparedSource {
                 };
                 prefetched = Some((prepared, task));
             }
+            let discovery_stage = if window.is_some() {
+                "columnar_prepare_index_discovery_wall"
+            } else {
+                "columnar_prepare_unindexed_discovery_wall"
+            };
             loop {
-                let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
+                let started = Instant::now();
                 let batch = if let Some((task, _abort)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
@@ -478,7 +523,9 @@ impl ColumnarPreparedSource {
                         .try_next()
                         .await
                 };
-                drop(timer);
+                let elapsed = started.elapsed();
+                preparation_metrics.add_elapsed("columnar_prepare_discovery_wall", elapsed);
+                preparation_metrics.add_elapsed(discovery_stage, elapsed);
                 let batch = match (batch, window) {
                     (Ok(batch), _) => batch,
                     (Err(error), Some(window)) => {
@@ -546,39 +593,28 @@ impl ColumnarPreparedSource {
                 let codec = SparsePrimaryKeyCodec::schemaless();
                 let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let mut identity = Vec::new();
-                let mut previous: Option<Vec<u8>> = None;
                 let mut fresh = Vec::<(ExactSeriesKey, usize)>::new();
                 let mut encoded_key_bytes = 0_u64;
                 for row in 0..batch.num_rows() {
                     identity.clear();
+                    let labels = tag_arrays
+                        .iter()
+                        .filter(|(_, strings)| strings.is_valid(row))
+                        .map(|(id, strings)| (*id, strings.value(row).as_bytes()));
                     codec
-                        .encode_internal(table.value(row), tsid.value(row), &mut identity)
-                        .map_err(|e| invalid(e.to_string()))?;
-                    codec
-                        .encode_to_vec(
-                            tag_arrays.iter().map(|(id, strings)| {
-                                (
-                                    *id,
-                                    if strings.is_null(row) {
-                                        ValueRef::Null
-                                    } else {
-                                        ValueRef::String(strings.value(row))
-                                    },
-                                )
-                            }),
-                            &mut identity,
-                        )
+                        .encode_raw(table.value(row), tsid.value(row), labels, &mut identity)
                         .map_err(|e| invalid(e.to_string()))?;
                     encoded_key_bytes += identity.len() as u64;
                     // Adjacent duplicates are the common case and never allocate a key.
-                    if previous.as_deref() == Some(identity.as_slice())
+                    if fresh
+                        .last()
+                        .is_some_and(|(previous, _)| previous.bytes() == identity.as_slice())
                         || candidates.contains_key(identity.as_slice())
                     {
                         duplicate_rows += 1;
                         continue;
                     }
                     let key = ExactSeriesKey::from_sparse_key(&identity, &mut offsets)?;
-                    previous = Some(identity.clone());
                     fresh.push((key, row));
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
@@ -923,6 +959,7 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
+                    let allow_float_put = time_range_applied && direct_columns.is_some();
                     let request = SamplesReadRequest {
                         projection,
                         page_batches,
@@ -932,17 +969,13 @@ impl ColumnarPreparedSource {
                         end,
                         ..Default::default()
                     };
-                    let allow_float_put = time_range_applied && direct_columns.is_some();
                     let mut batches = reader.read_for_merge(request, allow_float_put)?;
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
                             MergeSamples::Key(_) => Err(invalid("unexpected discovery key"))?,
                             MergeSamples::FloatPut { key, block } => {
-                                let ordinal = candidates[range.clone()]
-                                    .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
-                                    .map_err(|_| invalid("sample contains an unselected series"))?
-                                    + range.start;
+                                // The reader resolved this exact key against the scan selection.
                                 let sequence_bytes = match &block.sequence {
                                     format::PutSequence::Constant(_) => 0,
                                     format::PutSequence::PerRow(values) => values.inner().capacity(),
@@ -951,7 +984,7 @@ impl ColumnarPreparedSource {
                                     .saturating_add(block.values.inner().capacity())
                                     .saturating_add(sequence_bytes);
                                 reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                yield RawInput::FloatPut { key: candidates[ordinal].key.buffer(), block };
+                                yield RawInput::FloatPut { key: key.buffer(), block };
                                 reservation.shrink(bytes);
                                 continue;
                             }
@@ -1062,6 +1095,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         range: Range<usize>,
     ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
         let direct = self.direct_raw_output();
+        let mut candidate_cursor = OutputCandidateCursor::new(range.start);
         let mut output = self.read_output(range, direct).map_err(BoxedError::new)?;
         let stream = if direct {
             let chunks = output.map(|item| match item.map_err(BoxedError::new)? {
@@ -1105,12 +1139,12 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         Ok(raw::with_series_labels(stream, move |key| {
             // The resolver can outlive the exhausted sample stream.
             let _reservation = &reservation;
-            let ordinal = candidates
-                .binary_search_by(|candidate| candidate.key.bytes().cmp(key))
-                .map_err(|_| BoxedError::new(invalid("unknown merged series identity")))?;
+            let candidate = candidate_cursor
+                .find(&candidates, key)
+                .ok_or_else(|| BoxedError::new(invalid("unknown merged series identity")))?;
             Ok((
-                candidates[ordinal].key.buffer(),
-                candidates[ordinal]
+                candidate.key.buffer(),
+                candidate
                     .metric
                     .clone()
                     .ok_or_else(|| BoxedError::new(invalid("identity merge is missing labels")))?,

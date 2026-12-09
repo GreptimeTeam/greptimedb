@@ -238,6 +238,7 @@ impl SampleTimestamps {
 
     /// The raw reader clips out empty blocks before it slices a timestamp run.
     pub(crate) fn slice(self, selected: Range<usize>) -> Self {
+        debug_assert!(!selected.is_empty());
         match self {
             Self::Explicit(time) => Self::Explicit(time.slice(selected.start, selected.len())),
             Self::Regular(time) => Self::Regular(RegularTimestamps {
@@ -310,6 +311,14 @@ pub(crate) enum MergeSamples {
 }
 
 pub(crate) trait SamplesFormatReader: Send + Sync {
+    fn supports_page_batches(&self) -> bool {
+        false
+    }
+
+    fn schema(&self) -> SchemaRef;
+    fn read(&self, request: SamplesReadRequest)
+    -> Result<BoxStream<'static, Result<SamplesBatch>>>;
+
     /// Resolves a metadata cache entry when this reader pins an immutable sample file.
     fn sample_discovery_cache(
         &self,
@@ -318,14 +327,6 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     ) -> Option<SampleDiscoveryCache> {
         None
     }
-
-    fn supports_page_batches(&self) -> bool {
-        false
-    }
-
-    fn schema(&self) -> SchemaRef;
-    fn read(&self, request: SamplesReadRequest)
-    -> Result<BoxStream<'static, Result<SamplesBatch>>>;
 
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
@@ -346,6 +347,7 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     }
 
     /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
+    /// When the request selects exact keys, a typed Put block carries a key from that selection.
     fn read_for_merge(
         &self,
         request: SamplesReadRequest,

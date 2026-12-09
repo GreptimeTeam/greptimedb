@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -45,6 +45,28 @@ use crate::read::series_scan::SeriesScan;
 use crate::region::MitoRegionRef;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 use crate::test_util::{TestEnv, flush_region};
+
+#[test]
+fn prepared_output_cursor_checks_exact_keys_through_gaps() {
+    let metadata = Arc::new(sst_region_metadata_with_encoding(
+        PrimaryKeyEncoding::Sparse,
+    ));
+    let keys = ["api", "cache", "db", "gc", "queue", "worker"]
+        .map(|label| new_sparse_primary_key(&[label], &metadata, 10, 7));
+    let mut offsets = Default::default();
+    let candidates = [0, 1, 2, 4, 5].map(|index| Candidate {
+        key: ExactSeriesKey::from_sparse_key(&keys[index], &mut offsets).unwrap(),
+        tags: HashMap::new(),
+        metric: None,
+    });
+    assert!(candidates.windows(2).all(|pair| pair[0].key < pair[1].key));
+    let mut cursor = OutputCandidateCursor::new(1);
+    for index in [1, 1, 2, 5, 3, 0, 4, 4] {
+        let expected = (index != 3).then_some(keys[index].as_slice());
+        let found = cursor.find(&candidates, &keys[index]);
+        assert_eq!(found.map(|candidate| candidate.key.bytes()), expected);
+    }
+}
 
 #[test]
 fn narthex_partition_filter_ignores_empty_and_matching_rules() {
