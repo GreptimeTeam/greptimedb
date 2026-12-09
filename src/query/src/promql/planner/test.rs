@@ -13849,7 +13849,6 @@ async fn native_histogram_value_sort_is_empty_but_label_sort_preserves_samples()
 }
 
 #[tokio::test]
-#[tokio::test]
 async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
     // A table storing float and native histogram samples in alternative columns gives
     // every date function a float column to read. The native histogram column must be
