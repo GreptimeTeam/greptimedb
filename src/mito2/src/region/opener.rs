@@ -1140,17 +1140,9 @@ pub(crate) async fn replay_entry(
 }
 
 /// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
-/// region column it is read as, then checks that its list and struct values decode.
-///
-/// Releases before gRPC column types were converted with `TryFrom` truncated a decimal precision
-/// or scale (`as u8`, `as i8`) when they compared a put with the region schema, and didn't compare
-/// sparse puts at all. So their WAL entries can carry column types that `WriteRequest::new` now
-/// refuses, or that `ConcreteDataType::try_from` can't even convert without panicking (a native
-/// JSON type of a decimal). The replay never converts those types: the memtable stores the rows
-/// with the region column types anyway, and a dense put was only accepted when its type matched
-/// the region type, so taking the region type keeps the values those releases replayed. Columns
-/// that `KeyValues` doesn't decode are left as they are. A value that can't be decoded with the
-/// region type fails the replay with an error, since `KeyValues` expects decodable values.
+/// region column it is read as; the WAL column type is never converted. Columns that `KeyValues`
+/// doesn't decode are left as they are. A list or struct value that can't be decoded with the
+/// region type fails the replay with an error.
 fn normalize_replayed_rows(
     region_id: RegionId,
     metadata: &RegionMetadata,
