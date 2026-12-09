@@ -510,6 +510,47 @@ impl DatafusionQueryEngine {
             }
         }
 
+        /// The two bare columns of a top-level `left <op> right` conjunct, or `None` when the
+        /// conjunct is anything else.
+        fn bare_column_pair(
+            conjunct: &datafusion_expr::Expr,
+            op: datafusion_expr::Operator,
+        ) -> Option<(&datafusion_common::Column, &datafusion_common::Column)> {
+            let datafusion_expr::Expr::BinaryExpr(binary) = conjunct else {
+                return None;
+            };
+            if binary.op != op {
+                return None;
+            }
+            match (binary.left.as_ref(), binary.right.as_ref()) {
+                (datafusion_expr::Expr::Column(left), datafusion_expr::Expr::Column(right)) => {
+                    Some((left, right))
+                }
+                _ => None,
+            }
+        }
+
+        /// Whether both sides of a join key are bare columns.
+        fn is_bare_column_key(key: &(datafusion_expr::Expr, datafusion_expr::Expr)) -> bool {
+            matches!(
+                key,
+                (
+                    datafusion_expr::Expr::Column(_),
+                    datafusion_expr::Expr::Column(_)
+                )
+            )
+        }
+
+        /// Whether `expr` holds a top-level `col = col` or `col IS NOT DISTINCT FROM col`.
+        fn has_top_level_bare_pair(
+            expr: &datafusion_expr::Expr,
+            op: datafusion_expr::Operator,
+        ) -> bool {
+            datafusion_expr::utils::split_conjunction(expr)
+                .into_iter()
+                .any(|conjunct| bare_column_pair(conjunct, op).is_some())
+        }
+
         /// Whether `expr` holds a top-level equality of two bare columns of one side of a join.
         ///
         /// The analyzer's `ExtractEquijoinPredicate` moves the cross-side equalities into
@@ -526,29 +567,49 @@ impl DatafusionQueryEngine {
             datafusion_expr::utils::split_conjunction(expr)
                 .into_iter()
                 .any(|conjunct| {
-                    let datafusion_expr::Expr::BinaryExpr(binary) = conjunct else {
-                        return false;
-                    };
-                    if !matches!(
-                        binary.op,
-                        datafusion_expr::Operator::Eq
-                            | datafusion_expr::Operator::IsNotDistinctFrom
-                    ) {
-                        return false;
-                    }
-                    let (
-                        datafusion_expr::Expr::Column(left_column),
-                        datafusion_expr::Expr::Column(right_column),
-                    ) = (binary.left.as_ref(), binary.right.as_ref())
-                    else {
-                        return false;
-                    };
-                    let holds_both = |schema: &datafusion_common::DFSchema| {
-                        schema.qualified_field_from_column(left_column).is_ok()
-                            && schema.qualified_field_from_column(right_column).is_ok()
-                    };
-                    holds_both(left) || holds_both(right)
+                    [
+                        datafusion_expr::Operator::Eq,
+                        datafusion_expr::Operator::IsNotDistinctFrom,
+                    ]
+                    .into_iter()
+                    .filter_map(|op| bare_column_pair(conjunct, op))
+                    .any(|(left_column, right_column)| {
+                        let holds_both = |schema: &datafusion_common::DFSchema| {
+                            schema.qualified_field_from_column(left_column).is_ok()
+                                && schema.qualified_field_from_column(right_column).is_ok()
+                        };
+                        holds_both(left) || holds_both(right)
+                    })
                 })
+        }
+
+        /// Whether the Substrait payload of the regions would carry the join condition with the
+        /// other null semantics.
+        ///
+        /// The pinned producer combines the join keys and the `filter` into one condition, the
+        /// keys with the operator of the join's `null_equality`. The consumer of the regions
+        /// promotes the bare column pairs of that condition back to the join keys and derives the
+        /// `null_equality` from the kinds it promoted. A join whose `on` holds no bare column
+        /// pair (every key is an expression such as `p.k + 1`) therefore takes the flag of the
+        /// pair promoted from `filter`: a null-safe pair turns `NullEqualsNothing` into
+        /// `NullEqualsNull`, and a plain equality the other way, while the expression key, now a
+        /// filter, is extracted again with the promoted flag. The regions would then match, or
+        /// drop, the rows whose key holds a NULL, which the frontend join does not.
+        fn flips_null_equality(join: &Join) -> bool {
+            if join.on.iter().any(is_bare_column_key) {
+                return false;
+            }
+            let Some(filter) = join.filter.as_ref() else {
+                return false;
+            };
+            match join.null_equality {
+                datafusion_common::NullEquality::NullEqualsNothing => {
+                    has_top_level_bare_pair(filter, datafusion_expr::Operator::IsNotDistinctFrom)
+                }
+                datafusion_common::NullEquality::NullEqualsNull => {
+                    has_top_level_bare_pair(filter, datafusion_expr::Operator::Eq)
+                }
+            }
         }
 
         if !ctx
@@ -596,6 +657,12 @@ impl DatafusionQueryEngine {
                     original_join.right.schema(),
                 )
             }) {
+                continue;
+            }
+            // The payload of the regions promotes the bare column pairs of `filter` to the join
+            // keys and reads the null semantics off the kinds it promoted, which flips the flag
+            // of a join without a bare key of its own.
+            if flips_null_equality(&original_join) {
                 continue;
             }
             // The materialized payload is encoded from the remote plan, and Substrait/Arrow IPC
@@ -5405,6 +5472,142 @@ mod tests {
                     find_broadcast_join(&materialized).is_none(),
                     "{name}: a join filter the regions misread must keep the frontend join, \
                      got:\n{}",
+                    materialized.display_indent()
+                );
+                assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
+            }
+        }
+    }
+
+    /// The Substrait payload of the regions flips the null semantics of a join without a bare
+    /// column key of its own: the consumer promotes the bare column pair of `filter` to the join
+    /// key and reads the `null_equality` off the kinds it promoted, so the regions would match, or
+    /// drop, the rows whose key holds a NULL. Such a join keeps the frontend join, whatever its
+    /// join type; a join with a bare key is promoted with the flag of its own kind and keeps its
+    /// broadcast.
+    #[tokio::test]
+    async fn test_materialize_broadcast_rejects_a_flipped_null_equality() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        // `probe <join_type> build ON p.number + 1 = b.number AND p.host <filter_op> b.host`, the
+        // shape the planner leaves with `filter_null_join_keys = false`, where the key of `on` is
+        // an expression and the null-safe pair stays in `filter`. With `bare_key` the key is the
+        // bare `p.number` instead.
+        let plan_of = |join_type: JoinType,
+                       null_equality: NullEquality,
+                       filter_op: datafusion_expr::Operator,
+                       bare_key: bool| {
+            // An outer join keeps the rows of the probe side, so the swapped `RIGHT` form puts
+            // the probe table on the right of the join.
+            let (left, left_table, right, right_table) = match join_type {
+                JoinType::Right => ("build", BUILD_TABLE_ID, "probe", PROBE_TABLE_ID),
+                _ => ("probe", PROBE_TABLE_ID, "build", BUILD_TABLE_ID),
+            };
+            let boundary = |alias: &str, table_id: TableId| {
+                MergeScanLogicalPlan::new(dist_join_test_scan(alias, table_id, alias), false)
+                    .into_logical_plan()
+            };
+            let left_key = if bare_key {
+                col(format!("{left}.number"))
+            } else {
+                col(format!("{left}.number")) + lit(1u32)
+            };
+            let filter = datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+                Box::new(col(format!("{left}.host"))),
+                filter_op,
+                Box::new(col(format!("{right}.host"))),
+            ));
+            LogicalPlan::Join(
+                datafusion_expr::Join::try_new(
+                    Arc::new(boundary(left, left_table)),
+                    Arc::new(boundary(right, right_table)),
+                    vec![(left_key, col(format!("{right}.number")))],
+                    Some(filter),
+                    join_type,
+                    datafusion_expr::JoinConstraint::On,
+                    null_equality,
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+
+        let null_safe = datafusion_expr::Operator::IsNotDistinctFrom;
+        let equality = datafusion_expr::Operator::Eq;
+        for (name, plan, rewritten) in [
+            (
+                "left outer",
+                plan_of(
+                    JoinType::Left,
+                    NullEquality::NullEqualsNothing,
+                    null_safe,
+                    false,
+                ),
+                false,
+            ),
+            (
+                "inner",
+                plan_of(
+                    JoinType::Inner,
+                    NullEquality::NullEqualsNothing,
+                    null_safe,
+                    false,
+                ),
+                false,
+            ),
+            (
+                "right outer",
+                plan_of(
+                    JoinType::Right,
+                    NullEquality::NullEqualsNothing,
+                    null_safe,
+                    false,
+                ),
+                false,
+            ),
+            // The symmetric flip: null-safe keys and a plain equality in `filter`, whose pair
+            // becomes the key of the regions.
+            (
+                "null-safe keys",
+                plan_of(
+                    JoinType::Left,
+                    NullEquality::NullEqualsNull,
+                    equality,
+                    false,
+                ),
+                false,
+            ),
+            (
+                "bare key",
+                plan_of(
+                    JoinType::Left,
+                    NullEquality::NullEqualsNothing,
+                    null_safe,
+                    true,
+                ),
+                true,
+            ),
+        ] {
+            let ctx = broadcast_ctx(query_engine);
+            let materialized = query_engine
+                .maybe_materialize_volatile_broadcast(&plan, &ctx)
+                .await
+                .unwrap();
+
+            if rewritten {
+                assert_materialized_broadcast(&materialized);
+            } else {
+                assert!(
+                    find_broadcast_join(&materialized).is_none(),
+                    "{name}: a join whose payload flips its null semantics must keep the \
+                     frontend join, got:\n{}",
                     materialized.display_indent()
                 );
                 assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
