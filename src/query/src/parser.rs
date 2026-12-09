@@ -595,6 +595,10 @@ mod test {
                 "2305843009213693952",
                 "cannot parse \"2305843009213693952\" to a valid duration. It overflows int64",
             ),
+            (
+                "4294967296y1s",
+                "cannot parse \"4294967296y1s\" to a valid duration",
+            ),
         ] {
             let error_msg = common_error::ext::ErrorExt::output_msg(&parse(step).unwrap_err());
             assert!(error_msg.contains(error), "{step}: {error_msg}");
