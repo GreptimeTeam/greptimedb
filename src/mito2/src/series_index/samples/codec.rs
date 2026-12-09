@@ -22,7 +22,8 @@ use crate::error::Result;
 pub(super) use crate::series_index::columnar::codec::{
     Cursor, PayloadDecoder, decompress, put_u32, put_u64, put_varint,
 };
-use crate::series_index::samples::{MAX_ROWS, require, unsupported};
+use crate::series_index::format::RegularTimestamps;
+use crate::series_index::samples::{MAX_ROWS, invalid, require, unsupported};
 
 pub(super) fn zig(x: i64) -> u64 {
     ((x as u64) << 1) ^ ((x >> 63) as u64)
@@ -87,7 +88,31 @@ pub(super) fn append_sequence(values: &[u64], out: &mut Vec<u8>) -> u16 {
     }
     4
 }
+pub(super) fn decode_regular_time(bytes: &[u8], rows: usize) -> Result<RegularTimestamps> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid samples number count",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    let first = cursor.u64()? as i64;
+    let step = cursor.u64()? as i64;
+    require(
+        step >= 0 && (rows != 1 || step == 0),
+        "invalid sample timestamp step",
+    )?;
+    let time = RegularTimestamps::new(first, step as u64, rows)
+        .ok_or_else(|| invalid("sample timestamp overflow"))?;
+    cursor.end()?;
+    Ok(time)
+}
+
 pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u64>> {
+    if encoding == 1 {
+        return Ok(decode_regular_time(bytes, rows)?
+            .iter(0..rows)
+            .map(|time| time as u64)
+            .collect());
+    }
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid samples number count",
@@ -99,24 +124,7 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
     let first = c.u64()?;
     let mut values = Vec::with_capacity(rows);
     values.push(first);
-    if encoding == 1 {
-        let step = c.u64()? as i64;
-        require(
-            step >= 0 && (rows != 1 || step == 0),
-            "invalid sample timestamp step",
-        )?;
-        let first_timestamp = first as i64;
-        let last_timestamp = i128::from(first_timestamp) + i128::from(step) * (rows - 1) as i128;
-        require(
-            last_timestamp <= i128::from(i64::MAX),
-            "sample timestamp overflow",
-        )?;
-        let mut last = first_timestamp;
-        values.extend((1..rows).map(|_| {
-            last = last.wrapping_add(step);
-            last as u64
-        }));
-    } else if encoding == 3 {
+    if encoding == 3 {
         values.resize(rows, first);
     } else {
         require(
