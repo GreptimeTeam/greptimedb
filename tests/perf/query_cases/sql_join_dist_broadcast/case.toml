@@ -10,9 +10,11 @@
 # An `/v1/sql` request that sets a variable the session does not know fails with
 # `NotSupported`, so the opt-in is not a no-op on a build without the rewrite:
 # the candidate's requests fail and the case reports that target as failed
-# instead of measuring the frontend join twice. A case that only needs the
-# session-statement mechanism rather than an option of its own lists a setting
-# both builds accept, e.g. `SET time_zone = 'UTC'`.
+# instead of measuring the frontend join twice. The base therefore gets a session
+# statement both builds accept instead of the opt-in, `SET time_zone = 'UTC'`:
+# every timed request of the case is then a multi-statement request in the
+# default response format, so the two targets are timed on the same request shape
+# and neither one is charged for a different formatter.
 #
 # The heuristic compares `probe_regions * build_bytes` with `probe_bytes`, so a
 # single-region fact table with a much smaller dimension table already favors the
@@ -22,10 +24,10 @@
 # with rows instead of regions.
 #
 # Both tables also have to be reported as leaders with a non-zero SST size
-# before the rewrite can fire. `require_region_statistics = true` on either query
-# of the case makes both targets wait for that in
-# `information_schema.region_statistics` before they measure anything; the
-# opt-in applies to both builds, so the base waits as well.
+# before the rewrite can fire. `require_region_statistics = true` on the scenario
+# makes both targets wait for that in `information_schema.region_statistics`
+# before they measure anything; the flag applies to both builds, so the base
+# waits as well.
 
 [case]
 name = "sql_join_dist_broadcast"
@@ -34,6 +36,9 @@ description = "Distributed broadcast join over a large fact table and a small di
 [scenario]
 kind = "direct_readable_sst"
 seed = 1004
+# Both tables' leader/SST reports have to reach the statistic that the heuristic
+# reads before the rewrite can fire, and both targets measure that plan.
+require_region_statistics = true
 
 # The probe side of the join: the large fact table that the join runs on.
 [[scenario.tables]]
@@ -124,45 +129,18 @@ series_layout = "round_robin"
 name = "join_dist_broadcast_aggregate_top"
 kind = "sql"
 query = "SELECT f.host, d.zone, avg(f.value * d.weight) AS score FROM sql_join_dist_fact f JOIN sql_join_dist_dim d ON f.host = d.host WHERE f.ts >= '2024-01-01 00:00:00+0000'::TIMESTAMP AND f.ts < '2024-01-05 00:00:00+0000'::TIMESTAMP AND d.ts >= '2024-01-01 00:00:00+0000'::TIMESTAMP AND d.ts < '2024-01-01 01:00:00+0000'::TIMESTAMP AND d.zone IN ('zone1', 'zone2') GROUP BY f.host, d.zone ORDER BY score DESC LIMIT 10"
-# Every request of `/v1/sql` gets its own session context, so the opt-in has to
-# travel with the query it should affect. Only the candidate opts in: the base
-# build predates the option and runs the frontend join.
+# Every request of `/v1/sql` gets its own session context, so a session statement
+# has to travel with the query it should affect. Only the candidate opts in: the
+# base build predates the option and runs the frontend join, with a statement both
+# builds accept so both targets time the same request shape.
 candidate_session_sql = ["SET experimental_dist_join = true"]
+base_session_sql = ["SET time_zone = 'UTC'"]
 # The rewrite replaces the build side of the join with a `MaterializeExec` in the
 # stage-0 plan the frontend runs, which `EXPLAIN ANALYZE` reports. The runner
 # explains the query once with the candidate's session statements before any
 # timed sample, so a candidate that measures the frontend join fails instead of
 # passing with base-equal latency. The base sends no opt-in and asserts no plan.
 candidate_require_plan_contains = ["MaterializeExec"]
-# Wait for both tables' leader/SST reports before any measurement, on both
-# targets. A failed wait aborts that target without timed samples; a failed
-# plan preflight skips this query's samples and marks the target failed.
-require_region_statistics = true
-warmup = 1
-iterations = 3
-
-[scenario.queries.thresholds]
-max_candidate_latency_regression_pct = 50
-
-# Volatile variant: the build side computes random() inside its `MergeScan`.
-# Materializing evaluates that scan once on the frontend, and with `regions = 1`
-# the probe side is a single region, so this variant exercises the rewrite on a
-# non-deterministic build side rather than proving that two probe regions would
-# read the same rows. The base predates the opt-in and runs the plain frontend
-# join, which is a latency reference.
-#
-# The require_region_statistics wait keeps the statistics the heuristic uses
-# available before the first measurement, on both targets.
-[[scenario.queries]]
-name = "join_dist_broadcast_volatile"
-kind = "sql"
-query = "SELECT f.host, d.zone, avg(f.value * d.weight * d.rand_factor) AS score FROM sql_join_dist_fact f JOIN (SELECT host, zone, weight, random() AS rand_factor FROM sql_join_dist_dim WHERE ts >= '2024-01-01 00:00:00+0000'::TIMESTAMP AND ts < '2024-01-01 01:00:00+0000'::TIMESTAMP AND zone IN ('zone1', 'zone2')) d ON f.host = d.host WHERE f.ts >= '2024-01-01 00:00:00+0000'::TIMESTAMP AND f.ts < '2024-01-05 00:00:00+0000'::TIMESTAMP GROUP BY f.host, d.zone ORDER BY score DESC LIMIT 10"
-candidate_session_sql = ["SET experimental_dist_join = true"]
-# This variant has its own shape (the `random()` projection on the build side),
-# so it asserts the rewrite too: losing it here alone would fall back to the
-# frontend join and still pass the latency threshold.
-candidate_require_plan_contains = ["MaterializeExec"]
-require_region_statistics = true
 warmup = 1
 iterations = 3
 

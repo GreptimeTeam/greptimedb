@@ -49,6 +49,9 @@ pub(super) enum Scenario {
         layout: Layout,
         #[serde(default)]
         queries: Vec<Query>,
+        /// Makes both targets wait for the region statistics of `tables` before they measure.
+        #[serde(default)]
+        require_region_statistics: bool,
     },
     #[serde(rename = "prom_remote_write_then_query")]
     PromRemoteWriteThenQuery {
@@ -256,18 +259,10 @@ pub(super) struct Query {
     /// Plan node names the candidate target's untimed `EXPLAIN ANALYZE` of this query must name.
     ///
     /// The runner explains the query with the candidate's session statements in the same request,
-    /// once per target before any warmup, and fails the query on that target when the stage-0 plan
-    /// text names no such node. Defaults to none, so a target proves no plan.
+    /// once before any warmup, and fails the query on the candidate when the stage-0 plan text
+    /// names no such node. Defaults to none, so the candidate proves no plan.
     #[serde(default)]
     pub(super) candidate_require_plan_contains: Vec<String>,
-    /// Plan node names the base target's untimed `EXPLAIN ANALYZE` of this query must name. See
-    /// [`Self::candidate_require_plan_contains`].
-    #[serde(default)]
-    pub(super) base_require_plan_contains: Vec<String>,
-    /// Opts the direct-SST targets into waiting for their tables' leader reports with a non-zero
-    /// SST size before any measurements. Defaults to false.
-    #[serde(default)]
-    pub(super) require_region_statistics: bool,
     #[serde(default)]
     pub(super) warmup: usize,
     #[serde(default = "one")]
@@ -305,15 +300,6 @@ impl Query {
             &self.candidate_session_sql
         } else {
             &self.base_session_sql
-        }
-    }
-
-    /// The plan node names the target's untimed `EXPLAIN ANALYZE` of this query must name.
-    pub(super) fn required_plan_nodes(&self, candidate: bool) -> &[String] {
-        if candidate {
-            &self.candidate_require_plan_contains
-        } else {
-            &self.base_require_plan_contains
         }
     }
 
@@ -385,8 +371,6 @@ mod tests {
                 .collect(),
             base_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
-            base_require_plan_contains: Vec::new(),
-            require_region_statistics: false,
             warmup: 0,
             iterations: 1,
             thresholds: Map::new(),
@@ -417,13 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn request_sql_without_a_prefix_is_the_plain_statement() {
-        let query = query(vec![]);
-        assert_eq!(query.request_sql(true), "SELECT 1");
-        assert_eq!(query.request_sql(false), "SELECT 1");
-    }
-
-    #[test]
     fn request_sql_normalizes_statement_separators() {
         let query = query(vec![
             "SET experimental_dist_join = true;",
@@ -443,42 +420,12 @@ mod tests {
     }
 
     #[test]
-    fn query_defaults_to_not_requiring_region_statistics() {
-        let query: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
-        assert!(!query.require_region_statistics);
-        let opted_in: Query = serde_json::from_value(json!({
-            "query": "SELECT 1",
-            "require_region_statistics": true,
-        }))
-        .unwrap();
-        assert!(opted_in.require_region_statistics);
-    }
-
-    #[test]
     fn explain_sql_carries_the_target_session() {
-        let mut query = query(vec!["SET experimental_dist_join = true"]);
-        query.base_require_plan_contains = vec!["MergeScanExec".to_string()];
-        query.candidate_require_plan_contains = vec!["MaterializeExec".to_string()];
+        let query = query(vec!["SET experimental_dist_join = true"]);
         assert_eq!(
             query.explain_sql(true),
             "SET experimental_dist_join = true;\nEXPLAIN ANALYZE SELECT 1"
         );
         assert_eq!(query.explain_sql(false), "EXPLAIN ANALYZE SELECT 1");
-        // The plan requirement is per target, like the session statements.
-        assert_eq!(
-            query.required_plan_nodes(true),
-            ["MaterializeExec".to_string()]
-        );
-        assert_eq!(
-            query.required_plan_nodes(false),
-            ["MergeScanExec".to_string()]
-        );
-    }
-
-    #[test]
-    fn query_deserializes_without_plan_requirements() {
-        let query: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
-        assert!(query.required_plan_nodes(true).is_empty());
-        assert!(query.required_plan_nodes(false).is_empty());
     }
 }

@@ -441,13 +441,13 @@ threshold rather than being ignored.
 
 A direct-SST case sizes its tables with the shared `[scenario.layout]` and can
 override `sst_count` and `rows_per_sst` per table, so a case can join a large fact
-table with a small dimension table. Setting `require_region_statistics = true`
-on any query makes **both** direct-SST targets wait for every case table's leader
-reports with a non-zero SST size in `information_schema.region_statistics`. This
-untimed wait precedes all measurements; a timeout (60s for the whole wait, polled
-once per second) or a failed request aborts that target with no timed samples.
-The flag applies to both targets, because either build may carry the rewrite that
-reads the statistics. Cases without an opted-in query do not wait.
+table with a small dimension table. Setting `require_region_statistics = true` in
+`[scenario]` makes **both** direct-SST targets wait once for every case table's
+leader reports with a non-zero SST size in `information_schema.region_statistics`.
+This untimed wait precedes all measurements of every query; a timeout (60s for the
+whole wait, polled once per second) or a failed request aborts that target with no
+timed samples. The flag applies to both targets, because either build may carry
+the rewrite that reads the statistics. Cases without it do not wait.
 
 A query can list `candidate_session_sql` statements that only the candidate
 target runs, or `base_session_sql` statements that only the base target runs; the
@@ -463,18 +463,17 @@ it, so a target that runs such a prefix has to support the setting; a case that
 only needs the mechanism should use a setting both builds accept, such as
 `SET time_zone = 'UTC'`.
 
-`candidate_require_plan_contains` and `base_require_plan_contains` list plan node
-names the target's plan of the query must have. Before its first timed sample, the
-runner explains the query with that target's session statements in the same
-request (`EXPLAIN ANALYZE <query>`) and reads the stage-0 plan, the plan the
-frontend runs. A plan that names no such node fails that target, records a
-`validation_errors` entry naming the case, query, and target, and reports no
-benchmark measurement for the query. A name only counts as the first word of a
-plan line, so a filter or label value that spells it does not. The requirement is
-per target because only a target that received the opt-in can be expected to
-rewrite. A plan requirement on a `prom_http` or `require_native` query is a
-configuration error, because neither statement can be explained with
-`EXPLAIN ANALYZE`.
+`candidate_require_plan_contains` lists plan node names the candidate's plan of
+the query must have. Before its first timed sample, the runner explains the query
+with the candidate's session statements in the same request (`EXPLAIN ANALYZE
+<query>`) and reads the stage-0 plan, the plan the frontend runs. A plan that
+names no such node fails the candidate, records a `validation_errors` entry naming
+the case, query, and target, and reports no benchmark measurement for the query. A
+name only counts as the first word of a plan line, so a filter or label value that
+spells it does not. Only the candidate is asserted: the base usually receives no
+opt-in and is expected to run the un-rewritten plan. A plan requirement on a
+`prom_http` or `require_native` query is a configuration error, because neither
+statement can be explained with `EXPLAIN ANALYZE`.
 
 ## Native PromQL route enforcement
 
@@ -808,13 +807,18 @@ Additional SQL optimizer cases:
 - `sql_join_dist_broadcast`: a 32-SST fact table joined with a 16-row dimension
   table, comparing the frontend join with the materialized broadcast join of
   the experimental `experimental_dist_join` opt-in. Only the candidate target
-  sends the opt-in, through `candidate_session_sql`. The first query sets
+  sends the opt-in, through `candidate_session_sql`; the base sends
+  `SET time_zone = 'UTC'` through `base_session_sql`, so both targets are timed on
+  the same multi-statement request shape instead of the candidate paying for an
+  extra statement and another response format. The scenario sets
   `require_region_statistics = true`, so both targets wait for every table's
   leader report with a non-zero SST size before they measure anything, and
   `candidate_require_plan_contains = ["MaterializeExec"]` makes the candidate
   prove that its untimed `EXPLAIN ANALYZE` plan materialized the build side. A
   candidate build without the rewrite fails the opt-in with `NotSupported` and
-  then the plan assertion, instead of measuring the frontend join twice.
+  then the plan assertion, instead of measuring the frontend join twice. The
+  volatile build side of the rewrite, which this case cannot observe with one
+  probe region, is covered by `tests/cases/distributed/explain/dist_join.sql`.
 
 These cases are not part of the routine default case group; run them by path, for
 example `--cases tests/perf/query_cases/sql_join_dist_broadcast/case.toml`.

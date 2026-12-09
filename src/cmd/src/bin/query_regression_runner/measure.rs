@@ -40,14 +40,14 @@ use crate::query_regression_runner::{MeasureArgs, Result};
 /// asserts on.
 const NATIVE_PROMQL_OPERATORS: [&str; 2] = ["FusedSeries", "FusedSeriesExec"];
 
-/// How long a candidate run waits for the region statistics of the case tables when a query opts
-/// in with `require_region_statistics`.
+/// How long a run waits for the region statistics of the case tables when the scenario sets
+/// `require_region_statistics`.
 ///
 /// Datanodes report the role and the size of their regions on every heartbeat (`interval` of the
 /// heartbeat options, three seconds by default) and a region is reported as a leader with a
 /// non-zero size only after the metasrv granted its lease and the datanode applied the reported
-/// role. A rewrite that prices tables by those statistics, like the nested broadcast join, sees
-/// nothing before that, so a case would measure the un-rewritten plan without noticing.
+/// role. A rewrite that prices tables by those statistics, like the materialized broadcast join,
+/// sees nothing before that, so a case would measure the un-rewritten plan without noticing.
 const REGION_STATS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Poll interval of [`wait_for_region_statistics`].
 const REGION_STATS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -72,7 +72,7 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
         .cloned()
         .ok_or("fixture plan has no scenario")?;
     let scenario: Scenario = serde_json::from_value(scenario_value.clone())?;
-    let (tables, configured_queries) = normalize_scenario(scenario)?;
+    let (tables, configured_queries, wait_for_region_stats) = normalize_scenario(scenario)?;
     // A query the runner cannot measure as configured is a case defect, not a target
     // defect: reject it before either target is contacted.
     validate_queries(&case_path, &configured_queries)?;
@@ -80,10 +80,8 @@ pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
     let client = Client::builder()
         .timeout(Duration::from_secs_f64(args.http_timeout))
         .build()?;
-    let direct_fixture = matches!(scenario_kind(&plan), Some("direct_readable_sst"));
-    // Both targets wait for region statistics when a query of the case opts in: the opt-in may
-    // apply to either build, and a case without such a query keeps measuring immediately.
-    let wait_for_region_stats = waits_for_region_statistics(direct_fixture, &configured_queries);
+    // Both targets wait for region statistics when the scenario opts in: the opt-in may apply to
+    // either build, and a case without it keeps measuring immediately.
     let base = run_target(
         "base",
         &case_path,
@@ -198,28 +196,14 @@ async fn post_query_with_hints(
     }
 }
 
-/// The scenario kind of the normalized plan, if it carries one.
-fn scenario_kind(plan: &Value) -> Option<&str> {
-    plan.get("scenario")?.get("kind")?.as_str()
-}
-
-/// Whether a run of `queries` on a target waits for the region statistics of the case tables
-/// before it measures anything.
-///
-/// Only direct-SST cases with an opted-in query wait; other cases do not wait. The opt-in applies
-/// to both targets, because either build may carry the rewrite that reads the statistics.
-fn waits_for_region_statistics(direct_fixture: bool, queries: &[Query]) -> bool {
-    direct_fixture && queries.iter().any(|query| query.require_region_statistics)
-}
-
 /// The region statistics of `table`: `(regions, ready_regions)`, where a ready region has an
 /// ordinary leader report with a non-zero SST size.
 ///
 /// This is the shape a rewrite that prices tables by region statistics needs, e.g. the cost
-/// heuristic of the nested broadcast join: a region that has not reported, reports no SST bytes,
-/// or is not served by a leader makes the statistics of its table unusable. Both counts answer a
-/// number for a table without any statistics, so an empty table is a round to retry rather than
-/// an unreadable sample.
+/// heuristic of the materialized broadcast join: a region that has not reported, reports no SST
+/// bytes, or is not served by a leader makes the statistics of its table unusable. Both counts
+/// answer a number for a table without any statistics, so an empty table is a round to retry
+/// rather than an unreadable sample.
 async fn region_statistics(client: &Client, port: u16, db: &str, table: &str) -> Value {
     let sql = format!(
         "SELECT count(*) AS regions, \
@@ -398,8 +382,6 @@ async fn run_target(
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
-            base_require_plan_contains: Vec::new(),
-            require_region_statistics: false,
         });
     }
 
@@ -456,18 +438,12 @@ async fn run_target(
                 continue;
             }
         }
-        if !query.required_plan_nodes(candidate).is_empty() {
-            // The untimed plan of the query is asserted once per target, before warmup: a query
-            // whose rewrite did not fire is reported instead of being timed as another plan.
-            let outcome = probe_plan_nodes(client, port, query, db, candidate).await;
-            if !record_plan_check(
-                case_path,
-                target,
-                query,
-                candidate,
-                outcome,
-                &mut validation_errors,
-            ) {
+        if candidate && !query.candidate_require_plan_contains.is_empty() {
+            // The untimed plan of the candidate is asserted once, before warmup: a query whose
+            // rewrite did not fire is reported instead of being timed as another plan. The base
+            // sends no opt-in, so it asserts no plan.
+            let outcome = probe_plan_nodes(client, port, query, db).await;
+            if !record_plan_check(case_path, target, query, outcome, &mut validation_errors) {
                 continue;
             }
         }
@@ -614,8 +590,7 @@ fn validate_queries(case_path: &Path, queries: &[Query]) -> Result<()> {
         let prom_http = query.kind.as_deref() == Some("prom_http");
         let session_sql =
             !query.session_sql(true).is_empty() || !query.session_sql(false).is_empty();
-        let plan_required = !query.required_plan_nodes(true).is_empty()
-            || !query.required_plan_nodes(false).is_empty();
+        let plan_required = !query.candidate_require_plan_contains.is_empty();
         if query.require_native && (prom_http || !is_tql_plan_statement(&query.query)) {
             return Err(format!(
                 "case {}: query `{}` declares require_native but is not a `TQL ANALYZE ... FORMAT \
@@ -745,24 +720,23 @@ fn native_operator_list() -> String {
     NATIVE_PROMQL_OPERATORS.join(" or ")
 }
 
-/// Proves that the untimed plan of one query on one target names every node of its plan
-/// requirement.
+/// Proves that the untimed plan of one query on the candidate names every node of
+/// [`Query::candidate_require_plan_contains`].
 ///
-/// The statement is explained with the target's session statements in the same request, so a
+/// The statement is explained with the candidate's session statements in the same request, so a
 /// query whose plan depends on a session opt-in is explained with that opt-in. The explain runs
-/// once per target before any timing sample, and only the stage-0 plan is read: that is the
-/// frontend plan, the only place a frontend rewrite adds a node to.
+/// once before any timing sample, and only the stage-0 plan is read: that is the frontend plan,
+/// the only place a frontend rewrite adds a node to.
 async fn probe_plan_nodes(
     client: &Client,
     port: u16,
     query: &Query,
     db: &str,
-    candidate: bool,
 ) -> std::result::Result<(), PlanNodeFailure> {
-    let sql = query.explain_sql(candidate);
+    let sql = query.explain_sql(true);
     // A request with statements ahead of the explain is answered in the default multi-statement
     // format, which the `json` format of a single statement rejects.
-    let sample = if query.session_sql(candidate).is_empty() {
+    let sample = if query.session_sql(true).is_empty() {
         http_post_sql(client, port, &sql, db).await
     } else {
         http_post_multi_statement_sql(client, port, &sql, db).await
@@ -780,16 +754,16 @@ async fn probe_plan_nodes(
             ),
         });
     }
-    plan_node_verdict(&sample["response"], query.required_plan_nodes(candidate)).map_err(|reason| {
-        PlanNodeFailure {
+    plan_node_verdict(&sample["response"], &query.candidate_require_plan_contains).map_err(
+        |reason| PlanNodeFailure {
             sql,
             observed: sample
                 .get("response")
                 .map(response_text)
                 .unwrap_or_default(),
             reason,
-        }
-    })
+        },
+    )
 }
 
 /// What one failed plan requirement observed on one target.
@@ -865,7 +839,6 @@ fn record_plan_check(
     case_path: &Path,
     target: &str,
     query: &Query,
-    candidate: bool,
     outcome: std::result::Result<(), PlanNodeFailure>,
     validation_errors: &mut Vec<Value>,
 ) -> bool {
@@ -877,7 +850,7 @@ fn record_plan_check(
          but {}",
         case_path.display(),
         query_label(query),
-        query.required_plan_nodes(candidate).join(" and "),
+        query.candidate_require_plan_contains.join(" and "),
         failure.reason,
     );
     validation_errors.push(json!({
@@ -1199,34 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn region_statistics_wait_is_query_opt_in() {
-        let plain: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
-        let opted_in: Query = serde_json::from_value(json!({
-            "query": "SELECT 1",
-            "require_region_statistics": true,
-        }))
-        .unwrap();
-        // The default query of a direct-SST case never waits.
-        assert!(!waits_for_region_statistics(
-            true,
-            std::slice::from_ref(&plain)
-        ));
-        assert!(!waits_for_region_statistics(true, &[]));
-        // An opted-in query waits, whichever target the case runs on.
-        assert!(waits_for_region_statistics(
-            true,
-            std::slice::from_ref(&opted_in)
-        ));
-        // No query can make a run of another scenario kind wait.
-        assert!(!waits_for_region_statistics(
-            false,
-            std::slice::from_ref(&opted_in)
-        ));
-        // One opted-in query is enough when a case mixes queries.
-        assert!(waits_for_region_statistics(true, &[plain, opted_in]));
-    }
-
-    #[test]
     fn threshold_rejects_unknown_keys_and_zero_base() {
         let query = Query {
             name: Some("q".to_string()),
@@ -1245,8 +1190,6 @@ mod tests {
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
-            base_require_plan_contains: Vec::new(),
-            require_region_statistics: false,
         };
         let measurement = |median| Measurement {
             name: Some("q".to_string()),
@@ -1294,8 +1237,6 @@ mod tests {
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
-            base_require_plan_contains: Vec::new(),
-            require_region_statistics: false,
         }
     }
 
@@ -1535,7 +1476,7 @@ mod tests {
             Some("sql"),
             "TQL ANALYZE FORMAT JSON (0, 10, '5s') rate(some_metric[5m])",
         );
-        native.base_require_plan_contains = vec!["MaterializeExec".to_string()];
+        native.candidate_require_plan_contains = vec!["MaterializeExec".to_string()];
         assert!(validate_queries(case_path, &[native]).is_err());
     }
 
@@ -1637,7 +1578,6 @@ mod tests {
             case_path,
             "candidate",
             &query,
-            true,
             Err(failure),
             &mut validation_errors,
         );
@@ -1810,8 +1750,6 @@ mod tests {
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
-            base_require_plan_contains: Vec::new(),
-            require_region_statistics: false,
         }
     }
 

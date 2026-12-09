@@ -144,31 +144,31 @@ A query can also require plan nodes of its own untimed plan:
 
 ```toml
 candidate_require_plan_contains = ["MaterializeExec"]
-base_require_plan_contains = ["HashJoinExec"]
 ```
 
-Before the first timed sample of the query on a target, the runner explains the
-query with that target's session statements in the same request
+Before the first timed sample of the query on the candidate, the runner explains
+the query with the candidate's session statements in the same request
 (`EXPLAIN ANALYZE <query>`) and reads the stage-0 plan text, the plan the frontend
-runs. A plan that names no listed node fails that target with a
+runs. A plan that names no listed node fails the candidate with a
 `validation_errors` entry and no benchmark measurement for the query. A name only
 matches as the first word of a plan line, so a filter or label value that spells it
-does not count. The two lists are per target, like the session statements: only a
-target that received an opt-in can be expected to rewrite. A plan requirement on a
+does not count. Only the candidate is asserted: the base usually receives no
+opt-in and is expected to run the un-rewritten plan. A plan requirement on a
 `prom_http` query, or together with `require_native`, is a configuration error.
 
-For a statistics-dependent rewrite, the query may also set:
+For a statistics-dependent rewrite, the direct-SST scenario may also set:
 
 ```toml
+[scenario]
+kind = "direct_readable_sst"
 require_region_statistics = true
 ```
 
-`require_region_statistics` defaults to `false`. If any query opts in, both
-direct-SST targets wait for every case table's leader reports with a non-zero SST
-size in `information_schema.region_statistics` before any timed samples. The
-whole wait is bounded (60s, polled once per second) and a timeout or a failed
-request aborts all measurements on that target. Cases without the flag do not
-wait.
+`require_region_statistics` defaults to `false`. When it is set, both direct-SST
+targets wait once, before any timed samples, for every case table's leader reports
+with a non-zero SST size in `information_schema.region_statistics`. The whole wait
+is bounded (60s, polled once per second) and a timeout or a failed request aborts
+all measurements on that target. Cases without the flag do not wait.
 
 `[scenario]` is required. Other scenario variants are intentionally unsupported
 for now, but `scenario.kind` leaves room for future `write_then_query` and
