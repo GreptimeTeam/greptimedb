@@ -793,11 +793,7 @@ async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> Vec<Row> {
     let mut rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
-            let columns: Vec<_> = batch
-                .columns()
-                .iter()
-                .map(|column| Helper::try_into_vector(column.clone()).unwrap())
-                .collect();
+            let columns = Helper::try_into_vectors(batch.columns()).unwrap();
             vectors_to_rows(columns.iter(), batch.num_rows())
         })
         .collect();
