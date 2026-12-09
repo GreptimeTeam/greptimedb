@@ -52,21 +52,12 @@ use table::metadata::TableInfo;
 use crate::instance::Instance;
 
 type Labels = BTreeMap<String, String>;
-// Group exemplars by the public series labels plus the stored source IDs. The IDs keep two
-// physical series that share a label set apart, but they never leave this map: they are not
-// part of the label set a client sees in `seriesLabels`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+// Group exemplars by the public series labels plus the stored source IDs.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SeriesKey {
     labels: Labels,
     table_id: u32,
     tsid: u64,
-}
-
-impl SeriesKey {
-    /// The series labels as a client sees them, without the internal `__table_id` / `__tsid`.
-    fn public_labels(&self) -> Labels {
-        self.labels.clone()
-    }
 }
 // Retain NaN payloads and signed zero as distinct observations, using their stored bits.
 type Observations = BTreeMap<SeriesKey, BTreeMap<(i64, u64, Labels), Observation>>;
@@ -222,7 +213,7 @@ impl Instance {
             Ok(observations
                 .into_iter()
                 .map(|(key, observations)| Series {
-                    series_labels: key.public_labels(),
+                    series_labels: key.labels,
                     exemplars: observations.into_values().collect(),
                 })
                 .collect())
@@ -698,8 +689,6 @@ mod tests {
         assert_eq!(full.len(), 3);
         assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 3);
         assert_eq!(full, narrow);
-        // The stored source IDs still separate physical series that share a label set, but
-        // they are not part of the labels a client sees.
         for table_id in [1, 2] {
             assert!(narrow.keys().any(|key| {
                 key.labels
