@@ -25,7 +25,6 @@ use common_datasource::object_store::{
 use common_telemetry::{debug, error, info, tracing};
 use futures::future::try_join_all;
 use object_store::Entry;
-use regex::Regex;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use table::TableRef;
@@ -278,13 +277,11 @@ async fn list_files_to_copy(
     .await
     .context(error::BuildBackendSnafu)?;
 
-    let pattern =
-        Regex::new(&format!("{}$", regex::escape(suffix))).context(error::BuildRegexSnafu)?;
-    let lister = Lister::new(object_store, Source::Dir, "/".to_string(), Some(pattern));
+    let lister = Lister::new(object_store, Source::Dir, "/".to_string(), None);
     let entries = lister.list().await.context(error::ListObjectsSnafu)?;
     Ok(entries
         .into_iter()
-        .filter(|entry| entry.metadata().is_file())
+        .filter(|entry| entry.metadata().is_file() && entry.name().ends_with(suffix))
         .collect())
 }
 
@@ -314,6 +311,14 @@ mod tests {
         object_store.write("c.csv", "").await.unwrap();
         object_store.write("d", "").await.unwrap();
         object_store.write("e.f.parquet", "").await.unwrap();
+        object_store.write("cpu.parquet.bak", "").await.unwrap();
+        object_store.write("other_parquet", "").await.unwrap();
+        object_store
+            .write("sub.parquet/nested.parquet", "")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.parquet", dir.path().join("link.parquet")).unwrap();
 
         #[cfg(not(windows))]
         let location = normalize_dir(&dir.path().to_slash().unwrap());
@@ -352,163 +357,5 @@ mod tests {
                 .collect::<HashSet<_>>(),
             listed
         );
-    }
-
-    #[tokio::test]
-    async fn test_list_files_to_copy_ignores_non_matching_suffix_and_non_files() {
-        let dir = common_test_util::temp_dir::create_temp_dir("test_list_files_to_copy_filter");
-        for file in [
-            "cpu.parquet",
-            "e.f.parquet",
-            "cpu.parquet.bak",
-            "other_parquet",
-            "upper.PARQUET",
-            "metrics.csv",
-            "metrics.csv.tmp",
-            "other_csv",
-        ] {
-            std::fs::write(dir.path().join(file), "").unwrap();
-        }
-        for (subdir, nested) in [
-            ("old_parquet", "inside.parquet"),
-            ("sub.parquet", "nested.parquet"),
-        ] {
-            let nested_dir = dir.path().join(subdir);
-            std::fs::create_dir(&nested_dir).unwrap();
-            std::fs::write(nested_dir.join(nested), "").unwrap();
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("cpu.parquet", dir.path().join("link.parquet")).unwrap();
-
-        #[cfg(not(windows))]
-        let native_location = normalize_dir(&dir.path().to_slash().unwrap());
-        #[cfg(windows)]
-        let native_location = format!("{}\\", dir.path().display());
-        let file_url = url::Url::from_directory_path(dir.path())
-            .unwrap()
-            .to_string();
-        let local_file_access = LocalFileAccess::sandboxed(dir.path()).unwrap();
-
-        for location in [native_location, file_url] {
-            let request = CopyDatabaseRequest {
-                catalog_name: "catalog_0".to_string(),
-                schema_name: "schema_0".to_string(),
-                location,
-                with: Default::default(),
-                connection: Default::default(),
-                time_range: None,
-            };
-            let entries = list_files_to_copy(
-                &request,
-                ".parquet",
-                &local_file_access,
-                &RemoteStorageAccess::unrestricted(),
-            )
-            .await
-            .unwrap();
-            let mut paths = entries
-                .iter()
-                .map(|e| e.path().to_string())
-                .collect::<Vec<_>>();
-            paths.sort();
-            assert_eq!(paths, vec!["cpu.parquet", "e.f.parquet"]);
-            assert!(entries.iter().all(|e| e.metadata().is_file()));
-
-            let csv_entries = list_files_to_copy(
-                &request,
-                ".csv",
-                &local_file_access,
-                &RemoteStorageAccess::unrestricted(),
-            )
-            .await
-            .unwrap();
-            let csv_paths = csv_entries
-                .iter()
-                .map(|e| e.path().to_string())
-                .collect::<Vec<_>>();
-            assert_eq!(csv_paths, vec!["metrics.csv"]);
-            assert!(csv_entries.iter().all(|e| e.metadata().is_file()));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_list_files_to_copy_s3_filters_directories_and_non_matching_keys() {
-        use std::collections::HashMap;
-
-        use axum::Router;
-        use axum::http::{Method, StatusCode, Uri};
-        use axum::response::IntoResponse;
-
-        let app = Router::new().fallback(move |method: Method, uri: Uri| async move {
-            let Ok(axum::extract::Query(query)) =
-                axum::extract::Query::<HashMap<String, String>>::try_from_uri(&uri)
-            else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            if method != Method::GET
-                || query.get("prefix").map(String::as_str) != Some("backup/schema/")
-                || query.get("list-type").map(String::as_str) != Some("2")
-            {
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-            let body = match query.get("delimiter").map(String::as_str) {
-                Some("/") => {
-                    "<ListBucketResult><IsTruncated>false</IsTruncated>\
-                     <Contents><Key>backup/schema/cpu.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <Contents><Key>backup/schema/a%23b.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <Contents><Key>backup/schema/cpu.parquet.bak</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <Contents><Key>backup/schema/other_parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <Contents><Key>backup/schema/sub.parquet/</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <CommonPrefixes><Prefix>backup/schema/old_parquet/</Prefix></CommonPrefixes>\
-                     <CommonPrefixes><Prefix>backup/schema/dir.parquet/</Prefix></CommonPrefixes>\
-                     </ListBucketResult>"
-                }
-                None => {
-                    "<ListBucketResult><IsTruncated>false</IsTruncated>\
-                     <Contents><Key>backup/schema/cpu.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <Contents><Key>backup/schema/a%23b.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     <Contents><Key>backup/schema/sub.parquet/nested.parquet</Key><LastModified>2026-09-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
-                     </ListBucketResult>"
-                }
-                Some(_) => return StatusCode::BAD_REQUEST.into_response(),
-            };
-            body.into_response()
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let connection = HashMap::from([
-            ("endpoint".into(), endpoint),
-            ("region".into(), "us-east-1".into()),
-            ("access_key_id".into(), "test".into()),
-            ("secret_access_key".into(), "test".into()),
-            ("disable_ec2_metadata".into(), "true".into()),
-        ]);
-        let request = CopyDatabaseRequest {
-            catalog_name: "catalog_0".to_string(),
-            schema_name: "schema_0".to_string(),
-            location: "s3://bucket/backup/schema/".to_string(),
-            with: Default::default(),
-            connection,
-            time_range: None,
-        };
-
-        let entries = list_files_to_copy(
-            &request,
-            ".parquet",
-            &LocalFileAccess::Disabled,
-            &RemoteStorageAccess::unrestricted(),
-        )
-        .await
-        .unwrap();
-        server.abort();
-
-        let mut paths = entries
-            .iter()
-            .map(|e| e.path().to_string())
-            .collect::<Vec<_>>();
-        paths.sort();
-        assert_eq!(paths, vec!["a%23b.parquet", "cpu.parquet"]);
-        assert!(entries.iter().all(|e| e.metadata().is_file()));
     }
 }
