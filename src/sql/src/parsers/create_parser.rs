@@ -275,6 +275,7 @@ impl<'a> ParserContext<'a> {
             return Ok(Statement::CreateTableLike(CreateTableLike {
                 table_name,
                 source_name,
+                if_not_exists,
             }));
         }
 
@@ -1541,6 +1542,7 @@ mod tests {
             Statement::CreateTableLike(c) => {
                 assert_eq!(c.table_name.to_string(), "t1");
                 assert_eq!(c.source_name.to_string(), "t2");
+                assert!(!c.if_not_exists);
             }
             _ => unreachable!(),
         }
