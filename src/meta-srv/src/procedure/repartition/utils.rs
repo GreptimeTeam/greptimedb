@@ -15,10 +15,13 @@
 use std::collections::{HashMap, HashSet};
 
 use common_error::ext::BoxedError;
-use common_meta::key::TableMetadataManagerRef;
-use common_meta::key::datanode_table::{DatanodeTableKey, DatanodeTableValue};
+use common_meta::ddl::utils::get_region_wal_options;
+use common_meta::key::datanode_table::{DatanodeTableKey, DatanodeTableValue, RegionInfo};
+use common_meta::key::table_route::TableRouteValue;
+use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::rpc::router::RegionRoute;
 use common_meta::wal_provider::RegionWalOptions;
+use common_telemetry::info;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::{RegionId, RegionNumber, TableId};
 
@@ -52,6 +55,70 @@ pub async fn get_datanode_table_value(
             datanode_id,
         })?;
     Ok(datanode_table_value)
+}
+
+/// Replaces the region routes of `table_id` with `new_region_routes`, keeping the WAL options
+/// of the regions that remain and adding `new_region_wal_options`. Unlike the group's route
+/// update, it may remove regions: their datanode table entries and topic mappings go too.
+pub async fn update_table_route(
+    table_metadata_manager: &TableMetadataManagerRef,
+    table_id: TableId,
+    current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
+    new_region_routes: Vec<RegionRoute>,
+    new_region_wal_options: RegionWalOptions,
+) -> Result<()> {
+    if new_region_routes.is_empty() {
+        return error::UnexpectedSnafu {
+            violated: format!("new_region_routes is empty for table: {}", table_id),
+        }
+        .fail();
+    }
+    let datanode_id = new_region_routes
+        .first()
+        .unwrap()
+        .leader_peer
+        .as_ref()
+        .context(error::NoLeaderSnafu)?
+        .id;
+    let datanode_table_value =
+        get_datanode_table_value(table_metadata_manager, table_id, datanode_id).await?;
+
+    let RegionInfo { region_options, .. } = &datanode_table_value.region_info;
+
+    let mut region_wal_options =
+        get_region_wal_options(table_metadata_manager, current_table_route_value, table_id)
+            .await
+            .context(error::TableMetadataManagerSnafu)?;
+    // Legacy regions without a persisted WAL option use RaftEngine. Only
+    // existing routes get this default; allocated regions must supply one.
+    for route in current_table_route_value.region_routes().unwrap() {
+        region_wal_options
+            .entry(route.region.id.region_number())
+            .or_default();
+    }
+
+    // Merge and validate the new region wal options.
+    let validated_region_wal_options = merge_and_validate_region_wal_options(
+        &region_wal_options,
+        new_region_wal_options,
+        &new_region_routes,
+        table_id,
+    )?;
+    info!(
+        "Updating table route for table: {}, new region routes: {:?}",
+        table_id, new_region_routes
+    );
+    table_metadata_manager
+        .update_table_route(
+            table_id,
+            datanode_table_value.region_info.clone(),
+            current_table_route_value,
+            new_region_routes,
+            region_options,
+            &validated_region_wal_options,
+        )
+        .await
+        .context(error::TableMetadataManagerSnafu)
 }
 
 /// Merges and validates region WAL options for repartition.

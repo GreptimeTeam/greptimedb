@@ -35,10 +35,8 @@ use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::DdlContext;
 use common_meta::ddl::allocator::region_routes::RegionRoutesAllocatorRef;
 use common_meta::ddl::allocator::wal_options::WalOptionsAllocatorRef;
-use common_meta::ddl::utils::get_region_wal_options;
 use common_meta::ddl_manager::{RepartitionProcedureFactory, RepartitionSource};
 use common_meta::instruction::CacheIdent;
-use common_meta::key::datanode_table::RegionInfo;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
@@ -54,7 +52,7 @@ use common_procedure::{
     EventTrigger, LockKey, Procedure, ProcedureManagerRef, Result as ProcedureResult, Status,
     StringKey,
 };
-use common_telemetry::{error, info, warn};
+use common_telemetry::{error, warn};
 use partition::expr::PartitionExpr;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
@@ -72,9 +70,7 @@ use crate::procedure::repartition::group::{
 use crate::procedure::repartition::plan::RepartitionPlanEntry;
 use crate::procedure::repartition::repartition_start::{RepartitionFrom, RepartitionStart};
 use crate::procedure::repartition::update_partition_metadata::PartitionMetadataUpdate;
-use crate::procedure::repartition::utils::{
-    get_datanode_table_value, rollback_group_metadata_routes,
-};
+use crate::procedure::repartition::utils::rollback_group_metadata_routes;
 use crate::service::mailbox::MailboxRef;
 
 #[cfg(test)]
@@ -409,63 +405,14 @@ impl Context {
         new_region_routes: Vec<RegionRoute>,
         new_region_wal_options: RegionWalOptions,
     ) -> Result<()> {
-        let table_id = self.persistent_ctx.table_id;
-        if new_region_routes.is_empty() {
-            return error::UnexpectedSnafu {
-                violated: format!("new_region_routes is empty for table: {}", table_id),
-            }
-            .fail();
-        }
-        let datanode_id = new_region_routes
-            .first()
-            .unwrap()
-            .leader_peer
-            .as_ref()
-            .context(error::NoLeaderSnafu)?
-            .id;
-        let datanode_table_value =
-            get_datanode_table_value(&self.table_metadata_manager, table_id, datanode_id).await?;
-
-        let RegionInfo { region_options, .. } = &datanode_table_value.region_info;
-
-        let mut region_wal_options = get_region_wal_options(
+        crate::procedure::repartition::utils::update_table_route(
             &self.table_metadata_manager,
+            self.persistent_ctx.table_id,
             current_table_route_value,
-            table_id,
+            new_region_routes,
+            new_region_wal_options,
         )
         .await
-        .context(error::TableMetadataManagerSnafu)?;
-        // Legacy regions without a persisted WAL option use RaftEngine. Only
-        // existing routes get this default; allocated regions must supply one.
-        for route in current_table_route_value.region_routes().unwrap() {
-            region_wal_options
-                .entry(route.region.id.region_number())
-                .or_default();
-        }
-
-        // Merge and validate the new region wal options.
-        let validated_region_wal_options =
-            crate::procedure::repartition::utils::merge_and_validate_region_wal_options(
-                &region_wal_options,
-                new_region_wal_options,
-                &new_region_routes,
-                table_id,
-            )?;
-        info!(
-            "Updating table route for table: {}, new region routes: {:?}",
-            table_id, new_region_routes
-        );
-        self.table_metadata_manager
-            .update_table_route(
-                table_id,
-                datanode_table_value.region_info.clone(),
-                current_table_route_value,
-                new_region_routes,
-                region_options,
-                &validated_region_wal_options,
-            )
-            .await
-            .context(error::TableMetadataManagerSnafu)
     }
 
     /// Broadcasts the invalidate table cache message.
@@ -1136,6 +1083,7 @@ mod tests {
             plan.group_id,
             &plan.source_regions,
             &plan.target_regions,
+            &plan.pending_deallocate_region_ids,
             current_region_routes,
         )
         .unwrap()
