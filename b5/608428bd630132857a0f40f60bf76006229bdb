@@ -1,0 +1,23 @@
+src/mito2/src/region/opener.rs
+  s_9b843e2b1a64bd::t_5bd459ee34d06c 633-634,640,826-827,829-847,854
+src/mito2/src/worker/handle_manifest.rs
+  s_9b843e2b1a64bd::t_5bd459ee34d06c 325,331
+src/datanode/src/region_server.rs
+  s_9b843e2b1a64bd::t_5bd459ee34d06c 636
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b5608428bd630132857a0f40f60bf76006229bdb",
+  "prompts": {},
+  "sessions": {
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
