@@ -124,7 +124,14 @@ fn parse_lookback(raw: &str) -> std::result::Result<Duration, String> {
     let lookback = match raw.parse::<f64>() {
         Ok(secs) => Duration::try_from_secs_f64(secs)
             .map_err(|e| format!("invalid lookback '{raw}': {e}"))?,
-        Err(_) => promql_parser::util::parse_duration(raw)?,
+        Err(_) => {
+            let duration = parse_duration_string(raw)?;
+            // A zero duration string such as `0s` is rejected, as before.
+            if duration.is_zero() {
+                return Err(format!("{raw:?} is not a positive duration"));
+            }
+            duration
+        }
     };
     // Prometheus keeps the lookback in int64 nanoseconds; a larger one would wrap in the planner.
     if i64::try_from(lookback.as_nanos()).is_err() {
@@ -135,10 +142,40 @@ fn parse_lookback(raw: &str) -> std::result::Result<Duration, String> {
     Ok(lookback)
 }
 
-/// A Prometheus duration string whose every part is zero, such as `0s` or `0m0s`.
-/// Units follow Prometheus' order: y, w, d, h, m, s, ms.
-static ZERO_DURATION_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(0+y)?(0+w)?(0+d)?(0+h)?(0+m)?(0+s)?(0+ms)?$").unwrap());
+/// The Prometheus duration string grammar: whole numbers with units from
+/// largest to smallest, each unit at most once.
+static DURATION_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^((?P<y>\d+)y)?((?P<w>\d+)w)?((?P<d>\d+)d)?((?P<h>\d+)h)?((?P<m>\d+)m)?((?P<s>\d+)s)?((?P<ms>\d+)ms)?$")
+        .unwrap()
+});
+
+/// Parses a duration string such as `1h30m` or `0s` like Prometheus does, adding
+/// the unit counts with overflow checks. `promql_parser::util::parse_duration`
+/// is not used: it drops a unit count above `u32::MAX` and rejects zero.
+fn parse_duration_string(raw: &str) -> std::result::Result<Duration, String> {
+    let invalid = || format!("cannot parse {raw:?} to a valid duration");
+    let caps = DURATION_REGEX.captures(raw).ok_or_else(invalid)?;
+    let mut millis: u64 = 0;
+    for (unit, unit_millis) in [
+        ("y", 365 * 24 * 3600 * 1000),
+        ("w", 7 * 24 * 3600 * 1000),
+        ("d", 24 * 3600 * 1000),
+        ("h", 3600 * 1000),
+        ("m", 60 * 1000),
+        ("s", 1000),
+        ("ms", 1),
+    ] {
+        let Some(count) = caps.name(unit) else {
+            continue;
+        };
+        let count: u64 = count.as_str().parse().map_err(|_| invalid())?;
+        millis = count
+            .checked_mul(unit_millis)
+            .and_then(|part| millis.checked_add(part))
+            .ok_or_else(invalid)?;
+    }
+    Ok(Duration::from_millis(millis))
+}
 
 /// Returns the lookback to evaluate with. Like Prometheus, an unset, zero or
 /// negative lookback, including a zero duration string such as `0s`, uses the
@@ -148,8 +185,9 @@ pub fn lookback_or_default(lookback: Option<String>) -> String {
         return DEFAULT_LOOKBACK_STRING.to_string();
     };
     let non_positive = match lookback.parse::<f64>() {
-        Ok(secs) => secs.is_finite() && secs <= 0.0,
-        Err(_) => ZERO_DURATION_REGEX.is_match(&lookback),
+        // Like Prometheus, a number below the int64 nanosecond range is an error, not the default.
+        Ok(secs) => secs <= 0.0 && secs * 1e9 >= i64::MIN as f64,
+        Err(_) => parse_duration_string(&lookback) == Ok(Duration::ZERO),
     };
     if non_positive {
         DEFAULT_LOOKBACK_STRING.to_string()
@@ -591,6 +629,12 @@ mod test {
             ("30", Duration::from_secs(30)),
             ("1m", Duration::from_secs(60)),
             ("9223372036", Duration::from_secs(9_223_372_036)),
+            // Unit counts above u32::MAX are kept, not dropped.
+            ("4294967296s", Duration::from_secs(4_294_967_296)),
+            (
+                "1h4294967296ms",
+                Duration::from_secs(3600) + Duration::from_millis(4_294_967_296),
+            ),
         ] {
             let Ok(QueryStatement::Promql(eval_stmt, _)) = parse(lookback) else {
                 panic!("lookback={lookback} must parse");
@@ -611,6 +655,8 @@ mod test {
             "9223372037",
             "1e16",
             "293y",
+            "0m0s",
+            "10000000000s1ms",
         ] {
             assert!(
                 parse(lookback).is_err(),
@@ -630,6 +676,7 @@ mod test {
             Some("0s"),
             Some("0m0s"),
             Some("0ms"),
+            Some("-9223372036"),
         ] {
             assert_eq!(
                 DEFAULT_LOOKBACK_STRING,
@@ -639,7 +686,19 @@ mod test {
         }
         // Kept as given; the parser rejects the invalid ones.
         for lookback in [
-            "30", "1m", "1h0m", "-1s", "-0s", "0 sec", "NaN", "-inf", "0x", "abc",
+            "30",
+            "1m",
+            "1h0m",
+            "-1s",
+            "-0s",
+            "0 sec",
+            "NaN",
+            "-inf",
+            "0x",
+            "abc",
+            // Below the int64 nanosecond range: an error in Prometheus, not the default.
+            "-9223372037",
+            "-1e16",
         ] {
             assert_eq!(
                 lookback,
