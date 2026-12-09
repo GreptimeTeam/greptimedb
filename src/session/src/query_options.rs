@@ -14,29 +14,48 @@
 
 use crate::session_config::{Error, InvalidConfigValueSnafu};
 
+/// Canonical `query.*` options, each with the extra spellings that resolve to it.
+///
+/// One table feeds both [`canonical_query_option_name`] and
+/// [`reported_query_options`], so an option the engine accepts cannot be
+/// missing from `information_schema.session_variables`.
+///
+/// The native PromQL route is gated on `query.experimental_native_promql`
+/// together with the engine-wide `experimental_native_promql` option. Without
+/// the entry the snapshot rejects it as an unknown `query.` option, which
+/// silently disables the route.
+/// TODO(narthex-merge): drop the public alias once the native route is GA.
+const QUERY_OPTIONS: &[(&str, &[&str])] = &[
+    ("query.parallelism", &["query_parallelism"]),
+    (
+        "query.allow_query_fallback",
+        &["query_fallback", "allow_query_fallback"],
+    ),
+    (
+        "query.experimental_enable_factorized_join_agg",
+        &["experimental_enable_factorized_join_agg"],
+    ),
+    ("query.enable_remote_dynamic_filter_pushdown", &[]),
+    ("query.experimental_native_promql", &[]),
+];
+
 /// Returns a canonical query option alias or a DataFusion optimizer option name.
 pub fn canonical_query_option_name(key: &str) -> Option<String> {
     let key = key.to_ascii_lowercase();
-    match key.as_str() {
-        "query_parallelism" | "query.parallelism" => Some("query.parallelism".to_string()),
-        "query_fallback" | "allow_query_fallback" | "query.allow_query_fallback" => {
-            Some("query.allow_query_fallback".to_string())
-        }
-        "experimental_enable_factorized_join_agg"
-        | "query.experimental_enable_factorized_join_agg" => {
-            Some("query.experimental_enable_factorized_join_agg".to_string())
-        }
-        "query.enable_remote_dynamic_filter_pushdown" => {
-            Some("query.enable_remote_dynamic_filter_pushdown".to_string())
-        }
-        // The native PromQL route is gated on this per-request extension together with the
-        // engine-wide `experimental_native_promql` option. Without this arm the snapshot
-        // rejects it as an unknown `query.` option, which silently disables the route.
-        // TODO(narthex-merge): drop the public alias once the native route is GA.
-        "query.experimental_native_promql" => Some("query.experimental_native_promql".to_string()),
-        _ if key.starts_with("datafusion.optimizer.") => Some(key),
-        _ => None,
+    // DataFusion's optimizer namespace is open-ended, so it has no entry above.
+    if key.starts_with("datafusion.optimizer.") {
+        return Some(key);
     }
+    QUERY_OPTIONS
+        .iter()
+        .find(|(canonical, aliases)| *canonical == key || aliases.contains(&key.as_str()))
+        .map(|(canonical, _)| canonical.to_string())
+}
+
+/// The query options `information_schema.session_variables` reports, in the
+/// order it reports them.
+pub fn reported_query_options() -> impl Iterator<Item = &'static str> {
+    QUERY_OPTIONS.iter().map(|(canonical, _)| *canonical)
 }
 
 /// Maximum query parallelism accepted through public query-option inputs.
@@ -122,4 +141,20 @@ pub fn parse_query_option(
         }
     };
     Ok(Some((canonical, normalized)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_every_reported_query_option_resolves() {
+        for name in reported_query_options() {
+            assert_eq!(
+                Some(name.to_string()),
+                canonical_query_option_name(name),
+                "{name}"
+            );
+        }
+    }
 }

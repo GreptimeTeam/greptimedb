@@ -13901,6 +13901,7 @@ dependencies = [
  "common-session",
  "common-telemetry",
  "common-time",
+ "common-version",
  "datafusion-common",
  "datafusion-execution",
  "derive_builder 0.20.2",
