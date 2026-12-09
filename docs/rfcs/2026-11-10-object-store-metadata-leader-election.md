@@ -358,23 +358,23 @@ Candidate registration is separate from the Authority Head. Each node owns one o
 
 The JSON record contains the existing `MetasrvNodeInfo` and a unique refresh identifier. The existing candidate methods and their return types remain unchanged; callers receive `MetasrvNodeInfo`. A node unconditionally overwrites its own path so a restart at the same address can replace the previous record. Refresh runs at an internal interval and retries temporary errors with backoff until stopped. Each refresh attempt uses a fresh identifier, ensuring distinguishable contents and versions even when the node information is unchanged.
 
-Freshness is judged from the store's `last_modified` and the internal candidate TTL. `all_candidates()` lists records and filters stale entries. Candidate records serve display and peer discovery only; they never decide takeover, epoch assignment, fencing, or commit ordering. Duplicate addresses remain a configuration error; process identities must remain distinct for Authority ownership.
+Freshness is judged from the store's `last_modified` and the internal candidate TTL. `all_candidates()` shares a two-second server budget across LIST and up to eight concurrent GETs. If LIST succeeds, discovery returns the verified candidates that are still fresh at completion, in LIST order. A failed or timed-out LIST returns a storage error. Candidate records serve display and peer discovery only; they never decide takeover, epoch assignment, fencing, or commit ordering. Duplicate addresses remain a configuration error; process identities must remain distinct for Authority ownership.
 
 Periodically clean up stale candidate records using an atomic conditional delete bound to the same version whose timestamp was checked. A refresh after the scan must cause the stale delete to fail and preserve the refreshed record. An unconditional delete after a freshness check is unsafe. On S3, identical-content refreshes could reuse an ETag, which is why refresh identifiers must change. Verify each backend's conditional-delete semantics, including versioned buckets, during implementation. Where safe deletion is unavailable, retain filtering and defer deletion to offline cleanup with refreshers stopped.
 
 # Authority interface
 The authority exposes a small interface to the election and later metadata layers:
 
-```rust
-trait Authority {
-    async fn head(&self) -> Result<AuthorityState, AuthorityError>;
-    async fn takeover(&self) -> Result<AuthorityState, AuthorityError>;
-    async fn mutate(
+```rust,ignore
+impl Authority {
+    pub async fn head(&self) -> Result<AuthorityState> { /* ... */ }
+    pub async fn takeover(&self) -> Result<TakeoverOutcome> { /* ... */ }
+    pub async fn mutate(
         &self,
         token: &FencingToken,
-        precondition: Precondition,
-        mutation: Mutation,
-    ) -> Result<AuthorityState, AuthorityError>;
+        precondition: AuthorityPrecondition,
+        mutation: AuthorityMutation,
+    ) -> Result<()> { /* ... */ }
 }
 ```
 
@@ -383,10 +383,10 @@ All update entry points use the same local writer:
 | Entry point | Requirement | Effect |
 | --- | --- | --- |
 | `takeover()` | Empty owner or expired lease | Establish ownership and increment epoch and write sequence |
-| `mutate(..., Mutation::Renew)` | Current token, owner, active local leadership, and local deadline | Refresh the lease and increment write sequence |
-| `mutate(..., Mutation::Resign)` | Current token, owner, active local leadership, and local deadline | Clear owner and increment write sequence |
+| `mutate(..., AuthorityMutation::Renew)` | Current token, owner, active local leadership, and local deadline | Refresh the lease and increment write sequence |
+| `mutate(..., AuthorityMutation::Resign)` | Current token, owner, active local leadership, and local deadline | Clear owner and increment write sequence |
 
-Takeover creates the first token of a term and is not a `Mutation` variant. Later RFCs may add `Commit` with a commit-tail precondition and `PublishCheckpoint` through the same writer.
+`takeover()` returns `Acquired(FencingToken)` if the PUT is confirmed and the local term can become active, `AppliedButInactive` if the PUT is confirmed after local eligibility was lost, or `NotEligible` if the observed owner still holds a live lease. An unresolved PUT returns an unknown-outcome error. A successful `mutate()` confirms its PUT. Call `head()` separately when a fresh snapshot is needed. Later RFCs may add `Commit` with a commit-tail precondition and `PublishCheckpoint` through the same writer.
 
 `AuthorityState` contains:
 
@@ -397,10 +397,10 @@ struct AuthorityState {
 }
 ```
 
-`head()` returns contents and complete metadata from one coherent object version. Every update entry point uses that metadata with `if_not_changed`; lease formulas use its `last_modified`. An active writer may use its latest confirmed state for the next conditional update. Result resolution follows *Outcomes*. Followers and leader discovery read the Head from the store.
+`head()` returns contents and complete metadata from one coherent object version. Every update entry point uses that metadata with `if_not_changed`; lease formulas use its `last_modified`. The writer obtains a fresh coherent snapshot before preparing the next conditional update. Result resolution follows *Outcomes*. Followers and leader discovery read the Head from the store.
 
 # Existing Election integration
-Keep the existing `Election` trait and routing flow. `campaign()` maintains the term using *Renewal*, and result resolution and service recovery follow *Outcomes*. `is_leader()` is local state that can lag the store. Request admission checks it, the active term, and the local deadline; Head updates also enforce fencing and preconditions.
+Keep the existing `Election` trait and routing flow. `campaign()` drives takeovers and waits for Authority to renew or retire each term. Result resolution and service recovery follow *Outcomes*. `is_leader()` admits requests only while the published term matches Authority’s active term and its local deadline has yet to elapse. Head updates also enforce fencing and preconditions.
 
 Confirmed ownership loss, reset, and resignation retire an active term through the same existing event handlers. Remember retired terms locally even while the Head still names this node. `Elected` and `StepDown` occur only on actual transitions, and the infancy flag remains one-shot. Standalone Metasrv does not use this backend.
 

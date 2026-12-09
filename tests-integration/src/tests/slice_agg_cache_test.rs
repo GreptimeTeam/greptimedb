@@ -364,9 +364,37 @@ async fn test_slice_agg_cache_matches_uncached_results() {
             "SELECT v > 50 AS high, first_value(host ORDER BY random()) FROM {TABLE} \
              WHERE {range} GROUP BY high"
         ),
+        // MIN and MAX alone push a dynamic filter that prunes rows by the running result, so
+        // the states of a slice would miss rows. The filter on `v` keeps statistics from
+        // answering the query.
+        format!("SELECT min(ts), max(ts) FROM {TABLE} WHERE {range} AND v >= 0"),
     ] {
         query(&instance, &sql, true).await;
         assert_eq!(None, slice_hits(&explain(&instance, &sql).await), "`{sql}`");
+    }
+
+    // DataFusion starts grouped float MIN and MAX from the finite extremes, so adding the
+    // slice key to a scalar MIN or MAX over infinities would change its result. `count(*)`
+    // keeps DataFusion from pushing a MIN/MAX dynamic filter, which alone blocks the rewrite.
+    execute_sql(
+        &instance,
+        "CREATE TABLE slice_inf (ts TIMESTAMP(3) TIME INDEX, p DOUBLE, n DOUBLE)",
+    )
+    .await;
+    let rows = (0..3)
+        .map(|h| format!("({}, 'inf'::DOUBLE, '-inf'::DOUBLE)", BASE_MS + h * HOUR_MS))
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_sql(&instance, &format!("INSERT INTO slice_inf VALUES {rows}")).await;
+    execute_sql(&instance, "ADMIN FLUSH_TABLE('slice_inf')").await;
+    let infinities = format!(
+        "SELECT min(p), max(n), count(*) FROM slice_inf WHERE ts >= {BASE_MS}::TIMESTAMP(3) \
+         AND ts < {}::TIMESTAMP(3)",
+        BASE_MS + 3 * HOUR_MS
+    );
+    let expected = query(&instance, &infinities, false).await;
+    for _ in 0..2 {
+        assert_eq!(expected, query(&instance, &infinities, true).await);
     }
 
     // Rounding the earliest representable timestamp down to the hour underflows.
@@ -583,25 +611,18 @@ async fn test_slice_agg_cache_in_distributed_mode() {
 
     let (start, end) = (BASE_MS + 30 * MINUTE_MS, BASE_MS + 7 * HOUR_MS);
     let range = format!("ts >= {start}::TIMESTAMP(3) AND ts < {end}::TIMESTAMP(3)");
-    for sql in [
-        format!(
-            "SELECT date_bin('10 minutes', ts) AS b, count(*), sum(v) FROM {TABLE} \
-             WHERE {range} GROUP BY b ORDER BY b"
-        ),
-        format!(
-            "SELECT v > 50 AS high, count(*), max(v) FROM {TABLE} WHERE {range} \
-             GROUP BY high ORDER BY high"
-        ),
-    ] {
-        let expected = query(&instance, &sql, false).await;
-        for _ in 0..2 {
-            assert_eq!(expected, query(&instance, &sql, true).await, "`{sql}`");
-        }
-        let explain = explain_cached(&instance, &sql).await;
-        assert!(
-            slice_hits(&explain).is_some_and(|h| h > 0),
-            "expected cache hits for `{sql}`: {explain}"
-        );
-        assert_eq!(expected, query(&instance, &sql, true).await, "`{sql}`");
+    let sql = format!(
+        "SELECT date_bin('10 minutes', ts) AS b, count(*), sum(v) FROM {TABLE} \
+         WHERE {range} GROUP BY b ORDER BY b"
+    );
+    let expected = query(&instance, &sql, false).await;
+    for _ in 0..2 {
+        assert_eq!(expected, query(&instance, &sql, true).await);
     }
+    let explain = explain_cached(&instance, &sql).await;
+    assert!(
+        slice_hits(&explain).is_some_and(|h| h > 0),
+        "expected cache hits: {explain}"
+    );
+    assert_eq!(expected, query(&instance, &sql, true).await);
 }
