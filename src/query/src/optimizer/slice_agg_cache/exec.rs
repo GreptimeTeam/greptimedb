@@ -44,6 +44,7 @@ use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use futures::StreamExt;
+use table::table::scan::RegionScanExec;
 
 use crate::metrics::SLICE_AGG_CACHE_SLICES_TOTAL;
 
@@ -121,6 +122,20 @@ pub(super) struct SliceAggExec {
     /// Shared by the partitions of one execution.
     pub(super) state: Mutex<Option<Arc<ExecState>>>,
     pub(super) metrics: ExecutionPlanMetricsSet,
+}
+
+/// The slices of an execution by how the cache serves them.
+#[derive(Default)]
+struct SliceLookup {
+    /// States of the cached slices.
+    hits: Vec<RecordBatch>,
+    hit_slices: HashSet<i64>,
+    /// Slices to cache, by slice start.
+    pending: HashMap<i64, (SliceKey, FingerprintDigest)>,
+    /// Pending slices whose cached entry has another fingerprint.
+    stale: usize,
+    /// Ranges to scan, with adjacent slices merged.
+    misses: Vec<(i64, i64)>,
 }
 
 pub(super) struct ExecState {
@@ -373,11 +388,32 @@ impl SliceAggExec {
             return internal_err!("SliceAggExec lost its region scan");
         };
 
-        let mut hits = Vec::new();
-        let mut hit_slices = HashSet::new();
-        let mut pending = HashMap::new();
-        let mut stale = 0;
-        let mut misses: Vec<(i64, i64)> = Vec::new();
+        let lookup = self.look_up_slices(scan);
+        if !lookup.hit_slices.is_empty() {
+            self.prune_hit_slices(scan, &lookup.misses)?;
+        }
+        self.store.report_bytes();
+        self.record_slice_metrics(&lookup);
+
+        let state = Arc::new(ExecState {
+            identity: self.identity,
+            store: self.store.clone(),
+            hits: Mutex::new(lookup.hits),
+            hit_slices: lookup.hit_slices,
+            pending: lookup.pending,
+            collected: Mutex::new(Vec::new()),
+            collected_bytes: AtomicUsize::new(0),
+            overflow: AtomicBool::new(false),
+            running: AtomicUsize::new(self.properties.partitioning.partition_count()),
+            failed: AtomicBool::new(false),
+        });
+        *guard = Some(state.clone());
+        Ok(state)
+    }
+
+    /// Looks each slice up in the cache against the fingerprint the scanner gives it.
+    fn look_up_slices(&self, scan: &RegionScanExec) -> SliceLookup {
+        let mut lookup = SliceLookup::default();
         for &(lo, hi) in &self.slices {
             let start = lo.div_euclid(self.width) * self.width;
             let key = SliceKey {
@@ -400,61 +436,67 @@ impl SliceAggExec {
             if let Some(fingerprint) = fingerprint {
                 if let Some(entry) = self.store.entries.get(&key) {
                     if entry.fingerprint == fingerprint {
-                        hits.extend(entry.batches.iter().cloned());
-                        hit_slices.insert(start);
+                        lookup.hits.extend(entry.batches.iter().cloned());
+                        lookup.hit_slices.insert(start);
                         continue;
                     }
-                    stale += 1;
+                    lookup.stale += 1;
                 }
-                pending.insert(start, (key, fingerprint));
+                lookup.pending.insert(start, (key, fingerprint));
             }
-            match misses.last_mut() {
+            match lookup.misses.last_mut() {
                 Some(last) if last.1 == lo => last.1 = hi,
-                _ => misses.push((lo, hi)),
+                _ => lookup.misses.push((lo, hi)),
             }
         }
+        lookup
+    }
 
-        // Rows of cached slices are dropped after aggregation; this filter only lets the
-        // scan skip them.
-        if !hit_slices.is_empty() {
-            let schema = scan.schema();
-            let index = schema.index_of(&self.ts_name)?;
-            let data_type = schema.field(index).data_type();
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&self.ts_name, index));
-            let predicate = misses
-                .iter()
-                .map(|&(lo, hi)| -> Arc<dyn PhysicalExpr> {
-                    let ge = Arc::new(BinaryExpr::new(
-                        column.clone(),
-                        Operator::GtEq,
-                        self.timestamp_literal(lo, data_type),
-                    ));
-                    let lt = Arc::new(BinaryExpr::new(
-                        column.clone(),
-                        Operator::Lt,
-                        self.timestamp_literal(hi, data_type),
-                    ));
-                    Arc::new(BinaryExpr::new(ge, Operator::And, lt))
-                })
-                .reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::Or, b)))
-                .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))));
-            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
-                vec![column],
-                Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-            ));
-            filter.update(predicate)?;
-            scan.add_dyn_filters_to_predicate(vec![filter]);
-        }
+    /// Lets the scan skip the rows of cached slices. Correctness does not depend on it:
+    /// [ExecState::split] drops the states of cached slices after aggregation.
+    fn prune_hit_slices(&self, scan: &RegionScanExec, misses: &[(i64, i64)]) -> Result<()> {
+        let schema = scan.schema();
+        let index = schema.index_of(&self.ts_name)?;
+        let data_type = schema.field(index).data_type();
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&self.ts_name, index));
+        let predicate = misses
+            .iter()
+            .map(|&(lo, hi)| -> Arc<dyn PhysicalExpr> {
+                let ge = Arc::new(BinaryExpr::new(
+                    column.clone(),
+                    Operator::GtEq,
+                    self.timestamp_literal(lo, data_type),
+                ));
+                let lt = Arc::new(BinaryExpr::new(
+                    column.clone(),
+                    Operator::Lt,
+                    self.timestamp_literal(hi, data_type),
+                ));
+                Arc::new(BinaryExpr::new(ge, Operator::And, lt))
+            })
+            .reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::Or, b)))
+            .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![column],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        filter.update(predicate)?;
+        scan.add_dyn_filters_to_predicate(vec![filter]);
+        Ok(())
+    }
 
-        self.store.report_bytes();
-
+    fn record_slice_metrics(&self, lookup: &SliceLookup) {
         // `uncacheable` slices are cut short by the window or have no fingerprint, `stale`
         // ones a cached entry whose fingerprint differs, and `absent` ones no entry.
-        let uncacheable = self.slices.len() - hit_slices.len() - pending.len();
+        let uncacheable = self.slices.len() - lookup.hit_slices.len() - lookup.pending.len();
         for (name, result, count) in [
-            ("slice_hits", "hit", hit_slices.len()),
-            ("slice_stale", "stale", stale),
-            ("slice_absent", "absent", pending.len() - stale),
+            ("slice_hits", "hit", lookup.hit_slices.len()),
+            ("slice_stale", "stale", lookup.stale),
+            (
+                "slice_absent",
+                "absent",
+                lookup.pending.len() - lookup.stale,
+            ),
             ("slice_uncacheable", "uncacheable", uncacheable),
         ] {
             MetricBuilder::new(&self.metrics)
@@ -464,21 +506,6 @@ impl SliceAggExec {
                 .with_label_values(&[result])
                 .inc_by(count as u64);
         }
-
-        let state = Arc::new(ExecState {
-            identity: self.identity,
-            store: self.store.clone(),
-            hits: Mutex::new(hits),
-            hit_slices,
-            pending,
-            collected: Mutex::new(Vec::new()),
-            collected_bytes: AtomicUsize::new(0),
-            overflow: AtomicBool::new(false),
-            running: AtomicUsize::new(self.properties.partitioning.partition_count()),
-            failed: AtomicBool::new(false),
-        });
-        *guard = Some(state.clone());
-        Ok(state)
     }
 }
 

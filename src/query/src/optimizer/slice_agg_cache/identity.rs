@@ -111,9 +111,27 @@ pub(super) fn plan_identity(
     width: i64,
     config: &ConfigOptions,
 ) -> Result<Option<PlanDigest>> {
-    let request = scan.request();
     let mut s = DigestWriter(Sha256::new());
-    let fmt_err = |e: fmt::Error| DataFusionError::External(Box::new(e));
+    write_operators(&mut s, agg, scan, ts_name, width)?;
+    if !write_expr_literals(&mut s, exprs)? || !write_scan(&mut s, scan, implied)? {
+        return Ok(None);
+    }
+    write_config(&mut s, config)?;
+    Ok(Some(s.0.finalize().into()))
+}
+
+fn fmt_err(e: fmt::Error) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+/// Writes the aggregation and the operators between it and the scan.
+fn write_operators(
+    s: &mut DigestWriter,
+    agg: &AggregateExec,
+    scan: &RegionScanExec,
+    ts_name: &str,
+    width: i64,
+) -> Result<()> {
     writeln!(
         s,
         "region={} ts={ts_name} width={width}",
@@ -155,6 +173,11 @@ pub(super) fn plan_identity(
         };
         node = child;
     }
+    Ok(())
+}
+
+/// Writes the literals of the plan expressions; returns false if one cannot be encoded.
+fn write_expr_literals(s: &mut DigestWriter, exprs: &[Arc<dyn PhysicalExpr>]) -> Result<bool> {
     for expr in exprs {
         let mut literals = Vec::new();
         expr.apply(|e| {
@@ -163,10 +186,17 @@ pub(super) fn plan_identity(
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        if !write_literals(&mut s, &literals) {
-            return Ok(None);
+        if !write_literals(s, &literals) {
+            return Ok(false);
         }
     }
+    Ok(true)
+}
+
+/// Writes the scan request apart from the `implied` time filters, and the scan schema;
+/// returns false if a filter literal cannot be encoded.
+fn write_scan(s: &mut DigestWriter, scan: &RegionScanExec, implied: &[usize]) -> Result<bool> {
+    let request = scan.request();
     let mut filters = Vec::new();
     for (i, filter) in request.filters.iter().enumerate() {
         if implied.contains(&i) {
@@ -181,7 +211,7 @@ pub(super) fn plan_identity(
         })?;
         let mut encoded = format!("{filter:?}");
         if !write_literals(&mut encoded, &literals) {
-            return Ok(None);
+            return Ok(false);
         }
         filters.push(encoded);
     }
@@ -208,6 +238,10 @@ pub(super) fn plan_identity(
         )
         .map_err(fmt_err)?;
     }
+    Ok(true)
+}
+
+fn write_config(s: &mut DigestWriter, config: &ConfigOptions) -> Result<()> {
     let mut entries: Vec<_> = config
         .entries()
         .into_iter()
@@ -217,7 +251,7 @@ pub(super) fn plan_identity(
     for entry in entries {
         writeln!(s, "{entry}").map_err(fmt_err)?;
     }
-    Ok(Some(s.0.finalize().into()))
+    Ok(())
 }
 
 /// Appends the protobuf encoding of each literal, or returns false if one cannot be

@@ -48,6 +48,7 @@ use datafusion::physical_plan::{
 use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::Expr;
+use datafusion_physical_expr::PhysicalExpr;
 use table::predicate::implied_time_range_from_exprs;
 use table::table::scan::RegionScanExec;
 
@@ -251,48 +252,11 @@ fn rewrite(
     let Some(scan) = find_scan(agg.input()) else {
         return Ok(None);
     };
-    if *agg.mode() != AggregateMode::Partial {
-        return skip("no_partial_stage");
-    }
-    if agg.group_expr().has_grouping_set()
-        || agg.limit_options().is_some()
-        || *agg.input_order_mode() != InputOrderMode::Linear
-    {
-        return skip("aggregate_shape");
+    let exprs = plan_exprs(agg);
+    if let Some(reason) = ineligible(agg, scan, &exprs) {
+        return skip(reason);
     }
     let request = scan.request();
-    // Dynamic filters change while the query runs. Requests bound to a sequence or a
-    // snapshot read a different view than the one the scanner fingerprints. Metric engine
-    // tables share a physical region, so any write to it would invalidate all of them.
-    if scan.has_pushed_dyn_filters() {
-        return skip("dynamic_filter");
-    }
-    if scan.reads_metric_region() {
-        return skip("metric_engine");
-    }
-    if request.limit.is_some()
-        || request.series_row_selector.is_some()
-        || request.memtable_max_sequence.is_some()
-        || request.memtable_min_sequence.is_some()
-        || request.sst_min_sequence.is_some()
-        || request.snapshot_on_scan
-        || request.skip_sst_files
-        || request.exact_sequence_range
-    {
-        return skip("scan_request");
-    }
-    let exprs = plan_exprs(agg);
-    // A FilterExec absorbs the dynamic filters its input does not take, and they are keyed
-    // by their value at planning time.
-    if exprs.iter().any(|expr| {
-        expr.exists(|e| Ok(e.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
-            .unwrap_or(true)
-    }) {
-        return skip("dynamic_filter");
-    }
-    if has_non_immutable_expr(agg, &exprs) {
-        return skip("not_immutable");
-    }
 
     let metadata = scan.scanner_metadata();
     let ts = metadata.time_index_column();
@@ -304,30 +268,10 @@ fn rewrite(
         return skip("no_time_range");
     };
     let width = SLICE_SECONDS * (1_000_000_000 / ts_unit.factor() as i64);
-    // Rounding the earliest timestamps down to the slice width can underflow.
-    if end
-        .checked_sub(start)
-        .is_none_or(|span| span / width > MAX_SLICES)
-        || start.div_euclid(width).checked_mul(width).is_none()
-    {
-        return skip("too_many_slices");
-    }
-    let mut slices = Vec::new();
-    let mut lo = start;
-    while lo < end {
-        let Some(next) = (lo.div_euclid(width) + 1).checked_mul(width) else {
-            return skip("too_many_slices");
-        };
-        let hi = next.min(end);
-        slices.push((lo, hi));
-        lo = hi;
-    }
-    if slices.len() < 2 {
-        return skip("single_slice");
-    }
-    if !slices.iter().any(|(lo, hi)| hi - lo == width) {
-        return skip("no_full_slice");
-    }
+    let slices = match split_slices(start, end, width) {
+        Ok(slices) => slices,
+        Err(reason) => return skip(reason),
+    };
 
     let Some(identity) = plan_identity(agg, &exprs, scan, &implied, &ts_name, width, config)?
     else {
@@ -387,6 +331,90 @@ fn rewrite(
         state: Mutex::new(None),
         metrics: ExecutionPlanMetricsSet::new(),
     })))
+}
+
+/// Returns why the aggregation over `scan` cannot be cached, if it cannot.
+fn ineligible(
+    agg: &AggregateExec,
+    scan: &RegionScanExec,
+    exprs: &[Arc<dyn PhysicalExpr>],
+) -> Option<&'static str> {
+    if *agg.mode() != AggregateMode::Partial {
+        return Some("no_partial_stage");
+    }
+    if agg.group_expr().has_grouping_set()
+        || agg.limit_options().is_some()
+        || *agg.input_order_mode() != InputOrderMode::Linear
+    {
+        return Some("aggregate_shape");
+    }
+    let request = scan.request();
+    // Dynamic filters change while the query runs. Requests bound to a sequence or a
+    // snapshot read a different view than the one the scanner fingerprints. Metric engine
+    // tables share a physical region, so any write to it would invalidate all of them.
+    if scan.has_pushed_dyn_filters() {
+        return Some("dynamic_filter");
+    }
+    if scan.reads_metric_region() {
+        return Some("metric_engine");
+    }
+    if request.limit.is_some()
+        || request.series_row_selector.is_some()
+        || request.memtable_max_sequence.is_some()
+        || request.memtable_min_sequence.is_some()
+        || request.sst_min_sequence.is_some()
+        || request.snapshot_on_scan
+        || request.skip_sst_files
+        || request.exact_sequence_range
+    {
+        return Some("scan_request");
+    }
+    // A FilterExec absorbs the dynamic filters its input does not take, and they are keyed
+    // by their value at planning time.
+    if exprs.iter().any(|expr| {
+        expr.exists(|e| Ok(e.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
+            .unwrap_or(true)
+    }) {
+        return Some("dynamic_filter");
+    }
+    if has_non_immutable_expr(agg, exprs) {
+        return Some("not_immutable");
+    }
+    None
+}
+
+/// Splits `[start, end)` at the multiples of `width`, or returns why the range is not
+/// worth slicing.
+fn split_slices(
+    start: i64,
+    end: i64,
+    width: i64,
+) -> std::result::Result<Vec<(i64, i64)>, &'static str> {
+    // Rounding the earliest timestamps down to the slice width can underflow.
+    if end
+        .checked_sub(start)
+        .is_none_or(|span| span / width > MAX_SLICES)
+        || start.div_euclid(width).checked_mul(width).is_none()
+    {
+        return Err("too_many_slices");
+    }
+    let mut slices = Vec::new();
+    let mut lo = start;
+    while lo < end {
+        let Some(next) = (lo.div_euclid(width) + 1).checked_mul(width) else {
+            return Err("too_many_slices");
+        };
+        let hi = next.min(end);
+        slices.push((lo, hi));
+        lo = hi;
+    }
+    if slices.len() < 2 {
+        return Err("single_slice");
+    }
+    if !slices.iter().any(|(lo, hi)| hi - lo == width) {
+        return Err("no_full_slice");
+    }
+    Ok(slices)
 }
 
 fn skip(reason: &str) -> Result<Option<Arc<dyn ExecutionPlan>>> {
