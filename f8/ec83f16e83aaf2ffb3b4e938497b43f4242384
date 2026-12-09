@@ -1,0 +1,38 @@
+src/datanode/src/heartbeat.rs
+  s_9b843e2b1a64bd::t_03d206aa081718 335
+  s_9b843e2b1a64bd::t_e2b43aae01d1c4 336
+src/mito2/src/engine/basic_test.rs
+  s_9b843e2b1a64bd::t_ce1fb6431c13bb 912
+  s_9b843e2b1a64bd::t_4708940a793b8e 918-927,929-933
+  s_9b843e2b1a64bd::t_03d206aa081718 873,876,892,928
+  s_9b843e2b1a64bd::t_7f315a487355e4 859-860,898-899
+src/mito2/src/engine.rs
+  s_9b843e2b1a64bd::t_03d206aa081718 564
+  s_9b843e2b1a64bd::t_a734fd1bc47127 111,182,565-567,1986-1987
+src/metric-engine/src/engine.rs
+  s_9b843e2b1a64bd::t_03d206aa081718 1591
+src/datanode/src/metrics.rs
+  s_9b843e2b1a64bd::t_ac6a6a5fc9eae5 69-71
+src/mito2/src/region/opener.rs
+  s_9b843e2b1a64bd::t_414bd1b01534bc 72,79,497,635-653,747-752,832-833,839
+src/mito2/src/worker/handle_manifest.rs
+  s_9b843e2b1a64bd::t_7455c5aa8c4c1c 44,325,330-336
+src/store-api/src/region_engine.rs
+  s_9b843e2b1a64bd::t_ed2698f9b14b4e 1739-1740
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f8ec83f16e83aaf2ffb3b4e938497b43f4242384",
+  "prompts": {},
+  "sessions": {
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
