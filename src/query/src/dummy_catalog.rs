@@ -802,6 +802,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_float_tag_in_list_is_inexact() {
+        use datafusion_expr::{col, lit};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let region_id = RegionId::new(2, 1);
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("f", ConcreteDataType::float64_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let metadata: RegionMetadataRef = Arc::new(builder.build().unwrap());
+        let engine = Arc::new(
+            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone()),
+        );
+        let provider = DummyTableProvider::new(region_id, engine, metadata);
+
+        let float_in = col("f").in_list(vec![lit(1.0_f64), lit(2.0_f64)], false);
+        let float_eq = col("f").eq(lit(1.0_f64));
+
+        assert_eq!(
+            provider
+                .supports_filters_pushdown(&[&float_in, &float_eq])
+                .unwrap(),
+            vec![
+                TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
+            ]
+        );
+    }
+
     fn test_region_id() -> RegionId {
         RegionId::new(1024, 1)
     }

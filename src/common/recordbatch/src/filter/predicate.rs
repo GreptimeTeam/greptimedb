@@ -113,12 +113,34 @@ impl SimplePredicate {
             }
             Expr::InList(in_list) if !in_list.negated => {
                 Self::check_column(&in_list.expr, column_type)?;
+                // DataFusion's physical `InList` compares `ScalarValue` float bit patterns, while
+                // `OrEqChain` compares with Arrow's equality kernel after
+                // `normalize_float_zero_scalar`. They disagree on `-0.0` against `+0.0`: the chain
+                // keeps a row that `IN` excludes. Tag and timestamp `IN` is classified `Exact`, so
+                // no residual filter can correct that; float membership stays with the full
+                // expression.
+                if matches!(
+                    column_type,
+                    Some(DataType::Float16 | DataType::Float32 | DataType::Float64)
+                ) {
+                    return None;
+                }
                 let mut literals = Vec::with_capacity(in_list.list.len());
                 for member in &in_list.list {
                     let Expr::Literal(literal, _) = member else {
                         return None;
                     };
                     if literal.is_null() {
+                        return None;
+                    }
+                    // Nested `InList` membership has no `OrEqChain` equivalent.
+                    if literal.data_type().is_nested() {
+                        return None;
+                    }
+                    if matches!(
+                        literal.data_type(),
+                        DataType::Float16 | DataType::Float32 | DataType::Float64
+                    ) {
                         return None;
                     }
                     literals.push(Self::literal_scalar(literal)?);
@@ -665,6 +687,103 @@ mod tests {
         assert_eq!(
             chain_evaluator.evaluate_array(&input).unwrap(),
             in_evaluator.evaluate_array(&input).unwrap()
+        );
+    }
+
+    #[test]
+    fn in_list_rejects_float_columns() {
+        let float = |value: f64| lit(ScalarValue::Float64(Some(value)));
+
+        for in_list in [
+            col("f").in_list(vec![float(0.0), float(1.0), float(2.0), float(3.0)], false),
+            col("f").in_list(vec![float(-0.0), float(1.0), float(2.0), float(3.0)], false),
+            col("f").in_list(vec![float(f64::NAN), float(1.0)], false),
+            col("f").in_list(vec![float(1.0), float(2.0), float(3.0), float(4.0)], false),
+        ] {
+            assert!(
+                SimplePredicate::try_new(&in_list, Some(&DataType::Float64)).is_none(),
+                "{in_list}"
+            );
+        }
+
+        // Float literals decline the lowering even without a resolved column type.
+        let float_literal = col("f").in_list(vec![float(1.0), float(2.0)], false);
+        assert!(
+            SimplePredicate::try_new(&float_literal, None).is_none(),
+            "{float_literal}"
+        );
+        assert!(
+            SimplePredicate::try_new(&float_literal, Some(&DataType::Int64)).is_none(),
+            "{float_literal}"
+        );
+
+        let float32_literal = col("f").in_list(
+            vec![
+                lit(ScalarValue::Float32(Some(1.0))),
+                lit(ScalarValue::Float32(Some(2.0))),
+            ],
+            false,
+        );
+        for data_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            assert!(
+                SimplePredicate::try_new(&float32_literal, Some(&data_type)).is_none(),
+                "{float32_literal} on {data_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_list_of_non_float_columns_becomes_equality_chain() {
+        let string_list = col("label").in_list(vec![lit("a"), lit("b"), lit("c")], false);
+        assert!(
+            matches!(
+                SimplePredicate::try_new(&string_list, Some(&DataType::Utf8)),
+                Some(SimplePredicate::OrEqChain { .. })
+            ),
+            "{string_list}"
+        );
+
+        let int_list = col("i").in_list(vec![lit(1_i64), lit(2_i64), lit(3_i64)], false);
+        assert!(
+            matches!(
+                SimplePredicate::try_new(&int_list, Some(&DataType::Int64)),
+                Some(SimplePredicate::OrEqChain { .. })
+            ),
+            "{int_list}"
+        );
+    }
+
+    #[test]
+    fn in_list_rejects_nested_literals() {
+        let column_type = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let list = |value: i32| {
+            lit(ScalarValue::List(ScalarValue::new_list(
+                &[ScalarValue::Int32(Some(value))],
+                &DataType::Int32,
+                true,
+            )))
+        };
+        let in_list = col("l").in_list(vec![list(1), list(2), list(3), list(4)], false);
+
+        // `to_scalar` accepts nested literals, so the type itself must be rejected.
+        let Expr::InList(in_list_expr) = &in_list else {
+            panic!("expected an IN list, got {in_list}");
+        };
+        let Expr::Literal(member, _) = &in_list_expr.list[0] else {
+            panic!("expected a literal, got {}", in_list_expr.list[0]);
+        };
+        assert!(SimplePredicate::literal_scalar(member).is_some());
+
+        assert!(
+            SimplePredicate::try_new(&in_list, Some(&column_type)).is_none(),
+            "{in_list}"
+        );
+        assert!(
+            SimpleFilterEvaluator::try_new_with_column_type(&in_list, &|_| Some(
+                column_type.clone()
+            ))
+            .is_none(),
+            "{in_list}"
         );
     }
 
