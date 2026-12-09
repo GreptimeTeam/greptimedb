@@ -279,6 +279,40 @@ pub async fn test_kv_range_with_prefix(kv_backend: &impl KvBackend, prefix: Vec<
     assert_eq!(b"val1", resp.kvs[0].value());
 }
 
+#[cfg(all(test, any(feature = "pg_kvbackend", feature = "mysql_kvbackend")))]
+pub(crate) async fn test_kv_prefix_treats_wildcard_bytes_literally(kv_backend: &impl KvBackend) {
+    let prefix = b"source_%\\/";
+    let matching_key = b"source_%\\/value";
+    // Interpreting the prefix as LIKE syntax would also match this key.
+    let other_key = b"sourceX/value";
+    for key in [matching_key.as_slice(), other_key.as_slice()] {
+        kv_backend
+            .put(PutRequest::new().with_key(key).with_value("value"))
+            .await
+            .unwrap();
+    }
+
+    let read = kv_backend
+        .range(RangeRequest::new().with_prefix(prefix.as_slice()))
+        .await
+        .unwrap();
+    assert_eq!(read.kvs.len(), 1);
+    assert_eq!(read.kvs[0].key(), matching_key);
+
+    let deleted = kv_backend
+        .delete_range(
+            DeleteRangeRequest::new()
+                .with_prefix(prefix.as_slice())
+                .with_prev_kv(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted, 1);
+    assert_eq!(deleted.prev_kvs, read.kvs);
+    assert!(kv_backend.get(matching_key).await.unwrap().is_none());
+    assert!(kv_backend.delete(other_key, true).await.unwrap().is_some());
+}
+
 pub async fn test_kv_range_2(kv_backend: &impl KvBackend) {
     test_kv_range_2_with_prefix(kv_backend, vec![]).await;
 }

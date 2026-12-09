@@ -108,23 +108,17 @@ enum RangeTemplateType {
     Range,
     Full,
     LeftBounded,
+    // Kept distinct for metrics; the SQL uses the same byte bounds as Range.
     Prefix,
 }
 
-/// Builds params for the given range template type.
 impl RangeTemplateType {
-    /// Builds the parameters for the given range template type.
-    /// You can check out the conventions at [RangeRequest]
-    fn build_params(&self, mut key: Vec<u8>, range_end: Vec<u8>) -> Vec<Vec<u8>> {
+    /// Builds the parameters using the bounds defined by [RangeRequest].
+    fn build_params(&self, key: Vec<u8>, range_end: Vec<u8>) -> Vec<Vec<u8>> {
         match self {
-            RangeTemplateType::Point => vec![key],
-            RangeTemplateType::Range => vec![key, range_end],
+            RangeTemplateType::Point | RangeTemplateType::LeftBounded => vec![key],
+            RangeTemplateType::Range | RangeTemplateType::Prefix => vec![key, range_end],
             RangeTemplateType::Full => vec![],
-            RangeTemplateType::LeftBounded => vec![key],
-            RangeTemplateType::Prefix => {
-                key.push(b'%');
-                vec![key]
-            }
         }
     }
 }
@@ -136,7 +130,6 @@ struct RangeTemplate {
     range: String,
     full: String,
     left_bounded: String,
-    prefix: String,
 }
 
 impl RangeTemplate {
@@ -144,10 +137,9 @@ impl RangeTemplate {
     fn get(&self, typ: RangeTemplateType) -> &str {
         match typ {
             RangeTemplateType::Point => &self.point,
-            RangeTemplateType::Range => &self.range,
+            RangeTemplateType::Range | RangeTemplateType::Prefix => &self.range,
             RangeTemplateType::Full => &self.full,
             RangeTemplateType::LeftBounded => &self.left_bounded,
-            RangeTemplateType::Prefix => &self.prefix,
         }
     }
 
@@ -161,15 +153,12 @@ impl RangeTemplate {
 }
 
 fn is_prefix_range(start: &[u8], end: &[u8]) -> bool {
-    if start.len() != end.len() {
-        return false;
+    match (start.split_last(), end.split_last()) {
+        (Some((start_last, start_prefix)), Some((end_last, end_prefix))) => {
+            start_last.checked_add(1) == Some(*end_last) && start_prefix == end_prefix
+        }
+        _ => false,
     }
-    let l = start.len();
-    let same_prefix = start[0..l - 1] == end[0..l - 1];
-    if let (Some(rhs), Some(lhs)) = (start.last(), end.last()) {
-        return same_prefix && (*rhs + 1) == *lhs;
-    }
-    false
 }
 
 /// Determine the template type for range request.
@@ -225,14 +214,12 @@ impl<'a> PgSqlTemplateFactory<'a> {
                 ),
                 full: format!("SELECT k, v FROM {table_ident} ORDER BY k"),
                 left_bounded: format!("SELECT k, v FROM {table_ident} WHERE k >= $1 ORDER BY k"),
-                prefix: format!("SELECT k, v FROM {table_ident} WHERE k LIKE $1 ORDER BY k"),
             },
             delete_template: RangeTemplate {
                 point: format!("DELETE FROM {table_ident} WHERE k = $1 RETURNING k,v;"),
                 range: format!("DELETE FROM {table_ident} WHERE k >= $1 AND k < $2 RETURNING k,v;"),
                 full: format!("DELETE FROM {table_ident} RETURNING k,v"),
                 left_bounded: format!("DELETE FROM {table_ident} WHERE k >= $1 RETURNING k,v;"),
-                prefix: format!("DELETE FROM {table_ident} WHERE k LIKE $1 RETURNING k,v;"),
             },
         }
     }
@@ -1030,10 +1017,11 @@ mod tests {
         prepare_kv_with_prefix, test_kv_batch_delete_with_prefix,
         test_kv_batch_get_concurrent_updates, test_kv_batch_get_with_prefix,
         test_kv_compare_and_put_with_prefix, test_kv_delete_range_with_prefix,
-        test_kv_put_with_prefix, test_kv_range_2_with_prefix, test_kv_range_with_prefix,
-        test_simple_kv_range, test_txn_compare_equal, test_txn_compare_greater,
-        test_txn_compare_less, test_txn_compare_not_equal, test_txn_one_compare_op,
-        text_txn_multi_compare_op, unprepare_kv,
+        test_kv_prefix_treats_wildcard_bytes_literally, test_kv_put_with_prefix,
+        test_kv_range_2_with_prefix, test_kv_range_with_prefix, test_simple_kv_range,
+        test_txn_compare_equal, test_txn_compare_greater, test_txn_compare_less,
+        test_txn_compare_not_equal, test_txn_one_compare_op, text_txn_multi_compare_op,
+        unprepare_kv,
     };
     use crate::test_util::test_certs_dir;
     use crate::{maybe_skip_postgres_integration_test, maybe_skip_postgres15_integration_test};
@@ -1297,6 +1285,13 @@ mod tests {
         prepare_kv_with_prefix(&kv_backend, prefix.to_vec()).await;
         test_kv_range_with_prefix(&kv_backend, prefix.to_vec()).await;
         unprepare_kv(&kv_backend, prefix).await;
+    }
+
+    #[tokio::test]
+    async fn test_pg_prefix_treats_wildcard_bytes_literally() {
+        maybe_skip_postgres_integration_test!();
+        let kv_backend = build_pg_kv_backend("literal-prefix-test").await.unwrap();
+        test_kv_prefix_treats_wildcard_bytes_literally(&kv_backend).await;
     }
 
     #[tokio::test]
