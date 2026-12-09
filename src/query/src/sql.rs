@@ -903,6 +903,13 @@ pub fn show_query_option(
             .get::<crate::options::NativePromqlExtension>()
             .is_some_and(|options| options.requested)
             .to_string(),
+        "query.experimental_slice_agg_cache" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::SliceAggCacheExtension>()
+            .is_some_and(|options| options.enabled)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -1880,6 +1887,41 @@ mod test {
         );
     }
 
+    /// `SHOW query.experimental_slice_agg_cache` reports the session value over the engine
+    /// default.
+    #[test]
+    fn test_show_experimental_slice_agg_cache() {
+        const SLICE_AGG_CACHE: &str = "query.experimental_slice_agg_cache";
+        for default in [false, true] {
+            let engine = QueryEngineFactory::new(
+                catalog::memory::MemoryCatalogManager::with_default_setup(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                crate::options::QueryOptions {
+                    experimental_slice_agg_cache: default,
+                    ..Default::default()
+                },
+            )
+            .query_engine();
+            let query_ctx = Arc::new(QueryContextBuilder::default().build());
+            assert_eq!(
+                default.to_string(),
+                exec_show_option(engine.as_ref(), query_ctx.clone(), SLICE_AGG_CACHE)
+            );
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(SLICE_AGG_CACHE, &(!default).to_string())
+                .unwrap();
+            assert_eq!(
+                (!default).to_string(),
+                exec_show_option(engine.as_ref(), query_ctx, SLICE_AGG_CACHE)
+            );
+        }
+    }
+
     /// A query engine that only states the native route option.
     fn native_promql_engine(experimental_native_promql: bool) -> crate::QueryEngineRef {
         QueryEngineFactory::new(
@@ -1902,15 +1944,21 @@ mod test {
         engine: &dyn QueryEngine,
         query_ctx: Arc<session::context::QueryContext>,
     ) -> String {
+        exec_show_option(engine, query_ctx, NATIVE_PROMQL)
+    }
+
+    /// Runs `SHOW <option>` for a supported query option and returns the value it reports.
+    fn exec_show_option(
+        engine: &dyn QueryEngine,
+        query_ctx: Arc<session::context::QueryContext>,
+        option: &str,
+    ) -> String {
         let stmt = ShowVariables {
-            variable: ObjectName::from(vec![
-                Ident::new("query"),
-                Ident::new("experimental_native_promql"),
-            ]),
+            variable: ObjectName::from(option.split('.').map(Ident::new).collect::<Vec<_>>()),
         };
         let output = show_query_option(stmt, query_ctx, engine)
             .unwrap()
-            .expect("the native route option is a supported query option");
+            .unwrap_or_else(|| panic!("{option} is a supported query option"));
         let OutputData::RecordBatches(record) = output.data else {
             unreachable!("SHOW answers record batches")
         };
