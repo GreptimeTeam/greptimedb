@@ -179,7 +179,7 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
@@ -560,11 +560,16 @@ impl MitoEngine {
             .map(|region| region.region_statistic())
     }
 
-    /// Refreshes SST and memtable usage for heartbeats, including both halves of physical metric regions.
-    pub fn refresh_region_storage_stats(&self) {
-        for region in self.inner.workers.all_regions() {
-            region.refresh_storage_stats();
+    /// Refreshes each live region's heartbeat sample while the caller is running.
+    /// Returns false if the refresh was interrupted.
+    pub fn refresh_region_storage_stats_while(&self, running: impl Fn() -> bool) -> bool {
+        for region in self.inner.workers.region_weak_refs() {
+            if !running() {
+                return false;
+            }
+            MitoRegion::refresh_storage_stats(&region);
         }
+        running()
     }
 
     /// Returns primary key encoding of the region.

@@ -39,8 +39,8 @@ pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use common_base::Plugins;
@@ -77,8 +77,8 @@ use crate::memtable::{MemtableBuilderProvider, MemtableId};
 use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
-    CatchupRegions, CatchupRegionsRef, MitoRegionRef, OpeningRegions, OpeningRegionsRef, RegionMap,
-    RegionMapRef,
+    CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
+    OpeningRegionsRef, RegionMap, RegionMapRef,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, BulkInsertRequest, DdlRequest, OptionOutputTx,
@@ -481,6 +481,12 @@ impl WorkerGroup {
         self.workers
             .iter()
             .flat_map(|worker| worker.regions.list_regions())
+    }
+
+    pub(crate) fn region_weak_refs(&self) -> impl Iterator<Item = Weak<MitoRegion>> + use<'_> {
+        self.workers
+            .iter()
+            .flat_map(|worker| worker.regions.region_weak_refs())
     }
 
     pub(crate) fn object_store_manager(&self) -> &ObjectStoreManagerRef {

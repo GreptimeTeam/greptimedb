@@ -870,10 +870,10 @@ async fn test_heartbeat_storage_stats_snapshot() {
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    engine.refresh_region_storage_stats();
+    assert!(engine.refresh_region_storage_stats_while(|| true));
     put_rows(&engine, region_id, rows).await;
     assert_eq!(engine.heartbeat_statistic(region_id).unwrap().num_rows, 0);
-    engine.refresh_region_storage_stats();
+    assert!(engine.refresh_region_storage_stats_while(|| true));
     let before_flush = engine.heartbeat_statistic(region_id).unwrap();
     assert_eq!(before_flush.num_rows, 10);
     assert!(before_flush.memtable_size > 0);
@@ -889,7 +889,7 @@ async fn test_heartbeat_storage_stats_snapshot() {
     assert_eq!(cached.memtable_size, before_flush.memtable_size);
     assert_eq!(cached.wal_size, before_flush.wal_size);
     assert_eq!(cached.manifest, fresh.manifest);
-    engine.refresh_region_storage_stats();
+    assert!(engine.refresh_region_storage_stats_while(|| true));
     assert_eq!(
         engine.heartbeat_statistic(region_id).unwrap().sst_num,
         fresh.sst_num
@@ -906,15 +906,18 @@ async fn test_heartbeat_storage_stats_snapshot() {
         },
     )
     .await;
-    flush_region(&engine, region_id, None).await;
-    let reopened_files = engine.region_statistic(region_id).unwrap();
-    assert!(reopened_files.num_rows > fresh.num_rows);
+    // Keep the second batch in the WAL. Opening must seed the first report after replay.
+    let before_close = engine.region_statistic(region_id).unwrap();
+    assert_eq!(before_close.num_rows, fresh.num_rows + 10);
     reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
     let recovered = engine.heartbeat_statistic(region_id).unwrap();
-    assert_eq!(recovered.sst_size, reopened_files.sst_size);
-    assert_eq!(recovered.num_rows, reopened_files.num_rows);
-    assert_eq!(recovered.min_timestamp, reopened_files.min_timestamp);
-    assert_eq!(recovered.max_timestamp, reopened_files.max_timestamp);
+    let live = engine.region_statistic(region_id).unwrap();
+    assert!(live.memtable_size > 0);
+    assert_eq!(recovered.memtable_size, live.memtable_size);
+    assert_eq!(recovered.sst_size, fresh.sst_size);
+    assert_eq!(recovered.num_rows, before_close.num_rows);
+    assert_eq!(recovered.min_timestamp, before_close.min_timestamp);
+    assert_eq!(recovered.max_timestamp, before_close.max_timestamp);
 
     put_rows(
         &engine,
@@ -925,8 +928,8 @@ async fn test_heartbeat_storage_stats_snapshot() {
         },
     )
     .await;
-    engine.refresh_region_storage_stats();
-    old_region.refresh_storage_stats();
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    crate::region::MitoRegion::refresh_storage_stats(&Arc::downgrade(&old_region));
     assert_eq!(
         engine.heartbeat_statistic(region_id).unwrap().num_rows,
         recovered.num_rows + 10

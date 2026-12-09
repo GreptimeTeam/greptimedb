@@ -486,7 +486,10 @@ async fn test_flush_collects_objects_below_the_watermark(#[case] ack_mode: AckMo
 #[case(AckMode::Durable)]
 #[case(AckMode::Enqueued)]
 #[tokio::test]
-async fn test_reopen_after_crash_replays_durable_entries_once(#[case] ack_mode: AckMode) {
+async fn test_reopen_after_crash_replays_durable_entries_once(
+    #[case] ack_mode: AckMode,
+    #[values(false, true)] replay_in_catchup: bool,
+) {
     let mut env = TestEnv::with_prefix("object-store-wal-crash").await;
     let object_store = memory_store();
     let store = open_store(&object_store, ack_mode).await;
@@ -506,9 +509,26 @@ async fn test_reopen_after_crash_replays_durable_entries_once(#[case] ack_mode: 
 
     let store = open_store(&object_store, ack_mode).await;
     let engine = new_engine(&mut env, store.clone()).await;
-    open_region(&engine, REGION_A, &table_dir, &[])
-        .await
-        .unwrap();
+    if replay_in_catchup {
+        engine
+            .handle_request(
+                REGION_A,
+                RegionRequest::Open(RegionOpenRequest {
+                    skip_wal_replay: true,
+                    ..open_request(&table_dir)
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(0, engine.heartbeat_statistic(REGION_A).unwrap().num_rows);
+        catchup_result(spawn_catchup(&engine, false, None))
+            .await
+            .unwrap();
+    } else {
+        open_region(&engine, REGION_A, &table_dir, &[])
+            .await
+            .unwrap();
+    }
 
     assert_eq!(
         RegionRecoveryState {
@@ -520,7 +540,7 @@ async fn test_reopen_after_crash_replays_durable_entries_once(#[case] ack_mode: 
     );
     assert_eq!(entry_id(1, 1), latest(&store, REGION_A));
     assert_eq!(rows_before, scan_rows(&engine, REGION_A).await);
-    assert_eq!(3, engine.get_region_statistic(REGION_A).unwrap().num_rows);
+    assert_replayed_heartbeat_stats(&engine);
 }
 
 #[rstest]
@@ -1724,6 +1744,18 @@ async fn memtable_rows(engine: &MitoEngine) -> u64 {
     region_recovery_state(engine, REGION_A).await.memtable_rows
 }
 
+/// Checks the first heartbeat after recovering the three durable rows of [`REGION_A`].
+fn assert_replayed_heartbeat_stats(engine: &MitoEngine) {
+    let live = engine.region_statistic(REGION_A).unwrap();
+    assert_eq!(3, live.num_rows);
+    assert!(live.memtable_size > 0);
+    let heartbeat = engine.heartbeat_statistic(REGION_A).unwrap();
+    assert_eq!(live.num_rows, heartbeat.num_rows);
+    assert_eq!(live.memtable_size, heartbeat.memtable_size);
+    assert_eq!(live.min_timestamp, heartbeat.min_timestamp);
+    assert_eq!(live.max_timestamp, heartbeat.max_timestamp);
+}
+
 /// Writes row 3 to [REGION_A] without the WAL.
 async fn put_row_without_wal(engine: &MitoEngine, schema: &[api::v1::ColumnSchema]) {
     let request = RegionPutRequest {
@@ -2062,6 +2094,7 @@ async fn test_catchup_again_drops_rows_written_without_wal() {
         .unwrap();
     assert!(is_replaced(engine, &w.waiting));
     assert_eq!(3, memtable_rows(engine).await);
+    assert_replayed_heartbeat_stats(engine);
 }
 
 /// A catchup again whose replay falls short keeps the region's instance with its rows, and a

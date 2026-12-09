@@ -633,7 +633,7 @@ impl RegionOpener {
         // Updates region options by manifest before creating version.
         let mut initial_ssts = SstStatistics::default();
         let version =
-            version_builder_from_manifest_metadata(&manifest, metadata, mutable, region_options)
+            version_builder_from_manifest_fields(&manifest, metadata, mutable, region_options)
                 .add_series_indexes(
                     file_purger.clone(),
                     manifest
@@ -830,7 +830,7 @@ fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -
 }
 
 /// Restores the version fields other than files and series indexes.
-pub(crate) fn version_builder_from_manifest_metadata(
+pub(crate) fn version_builder_from_manifest_fields(
     manifest: &RegionManifest,
     metadata: RegionMetadataRef,
     mutable: TimePartitions,
