@@ -771,4 +771,28 @@ mod tests {
             assert_eq!(parse_batch_size(value), expected, "{value:?}");
         }
     }
+
+    #[test]
+    fn test_range_bounds_preserve_metric_labels() {
+        let cases: &[(&[u8], &[u8], &str)] = &[
+            (b"key", b"", "Point"),
+            (b"\0", b"\0", "Full"),
+            (b"key", b"\0", "LeftBounded"),
+            (b"", b"\0", "LeftBounded"),
+            (b"\xff\xff", b"\0", "LeftBounded"),
+            (b"prefix/", b"prefix0", "Prefix"),
+            (b"a", b"z", "Range"),
+            (b"a\xff", b"b", "Range"),
+            // A last byte of 0xff must not wrap to zero for reversed bounds.
+            (b"a\xff", b"a\0", "Range"),
+        ];
+
+        for &(key, range_end, expected) in cases {
+            assert_eq!(
+                range_template(key, range_end).as_ref(),
+                expected,
+                "key={key:?}, range_end={range_end:?}"
+            );
+        }
+    }
 }
