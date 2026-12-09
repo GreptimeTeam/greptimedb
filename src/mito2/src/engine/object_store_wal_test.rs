@@ -59,7 +59,6 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::listener::{EventListener, FlushCancellationListener};
-use crate::engine::object_store_wal_recovery_test::scan_rows;
 use crate::engine::open_test::new_dummy_fetcher;
 use crate::engine::region_hook::{RegionHook, RegionHookRef};
 use crate::error::Error;
@@ -202,6 +201,20 @@ pub(crate) async fn count_rows(engine: &MitoEngine, region_id: RegionId) -> usiz
         .iter()
         .map(|batch| batch.num_rows())
         .sum()
+}
+
+/// Returns every row of the region as a table, so two scans can be compared
+/// row by row.
+pub(crate) async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .pretty_print()
+        .unwrap()
 }
 
 /// Returns the ids of the entries the store still hands out for `region_id`.
@@ -575,11 +588,11 @@ pub(crate) async fn count_ssts(store: &ObjectStore, region_dir: &str) -> usize {
         .count()
 }
 
-/// The commit a stale writer makes late.
+/// What the old leader commits late.
 enum StaleCommit {
-    /// The commit of a request, such as a flush.
+    /// The edit of a region request.
     Request(RegionRequest),
-    /// The commit that ends staging, which staged an edit.
+    /// The staged edit, committed when a Leader role change ends staging.
     EndStaging,
 }
 
@@ -744,8 +757,27 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     assert!(!store.exists(&delta).await.unwrap());
     let held_manifest = held.manifest_ctx.manifest().await;
     // The old leader's rows 0..9 and the new holder's rows 9..12.
-    assert_eq!(12, count_rows(&new_holder, region_id).await);
-    let held_rows = scan_rows(&new_holder, region_id).await;
+    let expected_rows = sorted_lines(
+        "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| 0     | 0.0     | 1970-01-01T00:00:00 |
+| 1     | 1.0     | 1970-01-01T00:00:01 |
+| 2     | 2.0     | 1970-01-01T00:00:02 |
+| 3     | 3.0     | 1970-01-01T00:00:03 |
+| 4     | 4.0     | 1970-01-01T00:00:04 |
+| 5     | 5.0     | 1970-01-01T00:00:05 |
+| 6     | 6.0     | 1970-01-01T00:00:06 |
+| 7     | 7.0     | 1970-01-01T00:00:07 |
+| 8     | 8.0     | 1970-01-01T00:00:08 |
+| 9     | 9.0     | 1970-01-01T00:00:09 |
+| 10    | 10.0    | 1970-01-01T00:00:10 |
+| 11    | 11.0    | 1970-01-01T00:00:11 |
++-------+---------+---------------------+",
+    );
+    let rows = scan_rows(&new_holder, region_id).await;
+    assert_eq!(expected_rows, sorted_lines(&rows));
     let entry_ids = stored_entry_ids(&log_store, region_id).await;
     // The WAL still holds the old leader's last rows.
     assert!(entry_ids.contains(&last_entry_id), "{entry_ids:?}");
@@ -792,7 +824,16 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
     let reopened = new_holder.get_region(region_id).unwrap();
     assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
-    assert_eq!(held_rows, scan_rows(&new_holder, region_id).await);
+    let rows = scan_rows(&new_holder, region_id).await;
+    assert_eq!(expected_rows, sorted_lines(&rows));
+}
+
+/// Returns the lines of a table that [scan_rows] printed in sorted order, since the order of a
+/// scan's rows is unspecified.
+fn sorted_lines(table: &str) -> Vec<&str> {
+    let mut lines: Vec<_> = table.lines().collect();
+    lines.sort_unstable();
+    lines
 }
 
 #[tokio::test]

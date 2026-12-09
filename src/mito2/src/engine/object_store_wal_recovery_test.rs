@@ -29,7 +29,6 @@ use api::v1::Rows;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
-use common_recordbatch::RecordBatches;
 use common_wal::config::object_store::{
     AckMode, CorruptedSegmentAction, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig,
 };
@@ -53,13 +52,13 @@ use store_api::region_request::{
     PathType, RegionCatchupRequest, RegionCloseRequest, RegionDropRequest, RegionFlushRequest,
     RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest, ReplayCheckpoint,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::RegionId;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::object_store_wal_test::{
-    CANDIDATE_LEASE_ID, is_replaced, next_manifest_version, wait_until,
+    CANDIDATE_LEASE_ID, is_replaced, next_manifest_version, scan_rows, wait_until,
 };
 use crate::engine::pending_tail_test::set_pending_tails;
 use crate::manifest::action::{
@@ -192,20 +191,6 @@ fn rows(schema: &[api::v1::ColumnSchema], start: usize, end: usize) -> Rows {
         schema: schema.to_vec(),
         rows: build_rows(start, end),
     }
-}
-
-/// Returns every row of the region as a table, so two scans can be compared
-/// row by row.
-pub(crate) async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
-    let stream = engine
-        .scan_to_stream(region_id, ScanRequest::default())
-        .await
-        .unwrap();
-    RecordBatches::try_collect(stream)
-        .await
-        .unwrap()
-        .pretty_print()
-        .unwrap()
 }
 
 fn region(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
