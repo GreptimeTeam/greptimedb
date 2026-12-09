@@ -125,9 +125,11 @@ pub(crate) struct SliceCacheStore {
     /// idle timeout passes: they would pay for the extra grouping without being cached.
     oversized: Cache<PlanDigest, ()>,
     /// Plans seen once. A plan is rewritten only when it comes again, so a query that runs
-    /// once does not pay for the extra slice grouping.
+    /// once does not pay for the extra slice grouping. Each lookup renews the entry, so a
+    /// plan that keeps coming is never taken for a first run again.
     seen: Cache<PlanDigest, ()>,
-    /// An aggregation stops collecting states for the cache once they exceed this size.
+    /// An aggregation stops collecting states for the cache once they exceed this size, a
+    /// quarter of the cache, so one plan cannot fill it.
     max_collect_bytes: usize,
     /// The size of `entries` last added to [SLICE_AGG_CACHE_BYTES], which sums the
     /// caches of all engines in the process.
@@ -175,12 +177,9 @@ impl SliceCacheStore {
                 .build(),
             seen: Cache::builder()
                 .max_capacity(SEEN_PLANS_CAPACITY)
-                .time_to_live(idle_timeout)
+                .time_to_idle(idle_timeout)
                 .build(),
-            max_collect_bytes: options
-                .experimental_slice_agg_cache_max_collect_size
-                .unwrap_or(options.experimental_slice_agg_cache_size / 4)
-                .as_bytes() as usize,
+            max_collect_bytes: (options.experimental_slice_agg_cache_size / 4).as_bytes() as usize,
             reported_bytes: AtomicU64::new(0),
         }
     }
@@ -411,6 +410,14 @@ fn rewrite(
         return skip("scan_request");
     }
     let exprs = plan_exprs(agg);
+    // A FilterExec absorbs the dynamic filters its input does not take, and they are keyed
+    // by their value at planning time.
+    if exprs.iter().any(|expr| {
+        expr.exists(|e| Ok(e.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()))
+            .unwrap_or(true)
+    }) {
+        return skip("dynamic_filter");
+    }
     if has_non_immutable_expr(agg, &exprs) {
         return skip("not_immutable");
     }
@@ -424,12 +431,7 @@ fn rewrite(
     let Some((start, end, implied)) = slicing_range(&request.filters, &ts_name, ts_unit) else {
         return skip("no_time_range");
     };
-    let Some(width) = Timestamp::new_second(SLICE_SECONDS)
-        .convert_to(ts_unit)
-        .map(|t| t.value())
-    else {
-        return Ok(None);
-    };
+    let width = SLICE_SECONDS * (1_000_000_000 / ts_unit.factor() as i64);
     // Rounding the earliest timestamps down to the slice width can underflow.
     if end
         .checked_sub(start)
@@ -878,7 +880,7 @@ impl ExecState {
     /// the states exceed [SliceCacheStore::max_collect_bytes] or the memory pool refuses
     /// them; the query goes on either way.
     fn collect(&self, part: RecordBatch, collected: &mut Collected) {
-        if self.overflow.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed) {
+        if self.gave_up() {
             collected.clear();
             return;
         }
@@ -886,16 +888,27 @@ impl ExecState {
         if self.collected_bytes.fetch_add(size, Ordering::Relaxed) + size
             > self.store.max_collect_bytes
         {
-            self.overflow.store(true, Ordering::Relaxed);
-            collected.clear();
+            self.overflow.store(true, Ordering::SeqCst);
+            self.give_up(collected);
             return;
         }
         if collected.reservation.try_grow(size).is_err() {
-            self.failed.store(true, Ordering::Relaxed);
-            collected.clear();
+            self.failed.store(true, Ordering::SeqCst);
+            self.give_up(collected);
             return;
         }
         collected.batches.push(part);
+    }
+
+    fn gave_up(&self) -> bool {
+        self.overflow.load(Ordering::SeqCst) || self.failed.load(Ordering::SeqCst)
+    }
+
+    /// Releases the states of this partition and of those already finished, which would
+    /// otherwise hold query memory until the query ends.
+    fn give_up(&self, collected: &mut Collected) {
+        collected.clear();
+        self.collected.lock().unwrap().clear();
     }
 
     /// Called when a partition ran to its end. The last one hands the collected states to
@@ -910,8 +923,16 @@ impl ExecState {
         schema: SchemaRef,
         context: Arc<TaskContext>,
     ) {
-        if !collected.batches.is_empty() {
-            self.collected.lock().unwrap().push(collected);
+        {
+            // Checked under the lock: a partition giving up clears the shared states after
+            // setting its flag, so states pushed here are either cleared by it or see the
+            // flag.
+            let mut shared = self.collected.lock().unwrap();
+            if self.gave_up() {
+                shared.clear();
+            } else if !collected.batches.is_empty() {
+                shared.push(collected);
+            }
         }
         if self.running.fetch_sub(1, Ordering::SeqCst) != 1 || self.failed.load(Ordering::SeqCst) {
             return;
@@ -1239,22 +1260,45 @@ impl ExecutionPlan for SliceAggExec {
 mod tests {
     use arrow::datatypes::Field;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::physical_plan::empty::EmptyExec;
 
     use super::*;
 
     fn exec_state() -> ExecState {
+        exec_state_with(SliceCacheStore::new(&QueryOptions::default()), 1)
+    }
+
+    fn exec_state_with(store: SliceCacheStore, partitions: usize) -> ExecState {
         ExecState {
             identity: [0; 32],
-            store: Arc::new(SliceCacheStore::new(&QueryOptions::default())),
+            store: Arc::new(store),
             hits: Mutex::new(Vec::new()),
             hit_slices: HashSet::new(),
             pending: HashMap::new(),
             collected: Mutex::new(Vec::new()),
             collected_bytes: AtomicUsize::new(0),
             overflow: AtomicBool::new(false),
-            running: AtomicUsize::new(1),
+            running: AtomicUsize::new(partitions),
             failed: AtomicBool::new(false),
         }
+    }
+
+    fn collected(pool: &Arc<dyn MemoryPool>) -> Collected {
+        Collected {
+            batches: Vec::new(),
+            reservation: MemoryConsumer::new("test").register(pool),
+        }
+    }
+
+    fn finish(state: &Arc<ExecState>, collected: Collected) {
+        let schema = batch().schema();
+        state.finish_partition(
+            collected,
+            Arc::new(EmptyExec::new(schema.clone())),
+            SliceColumn { index: 0, width: 1 },
+            schema,
+            Arc::new(TaskContext::default()),
+        );
     }
 
     fn batch() -> RecordBatch {
@@ -1269,10 +1313,7 @@ mod tests {
         let state = exec_state();
         let pool: Arc<dyn MemoryPool> =
             Arc::new(GreedyMemoryPool::new(batch().get_array_memory_size() + 1));
-        let mut collected = Collected {
-            batches: Vec::new(),
-            reservation: MemoryConsumer::new("test").register(&pool),
-        };
+        let mut collected = collected(&pool);
         state.collect(batch(), &mut collected);
         assert_eq!(1, collected.batches.len());
         assert!(!state.failed.load(Ordering::SeqCst));
@@ -1281,5 +1322,46 @@ mod tests {
         assert!(state.failed.load(Ordering::SeqCst));
         assert!(collected.batches.is_empty());
         assert_eq!(0, pool.reserved());
+    }
+
+    /// Until every partition has finished, the states of those that did stay out of the
+    /// cache: a cancelled partition never finishes, so its execution caches nothing.
+    #[test]
+    fn test_states_wait_for_every_partition() {
+        let state = Arc::new(exec_state_with(
+            SliceCacheStore::new(&QueryOptions::default()),
+            2,
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let mut first = collected(&pool);
+        state.collect(batch(), &mut first);
+        finish(&state, first);
+
+        assert_eq!(1, state.collected.lock().unwrap().len());
+        assert_eq!(1, state.running.load(Ordering::SeqCst));
+    }
+
+    /// States over the collect limit stop caching for the plan and release the memory of
+    /// the partitions that already finished.
+    #[test]
+    fn test_overflow_releases_finished_partitions() {
+        let size = batch().get_array_memory_size();
+        let mut store = SliceCacheStore::new(&QueryOptions::default());
+        store.max_collect_bytes = size * 3 / 2;
+        let state = Arc::new(exec_state_with(store, 2));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+
+        let mut first = collected(&pool);
+        state.collect(batch(), &mut first);
+        finish(&state, first);
+        assert_eq!(size, pool.reserved());
+
+        let mut second = collected(&pool);
+        state.collect(batch(), &mut second);
+        assert_eq!(0, pool.reserved());
+
+        finish(&state, second);
+        assert!(state.collected.lock().unwrap().is_empty());
+        assert!(state.store.oversized.contains_key(&state.identity));
     }
 }
