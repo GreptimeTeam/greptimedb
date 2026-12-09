@@ -95,6 +95,8 @@ pub const TABLE_ID_SEQ: &str = "table_id";
 pub const FLOW_ID_SEQ: &str = "flow_id";
 pub const METASRV_DATA_DIR: &str = "metasrv";
 
+const ELECTION_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 // The datastores that implements metadata kvbackend.
 #[derive(Clone, Debug, PartialEq, Serialize, Default, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -756,6 +758,7 @@ impl Metasrv {
                         let res = election.register_candidate(&node_info).await;
                         if let Err(e) = res {
                             warn!(e; "Metasrv register candidate error");
+                            tokio::time::sleep(ELECTION_RETRY_DELAY).await;
                         }
                     }
                 });
@@ -768,10 +771,13 @@ impl Metasrv {
                 let _handle = common_runtime::spawn_global(async move {
                     while started.load(Ordering::Acquire) {
                         let res = election.campaign().await;
-                        if let Err(e) = res {
+                        if let Err(e) = &res {
                             warn!(e; "Metasrv election error");
                         }
                         election.reset_campaign().await;
+                        if res.is_err() {
+                            tokio::time::sleep(ELECTION_RETRY_DELAY).await;
+                        }
                         info!("Metasrv re-initiate election");
                     }
                     info!("Metasrv stopped");
