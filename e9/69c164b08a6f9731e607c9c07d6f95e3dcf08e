@@ -1,0 +1,30 @@
+src/store-api/src/region_request.rs
+  s_17057bba187655::t_b973dce754845c 47,979,1000-1005,1007-1032,1034,1045,1571,2432-2433,2435,2448
+  s_9b843e2b1a64bd::t_c3c180229638c1 1006,2413-2425,2431,2434,2447
+src/common/grpc-expr/src/alter.rs
+  s_17057bba187655::t_b973dce754845c 32,213-214
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e969c164b08a6f9731e607c9c07d6f95e3dcf08e",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
