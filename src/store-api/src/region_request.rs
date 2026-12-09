@@ -1009,6 +1009,15 @@ impl SketchIndexOptions {
         }
         #[cfg(feature = "enterprise")]
         {
+            ensure!(
+                !column.data_type.is_json2(),
+                InvalidRawRegionRequestSnafu {
+                    err: format!(
+                        "Sketch indexes on JSON2 column {} are unsupported",
+                        column.name
+                    ),
+                }
+            );
             match self {
                 Self::Hll(precision) => column
                     .set_hll_options(&datatypes::schema::HllOptions {
@@ -2363,6 +2372,38 @@ mod tests {
 
     use super::*;
     use crate::metadata::RegionMetadataBuilder;
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_alter_json2_sketch_indexes() {
+        use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+        use datatypes::types::json_type::JsonNativeType;
+
+        let mut column = ColumnSchema::new(
+            "payload",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        for (options, kind, key) in [
+            (SketchIndexOptions::Hll(12), SketchIndexKind::Hll, HLL_KEY),
+            (SketchIndexOptions::Kll(128), SketchIndexKind::Kll, KLL_KEY),
+            (SketchIndexOptions::Mg(32), SketchIndexKind::Mg, MG_KEY),
+        ] {
+            let err = options.apply(&mut column).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Sketch indexes on JSON2 column payload")
+            );
+            assert!(!column.metadata().contains_key(key));
+
+            // Legacy declarations can still be removed.
+            column
+                .mut_metadata()
+                .insert(key.to_string(), "{}".to_string());
+            kind.apply(&mut column).unwrap();
+            assert!(!column.metadata().contains_key(key));
+        }
+    }
 
     #[test]
     fn sketch_index_wire_feature_boundary() {

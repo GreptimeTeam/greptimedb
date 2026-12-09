@@ -328,6 +328,8 @@ impl TableOptions {
             for key in [
                 PRIMARY_KEY_ENCODING,
                 MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+                #[cfg(feature = "enterprise")]
+                SketchWindow::KEY,
             ] {
                 if kvs.contains_key(key) {
                     return PhysicalTableOptionSnafu { key }.fail();
