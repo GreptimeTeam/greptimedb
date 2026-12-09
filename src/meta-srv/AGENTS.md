@@ -125,6 +125,9 @@ Helpers: `src/meta-srv/src/mocks.rs`, `src/meta-srv/src/test_util.rs`,
   leader change.
 - Region lease renewal timing and the supervisor's check interval must be
   coordinated, or a region can appear active on two datanodes.
+- Distributed rolling upgrades proceed `metasrv -> datanode -> frontend`: a
+  newer `metasrv` must remain compatible with older `datanode`s and `frontend`s
+  until they upgrade.
 
 ## Maintenance contract
 

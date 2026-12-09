@@ -1,4 +1,4 @@
--- Regression coverage for non-append COUNT with metadata aggregation off (the default).
+-- Count visible rows across overwrites, deletes, flushes, and compaction.
 CREATE TABLE metadata_count_test (
   host STRING,
   ts TIMESTAMP TIME INDEX,

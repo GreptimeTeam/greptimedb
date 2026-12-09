@@ -9,7 +9,7 @@ PARTITION ON COLUMNS (host) (
 );
 
 INSERT INTO t_analyze_verbose_remote_metrics_extension VALUES
-('2024-02-04 00:00:00+0000', 'host_a', 1),
-('2024-02-04 00:01:00+0000', 'host_z', 2);
+('2024-02-04 00:00:00+0000', 'a', 1),
+('2024-02-04 00:01:00+0000', 'z', 2);
 
 ADMIN FLUSH_TABLE('t_analyze_verbose_remote_metrics_extension');
