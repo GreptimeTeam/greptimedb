@@ -729,13 +729,23 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
         assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
 
-        let memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
+        let oversized_memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
             common_memory_manager::Error::MemoryLimitExceeded {
                 requested_bytes: 2048,
                 limit_bytes: 1024,
             },
         );
-        let err = map_flight_stream_error(tonic::Status::from(memory_err));
+        let err = map_flight_stream_error(tonic::Status::from(oversized_memory_err));
+        assert_eq!(err.status_code(), StatusCode::RateLimited);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let contended_memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes: 512,
+                limit_bytes: 1024,
+            },
+        );
+        let err = map_flight_stream_error(tonic::Status::from(contended_memory_err));
         assert_eq!(err.status_code(), StatusCode::RateLimited);
         assert_eq!(err.retry_hint(), RetryHint::Retryable);
     }

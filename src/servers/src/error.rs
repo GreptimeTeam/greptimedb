@@ -819,7 +819,14 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
-            MemoryLimitExceeded { .. } | WriteRejected { .. } => StatusCode::RateLimited,
+            MemoryLimitExceeded { source, .. } => match source {
+                common_memory_manager::Error::MemoryAcquireTimeout { .. } => {
+                    StatusCode::RuntimeResourcesExhausted
+                }
+                common_memory_manager::Error::MemorySemaphoreClosed => StatusCode::Unexpected,
+                _ => StatusCode::RateLimited,
+            },
+            WriteRejected { .. } => StatusCode::RateLimited,
 
             GreptimeProto { source, .. } => source.status_code(),
             Partition { source, .. } => source.status_code(),
@@ -905,8 +912,23 @@ impl IntoResponse for Error {
 }
 
 /// Converts an [`ErrorExt`] to an [`HttpStatusCode`], returning `503 Service Unavailable`
-/// for retryable errors that would otherwise map to a non-retryable status (such as `400` or `500`).
-pub fn error_to_http_status(error: &dyn ErrorExt) -> HttpStatusCode {
+/// for retryable errors that would otherwise map to a non-retryable status (such as `400` or `500`),
+/// and `413 Payload Too Large` when a request's own size exceeds the memory limit.
+pub(crate) fn error_to_http_status(error: &dyn ErrorExt) -> HttpStatusCode {
+    if let Some(Error::MemoryLimitExceeded {
+        source:
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes,
+                limit_bytes,
+            },
+        ..
+    }) = error.as_any().downcast_ref::<Error>()
+        && *limit_bytes > 0
+        && *requested_bytes > *limit_bytes
+    {
+        return HttpStatusCode::PAYLOAD_TOO_LARGE;
+    }
+
     let status = status_code_to_http_status(&error.status_code());
     if error.retry_hint().is_retryable()
         && !matches!(

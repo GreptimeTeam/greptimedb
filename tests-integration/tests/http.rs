@@ -4028,8 +4028,8 @@ pub async fn test_influxdb_write_decoded_body_charged(store_type: StorageType) {
         .await;
     assert_eq!(
         res.status(),
-        StatusCode::TOO_MANY_REQUESTS,
-        "decoded body larger than the aggregate quota must be rejected with 429"
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "decoded body larger than the aggregate quota must be rejected with 413"
     );
 
     // The server still serves a small compressed write within the quota.
@@ -20269,8 +20269,8 @@ pub async fn test_http_memory_limit(store_type: StorageType) {
 
     assert_eq!(
         res.status(),
-        StatusCode::TOO_MANY_REQUESTS,
-        "Large write should be rejected with 429"
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Large write should be rejected with 413"
     );
 
     let error_body = res.text().await;
@@ -20314,7 +20314,7 @@ pub async fn test_http_memory_limit(store_type: StorageType) {
 
     assert_eq!(
         res.status(),
-        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::PAYLOAD_TOO_LARGE,
         "Large InfluxDB write should be rejected"
     );
 

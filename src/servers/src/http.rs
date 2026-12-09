@@ -1230,8 +1230,6 @@ impl HttpServer {
                 | "/opentsdb/api/put"
                 | "/loki/api/v1/push"
                 | "/events/logs"
-                | "/events/ingest"
-                | "/logs"
                 | "/ingest"
                 | "/splunk/services/collector"
                 | "/splunk/services/collector/event"

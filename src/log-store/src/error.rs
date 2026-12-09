@@ -19,7 +19,7 @@ use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::error::Error as RuntimeError;
-use common_wal::kafka::rskafka_client_error_to_retry_hint;
+use common_wal::kafka::{rskafka_client_error_to_retry_hint, rskafka_client_error_to_status_code};
 use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
 use snafu::{Location, Snafu};
@@ -497,21 +497,6 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn rskafka_client_error_to_status_code(error: &rskafka::client::error::Error) -> StatusCode {
-    use rskafka::client::error::{Error as KafkaError, RequestError};
-
-    match error {
-        KafkaError::Connection(_)
-        | KafkaError::Request(RequestError::IO(_))
-        | KafkaError::RetryFailed(_)
-        | KafkaError::Timeout => StatusCode::StorageUnavailable,
-        KafkaError::Request(_)
-        | KafkaError::InvalidResponse(_)
-        | KafkaError::ServerError { .. } => StatusCode::Internal,
-        _ => StatusCode::Internal,
-    }
-}
-
 impl ErrorExt for Error {
     fn as_any(&self) -> &dyn Any {
         self
@@ -627,17 +612,29 @@ mod tests {
             rskafka_client_error_to_status_code(&conn_err),
             StatusCode::StorageUnavailable
         );
+        assert_eq!(
+            rskafka_client_error_to_retry_hint(&conn_err),
+            RetryHint::Retryable
+        );
 
         let req_err = KafkaError::Request(RequestError::IO(std::io::Error::other("io error")));
         assert_eq!(
             rskafka_client_error_to_status_code(&req_err),
             StatusCode::StorageUnavailable
         );
+        assert_eq!(
+            rskafka_client_error_to_retry_hint(&req_err),
+            RetryHint::Retryable
+        );
 
         let invalid_resp_err = KafkaError::InvalidResponse("invalid".to_string());
         assert_eq!(
             rskafka_client_error_to_status_code(&invalid_resp_err),
             StatusCode::Internal
+        );
+        assert_eq!(
+            rskafka_client_error_to_retry_hint(&invalid_resp_err),
+            RetryHint::NonRetryable
         );
 
         let retry_err = KafkaError::RetryFailed(BackoffError::DeadlineExceded {

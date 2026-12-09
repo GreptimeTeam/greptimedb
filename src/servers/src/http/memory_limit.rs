@@ -72,7 +72,7 @@ pub async fn memory_limit_middleware(
     let guard = match limiter.admit_stream(content_length).await {
         Ok(guard) => guard,
         Err(e) => {
-            let status = memory_limit_error_status(&e, None);
+            let status = crate::error::error_to_http_status(&e);
             return (status, format!("Request body memory limit exceeded: {}", e)).into_response();
         }
     };
@@ -107,30 +107,6 @@ pub async fn memory_limit_middleware(
     // `retained_accounting` stays alive until this function returns, holding
     // the permits across the handler's use of the collected body.
     quota_exceeded_response(&retained_accounting, response)
-}
-
-/// Maps a memory limit error (and optional total streamed body bytes) to the HTTP status code.
-fn memory_limit_error_status(err: &crate::error::Error, streamed_bytes: Option<u64>) -> StatusCode {
-    match err {
-        crate::error::Error::MemoryLimitExceeded {
-            source:
-                common_memory_manager::Error::MemoryLimitExceeded {
-                    requested_bytes,
-                    limit_bytes,
-                },
-            ..
-        } if *limit_bytes > 0
-            && (*requested_bytes > *limit_bytes
-                || streamed_bytes.is_some_and(|streamed| streamed > *limit_bytes)) =>
-        {
-            StatusCode::PAYLOAD_TOO_LARGE
-        }
-        crate::error::Error::MemoryLimitExceeded {
-            source: common_memory_manager::Error::MemoryAcquireTimeout { .. },
-            ..
-        } => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::TOO_MANY_REQUESTS,
-    }
 }
 
 /// Rewrites the response of a request whose body accounting hit the quota:
@@ -304,6 +280,13 @@ impl AccountedBody {
         let fut = match &mut self.pending_acquire {
             Some(fut) => fut,
             None => {
+                if self
+                    .limiter
+                    .check_request_fits(bytes, self.accounting.reserved_bytes())
+                    .is_err()
+                {
+                    return ChargeOutcome::Failed(StatusCode::PAYLOAD_TOO_LARGE);
+                }
                 if let Some(guard) = self.limiter.probe(bytes) {
                     self.accounting.hold(guard);
                     self.incrementally_charged += bytes;
@@ -334,13 +317,7 @@ impl AccountedBody {
             }
             Poll::Ready(Err(err)) => {
                 self.pending_acquire = None;
-                let limit_bytes = self.limiter.limit_bytes();
-                let status = if limit_bytes > 0 && self.streamed > limit_bytes {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    memory_limit_error_status(&err, Some(self.streamed))
-                };
-                ChargeOutcome::Failed(status)
+                ChargeOutcome::Failed(crate::error::error_to_http_status(&err))
             }
             Poll::Pending => ChargeOutcome::Pending,
         }
