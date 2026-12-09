@@ -1,0 +1,40 @@
+src/mito2/src/engine.rs
+  s_9b843e2b1a64bd::t_e9cfe772d9d632 183-184,290,566-567,573,575,582,1030,1033
+  s_9b843e2b1a64bd::t_1b37bb64745586 182,1053,2013,2018-2019,2251
+src/mito2/src/region/opener.rs
+  s_9b843e2b1a64bd::t_e9cfe772d9d632 737
+  s_9b843e2b1a64bd::t_d17d03ef65365c 738-740
+src/store-api/src/region_engine.rs
+  s_9b843e2b1a64bd::t_e9cfe772d9d632 1739
+src/mito2/src/region.rs
+  s_9b843e2b1a64bd::t_e9cfe772d9d632 303-333,337,351,1098,1101-1105,1108
+  s_9b843e2b1a64bd::t_6acd3d71116a73 74,301-302,1123-1125,1127-1129,1144-1145
+src/metric-engine/src/engine.rs
+  s_9b843e2b1a64bd::t_820131b960f328 1591
+src/mito2/src/engine/basic_test.rs
+  s_1ae6ec454bf3ca::t_821833e48cdf34 874-878,885-889,891
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6c65a731ced6a7178b7d969781afcff48db3d244",
+  "prompts": {},
+  "sessions": {
+    "s_1ae6ec454bf3ca": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25aa5-1cc7-77c2-8f9b-ec974a9be906",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
