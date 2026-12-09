@@ -736,7 +736,9 @@ impl MySqlElection {
 
     /// Returns all values and expire time with the given key prefix. Also returns the current time.
     ///
-    /// The prefix must have a finite end key. Candidate roots always end in `/`.
+    /// The prefix must be non-empty. Since UTF-8 contains no `0xff` bytes,
+    /// the end key is finite. Candidate roots include the `/`-terminated
+    /// [`CANDIDATES_ROOT`].
     async fn get_value_with_lease_by_prefix(
         &self,
         key_prefix: &str,
