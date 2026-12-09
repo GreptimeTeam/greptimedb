@@ -1,0 +1,56 @@
+src/datanode/src/heartbeat.rs
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 325,342-343
+  s_9b843e2b1a64bd::t_bbe730aab8c550 427,429-432
+  s_9b843e2b1a64bd::t_ed47405b607240 563
+  s_9b843e2b1a64bd::t_3ce1f0667f27ac 320-324,326-341,344,384,421-423,480,483-484,500-505,541-547,601-606,652-663
+src/mito2/src/sst/version.rs
+  s_9b843e2b1a64bd::t_14a269ff61dafb 40,49-70,241,245
+src/mito2/src/worker/handle_manifest.rs
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 325
+src/store-api/src/region_engine.rs
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 1739-1743
+src/mito2/src/engine.rs
+  s_9b843e2b1a64bd::t_fc60babb251a4d 111,182,189,289,567-581,583,1029-1034,1052,2009-2020,2250
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 565-566,584-585,2008
+  s_9b843e2b1a64bd::t_13e454ae9f0309 582
+src/mito2/src/region.rs
+  s_9b843e2b1a64bd::t_14a269ff61dafb 77,1065-1068,1070-1071,1073
+  s_9b843e2b1a64bd::t_fc60babb251a4d 304,318,1069
+  s_9b843e2b1a64bd::t_8d10d403fcb7d9 1072
+src/mito2/src/region/opener.rs
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 734,736-737,824-828,831-843,851-852
+  s_9b843e2b1a64bd::t_fc60babb251a4d 633,735
+  s_9b843e2b1a64bd::t_2bc2bc0ebbbff4 89
+src/mito2/src/engine/basic_test.rs
+  s_9b843e2b1a64bd::t_fc60babb251a4d 876,888-894,896-906
+  s_9b843e2b1a64bd::t_83e6143d5a435f 873-875
+  s_9b843e2b1a64bd::t_9a71d2b2782e04 877-879,885-887
+  s_9b843e2b1a64bd::t_d000811c0abfcc 895
+  s_9b843e2b1a64bd::t_0ce1d79d6bebd3 907-908
+  s_9b843e2b1a64bd::t_0888b65e8f7f04 858-872,880-884
+src/metric-engine/src/engine.rs
+  s_9b843e2b1a64bd::t_c6e65ccb4ea4c4 1591-1602
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 397-404
+src/metric-engine/src/utils.rs
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 44-50,54-55
+src/datanode/src/region_server.rs
+  s_9b843e2b1a64bd::t_3cf4ede53d955c 635-645
+src/datanode/src/metrics.rs
+  s_9b843e2b1a64bd::t_6fbf93fb77a9f5 53-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "996030e19575462dfefadf70113e72103589777a",
+  "prompts": {},
+  "sessions": {
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
