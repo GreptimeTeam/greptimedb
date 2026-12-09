@@ -1,0 +1,19 @@
+src/metric-engine/src/engine/put.rs
+  s_9b90f8ec3e4bc1::t_4d05a10fa0f241 641-654
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c576d879b5d6ea1bcd899004f556db091494c37c",
+  "prompts": {},
+  "sessions": {
+    "s_9b90f8ec3e4bc1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25068-96a1-7582-82a5-eba921bc100e",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
