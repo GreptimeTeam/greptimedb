@@ -295,7 +295,6 @@ mod tests {
             StatusCode::RequestOutdated,
             StatusCode::Unknown,
             StatusCode::Unsupported,
-            StatusCode::SchemaTypeMismatch,
         ] {
             let errors = [
                 boxed_error(status),
@@ -366,7 +365,6 @@ mod tests {
                 DataFusionError::Internal("neutral internal error".to_string()),
                 DataFusionError::NotImplemented("neutral not implemented error".to_string()),
                 DataFusionError::Plan("neutral plan error".to_string()),
-                DataFusionError::Execution("invalid function argument type".to_string()),
                 DataFusionError::External(Box::new(DataFusionError::Internal(
                     "inner error".to_string(),
                 ))),

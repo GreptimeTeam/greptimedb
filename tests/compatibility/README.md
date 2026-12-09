@@ -66,22 +66,16 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
-### Schema mismatch through an older metasrv
+### Schema mismatch status metadata
 
-The mixed-version [schema mismatch case](wire/schema_type_mismatch/run.py) runs
-the metric-table SQLness fixture with an older metasrv and current datanodes,
-frontend, and Flight client. It checks that both rejected logical-table creates
-return legacy status 1004 with the column name and expected and actual types.
-It runs on a local Raft-backed cluster and uses temporary copies of the SQLness
-case and expected output.
-
-Build the current server and runner, then pass a greptime executable built from
-a revision that predates status 1011. Run from the repository root on Linux:
+The status encoder test checks that a schema mismatch sends legacy code 1004
+and optional code 1011. The decoder test checks that a forwarded status with
+only the legacy field retains code 1004 and the column diagnostic. It also
+checks that the specific code is used when its legacy fallback matches.
 
 ```shell
-cargo build -p cmd -p sqlness-runner --bin greptime --bin sqlness-runner
-python3 tests/compatibility/wire/schema_type_mismatch/run.py \
-  /path/to/older/greptime target/debug
+cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status)'
+cargo nextest run -p client -E 'test(test_schema_type_mismatch_status_metadata)'
 ```
 
 ## Region option fixtures

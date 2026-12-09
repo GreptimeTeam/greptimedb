@@ -1347,17 +1347,27 @@ mod tests {
     #[test]
     fn test_schema_type_mismatch_status_metadata() {
         let diagnostic = "Column 'val' type mismatch: expected Float64, got Utf8";
-        for (specific, expected) in [
-            (Some("1011"), StatusCode::SchemaTypeMismatch),
-            (Some("99999"), StatusCode::InvalidArguments),
-            (Some("1001"), StatusCode::InvalidArguments),
-            (Some("invalid"), StatusCode::InvalidArguments),
-            (None, StatusCode::InvalidArguments),
+        let invalid_arguments = StatusCode::InvalidArguments;
+        for (legacy_code, specific, expected) in [
+            (
+                invalid_arguments,
+                Some("1011"),
+                StatusCode::SchemaTypeMismatch,
+            ),
+            (invalid_arguments, Some("99999"), invalid_arguments),
+            (invalid_arguments, Some("1001"), invalid_arguments),
+            (invalid_arguments, Some("invalid"), invalid_arguments),
+            (invalid_arguments, None, invalid_arguments),
+            (
+                StatusCode::Unsupported,
+                Some("1011"),
+                StatusCode::Unsupported,
+            ),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(
                 GREPTIME_DB_HEADER_ERROR_CODE,
-                HeaderValue::from(StatusCode::InvalidArguments as u32),
+                HeaderValue::from(legacy_code as u32),
             );
             if let Some(specific) = specific {
                 headers.insert(
@@ -1370,7 +1380,11 @@ mod tests {
                 diagnostic,
                 MetadataMap::from_headers(headers),
             ));
-            assert_eq!(error.status_code(), expected);
+            assert_eq!(
+                error.status_code(),
+                expected,
+                "legacy code: {legacy_code}, specific code: {specific:?}",
+            );
             assert_eq!(error.output_msg(), diagnostic);
         }
     }

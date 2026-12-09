@@ -190,6 +190,15 @@ impl StatusCode {
         }
     }
 
+    /// Returns the status sent in legacy gRPC metadata for older peers.
+    #[doc(hidden)] // Used by the gRPC status macros in other crates.
+    pub fn legacy_fallback(self) -> Option<Self> {
+        match self {
+            Self::SchemaTypeMismatch => Some(Self::InvalidArguments),
+            _ => None,
+        }
+    }
+
     pub fn from_u32(value: u32) -> Option<Self> {
         StatusCode::from_repr(value as usize)
     }
@@ -235,13 +244,11 @@ macro_rules! define_from_tonic_status {
                     StatusCode::from_u32(code)
                 };
                 let code = match metadata_code($crate::GREPTIME_DB_HEADER_ERROR_CODE) {
-                    Some(StatusCode::InvalidArguments)
-                        if metadata_code($crate::GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE)
-                            == Some(StatusCode::SchemaTypeMismatch) =>
-                    {
-                        StatusCode::SchemaTypeMismatch
+                    Some(legacy_code) => {
+                        metadata_code($crate::GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE)
+                            .filter(|specific| specific.legacy_fallback() == Some(legacy_code))
+                            .unwrap_or(legacy_code)
                     }
-                    Some(code) => code,
                     None => match e.code() {
                         tonic::Code::Cancelled => StatusCode::Cancelled,
                         tonic::Code::DeadlineExceeded => StatusCode::DeadlineExceeded,
@@ -274,7 +281,6 @@ macro_rules! define_into_tonic_status {
             fn from(err: $Error) -> Self {
                 use tonic::codegen::http::{HeaderMap, HeaderValue};
                 use tonic::metadata::MetadataMap;
-                use $crate::status_code::StatusCode;
                 use $crate::{
                     GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
                     GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
@@ -285,14 +291,13 @@ macro_rules! define_into_tonic_status {
                 let mut headers = HeaderMap::<HeaderValue>::with_capacity(3);
 
                 let status_code = err.status_code();
-                // Older peers only decode the legacy field. Keep the invalid-argument
-                // classification there so an older forwarding node preserves the diagnostic.
-                let legacy_code = if status_code == StatusCode::SchemaTypeMismatch {
+                // Older forwarding nodes need a recognized status to preserve the diagnostic.
+                let legacy_code = if let Some(fallback) = status_code.legacy_fallback() {
                     headers.insert(
                         GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
                         HeaderValue::from(status_code as u32),
                     );
-                    StatusCode::InvalidArguments
+                    fallback
                 } else {
                     status_code
                 };
