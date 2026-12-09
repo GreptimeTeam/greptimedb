@@ -19,11 +19,13 @@ use std::time::Duration;
 use cmd::options::GreptimeOptions;
 use common_base::memory_limit::MemoryLimit;
 use common_base::readable_size::ReadableSize;
+use common_base::secrets::ExposeSecret;
 use common_config::{Configurable, DEFAULT_DATA_HOME, ENV_VAR_SEP};
 use common_options::datanode::{ClientOptions, DatanodeClientOptions};
 use common_runtime::global::RuntimeOptions;
 use common_telemetry::logging::{DEFAULT_LOGGING_DIR, DEFAULT_OTLP_HTTP_ENDPOINT, LoggingOptions};
 use common_test_util::temp_dir::create_named_temp_file;
+use common_time::timestamp::TimeUnit;
 use common_wal::config::DatanodeWalConfig;
 use common_wal::config::raft_engine::RaftEngineConfig;
 use datanode::config::{DatanodeOptions, RegionEngineConfig, StorageConfig};
@@ -197,11 +199,12 @@ fn test_load_datanode_example_config() {
             },
             region_engine: vec![
                 RegionEngineConfig::Mito(MitoConfig {
-                    experimental_series_index_max_size: ReadableSize::gb(5),
                     auto_flush_interval: Duration::from_secs(10 * 60),
                     default_region_write_buffer_size: ReadableSize::mb(0),
                     write_cache_ttl: Some(Duration::from_secs(60 * 60 * 8)),
-                    scan_memory_limit: MemoryLimit::Unlimited,
+                    scan_memory_limit: MemoryLimit::Percentage(25),
+                    scan_memory_mode: mito2::config::ScanMemoryMode::Basic,
+                    experimental_metadata_aggr: true,
                     ..Default::default()
                 }),
                 RegionEngineConfig::File(FileEngineConfig {}),
@@ -247,6 +250,7 @@ fn test_load_frontend_example_config() {
             default_timezone: Some("UTC".to_string()),
             default_column_prefix: Some("greptime".to_string()),
             auto_create_table: true,
+            auto_create_physical_table_timestamp_unit: TimeUnit::Millisecond,
             meta_client: Some(MetaClientOptions {
                 metasrv_addrs: vec!["127.0.0.1:3002".to_string()],
                 timeout: Duration::from_secs(3),
@@ -428,6 +432,7 @@ fn test_load_standalone_example_config() {
             default_timezone: Some("UTC".to_string()),
             default_column_prefix: Some("greptime".to_string()),
             auto_create_table: true,
+            auto_create_physical_table_timestamp_unit: TimeUnit::Millisecond,
             wal: DatanodeWalConfig::RaftEngine(RaftEngineConfig {
                 dir: Some(format!("{}/{}", DEFAULT_DATA_HOME, WAL_DIR)),
                 sync_period: Some(Duration::from_secs(5)),
@@ -436,11 +441,12 @@ fn test_load_standalone_example_config() {
             }),
             region_engine: vec![
                 RegionEngineConfig::Mito(MitoConfig {
-                    experimental_series_index_max_size: ReadableSize::gb(5),
                     auto_flush_interval: Duration::from_secs(10 * 60),
                     default_region_write_buffer_size: ReadableSize::mb(0),
                     write_cache_ttl: Some(Duration::from_secs(60 * 60 * 8)),
-                    scan_memory_limit: MemoryLimit::Unlimited,
+                    scan_memory_limit: MemoryLimit::Percentage(25),
+                    scan_memory_mode: mito2::config::ScanMemoryMode::Basic,
+                    experimental_metadata_aggr: true,
                     ..Default::default()
                 }),
                 RegionEngineConfig::File(FileEngineConfig {}),
@@ -585,7 +591,12 @@ where
 ///
 /// `variants` lists tagged sections, e.g. `("wal", "provider", ["kafka"])`,
 /// whose options only deserialize under a specific tag value.
-fn check_example_defaults<T>(name: &str, variants: &[(&str, &str, &[&str])]) -> Vec<String>
+/// `enterprise_options` lists fields unavailable in OSS builds of this component.
+fn check_example_defaults<T>(
+    name: &str,
+    variants: &[(&str, &str, &[&str])],
+    enterprise_options: &[&str],
+) -> Vec<String>
 where
     T: Configurable + serde::Serialize,
 {
@@ -619,6 +630,7 @@ where
         "storage.access_key_secret",
         "storage.account_name",
         "storage.account_key",
+        "storage.sas_token",
         "storage.credential_path",
         "storage.credential",
         "region_engine.mito.inverted_index.intermediate_path",
@@ -628,7 +640,8 @@ where
     let mut full_leaves = Vec::new();
     leaf_values(&full, "", &mut full_leaves);
     for (path, _) in full_leaves {
-        if SKIP_SERIALIZING.contains(&path.as_str())
+        if (!cfg!(feature = "enterprise") && enterprise_options.contains(&path.as_str()))
+            || SKIP_SERIALIZING.contains(&path.as_str())
             || (path == "tracing.tokio_console_addr" && !cfg!(feature = "tokio-console"))
         {
             continue;
@@ -661,7 +674,9 @@ where
     let mut documented_leaves = Vec::new();
     leaf_values(&documented, "", &mut documented_leaves);
     for (path, documented_value) in documented_leaves {
-        if SKIP_SERIALIZING.contains(&path.as_str()) {
+        if (!cfg!(feature = "enterprise") && enterprise_options.contains(&path.as_str()))
+            || SKIP_SERIALIZING.contains(&path.as_str())
+        {
             continue;
         }
         if let Some((_, resolved)) = resolved_at_runtime.iter().find(|(p, _)| *p == path) {
@@ -710,22 +725,37 @@ fn test_example_configs_document_actual_defaults() {
     const STORAGE: (&str, &str, &[&str]) =
         ("storage", "type", &["S3", "Oss", "Azblob", "Gcs", "Hdfs"]);
 
-    let mut errors =
-        check_example_defaults::<StandaloneOptions>("standalone.example.toml", &[WAL, STORAGE]);
+    let mut errors = check_example_defaults::<StandaloneOptions>(
+        "standalone.example.toml",
+        &[WAL, STORAGE],
+        &[],
+    );
     errors.extend(check_example_defaults::<FrontendOptions>(
         "frontend.example.toml",
+        &[],
         &[],
     ));
     errors.extend(check_example_defaults::<DatanodeOptions>(
         "datanode.example.toml",
         &[WAL, STORAGE],
+        &[],
     ));
     errors.extend(check_example_defaults::<MetasrvOptions>(
         "metasrv.example.toml",
-        &[("wal", "provider", &["kafka"])],
+        &[(
+            "wal",
+            "provider",
+            &[
+                "kafka",
+                #[cfg(feature = "enterprise")]
+                "experimental_object_store",
+            ],
+        )],
+        &["wal.prefix"],
     ));
     errors.extend(check_example_defaults::<FlownodeOptions>(
         "flownode.example.toml",
+        &[],
         &[],
     ));
     assert!(errors.is_empty(), "{}", errors.join("\n"));
@@ -800,15 +830,52 @@ fn test_load_standalone_user_provider_from_config() {
             .unwrap();
 
     assert_eq!(
-        options.component.user_provider.as_deref(),
+        options
+            .component
+            .user_provider
+            .as_ref()
+            .map(|value| value.expose_secret().as_str()),
         Some(user_provider)
     );
 
     let frontend_options = options.component.frontend_options();
     assert_eq!(
-        frontend_options.user_provider.as_deref(),
+        frontend_options
+            .user_provider
+            .as_ref()
+            .map(|value| value.expose_secret().as_str()),
         Some(user_provider)
     );
+}
+
+#[test]
+fn test_load_standalone_user_provider_cmd_from_config_is_redacted_in_config_dump() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    let user_provider = "static_user_provider:cmd:alice=secret";
+    std::fs::write(
+        config.path(),
+        format!("user_provider = \"{user_provider}\"\n"),
+    )
+    .unwrap();
+
+    let options =
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+
+    // Loading keeps the original value for authentication...
+    assert_eq!(
+        options
+            .component
+            .user_provider
+            .as_ref()
+            .map(|value| value.expose_secret().as_str()),
+        Some(user_provider)
+    );
+
+    // ...while a config dump (e.g. `/config`) only exposes the redacted form.
+    let serialized = options.to_toml().unwrap();
+    assert!(serialized.contains("user_provider = \"[REDACTED]\""));
+    assert!(!serialized.contains("secret"));
 }
 
 #[test]
@@ -830,6 +897,46 @@ fn test_load_heartbeat_env_vars_from_env() {
         let standalone =
             GreptimeOptions::<StandaloneOptions>::load_layered_options(None, env_prefix).unwrap();
         similar_asserts::assert_eq!(standalone.component.heartbeat_env_vars, expected);
+    });
+}
+
+#[test]
+fn test_load_remote_allowed_hosts_from_env() {
+    let env_prefix = "REMOTE_ALLOWED_HOSTS_UT";
+    let env_key = [env_prefix, "QUERY", "REMOTE_ALLOWED_HOSTS"].join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("minio.internal:9000,*.example.com"), || {
+        let expected = vec![
+            "minio.internal:9000".to_string(),
+            "*.example.com".to_string(),
+        ];
+
+        let datanode =
+            GreptimeOptions::<DatanodeOptions>::load_layered_options(None, env_prefix).unwrap();
+        similar_asserts::assert_eq!(datanode.component.query.remote_allowed_hosts, expected);
+
+        let frontend =
+            GreptimeOptions::<FrontendOptions>::load_layered_options(None, env_prefix).unwrap();
+        similar_asserts::assert_eq!(frontend.component.query.remote_allowed_hosts, expected);
+
+        let standalone =
+            GreptimeOptions::<StandaloneOptions>::load_layered_options(None, env_prefix).unwrap();
+        similar_asserts::assert_eq!(
+            standalone
+                .component
+                .frontend_options()
+                .query
+                .remote_allowed_hosts,
+            expected
+        );
+        similar_asserts::assert_eq!(
+            standalone
+                .component
+                .datanode_options()
+                .query
+                .remote_allowed_hosts,
+            expected
+        );
     });
 }
 
@@ -899,4 +1006,217 @@ fn test_load_metric_config_with_removed_sparse_primary_key_encoding() {
         metric.flush_metadata_region_interval,
         Duration::from_secs(30)
     );
+}
+
+/// Returns the mito engine config of a loaded `region_engine` sequence.
+fn find_mito(region_engine: &[RegionEngineConfig]) -> &MitoConfig {
+    region_engine
+        .iter()
+        .find_map(|engine| match engine {
+            RegionEngineConfig::Mito(config) => Some(config),
+            _ => None,
+        })
+        .expect("the mito engine config")
+}
+
+#[test]
+fn test_load_region_engine_mito_field_from_env() {
+    let env_prefix = "REGION_ENGINE_MITO_FIELD_UT";
+    let env_key = [
+        env_prefix,
+        "REGION_ENGINE",
+        "MITO",
+        "GLOBAL_WRITE_BUFFER_REJECT_SIZE",
+    ]
+    .join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("4GB"), || {
+        let options =
+            GreptimeOptions::<DatanodeOptions>::load_layered_options(None, env_prefix).unwrap();
+
+        // The addressed field wins, the fields next to it keep their default value.
+        let mito = find_mito(&options.component.region_engine);
+        assert_eq!(mito.global_write_buffer_reject_size, ReadableSize::gb(4));
+        assert_eq!(
+            mito.global_write_buffer_size,
+            MitoConfig::default().global_write_buffer_size
+        );
+        assert_eq!(mito.index, MitoConfig::default().index);
+
+        // The other entries of the default sequence are intact.
+        assert!(
+            options
+                .component
+                .region_engine
+                .iter()
+                .any(|engine| matches!(engine, RegionEngineConfig::File(_))),
+            "the file engine config should survive an env override of the mito engine"
+        );
+    });
+}
+
+#[test]
+fn test_load_region_engine_mito_field_from_env_standalone() {
+    let env_prefix = "REGION_ENGINE_MITO_FIELD_STANDALONE_UT";
+    let env_key = [
+        env_prefix,
+        "REGION_ENGINE",
+        "MITO",
+        "GLOBAL_WRITE_BUFFER_REJECT_SIZE",
+    ]
+    .join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("4GB"), || {
+        let options =
+            GreptimeOptions::<StandaloneOptions>::load_layered_options(None, env_prefix).unwrap();
+
+        let mito = find_mito(&options.component.region_engine);
+        assert_eq!(mito.global_write_buffer_reject_size, ReadableSize::gb(4));
+        assert_eq!(
+            mito.global_write_buffer_size,
+            MitoConfig::default().global_write_buffer_size
+        );
+        assert!(
+            options
+                .component
+                .region_engine
+                .iter()
+                .any(|engine| matches!(engine, RegionEngineConfig::File(_))),
+            "the file engine config should survive an env override of the mito engine"
+        );
+    });
+}
+
+#[test]
+fn test_load_region_engine_metric_entry_from_env() {
+    let env_prefix = "REGION_ENGINE_METRIC_FIELD_UT";
+    let env_key = [
+        env_prefix,
+        "REGION_ENGINE",
+        "METRIC",
+        "FLUSH_METADATA_REGION_INTERVAL",
+    ]
+    .join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("1m"), || {
+        let options =
+            GreptimeOptions::<DatanodeOptions>::load_layered_options(None, env_prefix).unwrap();
+
+        // `metric` is not in the default sequence, so it is appended instead of replacing
+        // the whole sequence.
+        assert_eq!(
+            options.component.region_engine.len(),
+            DatanodeOptions::default().region_engine.len() + 1
+        );
+        let metric = options
+            .component
+            .region_engine
+            .iter()
+            .find_map(|engine| match engine {
+                RegionEngineConfig::Metric(config) => Some(config),
+                _ => None,
+            })
+            .expect("the metric engine config");
+        assert_eq!(
+            metric.flush_metadata_region_interval,
+            Duration::from_secs(60)
+        );
+
+        // The engines of the default sequence keep their default options.
+        let mito = find_mito(&options.component.region_engine);
+        assert_eq!(
+            mito.global_write_buffer_reject_size,
+            MitoConfig::default().global_write_buffer_reject_size
+        );
+        assert!(
+            options
+                .component
+                .region_engine
+                .iter()
+                .any(|engine| matches!(engine, RegionEngineConfig::File(_)))
+        );
+    });
+}
+
+#[test]
+fn test_load_region_engine_env_patch_is_replaced_by_config_file() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        "[[region_engine]]\n[region_engine.metric]\nflush_metadata_region_interval = \"2m\"\n",
+    )
+    .unwrap();
+
+    let env_prefix = "REGION_ENGINE_FILE_WINS_UT";
+    let env_key = [
+        env_prefix,
+        "REGION_ENGINE",
+        "MITO",
+        "GLOBAL_WRITE_BUFFER_REJECT_SIZE",
+    ]
+    .join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("4GB"), || {
+        let options = GreptimeOptions::<DatanodeOptions>::load_layered_options(
+            config.path().to_str(),
+            env_prefix,
+        )
+        .unwrap();
+
+        // A sequence is a single value: the config file replaces the whole value produced by
+        // the environment, so the environment patch (which is merged onto the default
+        // entries) is dropped. That keeps the precedence file > env > default of every other
+        // option, and means a config file has to spell out every engine it wants.
+        assert_eq!(
+            options.component.region_engine,
+            vec![RegionEngineConfig::Metric(MetricEngineConfig {
+                flush_metadata_region_interval: Duration::from_secs(120),
+            })]
+        );
+    });
+}
+
+#[test]
+fn test_load_region_engine_env_patch_with_config_file_lacking_region_engine() {
+    // The usual deployment shape: a config file that sets other options, plus an environment
+    // variable patching one region engine. The file says nothing about `region_engine`, so
+    // there is nothing that could replace the patched sequence.
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config.path(), "node_id = 7\n").unwrap();
+
+    let env_prefix = "REGION_ENGINE_FILE_NO_ENGINE_UT";
+    let env_key = [
+        env_prefix,
+        "REGION_ENGINE",
+        "MITO",
+        "GLOBAL_WRITE_BUFFER_REJECT_SIZE",
+    ]
+    .join(ENV_VAR_SEP);
+
+    temp_env::with_var(env_key, Some("4GB"), || {
+        let options = GreptimeOptions::<DatanodeOptions>::load_layered_options(
+            config.path().to_str(),
+            env_prefix,
+        )
+        .unwrap();
+
+        // The option of the file is applied...
+        assert_eq!(options.component.node_id, Some(7));
+        // ...the environment patch applies on top of the default engine entries...
+        let mito = find_mito(&options.component.region_engine);
+        assert_eq!(mito.global_write_buffer_reject_size, ReadableSize::gb(4));
+        assert_eq!(
+            mito.global_write_buffer_size,
+            MitoConfig::default().global_write_buffer_size
+        );
+        // ...and the rest of the default sequence is still configured.
+        assert!(
+            options
+                .component
+                .region_engine
+                .iter()
+                .any(|engine| matches!(engine, RegionEngineConfig::File(_))),
+            "the file engine entry should survive"
+        );
+    });
 }

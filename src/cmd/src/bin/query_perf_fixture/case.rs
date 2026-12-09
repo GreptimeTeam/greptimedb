@@ -161,6 +161,11 @@ pub(super) struct PromStoreConfig {
     pub(super) worker_channel_capacity: u64,
     #[serde(default = "default_max_inflight_requests")]
     pub(super) max_inflight_requests: u64,
+    /// Rollup cache rendered only into the candidate frontend configuration. The
+    /// base renders no `[promql_rollup_cache]` table at all, so a case that sets
+    /// this compares an uncached base against a cached candidate.
+    #[serde(default)]
+    pub(super) candidate_promql_rollup_cache: Option<PromqlRollupCacheConfig>,
 }
 
 impl Default for PromStoreConfig {
@@ -171,8 +176,28 @@ impl Default for PromStoreConfig {
             max_concurrent_flushes: default_max_concurrent_flushes(),
             worker_channel_capacity: default_worker_channel_capacity(),
             max_inflight_requests: default_max_inflight_requests(),
+            candidate_promql_rollup_cache: None,
         }
     }
+}
+
+/// The frontend `[promql_rollup_cache]` section, as the strings the frontend
+/// parses itself.
+///
+/// `max_bytes` is a `ReadableSize` (`256MB`) and the three durations are
+/// `humantime` (`5m`, `10m`, `1h`), so a case can express any value the frontend
+/// accepts without this schema re-implementing its parsers. An unset field is not
+/// rendered, so the frontend default applies.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PromqlRollupCacheConfig {
+    #[serde(default)]
+    pub(super) max_bytes: Option<String>,
+    #[serde(default)]
+    pub(super) chunk: Option<String>,
+    #[serde(default)]
+    pub(super) tail: Option<String>,
+    #[serde(default)]
+    pub(super) ttl: Option<String>,
 }
 
 pub(super) fn default_pending_rows_flush_interval() -> String {
@@ -443,6 +468,8 @@ pub(super) fn default_parallelism() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -494,6 +521,66 @@ candidate_setup_sql = ["CREATE TABLE candidate_table", "ALTER TABLE candidate_ta
                 "CREATE TABLE candidate_table",
                 "ALTER TABLE candidate_table SET 'x'='y'"
             ]
+        );
+    }
+
+    fn plan_cache_json(case: &CaseFile) -> serde_json::Value {
+        let json = serde_json::to_value(case).unwrap();
+        json["scenario"]["remote_write"]["prom_store"]["candidate_promql_rollup_cache"].clone()
+    }
+
+    #[test]
+    fn rollup_cache_plan_json_carries_the_fields_the_case_sets() {
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::Value::Null, plan_cache_json(&case));
+
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+max_bytes = "256MB"
+chunk = "1m"
+tail = "0s"
+ttl = "1h"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            json!({"max_bytes": "256MB", "chunk": "1m", "tail": "0s", "ttl": "1h"}),
+            plan_cache_json(&case)
+        );
+
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+
+[scenario.remote_write.prom_store.candidate_promql_rollup_cache]
+tail = "0s"
+ttl = "1h"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            json!({"max_bytes": null, "chunk": null, "tail": "0s", "ttl": "1h"}),
+            plan_cache_json(&case)
         );
     }
 }

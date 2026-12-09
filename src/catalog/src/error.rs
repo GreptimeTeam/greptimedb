@@ -122,14 +122,6 @@ pub enum Error {
         source: BoxedError,
     },
 
-    #[snafu(display("Failed to create table, table info: {}", table_info))]
-    CreateTable {
-        table_info: String,
-        #[snafu(implicit)]
-        location: Location,
-        source: table::error::Error,
-    },
-
     #[snafu(display("Cannot find catalog by name: {}", catalog_name))]
     CatalogNotFound {
         catalog_name: String,
@@ -291,8 +283,9 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to handle query"))]
+    #[snafu(display("Failed to handle query, addr: {}", addr))]
     HandleQuery {
+        addr: String,
         source: common_meta::error::Error,
         #[snafu(implicit)]
         location: Location,
@@ -357,8 +350,6 @@ impl ErrorExt for Error {
             | Error::ListProcedures { source, .. }
             | Error::ListRegionStats { source, .. }
             | Error::ConvertProtoData { source, .. } => source.status_code(),
-
-            Error::CreateTable { source, .. } => source.status_code(),
 
             Error::DecodePlan { source, .. } => source.status_code(),
 

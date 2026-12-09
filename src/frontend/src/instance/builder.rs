@@ -23,7 +23,8 @@ use catalog::process_manager::ProcessManagerRef;
 use catalog::system_schema::semantic_graph::EntityGraphProviderRef;
 use common_base::Plugins;
 use common_batcher::request_limiter::RequestLimiter;
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
+use common_error::ext::BoxedError;
 use common_event_recorder::{EventRecorderImpl, EventRecorderRef};
 use common_meta::cache::{LayeredCacheRegistryRef, TableFlownodeSetCacheRef, TableRouteCacheRef};
 use common_meta::cache_invalidator::CacheInvalidatorRef;
@@ -32,7 +33,7 @@ use common_meta::key::flow::FlowMetadataManager;
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::procedure_executor::ProcedureExecutorRef;
-use dashmap::DashMap;
+use common_telemetry::info;
 use operator::batcher::PendingRowsBatcher;
 use operator::delete::Deleter;
 use operator::flow::FlowServiceOperator;
@@ -54,16 +55,19 @@ use query::QueryEngineFactory;
 use query::region_query::RegionQueryHandlerFactoryRef;
 use servers::batcher::table::TablePendingRowsBatcher;
 use servers::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
+use servers::request_memory_limiter::ServerMemoryLimiter;
 use snafu::{OptionExt, ResultExt};
 
-use crate::error::{self, DataFusionSnafu, ExternalSnafu, Result};
+use crate::error::{
+    self, DataFusionSnafu, ExternalSnafu, InvalidPromqlRollupCacheConfigSnafu, Result,
+};
 use crate::events::EventHandlerImpl;
 use crate::frontend::FrontendOptions;
-use crate::heartbeat::frontend_peer_addr;
 use crate::instance::Instance;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
 use crate::instance::otlp::TraceAuxCache;
 use crate::instance::region_query::FrontendRegionQueryHandler;
+use crate::promql_query_cache::PromqlRollupCache;
 use crate::service_config::BatcherOptions;
 
 /// The frontend [`Instance`] builder.
@@ -78,6 +82,7 @@ pub struct FrontendBuilder {
     procedure_executor: ProcedureExecutorRef,
     process_manager: ProcessManagerRef,
     local_file_access: LocalFileAccess,
+    promql_rollup_cache: Option<Arc<PromqlRollupCache>>,
 }
 
 impl FrontendBuilder {
@@ -105,7 +110,17 @@ impl FrontendBuilder {
             procedure_executor,
             process_manager,
             local_file_access: LocalFileAccess::Disabled,
+            promql_rollup_cache: None,
         }
+    }
+
+    /// Installs the frontend-local rollup cache of PromQL range queries.
+    ///
+    /// [`crate::frontend::FrontendOptions::promql_rollup_cache`] builds one when it is enabled;
+    /// this seam is for an embedder that already holds one, which today is a test.
+    pub fn with_promql_rollup_cache(mut self, promql_rollup_cache: Arc<PromqlRollupCache>) -> Self {
+        self.promql_rollup_cache = Some(promql_rollup_cache);
+        self
     }
 
     #[cfg(test)]
@@ -254,10 +269,17 @@ impl FrontendBuilder {
                 table_flownode_cache.clone(),
                 self.options.auto_create_table,
             )
+            .with_auto_create_physical_table_timestamp_unit(
+                self.options.auto_create_physical_table_timestamp_unit,
+            )
             .with_write_dispatcher(write_dispatcher.clone())
         };
         // The execution-only inserter owns no batchers, avoiding an Arc cycle.
         let bulk_inserter = Arc::new(create_inserter());
+        let server_memory_limiter = ServerMemoryLimiter::new(
+            self.options.max_in_flight_write_bytes.as_bytes(),
+            self.options.write_bytes_exhausted_policy,
+        );
         let build_batcher = |options: &BatcherOptions| -> Option<Arc<dyn PendingRowsBatcher>> {
             if !options.pending_rows_batching_enabled()
                 || (self.options.prom_store.with_metric_engine
@@ -275,13 +297,15 @@ impl FrontendBuilder {
                 options.worker_channel_capacity,
                 options.max_inflight_requests,
                 options.flow_notification_queue_capacity,
+                server_memory_limiter.clone(),
                 bulk_inserter.clone(),
             )
             .map(|batcher| batcher as Arc<dyn PendingRowsBatcher>)
         };
         let inserter = Arc::new(
             create_inserter()
-                .with_pending_rows_batcher(build_batcher(self.options.table_batcher_options())),
+                .with_pending_rows_batcher(build_batcher(self.options.table_batcher_options()))
+                .with_conversion_memory_limiter(Some(Arc::new(server_memory_limiter.clone()))),
         );
         let deleter = Arc::new(
             Deleter::new(
@@ -346,7 +370,7 @@ impl FrontendBuilder {
             kv_catalog.set_entity_graph_provider(provider);
         }
 
-        let frontend_peer_addr = frontend_peer_addr(&self.options);
+        let frontend_peer_addr = self.options.peer_addr();
         let statement_executor = StatementExecutor::new(
             self.catalog_manager.clone(),
             query_engine.clone(),
@@ -358,6 +382,12 @@ impl FrontendBuilder {
             Some(process_manager.clone()),
             frontend_peer_addr.clone(),
             self.local_file_access,
+            RemoteStorageAccess::new(
+                &self.options.query.remote_allowed_hosts,
+                self.options.query.allow_server_credentials,
+            )
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?,
         );
 
         let statement_executor =
@@ -418,7 +448,29 @@ impl FrontendBuilder {
             None
         };
 
+        let promql_rollup_cache = match self.promql_rollup_cache {
+            Some(cache) => Some(cache),
+            None if self.options.promql_rollup_cache.enable => {
+                let config = self.options.promql_rollup_cache.config().map_err(|error| {
+                    InvalidPromqlRollupCacheConfigSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })?;
+                info!(
+                    max_bytes = config.max_bytes(),
+                    chunk = ?config.chunk(),
+                    tail = ?config.tail(),
+                    ttl = ?config.ttl(),
+                    "PromQL rollup cache enabled"
+                );
+                Some(Arc::new(PromqlRollupCache::new(config)))
+            }
+            None => None,
+        };
+
         Ok(Instance {
+            server_memory_limiter,
             logical_batcher: Default::default(),
             frontend_peer_addr,
             catalog_manager: self.catalog_manager,
@@ -432,16 +484,15 @@ impl FrontendBuilder {
             event_recorder,
             slow_query_recorder,
             process_manager,
-            otlp_metrics_table_legacy_cache: Arc::new(DashMap::new()),
             slow_query_options: self.options.slow_query.clone(),
             influxdb_default_merge_mode: self.options.influxdb.default_merge_mode,
             trace_ingest_chunk_size: self.options.otlp.trace_ingest_chunk_size,
             trace_aux_cache: TraceAuxCache::new(self.options.otlp.trace_aux_cache_size.as_bytes()),
             trace_aux_limiter,
             otlp_resource_info: self.options.otlp.experimental_enable_resource_info,
+            otlp_store_exemplars: self.options.otlp.store_exemplars,
             suspend: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "enterprise")]
-            flow_write_registry: Default::default(),
+            promql_rollup_cache,
         })
     }
 }

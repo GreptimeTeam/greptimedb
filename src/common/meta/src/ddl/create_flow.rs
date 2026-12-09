@@ -16,12 +16,14 @@ mod metadata;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::str::FromStr;
 
 use api::v1::ExpireAfter;
 use api::v1::flow::flow_request::Body as PbFlowRequest;
 use api::v1::flow::{CreateRequest, FlowRequest, FlowRequestHeader};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use common_base::readable_size::ReadableSize;
 use common_catalog::format_full_flow_name;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
@@ -466,6 +468,95 @@ pub fn get_flow_type_from_options(flow_task: &CreateFlowTask) -> Result<FlowType
 /// The flow option key for creating pending flow metadata when source tables do not exist.
 pub const DEFER_ON_MISSING_SOURCE_KEY: &str = "defer_on_missing_source";
 
+/// The flow option key for the maximum memory one Flow's query execution may use.
+///
+/// The value is a `ReadableSize` string such as `"512MB"` (binary units, so
+/// `512MB` == 536870912 bytes), interpreted as the memory budget of this Flow's
+/// query execution. The parsed byte budget is persisted with the flow options
+/// and carried with every query the flow executes.
+pub const FLOW_MAX_MEMORY_OPTION_KEY: &str = "max_memory";
+
+/// The error message reported when [`FLOW_MAX_MEMORY_OPTION_KEY`] is used in a
+/// build that does not support it.
+///
+/// `max_memory` is an enterprise flow option, so a build compiled without the
+/// `enterprise` feature must reject it rather than silently run the flow without
+/// its budget. Shared with the query engine and the flownode so the wording
+/// cannot drift between the layers that have to refuse it.
+pub const FLOW_MAX_MEMORY_UNSUPPORTED_MSG: &str =
+    "flow option `max_memory` requires the enterprise edition";
+
+/// Parses and validates a [`FLOW_MAX_MEMORY_OPTION_KEY`] value into its positive
+/// byte budget.
+///
+/// This is the rule, not the acceptance gate: it is edition-independent so every
+/// layer that has to resolve the budget - meta at flow creation, the flownode
+/// when it recreates a flow from persisted options, the query engine on the
+/// request it executes - applies exactly the same values and wording. Whether
+/// `max_memory` is accepted at all stays where it was (the operator and meta
+/// allowlists, the flownode and query-engine refusals).
+///
+/// Accepts what [`ReadableSize`] accepts, including a plain decimal byte count
+/// such as `"1073741824"`. The error is a `String` rather than a `common-meta`
+/// error: the callers each report it through their own error type, and this must
+/// stay callable from crates that do not depend on those.
+pub fn validate_max_memory_budget(value: &str) -> std::result::Result<u64, String> {
+    let bytes = ReadableSize::from_str(value).map_err(|_| {
+        format!(
+            "Invalid flow option '{FLOW_MAX_MEMORY_OPTION_KEY}': {value}, expect a size like '512MB'"
+        )
+    })?;
+    match bytes.as_bytes() {
+        0 => Err(format!(
+            "Invalid flow option '{FLOW_MAX_MEMORY_OPTION_KEY}': {value}, the memory budget must be positive"
+        )),
+        bytes => Ok(bytes),
+    }
+}
+
+#[cfg(test)]
+mod max_memory_budget_tests {
+    use super::validate_max_memory_budget;
+
+    #[test]
+    fn accepts_a_positive_size_or_byte_count() {
+        for (value, expected) in [
+            ("512MB", 536_870_912_u64),
+            ("512MiB", 536_870_912),
+            ("1073741824", 1_073_741_824),
+            ("1GB", 1_073_741_824),
+            ("1", 1),
+        ] {
+            assert_eq!(
+                validate_max_memory_budget(value).unwrap(),
+                expected,
+                "unexpected byte budget for {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_malformed_or_empty_budget() {
+        for value in ["not-a-size", "0", "0B", "-1MB", "", "512 MBs"] {
+            let err = validate_max_memory_budget(value).unwrap_err();
+            assert!(
+                err.contains("max_memory"),
+                "the refusal must name the option: {err}"
+            );
+        }
+    }
+}
+
+/// Flow options that only the `enterprise` feature supports, listed after the
+/// always supported ones in the unknown-option error.
+#[cfg(feature = "enterprise")]
+const ENTERPRISE_FLOW_OPTIONS: [&str; 1] = [FLOW_MAX_MEMORY_OPTION_KEY];
+
+/// The default build supports no enterprise-only flow option, so `max_memory` is
+/// never advertised as supported here.
+#[cfg(not(feature = "enterprise"))]
+const ENTERPRISE_FLOW_OPTIONS: [&str; 0] = [];
+
 /// Internal transient key used to pass the typed `EVAL OFFSET` (whole seconds)
 /// from the operator to meta through `CreateFlowExpr.flow_options`. Inserted by
 /// the operator only after user option validation; parsed and stripped by
@@ -481,6 +572,11 @@ pub const INTERNAL_EVAL_OFFSET_KEY: &str = "__greptime_internal_eval_offset_secs
 /// TODO(discord9): Replace this transient flow_options transport with a typed
 /// field in the flow create request.
 pub const INTERNAL_EVAL_SCHEDULE_KEY: &str = "__greptime_internal_eval_schedule";
+
+/// Internal transient key used to pass `CreateFlowTask.allow_sink_create`
+/// between frontend, meta, and flownode without persisting it in
+/// `FlowInfoValue.options`.
+pub const INTERNAL_ALLOW_SINK_CREATE_KEY: &str = "__greptime_internal_allow_sink_create";
 
 const FLOW_SCHEDULED_TIME_MILLIS_EXTENSION_KEY: &str = "flow.scheduled_time_millis";
 
@@ -513,6 +609,22 @@ pub fn defer_on_missing_source(flow_task: &CreateFlowTask) -> Result<bool> {
         .map(|value| value.unwrap_or(false))
 }
 
+/// The flow options this build supports, in the order the unknown-option error
+/// lists them.
+///
+/// [`FLOW_MAX_MEMORY_OPTION_KEY`] is an enterprise flow option, so it only shows
+/// up here when the `enterprise` feature is enabled - a default build rejects it
+/// as an unknown option and must not advertise it.
+fn supported_flow_options() -> String {
+    [
+        DEFER_ON_MISSING_SOURCE_KEY,
+        FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
+    ]
+    .into_iter()
+    .chain(ENTERPRISE_FLOW_OPTIONS)
+    .join(", ")
+}
+
 pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
     // Reject non-positive eval_interval_secs (zero or negative).
     if let Some(secs) = flow_task.eval_interval_secs
@@ -524,7 +636,11 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
         .fail();
     }
 
-    for key in [INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY] {
+    for key in [
+        INTERNAL_EVAL_OFFSET_KEY,
+        INTERNAL_EVAL_SCHEDULE_KEY,
+        INTERNAL_ALLOW_SINK_CREATE_KEY,
+    ] {
         if flow_task.flow_options.contains_key(key) {
             return UnexpectedSnafu {
                 err_msg: format!("flow option '{key}' is reserved for internal use"),
@@ -557,10 +673,15 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
             DEFER_ON_MISSING_SOURCE_KEY
             | FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY
             | FlowType::FLOW_TYPE_KEY => {}
+            // Enterprise-only flow option: the default build rejects it through
+            // the unknown-option branch below.
+            #[cfg(feature = "enterprise")]
+            FLOW_MAX_MEMORY_OPTION_KEY => {}
             unknown => {
                 return InvalidFlowOptionSnafu {
                     err_msg: format!(
-                        "unknown flow option '{unknown}', supported options: {DEFER_ON_MISSING_SOURCE_KEY}, {FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY}"
+                        "unknown flow option '{unknown}', supported options: {}",
+                        supported_flow_options()
                     ),
                 }
                 .fail();
@@ -583,8 +704,37 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
         })?;
     }
 
+    // `max_memory` is an enterprise flow option: parse and validate its value
+    // only where it is supported.
+    #[cfg(feature = "enterprise")]
+    if let Some(value) = flow_task.flow_options.get(FLOW_MAX_MEMORY_OPTION_KEY) {
+        validate_max_memory_budget(value)
+            .map_err(|err_msg| InvalidFlowOptionSnafu { err_msg }.build())?;
+    }
+
     defer_on_missing_source(flow_task)?;
-    get_flow_type_from_options(flow_task)?;
+    // The memory budget is only enforced on the batching execution path, and
+    // streaming flows ignore `flow_options` entirely (see
+    // `src/flow/src/adapter.rs`), so accepting it there would be a silent no-op.
+    // Only reachable with the enterprise feature, the only build that accepts
+    // `max_memory` at all. `get_flow_type_from_options` is also applied by the
+    // procedure itself, so skipping it here loses no validation.
+    #[cfg(feature = "enterprise")]
+    {
+        let flow_type = get_flow_type_from_options(flow_task)?;
+        if flow_type == FlowType::Streaming
+            && flow_task
+                .flow_options
+                .contains_key(FLOW_MAX_MEMORY_OPTION_KEY)
+        {
+            return InvalidFlowOptionSnafu {
+                err_msg: format!(
+                    "flow option '{FLOW_MAX_MEMORY_OPTION_KEY}' is only supported for batching flows"
+                ),
+            }
+            .fail();
+        }
+    }
     Ok(())
 }
 
@@ -757,6 +907,7 @@ fn user_runtime_flow_options(options: &HashMap<String, String>) -> HashMap<Strin
     options.remove(DEFER_ON_MISSING_SOURCE_KEY);
     options.remove(INTERNAL_EVAL_SCHEDULE_KEY);
     options.remove(INTERNAL_EVAL_OFFSET_KEY);
+    options.remove(INTERNAL_ALLOW_SINK_CREATE_KEY);
     options
 }
 
@@ -873,6 +1024,12 @@ impl From<&CreateFlowData> for CreateRequest {
             req.flow_options
                 .insert(INTERNAL_EVAL_SCHEDULE_KEY.to_string(), json);
         }
+        if !value.task.allow_sink_create {
+            req.flow_options.insert(
+                INTERNAL_ALLOW_SINK_CREATE_KEY.to_string(),
+                "false".to_string(),
+            );
+        }
 
         req
     }
@@ -897,7 +1054,12 @@ impl From<&CreateFlowData> for (FlowInfoValue, Vec<(FlowPartitionId, FlowRouteVa
             .flow_options
             .iter()
             .filter(|(k, _)| {
-                k.as_str() != INTERNAL_EVAL_SCHEDULE_KEY && k.as_str() != INTERNAL_EVAL_OFFSET_KEY
+                !matches!(
+                    k.as_str(),
+                    INTERNAL_EVAL_SCHEDULE_KEY
+                        | INTERNAL_EVAL_OFFSET_KEY
+                        | INTERNAL_ALLOW_SINK_CREATE_KEY
+                )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -953,6 +1115,7 @@ impl From<&CreateFlowData> for (FlowInfoValue, Vec<(FlowPartitionId, FlowRouteVa
             created_time: create_time,
             updated_time: chrono::Utc::now(),
             eval_schedule: eval_schedule.clone(),
+            allow_sink_create: value.task.allow_sink_create,
         };
 
         (flow_info, flow_routes)

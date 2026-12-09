@@ -13,6 +13,13 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::Arc;
+
+#[cfg(test)]
+use common_procedure::{Context, ContextProvider, ProcedureId, ProcedureState};
+#[cfg(test)]
+use common_procedure_test::MockContextProvider;
 
 use api::v1::meta::mailbox_message::Payload;
 use api::v1::meta::{HeartbeatResponse, MailboxMessage};
@@ -202,6 +209,22 @@ pub fn new_downgrade_region_reply(
     exist: bool,
     error: Option<String>,
 ) -> MailboxMessage {
+    new_downgrade_regions_reply(
+        id,
+        vec![DowngradeRegionReply {
+            region_id: RegionId::new(0, 0),
+            last_entry_id,
+            metadata_last_entry_id: None,
+            exists: exist,
+            error: legacy_instruction_error(error),
+            has_skip_wal_writes: false,
+            write_fence_unconfirmed: false,
+        }],
+    )
+}
+
+/// Generates a [InstructionReply::DowngradeRegions] reply for a batch of regions.
+pub fn new_downgrade_regions_reply(id: u64, replies: Vec<DowngradeRegionReply>) -> MailboxMessage {
     MailboxMessage {
         id,
         subject: "mock".to_string(),
@@ -210,13 +233,7 @@ pub fn new_downgrade_region_reply(
         timestamp_millis: current_time_millis(),
         payload: Some(Payload::Json(
             serde_json::to_string(&InstructionReply::DowngradeRegions(
-                DowngradeRegionsReply::new(vec![DowngradeRegionReply {
-                    region_id: RegionId::new(0, 0),
-                    last_entry_id,
-                    metadata_last_entry_id: None,
-                    exists: exist,
-                    error: legacy_instruction_error(error),
-                }]),
+                DowngradeRegionsReply::new(replies),
             ))
             .unwrap(),
         )),
@@ -231,6 +248,19 @@ pub fn new_upgrade_region_reply(
     exists: bool,
     error: Option<String>,
 ) -> MailboxMessage {
+    new_upgrade_regions_reply(
+        id,
+        vec![UpgradeRegionReply {
+            region_id: RegionId::new(0, 0),
+            ready,
+            exists,
+            error: legacy_instruction_error(error),
+        }],
+    )
+}
+
+/// Generates a [InstructionReply::UpgradeRegions] reply with a reply for each region.
+pub fn new_upgrade_regions_reply(id: u64, replies: Vec<UpgradeRegionReply>) -> MailboxMessage {
     MailboxMessage {
         id,
         subject: "mock".to_string(),
@@ -238,14 +268,9 @@ pub fn new_upgrade_region_reply(
         to: "meta".to_string(),
         timestamp_millis: current_time_millis(),
         payload: Some(Payload::Json(
-            serde_json::to_string(&InstructionReply::UpgradeRegions(
-                UpgradeRegionsReply::single(UpgradeRegionReply {
-                    region_id: RegionId::new(0, 0),
-                    ready,
-                    exists,
-                    error: legacy_instruction_error(error),
-                }),
-            ))
+            serde_json::to_string(&InstructionReply::UpgradeRegions(UpgradeRegionsReply::new(
+                replies,
+            )))
             .unwrap(),
         )),
         header: None,
@@ -392,23 +417,92 @@ pub async fn new_wal_prune_metadata(
     min_prunable_entry_id
 }
 
+/// Returns a mito leader region as datanode 1 reports it.
+pub fn new_leader_region(flushed_entry_id: u64, has_pending_tails: bool) -> LeaderRegion {
+    LeaderRegion {
+        datanode_id: 1,
+        manifest: LeaderRegionManifestInfo::Mito {
+            manifest_version: 0,
+            flushed_entry_id,
+            topic_latest_entry_id: 0,
+        },
+        has_pending_tails,
+    }
+}
+
 pub async fn update_in_memory_region_flushed_entry_id(
     leader_region_registry: &LeaderRegionRegistryRef,
     region_entry_ids: HashMap<RegionId, u64>,
 ) -> Result<()> {
     let mut key_values = Vec::with_capacity(region_entry_ids.len());
     for (region_id, flushed_entry_id) in region_entry_ids {
-        let value = LeaderRegion {
-            datanode_id: 1,
-            manifest: LeaderRegionManifestInfo::Mito {
-                manifest_version: 0,
-                flushed_entry_id,
-                topic_latest_entry_id: 0,
-            },
-        };
-        key_values.push((region_id, value));
+        key_values.push((region_id, new_leader_region(flushed_entry_id, false)));
     }
     leader_region_registry.batch_put(key_values);
 
     Ok(())
+}
+
+/// Returns a receiver whose initial result is visible to [`common_procedure::watcher::wait`].
+#[cfg(test)]
+pub fn procedure_state_receiver(
+    state: ProcedureState,
+) -> tokio::sync::watch::Receiver<ProcedureState> {
+    let (tx, rx) = tokio::sync::watch::channel(ProcedureState::Running);
+    tx.send(state).unwrap();
+    rx
+}
+
+/// Returns an execution context that resolves child state receivers by procedure id.
+#[cfg(test)]
+pub fn procedure_context_with_receivers(
+    receivers: HashMap<ProcedureId, tokio::sync::watch::Receiver<ProcedureState>>,
+) -> Context {
+    Context {
+        procedure_id: ProcedureId::random(),
+        provider: Arc::new(ProcedureStateReceiverProvider {
+            receivers,
+            inner: MockContextProvider::default(),
+        }),
+        event_context: None,
+    }
+}
+
+#[cfg(test)]
+struct ProcedureStateReceiverProvider {
+    receivers: HashMap<ProcedureId, tokio::sync::watch::Receiver<ProcedureState>>,
+    inner: MockContextProvider,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ContextProvider for ProcedureStateReceiverProvider {
+    async fn procedure_state(
+        &self,
+        procedure_id: ProcedureId,
+    ) -> common_procedure::Result<Option<ProcedureState>> {
+        self.inner.procedure_state(procedure_id).await
+    }
+
+    async fn procedure_state_receiver(
+        &self,
+        procedure_id: ProcedureId,
+    ) -> common_procedure::Result<Option<tokio::sync::watch::Receiver<ProcedureState>>> {
+        Ok(self.receivers.get(&procedure_id).cloned())
+    }
+
+    async fn try_put_poison(
+        &self,
+        key: &common_procedure::PoisonKey,
+        procedure_id: ProcedureId,
+    ) -> common_procedure::Result<()> {
+        self.inner.try_put_poison(key, procedure_id).await
+    }
+
+    async fn acquire_lock(
+        &self,
+        key: &common_procedure::StringKey,
+    ) -> common_procedure::local::DynamicKeyLockGuard {
+        self.inner.acquire_lock(key).await
+    }
 }

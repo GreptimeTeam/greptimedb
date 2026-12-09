@@ -39,6 +39,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
+        // Truncating releases the WAL without keeping the pending tails.
+        if let Err(e) = region.version().ensure_no_pending_tails() {
+            sender.send(Err(e));
+            return;
+        }
 
         // Fence compaction before any later flush wait so handed-off DDLs keep admission paused.
         let (sender, req) = match self.compaction_scheduler.try_cancel_and_add_ddl(
@@ -109,8 +114,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
 
                 let discarded_rows = memtables.num_rows();
-                let discarded_bytes =
-                    (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
+                let discarded_bytes = memtables.decoded_bytes() as u64;
                 warn!(
                     "Discarding unflushed data from region {}, entry_id: {}, sequence: {}, estimated rows: {}, estimated bytes: {}",
                     region_id,

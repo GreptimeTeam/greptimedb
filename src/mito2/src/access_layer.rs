@@ -19,19 +19,21 @@ use std::time::{Duration, Instant};
 use async_stream::try_stream;
 use common_base::readable_size::ReadableSize;
 use common_runtime::runtime::RuntimeTrait;
-use common_telemetry::warn;
+use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use futures::{Stream, TryStreamExt};
 use object_store::services::Fs;
 use object_store::util::{join_dir, with_instrument_layers};
 use object_store::{ATOMIC_WRITE_DIR, ErrorKind, OLD_ATOMIC_WRITE_DIR, ObjectStore};
 use parquet::file::metadata::PageIndexPolicy;
+use prometheus::HistogramVec;
 use smallvec::SmallVec;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
 use store_api::sst_entry::StorageSstEntry;
 use store_api::storage::{FileId, RegionId, SequenceNumber};
+use strum::IntoStaticStr;
 
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::SstUploadRequest;
@@ -40,16 +42,19 @@ use crate::config::{BloomFilterConfig, FulltextIndexConfig, IndexConfig, Inverte
 use crate::error::{
     CleanDirSnafu, DeleteIndexSnafu, DeleteIndexesSnafu, DeleteSstsSnafu, OpenDalSnafu, Result,
 };
-use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED};
+use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSED};
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
-use crate::sst::index::IndexerBuilderImpl;
+use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
+use crate::sst::index::registry::IndexRegistry;
+use crate::sst::index::{IndexerBuilderImpl, build_index_from_parquet_bytes};
 use crate::sst::location::{self, region_dir_from_table_dir};
 use crate::sst::parquet::reader::ParquetReaderBuilder;
-use crate::sst::parquet::writer::ParquetWriter;
+use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
@@ -58,12 +63,14 @@ pub type AccessLayerRef = Arc<AccessLayer>;
 pub type SstInfoArray = SmallVec<[SstInfo; 2]>;
 
 /// Write operation type.
-#[derive(Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq, Debug, Clone, Copy, IntoStaticStr)]
 pub enum WriteType {
     /// Writes from flush
     Flush,
     /// Writes from compaction.
     Compaction,
+    /// Writes from the replay of pending WAL tails.
+    TailReplay,
 }
 
 #[derive(Debug)]
@@ -102,48 +109,39 @@ impl Metrics {
     }
 
     pub(crate) fn observe(self) {
-        match self.write_type {
-            WriteType::Flush => {
-                FLUSH_ELAPSED
-                    .with_label_values(&["iter_source"])
-                    .observe(self.iter_source.as_secs_f64());
-                FLUSH_ELAPSED
-                    .with_label_values(&["write_batch"])
-                    .observe(self.write_batch.as_secs_f64());
-                FLUSH_ELAPSED
-                    .with_label_values(&["update_index"])
-                    .observe(self.update_index.as_secs_f64());
-                FLUSH_ELAPSED
-                    .with_label_values(&["upload_parquet"])
-                    .observe(self.upload_parquet.as_secs_f64());
-                FLUSH_ELAPSED
-                    .with_label_values(&["upload_puffin"])
-                    .observe(self.upload_puffin.as_secs_f64());
-                if !self.compact_memtable.is_zero() {
-                    FLUSH_ELAPSED
-                        .with_label_values(&["compact_memtable"])
-                        .observe(self.upload_puffin.as_secs_f64());
-                }
-            }
-            WriteType::Compaction => {
-                COMPACTION_STAGE_ELAPSED
-                    .with_label_values(&["iter_source"])
-                    .observe(self.iter_source.as_secs_f64());
-                COMPACTION_STAGE_ELAPSED
-                    .with_label_values(&["write_batch"])
-                    .observe(self.write_batch.as_secs_f64());
-                COMPACTION_STAGE_ELAPSED
-                    .with_label_values(&["update_index"])
-                    .observe(self.update_index.as_secs_f64());
-                COMPACTION_STAGE_ELAPSED
-                    .with_label_values(&["upload_parquet"])
-                    .observe(self.upload_parquet.as_secs_f64());
-                COMPACTION_STAGE_ELAPSED
-                    .with_label_values(&["upload_puffin"])
-                    .observe(self.upload_puffin.as_secs_f64());
-            }
+        let elapsed: &HistogramVec = match self.write_type {
+            WriteType::Flush => &FLUSH_ELAPSED,
+            WriteType::Compaction => &COMPACTION_STAGE_ELAPSED,
+            WriteType::TailReplay => &TAIL_REPLAY_ELAPSED,
         };
+        let stages = [
+            ("iter_source", self.iter_source),
+            ("write_batch", self.write_batch),
+            ("update_index", self.update_index),
+            ("upload_parquet", self.upload_parquet),
+            ("upload_puffin", self.upload_puffin),
+        ];
+        for (stage, duration) in stages {
+            elapsed
+                .with_label_values(&[stage])
+                .observe(duration.as_secs_f64());
+        }
+        if !self.compact_memtable.is_zero() {
+            elapsed
+                .with_label_values(&["compact_memtable"])
+                .observe(self.compact_memtable.as_secs_f64());
+        }
     }
+}
+
+/// How the removal of one narthex artifact directory ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NarthexDirCleanup {
+    /// The judged objects and the artifact directory are gone.
+    Removed,
+    /// The judged objects are gone, but the directory still holds objects this
+    /// pass never judged: a later pass has to finish the cleanup.
+    Pending,
 }
 
 /// A layer to access SST files under the same directory.
@@ -234,6 +232,77 @@ impl AccessLayer {
                 file_id: index_file_id.file_id(),
             })?;
         Ok(())
+    }
+
+    /// Deletes objects belonging to a fenced artifact in its canonical directory.
+    ///
+    /// Only for a caller that owns the artifact exclusively; a GC pass holding a
+    /// listing snapshot uses [`Self::delete_narthex_artifact_parts`] instead.
+    pub(crate) async fn delete_narthex_artifact(
+        &self,
+        region_id: RegionId,
+        file_id: FileId,
+    ) -> Result<()> {
+        let region_dir = self.build_region_dir(region_id);
+        let dir = location::narthex_file_dir(&region_dir, file_id);
+        self.object_store
+            .delete_with(&dir)
+            .recursive(true)
+            .await
+            .context(OpenDalSnafu)?;
+        Ok(())
+    }
+
+    /// Deletes `parts`, the objects one GC pass listed and judged, and then the
+    /// artifact directory, which therefore only goes once a fresh listing finds it
+    /// empty: a part the caller never judged survives, and the caller gets
+    /// [`NarthexDirCleanup::Pending`] to retry the cleanup in a later pass.
+    pub(crate) async fn delete_narthex_artifact_parts(
+        &self,
+        region_id: RegionId,
+        file_id: FileId,
+        parts: &[String],
+    ) -> Result<NarthexDirCleanup> {
+        if !parts.is_empty() {
+            // Deleter does not normalize leading slashes like Operator::delete does.
+            let paths: Vec<String> = parts
+                .iter()
+                .map(|path| path.trim_start_matches('/').to_string())
+                .collect();
+            let mut deleter = self.object_store.deleter().await.context(OpenDalSnafu)?;
+            deleter.delete_iter(paths).await.context(OpenDalSnafu)?;
+            deleter.close().await.context(OpenDalSnafu)?;
+        }
+
+        let region_dir = self.build_region_dir(region_id);
+        let dir = location::narthex_file_dir(&region_dir, file_id);
+        if let Some(remaining) = self.first_narthex_object(&dir).await? {
+            debug!(
+                "Narthex artifact directory {dir} still holds {remaining}, left for a later GC pass"
+            );
+            return Ok(NarthexDirCleanup::Pending);
+        }
+        self.object_store.delete(&dir).await.context(OpenDalSnafu)?;
+        Ok(NarthexDirCleanup::Removed)
+    }
+
+    /// Returns the path of one object still under `dir`, if any.
+    async fn first_narthex_object(&self, dir: &str) -> Result<Option<String>> {
+        let watched = dir.trim_end_matches('/');
+        let mut lister = match self.object_store.lister_with(dir).recursive(true).await {
+            Ok(lister) => lister,
+            // A directory that is already gone holds no object.
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context(OpenDalSnafu),
+        };
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            // Filesystem listings include the directory itself.
+            if entry.metadata().is_dir() && entry.path().trim_end_matches('/') == watched {
+                continue;
+            }
+            return Ok(Some(entry.path().to_string()));
+        }
+        Ok(None)
     }
 
     pub(crate) async fn delete_ssts(
@@ -349,20 +418,56 @@ impl AccessLayer {
         write_opts: &WriteOptions,
         metrics: &mut Metrics,
     ) -> Result<SstInfoArray> {
+        self.write_sst_inner(request, write_opts, metrics, None)
+            .await
+    }
+
+    /// Writes SSTs with explicit ownership and cooperative cancellation.
+    pub(crate) async fn write_sst_with_context(
+        &self,
+        request: SstWriteRequest,
+        write_opts: &WriteOptions,
+        metrics: &mut Metrics,
+        context: SstWriteContext,
+    ) -> Result<SstInfoArray> {
+        self.write_sst_inner(request, write_opts, metrics, Some(context))
+            .await
+    }
+
+    async fn write_sst_inner(
+        &self,
+        mut request: SstWriteRequest,
+        write_opts: &WriteOptions,
+        metrics: &mut Metrics,
+        context: Option<SstWriteContext>,
+    ) -> Result<SstInfoArray> {
+        // Rollover can create multiple SSTs from this request, so no output may
+        // reuse summaries covering the complete input set.
+        if let Some(provider) = &mut request.index_build_inputs {
+            provider.can_merge_inputs &= write_opts.max_file_size.is_none();
+        }
+        let context = context.unwrap_or_default();
+        let override_sequence = request.sequence_override();
+        if request.sst_write_format == FormatType::Narthex {
+            return crate::sst::narthex::write_samples(
+                self,
+                request,
+                override_sequence,
+                context.guard,
+                context.cancellation,
+            )
+            .await;
+        }
+        let guard = context.guard.clone();
+        let cancellation = context.cancellation.clone();
         let op_type = request.op_type;
         let region_id = request.metadata.region_id;
         let region_metadata = request.metadata.clone();
         let cache_manager = request.cache_manager.clone();
-        let override_sequence = if request.preserve_row_sequence {
-            None
-        } else {
-            request.max_sequence
-        };
-
         let sst_info = if let Some(write_cache) = cache_manager.write_cache() {
             // Write to the write cache.
             write_cache
-                .write_and_upload_sst(
+                .write_and_upload_sst_with_context(
                     request,
                     SstUploadRequest {
                         dest_path_provider: RegionFilePathFactory::new(
@@ -373,30 +478,32 @@ impl AccessLayer {
                     },
                     write_opts,
                     metrics,
+                    context,
                 )
                 .await?
         } else {
-            // Write cache is disabled.
             let store = self.object_store.clone();
             let path_provider = RegionFilePathFactory::new(self.table_dir.clone(), self.path_type);
+            let puffin_factory = self.puffin_manager_factory.clone();
             let indexer_builder = IndexerBuilderImpl {
+                index_build_inputs: request.index_build_inputs,
                 build_type: request.op_type.into(),
                 metadata: request.metadata.clone(),
-                puffin_manager: self
-                    .puffin_manager_factory
-                    .build(store, path_provider.clone()),
+                puffin_manager: puffin_factory.build(store, path_provider.clone()),
                 write_cache_enabled: false,
                 intermediate_manager: self.intermediate_manager.clone(),
                 index_options: request.index_options,
-                inverted_index_config: request.inverted_index_config,
-                fulltext_index_config: request.fulltext_index_config,
-                bloom_filter_index_config: request.bloom_filter_index_config,
+                registry: Arc::new(IndexRegistry::new(
+                    request.inverted_index_config,
+                    request.fulltext_index_config,
+                    request.bloom_filter_index_config,
+                )),
             };
             // We disable write cache on file system but we still use atomic write.
             // TODO(yingwen): If we support other non-fs stores without the write cache, then
             // we may have find a way to check whether we need the cleaner.
             let cleaner = TempFileCleaner::new(region_id, self.object_store.clone());
-            let mut writer = ParquetWriter::new_with_object_store(
+            let writer = ParquetWriter::new_with_object_store(
                 self.object_store.clone(),
                 request.metadata,
                 request.index_config,
@@ -405,7 +512,11 @@ impl AccessLayer {
                 metrics,
             )
             .await
-            .with_file_cleaner(cleaner);
+            .with_file_cleaner(cleaner)
+            .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
+            .with_write_guard(guard)
+            .with_cancellation(cancellation);
+            let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
                     writer
@@ -416,6 +527,12 @@ impl AccessLayer {
                         )
                         .await?
                 }
+                FormatType::Narthex => {
+                    return crate::error::UnsupportedOperationSnafu {
+                        err_msg: "narthex writer must bypass Parquet cache",
+                    }
+                    .fail();
+                }
                 FormatType::Flat => {
                     writer
                         .write_all_flat(request.source, override_sequence, write_opts)
@@ -425,7 +542,7 @@ impl AccessLayer {
         };
 
         // Put parquet metadata to cache manager.
-        if !sst_info.is_empty() && cache_manager.sst_meta_cache_enabled() {
+        if !sst_info.is_empty() && cache_manager.sst_meta_cache_on_write_enabled() {
             let runtime = match op_type {
                 OperationType::Compact => common_runtime::compact_runtime(),
                 OperationType::Flush => common_runtime::global_runtime(),
@@ -446,26 +563,29 @@ impl AccessLayer {
                     let parquet_metadata = parquet_metadata.clone();
                     let region_metadata = region_metadata.clone();
                     let cache_manager = cache_manager.clone();
-                    // Compact cache preparation is best-effort. Run the entire operation in one
-                    // detached blocking task so it neither blocks an async worker nor delays the
-                    // SST write.
-                    runtime.spawn_blocking(move || {
-                        match prepare_sst_meta_sync(
-                            &file_path,
-                            Arc::unwrap_or_clone(parquet_metadata),
-                            Some(region_metadata),
-                            page_index_policy,
-                        ) {
+                    // Prepare and cache metadata in the background without delaying the SST write.
+                    let task_runtime = runtime.clone();
+                    runtime.spawn(async move {
+                        let preparation = task_runtime.spawn_blocking(move || {
+                            prepare_sst_meta_sync(
+                                &file_path,
+                                Arc::unwrap_or_clone(parquet_metadata),
+                                Some(region_metadata),
+                                page_index_policy,
+                            )
+                        }).await.context(crate::error::JoinSnafu).and_then(|result| result);
+                        match preparation {
                             Ok(SstMetaPreparation::Prepared(metadata)) => {
-                                cache_manager.put_prepared_sst_meta(file_id, metadata, true);
+                                cache_manager.put_compact_sst_meta(file_id, metadata.compact);
+                                cache_manager.put_sst_meta_data(file_id, metadata.decoded).await;
                             }
                             Ok(SstMetaPreparation::DecodedOnly { encoding_error, .. }) => warn!(
                                 encoding_error;
                                 "Failed to encode parquet metadata for cache, file: {}",
-                                file_path
+                                file_id.file_id()
                             ),
                             Err(err) => {
-                                warn!(err; "Failed to cache parquet metadata for {}", file_path);
+                                warn!(err; "Failed to cache parquet metadata for {}", file_id.file_id());
                             }
                         }
                     });
@@ -476,14 +596,43 @@ impl AccessLayer {
         Ok(sst_info)
     }
 
+    /// Uploads the complete sample parts before making their codec manifest available.
+    pub(crate) async fn put_narthex_part(
+        &self,
+        region: RegionId,
+        artifact: &NarthexBulkPart,
+        cache_manager: &CacheManagerRef,
+    ) -> Result<()> {
+        let prefix = crate::sst::location::narthex_file_dir(
+            &self.build_region_dir(region),
+            artifact.file_id(),
+        );
+        artifact
+            .upload(
+                &self.object_store,
+                &prefix,
+                region,
+                cache_manager.write_cache().map(Arc::as_ref),
+            )
+            .await
+    }
+
     /// Puts encoded SST bytes to the write cache (if enabled) and uploads it to the object store.
+    ///
+    /// Builds the SST's indexes from `data` into `sst_info.index_metadata` when
+    /// `index_build_params` is set.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn put_sst(
         &self,
         data: &bytes::Bytes,
-        region_file_id: RegionFileId,
+        region_id: RegionId,
+        sst_info: &mut SstInfo,
         cache_manager: &CacheManagerRef,
         write_buffer_size: ReadableSize,
-    ) -> Result<Metrics> {
+        index_build_params: Option<EncodedSstIndexBuildParams>,
+        metrics: &mut Metrics,
+    ) -> Result<()> {
+        let region_file_id = RegionFileId::new(region_id, sst_info.file_id);
         if let Some(write_cache) = cache_manager.write_cache() {
             // Write to cache and upload to remote store
             let upload_request = SstUploadRequest {
@@ -494,7 +643,15 @@ impl AccessLayer {
                 remote_store: self.object_store.clone(),
             };
             write_cache
-                .put_and_upload_sst(data, region_file_id, upload_request, write_buffer_size)
+                .put_and_upload_sst(
+                    data,
+                    region_id,
+                    sst_info,
+                    upload_request,
+                    write_buffer_size,
+                    index_build_params,
+                    metrics,
+                )
                 .await
         } else {
             let start = Instant::now();
@@ -517,9 +674,21 @@ impl AccessLayer {
                 cleaner.clean_by_file_id(region_file_id.file_id()).await;
                 return Err(err);
             }
-            let mut metrics = Metrics::new(WriteType::Flush);
             metrics.write_batch = start.elapsed();
-            Ok(metrics)
+
+            if let Some(params) = index_build_params {
+                let start = Instant::now();
+                let builder = params.indexer_builder(
+                    self.puffin_manager_factory
+                        .build(self.object_store.clone(), path_provider),
+                    false,
+                    self.intermediate_manager.clone(),
+                );
+                sst_info.index_metadata =
+                    build_index_from_parquet_bytes(&builder, region_file_id, data).await;
+                metrics.update_index = start.elapsed();
+            }
+            Ok(())
         }
     }
 
@@ -542,7 +711,8 @@ impl AccessLayer {
                 }
 
                 let path = entry.path();
-                if !path.ends_with(".parquet") && !path.ends_with(".puffin") {
+                if !path.ends_with(".parquet") && !path.ends_with(".puffin")
+                    && crate::sst::location::parse_narthex_file_id(path).is_none() {
                     continue;
                 }
 
@@ -574,11 +744,14 @@ pub enum OperationType {
 
 /// Contents to build a SST.
 pub struct SstWriteRequest {
+    /// Optional preplanned index work and physical input files.
+    pub index_build_inputs: Option<IndexBuildInputs>,
     pub op_type: OperationType,
     pub metadata: RegionMetadataRef,
     pub source: FlatSource,
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
+    /// The caller must supply a safe upper bound for the merged input source.
     /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
@@ -591,6 +764,60 @@ pub struct SstWriteRequest {
     pub inverted_index_config: InvertedIndexConfig,
     pub fulltext_index_config: FulltextIndexConfig,
     pub bloom_filter_index_config: BloomFilterConfig,
+}
+
+impl SstWriteRequest {
+    /// Returns the requested uniform sequence when row sequences may be replaced.
+    pub(crate) fn sequence_override(&self) -> Option<SequenceNumber> {
+        if self.preserve_row_sequence {
+            None
+        } else {
+            self.max_sequence
+        }
+    }
+
+    /// Whether this write keeps the source rows' own `__sequence` values.
+    ///
+    /// A Narthex write bypasses the Parquet writer, and [`Self::sequence_override`]
+    /// replaces the source numbers, so neither keeps them. This states only what the
+    /// encoder does to the column; a caller that states `RowSequenceProvenance::Original`
+    /// must also prove the source numbers themselves.
+    pub(crate) fn keeps_source_row_sequences(&self) -> bool {
+        self.sst_write_format != FormatType::Narthex && self.sequence_override().is_none()
+    }
+}
+
+/// Index inputs for SST bytes that were encoded outside [ParquetWriter].
+pub(crate) struct EncodedSstIndexBuildParams {
+    pub(crate) metadata: RegionMetadataRef,
+    pub(crate) index_options: IndexOptions,
+    pub(crate) inverted_index_config: InvertedIndexConfig,
+    pub(crate) fulltext_index_config: FulltextIndexConfig,
+    pub(crate) bloom_filter_index_config: BloomFilterConfig,
+}
+
+impl EncodedSstIndexBuildParams {
+    pub(crate) fn indexer_builder(
+        self,
+        puffin_manager: SstPuffinManager,
+        write_cache_enabled: bool,
+        intermediate_manager: IntermediateManager,
+    ) -> IndexerBuilderImpl {
+        IndexerBuilderImpl {
+            index_build_inputs: None,
+            build_type: OperationType::Flush.into(),
+            metadata: self.metadata,
+            puffin_manager,
+            write_cache_enabled,
+            intermediate_manager,
+            index_options: self.index_options,
+            registry: Arc::new(IndexRegistry::new(
+                self.inverted_index_config,
+                self.fulltext_index_config,
+                self.bloom_filter_index_config,
+            )),
+        }
+    }
 }
 
 /// Cleaner to remove temp files on the atomic write dir.
@@ -669,6 +896,11 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
+
+    // A process can exit after the Narthex codec closes a part but before its upload.
+    let narthex_stage =
+        Path::new(root).join(crate::cache::write_cache::WriteCache::narthex_stage(""));
+    clean_dir(&narthex_stage.to_string_lossy()).await?;
 
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);
@@ -830,9 +1062,15 @@ mod tests {
         access_layer
             .put_sst(
                 &encoded,
-                file_id,
+                file_id.region_id(),
+                &mut SstInfo {
+                    file_id: file_id.file_id(),
+                    ..Default::default()
+                },
                 &cache_manager,
                 ReadableSize(chunk_size as u64),
+                None,
+                &mut Metrics::new(WriteType::Flush),
             )
             .await
             .unwrap();
@@ -850,6 +1088,214 @@ mod tests {
             assert_eq!(
                 local_store.read(&cache_path).await.unwrap().to_bytes(),
                 encoded
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::flush(OperationType::Flush, false)]
+    #[case::local_compaction(OperationType::Compact, false)]
+    #[case::input_only_compaction(OperationType::Compact, true)]
+    #[tokio::test]
+    async fn test_written_sst_metadata_cache_policy(
+        #[case] op_type: OperationType,
+        #[case] input_only: bool,
+    ) {
+        use crate::cache::CacheStrategy;
+        use crate::sst::file::FileMeta;
+        use crate::sst::file_purger::NoopFilePurger;
+        use crate::sst::parquet::reader::MetadataCacheMetrics;
+        use crate::test_util::sst_util::{
+            new_flat_source_from_record_batches, new_record_batch_by_range, sst_region_metadata,
+        };
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let access_layer = AccessLayer::new(
+            "test",
+            PathType::Bare,
+            store,
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        );
+        let builder = CacheManager::builder().sst_meta_cache_size(1024 * 1024);
+        let cache = Arc::new(if input_only {
+            builder.disable_sst_meta_cache_on_write().build()
+        } else {
+            builder.build()
+        });
+        let metadata = Arc::new(sst_region_metadata());
+        let region_id = metadata.region_id;
+        let infos =
+            access_layer
+                .write_sst(
+                    SstWriteRequest {
+                        index_build_inputs: None,
+                        op_type,
+                        metadata,
+                        source: new_flat_source_from_record_batches(vec![
+                            new_record_batch_by_range(&["a", "b"], 0, 16),
+                        ]),
+                        cache_manager: cache.clone(),
+                        max_sequence: None,
+                        sst_write_format: FormatType::Flat,
+                        preserve_row_sequence: false,
+                        index_options: Default::default(),
+                        index_config: Default::default(),
+                        inverted_index_config: Default::default(),
+                        fulltext_index_config: Default::default(),
+                        bloom_filter_index_config: Default::default(),
+                    },
+                    &WriteOptions::default(),
+                    &mut Metrics::new(WriteType::Compaction),
+                )
+                .await
+                .unwrap();
+        assert_eq!(1, infos.len());
+        // A prewarming task owns a cache reference until both tiers are populated.
+        // Drain it before checking absence so the negative assertion cannot race it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&cache) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let info = &infos[0];
+        let file_id = RegionFileId::new(region_id, info.file_id);
+        let cached = cache
+            .get_sst_meta_data(
+                file_id,
+                &mut MetadataCacheMetrics::default(),
+                PageIndexPolicy::Skip,
+                &common_runtime::compact_runtime(),
+            )
+            .await;
+        assert_eq!(!input_only, cached.is_some());
+
+        let file = FileHandle::new(
+            FileMeta {
+                region_id,
+                file_id: info.file_id,
+                file_size: info.file_size,
+                ..Default::default()
+            },
+            Arc::new(NoopFilePurger),
+        );
+        let path = file.file_path(access_layer.table_dir(), access_layer.path_type());
+        let reader = access_layer
+            .read_sst(file)
+            .cache(CacheStrategy::Compaction(cache));
+        let mut cold = MetadataCacheMetrics::default();
+        let (first, _) = reader
+            .read_parquet_metadata(&path, info.file_size, &mut cold, PageIndexPolicy::Skip)
+            .await
+            .unwrap();
+        assert_eq!(input_only, cold.num_reads > 0);
+        let mut warm = MetadataCacheMetrics::default();
+        let (second, _) = reader
+            .read_parquet_metadata(&path, info.file_size, &mut warm, PageIndexPolicy::Skip)
+            .await
+            .unwrap();
+        assert_eq!(16, second.parquet_metadata().file_metadata().num_rows());
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(0, warm.num_reads);
+        assert_eq!(1, warm.mem_cache_hit);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_cancelled_write_cleans_rolled_ssts(
+        #[values(false, true)] enable_write_cache: bool,
+        #[values(FormatType::Flat, FormatType::PrimaryKey)] format: FormatType,
+    ) {
+        use crate::read::FlatSource;
+        use crate::sst::file::UncommittedSsts;
+        use crate::test_util::sst_util::{new_record_batch_by_range, sst_region_metadata};
+        use tokio_util::sync::CancellationToken;
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let local_dir = create_temp_dir("cancelled-sst-cache");
+        let local_store = new_fs_store(local_dir.path().to_str().unwrap());
+        let write_cache = if enable_write_cache {
+            Some(
+                env.create_write_cache(local_store.clone(), ReadableSize::mb(10))
+                    .await,
+            )
+        } else {
+            None
+        };
+        let cache = Arc::new(CacheManager::builder().write_cache(write_cache).build());
+        let layer = Arc::new(AccessLayer::new(
+            "cancelled",
+            PathType::Bare,
+            store.clone(),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        ));
+        let metadata = Arc::new(sst_region_metadata());
+        let uncommitted =
+            UncommittedSsts::new(metadata.region_id, layer.clone(), Some(cache.clone()));
+        let cancellation = CancellationToken::new();
+        let signal = cancellation.clone();
+        let tracked = uncommitted.clone();
+        let schema = new_record_batch_by_range(&["a", "b"], 0, 8).schema();
+        let source = FlatSource::new_stream(
+            schema,
+            Box::pin(async_stream::try_stream! {
+                for i in 0..64 {
+                    if tracked.num_tracked_files() >= 3 {
+                        signal.cancel();
+                    }
+                    let tag = format!("{i:04}");
+                    yield new_record_batch_by_range(&[&tag, "b"], 0, 4096);
+                }
+            }),
+        );
+        let result = layer
+            .write_sst_with_context(
+                SstWriteRequest {
+                    index_build_inputs: None,
+                    op_type: OperationType::Compact,
+                    metadata,
+                    source,
+                    cache_manager: cache,
+                    max_sequence: None,
+                    sst_write_format: format,
+                    preserve_row_sequence: false,
+                    index_options: Default::default(),
+                    index_config: Default::default(),
+                    inverted_index_config: Default::default(),
+                    fulltext_index_config: Default::default(),
+                    bloom_filter_index_config: Default::default(),
+                },
+                &WriteOptions {
+                    max_file_size: Some(1),
+                    row_group_size: 8,
+                    ..Default::default()
+                },
+                &mut Metrics::new(WriteType::Compaction),
+                SstWriteContext {
+                    guard: Some(Arc::new(uncommitted.clone())),
+                    cancellation: Some(cancellation),
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::SstWriteCancelled { .. })
+        ));
+        assert!(
+            uncommitted.num_tracked_files() >= 2,
+            "must cover files finalized before cancellation"
+        );
+        uncommitted.cleanup_for_test().await.unwrap();
+        for object_store in [&store, &local_store] {
+            let entries = object_store.list_with("/").recursive(true).await.unwrap();
+            assert!(
+                entries.iter().all(|entry| entry.metadata().is_dir()),
+                "uncommitted files remain: {entries:?}"
             );
         }
     }

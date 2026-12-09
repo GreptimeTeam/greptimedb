@@ -12,32 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod remote_publication;
+
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common_base::Plugins;
-use common_base::cancellation::{CancellableFuture, CancellationHandle};
 use common_meta::key::SchemaMetadataManagerRef;
-use common_telemetry::{debug, info, warn};
+use common_telemetry::{info, warn};
 use common_time::TimeToLive;
 use either::Either;
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use object_store::manager::ObjectStoreManagerRef;
 use partition::expr::PartitionExpr;
+pub(crate) use remote_publication::RemotePublication;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
 use store_api::storage::{RegionId, SequenceNumber};
+use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::{
     AccessLayer, AccessLayerRef, Metrics, OperationType, SstWriteRequest, WriteType,
 };
 use crate::cache::{CacheManager, CacheManagerRef};
 use crate::compaction::picker::PickerOutput;
-use crate::compaction::reader::CompactionSstReaderBuilder;
+use crate::compaction::reader::{CompactionSstReaderBuilder, spawn_merge};
 use crate::compaction::unit::CompactionUnit;
 use crate::compaction::{CompactionOutput, find_dynamic_options};
 use crate::config::MitoConfig;
@@ -53,12 +58,21 @@ use crate::region::version::VersionRef;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
-use crate::sst::file::{FileHandle, FileMeta, UncommittedSsts};
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+};
+use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
 use crate::sst::file_purger::LocalFilePurger;
+use crate::sst::index::IndexBuildType;
+use crate::sst::index::build::IndexBuildInputs;
+use crate::sst::index::handler::{IndexKindProviderRef, PlanContext};
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
+use crate::sst::index::registry::{IndexBuildPlan, IndexRegistry};
 use crate::sst::location::region_dir_from_table_dir;
-use crate::sst::parquet::metadata::extract_primary_key_range;
+use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
+use crate::sst::parquet::parallel_writer::EncodeRuntime;
+use crate::sst::parquet::writer::SstWriteContext;
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::version::{SstVersion, SstVersionRef};
 
@@ -114,6 +128,8 @@ pub struct CompactionRegion {
     pub(crate) current_version: CompactionVersion,
     pub(crate) file_purger: Option<Arc<LocalFilePurger>>,
     pub(crate) ttl: Option<TimeToLive>,
+    /// Datanode-side publication permit for an independently submitted remote unit.
+    pub(crate) remote_publication: Option<RemotePublication>,
 
     /// Controls the parallelism of this compaction task. Default is 1.
     ///
@@ -142,11 +158,26 @@ pub struct CompactionContext {
     pub(crate) access_layer: AccessLayerRef,
     manifest_ctx: Arc<ManifestContext>,
     plugins: Plugins,
+    index_plan: Arc<IndexBuildPlan>,
+    index_registry: Arc<IndexRegistry>,
+    existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
 }
 
-impl From<&CompactionRegion> for CompactionContext {
-    fn from(region: &CompactionRegion) -> Self {
-        Self {
+impl TryFrom<&CompactionRegion> for CompactionContext {
+    type Error = error::Error;
+
+    fn try_from(region: &CompactionRegion) -> Result<Self> {
+        let registry = IndexRegistry::from_config(
+            &region.engine_config,
+            region.plugins.get::<IndexKindProviderRef>(),
+        )?;
+        let index_plan = Arc::new(registry.plan(&PlanContext {
+            metadata: &region.region_metadata,
+            index_options: &region.current_version.options.index_options,
+            build_type: IndexBuildType::Compact,
+            existing_indexes: &[],
+        }));
+        Ok(Self {
             region_id: region.region_id,
             region_options: region.region_options.clone(),
             version_options: region.current_version.options.clone(),
@@ -156,7 +187,10 @@ impl From<&CompactionRegion> for CompactionContext {
             access_layer: region.access_layer.clone(),
             manifest_ctx: region.manifest_ctx.clone(),
             plugins: region.plugins.clone(),
-        }
+            index_plan,
+            index_registry: Arc::new(registry),
+            existing_index_inputs: None,
+        })
     }
 }
 
@@ -164,10 +198,19 @@ impl From<&CompactionRegion> for CompactionContext {
 #[cfg(test)]
 pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
     let env = crate::test_util::scheduler_util::SchedulerEnv::new().await;
-    let metadata = crate::test_util::memtable_util::metadata_for_test();
+    test_compaction_region_in(&env).await
+}
+
+/// Keeps the manifest's backing store alive for tests that also publish an edit.
+#[cfg(test)]
+pub(crate) async fn test_compaction_region_in(
+    env: &crate::test_util::scheduler_util::SchedulerEnv,
+) -> CompactionRegion {
+    let mut metadata = crate::test_util::memtable_util::metadata_for_test();
+    Arc::make_mut(&mut metadata).region_id = RegionId::new(1, 1);
     let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
     CompactionRegion {
-        region_id: RegionId::new(1, 1),
+        region_id: metadata.region_id,
         region_options: RegionOptions::default(),
         engine_config: Arc::new(MitoConfig::default()),
         region_metadata: metadata.clone(),
@@ -183,6 +226,7 @@ pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
         },
         file_purger: None,
         ttl: None,
+        remote_publication: None,
         max_parallelism: 1,
         plugins: Plugins::new(),
     }
@@ -200,28 +244,27 @@ pub struct OpenCompactionRegionRequest {
     pub plugins: Plugins,
 }
 
-/// Open a compaction region from a compaction request.
-/// It's simple version of RegionOpener::open().
-pub async fn open_compaction_region(
-    req: &OpenCompactionRegionRequest,
-    mito_config: &MitoConfig,
+/// Opens manifest-backed compaction regions using executor-owned index resources.
+///
+/// Create one opener per auxiliary directory before accepting jobs and reuse it
+/// for the executor's lifetime. Initialization recovers staging files and removes
+/// stale intermediate files, so repeating it can delete another job's live files.
+#[derive(Clone)]
+pub struct CompactionRegionOpener {
+    file_metadata_interner: FileMetadataInternerRef,
+    mito_config: Arc<MitoConfig>,
     object_store_manager: ObjectStoreManagerRef,
-    ttl_provider: Either<TimeToLive, SchemaMetadataManagerRef>,
-) -> Result<CompactionRegion> {
-    let object_store = {
-        let name = &req.region_options.storage;
-        if let Some(name) = name {
-            object_store_manager
-                .find(name)
-                .with_context(|| ObjectStoreNotFoundSnafu {
-                    object_store: name.clone(),
-                })?
-        } else {
-            object_store_manager.default_object_store()
-        }
-    };
+    puffin_manager_factory: PuffinManagerFactory,
+    intermediate_manager: IntermediateManager,
+}
 
-    let access_layer = {
+impl CompactionRegionOpener {
+    /// Initializes the executor's index resources. The config must be sanitized
+    /// and its auxiliary directory must not be owned by another engine or opener.
+    pub async fn new(
+        mito_config: MitoConfig,
+        object_store_manager: ObjectStoreManagerRef,
+    ) -> Result<Self> {
         let puffin_manager_factory = PuffinManagerFactory::new(
             &mito_config.index.aux_path,
             mito_config.index.staging_size.as_bytes(),
@@ -230,98 +273,157 @@ pub async fn open_compaction_region(
         )
         .await?;
         let intermediate_manager =
-            IntermediateManager::init_fs(mito_config.index.aux_path.clone()).await?;
+            IntermediateManager::init_fs(&mito_config.index.aux_path).await?;
 
-        Arc::new(AccessLayer::new(
+        Ok(Self {
+            file_metadata_interner: FileMetadataInterner::new(),
+            mito_config: Arc::new(mito_config),
+            object_store_manager,
+            puffin_manager_factory,
+            intermediate_manager,
+        })
+    }
+
+    /// Opens a region without reinitializing or cleaning shared index resources.
+    pub async fn open(
+        &self,
+        req: &OpenCompactionRegionRequest,
+        ttl_provider: Either<TimeToLive, SchemaMetadataManagerRef>,
+    ) -> Result<CompactionRegion> {
+        let mito_config = &self.mito_config;
+        let object_store = {
+            let name = &req.region_options.storage;
+            if let Some(name) = name {
+                self.object_store_manager
+                    .find(name)
+                    .with_context(|| ObjectStoreNotFoundSnafu {
+                        object_store: name.clone(),
+                    })?
+            } else {
+                self.object_store_manager.default_object_store()
+            }
+        };
+
+        let access_layer = Arc::new(AccessLayer::new(
             &req.table_dir,
             req.path_type,
             object_store.clone(),
-            puffin_manager_factory,
-            intermediate_manager,
-        ))
-    };
+            self.puffin_manager_factory.clone(),
+            self.intermediate_manager.clone(),
+        ));
 
-    let manifest_manager = {
-        let region_dir = region_dir_from_table_dir(&req.table_dir, req.region_id, req.path_type);
-        let region_manifest_options =
-            RegionManifestOptions::new(mito_config, &region_dir, object_store);
+        let manifest_manager = {
+            let region_dir =
+                region_dir_from_table_dir(&req.table_dir, req.region_id, req.path_type);
+            let region_manifest_options = RegionManifestOptions::new(
+                mito_config,
+                &region_dir,
+                object_store,
+                self.file_metadata_interner.clone(),
+            );
 
-        RegionManifestManager::open(region_manifest_options, &Default::default())
-            .await?
-            .with_context(|| EmptyRegionDirSnafu {
-                region_id: req.region_id,
-                region_dir: region_dir_from_table_dir(&req.table_dir, req.region_id, req.path_type),
-            })?
-    };
+            RegionManifestManager::open(region_manifest_options, &Default::default())
+                .await?
+                .with_context(|| EmptyRegionDirSnafu {
+                    region_id: req.region_id,
+                    region_dir: region_dir_from_table_dir(
+                        &req.table_dir,
+                        req.region_id,
+                        req.path_type,
+                    ),
+                })?
+        };
 
-    let manifest = manifest_manager.manifest();
-    let region_metadata = manifest.metadata.clone();
-    let hook: Option<RegionHookRef> = req.plugins.get();
-    let manifest_ctx = Arc::new(ManifestContext::new(
-        manifest_manager,
-        RegionRoleState::Leader(RegionLeaderState::Writable),
-        hook,
-    ));
+        let manifest = manifest_manager.manifest();
+        let mut region_options = req.region_options.clone();
+        crate::region::opener::sanitize_region_options(&manifest, &mut region_options);
+        let region_metadata = manifest.metadata.clone();
+        let hook: Option<RegionHookRef> = req.plugins.get();
+        let manifest_ctx = Arc::new(ManifestContext::new(
+            manifest_manager,
+            RegionRoleState::Leader(RegionLeaderState::Writable),
+            hook,
+            Default::default(),
+        ));
 
-    let file_purger = {
-        let purge_scheduler = Arc::new(LocalScheduler::new(mito_config.max_background_purges));
-        Arc::new(LocalFilePurger::new(
-            purge_scheduler.clone(),
-            access_layer.clone(),
-            None,
-        ))
-    };
+        let file_purger = {
+            let purge_scheduler = Arc::new(LocalScheduler::new(mito_config.max_background_purges));
+            Arc::new(LocalFilePurger::new(
+                purge_scheduler.clone(),
+                access_layer.clone(),
+                None,
+            ))
+        };
 
-    let current_version = {
-        let mut ssts = SstVersion::new(region_metadata.clone());
-        ssts.add_files(file_purger.clone(), manifest.files.values().cloned());
-        CompactionVersion {
-            metadata: region_metadata.clone(),
-            options: req.region_options.clone(),
-            ssts: Arc::new(ssts),
-            // Remote execution uses an already picked output. A manifest-only
-            // opener cannot prove that a new LastNonNull pick is memtable-safe.
-            memtable_min_sequence: Some(0),
-            compaction_time_window: manifest.compaction_time_window,
-        }
-    };
+        let current_version = {
+            let mut ssts = SstVersion::new(region_metadata.clone());
+            ssts.add_files(file_purger.clone(), manifest.files.values().cloned());
+            CompactionVersion {
+                metadata: region_metadata.clone(),
+                options: region_options.clone(),
+                ssts: Arc::new(ssts),
+                // Remote execution uses an already picked output. A manifest-only
+                // opener cannot prove that a new LastNonNull pick is memtable-safe.
+                memtable_min_sequence: Some(0),
+                compaction_time_window: manifest.compaction_time_window,
+            }
+        };
 
-    let ttl = match ttl_provider {
-        // Use the specified ttl.
-        Either::Left(ttl) => ttl,
-        // Get the ttl from the schema metadata manager.
-        Either::Right(schema_metadata_manager) => {
-            let (_, ttl) =
-                find_dynamic_options(req.region_id, &req.region_options, &schema_metadata_manager)
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!(e; "Failed to get ttl for region: {}", region_metadata.region_id);
-                        (
-                            crate::region::options::CompactionOptions::default(),
-                            TimeToLive::default(),
-                        )
-                    });
-            ttl
-        }
-    };
+        let ttl = match ttl_provider {
+            // Use the specified ttl.
+            Either::Left(ttl) => ttl,
+            // Get the ttl from the schema metadata manager.
+            Either::Right(schema_metadata_manager) => {
+                let (_, ttl) =
+                    find_dynamic_options(req.region_id, &region_options, &schema_metadata_manager)
+                        .await
+                        .unwrap_or_else(|e| {
+                            warn!(e; "Failed to get ttl for region: {}", region_metadata.region_id);
+                            (
+                                crate::region::options::CompactionOptions::default(),
+                                TimeToLive::default(),
+                            )
+                        });
+                ttl
+            }
+        };
 
-    Ok(CompactionRegion {
-        region_id: req.region_id,
-        region_options: req.region_options.clone(),
-        engine_config: Arc::new(mito_config.clone()),
-        region_metadata: region_metadata.clone(),
-        cache_manager: Arc::new(CacheManager::default()),
-        access_layer,
-        manifest_ctx,
-        current_version,
-        file_purger: Some(file_purger),
-        ttl: Some(ttl),
-        max_parallelism: req.max_parallelism,
-        plugins: req.plugins.clone(),
-    })
+        Ok(CompactionRegion {
+            region_id: req.region_id,
+            region_options: region_options.clone(),
+            engine_config: self.mito_config.clone(),
+            region_metadata: region_metadata.clone(),
+            // Lets the scan reuse the input footers read while planning the merge.
+            cache_manager: Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(mito_config.sst_meta_cache_size.as_bytes())
+                    // This per-job cache has no readers for the newly written outputs.
+                    .disable_sst_meta_cache_on_write()
+                    .build(),
+            ),
+            access_layer,
+            manifest_ctx,
+            current_version,
+            file_purger: Some(file_purger),
+            ttl: Some(ttl),
+            remote_publication: None,
+            max_parallelism: req.max_parallelism,
+            plugins: req.plugins.clone(),
+        })
+    }
 }
 
 impl CompactionRegion {
+    /// Estimates the memory admission reserves for merging `unit`, with the read parallelism and
+    /// merge mode the merge uses.
+    pub(crate) fn estimated_memory_bytes(&self, unit: &CompactionUnit) -> u64 {
+        let options = &self.current_version.options;
+        unit.estimated_memory_bytes(
+            compaction_output_parallelism(&self.region_options, &self.engine_config),
+            !options.append_mode && options.merge_mode() == MergeMode::LastNonNull,
+        )
+    }
+
     /// Get the file purger of the compaction region.
     pub fn file_purger(&self) -> Option<Arc<LocalFilePurger>> {
         self.file_purger.clone()
@@ -336,62 +438,125 @@ impl CompactionRegion {
         }
     }
 
-    /// Fires [`RegionHook::on_sst_files_written`] for the freshly-merged SST
-    /// files in `merge_output`. Shared by both compaction paths, it must run
-    /// before this unit's [`Compactor::update_manifest`] so its committed edit
-    /// can be associated with the SST metadata reported here.
+    /// Reports newly written SSTs before publication. For an independently submitted
+    /// remote unit, [`Compactor::update_manifest`] does this after validating and
+    /// claiming the result, rather than trusting this preliminary callback.
     pub async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
-        CompactionContext::from(self)
-            .invoke_sst_hook(merge_output)
-            .await;
+        if self.remote_publication.is_some() {
+            return;
+        }
+        invoke_sst_hook(
+            self.plugins.get(),
+            self.region_id,
+            &self.region_metadata,
+            merge_output,
+        )
+        .await;
     }
 }
 
-impl CompactionContext {
-    /// Reports this unit's output metadata before publishing its manifest edit.
-    pub(crate) async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
-        let Some(hook) = self.plugins.get::<RegionHookRef>() else {
-            return;
-        };
+async fn invoke_sst_hook(
+    hook: Option<RegionHookRef>,
+    region_id: RegionId,
+    metadata: &RegionMetadataRef,
+    merge_output: &MergeOutput,
+) {
+    let Some(hook) = hook else {
+        return;
+    };
 
-        // Remote compaction deserializes `MergeOutput` over gRPC, where
-        // `sst_infos` is `#[serde(skip)]`. Rebuild each `SstInfo` from the
-        // matching `FileMeta` so the hook observes real ids/rows/sizes rather
-        // than zeros — see [`sst_info_from_file_meta`] for what stays default.
-        let synthesized: Vec<SstInfo>;
-        let infos: &[SstInfo] = if merge_output.sst_infos.is_empty() {
-            synthesized = merge_output
-                .files_to_add
-                .iter()
-                .map(sst_info_from_file_meta)
-                .collect();
-            &synthesized
-        } else {
-            // `sst_infos` and `files_to_add` are documented as 1:1. If they
-            // ever diverge, `zip` below would silently truncate; warn so the
-            // mismatch is observable rather than dropping files from the hook.
-            if merge_output.sst_infos.len() != merge_output.files_to_add.len() {
-                warn!(
-                    "sst_infos length ({}) does not match files_to_add length ({}) for region {}",
-                    merge_output.sst_infos.len(),
-                    merge_output.files_to_add.len(),
-                    self.region_id
-                );
-            }
-            &merge_output.sst_infos
-        };
-
-        let files: Vec<SstFileInfo<'_>> = merge_output
+    // Remote compaction deserializes `MergeOutput` over gRPC, where
+    // `sst_infos` is `#[serde(skip)]`. Rebuild each `SstInfo` from the
+    // matching `FileMeta` so the hook observes real ids/rows/sizes rather
+    // than zeros — see [`sst_info_from_file_meta`] for what stays default.
+    let synthesized: Vec<SstInfo>;
+    let infos: &[SstInfo] = if merge_output.sst_infos.is_empty() {
+        synthesized = merge_output
             .files_to_add
             .iter()
-            .zip(infos)
-            .map(|(meta, info)| SstFileInfo {
-                sst_info_ref: info,
-                file_meta: meta,
-            })
+            .map(sst_info_from_file_meta)
             .collect();
-        hook.on_sst_files_written(self.region_id, &self.region_metadata, &files)
-            .await;
+        &synthesized
+    } else {
+        // `sst_infos` and `files_to_add` are documented as 1:1. If they
+        // ever diverge, `zip` below would silently truncate; warn so the
+        // mismatch is observable rather than dropping files from the hook.
+        if merge_output.sst_infos.len() != merge_output.files_to_add.len() {
+            warn!(
+                "sst_infos length ({}) does not match files_to_add length ({}) for region {}",
+                merge_output.sst_infos.len(),
+                merge_output.files_to_add.len(),
+                region_id
+            );
+        }
+        &merge_output.sst_infos
+    };
+
+    let files: Vec<SstFileInfo<'_>> = merge_output
+        .files_to_add
+        .iter()
+        .zip(infos)
+        .map(|(meta, info)| SstFileInfo {
+            sst_info_ref: info,
+            file_meta: meta,
+        })
+        .collect();
+    hook.on_sst_files_written(region_id, metadata, &files).await;
+}
+
+impl CompactionContext {
+    /// Missing sketch implementations must not block compaction after a downgrade.
+    fn warn_missing_index_handlers<'a>(&self, inputs: impl Iterator<Item = &'a FileHandle>) {
+        self.index_registry.warn_missing_compaction_handlers(
+            &self.region_metadata,
+            inputs.map(FileHandle::meta_ref),
+        );
+    }
+
+    /// Checks each physical input once before output tasks begin. Missing inputs
+    /// disable imported summaries without changing the reader's tolerant behavior.
+    async fn prepare_index_inputs<'a>(
+        &mut self,
+        inputs: impl Iterator<Item = &'a FileHandle>,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        if !self.index_plan.needs_input_reuse() {
+            return Ok(());
+        }
+        let ids: HashSet<_> = inputs.map(FileHandle::file_id).collect();
+        let access_layer = &self.access_layer;
+        let existing = stream::iter(ids)
+            .map(|id| async move {
+                let path = crate::sst::location::sst_file_path(
+                    access_layer.table_dir(),
+                    id,
+                    access_layer.path_type(),
+                );
+                matches!(access_layer.object_store().exists(&path).await, Ok(true)).then_some(id)
+            })
+            .buffer_unordered(8)
+            .filter_map(|id| async move { id })
+            .collect::<HashSet<_>>();
+        // Read-only probes can be dropped without waiting for writer cleanup.
+        let existing = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return error::CompactionCancelledSnafu.fail(),
+            existing = existing => existing,
+        };
+        // FileHandles protect ordinary purge; external object-store deletion can race.
+        self.existing_index_inputs = Some(Arc::new(existing));
+        Ok(())
+    }
+
+    /// Reports this unit's output metadata before publishing its manifest edit.
+    pub(crate) async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
+        invoke_sst_hook(
+            self.plugins.get(),
+            self.region_id,
+            &self.region_metadata,
+            merge_output,
+        )
+        .await;
     }
 
     /// Publishes outputs through the existing manifest validation and hook path.
@@ -399,18 +564,7 @@ impl CompactionContext {
         &self,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let edit = RegionEdit {
-            files_to_add: merge_output.files_to_add,
-            files_to_remove: merge_output.files_to_remove,
-            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-            compaction_time_window: merge_output
-                .compaction_time_window
-                .map(|seconds| Duration::from_secs(seconds as u64)),
-            flushed_entry_id: None,
-            flushed_sequence: None,
-            committed_sequence: None,
-        };
-
+        let edit = merge_output.into_region_edit();
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let manifest_version = self
             .manifest_ctx
@@ -427,9 +581,10 @@ impl CompactionContext {
 /// Remote compaction runs off-process and ships `MergeOutput` over the wire;
 /// [`MergeOutput::sst_infos`] is `#[serde(skip)]` because the parquet footer
 /// (`ParquetMetaData`) is not serde-serializable. To avoid feeding the hook
-/// default (zero) values for real SSTs, this rebuilds the seven fields `FileMeta`
+/// default (zero) values for real SSTs, this rebuilds the eight fields `FileMeta`
 /// and `SstInfo` share: `file_id`, `time_range`, `file_size`,
-/// `max_row_group_uncompressed_size`, `num_rows`, `num_row_groups`, `num_series`.
+/// `max_row_group_uncompressed_size`, `max_row_group_decoded_size`, `num_rows`,
+/// `num_row_groups`, `num_series`.
 ///
 /// Two fields stay default and **cannot be recovered on the datanode**:
 /// - `file_metadata` — the parquet footer, whose column min/max/null-count
@@ -449,11 +604,23 @@ fn sst_info_from_file_meta(meta: &FileMeta) -> SstInfo {
         time_range: meta.time_range,
         file_size: meta.file_size,
         max_row_group_uncompressed_size: meta.max_row_group_uncompressed_size,
+        max_row_group_decoded_size: meta.max_row_group_decoded_size,
         num_rows: meta.num_rows as usize,
         num_row_groups: meta.num_row_groups,
         num_series: meta.num_series,
+        format: meta.format.clone(),
         ..Default::default()
     }
+}
+
+/// Parallelism of encoding an output, which is also the parallelism of reading its inputs.
+/// Admission sizes the read-ahead with it, so every caller must use this function.
+pub(crate) fn compaction_output_parallelism(
+    region_options: &RegionOptions,
+    engine_config: &MitoConfig,
+) -> usize {
+    region_options
+        .compaction_output_parallelism_or(engine_config.experimental_compaction_output_parallelism)
 }
 
 /// `[MergeOutput]` represents the output of merging SST files.
@@ -467,6 +634,18 @@ pub struct MergeOutput {
 }
 
 impl MergeOutput {
+    fn into_region_edit(self) -> RegionEdit {
+        RegionEdit {
+            files_to_add: self.files_to_add,
+            files_to_remove: self.files_to_remove,
+            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+            compaction_time_window: self
+                .compaction_time_window
+                .map(|seconds| Duration::from_secs(seconds as u64)),
+            ..Default::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files_to_add.is_empty() && self.files_to_remove.is_empty()
     }
@@ -504,11 +683,14 @@ pub trait Compactor: Send + Sync + 'static {
 /// implementations in tests.
 #[async_trait::async_trait]
 pub trait SstMerger: Send + Sync + 'static {
+    /// Merges an output, observing cancellation at safe boundaries and draining
+    /// in-flight writers before returning.
     async fn merge_single_output(
         &self,
         context: CompactionContext,
         output: CompactionOutput,
         write_opts: WriteOptions,
+        cancellation: CancellationToken,
     ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)>;
 }
 
@@ -539,17 +721,56 @@ fn output_sequence_metadata(
     }
 }
 
+/// Physical row-sequence proof for one output file of merging `inputs`.
+///
+/// Affirmative only when every contributing input states that its own encoded
+/// numbers belong to this region's allocator and the writer keeps them instead of
+/// stamping a uniform sequence. A target barrier, a foreign input, or an unproved
+/// input cannot make the output prove itself.
+fn output_row_sequence_provenance(
+    region_id: RegionId,
+    inputs: &[FileHandle],
+    format: &FileFormat,
+) -> Option<RowSequenceProvenance> {
+    (matches!(format, FileFormat::Parquet)
+        && inputs.iter().all(|input| {
+            let meta = input.meta_ref();
+            meta.region_id == region_id && meta.has_original_row_sequences()
+        }))
+    .then_some(RowSequenceProvenance::Original)
+}
+
 /// Computes the maximum target-domain sequence bound of the output of merging
-/// `inputs`. A bound can be a row maximum or an admission marker; compaction
-/// must preserve both for sequence-based pruning. Unknown bounds must remain
-/// unknown rather than being replaced with a partial maximum.
+/// `inputs`.
 fn known_max_input_sequence(inputs: &[FileHandle]) -> Option<NonZeroU64> {
-    let mut max: Option<NonZeroU64> = None;
-    for input in inputs {
-        let sequence = input.meta_ref().sequence?;
-        max = Some(max.map_or(sequence, |current| current.max(sequence)));
-    }
-    max
+    crate::sst::file::known_max_input_sequence(inputs.iter().map(FileHandle::meta_ref))
+}
+
+/// Whole-input summaries require a complete output without file rollover.
+fn can_reuse_output_inputs(output: &CompactionOutput, has_rollover: bool) -> bool {
+    !has_rollover && output.output_time_range.is_none()
+}
+
+/// Whole-file summaries are usable only when reading needs no partition filtering.
+fn output_matches_partition(
+    output: &CompactionOutput,
+    partition_expr: Option<&PartitionExpr>,
+) -> bool {
+    partition_expr.is_none()
+        || output
+            .inputs
+            .iter()
+            .all(|input| input.meta_ref().partition_expr.as_deref() == partition_expr)
+}
+
+fn reusable_index_inputs(
+    outputs: &[CompactionOutput],
+    has_rollover: bool,
+) -> impl Iterator<Item = &FileHandle> {
+    outputs
+        .iter()
+        .filter(move |output| can_reuse_output_inputs(output, has_rollover))
+        .flat_map(|output| output.inputs.iter())
 }
 
 #[async_trait::async_trait]
@@ -559,6 +780,37 @@ impl SstMerger for DefaultSstMerger {
         context: CompactionContext,
         output: CompactionOutput,
         write_opts: WriteOptions,
+        cancellation: CancellationToken,
+    ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
+        let uncommitted = UncommittedSsts::new(
+            context.region_id,
+            context.access_layer.clone(),
+            Some(context.cache_manager.clone()),
+        );
+        let result = self
+            .merge_output(context, output, write_opts, &uncommitted, cancellation)
+            .await;
+        if result.is_err() {
+            uncommitted.cleanup().await;
+        } else {
+            // Successful outputs are transferred to the caller for publication.
+            uncommitted.disarm_cleanup();
+        }
+        match result {
+            Err(error::Error::SstWriteCancelled { .. }) => error::CompactionCancelledSnafu.fail(),
+            result => result,
+        }
+    }
+}
+
+impl DefaultSstMerger {
+    async fn merge_output(
+        &self,
+        context: CompactionContext,
+        output: CompactionOutput,
+        write_opts: WriteOptions,
+        uncommitted: &UncommittedSsts,
+        cancellation: CancellationToken,
     ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
         let region_id = context.region_id;
         let index_options = context.version_options.index_options.clone();
@@ -582,6 +834,7 @@ impl SstMerger for DefaultSstMerger {
             .join(",");
         let sequence_metadata = output_sequence_metadata(&context, &output.inputs);
         let builder = CompactionSstReaderBuilder {
+            narthex_format: context.region_options.sst_format == Some(FormatType::Narthex),
             metadata: context.region_metadata.clone(),
             sst_layer: context.access_layer.clone(),
             cache: context.cache_manager.clone(),
@@ -590,50 +843,93 @@ impl SstMerger for DefaultSstMerger {
             filter_deleted: output.filter_deleted,
             time_range: output.output_time_range,
             merge_mode,
+            read_parallelism: write_opts.encode_parallelism,
         };
-        let source = builder.build_flat_sst_reader().await?;
+        // Matching file scopes need no additional region filtering. Rollover and
+        // time slicing still require output-scoped accumulation.
+        let partition_expr = match context.region_metadata.partition_expr.as_deref() {
+            None | Some("") => None,
+            Some(expr) => {
+                PartitionExpr::from_json_str(expr).with_context(|_| InvalidPartitionExprSnafu {
+                    expr: expr.to_string(),
+                })?
+            }
+        };
+        let can_merge_inputs = can_reuse_output_inputs(&output, write_opts.max_file_size.is_some())
+            && output_matches_partition(&output, partition_expr.as_ref())
+            && context
+                .existing_index_inputs
+                .as_ref()
+                .is_some_and(|existing| {
+                    output
+                        .inputs
+                        .iter()
+                        .all(|input| existing.contains(&input.file_id()))
+                });
+        let index_build_inputs = Some(IndexBuildInputs {
+            output_rows: None,
+            plan: context.index_plan.clone(),
+            memory_limit: None,
+            inputs: if context.index_plan.needs_input_reuse() {
+                output.inputs.clone().into()
+            } else {
+                Arc::from([])
+            },
+            input_puffin_manager: context
+                .access_layer
+                .build_puffin_manager()
+                .with_puffin_metadata_cache(context.cache_manager.puffin_metadata_cache().cloned()),
+            can_merge_inputs,
+        });
+        let (source, row_group_size) = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return error::CompactionCancelledSnafu.fail(),
+            source = builder.build_flat_sst_reader_and_row_group_size(write_opts.row_group_size) => source?,
+        };
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..write_opts
+        };
+        let source = spawn_merge(source).with_dedup_mode((!append_mode).then_some(merge_mode));
 
         let mut metrics = Metrics::new(WriteType::Compaction);
         let region_metadata = context.region_metadata.clone();
+        let write_request = SstWriteRequest {
+            index_build_inputs,
+            op_type: OperationType::Compact,
+            metadata: region_metadata.clone(),
+            source,
+            cache_manager: context.cache_manager.clone(),
+            // Readers resolve file overrides before merge/dedup. Replacing
+            // their effective sequences here could promote old rows above
+            // versions in SSTs that were not part of this merge.
+            max_sequence: None,
+            sst_write_format: if context.region_options.sst_format == Some(FormatType::Narthex) {
+                FormatType::Narthex
+            } else if flat_format {
+                FormatType::Flat
+            } else {
+                FormatType::PrimaryKey
+            },
+            preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
+            index_options,
+            index_config,
+            inverted_index_config,
+            fulltext_index_config,
+            bloom_filter_index_config,
+        };
         let sst_infos = context
             .access_layer
-            .write_sst(
-                SstWriteRequest {
-                    op_type: OperationType::Compact,
-                    metadata: region_metadata.clone(),
-                    source,
-                    cache_manager: context.cache_manager.clone(),
-                    // Readers resolve file overrides before merge/dedup. Replacing
-                    // their effective sequences here could promote old rows above
-                    // versions in SSTs that were not part of this merge.
-                    max_sequence: None,
-                    sst_write_format: if flat_format {
-                        FormatType::Flat
-                    } else {
-                        FormatType::PrimaryKey
-                    },
-                    preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
-                    index_options,
-                    index_config,
-                    inverted_index_config,
-                    fulltext_index_config,
-                    bloom_filter_index_config,
-                },
+            .write_sst_with_context(
+                write_request,
                 &write_opts,
                 &mut metrics,
+                SstWriteContext {
+                    guard: Some(Arc::new(uncommitted.clone())),
+                    cancellation: Some(cancellation),
+                },
             )
             .await?;
-        // Convert partition expression once outside the map
-        let partition_expr = match &region_metadata.partition_expr {
-            None => None,
-            Some(json_str) if json_str.is_empty() => None,
-            Some(json_str) => PartitionExpr::from_json_str(json_str).with_context(|_| {
-                InvalidPartitionExprSnafu {
-                    expr: json_str.clone(),
-                }
-            })?,
-        };
-
         let output_files = sst_infos
             .iter()
             .map(|sst_info| {
@@ -646,28 +942,39 @@ impl SstMerger for DefaultSstMerger {
                     None => (None, None),
                 };
 
-                FileMeta {
+                Ok(FileMeta {
                     region_id,
                     file_id: sst_info.file_id,
                     time_range: sst_info.time_range,
                     level: output.output_level,
                     file_size: sst_info.file_size,
                     max_row_group_uncompressed_size: sst_info.max_row_group_uncompressed_size,
+                    max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
                     available_indexes: sst_info.index_metadata.build_available_indexes(),
-                    indexes: sst_info.index_metadata.build_indexes(),
+                    indexes: sst_info.index_metadata.build_indexes()?,
                     index_file_size: sst_info.index_metadata.file_size,
                     index_version: 0,
                     num_rows: sst_info.num_rows as u64,
                     num_row_groups: sst_info.num_row_groups,
                     sequence: sequence_metadata.file_sequence,
-                    partition_expr: partition_expr.clone(),
+                    partition_expr: partition_expr.clone().map(Into::into),
                     num_series: sst_info.num_series,
                     primary_key_min,
                     primary_key_max,
                     preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
-                }
+                    dedup_marker_trusted: sst_info
+                        .file_metadata
+                        .as_deref()
+                        .is_some_and(has_deduped_sst_marker),
+                    row_sequence_provenance: output_row_sequence_provenance(
+                        region_id,
+                        &output.inputs,
+                        &sst_info.format,
+                    ),
+                    format: sst_info.format.clone(),
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let output_file_names = output_files.iter().map(|f| f.file_id.to_string()).join(",");
         info!(
             "Region {} compaction inputs: [{}], outputs: [{}], flat_format: {}, metrics: {:?}",
@@ -684,7 +991,7 @@ impl SstMerger for DefaultSstMerger {
 /// implementations in tests.
 pub struct DefaultCompactor<M = DefaultSstMerger> {
     merger: M,
-    cancel_handle: Arc<CancellationHandle>,
+    cancel_token: CancellationToken,
     uncommitted: Option<UncommittedSsts>,
 }
 
@@ -693,33 +1000,37 @@ impl<M: SstMerger> DefaultCompactor<M> {
     pub fn with_merger(merger: M) -> Self {
         Self {
             merger,
-            cancel_handle: Arc::new(CancellationHandle::default()),
+            cancel_token: CancellationToken::new(),
             uncommitted: None,
         }
     }
 }
 
 impl DefaultCompactor {
-    /// Creates a new `DefaultCompactor` with the given cancel handle and no
+    /// Creates a new `DefaultCompactor` with the given cancellation token and no
     /// uncommitted SSTs tracking.
     ///
     /// This is the public entry point for external crates that want a
     /// cancellable compactor without opting into uncommitted-SST tracking.
-    pub fn new_with_cancel_handle(cancel_handle: Arc<CancellationHandle>) -> Self {
+    ///
+    /// Cancellation stops new output batches and interrupts active outputs at
+    /// batch and upload-chunk boundaries. Successful complete outputs remain in
+    /// the returned [`MergeOutput`]; incomplete outputs are cleaned up.
+    pub fn new_with_cancel_token(cancel_token: CancellationToken) -> Self {
         Self {
             merger: DefaultSstMerger,
-            cancel_handle,
+            cancel_token,
             uncommitted: None,
         }
     }
 
-    pub(crate) fn with_cancel_handle(
-        cancel_handle: Arc<CancellationHandle>,
+    pub(crate) fn with_cancel_token(
+        cancel_token: CancellationToken,
         uncommitted: UncommittedSsts,
     ) -> Self {
         Self {
             merger: DefaultSstMerger,
-            cancel_handle,
+            cancel_token,
             uncommitted: Some(uncommitted),
         }
     }
@@ -732,17 +1043,27 @@ impl<M: SstMerger> DefaultCompactor<M> {
         context: &CompactionContext,
         unit: &CompactionUnit,
     ) -> Result<MergeOutput> {
+        context.warn_missing_index_handlers(unit.inputs.iter());
+        let mut context = context.clone();
+        context
+            .prepare_index_inputs(
+                reusable_index_inputs(&unit.outputs, unit.max_file_size.is_some()),
+                &self.cancel_token,
+            )
+            .await?;
         let mut result = MergeOutput {
             files_to_remove: unit.inputs.iter().map(|f| f.meta_ref().clone()).collect(),
             compaction_time_window: Some(unit.time_window_size),
             ..Default::default()
         };
+        // Outputs are merged one at a time; `CompactionUnit::estimated_memory_bytes` reserves
+        // only the largest output.
         for output in &unit.outputs {
-            if self.cancel_handle.is_cancelled() {
+            if self.cancel_token.is_cancelled() {
                 return error::CompactionCancelledSnafu.fail();
             }
-            // Let the writer finish and register its files before observing cancellation.
-            // Dropping it mid-write can lose ownership of already finalized SSTs.
+            // The merger observes cancellation and drains its writers before returning.
+            // Keep awaiting it so cleanup cannot race with a late finalized SST.
             let (files, infos) = self
                 .merger
                 .merge_single_output(
@@ -751,9 +1072,16 @@ impl<M: SstMerger> DefaultCompactor<M> {
                     WriteOptions {
                         write_buffer_size: context.engine_config.sst_write_buffer_size,
                         max_file_size: unit.max_file_size,
+                        // Narrowed by the decoded sizes of the inputs once their footers are read.
                         row_group_size: context.region_options.row_group_size(),
                         float_field_encoding: context.region_options.float_field_encoding,
+                        encode_parallelism: compaction_output_parallelism(
+                            &context.region_options,
+                            &context.engine_config,
+                        ),
+                        encode_runtime: EncodeRuntime::Compact,
                     },
+                    self.cancel_token.clone(),
                 )
                 .await?;
             if let Some(uncommitted) = &self.uncommitted {
@@ -762,7 +1090,7 @@ impl<M: SstMerger> DefaultCompactor<M> {
             result.files_to_add.extend(files);
             result.sst_infos.extend(infos);
         }
-        if self.cancel_handle.is_cancelled() {
+        if self.cancel_token.is_cancelled() {
             return error::CompactionCancelledSnafu.fail();
         }
         Ok(result)
@@ -782,7 +1110,22 @@ where
         let internal_parallelism = compaction_region.max_parallelism.max(1);
         let compaction_time_window = picker_output.time_window_size;
         let region_id = compaction_region.region_id;
-        let context = CompactionContext::from(compaction_region);
+        let mut context = CompactionContext::try_from(compaction_region)?;
+        context.warn_missing_index_handlers(
+            picker_output
+                .outputs
+                .iter()
+                .flat_map(|output| output.inputs.iter()),
+        );
+        context
+            .prepare_index_inputs(
+                reusable_index_inputs(
+                    &picker_output.outputs,
+                    picker_output.max_file_size.is_some(),
+                ),
+                &self.cancel_token,
+            )
+            .await?;
 
         // Build tasks along with their input file metas so we can track which
         // inputs correspond to each task.
@@ -794,15 +1137,22 @@ where
             let write_opts = WriteOptions {
                 write_buffer_size: compaction_region.engine_config.sst_write_buffer_size,
                 max_file_size: picker_output.max_file_size,
+                // Narrowed by the decoded sizes of the inputs once their footers are read.
                 row_group_size: compaction_region.region_options.row_group_size(),
                 float_field_encoding: compaction_region.region_options.float_field_encoding,
+                encode_parallelism: compaction_output_parallelism(
+                    &compaction_region.region_options,
+                    &compaction_region.engine_config,
+                ),
+                encode_runtime: EncodeRuntime::Compact,
             };
             let merger = self.merger.clone();
             let context = context.clone();
             let uncommitted = self.uncommitted.clone();
+            let cancellation = self.cancel_token.clone();
             let fut = async move {
                 let result = merger
-                    .merge_single_output(context, output, write_opts)
+                    .merge_single_output(context, output, write_opts, cancellation)
                     .await;
                 if let (Some(uncommitted), Ok((_, infos))) = (&uncommitted, &result) {
                     uncommitted.track(infos);
@@ -820,7 +1170,7 @@ where
                 + picker_output.expired_ssts.len(),
         );
 
-        while !tasks.is_empty() {
+        while !tasks.is_empty() && !self.cancel_token.is_cancelled() {
             let mut chunk: Vec<(Vec<FileMeta>, _)> = Vec::with_capacity(internal_parallelism);
             for _ in 0..internal_parallelism {
                 if let Some(task) = tasks.pop() {
@@ -835,63 +1185,43 @@ where
                 })
                 .collect();
 
-            while let Some((inputs, mut handle)) = spawned.pop() {
-                let abort_handle = handle.abort_handle();
-                match CancellableFuture::new(&mut handle, self.cancel_handle.clone()).await {
-                    Ok(Ok(Ok((files, infos)))) => {
+            // Each merger cancels cooperatively and owns its incomplete outputs.
+            // Join every sibling before returning so writers and cleanup cannot race.
+            let mut join_error = None;
+            while let Some((inputs, handle)) = spawned.pop() {
+                match handle.await {
+                    Ok(Ok((files, infos))) => {
                         output_files.extend(files);
                         if hook.is_some() {
                             all_sst_infos.extend(infos);
                         }
                         compacted_inputs.extend(inputs);
                     }
-                    Ok(Ok(Err(e))) => {
+                    Ok(Err(error::Error::CompactionCancelled { .. })) => {}
+                    Ok(Err(e)) => {
                         warn!(
                             e; "Failed to merge compaction output for region: {}, inputs: [{}]",
                             region_id,
                             inputs.iter().map(|f| f.file_id.to_string()).join(",")
                         );
                     }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         warn!(
-                            "Region {} compaction task join error for inputs: [{}], skipping: {}",
+                            "Region {} compaction task join error for inputs: [{}]: {}",
                             region_id,
                             inputs.iter().map(|f| f.file_id.to_string()).join(","),
                             e
                         );
-                        // If the cancel handle is cancelled,
-                        // cancel the remaining tasks before returns the error.
-                        if self.cancel_handle.is_cancelled() {
-                            abort_handle.abort();
-                            for (_, handle) in &spawned {
-                                handle.abort();
-                            }
-                            for (_, handle) in spawned {
-                                let _ = handle.await;
-                            }
-                        }
-                        return Err(e).context(error::JoinSnafu);
-                    }
-                    Err(_) => {
-                        debug!(
-                            "Compaction merge cancelled for region: {}, aborting remaining {} spawned tasks",
-                            region_id,
-                            spawned.len(),
-                        );
-                        abort_handle.abort();
-                        for (_, handle) in &spawned {
-                            handle.abort();
-                        }
-                        let _ = handle.await;
-                        for (_, handle) in spawned {
-                            let _ = handle.await;
-                        }
-                        break;
+                        // Drain siblings before propagating the first join error.
+                        join_error.get_or_insert(e);
                     }
                 }
             }
+            if let Some(e) = join_error {
+                return Err(e).context(error::JoinSnafu);
+            }
 
-            if self.cancel_handle.is_cancelled() {
+            if self.cancel_token.is_cancelled() {
                 info!("Compaction merge cancelled for region: {}", region_id);
                 break;
             }
@@ -918,7 +1248,10 @@ where
         compaction_region: &CompactionRegion,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        CompactionContext::from(compaction_region)
+        if let Some(publication) = &compaction_region.remote_publication {
+            return publication.publish(compaction_region, merge_output).await;
+        }
+        CompactionContext::try_from(compaction_region)?
             .update_manifest(merge_output)
             .await
     }
@@ -927,17 +1260,32 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
 
+    use common_error::ext::BoxedError;
+    use common_time::Timestamp;
+    use common_time::range::TimestampRange;
+    use datatypes::arrow::record_batch::RecordBatch;
+    use object_store::ObjectStore;
+    use object_store::layers::mock::{self, MockLayerBuilder};
+    use object_store::services::Memory;
+    use parquet::arrow::ArrowWriter;
     use store_api::storage::{FileId, RegionId};
-    use tokio::time::sleep;
+    use tokio::sync::{Notify, mpsc, oneshot};
+    use tokio::time::timeout;
 
     use super::{DefaultCompactor, *};
+    use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::compaction::picker::PickerOutput;
     use crate::error::Result;
-    use crate::sst::file::FileHandle;
+    use crate::sst::file::{FileHandle, NarthexSamplesMeta};
     use crate::sst::file_purger::NoopFilePurger;
+    use crate::sst::index::handler::{
+        BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, PlanEntry, PlannedIndex,
+    };
+    use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
+    use crate::test_util::sst_util::new_record_batch_by_range;
 
     fn dummy_file_meta() -> FileMeta {
         FileMeta {
@@ -950,6 +1298,371 @@ mod tests {
 
     fn new_file_handle(meta: FileMeta) -> FileHandle {
         FileHandle::new(meta, Arc::new(NoopFilePurger))
+    }
+
+    struct PendingCompactionReader {
+        started: Arc<Notify>,
+    }
+
+    impl mock::oio::Read for PendingCompactionReader {
+        async fn open(
+            &self,
+            _: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, Box<dyn mock::oio::ReadStreamDyn>)> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn read(
+            &self,
+            _: mock::BytesRange,
+        ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unit(true)]
+    #[case::outputs(false)]
+    #[tokio::test]
+    async fn test_default_merger_observes_compactor_cancellation(#[case] merge_unit: bool) {
+        let mut region = new_test_compaction_region().await;
+        let started = Arc::new(Notify::new());
+        let signal = started.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, _| {
+                Box::new(PendingCompactionReader {
+                    started: signal.clone(),
+                })
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let access = &region.access_layer;
+        region.access_layer = Arc::new(AccessLayer::new(
+            access.table_dir(),
+            access.path_type(),
+            store.clone(),
+            access.puffin_manager_factory().clone(),
+            access.intermediate_manager().clone(),
+        ));
+        let input = new_file_handle(dummy_file_meta());
+        store
+            .write(
+                &input.file_path(
+                    region.access_layer.table_dir(),
+                    region.access_layer.path_type(),
+                ),
+                vec![0; input.meta_ref().file_size as usize],
+            )
+            .await
+            .unwrap();
+        let picker_output = PickerOutput {
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: vec![input],
+                filter_deleted: false,
+                output_time_range: None,
+            }],
+            ..Default::default()
+        };
+        let compactor = DefaultCompactor::with_merger(DefaultSstMerger);
+        let context = CompactionContext::try_from(&region).unwrap();
+        let mut merge = Box::pin(async {
+            if merge_unit {
+                let unit = CompactionUnit::from_picker(picker_output)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                compactor.merge_unit(&context, &unit).await
+            } else {
+                compactor.merge_ssts(&region, picker_output).await
+            }
+        });
+        tokio::select! {
+            _ = started.notified() => {},
+            result = &mut merge => panic!("merge returned before cancellation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("merge did not reach the reader"),
+        }
+        compactor.cancel_token.cancel();
+        let result = timeout(Duration::from_secs(10), merge).await.unwrap();
+        if merge_unit {
+            assert!(matches!(
+                result,
+                Err(error::Error::CompactionCancelled { .. })
+            ));
+        } else {
+            let result = result.unwrap();
+            assert!(result.files_to_add.is_empty());
+            assert!(result.files_to_remove.is_empty());
+        }
+    }
+
+    #[derive(Debug)]
+    struct InputReusePlan;
+
+    impl IndexKindHandler for InputReusePlan {
+        fn validate(&self, _context: &PlanContext<'_>) -> std::result::Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn kinds(&self) -> &[IndexKind] {
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
+        }
+
+        fn plan(
+            &self,
+            _context: &PlanContext<'_>,
+        ) -> std::result::Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
+            Ok(Some(Arc::new(Self)))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PlannedIndex for InputReusePlan {
+        fn kinds(&self) -> &[IndexKind] {
+            IndexKindHandler::kinds(self)
+        }
+
+        fn entries(&self) -> &[PlanEntry] {
+            &[]
+        }
+
+        fn needs_input_reuse(&self) -> bool {
+            true
+        }
+
+        async fn build(
+            &self,
+            _context: &BuildContext<'_>,
+        ) -> std::result::Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+            Ok(None)
+        }
+
+        fn is_current(&self, _file: &FileMeta, _context: &PlanContext<'_>) -> bool {
+            true
+        }
+    }
+
+    impl IndexKindProvider for InputReusePlan {
+        fn handlers(&self) -> Vec<Arc<dyn IndexKindHandler>> {
+            vec![Arc::new(Self)]
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unit(true)]
+    #[case::outputs(false)]
+    #[tokio::test]
+    async fn test_index_input_probes_observe_cancellation(
+        #[case] merge_unit: bool,
+        #[values(false, true)] cancelled_before_start: bool,
+    ) {
+        let mut region = new_test_compaction_region().await;
+        region
+            .plugins
+            .insert::<IndexKindProviderRef>(Arc::new(InputReusePlan));
+        let started = Arc::new(Notify::new());
+        let probes = Arc::new(AtomicUsize::new(0));
+        let signal = started.clone();
+        let observed = probes.clone();
+        let layer = MockLayerBuilder::default()
+            .stat_interceptor(Arc::new(move |_| {
+                let signal = signal.clone();
+                let observed = observed.clone();
+                Box::pin(async move {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    signal.notify_one();
+                    std::future::pending().await
+                })
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let access = &region.access_layer;
+        region.access_layer = Arc::new(AccessLayer::new(
+            access.table_dir(),
+            access.path_type(),
+            store,
+            access.puffin_manager_factory().clone(),
+            access.intermediate_manager().clone(),
+        ));
+        let picker_output = PickerOutput {
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: vec![new_file_handle(dummy_file_meta())],
+                filter_deleted: false,
+                output_time_range: None,
+            }],
+            ..Default::default()
+        };
+        let compactor = DefaultCompactor::with_merger(DefaultSstMerger);
+        let context = CompactionContext::try_from(&region).unwrap();
+        let mut merge = Box::pin(async {
+            if merge_unit {
+                let unit = CompactionUnit::from_picker(picker_output)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                compactor.merge_unit(&context, &unit).await
+            } else {
+                compactor.merge_ssts(&region, picker_output).await
+            }
+        });
+        if !cancelled_before_start {
+            tokio::select! {
+                _ = started.notified() => {},
+                result = &mut merge => panic!("merge returned before cancellation: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("merge did not reach input probes"),
+            }
+        }
+        compactor.cancel_token.cancel();
+        let result = timeout(Duration::from_secs(10), merge).await.unwrap();
+        assert!(matches!(
+            result,
+            Err(error::Error::CompactionCancelled { .. })
+        ));
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            usize::from(!cancelled_before_start)
+        );
+        assert!(context.existing_index_inputs.is_none());
+    }
+
+    #[derive(Debug)]
+    struct DuplicateIndexProvider;
+
+    impl IndexKindProvider for DuplicateIndexProvider {
+        fn handlers(&self) -> Vec<Arc<dyn IndexKindHandler>> {
+            vec![Arc::new(InputReusePlan), Arc::new(InputReusePlan)]
+        }
+    }
+
+    #[tokio::test]
+    async fn test_context_rejects_duplicate_provider_before_merge() {
+        let region = new_test_compaction_region().await;
+        region
+            .plugins
+            .insert::<IndexKindProviderRef>(Arc::new(DuplicateIndexProvider));
+        assert!(CompactionContext::try_from(&region).is_err());
+    }
+
+    #[test]
+    fn test_reusable_inputs_exclude_sliced_outputs_and_rollover() {
+        let whole = new_file_handle(dummy_file_meta());
+        let sliced = new_file_handle(dummy_file_meta());
+        let outputs = vec![
+            CompactionOutput {
+                output_level: 1,
+                inputs: vec![whole.clone()],
+                filter_deleted: true,
+                output_time_range: None,
+            },
+            CompactionOutput {
+                output_level: 1,
+                inputs: vec![sliced],
+                filter_deleted: false,
+                output_time_range: TimestampRange::new(
+                    Timestamp::new_second(0),
+                    Timestamp::new_second(1),
+                ),
+            },
+        ];
+        assert_eq!(
+            reusable_index_inputs(&outputs, false)
+                .map(FileHandle::file_id)
+                .collect::<Vec<_>>(),
+            vec![whole.file_id()],
+        );
+        assert_eq!(reusable_index_inputs(&outputs, true).count(), 0);
+    }
+
+    #[test]
+    fn test_reuse_requires_all_input_partition_scopes_to_match() {
+        use datatypes::value::Value;
+        use partition::expr::{RestrictedOp, col};
+
+        let scope = PartitionExpr::new(col("tag_0"), RestrictedOp::GtEq, Value::UInt32(10).into());
+        let other = PartitionExpr::new(col("tag_0"), RestrictedOp::GtEq, Value::UInt32(20).into());
+        for (scopes, expected) in [
+            (vec![Some(scope.clone()), Some(scope.clone())], true),
+            (vec![Some(scope.clone()), None], false),
+            (vec![Some(scope.clone()), Some(other)], false),
+        ] {
+            let output = CompactionOutput {
+                output_level: 1,
+                inputs: scopes
+                    .into_iter()
+                    .map(|partition_expr| {
+                        let mut meta = dummy_file_meta();
+                        meta.partition_expr = partition_expr.map(Into::into);
+                        new_file_handle(meta)
+                    })
+                    .collect(),
+                filter_deleted: true,
+                output_time_range: None,
+            };
+            assert_eq!(output_matches_partition(&output, Some(&scope)), expected);
+            assert!(output_matches_partition(&output, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_index_input_preparation_tracks_physical_files() {
+        let mut region = new_test_compaction_region().await;
+        Arc::make_mut(&mut region.region_metadata).column_metadatas[0]
+            .column_schema
+            .set_inverted_index(true);
+        let mut context = CompactionContext::try_from(&region).unwrap();
+        assert!(context.existing_index_inputs.is_none());
+        // Builtin plans do not probe physical inputs solely for optional reuse.
+        context
+            .prepare_index_inputs(std::iter::empty(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(context.existing_index_inputs.is_none());
+        let mut registry =
+            IndexRegistry::new(Default::default(), Default::default(), Default::default());
+        registry.register(Arc::new(InputReusePlan)).unwrap();
+        context.index_plan = Arc::new(registry.plan(&PlanContext {
+            metadata: &context.region_metadata,
+            index_options: &context.version_options.index_options,
+            build_type: IndexBuildType::Compact,
+            existing_indexes: &[],
+        }));
+        let present = new_file_handle(dummy_file_meta());
+        let missing = new_file_handle(dummy_file_meta());
+        let path = crate::sst::location::sst_file_path(
+            context.access_layer.table_dir(),
+            present.file_id(),
+            context.access_layer.path_type(),
+        );
+        context
+            .access_layer
+            .object_store()
+            .write(&path, vec![1])
+            .await
+            .unwrap();
+        // Duplicate references are checked as one physical input. Only successfully
+        // probed files can contribute imported summaries to an output.
+        context
+            .prepare_index_inputs(
+                [&present, &missing, &present].into_iter(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            context.existing_index_inputs.as_deref(),
+            Some(&HashSet::from([present.file_id()]))
+        );
+        let prepared = context.clone();
+        assert!(Arc::ptr_eq(
+            context.existing_index_inputs.as_ref().unwrap(),
+            prepared.existing_index_inputs.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&context.index_plan, &prepared.index_plan));
     }
 
     #[test]
@@ -1003,6 +1716,63 @@ mod tests {
         assert_eq!(None, known_max_input_sequence(&inputs));
 
         assert_eq!(None, known_max_input_sequence(&[]));
+    }
+
+    /// An output states original row sequences only when every contributing input
+    /// does and the writer keeps them; a mixed, foreign, or unproved merge proves
+    /// nothing even though the encoder retains the input numbers.
+    #[test]
+    fn test_output_row_sequence_provenance_requires_every_input() {
+        let region_id = RegionId::new(1, 1);
+        let proved_input = |region_id: RegionId| {
+            let file_id = FileId::random();
+            new_file_handle(FileMeta {
+                region_id,
+                file_id,
+                row_sequence_provenance: Some(RowSequenceProvenance::Original),
+                ..dummy_file_meta()
+            })
+        };
+        let unproved_input = new_file_handle(FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            preserve_row_sequence: true,
+            ..dummy_file_meta()
+        });
+
+        let proved = output_row_sequence_provenance(
+            region_id,
+            &[proved_input(region_id), proved_input(region_id)],
+            &FileFormat::Parquet,
+        );
+        assert_eq!(Some(RowSequenceProvenance::Original), proved);
+        assert_eq!(
+            None,
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), unproved_input],
+                &FileFormat::Parquet
+            )
+        );
+        assert_eq!(
+            None,
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id), proved_input(RegionId::new(1, 2))],
+                &FileFormat::Parquet
+            )
+        );
+        // A non-Parquet output states nothing even when every input is proved.
+        assert_eq!(
+            None,
+            output_row_sequence_provenance(
+                region_id,
+                &[proved_input(region_id)],
+                &FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                    parts: Default::default(),
+                }))
+            )
+        );
     }
 
     #[tokio::test]
@@ -1073,6 +1843,7 @@ mod tests {
                         compaction_time_window: None,
                         flushed_entry_id: None,
                         flushed_sequence: None,
+                        ..Default::default()
                     })),
                     false,
                 )
@@ -1081,8 +1852,10 @@ mod tests {
             for preserve in [false, true] {
                 region.region_options.preserve_row_sequence = preserve;
                 for (inputs, known_bound, inputs_trusted) in &cases {
-                    let metadata =
-                        output_sequence_metadata(&CompactionContext::from(&region), inputs);
+                    let metadata = output_sequence_metadata(
+                        &CompactionContext::try_from(&region).unwrap(),
+                        inputs,
+                    );
                     let trusted = preserve && *inputs_trusted;
                     assert_eq!(trusted, metadata.exact_sequence_trusted);
                     assert_eq!(
@@ -1169,6 +1942,7 @@ mod tests {
             current_version: version.into(),
             file_purger: None,
             ttl: None,
+            remote_publication: None,
             max_parallelism: 2,
             plugins: common_base::Plugins::new(),
         };
@@ -1236,6 +2010,7 @@ mod tests {
                 deletes.clone()
             });
             let mut reader = CompactionSstReaderBuilder {
+                narthex_format: false,
                 metadata: compaction_region.region_metadata.clone(),
                 sst_layer: region.access_layer.clone(),
                 cache: engine.cache_manager(),
@@ -1244,6 +2019,7 @@ mod tests {
                 filter_deleted: true,
                 time_range: None,
                 merge_mode: MergeMode::LastRow,
+                read_parallelism: 1,
             }
             .build_flat_sst_reader()
             .await
@@ -1266,6 +2042,125 @@ mod tests {
                 "put_done={put_done}, delete_done={delete_done}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_skips_missing_input(#[case] flat_format: bool) {
+        use datatypes::arrow::array::AsArray;
+        use datatypes::arrow::datatypes::TimestampMillisecondType;
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        use crate::engine::compaction_test::put_and_flush;
+        use crate::test_util::{CreateRequestBuilder, TestEnv, rows_schema};
+
+        let mut env = TestEnv::new().await;
+        let config = MitoConfig {
+            default_flat_format: flat_format,
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let engine = env.create_engine(config.clone()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let columns = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // Nine files cross the eight-footer concurrency limit.
+        for file in 0..9 {
+            put_and_flush(&engine, region_id, &columns, file * 2..file * 2 + 2).await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let mut inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(9, inputs.len());
+        inputs.sort_unstable_by_key(|file| file.meta_ref().sequence);
+        let missing = inputs[4].clone();
+        let output = CompactionOutput {
+            output_level: 1,
+            inputs,
+            filter_deleted: true,
+            output_time_range: None,
+        };
+        // Delete after selecting the inputs; a fresh cache avoids hiding the missing
+        // footer behind the metadata populated by flush.
+        let context = CompactionContext {
+            region_id,
+            region_options: version.options.clone(),
+            version_options: version.options.clone(),
+            engine_config: Arc::new(config),
+            region_metadata: version.metadata.clone(),
+            cache_manager: Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(1024 * 1024)
+                    .build(),
+            ),
+            access_layer: region.access_layer.clone(),
+            manifest_ctx: region.manifest_ctx.clone(),
+            plugins: Plugins::new(),
+            index_plan: Arc::default(),
+            index_registry: Arc::new(IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            existing_index_inputs: None,
+        };
+        region
+            .access_layer
+            .object_store()
+            .delete(&missing.file_path(
+                region.access_layer.table_dir(),
+                region.access_layer.path_type(),
+            ))
+            .await
+            .unwrap();
+        let (files, _) = DefaultSstMerger
+            .merge_single_output(
+                context,
+                output,
+                WriteOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(1, files.len());
+        let outputs: Vec<_> = files.into_iter().map(new_file_handle).collect();
+        let mut reader = CompactionSstReaderBuilder {
+            narthex_format: false,
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: Arc::new(CacheManager::default()),
+            inputs: &outputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+        }
+        .build_flat_sst_reader()
+        .await
+        .unwrap();
+        let mut timestamps = Vec::new();
+        while let Some(batch) = reader.next_batch().await.unwrap() {
+            timestamps.extend_from_slice(
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values(),
+            );
+        }
+        let expected: Vec<i64> = (0..18)
+            .filter(|ts| !(8..10).contains(ts))
+            .map(|ts| ts * 1000)
+            .collect();
+        assert_eq!(expected, timestamps);
     }
 
     /// An [`SstMerger`] that returns pre-configured results per call index.
@@ -1293,6 +2188,7 @@ mod tests {
             _context: CompactionContext,
             _output: CompactionOutput,
             _write_opts: WriteOptions,
+            _cancellation: CancellationToken,
         ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
             let idx = self.call_idx.fetch_add(1, Ordering::SeqCst);
             match self.results.lock().unwrap().get(idx) {
@@ -1308,7 +2204,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_compaction_unit_group_failure_is_atomic() {
-        let context = CompactionContext::from(&new_test_compaction_region().await);
+        let context = CompactionContext::try_from(&new_test_compaction_region().await).unwrap();
         let input = new_file_handle(dummy_file_meta());
         let unit = CompactionUnit::from_picker(PickerOutput {
             outputs: (0..2)
@@ -1352,6 +2248,111 @@ mod tests {
                         .map(|f| f.file_id)
                         .collect::<Vec<_>>()
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_index_handler_does_not_block_builtin_compaction() {
+        use api::v1::SemanticType;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{
+            ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType,
+        };
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        use crate::sst::file::{ColumnIndexMetadata, IndexType};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum RequiredBy {
+            None,
+            Schema,
+            File,
+            Column,
+        }
+        for required_by in [
+            RequiredBy::None,
+            RequiredBy::Schema,
+            RequiredBy::File,
+            RequiredBy::Column,
+        ] {
+            let mut region = new_test_compaction_region().await;
+            Arc::make_mut(&mut region.region_metadata).column_metadatas[0]
+                .column_schema
+                .set_inverted_index(true);
+            let mut metadata =
+                RegionMetadataBuilder::from_existing((*region.region_metadata).clone());
+            metadata.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("text", ConcreteDataType::string_datatype(), true)
+                    .with_fulltext_options(FulltextOptions {
+                        enable: true,
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .with_skipping_options(SkippingIndexOptions::new_unchecked(
+                        42,
+                        0.01,
+                        SkippingIndexType::BloomFilter,
+                    ))
+                    .unwrap(),
+                semantic_type: SemanticType::Field,
+                column_id: 5,
+            });
+            region.region_metadata = Arc::new(metadata.build().unwrap());
+            let mut input = dummy_file_meta();
+            match required_by {
+                RequiredBy::Schema => {
+                    Arc::make_mut(&mut region.region_metadata).column_metadatas[0]
+                        .column_schema
+                        .mut_metadata()
+                        .insert(
+                            datatypes::schema::HLL_KEY.into(),
+                            r#"{"precision":10}"#.into(),
+                        );
+                }
+                RequiredBy::File => input.available_indexes.push(IndexType::HllIndex),
+                RequiredBy::Column => input.indexes.push(ColumnIndexMetadata {
+                    column_id: 0,
+                    created_indexes: [IndexType::HllIndex].into_iter().collect(),
+                    ..Default::default()
+                }),
+                _ => {}
+            }
+            let context = CompactionContext::try_from(&region).unwrap();
+            assert_eq!(
+                context
+                    .index_plan
+                    .planned()
+                    .iter()
+                    .flat_map(|plan| plan.kinds().iter().copied())
+                    .collect::<Vec<_>>(),
+                [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
+            );
+            let output = PickerOutput {
+                outputs: vec![CompactionOutput {
+                    output_level: 1,
+                    inputs: vec![new_file_handle(input)],
+                    filter_deleted: false,
+                    output_time_range: None,
+                }],
+                ..Default::default()
+            };
+            for local in [false, true] {
+                let merger = MockMerger::new(vec![Ok(Vec::new())]);
+                let calls = merger.call_idx.clone();
+                let compactor = DefaultCompactor::with_merger(merger);
+                let result = if local {
+                    let context = CompactionContext::try_from(&region).unwrap();
+                    let unit = CompactionUnit::from_picker(output.clone())
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    compactor.merge_unit(&context, &unit).await
+                } else {
+                    compactor.merge_ssts(&region, output.clone()).await
+                };
+                assert!(result.is_ok(), "{required_by:?}, local={local}: {result:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
             }
         }
     }
@@ -1503,85 +2504,183 @@ mod tests {
         );
     }
 
+    #[derive(Debug)]
+    struct PendingEncoding {
+        input_id: FileId,
+        output_id: FileId,
+        batch: Weak<RecordBatch>,
+        release: oneshot::Sender<()>,
+    }
+
+    /// A merger with real blocking Parquet encoding and deterministic lifetime gates.
     #[derive(Clone)]
-    struct BlockingMerger {
-        call_idx: Arc<AtomicUsize>,
+    struct GatedEncodingMerger {
+        started: mpsc::UnboundedSender<PendingEncoding>,
+        panic_input: Option<FileId>,
     }
 
     #[async_trait::async_trait]
-    impl SstMerger for BlockingMerger {
+    impl SstMerger for GatedEncodingMerger {
         async fn merge_single_output(
             &self,
             _context: CompactionContext,
-            _output: CompactionOutput,
+            output: CompactionOutput,
             _write_opts: WriteOptions,
+            _cancellation: CancellationToken,
         ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
-            self.call_idx.fetch_add(1, Ordering::SeqCst);
-            std::future::pending().await
+            let input_id = output.inputs[0].meta_ref().file_id;
+            let mut file = dummy_file_meta();
+            let batch = Arc::new(new_record_batch_by_range(&["a", "b"], 0, 4));
+            let (release, wait) = oneshot::channel();
+            let pending = PendingEncoding {
+                input_id,
+                output_id: file.file_id,
+                batch: Arc::downgrade(&batch),
+                release,
+            };
+            let started = self.started.clone();
+            file.file_size = common_runtime::spawn_blocking_compact(move || {
+                started.send(pending).unwrap();
+                wait.blocking_recv().unwrap();
+                let mut bytes = Vec::new();
+                let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None)?;
+                writer.write(&batch)?;
+                writer.close()?;
+                Ok::<_, parquet::errors::ParquetError>(bytes.len() as u64)
+            })
+            .await
+            .context(error::JoinSnafu)?
+            .context(error::WriteParquetSnafu)?;
+            if self.panic_input == Some(input_id) {
+                panic!("merge task panicked");
+            }
+            Ok((vec![file], Vec::new()))
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_merge_ssts_cancels_spawned_tasks() {
-        common_telemetry::init_default_ut_logging();
-
-        let mut compaction_region = new_test_compaction_region().await;
-        compaction_region.max_parallelism = 2;
-
-        let cancel_handle = Arc::new(CancellationHandle::default());
-        let call_idx = Arc::new(AtomicUsize::new(0));
+    #[rstest::rstest]
+    #[case::successful_outputs(false)]
+    #[case::join_error(true)]
+    #[tokio::test]
+    async fn test_merge_ssts_cancellation_waits_for_encoders(#[case] panic_merge: bool) {
+        let mut region = new_test_compaction_region().await;
+        region.max_parallelism = 2;
+        region.region_options.compaction_output_parallelism = Some(2);
+        let inputs: Vec<_> = (0..3).map(|_| dummy_file_meta()).collect();
+        let picker_output = PickerOutput {
+            outputs: inputs
+                .iter()
+                .map(|input| CompactionOutput {
+                    output_level: 1,
+                    inputs: vec![new_file_handle(input.clone())],
+                    filter_deleted: false,
+                    output_time_range: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let cancel_token = CancellationToken::new();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let compactor = DefaultCompactor {
-            merger: BlockingMerger {
-                call_idx: call_idx.clone(),
+            merger: GatedEncodingMerger {
+                started: started_tx,
+                // Outputs are popped from the back, then joined in reverse order.
+                panic_input: panic_merge.then_some(inputs[1].file_id),
             },
-            cancel_handle: cancel_handle.clone(),
+            cancel_token: cancel_token.clone(),
             uncommitted: None,
         };
-
-        let picker_output = PickerOutput {
-            outputs: vec![
-                CompactionOutput {
-                    output_level: 1,
-                    inputs: vec![new_file_handle(dummy_file_meta())],
-                    filter_deleted: false,
-                    output_time_range: None,
-                },
-                CompactionOutput {
-                    output_level: 1,
-                    inputs: vec![new_file_handle(dummy_file_meta())],
-                    filter_deleted: false,
-                    output_time_range: None,
-                },
-                CompactionOutput {
-                    output_level: 1,
-                    inputs: vec![new_file_handle(dummy_file_meta())],
-                    filter_deleted: false,
-                    output_time_range: None,
-                },
-            ],
-            expired_ssts: vec![],
-            time_window_size: 3600,
-            max_file_size: None,
-        };
-
-        let task = tokio::spawn(async move {
-            compactor
-                .merge_ssts(&compaction_region, picker_output)
-                .await
+        let memory = new_compaction_memory_manager(1024 * 1024);
+        let budget = memory.try_acquire(memory.limit_bytes()).unwrap();
+        let mut merge = Box::pin(async {
+            let _budget = budget;
+            compactor.merge_ssts(&region, picker_output).await
         });
+        assert!(futures::poll!(merge.as_mut()).is_pending());
+        let mut encoders = Vec::new();
+        for _ in 0..2 {
+            encoders.push(
+                timeout(Duration::from_secs(10), started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        cancel_token.cancel();
+        assert!(futures::poll!(merge.as_mut()).is_pending());
+        assert!(memory.try_acquire(memory.limit_bytes()).is_none());
+        assert!(
+            encoders
+                .iter()
+                .all(|encoder| encoder.batch.upgrade().is_some())
+        );
+        let retained_batches: Vec<_> = encoders
+            .iter()
+            .map(|encoder| encoder.batch.clone())
+            .collect();
+        let mut expected_inputs: Vec<_> = encoders.iter().map(|encoder| encoder.input_id).collect();
+        let mut expected_outputs: Vec<_> =
+            encoders.iter().map(|encoder| encoder.output_id).collect();
+        for encoder in encoders {
+            encoder.release.send(()).unwrap();
+        }
+        let result = timeout(Duration::from_secs(10), merge).await.unwrap();
+        assert!(
+            retained_batches
+                .iter()
+                .all(|batch| batch.upgrade().is_none())
+        );
+        assert!(memory.try_acquire(memory.limit_bytes()).is_some());
+        assert!(
+            started_rx.try_recv().is_err(),
+            "cancelled work must not start another output"
+        );
+        if panic_merge {
+            assert!(matches!(result, Err(error::Error::Join { error, .. }) if error.is_panic()));
+        } else {
+            let merged = result.unwrap();
+            let mut removed: Vec<_> = merged
+                .files_to_remove
+                .iter()
+                .map(|file| file.file_id)
+                .collect();
+            let mut added: Vec<_> = merged
+                .files_to_add
+                .iter()
+                .map(|file| file.file_id)
+                .collect();
+            for ids in [
+                &mut removed,
+                &mut added,
+                &mut expected_inputs,
+                &mut expected_outputs,
+            ] {
+                ids.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            }
+            assert_eq!(expected_inputs, removed);
+            assert_eq!(expected_outputs, added);
+            assert!(merged.files_to_add.iter().all(|file| file.file_size > 0));
+        }
+    }
 
-        sleep(Duration::from_millis(100)).await;
-        cancel_handle.cancel();
-
-        let merge_output = task
-            .await
-            .expect("merge_ssts should stop after cancellation")
-            .unwrap();
-
-        let started = call_idx.load(Ordering::SeqCst);
-
-        assert!(merge_output.files_to_add.is_empty());
-        assert!(merge_output.files_to_remove.is_empty());
-        assert_eq!(started, 2);
+    #[tokio::test]
+    async fn test_merge_ssts_cancelled_before_start_skips_outputs() {
+        let region = new_test_compaction_region().await;
+        let merger = MockMerger::new(vec![Ok(vec![dummy_file_meta()])]);
+        let calls = merger.call_idx.clone();
+        let compactor = DefaultCompactor::with_merger(merger);
+        compactor.cancel_token.cancel();
+        let picker_output = PickerOutput {
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: vec![new_file_handle(dummy_file_meta())],
+                filter_deleted: false,
+                output_time_range: None,
+            }],
+            ..Default::default()
+        };
+        let merged = compactor.merge_ssts(&region, picker_output).await.unwrap();
+        assert!(merged.is_empty());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 }

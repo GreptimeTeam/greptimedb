@@ -29,13 +29,14 @@ use crate::request::{
 };
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
+use crate::worker::handle_rebuild_index::needs_background_indexes;
 
 fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
     files_to_add > 0 || files_to_remove > files_to_add
 }
 
 impl<S> RegionWorkerLoop<S> {
-    /// Drives local unit publication and applies successful edits before acknowledging completion.
+    /// Applies each published unit edit before its task releases the input reservations.
     pub(crate) async fn handle_compaction_unit(
         &mut self,
         region_id: RegionId,
@@ -60,25 +61,27 @@ impl<S> RegionWorkerLoop<S> {
                         }
                         let progress =
                             made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
-                        region.version_control.apply_edit(
-                            Some(edit.clone()),
-                            &[],
-                            region.file_purger.clone(),
-                        );
+                        self.apply_published_edit(&region, edit.clone(), &[]).await;
                         self.listener.on_compaction_unit_applied(region_id, plan_id);
                         self.compaction_scheduler.on_unit_finished(
                             region_id,
                             plan_id,
                             Ok(progress),
                         );
+                        let files_to_index = edit
+                            .files_to_add
+                            .into_iter()
+                            .filter(needs_background_indexes)
+                            .collect::<Vec<_>>();
                         if self.config.index.build_mode == IndexBuildMode::Async
-                            && !edit.files_to_add.is_empty()
+                            && !files_to_index.is_empty()
                         {
                             self.handle_rebuild_index(
                                 BuildIndexRequest {
                                     region_id,
                                     build_type: IndexBuildType::Compact,
-                                    file_metas: edit.files_to_add,
+                                    file_metas: files_to_index,
+                                    result_senders: Vec::new(),
                                 },
                                 OptionOutputTx::new(None),
                             )
@@ -224,13 +227,13 @@ impl<S> RegionWorkerLoop<S> {
             request.edit.files_to_remove.len(),
         );
 
-        region.version_control.apply_edit(
-            Some(request.edit.clone()),
-            &[],
-            region.file_purger.clone(),
-        );
+        self.apply_published_edit(&region, request.edit.clone(), &[])
+            .await;
 
-        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add);
+        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
+            .into_iter()
+            .filter(needs_background_indexes)
+            .collect::<Vec<_>>();
 
         // compaction finished.
         request.on_success();
@@ -245,6 +248,7 @@ impl<S> RegionWorkerLoop<S> {
                     region_id,
                     build_type: IndexBuildType::Compact,
                     file_metas: index_build_file_metas,
+                    result_senders: Vec::new(),
                 },
                 OptionOutputTx::new(None),
             )
@@ -296,7 +300,7 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Schedule compaction for the region if necessary.
     pub(crate) async fn schedule_compaction(&mut self, region: &MitoRegionRef) {
-        if region.is_staging() || region.is_enter_staging() || region.is_truncating() {
+        if region.in_staging_session() || region.is_enter_staging() || region.is_truncating() {
             info!(
                 "Region {} is staging, entering staging, or truncating, skip compaction",
                 region.region_id

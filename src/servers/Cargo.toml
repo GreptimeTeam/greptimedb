@@ -24,11 +24,11 @@ api.workspace = true
 arrow.workspace = true
 arrow-flight.workspace = true
 arrow-ipc.workspace = true
-arrow-pg = "0.15"
+arrow-pg = "0.16"
 arrow-schema.workspace = true
 async-trait.workspace = true
 auth.workspace = true
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["http2", "multipart"] }
 axum-extra = { workspace = true, features = ["typed-header"] }
 axum-macros.workspace = true
 base64.workspace = true
@@ -82,12 +82,12 @@ jsonb.workspace = true
 lazy_static.workspace = true
 log-query.workspace = true
 loki-proto.workspace = true
+lz4_flex.workspace = true
 meter-core.workspace = true
 meter-macros.workspace = true
 metric-engine.workspace = true
 mime_guess = "2.0"
 mysql_common = "0.38"
-notify.workspace = true
 object-pool = "0.5"
 once_cell.workspace = true
 # Wait for https://github.com/databendlabs/opensrv/pull/81
@@ -98,7 +98,7 @@ otel-arrow-rust.workspace = true
 parking_lot.workspace = true
 partition.workspace = true
 pg_interval = "0.6"
-pgwire = { version = "0.41", default-features = false, features = [
+pgwire = { version = "0.42.2", default-features = false, features = [
     "server-api-aws-lc-rs",
     "pg-ext-types",
 ] }
@@ -155,6 +155,7 @@ catalog = { workspace = true, features = ["testing"] }
 client = { workspace = true, features = ["testing"] }
 common-base.workspace = true
 common-meta = { workspace = true, features = ["testing"] }
+common-query = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 criterion = "0.5"
 json5 = "0.4"
@@ -165,6 +166,8 @@ mysql_async = { version = "0.37", default-features = false, features = [
 operator = { workspace = true, features = ["testing"] }
 permutation = "0.4"
 rand.workspace = true
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
 serde_json.workspace = true
 servers = { workspace = true, features = ["testing"] }
 simdutf8 = "0.1"
@@ -173,6 +176,7 @@ tempfile = "3.0.0"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls = "0.14"
+toml.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
@@ -206,4 +210,12 @@ harness = false
 
 [[bench]]
 name = "flush_batch_physical"
+harness = false
+
+[[bench]]
+name = "otlp_metrics"
+harness = false
+
+[[bench]]
+name = "otlp_metrics_preflight"
 harness = false

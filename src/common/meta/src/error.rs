@@ -41,6 +41,18 @@ pub use retry_hint::{retry_hint_from_postgres_error, retry_hint_from_postgres_po
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
+    #[snafu(display("Failed to execute batch request"))]
+    BatchRequest { source: Arc<Error> },
+
+    #[snafu(display(
+        "Region request has {} failed entries; {}",
+        response.failures.len(),
+        response.first_failure().map(|(index, error)| format!("entry {index}: {}", error.output_msg())).unwrap_or_default()
+    ))]
+    PartialRegion {
+        response: Box<api::region::BatchRegionResponse<Error>>,
+    },
+
     #[snafu(display("Empty key is not allowed"))]
     EmptyKey {
         #[snafu(implicit)]
@@ -200,6 +212,15 @@ pub enum Error {
         source: common_procedure::Error,
     },
 
+    #[snafu(display(
+        "DDL request timed out after {timeout:?}; a submitted procedure may still be running"
+    ))]
+    DdlTaskTimeout {
+        timeout: std::time::Duration,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to start procedure manager"))]
     StartProcedureManager {
         #[snafu(implicit)]
@@ -259,14 +280,6 @@ pub enum Error {
         table_id: TableId,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Failed to decode protobuf"))]
-    DecodeProto {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: prost::DecodeError,
     },
 
     #[snafu(display("Failed to decode packed file references"))]
@@ -386,6 +399,15 @@ pub enum Error {
 
     #[snafu(display("Metasrv election has no leader at this moment"))]
     ElectionNoLeader {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Candidate discovery failed to list object store prefix {path}"))]
+    ElectionCandidateStorage {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -875,14 +897,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Invalid TLS configuration: {}", reason))]
-    InvalidTlsConfig {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "mysql_kvbackend")]
     #[snafu(display("Failed to execute via MySql, sql: {}", sql))]
     MySqlExecution {
@@ -954,6 +968,14 @@ pub enum Error {
     DatanodeTableInfoNotFound {
         datanode_id: DatanodeId,
         table_id: TableId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Invalid object store WAL prefix {:?}: {}", prefix, reason))]
+    InvalidObjectStoreWalPrefix {
+        prefix: String,
+        reason: &'static str,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1035,6 +1057,134 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         reason: String,
+    },
+
+    #[snafu(display("Failed to {} Authority Head JSON", operation))]
+    AuthorityFormat {
+        operation: &'static str,
+        #[snafu(source)]
+        error: serde_json::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to decode Authority Head at {}", path))]
+    AuthorityReadHead {
+        path: String,
+        source: BoxedError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Unsupported Authority Head format version: {}", version))]
+    AuthorityVersion {
+        version: u32,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority Head counter overflow: {}", counter))]
+    AuthorityOverflow {
+        counter: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority Head is missing at {}; operator recovery is required", path))]
+    AuthorityMissing {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority Head metadata is unusable: {}", reason))]
+    AuthorityMetadata {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Object store {} is not admitted for Authority Head: {}",
+        scheme,
+        reason
+    ))]
+    AuthorityCapability {
+        scheme: &'static str,
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority storage probe failed: {}", reason))]
+    AuthorityProbe {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority storage request failed: {}", operation))]
+    AuthorityStorage {
+        operation: &'static str,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority is closed"))]
+    AuthorityClosed {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority Head requires operator recovery"))]
+    AuthorityRecoveryRequired {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority operation was not executed: {}", reason))]
+    AuthorityRejected {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Authority Head write sequence mismatch: expected {}, actual {}",
+        expected,
+        actual
+    ))]
+    AuthorityWriteSeqMismatch {
+        expected: u64,
+        actual: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority {} timed out", operation))]
+    AuthorityTimeout {
+        operation: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Authority PUT outcome is unknown"))]
+    AuthorityUnknown {
+        source: Box<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to open Authority storage"))]
+    AuthorityOpen {
+        #[snafu(source)]
+        error: object_store::error::Error,
+        #[snafu(implicit)]
+        location: Location,
     },
 
     #[snafu(display("Failed to write object, file path: {}", file_path))]
@@ -1149,6 +1299,20 @@ pub enum Error {
         actual_column_id: u32,
     },
 
+    #[snafu(display(
+        "Partition expression of region {} is incompatible with the altered column '{}': the persisted bound can no longer be compared with the new column type {}",
+        region_id,
+        column,
+        target_type
+    ))]
+    PartitionExprIncompatible {
+        region_id: RegionId,
+        column: String,
+        target_type: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[cfg(feature = "enterprise")]
     #[snafu(display("Too large duration"))]
     TooLargeDuration {
@@ -1181,6 +1345,10 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         use Error::*;
         match self {
+            Error::PartialRegion { response } => response
+                .first_failure()
+                .map_or(StatusCode::Internal, |(_, error)| error.status_code()),
+            Error::BatchRequest { source } => source.status_code(),
             IllegalServerState { .. }
             | EtcdTxnOpResponse { .. }
             | EtcdFailed { .. }
@@ -1196,6 +1364,22 @@ impl ErrorExt for Error {
             | ElectionLeaderLeaseExpired { .. }
             | ElectionLeaderLeaseChanged { .. } => StatusCode::Internal,
 
+            AuthorityFormat { .. } | AuthorityVersion { .. } | AuthorityOverflow { .. } => {
+                StatusCode::IllegalState
+            }
+            AuthorityReadHead { source, .. } => source.status_code(),
+            AuthorityCapability { .. } | AuthorityProbe { .. } => StatusCode::Unsupported,
+            ElectionCandidateStorage { .. }
+            | AuthorityMissing { .. }
+            | AuthorityMetadata { .. }
+            | AuthorityStorage { .. }
+            | AuthorityOpen { .. }
+            | AuthorityClosed { .. }
+            | AuthorityRecoveryRequired { .. }
+            | AuthorityTimeout { .. }
+            | AuthorityUnknown { .. } => StatusCode::StorageUnavailable,
+            AuthorityRejected { .. } => StatusCode::IllegalState,
+            AuthorityWriteSeqMismatch { .. } => StatusCode::RequestOutdated,
             NoLeader { .. } => StatusCode::TableUnavailable,
             ValueNotExist { .. }
             | ProcedurePoisonConflict { .. }
@@ -1224,7 +1408,6 @@ impl ErrorExt for Error {
             | DecodeJson { .. }
             | PayloadNotExist { .. }
             | ConvertRawKey { .. }
-            | DecodeProto { .. }
             | DecodePackedFileRefs { .. }
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
@@ -1264,11 +1447,13 @@ impl ErrorExt for Error {
             | InvalidSetDatabaseOption { .. }
             | InvalidUnsetDatabaseOption { .. }
             | InvalidTopicNamePrefix { .. }
+            | InvalidObjectStoreWalPrefix { .. }
             | InvalidFileExtension { .. }
             | InvalidFileName { .. }
             | InvalidFlowRequestBody { .. }
             | InvalidFilePath { .. }
-            | ConflictingSchemaOptions { .. } => StatusCode::InvalidArguments,
+            | ConflictingSchemaOptions { .. }
+            | PartitionExprIncompatible { .. } => StatusCode::InvalidArguments,
 
             #[cfg(feature = "enterprise")]
             MissingInterval { .. } | NegativeDuration { .. } | TooLargeDuration { .. } => {
@@ -1316,6 +1501,9 @@ impl ErrorExt for Error {
             | InvalidRole { .. }
             | EmptyDdlTasks { .. } => StatusCode::InvalidArguments,
 
+            // DeadlineExceeded is treated as unreachable by MetaClient and
+            // retried. A wait timeout must not resubmit a running procedure.
+            DdlTaskTimeout { .. } => StatusCode::Cancelled,
             LoadTlsCertificate { .. } => StatusCode::Internal,
 
             #[cfg(feature = "pg_kvbackend")]
@@ -1324,8 +1512,7 @@ impl ErrorExt for Error {
             | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
-            | PostgresTlsConfig { .. }
-            | InvalidTlsConfig { .. } => StatusCode::Internal,
+            | PostgresTlsConfig { .. } => StatusCode::Internal,
             #[cfg(feature = "mysql_kvbackend")]
             MySqlExecution { .. }
             | CreateMySqlPool { .. }
@@ -1346,6 +1533,8 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
+            Error::PartialRegion { .. } => RetryHint::Retryable,
+            Error::BatchRequest { source } => source.retry_hint(),
             RetryLater { source, .. } => match source.retry_hint() {
                 RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
                 RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
@@ -1358,9 +1547,9 @@ impl ErrorExt for Error {
             ConnectEtcd { error, .. } | EtcdFailed { error, .. } | EtcdTxnFailed { error, .. } => {
                 retry_hint_from_etcd_error(error)
             }
-            WriteObject { error, .. } | ReadObject { error, .. } => {
-                retry_hint_from_opendal_error(error)
-            }
+            WriteObject { error, .. }
+            | ReadObject { error, .. }
+            | ElectionCandidateStorage { error, .. } => retry_hint_from_opendal_error(error),
             BuildKafkaClient { error, .. }
             | BuildKafkaCtrlClient { error, .. }
             | KafkaPartitionClient { error, .. }
@@ -1405,6 +1594,17 @@ impl ErrorExt for Error {
 }
 
 impl Error {
+    /// Returns the original Authority request error without inviting write replay.
+    pub fn authority_storage_error(&self) -> Option<&object_store::Error> {
+        match self {
+            Self::AuthorityStorage { error, .. } | Self::AuthorityMissing { error, .. } => {
+                Some(error)
+            }
+            Self::AuthorityUnknown { source, .. } => source.authority_storage_error(),
+            _ => None,
+        }
+    }
+
     #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
     /// Check if the error is a serialization error.
     pub fn is_serialization_error(&self) -> bool {

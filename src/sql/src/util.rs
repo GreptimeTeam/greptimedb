@@ -29,9 +29,8 @@ use sqlparser::ast::{
 };
 use sqlparser_derive::{Visit, VisitMut};
 
-use crate::ast::ObjectNamePartExt;
+use crate::ast::{ObjectNamePartExt, normalize_ident};
 use crate::error::{InvalidExprAsOptionValueSnafu, InvalidSqlSnafu, Result};
-use crate::parser::ParserContext;
 use crate::parsers::with_tql_parser::CteContent;
 use crate::statements::alter::AlterTableOperation;
 use crate::statements::comment::CommentObject;
@@ -43,6 +42,26 @@ use crate::statements::tql::Tql;
 
 const SCHEMA_MATCHER: &str = "__schema__";
 const DATABASE_MATCHER: &str = "__database__";
+const FIELD_MATCHER: &str = "__field__";
+/// The table PromQL `info` reads when its label selector names no info metric.
+const DEFAULT_INFO_METRIC: &str = "target_info";
+
+/// Whether `labels`, the second argument of PromQL `info`, selects the default info metric in the
+/// current schema: data label matchers only, with no name, modifier or `or`.
+///
+/// The planner accepts exactly this shape for the default metric in `query`'s `info_input`, and
+/// the two have to agree: a shape claimed here that the planner later reads differently would be
+/// authorized as the wrong table.
+pub fn reads_default_info_metric(labels: &PromVectorSelector) -> bool {
+    labels.name.is_none()
+        && labels.offset.is_none()
+        && labels.at.is_none()
+        && labels.matchers.or_matchers.is_empty()
+        && labels.matchers.matchers.iter().all(|matcher| {
+            ![METRIC_NAME, FIELD_MATCHER, SCHEMA_MATCHER, DATABASE_MATCHER]
+                .contains(&matcher.name.as_str())
+        })
+}
 
 /// Format an [ObjectName] without any quote of its idents.
 pub fn format_raw_object_name(name: &ObjectName) -> String {
@@ -215,6 +234,42 @@ pub fn extract_tables_from_statement_checked(
     extract_tables_from_statement(stmt, &mut names).then_some(names.into_iter())
 }
 
+/// Extracts the tables referenced by a [`Statement`] that can be resolved statically,
+/// ignoring the ones that cannot.
+pub fn extract_tables_from_statement_partial(stmt: &Statement) -> Vec<ObjectName> {
+    let mut names = HashSet::new();
+    extract_tables_from_statement(stmt, &mut names);
+    names.into_iter().collect()
+}
+
+/// The PromQL expressions a query statement evaluates through TQL: its own, or those of its TQL
+/// CTEs, looking through `EXPLAIN`. Returns `None` when one of them does not parse.
+pub fn extract_tql_exprs_from_statement(stmt: &Statement) -> Option<Vec<PromExpr>> {
+    fn parse(tql: &Tql) -> Option<PromExpr> {
+        let promql = match tql {
+            Tql::Eval(eval) => &eval.query,
+            Tql::Explain(explain) => &explain.query,
+            Tql::Analyze(analyze) => &analyze.query,
+        };
+        promql_parser::parser::parse(promql).ok()
+    }
+
+    match stmt {
+        Statement::Tql(tql) => parse(tql).map(|expr| vec![expr]),
+        Statement::Query(query) => query
+            .hybrid_cte
+            .iter()
+            .flat_map(|hybrid_cte| &hybrid_cte.cte_tables)
+            .filter_map(|cte| match &cte.content {
+                CteContent::Tql(tql) => Some(parse(tql)),
+                CteContent::Sql(_) => None,
+            })
+            .collect(),
+        Statement::Explain(explain) => extract_tql_exprs_from_statement(&explain.statement),
+        _ => Some(Vec::new()),
+    }
+}
+
 fn extract_tables_from_statement(stmt: &Statement, names: &mut HashSet<ObjectName>) -> bool {
     match stmt {
         Statement::Tql(tql) => extract_tables_from_tql(tql, names),
@@ -241,7 +296,7 @@ fn extract_tables_from_statement(stmt: &Statement, names: &mut HashSet<ObjectNam
             if let AlterTableOperation::RenameTable { new_table_name } = alter.alter_operation() {
                 let mut renamed = current;
                 if let Some(last) = renamed.0.last_mut() {
-                    *last = ObjectNamePart::Identifier(Ident::new(new_table_name));
+                    *last = ObjectNamePart::Identifier(Ident::with_quote('"', new_table_name));
                 }
                 names.insert(renamed);
             }
@@ -378,8 +433,8 @@ fn collect_relations(ast: &impl AstVisit, names: &mut HashSet<ObjectName>) {
 
 fn metadata_table_name(table: &str, database: Option<&str>) -> ObjectName {
     let mut parts = Vec::with_capacity(usize::from(database.is_some()) + 1);
-    parts.extend(database.map(Ident::new));
-    parts.push(Ident::new(table));
+    parts.extend(database.map(|db| Ident::with_quote('"', db)));
+    parts.push(Ident::with_quote('"', table));
     ObjectName::from(parts)
 }
 
@@ -409,7 +464,7 @@ fn extract_tables_from_hybrid_cte_query(
     let cte_names: HashSet<String> = hybrid_cte
         .cte_tables
         .iter()
-        .map(|cte| ParserContext::canonicalize_identifier(cte.name.clone()).value)
+        .map(|cte| normalize_ident(&cte.name))
         .collect();
     remove_cte_names(sql_names, &cte_names);
 
@@ -440,7 +495,7 @@ fn remove_cte_names(names: &mut HashSet<ObjectName>, cte_names: &HashSet<String>
             return true;
         };
 
-        let canonical = ParserContext::canonicalize_identifier(ident.clone()).value;
+        let canonical = normalize_ident(ident);
         !cte_names.contains(&canonical)
     });
 }
@@ -467,10 +522,42 @@ pub fn extract_tables_from_prom_expr_checked(
     extract_tables_from_prom_expr(expr, &mut names).then_some(names.into_iter())
 }
 
+/// Extracts the tables referenced by a [`PromExpr`] that can be resolved statically,
+/// ignoring the ones that cannot.
+pub fn extract_tables_from_prom_expr_partial(expr: &PromExpr) -> Vec<ObjectName> {
+    let mut names = HashSet::new();
+    extract_tables_from_prom_expr(expr, &mut names);
+    names.into_iter().collect()
+}
+
 fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName>) -> bool {
     struct TableCollector<'a> {
         names: &'a mut HashSet<ObjectName>,
         complete: bool,
+        /// The label selectors of `info` calls that name no metric. Their call has already
+        /// recorded the table they read, and the walk reaches them after it.
+        default_info_selectors: Vec<*const PromVectorSelector>,
+    }
+
+    impl TableCollector<'_> {
+        /// `info` reads [`DEFAULT_INFO_METRIC`], a table that appears nowhere in the expression,
+        /// when its label selector is absent or [`reads_default_info_metric`].
+        fn visit_info(&mut self, args: &[Box<PromExpr>]) -> bool {
+            match args.get(1).map(|labels| labels.as_ref()) {
+                None => {}
+                Some(PromExpr::VectorSelector(labels)) if reads_default_info_metric(labels) => {
+                    self.default_info_selectors.push(labels);
+                }
+                // Anything else is left to the walk: it records a metric the selector names and
+                // reports every other shape as unresolved.
+                Some(_) => return true,
+            }
+            self.names
+                .insert(ObjectName(vec![ObjectNamePart::Identifier(
+                    Ident::with_quote('"', DEFAULT_INFO_METRIC),
+                )]));
+            true
+        }
     }
 
     impl ExprVisitor for TableCollector<'_> {
@@ -478,8 +565,19 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
 
         fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
             self.complete &= match expr {
+                PromExpr::VectorSelector(selector)
+                    if self
+                        .default_info_selectors
+                        .iter()
+                        .any(|seen| std::ptr::eq(*seen, selector)) =>
+                {
+                    true
+                }
                 PromExpr::VectorSelector(selector) => {
                     extract_metric_name_from_vector_selector(selector, self.names)
+                }
+                PromExpr::Call(call) if call.func.name == "info" => {
+                    self.visit_info(&call.args.args)
                 }
                 PromExpr::MatrixSelector(PromMatrixSelector { vs, .. }) => {
                     extract_metric_name_from_vector_selector(vs, self.names)
@@ -494,6 +592,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
     let mut collector = TableCollector {
         names,
         complete: true,
+        default_info_selectors: Vec::new(),
     };
     let _ = walk_expr(&mut collector, expr);
     collector.complete
@@ -533,13 +632,13 @@ fn extract_metric_name_from_vector_selector(
 
     if let Some(schema) = schema_matcher {
         names.insert(ObjectName(vec![
-            ObjectNamePart::Identifier(Ident::new(&schema.value)),
-            ObjectNamePart::Identifier(Ident::new(metric_name)),
+            ObjectNamePart::Identifier(Ident::with_quote('"', &schema.value)),
+            ObjectNamePart::Identifier(Ident::with_quote('"', metric_name)),
         ]));
     } else {
-        names.insert(ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
-            metric_name,
-        ))]));
+        names.insert(ObjectName(vec![ObjectNamePart::Identifier(
+            Ident::with_quote('"', metric_name),
+        )]));
     }
     true
 }
@@ -619,7 +718,7 @@ impl Visitor for RelationCollector<'_> {
             (
                 with.cte_tables
                     .iter()
-                    .map(|cte| ParserContext::canonicalize_identifier(cte.alias.name.clone()).value)
+                    .map(|cte| normalize_ident(&cte.alias.name))
                     .collect(),
                 with.recursive,
             )
@@ -653,9 +752,7 @@ impl Visitor for RelationCollector<'_> {
             relation.0.as_slice(),
             [part]
                 if part.as_ident().is_some_and(|ident| {
-                    self.ctes_in_scope.contains(
-                        &ParserContext::canonicalize_identifier(ident.clone()).value,
-                    )
+                    self.ctes_in_scope.contains(&normalize_ident(ident))
                 })
         );
         if !is_cte {
@@ -668,6 +765,20 @@ impl Visitor for RelationCollector<'_> {
 /// Helper function for [extract_tables_from_query].
 ///
 /// Handle [sqlparser::ast::Query].
+pub fn extract_tables_from_sql_query_ast(query: &sqlparser::ast::Query) -> HashSet<ObjectName> {
+    let mut names = HashSet::new();
+    extract_tables_from_sql_query(query, &mut names);
+    names
+}
+
+/// Walks any sqlparser AST node using [`RelationCollector`] so CTE aliases are
+/// scoped accurately while collecting all referenced table relations.
+pub fn collect_relations_from_ast(ast: &impl AstVisit) -> HashSet<ObjectName> {
+    let mut names = HashSet::new();
+    collect_relations(ast, &mut names);
+    names
+}
+
 fn extract_tables_from_sql_query(query: &sqlparser::ast::Query, names: &mut HashSet<ObjectName>) {
     let _ = query.visit(&mut RelationCollector::new(names));
 }
@@ -772,6 +883,31 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
             (r#"{__name__=~"cpu.*"}"#, false, vec![]),
             (r#"{__name__=~"cpu.*" or job="api"}"#, false, vec![]),
             (r#"cpu{__schema__=~"private.*"}"#, false, vec![]),
+            // `info` reads `target_info` unless its label selector names the info metric.
+            ("info(cpu)", true, vec!["cpu", "target_info"]),
+            (
+                r#"info(cpu, {version="v1"})"#,
+                true,
+                vec!["cpu", "target_info"],
+            ),
+            (
+                r#"info(cpu, {__name__="build_info", version="v1"})"#,
+                true,
+                vec!["build_info", "cpu"],
+            ),
+            (r#"info(cpu, {__name__=~".+_info"})"#, false, vec!["cpu"]),
+            // Shapes the planner declines stay unresolved instead of claiming `target_info`.
+            (
+                r#"info(cpu, {__schema__="private", version="v1"})"#,
+                false,
+                vec!["cpu"],
+            ),
+            (r#"info(cpu, {version="v1"} offset 1m)"#, false, vec!["cpu"]),
+            (
+                r#"info(cpu, {version="v1" or version="v2"})"#,
+                false,
+                vec!["cpu"],
+            ),
         ];
 
         for (promql, expected_complete, expected_tables) in testcases {
@@ -999,6 +1135,18 @@ SELECT * FROM (
 );
 "#,
                 vec!["nested_source".to_string()],
+            ),
+            (
+                "WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi;",
+                vec!["kpi".to_string()],
+            ),
+            (
+                "WITH \u{212A}pi AS (SELECT 1) SELECT * FROM \u{212A}PI;",
+                vec![],
+            ),
+            (
+                "SELECT * FROM (WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi);",
+                vec!["kpi".to_string()],
             ),
         ];
 

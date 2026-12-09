@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+enterprise = ["api/enterprise", "datatypes/enterprise"]
+
 [lints]
 workspace = true
 
@@ -22,6 +25,7 @@ common-sql.workspace = true
 common-time.workspace = true
 common-wal.workspace = true
 datafusion-common.workspace = true
+datafusion-execution.workspace = true
 datafusion-expr.workspace = true
 datafusion-physical-plan.workspace = true
 datatypes.workspace = true

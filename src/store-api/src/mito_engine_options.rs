@@ -17,6 +17,69 @@
 
 use std::collections::HashMap;
 
+/// Table option controlling the event-time bucket of sketch indexes.
+pub const SKETCH_TIME_WINDOW: &str = "index.sketch.time_window";
+
+/// Event-time bucket shared by the sketch indexes of one physical table.
+#[cfg(feature = "enterprise")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SketchWindow(i64);
+
+#[cfg(feature = "enterprise")]
+impl SketchWindow {
+    pub const KEY: &'static str = SKETCH_TIME_WINDOW;
+
+    /// Reads the configured window from table options or the region time index metadata.
+    pub fn from_options(options: &HashMap<String, String>) -> Result<Self, String> {
+        options
+            .get(Self::KEY)
+            .map(|s| s.parse())
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Width in whole milliseconds, as used by the persisted sketch directory.
+    pub fn milliseconds(self) -> i64 {
+        self.0
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl std::fmt::Display for SketchWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}ms", self.0)
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl Default for SketchWindow {
+    fn default() -> Self {
+        Self(300_000)
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl std::str::FromStr for SketchWindow {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let duration =
+            humantime::parse_duration(value).map_err(|err| format!("{}: {err}", Self::KEY))?;
+        let millis = i64::try_from(duration.as_millis())
+            .ok()
+            .filter(|ms| *ms > 0);
+        if let Some(ms) = millis
+            && duration.subsec_nanos().is_multiple_of(1_000_000)
+        {
+            return Ok(Self(ms));
+        }
+        Err(format!(
+            "{} must be a positive duration representable in whole milliseconds",
+            Self::KEY
+        ))
+    }
+}
+
 /// Option key for all WAL options.
 pub use common_wal::options::WAL_OPTIONS_KEY;
 /// Option key for append mode.
@@ -29,6 +92,9 @@ pub const MERGE_MODE_KEY: &str = "merge_mode";
 pub const TTL_KEY: &str = "ttl";
 /// Option key for the per-table auto flush interval.
 pub const AUTO_FLUSH_INTERVAL_KEY: &str = "auto_flush_interval";
+/// Per-table override for each compaction output's decode and encode parallelism.
+pub const COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM: &str =
+    "compaction.experimental_output_parallelism";
 /// Option key for compaction type.
 pub const COMPACTION_TYPE: &str = "compaction.type";
 /// Option key for forcing compaction options override.
@@ -51,6 +117,9 @@ pub const TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM: &str =
 /// Option key for the inactive-window L1 compaction threshold.
 pub const TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER: &str =
     "compaction.twcs.inactive_window.l1_merge_trigger";
+/// Maximum independent regular TWCS input groups picked from one window per plan.
+pub const TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW: &str =
+    "compaction.twcs.experimental_max_groups_per_window";
 /// Option key for twcs max output file size.
 pub const TWCS_MAX_OUTPUT_FILE_SIZE: &str = "compaction.twcs.max_output_file_size";
 /// Option key for twcs time window.
@@ -60,7 +129,7 @@ pub const TWCS_REMOTE_COMPACTION: &str = "compaction.twcs.remote_compaction";
 /// Option key for twcs fallback to local.
 pub const TWCS_FALLBACK_TO_LOCAL: &str = "compaction.twcs.fallback_to_local";
 /// Table options that configure compaction.
-pub const COMPACTION_OPTION_KEYS: [&str; 11] = [
+pub const COMPACTION_OPTION_KEYS: [&str; 12] = [
     COMPACTION_TYPE,
     COMPACTION_OVERRIDE,
     TWCS_TRIGGER_FILE_NUM,
@@ -68,6 +137,7 @@ pub const COMPACTION_OPTION_KEYS: [&str; 11] = [
     TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
     TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_MAX_OUTPUT_FILE_SIZE,
     TWCS_TIME_WINDOW,
     TWCS_REMOTE_COMPACTION,
@@ -166,7 +236,10 @@ pub fn is_mito_engine_option_key(key: &str) -> bool {
             "ttl",
             WRITE_BUFFER_SIZE_KEY,
             AUTO_FLUSH_INTERVAL_KEY,
+            COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
             "storage",
+            #[cfg(feature = "enterprise")]
+            SketchWindow::KEY,
             "index.inverted_index.ignore_column_ids",
             "index.inverted_index.segment_row_count",
             WAL_OPTIONS_KEY,
@@ -178,7 +251,7 @@ pub fn is_mito_engine_option_key(key: &str) -> bool {
             MEMTABLE_PARTITION_TREE_INDEX_MAX_KEYS_PER_SHARD,
             MEMTABLE_PARTITION_TREE_DATA_FREEZE_THRESHOLD,
             MEMTABLE_PARTITION_TREE_FORK_DICTIONARY_BYTES,
-            // We don't allow to create a mito table with sparse primary key encoding directly.
+            crate::metric_engine_consts::PRIMARY_KEY_ENCODING,
             APPEND_MODE_KEY,
             MERGE_MODE_KEY,
             SST_FORMAT_KEY,
@@ -197,9 +270,14 @@ mod tests {
 
     #[test]
     fn test_is_mito_engine_option_key() {
+        #[cfg(feature = "enterprise")]
+        assert!(is_mito_engine_option_key(SketchWindow::KEY));
         assert!(is_mito_engine_option_key("ttl"));
         assert!(is_mito_engine_option_key("write_buffer_size"));
         assert!(is_mito_engine_option_key("auto_flush_interval"));
+        assert!(is_mito_engine_option_key(
+            "compaction.experimental_output_parallelism"
+        ));
         assert!(is_mito_engine_option_key("compaction.type"));
         assert!(is_mito_engine_option_key("compaction.override"));
         assert!(is_mito_engine_option_key(
@@ -216,6 +294,9 @@ mod tests {
         ));
         assert!(is_mito_engine_option_key(
             "compaction.twcs.inactive_window.l1_merge_trigger"
+        ));
+        assert!(is_mito_engine_option_key(
+            "compaction.twcs.experimental_max_groups_per_window"
         ));
         assert!(is_mito_engine_option_key("compaction.twcs.time_window"));
         assert!(is_mito_engine_option_key("storage"));

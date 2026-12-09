@@ -43,17 +43,44 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   `handler/utils.rs` for per-node address persistence. Datanode address
   updates retain the statistics handler's per-node ordering. Address epochs are
   confirmed only after a successful save; cache invalidation remains best effort.
+  A changed datanode address invalidates every table on that node (`__dn_table`),
+  not only the tables in the current heartbeat.
+- **Datanode process fence**: before the handler chain, the leader's heartbeat
+  session checks a datanode request's non-zero `node_epoch` against the highest
+  one recorded under `__datanode_epoch`, read and raised through the leader
+  cache. A lower epoch gets a reply without running the chain; requests that
+  carry an epoch take a per-node lock through the check and the chain; epoch 0
+  (handshakes, older datanodes) is not checked. A datanode stream registers
+  its pusher on its first request that passes, not on the handshake; pushers
+  carry the epoch, and a lower one cannot replace a higher one.
 - **DDL**: `service/procedure.rs` (`ddl`) is leader-only and hands off to
   `common-meta`'s `DdlManager`, executed via `common-procedure`.
 - **Region migration**: `procedure/region_migration/manager.rs` plus per-step
-  files; triggered by failover or an explicit command.
+  files; triggered by failover or an explicit command. Single-region submissions
+  dispatch source followers through the optional `RegionFollowerMigrationProcedureFactory` trait; without
+  a factory they return no procedure. Drain skips followers unless a factory is installed.
+  With a factory, it batches both roles and excludes existing peers when choosing destinations.
+  The configurator registers the follower recovery loader during construction.
+  A source that keeps refusing the downgrade (`write_fence_unconfirmed`) past its lease deadline
+  is rolled back, never taken over; a source that is unreachable from the start keeps the
+  slow path. `DowngradeLeaderRegion::downgrade_region_with_retry` documents which failed
+  attempts count as a refusal.
+- **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
+  predicate as gRPC procedure submission. Drain submissions and restoring scheduling
+  wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
+  the recovered-procedure and concurrent-submission tests when changing this boundary.
 - **Leader election**: via `common-meta`'s election; transitions in `state.rs`.
+  Node registration cleanup follows leadership when election is enabled and the
+  metasrv lifecycle otherwise. The builder sets role-specific idle limits on
+  the shared `NodeExpiryListener`.
 
 ## Public surface
 
 Clients use the `meta-client` crate (`MetaClient`). On the server side the entry
 points are the gRPC services under `src/meta-srv/src/service/` and the HTTP admin
-API under `src/meta-srv/src/service/admin/`.
+API under `src/meta-srv/src/service/admin/`. Both HTTP and legacy RPC admin
+entry points require authentication and the `metasrv.admin` permission action when a user
+provider is configured; retain the cross-entry-point rejection/state tests.
 
 ## When you change X, also touch Y
 
@@ -66,14 +93,15 @@ API under `src/meta-srv/src/service/admin/`.
   `cache_invalidator.rs` and the heartbeat publish handler.
 - **Affinity**: `common-meta/affinity.rs` defines requirements, matching, batch
   resolution, and the query allocation-context provider. The selector factory
-  optionally supplies a resolver shared by DDL allocation and the region
-  supervisor; without one, allocation skips source lookup. DDL configurators can
-  install a query provider before procedure loaders are registered. Repartition
-  and failover resolve source requirements before selection. Each selector allows
-  one unconstrained retry on candidate shortage when its context permits it.
-  Failover always permits this retry and continues without affinity when source
-  resolution fails or returns no requirements; DDL/repartition retain their own
-  policy. Candidate discovery errors still propagate. Procedure state is unchanged.
+  optionally supplies a resolver shared by DDL allocation, failover, and
+  automatic datanode drain. DDL configurators can install a query provider
+  before procedure loaders are registered. Repartition, failover, and automatic
+  drain resolve source requirements before selection. Selectors allow one
+  unconstrained retry on candidate shortage when permitted. Failover and
+  automatic drain always permit the retry and continue without affinity when
+  source requirements are unavailable or their lookup fails. DDL and
+  repartition keep their configured policy. Candidate discovery errors follow
+  each procedure's error handling. Affinity stays out of persisted state.
 - **Selector stats fields**: keep `selector/` implementations in sync with the
   stats they consume.
 
@@ -97,6 +125,9 @@ Helpers: `src/meta-srv/src/mocks.rs`, `src/meta-srv/src/test_util.rs`,
   leader change.
 - Region lease renewal timing and the supervisor's check interval must be
   coordinated, or a region can appear active on two datanodes.
+- Distributed rolling upgrades proceed `metasrv -> datanode -> frontend`: a
+  newer `metasrv` must remain compatible with older `datanode`s and `frontend`s
+  until they upgrade.
 
 ## Maintenance contract
 

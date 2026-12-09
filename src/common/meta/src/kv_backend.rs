@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use common_error::ext::ErrorExt;
-pub use txn::TxnService;
+pub use txn::{TxnCapability, TxnService};
 
 use crate::error::Error;
 use crate::kv_backend::txn::{Txn, TxnOpResponse};
@@ -41,6 +41,20 @@ pub mod txn;
 pub mod util;
 pub type KvBackendRef<E = Error> = Arc<dyn KvBackend<Error = E> + Send + Sync>;
 
+/// A [KvBackend] holding resources that must be released explicitly on shutdown, because
+/// components sharing it may keep it alive until the process exits.
+///
+/// Wrappers of a closable backend must forward [ClosableKvBackend::close] to it.
+#[async_trait]
+pub trait ClosableKvBackend: KvBackend<Error = Error> {
+    /// Releases the backend's resources; any later use fails.
+    /// May wait for in-flight operations to release their resources, so callers must
+    /// stop consumers first. Closing is terminal, not a pause for role transitions.
+    async fn close(&self) -> Result<(), Error>;
+}
+
+pub type ClosableKvBackendRef = Arc<dyn ClosableKvBackend + Send + Sync>;
+
 #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
 // The default meta table name, default is "greptime_metakv".
 pub const DEFAULT_META_TABLE_NAME: &str = "greptime_metakv";
@@ -49,11 +63,22 @@ pub const DEFAULT_META_TABLE_NAME: &str = "greptime_metakv";
 // The default lock id for election, default is 1.
 pub const DEFAULT_META_ELECTION_LOCK_ID: u64 = 1;
 
+/// Guarantees provided by a key-value backend.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KvBackendCapabilities {
+    /// All key-value pairs in one [`KvBackend::batch_put`] call are applied atomically.
+    pub atomic_batch_put: bool,
+}
+
 #[async_trait]
 pub trait KvBackend: TxnService
 where
     Self::Error: ErrorExt,
 {
+    fn capabilities(&self) -> KvBackendCapabilities {
+        KvBackendCapabilities::default()
+    }
+
     fn name(&self) -> &str;
 
     fn as_any(&self) -> &dyn Any;

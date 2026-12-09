@@ -22,9 +22,12 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
+use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
 use common_telemetry::{debug, error, tracing, warn};
+use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
+use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{Expr, Volatility};
@@ -44,27 +47,23 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
-use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
-use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
-use crate::cache::{CacheStrategy, CachedSstMeta, SstMetaPreparation, prepare_sst_meta};
+use crate::cache::{
+    CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
+    prepare_sst_meta,
+};
 use crate::error::{
     ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result, SerializePartitionExprSnafu,
     UnexpectedSnafu,
 };
-use crate::metrics::{
-    PRECISE_FILTER_ROWS_TOTAL, READ_ROW_GROUPS_TOTAL, READ_ROWS_IN_ROW_GROUP_TOTAL,
-    READ_ROWS_TOTAL, READ_STAGE_ELAPSED,
-};
-use crate::read::flat_projection::CompactionProjectionMapper;
+use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
-use crate::series_index::SeriesIndexReadContext;
 use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierRef, BloomFilterIndexApplyMetrics,
@@ -186,7 +185,6 @@ macro_rules! handle_index_error {
 /// Parquet SST reader builder.
 pub struct ParquetReaderBuilder {
     /// Index snapshot and store used to determine range-index availability.
-    series_index: Option<SeriesIndexReadContext>,
     /// SST directory.
     table_dir: String,
     /// Path type for generating file paths.
@@ -226,9 +224,17 @@ pub struct ParquetReaderBuilder {
     defer_optional_page_index: bool,
     /// Scan-wide hint for rows in a decoded batch.
     batch_size: usize,
+    /// Optional shared quota for projected row-group decoding.
+    memory_tracker: Option<QueryMemoryTracker>,
 }
 
 impl ParquetReaderBuilder {
+    /// Sets the quota used while decoding row groups.
+    pub(crate) fn memory_tracker(mut self, tracker: Option<QueryMemoryTracker>) -> Self {
+        self.memory_tracker = tracker;
+        self
+    }
+
     /// Returns a new [ParquetReaderBuilder] to read specific SST.
     pub fn new(
         table_dir: String,
@@ -237,7 +243,7 @@ impl ParquetReaderBuilder {
         object_store: ObjectStore,
     ) -> ParquetReaderBuilder {
         ParquetReaderBuilder {
-            series_index: None,
+            memory_tracker: None,
             table_dir,
             path_type,
             file_handle,
@@ -259,13 +265,6 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
         }
-    }
-
-    /// Sets the captured series-index context for range-index reads.
-    #[must_use]
-    pub(crate) fn series_index(mut self, context: Option<SeriesIndexReadContext>) -> Self {
-        self.series_index = context;
-        self
     }
 
     /// Sets the scan-wide hint for rows in a decoded batch.
@@ -357,6 +356,7 @@ impl ParquetReaderBuilder {
     }
 
     /// Sets whether to run the reduced-column predicate prefilter pass.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn enable_predicate_prefilter(mut self, enable: bool) -> Self {
         self.enable_predicate_prefilter = enable;
@@ -457,36 +457,9 @@ impl ParquetReaderBuilder {
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
-        let region_partition_expr_str = self
-            .expected_metadata
-            .as_ref()
-            .and_then(|meta| meta.partition_expr.as_ref())
-            .map(|expr| expr.as_str());
-        let (_, is_same_region_partition) = Self::is_same_region_partition(
-            region_partition_expr_str,
-            self.file_handle.meta_ref().partition_expr.as_ref(),
-        )?;
-        // Skip auto convert when:
-        // - compaction is enabled
-        // - region partition expr is same with file partition expr (no need to auto convert)
-        let skip_auto_convert = self.compaction && is_same_region_partition;
-
-        // Build a compaction projection helper when:
-        // - compaction is enabled
-        // - region partition expr differs from file partition expr
-        // - flat format is enabled
-        // - primary key encoding is sparse
-        //
-        // This is applied after row-group filtering to align batches with flat output schema
-        // before compat handling.
-        let compaction_projection_mapper = if self.compaction
-            && !is_same_region_partition
-            && region_meta.primary_key_encoding == PrimaryKeyEncoding::Sparse
-        {
-            Some(CompactionProjectionMapper::try_new(&region_meta)?)
-        } else {
-            None
-        };
+        // Sparse compaction preserves encoded keys. Partition predicates decode only
+        // their dependencies into temporary arrays during precise filtering.
+        let skip_auto_convert = self.compaction;
 
         let read_cols = if let Some(read_cols) = &self.read_cols {
             read_cols.clone()
@@ -645,6 +618,14 @@ impl ParquetReaderBuilder {
         let json2_rewrite_targets = self
             .json2_rewrite_targets
             .iter()
+            // Global compaction targets may include JSON2 columns added after this SST was written.
+            // Rewrite only projected columns present in this SST; schema compatibility fills
+            // missing columns with NULL later, without looking them up in this SST's metadata.
+            .filter(|(column_id, _)| {
+                read_format
+                    .parquet_projected_index_by_id(**column_id)
+                    .is_some()
+            })
             .map(|(column_id, layout)| {
                 let column = region_meta
                     .column_by_id(*column_id)
@@ -656,6 +637,7 @@ impl ParquetReaderBuilder {
             .collect::<Result<HashMap<_, _>>>()?;
 
         let reader_builder = RowGroupReaderBuilder {
+            memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
             parquet_meta,
@@ -673,19 +655,6 @@ impl ParquetReaderBuilder {
 
         let partition_filter = self.build_partition_filter(&read_format, &prune_schema)?;
 
-        let range_index_store = self.series_index.as_ref().and_then(|context| {
-            let region_id = self
-                .expected_metadata
-                .as_ref()
-                .unwrap_or(&region_meta)
-                .region_id;
-            (self.file_handle.region_id() == region_id
-                && context
-                    .version
-                    .range_indexes
-                    .contains_key(&self.file_handle.file_id().file_id()))
-            .then(|| context.store.clone())
-        });
         let context = FileRangeContext::new(
             reader_builder,
             RangeBase {
@@ -696,11 +665,9 @@ impl ParquetReaderBuilder {
                 prune_schema,
                 codec,
                 compat_batch: None,
-                compaction_projection_mapper,
                 pre_filter_mode: self.pre_filter_mode,
                 partition_filter,
             },
-            range_index_store,
         );
 
         metrics.build_cost += start.elapsed();
@@ -721,6 +688,9 @@ impl ParquetReaderBuilder {
         Ok((region_partition_expr, is_same))
     }
 
+    /// Builds the dependency-only schema for row-level partition evaluation.
+    /// Its indices are independent of both Parquet and converted batch projections;
+    /// precise filtering gathers these columns temporarily before compatibility.
     /// Compare partition expressions from expected metadata and file metadata,
     /// and build a partition filter if they differ.
     fn build_partition_filter(
@@ -731,13 +701,11 @@ impl ParquetReaderBuilder {
         let region_partition_expr_str = self
             .expected_metadata
             .as_ref()
-            .and_then(|meta| meta.partition_expr.as_ref());
-        let file_partition_expr_ref = self.file_handle.meta_ref().partition_expr.as_ref();
+            .and_then(|meta| meta.partition_expr.as_deref());
+        let file_partition_expr_ref = self.file_handle.meta_ref().partition_expr.as_deref();
 
-        let (region_partition_expr, is_same_region_partition) = Self::is_same_region_partition(
-            region_partition_expr_str.map(|s| s.as_str()),
-            file_partition_expr_ref,
-        )?;
+        let (region_partition_expr, is_same_region_partition) =
+            Self::is_same_region_partition(region_partition_expr_str, file_partition_expr_ref)?;
 
         if is_same_region_partition {
             return Ok(None);
@@ -789,6 +757,19 @@ impl ParquetReaderBuilder {
         }))
     }
 
+    /// Reads the file's Parquet metadata for callers that only need file and
+    /// row group statistics. Uses the same metadata caches as scans and skips
+    /// the page index.
+    pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
+        let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
+        let file_size = self.file_handle.meta_ref().file_size;
+        let mut metrics = MetadataCacheMetrics::default();
+        let (metadata, _) = self
+            .read_parquet_metadata(&file_path, file_size, &mut metrics, PageIndexPolicy::Skip)
+            .await?;
+        Ok(metadata)
+    }
+
     /// Reads parquet metadata of specific file.
     /// Returns (fused metadata, cache_miss_flag).
     pub(crate) async fn read_parquet_metadata(
@@ -803,14 +784,66 @@ impl ParquetReaderBuilder {
             .with_label_values(&["read_parquet_metadata"])
             .start_timer();
 
+        let observation = self
+            .cache_strategy
+            .observe_sst_meta(self.file_handle.file_id(), page_index_policy, cache_metrics)
+            .await;
+        if let SstMetaObservation::Decoded(metadata) = observation {
+            cache_metrics.metadata_load_cost += start.elapsed();
+            return Ok((metadata, false));
+        }
+
+        let mut loader_metrics = MetadataCacheMetrics::default();
+        // Keep the shared loader future off the stack of nested series-index builders.
+        // Decoded metadata hits above do not need this allocation.
+        let (result, resolution) = Box::pin(self.cache_strategy.get_or_load_observed_sst_meta(
+            self.file_handle.file_id(),
+            page_index_policy,
+            async {
+                let result = self
+                    .read_parquet_metadata_inner(
+                        file_path,
+                        file_size,
+                        &mut loader_metrics,
+                        page_index_policy,
+                        observation,
+                    )
+                    .await;
+                (
+                    result,
+                    SstMetaResolution {
+                        file_cache_hit: loader_metrics.file_cache_hit,
+                        cache_miss: loader_metrics.cache_miss,
+                    },
+                )
+            },
+        ))
+        .await;
+        // These are resolution counts, including a known miss before a failed remote read.
+        // Only the selected loader contributes actual I/O counts and bytes.
+        cache_metrics.file_cache_hit += resolution.file_cache_hit;
+        cache_metrics.cache_miss += resolution.cache_miss;
+        cache_metrics.num_reads += loader_metrics.num_reads;
+        cache_metrics.bytes_read += loader_metrics.bytes_read;
+        cache_metrics.metadata_load_cost += start.elapsed();
+        result
+    }
+
+    async fn read_parquet_metadata_inner(
+        &self,
+        file_path: &str,
+        file_size: u64,
+        cache_metrics: &mut MetadataCacheMetrics,
+        page_index_policy: PageIndexPolicy,
+        observation: SstMetaObservation,
+    ) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_id = self.file_handle.file_id();
         // Tries to get from cache with metrics tracking.
         if let Some(metadata) = self
             .cache_strategy
-            .get_sst_meta_data(file_id, cache_metrics, page_index_policy)
+            .resolve_sst_meta(observation, file_id, cache_metrics, page_index_policy)
             .await
         {
-            cache_metrics.metadata_load_cost += start.elapsed();
             return Ok((metadata, false));
         }
 
@@ -833,7 +866,7 @@ impl ParquetReaderBuilder {
             match metadata {
                 SstMetaPreparation::Prepared(metadata) => {
                     self.cache_strategy
-                        .put_prepared_sst_meta(file_id, metadata, true);
+                        .put_compact_sst_meta(file_id, metadata.compact);
                 }
                 SstMetaPreparation::DecodedOnly { encoding_error, .. } => {
                     warn!(
@@ -853,11 +886,12 @@ impl ParquetReaderBuilder {
             )?)
         };
 
-        cache_metrics.metadata_load_cost += start.elapsed();
         Ok((decoded, true))
     }
 
     /// Computes row groups to read, along with their respective row selections.
+    /// Statistics and index lookups use source-file column mappings, independently
+    /// of whether conversion will later expand encoded tags.
     #[tracing::instrument(
         skip_all,
         fields(
@@ -890,20 +924,23 @@ impl ParquetReaderBuilder {
         // Compute skip_fields once for all pruning operations
         let skip_fields = self.pre_filter_mode.skip_fields();
 
-        let mut output = self.row_groups_by_minmax(
-            read_format,
-            parquet_meta,
-            row_group_size,
-            num_rows as usize,
-            metrics,
-            skip_fields,
-        );
+        let mut output = self
+            .row_groups_by_minmax(
+                read_format,
+                parquet_meta,
+                row_group_size,
+                num_rows as usize,
+                metrics,
+                skip_fields,
+            )
+            .await;
         if output.is_empty() {
             return output;
         }
 
         let fulltext_filtered = self
             .prune_row_groups_by_fulltext_index(
+                read_format.metadata(),
                 row_group_size,
                 num_row_groups,
                 &mut output,
@@ -943,6 +980,7 @@ impl ParquetReaderBuilder {
 
         if !fulltext_filtered {
             self.prune_row_groups_by_fulltext_bloom(
+                read_format.metadata(),
                 row_group_size,
                 parquet_meta,
                 &mut output,
@@ -957,6 +995,7 @@ impl ParquetReaderBuilder {
     /// Prunes row groups by fulltext index. Returns `true` if the row groups are pruned.
     async fn prune_row_groups_by_fulltext_index(
         &self,
+        sst_metadata: &RegionMetadataRef,
         row_group_size: usize,
         num_row_groups: usize,
         output: &mut RowGroupSelection,
@@ -975,12 +1014,13 @@ impl ParquetReaderBuilder {
             &self.fulltext_index_appliers[..]
         };
         for index_applier in appliers.iter().flatten() {
-            let predicate_key = index_applier.predicate_key();
+            // Filter out index requests incompatible with this SST.
+            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+                continue;
+            };
+            let predicate_key = PredicateKey::new_fulltext(requests.clone());
             // Fast path: return early if the result is in the cache.
-            let cached = self
-                .cache_strategy
-                .index_result_cache()
-                .and_then(|cache| cache.get(predicate_key, self.file_handle.file_id().file_id()));
+            let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
@@ -997,6 +1037,7 @@ impl ParquetReaderBuilder {
                 .apply_fine(
                     self.file_handle.index_id(),
                     Some(file_size_hint),
+                    &requests,
                     metrics.fulltext_index_apply_metrics.as_mut(),
                 )
                 .await;
@@ -1012,13 +1053,14 @@ impl ParquetReaderBuilder {
             };
 
             self.apply_index_result_and_update_cache(
-                predicate_key,
+                &predicate_key,
                 self.file_handle.file_id().file_id(),
                 selection,
                 output,
                 metrics,
                 INDEX_TYPE_FULLTEXT,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
@@ -1060,10 +1102,7 @@ impl ParquetReaderBuilder {
             };
 
             // Fast path: return early if the result is in the cache.
-            let cached = self.cache_strategy.index_result_cache().and_then(|cache| {
-                let file_id = self.file_handle.file_id().file_id();
-                cache.get(&plan.predicate_key, file_id)
-            });
+            let cached = self.get_cached_index_result(&plan.predicate_key).await;
 
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
@@ -1118,7 +1157,8 @@ impl ParquetReaderBuilder {
                 output,
                 metrics,
                 INDEX_TYPE_INVERTED,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
@@ -1152,10 +1192,7 @@ impl ParquetReaderBuilder {
             };
             let predicate_key = PredicateKey::new_bloom(compatible_predicates.clone());
             // Fast path: return early if the result is in the cache.
-            let cached = self.cache_strategy.index_result_cache().and_then(|cache| {
-                let file_id = self.file_handle.file_id().file_id();
-                cache.get(&predicate_key, file_id)
-            });
+            let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
@@ -1210,7 +1247,8 @@ impl ParquetReaderBuilder {
                 output,
                 metrics,
                 INDEX_TYPE_BLOOM,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
@@ -1218,6 +1256,7 @@ impl ParquetReaderBuilder {
 
     async fn prune_row_groups_by_fulltext_bloom(
         &self,
+        sst_metadata: &RegionMetadataRef,
         row_group_size: usize,
         parquet_meta: &ParquetMetaData,
         output: &mut RowGroupSelection,
@@ -1236,12 +1275,13 @@ impl ParquetReaderBuilder {
             &self.fulltext_index_appliers[..]
         };
         for index_applier in appliers.iter().flatten() {
-            let predicate_key = index_applier.predicate_key();
+            // Filter out index requests incompatible with this SST.
+            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
+                continue;
+            };
+            let predicate_key = PredicateKey::new_fulltext(requests.clone());
             // Fast path: return early if the result is in the cache.
-            let cached = self
-                .cache_strategy
-                .index_result_cache()
-                .and_then(|cache| cache.get(predicate_key, self.file_handle.file_id().file_id()));
+            let cached = self.get_cached_index_result(&predicate_key).await;
             if let Some(result) = cached.as_ref()
                 && all_required_row_groups_searched(output, result)
             {
@@ -1270,6 +1310,7 @@ impl ParquetReaderBuilder {
                     self.file_handle.index_id(),
                     Some(file_size_hint),
                     rgs,
+                    &requests,
                     metrics.fulltext_index_apply_metrics.as_mut(),
                 )
                 .await;
@@ -1290,20 +1331,21 @@ impl ParquetReaderBuilder {
             }
 
             self.apply_index_result_and_update_cache(
-                predicate_key,
+                &predicate_key,
                 self.file_handle.file_id().file_id(),
                 selection,
                 output,
                 metrics,
                 INDEX_TYPE_FULLTEXT,
-            );
+            )
+            .await;
             pruned = true;
         }
         pruned
     }
 
     /// Computes row groups selection after min-max pruning.
-    fn row_groups_by_minmax(
+    async fn row_groups_by_minmax(
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
@@ -1345,7 +1387,7 @@ impl ParquetReaderBuilder {
         if let Some(index_result_cache) = index_result_cache
             && let Some(predicate_key) = cached_minmax_key.as_ref()
         {
-            if let Some(result) = index_result_cache.get(predicate_key, file_id) {
+            if let Some(result) = index_result_cache.get(predicate_key, file_id).await {
                 metrics.minmax_cache_hit += 1;
                 let num_row_groups = parquet_meta.num_row_groups();
                 metrics.rg_minmax_filtered +=
@@ -1389,13 +1431,25 @@ impl ParquetReaderBuilder {
         if let Some(index_result_cache) = index_result_cache
             && let Some(predicate_key) = cached_minmax_key
         {
-            index_result_cache.put(predicate_key, file_id, Arc::new(output.clone()));
+            index_result_cache
+                .put(predicate_key, file_id, Arc::new(output.clone()))
+                .await;
         }
 
         output
     }
 
-    fn apply_index_result_and_update_cache(
+    async fn get_cached_index_result(
+        &self,
+        predicate_key: &PredicateKey,
+    ) -> Option<Arc<RowGroupSelection>> {
+        self.cache_strategy
+            .index_result_cache()?
+            .get(predicate_key, self.file_handle.file_id().file_id())
+            .await
+    }
+
+    async fn apply_index_result_and_update_cache(
         &self,
         predicate_key: &PredicateKey,
         file_id: FileId,
@@ -1407,7 +1461,9 @@ impl ParquetReaderBuilder {
         apply_selection_and_update_metrics(output, &result, metrics, index_type);
 
         if let Some(index_result_cache) = &self.cache_strategy.index_result_cache() {
-            index_result_cache.put(predicate_key.clone(), file_id, Arc::new(result));
+            index_result_cache
+                .put(predicate_key.clone(), file_id, Arc::new(result))
+                .await;
         }
     }
 }
@@ -1506,8 +1562,8 @@ pub(crate) struct ReaderFilterMetrics {
     pub(crate) pruner_cache_miss: usize,
     /// Duration spent waiting for pruner to build file ranges.
     pub(crate) pruner_prune_cost: Duration,
-    /// Number of files filtered by manifest time-range pruning.
-    pub(crate) files_time_range_pruned: usize,
+    /// Number of files pruned by their manifest time range or primary key range.
+    pub(crate) files_manifest_pruned: usize,
 }
 
 impl ReaderFilterMetrics {
@@ -1537,7 +1593,7 @@ impl ReaderFilterMetrics {
         self.pruner_cache_hit += other.pruner_cache_hit;
         self.pruner_cache_miss += other.pruner_cache_miss;
         self.pruner_prune_cost += other.pruner_prune_cost;
-        self.files_time_range_pruned += other.files_time_range_pruned;
+        self.files_manifest_pruned += other.files_manifest_pruned;
 
         // Merge optional applier metrics
         if let Some(other_metrics) = &other.inverted_index_apply_metrics {
@@ -1555,41 +1611,6 @@ impl ReaderFilterMetrics {
                 .get_or_insert_with(Default::default)
                 .merge_from(other_metrics);
         }
-    }
-
-    /// Reports metrics.
-    pub(crate) fn observe(&self) {
-        READ_ROW_GROUPS_TOTAL
-            .with_label_values(&["before_filtering"])
-            .inc_by(self.rg_total as u64);
-        READ_ROW_GROUPS_TOTAL
-            .with_label_values(&["fulltext_index_filtered"])
-            .inc_by(self.rg_fulltext_filtered as u64);
-        READ_ROW_GROUPS_TOTAL
-            .with_label_values(&["inverted_index_filtered"])
-            .inc_by(self.rg_inverted_filtered as u64);
-        READ_ROW_GROUPS_TOTAL
-            .with_label_values(&["minmax_index_filtered"])
-            .inc_by(self.rg_minmax_filtered as u64);
-        READ_ROW_GROUPS_TOTAL
-            .with_label_values(&["bloom_filter_index_filtered"])
-            .inc_by(self.rg_bloom_filtered as u64);
-
-        PRECISE_FILTER_ROWS_TOTAL
-            .with_label_values(&["parquet"])
-            .inc_by(self.rows_precise_filtered as u64);
-        READ_ROWS_IN_ROW_GROUP_TOTAL
-            .with_label_values(&["before_filtering"])
-            .inc_by(self.rows_total as u64);
-        READ_ROWS_IN_ROW_GROUP_TOTAL
-            .with_label_values(&["fulltext_index_filtered"])
-            .inc_by(self.rows_fulltext_filtered as u64);
-        READ_ROWS_IN_ROW_GROUP_TOTAL
-            .with_label_values(&["inverted_index_filtered"])
-            .inc_by(self.rows_inverted_filtered as u64);
-        READ_ROWS_IN_ROW_GROUP_TOTAL
-            .with_label_values(&["bloom_filter_index_filtered"])
-            .inc_by(self.rows_bloom_filtered as u64);
     }
 
     fn update_index_metrics(&mut self, index_type: &str, row_group_count: usize, row_count: usize) {
@@ -1616,13 +1637,13 @@ impl ReaderFilterMetrics {
 pub struct MetadataCacheMetrics {
     /// Number of memory cache hits for parquet metadata.
     pub mem_cache_hit: usize,
-    /// Number of file cache hits for parquet metadata.
+    /// Successful file-cache resolutions, including results shared with concurrent callers.
     pub file_cache_hit: usize,
     /// Number of cache misses for parquet metadata.
     pub cache_miss: usize,
     /// Duration to load parquet metadata.
     pub metadata_load_cost: Duration,
-    /// Number of read operations performed.
+    /// Physical reads executed by this caller; shared waiters do not repeat them.
     pub num_reads: usize,
     /// Total bytes read from storage.
     pub bytes_read: u64,
@@ -1768,6 +1789,8 @@ pub(crate) struct RowGroupReaderBuilder {
     prefilter_builder: Option<PrefilterContextBuilder>,
     /// Hint for rows in a decoded batch.
     batch_size: usize,
+    /// Optional shared quota for projected row-group decoding.
+    memory_tracker: Option<QueryMemoryTracker>,
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1869,53 +1892,6 @@ impl RowGroupReaderBuilder {
         self.make_projected_stream(stream)
     }
 
-    /// Builds the normal projection without running the generic predicate prefilter.
-    ///
-    /// The series reader uses this after computing its own primary-key-only row
-    /// selection.
-    pub(crate) async fn build_without_prefilter(
-        &self,
-        build_ctx: RowGroupBuildContext<'_>,
-    ) -> Result<ProjectedRecordBatchStream> {
-        let stream = self
-            .build_with_projection(
-                build_ctx.row_group_idx,
-                build_ctx.row_selection,
-                self.projection.mask.clone(),
-                build_ctx.fetch_metrics,
-            )
-            .await?;
-        self.make_projected_stream(stream)
-    }
-
-    /// Builds a stream that reads only the encoded primary-key column.
-    ///
-    /// It preserves the normal reader's binary-or-dictionary decision. This path deliberately
-    /// skips the normal prefilter pass: the caller reads `__primary_key` once and applies all
-    /// encoded-primary-key filters to the returned batches.
-    pub(crate) async fn build_primary_key(
-        &self,
-        build_ctx: RowGroupBuildContext<'_>,
-    ) -> Result<ProjectedRecordBatchStream> {
-        let parquet_schema = self.parquet_meta.file_metadata().schema_descr();
-        let primary_key_index = parquet_schema
-            .columns()
-            .iter()
-            .position(|column| column.name() == PRIMARY_KEY_COLUMN_NAME)
-            .context(UnexpectedSnafu {
-                reason: "SST does not contain __primary_key",
-            })?;
-        let projection = ProjectionMask::leaves(parquet_schema, [primary_key_index]);
-
-        self.build_with_projection(
-            build_ctx.row_group_idx,
-            build_ctx.row_selection,
-            projection,
-            build_ctx.fetch_metrics,
-        )
-        .await
-    }
-
     fn make_projected_stream(
         &self,
         stream: ProjectedRecordBatchStream,
@@ -1954,9 +1930,10 @@ impl RowGroupReaderBuilder {
             self.file_path.clone(),
             self.object_store.clone(),
             self.cache_strategy.clone(),
-            row_group_idx,
             fetch_metrics.cloned(),
-        );
+        )
+        .with_file_size(self.file_handle.meta_ref().file_size)
+        .with_memory_tracker(self.memory_tracker.clone());
 
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
@@ -2039,12 +2016,19 @@ impl SimpleFilterContext {
                             // widened time index unit) can make columns with
                             // the same id have different types across SSTs;
                             // evaluating the original filter may raise an
-                            // invalid cross-type comparison. Timestamp
-                            // predicates are not re-applied above this scan,
-                            // so cast them into the file's unit instead of
-                            // dropping them; other mismatches keep the
-                            // conservative skip (the query layer re-applies
-                            // those predicates).
+                            // invalid cross-type comparison.
+                            //
+                            // Only the time index (SemanticType::Timestamp) is
+                            // safe to evaluate against the file's raw unit: it
+                            // is pushed down as Exact and is restricted to
+                            // widening. Field predicates are Inexact and are
+                            // re-applied after FlatCompatBatch::compat, which
+                            // converts invalid/overflowing values to NULL;
+                            // evaluating them against raw SST values here
+                            // would drop rows the upper filter cannot recover.
+                            if column.semantic_type != SemanticType::Timestamp {
+                                return None;
+                            }
                             match filter.cast_timestamp_unit(&sst_column.column_schema.data_type) {
                                 Some(TimestampUnitCast::Filter(filter)) => {
                                     MaybeFilter::Filter(filter)
@@ -2107,7 +2091,12 @@ impl SimpleFilterContext {
 #[derive(Clone)]
 pub(crate) struct PhysicalFilterContext {
     /// Filter to evaluate.
-    filter: Arc<dyn PhysicalExpr>,
+    ///
+    /// `None` for a producer-owned dynamic filter, whose expression changes while the
+    /// scan runs and is therefore captured per prefilter pass.
+    filter: Option<Arc<dyn PhysicalExpr>>,
+    /// Producer-owned dynamic filter to snapshot for each prefilter pass.
+    dynamic: Option<Arc<DynamicFilterPhysicalExpr>>,
     /// Debug string of the original logical expression.
     expr_str: String,
     /// Id of the column to evaluate.
@@ -2118,8 +2107,22 @@ pub(crate) struct PhysicalFilterContext {
     semantic_type: SemanticType,
     /// Schema containing only the referenced column.
     schema: SchemaRef,
-    /// Whether the original logical expression is immutable across queries.
+    /// Whether the filter is immutable across queries.
     immutable: bool,
+}
+
+/// A stable snapshot of the expression a producer published for a dynamic filter.
+///
+/// The expression is rebound to the single-column prefilter schema and is only
+/// trustworthy while the producer stays at `generation`. See
+/// [`PhysicalFilterContext::capture_dynamic_snapshot`] for the producer contract this
+/// snapshot depends on.
+#[derive(Clone)]
+pub(crate) struct DynamicFilterSnapshot {
+    /// Captured expression, rebound to the prefilter schema.
+    pub(crate) expr: Arc<dyn PhysicalExpr>,
+    /// Producer generation the expression was captured at.
+    generation: u64,
 }
 
 impl PhysicalFilterContext {
@@ -2138,27 +2141,7 @@ impl PhysicalFilterContext {
         }
         let expr_str = format!("{expr:?}");
         let column_name = Self::single_column_name(expr)?;
-        let column_metadata = match expected_meta {
-            Some(meta) => {
-                let column = meta.column_by_name(&column_name)?;
-                let sst_column = sst_meta.column_by_id(column.column_id)?;
-                // Physical expr requires the column name to match the SST column name.
-                if sst_column.column_schema.name != column_name {
-                    return None;
-                }
-                // Schema evolution (an altered field column, or a widened time
-                // index unit) can make the column's file type differ from the
-                // expected type; evaluating the original expr against the
-                // file's column would raise a cross-type comparison error
-                // (e.g. Timestamp(ms) >= Timestamp(µs)). Drop the prefilter;
-                // the query layer re-applies the predicate above the scan.
-                if sst_column.column_schema.data_type != column.column_schema.data_type {
-                    return None;
-                }
-                column
-            }
-            None => sst_meta.column_by_name(&column_name)?,
-        };
+        let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 
         // The column must be present in the projected arrow schema for the
         // prefilter to be able to read it.
@@ -2173,7 +2156,8 @@ impl PhysicalFilterContext {
         let immutable = expr_is_immutable(expr);
 
         Some(Self {
-            filter: physical_expr,
+            filter: Some(physical_expr),
+            dynamic: None,
             expr_str,
             column_id: column_metadata.column_id,
             column_name,
@@ -2181,6 +2165,167 @@ impl PhysicalFilterContext {
             schema,
             immutable,
         })
+    }
+
+    /// Creates a context for a producer-owned dynamic filter.
+    ///
+    /// Unlike [`Self::new_opt`], the expression is built by the producer (for example a
+    /// single-key `HashJoin`) against its own input schema, so this constructor admits only
+    /// filters whose declared dependencies are the filter column itself, and rebinds that
+    /// column to the single-column prefilter schema. It does not restrict the shape of the
+    /// published expression: the whole expression is evaluated as-is.
+    ///
+    /// Returns `None` when the dependencies are not exactly the filter column, or when
+    /// the SST and the expected metadata disagree on the column's identity or type. The
+    /// prefilter then keeps every row.
+    pub(crate) fn new_dynamic(
+        sst_meta: &RegionMetadataRef,
+        expected_meta: Option<&RegionMetadata>,
+        read_format: &FlatReadFormat,
+        handle: &Arc<DynamicFilterPhysicalExpr>,
+    ) -> Option<Self> {
+        // The columns a dynamic filter may reference are fixed when it is created, so
+        // they decide admission before any expression is published.
+        let column_name = Self::single_dynamic_column(handle)?;
+        let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
+        let (_, field) = read_format.arrow_schema().column_with_name(&column_name)?;
+        // The prefilter batch must carry the type the producer built its expression
+        // against. A changed type (an altered column, or a tag column that the flat
+        // format dictionary-encodes) would fail the comparison or silently compare
+        // across types.
+        if *field.data_type() != column_metadata.column_schema.data_type.as_arrow_type() {
+            return None;
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+
+        Some(Self {
+            filter: None,
+            dynamic: Some(Arc::clone(handle)),
+            // A stable debug string: the published expression changes between generations.
+            expr_str: format!(
+                "dynamic filter {:?} on {}",
+                handle.expression_id(),
+                column_name
+            ),
+            column_id: column_metadata.column_id,
+            column_name,
+            semantic_type: column_metadata.semantic_type,
+            schema,
+            // The producer republishes the expression while the scan runs.
+            immutable: false,
+        })
+    }
+
+    /// Captures the current expression of a producer-owned dynamic filter.
+    ///
+    /// Returns `None` for a static filter, and whenever no trustworthy snapshot exists:
+    /// the producer updated the filter while the snapshot was taken (the generation read
+    /// before and after [`DynamicFilterPhysicalExpr::current`] differs), or the published
+    /// expression cannot be rebound to the single-column prefilter schema, which includes
+    /// every reference outside this filter's column. Callers must keep every row then.
+    ///
+    /// # Producer contract
+    ///
+    /// The snapshot is evaluated as-is for a whole row-group prefilter pass, so the
+    /// published expression has to be usable on its own:
+    ///
+    /// * **A publication is a stable snapshot.** It is a value the producer hands over,
+    ///   not a view of state the producer keeps mutating: one expression is captured per
+    ///   pass and evaluated against every batch of that pass.
+    /// * **A publication is a necessary condition for the same execution.** The prefilter
+    ///   only ever drops rows its snapshot rejects, so a publication that accepts every
+    ///   row the enclosing join or limit keeps can never change the query result, however
+    ///   loose it is. A publication must therefore never reject a row the execution's own
+    ///   semantics keeps.
+    /// * **Only this handle's generation is observed.** A
+    ///   [`DynamicFilterPhysicalExpr`] nested inside the published expression that
+    ///   republishes on its own is invisible to
+    ///   [`Self::dynamic_snapshot_is_current`]; such an expression is not promised to be
+    ///   snapshotted at all.
+    ///
+    /// The supported producers publish completed, self-contained state: a `HashJoin`
+    /// publishes its immutable, completed build-side map (the build side does not change
+    /// once the filter is published), and `TopK` publishes its monotone (only ever
+    /// tightening) threshold as a fresh comparison expression. Arbitrary independently
+    /// mutable nested expressions are not promised: the snapshot is then either rejected
+    /// here and the pass keeps every row, or the producer's own generation keeps it
+    /// honest. The live filter above the scan stays authoritative either way.
+    pub(crate) fn capture_dynamic_snapshot(&self) -> Option<DynamicFilterSnapshot> {
+        let handle = self.dynamic.as_ref()?;
+        let generation = handle.snapshot_generation();
+        let expr = handle.current().ok()?;
+        if handle.snapshot_generation() != generation {
+            return None;
+        }
+        let expr = reassign_expr_columns(expr, &self.schema).ok()?;
+
+        Some(DynamicFilterSnapshot { expr, generation })
+    }
+
+    /// Returns true when the producer has not published a newer expression since
+    /// `snapshot` was captured.
+    pub(crate) fn dynamic_snapshot_is_current(&self, snapshot: &DynamicFilterSnapshot) -> bool {
+        self.dynamic
+            .as_ref()
+            .is_some_and(|handle| handle.snapshot_generation() == snapshot.generation)
+    }
+
+    /// Returns true for a producer-owned dynamic filter.
+    pub(crate) fn is_dynamic(&self) -> bool {
+        self.dynamic.is_some()
+    }
+
+    /// Resolves the column a filter reads after checking that the SST and the expected
+    /// metadata agree on its identity (id and name) and type.
+    fn validated_column<'a>(
+        sst_meta: &'a RegionMetadataRef,
+        expected_meta: Option<&'a RegionMetadata>,
+        column_name: &str,
+    ) -> Option<&'a ColumnMetadata> {
+        match expected_meta {
+            Some(meta) => {
+                // Gets the column metadata from the expected metadata.
+                let column = meta.column_by_name(column_name)?;
+                // Checks if the column is present in the SST metadata. We still uses the
+                // column from the expected metadata.
+                let sst_column = sst_meta.column_by_id(column.column_id)?;
+                debug_assert_eq!(column.semantic_type, sst_column.semantic_type);
+                // Physical exprs reference the column by the expected name; a renamed
+                // column keeps its old name in the SST.
+                if sst_column.column_schema.name != column_name {
+                    return None;
+                }
+                // Schema evolution (an altered field column, or a widened time index
+                // unit) can make columns with the same id have different types across
+                // SSTs; evaluating the expression against the file's column would raise
+                // a cross-type comparison error. Drop the prefilter; the query layer
+                // re-applies the predicate above the scan.
+                if sst_column.column_schema.data_type != column.column_schema.data_type {
+                    return None;
+                }
+                Some(column)
+            }
+            None => sst_meta.column_by_name(column_name),
+        }
+    }
+
+    /// Returns the single column all declared dependencies of a dynamic filter read.
+    ///
+    /// A multi-key producer publishes one filter over several key columns; such a filter
+    /// cannot be evaluated on a single-column prefilter batch, so it is rejected.
+    fn single_dynamic_column(handle: &DynamicFilterPhysicalExpr) -> Option<String> {
+        let mut column_name = None;
+        for child in handle.children() {
+            for column in collect_columns(child) {
+                match &column_name {
+                    Some(name) if *name != column.name() => return None,
+                    Some(_) => {}
+                    None => column_name = Some(column.name().to_string()),
+                }
+            }
+        }
+
+        column_name
     }
 
     /// Returns true if the expression is a variant we want to evaluate as a
@@ -2214,8 +2359,12 @@ impl PhysicalFilterContext {
     }
 
     /// Returns the filter to evaluate.
-    pub(crate) fn filter(&self) -> &Arc<dyn PhysicalExpr> {
-        &self.filter
+    ///
+    /// `None` for a producer-owned dynamic filter: its expression changes while the scan
+    /// runs, so callers capture a snapshot with [`Self::capture_dynamic_snapshot`]
+    /// instead of evaluating this field.
+    pub(crate) fn filter(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        self.filter.as_ref()
     }
 
     /// Returns the original logical expression string.
@@ -2430,14 +2579,21 @@ mod tests {
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
-    use common_function::scalars::udf::create_udf;
     use common_recordbatch::ext::RecordBatchExt;
+    use common_recordbatch::filter::batch_filter;
     use datafusion::arrow::datatypes::DataType;
+    use datafusion::physical_plan::expressions::{
+        BinaryExpr, CaseExpr, Column, lit as physical_lit,
+    };
+    use datafusion::physical_plan::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+    use datafusion::physical_plan::joins::{HashExpr, HashTableLookupExpr, Map, SeededRandomState};
+    use datafusion::physical_plan::repartition::REPARTITION_RANDOM_STATE;
     use datafusion_common::ScalarValue;
+    use datafusion_common::hash_utils::create_hashes;
     use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{
-        ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-        col, lit,
+        ColumnarValue, Expr, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility, col, lit,
     };
     use datatypes::arrow::array::{
         ArrayRef, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
@@ -2448,10 +2604,12 @@ mod tests {
     use datatypes::extension::json::Json2ExtensionType;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
+    use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::RowSelector;
     use parquet::file::properties::WriterProperties;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::region_request::PathType;
@@ -2460,14 +2618,417 @@ mod tests {
 
     use super::*;
     use crate::cache::CacheManager;
+    use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
     use crate::sst::parquet::metadata::MetadataLoader;
-    use crate::sst::parquet::prefilter::{build_reader_filter_plan, execute_prefilter};
+    use crate::sst::parquet::prefilter::{
+        build_reader_filter_plan, evaluate_physical_mask, execute_prefilter,
+    };
     use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
-    use crate::test_util::sst_util::{sst_file_handle, sst_region_metadata};
+    use crate::test_util::sst_util::{
+        new_record_batch_with_custom_sequence, sst_file_handle, sst_region_metadata,
+    };
+
+    #[tokio::test]
+    async fn test_shared_file_metadata_resolution_counts_without_duplicate_io() {
+        use crate::cache::file_cache::{FileType, IndexKey, IndexValue};
+        use crate::cache::write_cache::WriteCache;
+        use crate::test_util::TestEnv;
+        use common_base::readable_size::ReadableSize;
+
+        let env = TestEnv::new().await;
+        let metadata = Arc::new(sst_region_metadata());
+        let bytes = parquet_file_data_with_region_metadata(&metadata);
+        let handle = sst_file_handle(0, 3);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new({
+                let reads = reads.clone();
+                let gate = gate.clone();
+                move |_, _, inner| {
+                    Box::new(GatedStorageReader {
+                        inner,
+                        reads: reads.clone(),
+                        gate: gate.clone(),
+                    })
+                }
+            }))
+            .build()
+            .unwrap();
+        let local = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let write_cache = Arc::new(
+            WriteCache::new(
+                local.clone(),
+                ReadableSize::mb(10),
+                None,
+                None,
+                false,
+                env.get_puffin_manager(),
+                env.get_intermediate_manager(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let file_cache = write_cache.file_cache();
+        let key = IndexKey::new(
+            handle.region_id(),
+            handle.file_id().file_id(),
+            FileType::Parquet,
+        );
+        local
+            .write(&file_cache.cache_file_path(key), bytes.clone())
+            .await
+            .unwrap();
+        file_cache
+            .put(
+                key,
+                IndexValue {
+                    file_size: bytes.len() as _,
+                },
+            )
+            .await;
+        let cache = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .write_cache(Some(write_cache))
+                .build(),
+        );
+        // The remote store is empty: success must come from the local file cache.
+        let builder = ParquetReaderBuilder::new(
+            "file_resolution".to_string(),
+            PathType::Bare,
+            handle.clone(),
+            ObjectStore::new(Memory::default()).unwrap(),
+        )
+        .cache(CacheStrategy::EnableAll(cache));
+        let path = handle.file_path("file_resolution", PathType::Bare);
+        let mut requests = (0..8)
+            .map(|_| {
+                Box::pin(async {
+                    let mut metrics = MetadataCacheMetrics::default();
+                    let result = builder
+                        .read_parquet_metadata(
+                            &path,
+                            bytes.len() as u64,
+                            &mut metrics,
+                            PageIndexPolicy::Skip,
+                        )
+                        .await;
+                    (result, metrics)
+                })
+            })
+            .collect::<Vec<_>>();
+        for request in &mut requests {
+            assert!(futures::poll!(request).is_pending());
+        }
+        assert_eq!(1, reads.load(Ordering::Relaxed));
+        gate.add_permits(32);
+        let results =
+            tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(requests))
+                .await
+                .unwrap();
+        assert_eq!(1, reads.load(Ordering::Relaxed));
+        assert_eq!(
+            1,
+            results
+                .iter()
+                .map(|(_, metrics)| metrics.num_reads)
+                .sum::<usize>()
+        );
+        for (result, metrics) in results {
+            assert!(!result.unwrap().1);
+            assert_eq!(0, metrics.mem_cache_hit);
+            assert_eq!(1, metrics.file_cache_hit);
+            assert_eq!(0, metrics.cache_miss);
+        }
+        let mut warm = MetadataCacheMetrics::default();
+        builder
+            .read_parquet_metadata(&path, bytes.len() as u64, &mut warm, PageIndexPolicy::Skip)
+            .await
+            .unwrap();
+        assert_eq!(1, warm.mem_cache_hit);
+        assert_eq!(
+            0, warm.file_cache_hit,
+            "hot hits must not replay the original file source"
+        );
+        assert_eq!(0, warm.num_reads);
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::print_stdout,
+        reason = "records the controlled storage-read comparison"
+    )]
+    async fn test_metadata_load_coalescing_storage_reads() {
+        const CONCURRENCY: usize = 8;
+        let metadata = Arc::new(sst_region_metadata());
+        let bytes = parquet_file_data_with_region_metadata(&metadata);
+        let file_handle = sst_file_handle(0, 3);
+        let file_path = file_handle.file_path("metadata_coalescing", PathType::Bare);
+        // Same bytes, file, cache budget and concurrency; only bypass the coordinator
+        // in the control arm. Repeat with fresh caches to verify cold behavior.
+        for _ in 0..3 {
+            for coalesce in [false, true] {
+                let reads = Arc::new(AtomicUsize::new(0));
+                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                let layer = MockLayerBuilder::default()
+                    .reader_factory(Arc::new({
+                        let reads = reads.clone();
+                        let gate = gate.clone();
+                        move |_, _, inner| {
+                            Box::new(GatedStorageReader {
+                                inner,
+                                reads: reads.clone(),
+                                gate: gate.clone(),
+                            })
+                        }
+                    }))
+                    .build()
+                    .unwrap();
+                let store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+                store.write(&file_path, bytes.clone()).await.unwrap();
+                let cache = Arc::new(
+                    CacheManager::builder()
+                        .sst_meta_cache_size(1024 * 1024)
+                        .build(),
+                );
+                let builder = ParquetReaderBuilder::new(
+                    "metadata_coalescing".to_string(),
+                    PathType::Bare,
+                    file_handle.clone(),
+                    store,
+                )
+                .cache(CacheStrategy::EnableAll(cache.clone()));
+                let mut requests = (0..CONCURRENCY)
+                    .map(|_| {
+                        Box::pin(async {
+                            let mut metrics = MetadataCacheMetrics::default();
+                            let result = if coalesce {
+                                builder
+                                    .read_parquet_metadata(
+                                        &file_path,
+                                        bytes.len() as u64,
+                                        &mut metrics,
+                                        PageIndexPolicy::Skip,
+                                    )
+                                    .await
+                            } else {
+                                let observation = builder
+                                    .cache_strategy
+                                    .observe_sst_meta(
+                                        file_handle.file_id(),
+                                        PageIndexPolicy::Skip,
+                                        &mut metrics,
+                                    )
+                                    .await;
+                                builder
+                                    .read_parquet_metadata_inner(
+                                        &file_path,
+                                        bytes.len() as u64,
+                                        &mut metrics,
+                                        PageIndexPolicy::Skip,
+                                        observation,
+                                    )
+                                    .await
+                            };
+                            (result.unwrap(), metrics)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                for request in &mut requests {
+                    assert!(futures::poll!(request).is_pending());
+                }
+                let expected_reads = if coalesce { 1 } else { CONCURRENCY };
+                assert_eq!(expected_reads, reads.load(Ordering::Relaxed));
+                gate.add_permits(CONCURRENCY * 4);
+                let results = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    futures::future::join_all(requests),
+                )
+                .await
+                .unwrap();
+                assert_eq!(expected_reads, reads.load(Ordering::Relaxed));
+                assert_eq!(
+                    expected_reads,
+                    results.iter().map(|(_, m)| m.num_reads).sum::<usize>()
+                );
+                for ((value, miss), request_metrics) in &results {
+                    assert_eq!(1, request_metrics.cache_miss);
+                    assert_eq!(0, request_metrics.mem_cache_hit);
+                    assert_eq!(0, request_metrics.file_cache_hit);
+                    assert!(
+                        *miss,
+                        "each request must preserve background-download eligibility"
+                    );
+                    assert_eq!(3, value.parquet_metadata().file_metadata().num_rows());
+                    if coalesce {
+                        assert!(Arc::ptr_eq(value, &results[0].0.0));
+                    }
+                }
+                let mut warm_metrics = MetadataCacheMetrics::default();
+                let (_, miss) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    builder.read_parquet_metadata(
+                        &file_path,
+                        bytes.len() as u64,
+                        &mut warm_metrics,
+                        PageIndexPolicy::Skip,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(!miss);
+                assert_eq!(1, warm_metrics.mem_cache_hit);
+                assert_eq!(0, warm_metrics.cache_miss);
+                assert_eq!(0, warm_metrics.num_reads);
+                assert_eq!(expected_reads, reads.load(Ordering::Relaxed));
+                println!(
+                    "coalesce={coalesce} concurrency={CONCURRENCY} cold_storage_reads={expected_reads} warm_storage_reads=0"
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(None)]
+    #[case(Some(false))]
+    #[case(Some(true))]
+    #[tokio::test]
+    async fn test_sparse_compaction_partition_mismatch_keeps_encoded_layout(
+        #[case] prefilter: Option<bool>,
+    ) {
+        let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
+                crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                source.to_json().unwrap(),
+            )]))
+            .build();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let (fixture, metadata) = prefilter_test_builder_with(
+            store.clone(),
+            3,
+            2,
+            PageIndexPolicy::Skip,
+            Some(props),
+            Predicate::new(vec![col("tag_0").eq(lit("a"))]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        for partition in [None, Some("a"), Some("b"), Some("missing")] {
+            let mut expected = metadata.as_ref().clone();
+            expected.set_partition_expr(partition.map(|value| {
+                partition::expr::col("tag_0")
+                    .eq(datatypes::value::Value::String(value.into()))
+                    .as_json_str()
+                    .unwrap()
+            }));
+            for compaction in [false, true] {
+                let builder = ParquetReaderBuilder::new(
+                    "prefilter_test".into(),
+                    PathType::Bare,
+                    fixture.file_handle.clone(),
+                    store.clone(),
+                )
+                .expected_metadata(Some(Arc::new(expected.clone())))
+                .compaction(compaction);
+                let builder = if let Some(enabled) = prefilter {
+                    builder
+                        .predicate(Some(Predicate::new(vec![
+                            col("tag_1").eq(lit("x")),
+                            col("field_0").gt(lit(1_u64)),
+                        ])))
+                        .enable_predicate_prefilter(enabled)
+                } else {
+                    builder
+                };
+                let mut reader = builder.build().await.unwrap().unwrap();
+                assert_eq!(
+                    reader.context.reader_builder().prefilter_builder.is_some(),
+                    prefilter == Some(true),
+                );
+                let mut count = 0;
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    assert_eq!(
+                        batch.num_columns(),
+                        if compaction {
+                            5
+                        } else {
+                            metadata.column_metadatas.len() + 3
+                        }
+                    );
+                    if compaction {
+                        assert!(
+                            reader
+                                .context
+                                .read_format()
+                                .projected_index_by_id(0)
+                                .is_none()
+                        );
+                        assert!(
+                            reader
+                                .context
+                                .read_format()
+                                .projected_index_by_id(1)
+                                .is_none()
+                        );
+                    }
+                    count += batch.num_rows();
+                }
+                assert_eq!(
+                    count,
+                    match partition {
+                        None =>
+                            if prefilter.is_some() {
+                                4
+                            } else {
+                                6
+                            },
+                        Some("a") =>
+                            if prefilter.is_some() {
+                                3
+                            } else {
+                                5
+                            },
+                        Some("b") => 1,
+                        _ => 0,
+                    }
+                );
+            }
+        }
+    }
 
     async fn prefilter_test_builder(
         object_store: ObjectStore,
+        predicate: Predicate,
+        cache_strategy: CacheStrategy,
+    ) -> (RowGroupReaderBuilder, Arc<RegionMetadata>) {
+        prefilter_test_builder_with(
+            object_store,
+            3,
+            2,
+            PageIndexPolicy::Skip,
+            None,
+            predicate,
+            cache_strategy,
+        )
+        .await
+    }
+
+    /// Builds a reader over one SST with `num_row_groups` row groups of
+    /// `rows_per_group` rows. `writer_props` lets a test write several pages per row
+    /// group.
+    async fn prefilter_test_builder_with(
+        object_store: ObjectStore,
+        rows_per_group: i64,
+        num_row_groups: i64,
+        page_index_policy: PageIndexPolicy,
+        writer_props: Option<WriterProperties>,
         predicate: Predicate,
         cache_strategy: CacheStrategy,
     ) -> (RowGroupReaderBuilder, Arc<RegionMetadata>) {
@@ -2511,27 +3072,26 @@ mod tests {
             )
             .unwrap()
         };
-        let first_batch = batch(0, 3);
-        let second_batch = batch(3, 6);
+        let first_batch = batch(0, rows_per_group);
         let mut bytes = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut bytes, first_batch.schema(), None).unwrap();
-        writer.write(&first_batch).unwrap();
-        writer.flush().unwrap();
-        writer.write(&second_batch).unwrap();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, first_batch.schema(), writer_props).unwrap();
+        for row_group in 0..num_row_groups {
+            let start = row_group * rows_per_group;
+            writer.write(&batch(start, start + rows_per_group)).unwrap();
+            writer.flush().unwrap();
+        }
         writer.close().unwrap();
 
-        let file_handle = sst_file_handle(0, 6);
+        let file_handle = sst_file_handle(0, num_row_groups * rows_per_group);
         let file_path = file_handle.file_path("prefilter_test", PathType::Bare);
         let file_size = bytes.len() as u64;
         object_store.write(&file_path, bytes).await.unwrap();
 
         let mut cache_metrics = MetadataCacheMetrics::default();
-        let parquet_meta = Arc::new(
-            MetadataLoader::new(object_store.clone(), &file_path, file_size)
-                .load(&mut cache_metrics)
-                .await
-                .unwrap(),
-        );
+        let mut loader = MetadataLoader::new(object_store.clone(), &file_path, file_size);
+        loader.with_page_index_policy(page_index_policy);
+        let parquet_meta = Arc::new(loader.load(&mut cache_metrics).await.unwrap());
         let read_format = FlatReadFormat::new(
             metadata.clone(),
             ReadColumns::new(
@@ -2575,6 +3135,7 @@ mod tests {
             ArrowReaderMetadata::try_new(parquet_meta.clone(), ArrowReaderOptions::new()).unwrap();
         (
             RowGroupReaderBuilder {
+                memory_tracker: None,
                 file_handle: file_handle.clone(),
                 file_path,
                 parquet_meta,
@@ -2593,6 +3154,9 @@ mod tests {
         )
     }
 
+    /// A row group whose filters are already proven by its statistics keeps the incoming
+    /// selection, and the prefilter pass requests no pages or ranges for it: every fetch
+    /// counter stays at zero.
     #[tokio::test(flavor = "current_thread")]
     async fn test_execute_prefilter_proven_filters_preserve_selection_without_fetching() {
         let object_store = ObjectStore::new(Memory::default()).unwrap();
@@ -2632,6 +3196,8 @@ mod tests {
             assert_eq!(result.refined_selection, expected);
             assert_eq!(result.filtered_rows, 0);
             let metrics = fetch_metrics.data.lock().unwrap();
+            // `pages_to_fetch_*` count the page ranges requested per source, so these
+            // are store, mem-cache and write-cache range counts rather than pages.
             assert_eq!(metrics.pages_to_fetch_store, 0);
             assert_eq!(metrics.pages_to_fetch_mem, 0);
             assert_eq!(metrics.pages_to_fetch_write_cache, 0);
@@ -2680,6 +3246,8 @@ mod tests {
                 RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2),])
             );
             if pass == 1 {
+                // The cached pass adds no store range count: the second pass reuses the
+                // cached masks instead of reading the row group again.
                 assert_eq!(fetch_metrics.data.lock().unwrap().pages_to_fetch_store, 0);
             }
         }
@@ -2714,10 +3282,499 @@ mod tests {
         );
     }
 
+    /// Builds a dynamic filter over `field_0` that a `HashJoin` starts as `true` and
+    /// republishes with the membership of its build side.
+    fn new_test_dynamic_filter() -> Arc<DynamicFilterPhysicalExpr> {
+        let key = Arc::new(Column::new("field_0", 0)) as Arc<dyn PhysicalExpr>;
+        Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key],
+            physical_lit(true),
+        ))
+    }
+
+    fn publish_membership(
+        handle: &Arc<DynamicFilterPhysicalExpr>,
+        producer_schema: &SchemaRef,
+        members: Vec<u64>,
+    ) {
+        let expr = col("field_0").in_list(members.into_iter().map(lit).collect(), false);
+        let published = Predicate::to_physical_expr(&expr, producer_schema).unwrap();
+        handle.update(published).unwrap();
+    }
+
+    async fn execute_test_prefilter(
+        reader_builder: &RowGroupReaderBuilder,
+        row_group_idx: usize,
+    ) -> crate::sst::parquet::prefilter::PrefilterResult {
+        execute_test_prefilter_with_metrics(reader_builder, row_group_idx)
+            .await
+            .0
+    }
+
+    /// Runs one prefilter pass over a whole row group and keeps the fetch metrics of that
+    /// pass, so a test can tell a pass that read the row group from one served by the
+    /// prefilter-result cache.
+    async fn execute_test_prefilter_with_metrics(
+        reader_builder: &RowGroupReaderBuilder,
+        row_group_idx: usize,
+    ) -> (
+        crate::sst::parquet::prefilter::PrefilterResult,
+        ParquetFetchMetrics,
+    ) {
+        let fetch_metrics = ParquetFetchMetrics::default();
+        let prefilter_builder = reader_builder.prefilter_builder.as_ref().unwrap();
+        let mut prefilter_ctx = prefilter_builder.build(row_group_idx);
+        let result = execute_prefilter(
+            &mut prefilter_ctx,
+            reader_builder,
+            &RowGroupBuildContext {
+                row_group_idx,
+                row_selection: None,
+                fetch_metrics: Some(&fetch_metrics),
+            },
+        )
+        .await
+        .unwrap();
+        (result, fetch_metrics)
+    }
+
+    /// A dynamic filter starts as `true` and is published after the plan and the reader
+    /// are constructed. Each row group snapshots the current generation when its prefilter
+    /// starts, so a later publication still prunes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_execute_prefilter_dynamic_filter_published_after_reader_construction() {
+        let producer_schema = dynamic_producer_schema();
+        let handle = new_test_dynamic_filter();
+        let (reader_builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            3,
+            3,
+            PageIndexPolicy::Skip,
+            None,
+            Predicate::with_dyn_filters(vec![], vec![handle.clone()]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+
+        // Nothing is published yet: the placeholder keeps every row.
+        let result = execute_test_prefilter(&reader_builder, 0).await;
+        assert_eq!(3, result.refined_selection.row_count());
+        assert_eq!(0, result.filtered_rows);
+
+        // The build side finishes and the producer publishes its membership.
+        publish_membership(&handle, &producer_schema, vec![1]);
+        let result = execute_test_prefilter(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1),
+            ]),
+            result.refined_selection
+        );
+        assert_eq!(2, result.filtered_rows);
+
+        // The mask is never cached across generations: the next publication is evaluated
+        // instead of replaying the previous result.
+        publish_membership(&handle, &producer_schema, vec![2]);
+        let result = execute_test_prefilter(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![RowSelector::skip(2), RowSelector::select(1)]),
+            result.refined_selection
+        );
+        assert_eq!(2, result.filtered_rows);
+    }
+
+    /// A producer may republish while a row group's prefilter runs. Nothing proves the
+    /// new expression keeps the rows the stale snapshot kept, so the mask is discarded and
+    /// the incoming selection is kept: the upper filter stays authoritative.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_execute_prefilter_discards_dynamic_mask_after_republish() {
+        let producer_schema = dynamic_producer_schema();
+        let handle = new_test_dynamic_filter();
+        publish_membership(&handle, &producer_schema, vec![1]);
+        let (reader_builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            3,
+            3,
+            PageIndexPolicy::Skip,
+            None,
+            Predicate::with_dyn_filters(vec![], vec![handle.clone()]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+
+        // The row group's prefilter starts and snapshots the current generation.
+        let prefilter_builder = reader_builder.prefilter_builder.as_ref().unwrap();
+        let mut prefilter_ctx = prefilter_builder.build(0);
+        // The producer publishes a new expression while the pass is in flight.
+        publish_membership(&handle, &producer_schema, vec![2]);
+        let incoming = RowSelection::from(vec![RowSelector::select(2), RowSelector::skip(1)]);
+        let result = execute_prefilter(
+            &mut prefilter_ctx,
+            &reader_builder,
+            &RowGroupBuildContext {
+                row_group_idx: 0,
+                row_selection: Some(incoming.clone()),
+                fetch_metrics: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(incoming, result.refined_selection);
+        assert_eq!(0, result.filtered_rows);
+    }
+
+    /// With the prefilter-result cache enabled, a static predicate keeps its cached mask
+    /// while a producer republishes a dynamic filter.
+    ///
+    /// The static `ts` predicate is cacheable, so the row selection it produces is written
+    /// to the cache and reused. The dynamic membership is not: each pass evaluates the
+    /// generation it snapshotted, a newer publication replaces the previous membership
+    /// instead of replaying a cached mask, and disabling the filter leaves no stale mask
+    /// behind. Only the static mask is reused, and the rows the pass keeps stay the rows
+    /// the static predicate and the current membership keep.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_prefilter_result_cache_keeps_static_mask_but_not_dynamic_mask() {
+        let producer_schema = dynamic_producer_schema();
+        let handle = new_test_dynamic_filter();
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .prefilter_result_cache_size(1024)
+                .build(),
+        ));
+        // `ts >= 1` keeps the last two of the three rows, and the row group's time index
+        // statistics cannot prove it, so it stays a cacheable prefilter entry. The dynamic
+        // filter reads another column, so the cached static mask is the only way a later
+        // pass can skip reading `ts`.
+        let static_predicate =
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(1), None)));
+        let predicate = Predicate::with_dyn_filters(vec![static_predicate], vec![handle.clone()]);
+        let (reader_builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            3,
+            1,
+            PageIndexPolicy::Skip,
+            None,
+            predicate.clone(),
+            cache,
+        )
+        .await;
+
+        // Pass 1: membership A keeps row 1. This pass writes the static mask to the cache.
+        publish_membership(&handle, &producer_schema, vec![1]);
+        let (result, metrics) = execute_test_prefilter_with_metrics(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![
+                RowSelector::skip(1),
+                RowSelector::select(1),
+                RowSelector::skip(1),
+            ]),
+            result.refined_selection,
+            "the pass keeps the row membership A keeps"
+        );
+        assert_eq!(2, result.filtered_rows);
+        assert!(
+            metrics.data.lock().unwrap().pages_to_fetch_store > 0,
+            "the first pass has to read the row group"
+        );
+
+        // Pass 2: publishing membership B keeps row 2. A pass that replayed a cached mask
+        // would still keep row 1.
+        publish_membership(&handle, &producer_schema, vec![2]);
+        let (result, _) = execute_test_prefilter_with_metrics(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![RowSelector::skip(2), RowSelector::select(1)]),
+            result.refined_selection,
+            "the new membership must apply instead of the cached static-only selection"
+        );
+        assert_eq!(2, result.filtered_rows);
+
+        // Pass 3: a wider membership keeps every row, so only the cached static mask
+        // prunes. A stale mask of A or B would still drop row 1 or row 2.
+        publish_membership(&handle, &producer_schema, vec![0, 1, 2]);
+        let (result, metrics) = execute_test_prefilter_with_metrics(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(2)]),
+            result.refined_selection,
+            "no mask of a superseded membership may survive"
+        );
+        assert_eq!(1, result.filtered_rows);
+        assert!(
+            metrics.data.lock().unwrap().pages_to_fetch_store > 0,
+            "the dynamic filter still reads its column"
+        );
+
+        // Pass 4: the producer republishes its `true` placeholder, which disables the
+        // dynamic filter for this row group. The pass then prunes nothing dynamically and
+        // reads no page at all: the static mask comes from the cache.
+        handle.update(physical_lit(true)).unwrap();
+        let (result, metrics) = execute_test_prefilter_with_metrics(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(2)]),
+            result.refined_selection,
+            "a disabled dynamic filter keeps the rows the static predicate keeps"
+        );
+        assert_eq!(1, result.filtered_rows);
+        assert_eq!(
+            0,
+            metrics.data.lock().unwrap().pages_to_fetch_store,
+            "the static mask must come from the cache"
+        );
+
+        // The rows those selections promise are the rows the projected reader returns.
+        let (batches, _) =
+            read_test_row_group(&reader_builder, 0, Some(result.refined_selection)).await;
+        assert_eq!(vec![1, 2], test_field_values(&batches));
+
+        // Control: the same predicate (the shared handle still holds the `true` placeholder)
+        // without a cache reads the row group and keeps the same rows, so the pass above
+        // was a cache hit rather than a skipped read.
+        let (control, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            3,
+            1,
+            PageIndexPolicy::Skip,
+            None,
+            predicate,
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let (result, metrics) = execute_test_prefilter_with_metrics(&control, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(2)]),
+            result.refined_selection
+        );
+        assert!(
+            metrics.data.lock().unwrap().pages_to_fetch_store > 0,
+            "the uncached control reads the row group"
+        );
+    }
+
+    /// The prefilter of the expression a real `HashJoin` publishes keeps exactly the rows
+    /// the live `batch_filter` above the same scan keeps.
+    ///
+    /// The published shape is what a partitioned join builds for a large build side: a
+    /// hash-table lookup over the probe key per build partition, routed by
+    /// `hash_repartition(key) % 2` inside a `CASE` — not a logical `IN` list. The
+    /// prefilter evaluates it on the reduced projection; the filter above the scan
+    /// evaluates the same expression on the projected read. Both must select the same
+    /// rows of the same row group.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_execute_prefilter_hash_lookup_matches_upper_filter() {
+        // The build side holds 1, 3 and 5; rows 0, 2 and 4 are not members.
+        let build_keys = [1_u64, 3, 5];
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>],
+            physical_lit(true),
+        ));
+        handle
+            .update(partitioned_hash_join_lookup(
+                &dynamic_producer_schema(),
+                &build_keys,
+            ))
+            .unwrap();
+        let published = handle.current().unwrap();
+        assert!(
+            published.is::<CaseExpr>(),
+            "a partitioned join routes its lookups: {published}"
+        );
+        assert!(
+            published.to_string().contains("hash_lookup")
+                && published.to_string().contains("hash_repartition"),
+            "the published shape must be the hash lookup a producer builds: {published}"
+        );
+
+        let (reader_builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            6,
+            1,
+            PageIndexPolicy::Skip,
+            None,
+            Predicate::with_dyn_filters(vec![], vec![handle.clone()]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+
+        let result = execute_test_prefilter(&reader_builder, 0).await;
+        assert_eq!(
+            3, result.filtered_rows,
+            "the lookup must prune the rows outside the build side"
+        );
+
+        let (all_batches, _) = read_test_row_group(&reader_builder, 0, None).await;
+        let (selected_batches, _) =
+            read_test_row_group(&reader_builder, 0, Some(result.refined_selection)).await;
+
+        // The upper filter evaluates the same published expression, but on the wide
+        // projected batch it guards instead of the single prefilter column.
+        let schema = all_batches[0].schema();
+        let upper_expr = reassign_expr_columns(Arc::clone(&published), schema.as_ref()).unwrap();
+        let upper_batches = all_batches
+            .iter()
+            .map(|batch| batch_filter(batch, &upper_expr).unwrap())
+            .collect::<Vec<_>>();
+        let upper_values = test_field_values(&upper_batches);
+        assert_eq!(
+            build_keys.to_vec(),
+            upper_values,
+            "the upper filter keeps exactly the build-side members"
+        );
+        assert_eq!(
+            upper_values,
+            test_field_values(&selected_batches),
+            "the prefilter must keep exactly the rows the upper filter keeps"
+        );
+    }
+
+    /// A multi-page row group returns the same rows for the rows a dynamic prefilter
+    /// selects, and the projected reader fetches fewer bytes for them.
+    ///
+    /// The metrics below belong to the projected read only: `page_size_to_fetch_store` is
+    /// the number of bytes of the projected columns that read covers, and
+    /// `pages_to_fetch_store` the number of store ranges it requests. The saving is a
+    /// projection-byte saving, not a net scan saving: this row group's filter column was
+    /// already read by the prefilter pass, and store range count is not part of the claim —
+    /// a partial selection can split a column into more ranges than a full read. The row
+    /// counts asserted here are the rows the projected reader returns, not the rows of the
+    /// filter column the prefilter decoded.
+    ///
+    /// The row group is large enough that the pages a partial selection skips span more
+    /// than the store's fetch merge gap; below that the fetched byte ranges merge back
+    /// into the whole row group whatever the selection is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_execute_prefilter_dynamic_selection_saves_projected_store_bytes() {
+        const ROWS: i64 = 100_000;
+        const PAGE_ROWS: usize = 20_000;
+
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(PAGE_ROWS)
+            .set_write_batch_size(8192)
+            .build();
+        let producer_schema = dynamic_producer_schema();
+        let handle = new_test_dynamic_filter();
+        // Only the first row of the row group survives the producer's membership.
+        publish_membership(&handle, &producer_schema, vec![0]);
+        let (reader_builder, _) = prefilter_test_builder_with(
+            ObjectStore::new(Memory::default()).unwrap(),
+            ROWS,
+            1,
+            // Translating a row selection into byte ranges needs the offset index.
+            PageIndexPolicy::Optional,
+            Some(props),
+            Predicate::with_dyn_filters(vec![], vec![handle.clone()]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        assert_eq!(
+            ROWS as usize,
+            reader_builder.parquet_meta.row_group(0).num_rows() as usize
+        );
+        assert!(
+            reader_builder.parquet_meta.offset_index().is_some(),
+            "the row selection can only skip pages with the offset index"
+        );
+        assert!(
+            reader_builder
+                .parquet_meta
+                .row_group(0)
+                .columns()
+                .iter()
+                .any(|column| column.num_values() as usize > PAGE_ROWS),
+            "the row group must span several pages"
+        );
+
+        let result = execute_test_prefilter(&reader_builder, 0).await;
+        assert_eq!(
+            RowSelection::from(vec![
+                RowSelector::select(1),
+                RowSelector::skip(ROWS as usize - 1),
+            ]),
+            result.refined_selection
+        );
+
+        let (all_batches, all_metrics) = read_test_row_group(&reader_builder, 0, None).await;
+        let (selected_batches, selected_metrics) =
+            read_test_row_group(&reader_builder, 0, Some(result.refined_selection)).await;
+
+        // The selected read returns exactly the rows of the full read that the producer
+        // keeps.
+        let all_values = test_field_values(&all_batches);
+        assert_eq!(
+            (0..ROWS).map(|value| value as u64).collect::<Vec<_>>(),
+            all_values
+        );
+        assert_eq!(
+            vec![0],
+            test_field_values(&selected_batches),
+            "the row selection must not change the rows the projected reader returns"
+        );
+
+        let all = all_metrics.data.lock().unwrap().clone();
+        let selected = selected_metrics.data.lock().unwrap().clone();
+        assert!(
+            all.page_size_to_fetch_store > 0,
+            "the control read must fetch projected bytes from the store"
+        );
+        // Store range count (`pages_to_fetch_store`) is deliberately not asserted: a
+        // partial selection can request more ranges than a full read, because one range
+        // per column can become one range per page.
+        //
+        // Projection-byte savings: the projected read covers fewer bytes, because the
+        // selection drops the pages of the rows the producer rejects.
+        assert!(
+            selected.page_size_to_fetch_store < all.page_size_to_fetch_store,
+            "selected {} bytes vs all {} bytes",
+            selected.page_size_to_fetch_store,
+            all.page_size_to_fetch_store
+        );
+    }
+
+    /// Reads one row group of the projected columns through the projected reader and
+    /// returns its batches with the fetch metrics of exactly that read.
+    async fn read_test_row_group(
+        reader_builder: &RowGroupReaderBuilder,
+        row_group_idx: usize,
+        row_selection: Option<RowSelection>,
+    ) -> (Vec<RecordBatch>, ParquetFetchMetrics) {
+        let fetch_metrics = ParquetFetchMetrics::default();
+        let mut stream = reader_builder
+            .build_with_projection(
+                row_group_idx,
+                row_selection,
+                reader_builder.projection.mask.clone(),
+                Some(&fetch_metrics),
+            )
+            .await
+            .unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.unwrap());
+        }
+
+        (batches, fetch_metrics)
+    }
+
+    fn test_field_values(batches: &[RecordBatch]) -> Vec<u64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
     #[test]
     fn test_skip_prefilter_for_json_get() -> WhateverResult<()> {
         fn json_get_expr(base: Expr, path: &str) -> Expr {
-            let json_get = Arc::new(create_udf(Arc::new(JsonGetWithType::default())));
+            let json_get = JsonGetWithType::udf();
             Expr::ScalarFunction(ScalarFunction::new_udf(json_get, vec![base, lit(path)]))
         }
 
@@ -2884,7 +3941,6 @@ mod tests {
             file_path.clone(),
             object_store,
             CacheStrategy::Disabled,
-            0,
             None,
         );
         let mut stream = build_sst_parquet_record_batch_stream(
@@ -2993,14 +4049,16 @@ mod tests {
         let row_group_size = parquet_meta.row_group(0).num_rows() as usize;
         let total_row_count = parquet_meta.file_metadata().num_rows() as usize;
         let mut metrics = ReaderFilterMetrics::default();
-        let selection = builder.row_groups_by_minmax(
-            &read_format,
-            &parquet_meta,
-            row_group_size,
-            total_row_count,
-            &mut metrics,
-            false,
-        );
+        let selection = builder
+            .row_groups_by_minmax(
+                &read_format,
+                &parquet_meta,
+                row_group_size,
+                total_row_count,
+                &mut metrics,
+                false,
+            )
+            .await;
 
         assert!(!selection.is_empty());
     }
@@ -3289,6 +4347,306 @@ mod tests {
         // Binary expr is handled by SimpleFilterEvaluator — rejected here.
         let binary = col("tag_0").eq(lit("a"));
         assert!(PhysicalFilterContext::new_opt(&metadata, None, &read_format, &binary).is_none());
+    }
+
+    /// The producer's input schema, where `field_0` is its fourth column.
+    fn dynamic_producer_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("tag_0", DataType::Utf8, true),
+            Field::new("tag_1", DataType::Utf8, true),
+            Field::new("ts", DataType::UInt64, true),
+            Field::new("field_0", DataType::UInt64, true),
+        ]))
+    }
+
+    fn full_read_format(metadata: &RegionMetadataRef) -> FlatReadFormat {
+        FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            None,
+            "test",
+            true,
+        )
+        .unwrap()
+    }
+
+    /// Creates the dynamic filter a single-key `HashJoin` produces: the probe key is
+    /// declared as the filter's only child at the producer's column index, the
+    /// placeholder is `true`, and `published` is what the build side sends once known.
+    fn new_hash_join_dynamic_filter(
+        producer_schema: &SchemaRef,
+        published: &Expr,
+    ) -> Arc<DynamicFilterPhysicalExpr> {
+        let key = Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>;
+        let handle = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key],
+            physical_lit(true),
+        ));
+        let published = Predicate::to_physical_expr(published, producer_schema).unwrap();
+        handle.update(published).unwrap();
+        handle
+    }
+
+    /// Returns a hash-table lookup over the probe key that contains `keys`, i.e. one
+    /// build partition of a `HashJoin` that picked the hash-map pushdown strategy.
+    fn hash_lookup_expr(keys: &[u64], seed: &SeededRandomState) -> Arc<dyn PhysicalExpr> {
+        // The lookup compares hashes computed with the seed the producer built its map
+        // with, so the map is filled with the same `create_hashes` output.
+        let keys: ArrayRef = Arc::new(UInt64Array::from(keys.to_vec()));
+        let mut hashes = vec![0_u64; keys.len()];
+        create_hashes([keys], seed.random_state(), &mut hashes).unwrap();
+        let mut map = JoinHashMapU32::with_capacity(hashes.len().max(1));
+        map.update_from_iter(Box::new(hashes.iter().enumerate()), 0);
+
+        Arc::new(HashTableLookupExpr::new(
+            vec![Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>],
+            seed.clone(),
+            Arc::new(Map::HashMap(Box::new(map))),
+            "hash_lookup".to_string(),
+            None,
+        ))
+    }
+
+    /// The dynamic filter a partitioned `HashJoin` publishes once every build partition
+    /// reported: one hash-table lookup per build partition, selected by
+    /// `hash_repartition(key) % partitions` in a `CASE`.
+    ///
+    /// `build_keys` is the whole build side. Each key is routed like the join routes a
+    /// probe row, so the branch that owns a key is the branch whose map contains it.
+    fn partitioned_hash_join_lookup(
+        producer_schema: &SchemaRef,
+        build_keys: &[u64],
+    ) -> Arc<dyn PhysicalExpr> {
+        const PARTITIONS: usize = 2;
+        let seed = SeededRandomState::with_seed(0);
+        let probe_key = || Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>;
+        let route = Arc::new(BinaryExpr::new(
+            Arc::new(HashExpr::new(
+                vec![probe_key()],
+                REPARTITION_RANDOM_STATE,
+                "hash_repartition".to_string(),
+            )),
+            Operator::Modulo,
+            physical_lit(ScalarValue::UInt64(Some(PARTITIONS as u64))),
+        )) as Arc<dyn PhysicalExpr>;
+
+        // Route the build keys exactly like probe rows, with the producer schema so the
+        // routing expression reads `field_0` at the producer's column index.
+        let build_batch = RecordBatch::try_new(
+            Arc::clone(producer_schema),
+            vec![
+                Arc::new(StringArray::from(vec![""; build_keys.len()])) as ArrayRef,
+                Arc::new(StringArray::from(vec![""; build_keys.len()])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![0_u64; build_keys.len()])) as ArrayRef,
+                Arc::new(UInt64Array::from(build_keys.to_vec())) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let routes = route
+            .evaluate(&build_batch)
+            .unwrap()
+            .into_array(build_keys.len())
+            .unwrap();
+        let routes = routes.as_any().downcast_ref::<UInt64Array>().unwrap();
+        let mut partition_keys = vec![Vec::new(); PARTITIONS];
+        for (key, partition) in build_keys.iter().zip(routes.values()) {
+            partition_keys[*partition as usize].push(*key);
+        }
+
+        // The last partition is the `ELSE` branch, as the producer emits it.
+        let when_then_expr = partition_keys[..PARTITIONS - 1]
+            .iter()
+            .enumerate()
+            .map(|(partition, keys)| {
+                (
+                    physical_lit(ScalarValue::UInt64(Some(partition as u64))),
+                    hash_lookup_expr(keys, &seed),
+                )
+            })
+            .collect::<Vec<_>>();
+        let else_expr = hash_lookup_expr(&partition_keys[PARTITIONS - 1], &seed);
+
+        Arc::new(CaseExpr::try_new(Some(route), when_then_expr, Some(else_expr)).unwrap())
+    }
+
+    #[test]
+    fn test_dynamic_filter_context_rebinds_published_column_to_prefilter_schema() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = full_read_format(&metadata);
+        let handle = new_hash_join_dynamic_filter(
+            &dynamic_producer_schema(),
+            &col("field_0").in_list(vec![lit(1_u64), lit(2_u64)], false),
+        );
+
+        let ctx =
+            PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
+        assert!(ctx.is_dynamic());
+        assert!(
+            !ctx.is_immutable(),
+            "a producer-owned mask must never enter the result cache"
+        );
+        assert!(ctx.filter().is_none());
+        assert_eq!("field_0", ctx.column_name());
+
+        let snapshot = ctx.capture_dynamic_snapshot().unwrap();
+        assert!(ctx.dynamic_snapshot_is_current(&snapshot));
+        // The producer published `field_0` as its fourth column; the prefilter batch
+        // carries that column alone, so the snapshot must use index 0.
+        let columns = collect_columns(&snapshot.expr);
+        assert_eq!(1, columns.len());
+        assert_eq!(0, columns.iter().next().unwrap().index());
+
+        // `new_record_batch_with_custom_sequence` sets field_0 to 0, 1, 2, 3.
+        let batch = new_record_batch_with_custom_sequence(&["a", "x"], 0, 4, 1);
+        let mask = evaluate_physical_mask(&batch, &ctx, &snapshot.expr, "test").unwrap();
+        assert_eq!(
+            vec![false, true, true, false],
+            mask.iter().collect::<Vec<_>>()
+        );
+    }
+
+    /// The published expression is evaluated whole: a producer that routes NULL keys
+    /// itself keeps them, so the prefilter must not narrow the expression to its `IN`
+    /// leaf.
+    #[test]
+    fn test_dynamic_filter_prefilter_keeps_producer_null_semantics() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = full_read_format(&metadata);
+        let producer_schema = dynamic_producer_schema();
+        let key = || col("field_0");
+        // Duplicate members are the producer's list verbatim.
+        let members = || vec![lit(1_u64), lit(1_u64), lit(3_u64)];
+
+        // Both shapes a single-key `HashJoin` publishes for a nullable probe key: the
+        // membership filter ORed with the producer-owned null guard, and the same choice
+        // routed through `CASE`.
+        let guarded = key().is_null().or(key().in_list(members(), false));
+        let case_routed = Expr::Case(datafusion_expr::expr::Case::new(
+            None,
+            vec![(Box::new(key().is_null()), Box::new(lit(true)))],
+            Some(Box::new(key().in_list(members(), false))),
+        ));
+
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "field_0",
+                DataType::UInt64,
+                true,
+            )])),
+            vec![Arc::new(UInt64Array::from(vec![Some(1), None, Some(2), Some(3)])) as ArrayRef],
+        )
+        .unwrap();
+
+        for published in [guarded, case_routed] {
+            let handle = new_hash_join_dynamic_filter(&producer_schema, &published);
+            let ctx =
+                PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
+            let snapshot = ctx.capture_dynamic_snapshot().unwrap();
+            let mask = evaluate_physical_mask(&batch, &ctx, &snapshot.expr, "test").unwrap();
+            // The NULL key and both members survive, only `2` is dropped. Evaluating the
+            // bare `IN` leaf would have dropped the NULL row.
+            assert_eq!(
+                vec![true, true, false, true],
+                mask.iter().collect::<Vec<_>>(),
+                "{published}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dynamic_filter_context_keeps_all_without_a_single_filter_column() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = full_read_format(&metadata);
+        let producer_schema = dynamic_producer_schema();
+
+        // A two-key producer declares both keys, so the filter cannot be evaluated on a
+        // single-column prefilter batch.
+        let multi_key = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![
+                Arc::new(Column::new("field_0", 3)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("ts", 2)) as Arc<dyn PhysicalExpr>,
+            ],
+            physical_lit(true),
+        ));
+        assert!(
+            PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &multi_key).is_none()
+        );
+
+        let published = col("field_0").in_list(vec![lit(1_u64)], false);
+        let handle = new_hash_join_dynamic_filter(&producer_schema, &published);
+
+        // The expected metadata points the filter column at an id the SST does not have.
+        let mut missing = (*metadata).clone();
+        for column in missing.column_metadatas.iter_mut() {
+            if column.column_schema.name == "field_0" {
+                column.column_id = 20;
+            }
+        }
+        let missing = Arc::new(missing);
+        assert!(
+            PhysicalFilterContext::new_dynamic(
+                &metadata,
+                Some(missing.as_ref()),
+                &read_format,
+                &handle
+            )
+            .is_none()
+        );
+
+        // A producer that publishes a wider expression after admission keeps every row:
+        // the snapshot is rejected instead of evaluated against the wrong columns.
+        let ctx =
+            PhysicalFilterContext::new_dynamic(&metadata, None, &read_format, &handle).unwrap();
+        let widened =
+            Predicate::to_physical_expr(&published.and(col("ts").gt(lit(0_u64))), &producer_schema)
+                .unwrap();
+        handle.update(widened).unwrap();
+        assert!(ctx.capture_dynamic_snapshot().is_none());
+    }
+
+    #[test]
+    fn test_dynamic_filter_context_skips_renamed_and_type_changed_columns() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let read_format = full_read_format(&metadata);
+        let producer_schema = dynamic_producer_schema();
+        let handle = new_hash_join_dynamic_filter(
+            &producer_schema,
+            &col("field_0").in_list(vec![lit(1_u64)], false),
+        );
+
+        // The SST keeps the pre-rename name for the filter column's id.
+        let mut sst_metadata = (*metadata).clone();
+        for column in sst_metadata.column_metadatas.iter_mut() {
+            if column.column_schema.name == "field_0" {
+                column.column_schema.name = "field_old".to_string();
+            }
+        }
+        assert!(
+            PhysicalFilterContext::validated_column(
+                &Arc::new(sst_metadata),
+                Some(metadata.as_ref()),
+                "field_0"
+            )
+            .is_none()
+        );
+
+        // An altered column type between the file and the expected metadata.
+        let mut type_changed = (*metadata).clone();
+        for column in type_changed.column_metadatas.iter_mut() {
+            if column.column_schema.name == "field_0" {
+                column.column_schema.data_type = ConcreteDataType::int64_datatype();
+            }
+        }
+        let type_changed = Arc::new(type_changed);
+        assert!(
+            PhysicalFilterContext::new_dynamic(
+                &metadata,
+                Some(type_changed.as_ref()),
+                &read_format,
+                &handle
+            )
+            .is_none()
+        );
     }
 
     fn write_test_parquet_with_pk_column(values: &[&[u8]]) -> bytes::Bytes {

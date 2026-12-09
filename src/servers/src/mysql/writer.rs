@@ -23,7 +23,7 @@ use arrow::datatypes::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_schema::{DataType, IntervalUnit};
-use chrono::{Datelike, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, SubsecRound, Timelike, Utc};
 use common_decimal::Decimal128;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -32,7 +32,7 @@ use common_recordbatch::{
     RecordBatch, SendableRecordBatchStream, map_dictionary_to_values_data_type,
 };
 use common_telemetry::{debug, error};
-use common_time::{Date, IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth};
+use common_time::{Date, IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth, Timezone};
 use datafusion_common::ScalarValue;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
@@ -48,20 +48,48 @@ use snafu::prelude::*;
 use tokio::io::AsyncWrite;
 
 use crate::error::{
-    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, NotSupportedSnafu, Result,
-    TimestampOverflowSnafu,
+    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
+    NotSupportedSnafu, Result, TimestampOverflowSnafu,
 };
 use crate::metrics::*;
 
 const MYSQL_DATETIME_MIN_YEAR: i32 = 1000;
 const MYSQL_DATETIME_MAX_YEAR: i32 = 9999;
 
-/// Try to write multiple output to the writer if possible.
+/// Wire protocol of the [`QueryResultWriter`] passed to [`write_output_with_protocol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultSetProtocol {
+    Text,
+    Binary,
+}
+
+/// Try to write multiple outputs using the MySQL text protocol.
+///
+/// Callers handling prepared statement execution should use [`write_output_with_protocol`]
+/// with [`ResultSetProtocol::Binary`].
 pub async fn write_output<W: AsyncWrite + Send + Sync + Unpin>(
+    writer: QueryResultWriter<'_, W>,
+    query_context: QueryContextRef,
+    session: SessionRef,
+    outputs: Vec<Result<Output>>,
+) -> Result<()> {
+    write_output_with_protocol(
+        writer,
+        query_context,
+        session,
+        outputs,
+        ResultSetProtocol::Text,
+    )
+    .await
+}
+
+/// Try to write multiple outputs using the specified MySQL wire protocol.
+pub async fn write_output_with_protocol<W: AsyncWrite + Send + Sync + Unpin>(
     mut writer: QueryResultWriter<'_, W>,
     query_context: QueryContextRef,
     session: SessionRef,
     outputs: Vec<Result<Output>>,
+    protocol: ResultSetProtocol,
 ) -> Result<()> {
     if let Some(warning) = query_context.warning() {
         session.add_warning(warning);
@@ -116,6 +144,7 @@ pub async fn write_output<W: AsyncWrite + Send + Sync + Unpin>(
     for response in &mut responses {
         writer = match response {
             Response::ResultSet { columns, stream } => {
+                let reference_date = Utc::now().date_naive();
                 let mut row_writer = writer.start(columns).await?;
                 while let Some(record_batch) = stream.next().await {
                     match record_batch {
@@ -124,6 +153,8 @@ pub async fn write_output<W: AsyncWrite + Send + Sync + Unpin>(
                                 &mut row_writer,
                                 record_batch,
                                 query_context.clone(),
+                                reference_date,
+                                protocol,
                             )
                             .await
                             {
@@ -151,10 +182,31 @@ pub async fn write_output<W: AsyncWrite + Send + Sync + Unpin>(
     Ok(())
 }
 
+pub(super) fn is_no_database_selected(error: &impl ErrorExt) -> bool {
+    matches!(
+        error.as_any().downcast_ref::<session::SessionError>(),
+        Some(session::SessionError::NoDatabaseSelected {})
+    ) || std::iter::successors(error.source(), |error| error.source()).any(|error| {
+        let session_error = error.downcast_ref::<session::SessionError>().or_else(|| {
+            error
+                .downcast_ref::<common_error::ext::BoxedError>()
+                .and_then(|error| error.as_any().downcast_ref::<session::SessionError>())
+        });
+        matches!(
+            session_error,
+            Some(session::SessionError::NoDatabaseSelected {})
+        )
+    })
+}
+
 /// Handle GreptimeDB error, convert it to MySQL error
 pub fn handle_err(e: impl ErrorExt, query_ctx: QueryContextRef) -> (ErrorKind, String) {
     let status_code = e.status_code();
-    let kind = mysql_error_kind(&status_code);
+    let kind = if is_no_database_selected(&e) {
+        ErrorKind::ER_NO_DB_ERROR
+    } else {
+        mysql_error_kind(&status_code)
+    };
 
     if status_code.should_log_error() {
         let root_error = e.root_cause().unwrap_or(&e);
@@ -205,6 +257,37 @@ impl<'a> ToMysqlValue for PrecisionTimestamp<'a> {
     }
 }
 
+fn stage_binary_time_row(
+    record_batch: &arrow::record_batch::RecordBatch,
+    row_index: usize,
+    binary_time_columns: &[usize],
+    timezone: &Timezone,
+    reference_date: NaiveDate,
+    staged_times: &mut Vec<Duration>,
+) -> Result<()> {
+    staged_times.clear();
+    for &column_index in binary_time_columns {
+        let column = record_batch.column(column_index);
+        if !column.is_null(row_index) {
+            let time = datatypes::arrow_array::time_array_value(column, row_index);
+            let naive_time = time
+                .to_chrono_time_with_timezone(Some(timezone), reference_date)
+                .with_context(|| MysqlValueConversionSnafu {
+                    err_msg: format!(
+                        "time {} with unit {} is outside valid range 00:00:00..24:00:00",
+                        time.value(),
+                        time.unit(),
+                    ),
+                })?;
+            staged_times.push(Duration::new(
+                u64::from(naive_time.num_seconds_from_midnight()),
+                naive_time.nanosecond(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl MysqlResultWriter {
     async fn write_affected_rows<'a, W: AsyncWrite + Unpin>(
         w: QueryResultWriter<'a, W>,
@@ -227,9 +310,12 @@ impl MysqlResultWriter {
         row_writer: &mut RowWriter<'_, '_, W>,
         record_batch: RecordBatch,
         query_context: QueryContextRef,
+        reference_date: NaiveDate,
+        protocol: ResultSetProtocol,
     ) -> Result<()> {
         let schema = record_batch.schema.clone();
         let record_batch = record_batch.into_df_record_batch();
+        let timezone = query_context.timezone();
         let mut timestamp_slots = vec![None; record_batch.num_columns()];
         let mut staged_timestamps = record_batch
             .columns()
@@ -242,6 +328,18 @@ impl MysqlResultWriter {
                 (column, StagedTimestamp::new())
             })
             .collect::<Vec<_>>();
+        let mut binary_time_columns = Vec::new();
+        if protocol == ResultSetProtocol::Binary {
+            for (column_index, column) in record_batch.columns().iter().enumerate() {
+                if matches!(
+                    column.data_type(),
+                    DataType::Time32(_) | DataType::Time64(_)
+                ) {
+                    binary_time_columns.push(column_index);
+                }
+            }
+        }
+        let mut staged_times = Vec::with_capacity(binary_time_columns.len());
         for i in 0..record_batch.num_rows() {
             for (column, staged_timestamp) in &mut staged_timestamps {
                 let column = *column;
@@ -275,7 +373,8 @@ impl MysqlResultWriter {
                     write!(
                         &mut staged_timestamp.formatted,
                         "{}",
-                        datetime.format("%Y-%m-%d %H:%M:%S%.f")
+                        // MySQL temporal types support at most microsecond precision.
+                        datetime.trunc_subsecs(6).format("%Y-%m-%d %H:%M:%S%.f")
                     )
                     .map_err(|_| {
                         InternalSnafu {
@@ -286,6 +385,16 @@ impl MysqlResultWriter {
                     staged_timestamp.datetime = Some(datetime);
                 }
             }
+
+            stage_binary_time_row(
+                &record_batch,
+                i,
+                &binary_time_columns,
+                &timezone,
+                reference_date,
+                &mut staged_times,
+            )?;
+            let mut staged_times_iter = staged_times.iter().copied();
 
             for (j, column) in record_batch.columns().iter().enumerate() {
                 if column.is_null(i) {
@@ -407,11 +516,21 @@ impl MysqlResultWriter {
                         let v = ScalarValue::try_from_array(column, i).context(DataFusionSnafu)?;
                         row_writer.write_col(v.to_string())?;
                     }
-                    DataType::Time32(_) | DataType::Time64(_) => {
-                        let time = datatypes::arrow_array::time_array_value(column, i);
-                        let v = time.to_timezone_aware_string(Some(&query_context.timezone()));
-                        row_writer.write_col(v)?;
-                    }
+                    DataType::Time32(_) | DataType::Time64(_) => match protocol {
+                        ResultSetProtocol::Binary => {
+                            let duration = staged_times_iter.next().context(InternalSnafu {
+                                err_msg: "binary TIME value was not staged",
+                            })?;
+                            row_writer.write_col(duration)?;
+                        }
+                        ResultSetProtocol::Text => {
+                            let time = datatypes::arrow_array::time_array_value(column, i);
+                            row_writer.write_col(time.to_timezone_aware_string_on_date(
+                                Some(&timezone),
+                                reference_date,
+                            ))?;
+                        }
+                    },
                     DataType::Decimal128(precision, scale) => {
                         let array = column.as_primitive::<Decimal128Type>();
                         let v = Decimal128::new(array.value(i), *precision, *scale);
@@ -512,7 +631,9 @@ pub fn create_mysql_column_def(schema: &SchemaRef) -> Result<Vec<Column>> {
 fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
     match status_code {
         StatusCode::Success => ErrorKind::ER_YES,
-        StatusCode::Unknown | StatusCode::External => ErrorKind::ER_UNKNOWN_ERROR,
+        StatusCode::PartialFailure | StatusCode::Unknown | StatusCode::External => {
+            ErrorKind::ER_UNKNOWN_ERROR
+        }
         StatusCode::Unsupported => ErrorKind::ER_NOT_SUPPORTED_YET,
         StatusCode::Cancelled | StatusCode::DeadlineExceeded => ErrorKind::ER_QUERY_INTERRUPTED,
         StatusCode::RuntimeResourcesExhausted => ErrorKind::ER_OUT_OF_RESOURCES,
@@ -552,5 +673,208 @@ fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
         StatusCode::TriggerAlreadyExists => ErrorKind::ER_TABLE_EXISTS_ERROR,
         StatusCode::TriggerNotFound => ErrorKind::ER_NO_SUCH_TABLE,
         StatusCode::Suspended => ErrorKind::ER_SERVER_SHUTDOWN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::Time64NanosecondArray;
+    use arrow_schema::{Field, Schema, TimeUnit};
+    use async_trait::async_trait;
+    use datatypes::schema::{ColumnSchema, Schema as GreptimeSchema};
+    use datatypes::vectors::{TimeSecondVector, VectorRef};
+    use mysql_async::prelude::Queryable;
+    use mysql_common::io::ParseBuf;
+    use mysql_common::proto::MyDeserialize;
+    use mysql_common::value::{BinValue, Value, ValueDeserializer};
+    use opensrv_mysql::{AsyncMysqlIntermediary, AsyncMysqlShim, ParamParser, StatementMetaWriter};
+    use session::context::QueryContextBuilder;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn time_column() -> Column {
+        create_mysql_column(&ConcreteDataType::time_nanosecond_datatype(), "t").unwrap()
+    }
+
+    fn decode_bin_time(bytes: &[u8]) -> Value {
+        let mut buf = ParseBuf(bytes);
+        ValueDeserializer::<BinValue>::deserialize(
+            (
+                mysql_common::constants::ColumnType::MYSQL_TYPE_TIME,
+                mysql_common::constants::ColumnFlags::empty(),
+            ),
+            &mut buf,
+        )
+        .unwrap()
+        .0
+    }
+
+    struct FixedDateTimeShim {
+        reference_date: NaiveDate,
+        batch: RecordBatch,
+        query_context: QueryContextRef,
+    }
+
+    #[async_trait]
+    impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for FixedDateTimeShim {
+        type Error = error::Error;
+
+        async fn on_prepare<'a>(
+            &'a mut self,
+            _query: &'a str,
+            info: StatementMetaWriter<'a, W>,
+        ) -> Result<()> {
+            let columns = create_mysql_column_def(&self.batch.schema)?;
+            info.reply(1, &[], &columns).await?;
+            Ok(())
+        }
+
+        async fn on_execute<'a>(
+            &'a mut self,
+            _id: u32,
+            _params: ParamParser<'a>,
+            results: QueryResultWriter<'a, W>,
+        ) -> Result<()> {
+            let columns = create_mysql_column_def(&self.batch.schema)?;
+            let mut row_writer = results.start(&columns).await?;
+            MysqlResultWriter::write_recordbatch(
+                &mut row_writer,
+                self.batch.clone(),
+                self.query_context.clone(),
+                self.reference_date,
+                ResultSetProtocol::Binary,
+            )
+            .await?;
+            row_writer.finish().await?;
+            Ok(())
+        }
+
+        async fn on_close<'a>(&'a mut self, _stmt: u32)
+        where
+            W: 'async_trait,
+        {
+        }
+
+        async fn on_query<'a>(
+            &'a mut self,
+            query: &'a str,
+            results: QueryResultWriter<'a, W>,
+        ) -> Result<()> {
+            if query != "SELECT t_s" {
+                results.completed(OkResponse::default()).await?;
+                return Ok(());
+            }
+            let columns = create_mysql_column_def(&self.batch.schema)?;
+            let mut row_writer = results.start(&columns).await?;
+            MysqlResultWriter::write_recordbatch(
+                &mut row_writer,
+                self.batch.clone(),
+                self.query_context.clone(),
+                self.reference_date,
+                ResultSetProtocol::Text,
+            )
+            .await?;
+            row_writer.finish().await?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mysql_time_named_dst_reference_date() {
+        let ny = Timezone::from_tz_string("America/New_York").unwrap();
+        let query_context: QueryContextRef =
+            Arc::new(QueryContextBuilder::default().timezone(ny).build());
+        let schema = Arc::new(GreptimeSchema::new(vec![ColumnSchema::new(
+            "t_s",
+            ConcreteDataType::time_second_datatype(),
+            true,
+        )]));
+        let batch = RecordBatch::new(
+            schema,
+            vec![Arc::new(TimeSecondVector::from(vec![Some(12 * 3600)])) as VectorRef],
+        )
+        .unwrap();
+
+        for (date, expected_text, expected_hour) in [
+            (
+                NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+                b"07:00:00".as_slice(),
+                7,
+            ),
+            (
+                NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(),
+                b"08:00:00".as_slice(),
+                8,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let shim = FixedDateTimeShim {
+                reference_date: date,
+                batch: batch.clone(),
+                query_context: query_context.clone(),
+            };
+            let server_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, w) = stream.into_split();
+                AsyncMysqlIntermediary::run_on(shim, r, w).await
+            });
+
+            let opts = mysql_async::OptsBuilder::default()
+                .ip_or_hostname("127.0.0.1")
+                .tcp_port(port)
+                .prefer_socket(false);
+            let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+
+            let text_rows: Vec<mysql_async::Row> = conn.query("SELECT t_s").await.unwrap();
+            assert_eq!(1, text_rows.len());
+            assert_eq!(
+                Some(&mysql_async::Value::Bytes(expected_text.to_vec())),
+                text_rows[0].as_ref(0)
+            );
+
+            let stmt = conn.prep("SELECT t_s").await.unwrap();
+            let bin_rows: Vec<mysql_async::Row> =
+                tokio::time::timeout(Duration::from_secs(5), conn.exec(stmt, ()))
+                    .await
+                    .expect("binary DST TIME query timed out")
+                    .unwrap();
+            assert_eq!(1, bin_rows.len());
+            assert_eq!(
+                Some(&mysql_async::Value::Time(false, 0, expected_hour, 0, 0, 0)),
+                bin_rows[0].as_ref(0)
+            );
+
+            conn.disconnect().await.unwrap();
+            server_task.await.unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_mysql_binary_time_sub_microsecond_encodes_zero_length() {
+        let utc = Timezone::from_tz_string("UTC").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "t_ns",
+            DataType::Time64(TimeUnit::Nanosecond),
+            true,
+        )]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Time64NanosecondArray::from(vec![Some(999)]))],
+        )
+        .unwrap();
+        let col = time_column();
+        let mut staged_times = Vec::new();
+
+        stage_binary_time_row(&batch, 0, &[0], &utc, date, &mut staged_times).unwrap();
+        assert_eq!(1, staged_times.len());
+        let mut bin = Vec::new();
+        staged_times[0].to_mysql_bin(&mut bin, &col).unwrap();
+        assert_eq!(&[0u8], bin.as_slice());
+        assert_eq!(Value::Time(false, 0, 0, 0, 0, 0), decode_bin_time(&bin));
     }
 }

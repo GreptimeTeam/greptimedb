@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use api::v1::ExplainOptions;
@@ -31,6 +32,7 @@ use common_telemetry::warn;
 use common_time::Timezone;
 use common_time::timezone::parse_timezone;
 use datafusion_common::config::ConfigOptions;
+use datafusion_execution::memory_pool::MemoryPool;
 use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
@@ -43,7 +45,35 @@ use crate::query_id::QueryId;
 use crate::session_config::{
     InvalidConfigValueSnafu, PGByteaOutputValue, PGDateOrder, PGDateTimeStyle, PGIntervalStyle,
 };
+use crate::write_progress::WriteProgress;
 use crate::{MutableInner, ReadPreference};
+
+/// Which logical metric tables this request's selector may discover, decided by the frontend
+/// against the caller's grants. It is process-local authorization state and is never carried by
+/// `api::v1::QueryContext`: a remote node must not receive a scope that widens what it may read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MetricDiscoveryScope {
+    /// Discovery is unavailable on paths that do not prepare frontend authorization.
+    #[default]
+    Unavailable,
+    /// Every metric table may be discovered.
+    Unrestricted,
+    /// Only these tables may be discovered.
+    Allowed(std::collections::HashSet<auth::PermissionTableTarget>),
+}
+
+impl MetricDiscoveryScope {
+    pub fn allowed(targets: impl IntoIterator<Item = (String, String, String)>) -> Self {
+        Self::Allowed(
+            targets
+                .into_iter()
+                .map(|(catalog, schema, table)| {
+                    auth::PermissionTableTarget::new(catalog, schema, table)
+                })
+                .collect(),
+        )
+    }
+}
 
 pub type QueryContextRef = Arc<QueryContext>;
 pub type ConnInfoRef = Arc<ConnInfo>;
@@ -58,6 +88,52 @@ pub fn generate_remote_query_id() -> String {
 
 pub fn generate_remote_query_id_value() -> QueryId {
     QueryId::new()
+}
+
+/// A process-local, bounded DataFusion memory pool that one logical unit of
+/// work (for example a single Flow) executes its plan against.
+///
+/// This is deliberately never serialized and never transported over the wire:
+/// it wraps a live [`MemoryPool`], which only means something inside the
+/// process that created it. It is modeled on the other process-local fields of
+/// [`QueryContext`] (`admitted_write`, `write_progress`, `batching_enabled`).
+#[derive(Clone)]
+pub struct QueryMemoryScope {
+    label: String,
+    pool: Arc<dyn MemoryPool>,
+}
+
+impl QueryMemoryScope {
+    /// Creates a scope called `label` bounded by `pool`.
+    pub fn new(label: impl Into<String>, pool: Arc<dyn MemoryPool>) -> Self {
+        Self {
+            label: label.into(),
+            pool,
+        }
+    }
+
+    /// Returns the human-readable label of this scope, e.g. the Flow name.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns the memory pool bounding this scope.
+    ///
+    /// The pool is a shared limiter: cloning the `Arc` does not split the
+    /// budget, so concurrent work installed into the same scope pool competes
+    /// for the same bytes.
+    pub fn pool(&self) -> Arc<dyn MemoryPool> {
+        self.pool.clone()
+    }
+}
+
+/// Hand-written because the label is the only stable identifier worth logging.
+impl Debug for QueryMemoryScope {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryMemoryScope")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Builder, Clone)]
@@ -95,6 +171,19 @@ pub struct QueryContext {
     /// Process-local admission for one database in this request. Never sent over the wire.
     #[builder(setter(skip))]
     admitted_write: Option<(String, String)>,
+    /// Process-local storage acknowledgements; never accepted from a wire context.
+    #[builder(setter(skip))]
+    write_progress: Option<Arc<WriteProgress>>,
+    /// Reads transport-owned reservations without retaining them in queued writes.
+    #[builder(setter(skip))]
+    body_memory_bytes: Weak<AtomicU64>,
+    /// Preserve storage acknowledgements for protocol-level partial-write accounting.
+    #[builder(setter(skip))]
+    confirmed_writes: bool,
+    /// Process-local memory pool bounding this query. Never serialized or sent
+    /// over the wire; see [`QueryMemoryScope`].
+    #[builder(default)]
+    memory_scope: Option<QueryMemoryScope>,
     /// Process id for managing on-going queries
     #[builder(default)]
     process_id: u32,
@@ -104,6 +193,22 @@ pub struct QueryContext {
     /// Protocol specific context
     #[builder(default)]
     protocol_ctx: ProtocolCtx,
+    /// Process-local discovery allowlist, set by the frontend before planning. Skipped by the
+    /// builder for the same reason as `admitted_write`: it is not part of the request's identity.
+    #[builder(setter(skip))]
+    metric_discovery_scope: MetricDiscoveryScope,
+}
+
+impl QueryContext {
+    /// The metric discovery scope this request's frontend authorization produced.
+    pub fn metric_discovery_scope(&self) -> &MetricDiscoveryScope {
+        &self.metric_discovery_scope
+    }
+
+    /// Sets the metric discovery scope for this request.
+    pub fn set_metric_discovery_scope(&mut self, scope: MetricDiscoveryScope) {
+        self.metric_discovery_scope = scope;
+    }
 }
 
 /// This fields hold data that is only valid to current query context
@@ -289,6 +394,59 @@ impl From<&QueryContext> for api::v1::QueryContext {
 }
 
 impl QueryContext {
+    pub fn write_progress(&self) -> Option<&Arc<WriteProgress>> {
+        self.write_progress.as_ref()
+    }
+
+    pub fn set_write_progress(&mut self, progress: Arc<WriteProgress>) {
+        self.write_progress = Some(progress);
+    }
+
+    /// Attaches the live, process-local count of transport-owned memory permits.
+    pub fn set_body_memory_bytes(&mut self, bytes: Weak<AtomicU64>) {
+        self.body_memory_bytes = bytes;
+    }
+
+    /// Returns permits held through conversion, excluding independently flushing Arrow batches.
+    pub fn held_memory_bytes(&self) -> u64 {
+        self.body_memory_bytes
+            .upgrade()
+            .map_or(0, |bytes| bytes.load(Ordering::Acquire))
+            .saturating_add(
+                self.write_progress
+                    .as_ref()
+                    .map_or(0, |progress| progress.reserved_bytes()),
+            )
+    }
+
+    /// Forks this context to retain storage acknowledgements for partial write accounting.
+    ///
+    /// Insertion APIs returning `Output` may return `Ok` while carrying storage errors
+    /// in `Output.meta.write_completions`, even on synchronous write paths. Callers must
+    /// await `Output::write_progress()` and inspect both its acknowledged row count and
+    /// its `error` before treating the write as successful.
+    pub fn with_confirmed_writes(&self) -> Self {
+        let mut ctx = self.fork();
+        ctx.confirmed_writes = true;
+        ctx
+    }
+
+    /// Whether insertion outputs retain storage acknowledgements and may defer errors.
+    /// See [`Self::with_confirmed_writes`] for the caller's completion-handling contract.
+    pub fn confirmed_writes(&self) -> bool {
+        self.confirmed_writes
+    }
+
+    /// Returns the process-local memory scope of this query, if any.
+    pub fn memory_scope(&self) -> Option<&QueryMemoryScope> {
+        self.memory_scope.as_ref()
+    }
+
+    /// Sets the process-local memory scope that bounds this query.
+    pub fn set_memory_scope(&mut self, scope: QueryMemoryScope) {
+        self.memory_scope = Some(scope);
+    }
+
     /// Forks this context with an independent snapshot of mutable session data.
     ///
     /// Unlike [`Clone`], changes to the schema, user, timezone, and other fields
@@ -437,6 +595,24 @@ impl QueryContext {
         self.mutable_session_data.write().unwrap().read_preference = read_preference;
     }
 
+    /// Returns the latest procedure ID recorded in this Session.
+    pub fn last_procedure_id(&self) -> Option<String> {
+        self.mutable_session_data
+            .read()
+            .unwrap()
+            .last_procedure_id
+            .clone()
+    }
+
+    /// Records a procedure ID after successful statement execution and
+    /// construction of its ID result.
+    ///
+    /// Recording precedes `post_execute` hooks and protocol transmission, which
+    /// may still fail. It does not confirm that the client received the ID.
+    pub fn set_last_procedure_id(&self, procedure_id: String) {
+        self.mutable_session_data.write().unwrap().last_procedure_id = Some(procedure_id);
+    }
+
     pub fn current_user(&self) -> UserInfoRef {
         self.mutable_session_data.read().unwrap().user_info.clone()
     }
@@ -447,11 +623,6 @@ impl QueryContext {
 
     pub fn set_extension<S1: Into<String>, S2: Into<String>>(&mut self, key: S1, value: S2) {
         self.extensions.insert(key.into(), value.into());
-    }
-
-    #[cfg(feature = "enterprise")]
-    pub fn remove_extension(&mut self, key: &str) {
-        self.extensions.remove(key);
     }
 
     pub fn extension<S: AsRef<str>>(&self, key: S) -> Option<&str> {
@@ -750,6 +921,11 @@ impl QueryContextBuilder {
             channel,
             batching_enabled: self.batching_enabled.unwrap_or_default(),
             admitted_write: None,
+            metric_discovery_scope: MetricDiscoveryScope::default(),
+            write_progress: None,
+            body_memory_bytes: Weak::new(),
+            confirmed_writes: false,
+            memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
@@ -895,8 +1071,10 @@ impl ConfigurationVariables {
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use common_catalog::consts::DEFAULT_CATALOG_NAME;
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
 
     use crate::Session;
     use crate::context::{Channel, *};
@@ -1229,5 +1407,20 @@ mod test {
             .set_extension("batching_enabled".to_string(), "true".to_string())
             .build();
         assert!(!ctx.batching_enabled());
+    }
+
+    #[test]
+    fn test_memory_scope_is_local_only() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(ctx.memory_scope().is_none());
+
+        ctx.set_memory_scope(QueryMemoryScope::new("flow_b", pool.clone()));
+        assert_eq!("flow_b", ctx.memory_scope().unwrap().label());
+
+        // A live pool must never leak into the wire context.
+        let wire: api::v1::QueryContext = ctx.into();
+        let restored = QueryContext::try_from(wire).unwrap();
+        assert!(restored.memory_scope().is_none());
     }
 }

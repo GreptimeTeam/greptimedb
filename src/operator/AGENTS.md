@@ -25,7 +25,9 @@ insert/delete routing.
 - New statement kinds usually touch parser/AST handling, frontend permission
   and interception, executor dispatch, and sqlness cases.
 - DDL task changes require matching `common-meta`, metasrv, recovery, and
-  compatibility updates.
+  compatibility updates. Distributed rolling upgrades proceed
+  `metasrv -> datanode -> frontend`, so new frontend/operator DDL and DML
+  requests may rely on `metasrv` and `datanode` upgrading first.
 - Insert/delete conversion changes must cover both request formats, partition
   routing, and schema-on-write behavior.
 - Flow creation changes must stay aligned with `src/flow/AGENTS.md` and
@@ -41,6 +43,8 @@ cargo sqlness bare -t <case>
 Check standalone and distributed routing when changing region dispatch.
 Write retries operate on prepared region requests in `write_dispatcher`; keep
 admission and Flow side effects outside retries, and preserve successful regions.
+Process-local write attribution must follow the same row masks through batching
+and retry repartitioning; only confirmed storage responses advance progress.
 
 Write admission uses fallible `write_meter!` calls in `Inserter::do_request`
 and `handle_bulk_insert`, before flow side effects and datanode dispatch. Bulk

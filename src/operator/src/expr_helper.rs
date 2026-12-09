@@ -20,21 +20,23 @@ use std::collections::{HashMap, HashSet};
 use api::helper::ColumnDataTypeWrapper;
 use api::v1::alter_database_expr::Kind as AlterDatabaseKind;
 use api::v1::alter_table_expr::Kind as AlterTableKind;
-use api::v1::column_def::{options_from_column_schema, try_as_column_schema};
+use api::v1::column_def::{self, options_from_column_schema, try_as_column_schema};
 use api::v1::{
     AddColumn, AddColumns, AlterDatabaseExpr, AlterTableExpr, Analyzer, ColumnDataType,
     ColumnDataTypeExtension, CreateFlowExpr, CreateTableExpr, CreateViewExpr, DropColumn,
     DropColumns, DropDefaults, ExpireAfter, FulltextBackend as PbFulltextBackend,
-    JsonSettings as PbJsonSettings, JsonTypeHint as PbJsonTypeHint, ModifyColumnType,
-    ModifyColumnTypes, RenameTable, SemanticType, SetDatabaseOptions, SetDefaults, SetFulltext,
-    SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetSkipping, SetTableOptions,
-    SkippingIndexType as PbSkippingIndexType, TableName, UnsetDatabaseOptions, UnsetFulltext,
-    UnsetIndex, UnsetIndexes, UnsetInverted, UnsetSkipping, UnsetTableOptions, set_index,
-    unset_index,
+    JsonSettings as PbJsonSettings, JsonSkippingIndexOptions, JsonTypeHint as PbJsonTypeHint,
+    ModifyColumnType, ModifyColumnTypes, RenameTable, SemanticType, SetDatabaseOptions,
+    SetDefaults, SetFulltext, SetHll, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetKll,
+    SetMg, SetSkipping, SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName,
+    UnsetDatabaseOptions, UnsetFulltext, UnsetHll, UnsetIndex, UnsetIndexes, UnsetInverted,
+    UnsetKll, UnsetMg, UnsetSkipping, UnsetTableOptions, set_index, unset_index,
 };
-use common_datasource::object_store::LocalFileAccess;
+use common_catalog::consts::RELATIONAL_ENGINE;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_grpc_expr::util::ColumnExpr;
+use common_query::prelude::greptime_timestamp;
 use common_time::Timezone;
 use datafusion::sql::planner::object_name_to_table_reference;
 use datatypes::json::JsonSettings;
@@ -73,7 +75,10 @@ use sql::statements::{
 };
 use sql::util::extract_tables_from_query;
 use store_api::mito_engine_options::{COMPACTION_OVERRIDE, COMPACTION_TYPE};
-use table::requests::{FILE_TABLE_META_KEY, TableOptions};
+use table::requests::{
+    FILE_TABLE_META_KEY, RELATIONAL_CONNECTION_KEY, RELATIONAL_META_KEY,
+    RELATIONAL_REMOTE_TABLE_KEY, RelationalOptions, TableOptions,
+};
 use table::table_reference::TableReference;
 #[cfg(feature = "enterprise")]
 pub use trigger::to_create_trigger_task_expr;
@@ -82,8 +87,9 @@ use crate::error::{
     BuildCreateExprOnInsertionSnafu, ColumnDataTypeSnafu, ConvertColumnDefaultConstraintSnafu,
     ConvertIdentifierSnafu, EncodeJsonSnafu, ExternalSnafu, FindNewColumnsOnInsertionSnafu,
     IllegalPrimaryKeysDefSnafu, InferFileTableSchemaSnafu, InvalidColumnDefSnafu,
-    InvalidFlowNameSnafu, InvalidSqlSnafu, NotSupportedSnafu, ParseSqlSnafu, ParseSqlValueSnafu,
-    PrepareFileTableSnafu, Result, SchemaIncompatibleSnafu, UnrecognizedTableOptionSnafu,
+    InvalidFlowNameSnafu, InvalidSqlSnafu, MissingRelationalOptionSnafu, NotSupportedSnafu,
+    ParseSqlSnafu, ParseSqlValueSnafu, PrepareFileTableSnafu, RelationalTimeIndexNotSupportedSnafu,
+    ReservedTimeIndexColumnSnafu, Result, SchemaIncompatibleSnafu, UnrecognizedTableOptionSnafu,
 };
 
 pub fn create_table_expr_by_column_schemas(
@@ -145,17 +151,240 @@ pub(crate) async fn create_external_expr(
     create: CreateExternalTable,
     query_ctx: &QueryContextRef,
     local_file_access: &LocalFileAccess,
+    remote_storage_access: &RemoteStorageAccess,
 ) -> Result<CreateTableExpr> {
     let (catalog_name, schema_name, table_name) =
         table_idents_to_full_name(&create.name, query_ctx)
             .map_err(BoxedError::new)
             .context(ExternalSnafu)?;
 
+    if create.engine == RELATIONAL_ENGINE {
+        create_relational_expr(create, query_ctx, catalog_name, schema_name, table_name).await
+    } else {
+        create_file_expr(
+            create,
+            query_ctx,
+            local_file_access,
+            remote_storage_access,
+            catalog_name,
+            schema_name,
+            table_name,
+        )
+        .await
+    }
+}
+
+async fn create_relational_expr(
+    create: CreateExternalTable,
+    query_ctx: &QueryContextRef,
+    catalog_name: String,
+    schema_name: String,
+    table_name: String,
+) -> Result<CreateTableExpr> {
+    let connection = create
+        .options
+        .get(RELATIONAL_CONNECTION_KEY)
+        .context(MissingRelationalOptionSnafu {
+            name: RELATIONAL_CONNECTION_KEY,
+        })?
+        .to_string();
+    let remote_table = create
+        .options
+        .get(RELATIONAL_REMOTE_TABLE_KEY)
+        .context(MissingRelationalOptionSnafu {
+            name: RELATIONAL_REMOTE_TABLE_KEY,
+        })?
+        .to_string();
+
+    let remote_columns = crate::relational::fetch_mysql_columns(&connection, &remote_table).await?;
+    build_relational_expr(
+        create,
+        query_ctx,
+        catalog_name,
+        schema_name,
+        table_name,
+        RelationalOptions {
+            connection,
+            remote_table,
+        },
+        &remote_columns,
+    )
+}
+
+fn build_relational_expr(
+    create: CreateExternalTable,
+    query_ctx: &QueryContextRef,
+    catalog_name: String,
+    schema_name: String,
+    table_name: String,
+    options: RelationalOptions,
+    remote_columns: &[crate::relational::MySqlColumn],
+) -> Result<CreateTableExpr> {
     let mut table_options = create.options.into_map();
 
-    let (object_store, files) = prepare_file_table_files(&table_options, local_file_access)
-        .await
-        .context(PrepareFileTableSnafu)?;
+    let (time_index, primary_keys, table_column_schemas, remote_column_schemas) = if !create
+        .columns
+        .is_empty()
+    {
+        // Declared form: the user lists a subset of the remote table's
+        // columns, so only those columns are mapped and validated; the rest
+        // of the remote table is ignored.
+        //
+        // A relational external table has exactly one synthetic time index
+        // (`greptime_timestamp`), which is appended automatically below.
+        // Designating a remote column as the time index is not supported in
+        // v1, so an explicit `TIME INDEX(...)` constraint is rejected here,
+        // and the reserved `greptime_timestamp` name is rejected as a
+        // declared column.
+        ensure!(
+            !create
+                .constraints
+                .iter()
+                .any(|constraint| matches!(constraint, TableConstraint::TimeIndex { .. })),
+            RelationalTimeIndexNotSupportedSnafu
+        );
+
+        let primary_keys = find_primary_keys(&create.columns, &create.constraints)?;
+        // Build the user columns without a time index (pass an empty name so
+        // no column is tagged as the time index); the synthetic time index is
+        // appended afterwards via `file_column_schemas_to_table`.
+        let user_column_schemas =
+            columns_to_column_schemas(&create.columns, "", Some(&query_ctx.timezone()))?;
+
+        ensure!(
+            !user_column_schemas
+                .iter()
+                .any(|column| column.name == greptime_timestamp()),
+            ReservedTimeIndexColumnSnafu {
+                name: greptime_timestamp().to_string(),
+            }
+        );
+
+        let declared_names = user_column_schemas
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<HashSet<_>>();
+        let remote_types = remote_columns
+            .iter()
+            .filter(|column| declared_names.contains(column.name.as_str()))
+            .map(|column| {
+                crate::relational::map_mysql_column_type(&column.column_type)
+                    .map(|data_type| (column.name.as_str(), data_type))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        for column in &user_column_schemas {
+            let remote_type =
+                remote_types
+                    .get(column.name.as_str())
+                    .with_context(|| InvalidSqlSnafu {
+                        err_msg: format!(
+                            "column `{}` is not found in the remote table",
+                            column.name
+                        ),
+                    })?;
+            ensure!(
+                &column.data_type == remote_type,
+                InvalidSqlSnafu {
+                    err_msg: format!(
+                        "column `{}` has type {}, but the remote column has type {}; relational external tables require an exact type match",
+                        column.name, column.data_type, remote_type
+                    ),
+                }
+            );
+        }
+        // `INFORMATION_SCHEMA.COLUMNS` nullability is not (yet) read, so
+        // treat every remote column as nullable.
+        let remote_column_schemas: Vec<ColumnSchema> =
+            crate::relational::map_mysql_columns(remote_columns, Some(&declared_names))?
+                .into_iter()
+                .map(|column| ColumnSchema::new(column.name, column.data_type, true))
+                .collect();
+        // Append the single synthetic time index. Since no user column is a
+        // time index and `greptime_timestamp` is reserved, this is the only
+        // time-index column — and therefore the only synthetic column.
+        let (table_column_schemas, time_index) = file_column_schemas_to_table(&user_column_schemas);
+        (
+            time_index,
+            primary_keys,
+            table_column_schemas,
+            remote_column_schemas,
+        )
+    } else {
+        // Inferred form: expose all remote columns + a synthetic time
+        // index. Every remote column is mapped, so an unmappable type is
+        // rejected here. The synthetic column is reserved, so a remote
+        // column with the same name must be rejected rather than silently
+        // replaced.
+        let remote_column_schemas: Vec<ColumnSchema> =
+            crate::relational::map_mysql_columns(remote_columns, None)?
+                .into_iter()
+                .map(|column| ColumnSchema::new(column.name, column.data_type, true))
+                .collect();
+        let synthetic_time_index = greptime_timestamp();
+        ensure!(
+            !remote_column_schemas
+                .iter()
+                .any(|column| column.name == synthetic_time_index),
+            ReservedTimeIndexColumnSnafu {
+                name: synthetic_time_index.to_string(),
+            }
+        );
+        let (table_column_schemas, time_index) =
+            file_column_schemas_to_table(&remote_column_schemas);
+        // No user columns → no PRIMARY KEY to derive; external tables are read-only.
+        let primary_keys = vec![];
+        (
+            time_index,
+            primary_keys,
+            table_column_schemas,
+            remote_column_schemas,
+        )
+    };
+
+    check_file_to_table_schema_compatibility(&remote_column_schemas, &table_column_schemas)
+        .context(SchemaIncompatibleSnafu)?;
+
+    let column_defs = column_schemas_to_defs(table_column_schemas, &primary_keys)?;
+
+    let meta = options;
+    table_options.insert(
+        RELATIONAL_META_KEY.to_string(),
+        serde_json::to_string(&meta).context(EncodeJsonSnafu)?,
+    );
+    // Drop the raw options so the plaintext connection isn't persisted twice
+    // nor echoed back by `SHOW CREATE TABLE`.
+    table_options.remove(RELATIONAL_CONNECTION_KEY);
+    table_options.remove(RELATIONAL_REMOTE_TABLE_KEY);
+
+    Ok(CreateTableExpr {
+        catalog_name,
+        schema_name,
+        table_name,
+        desc: String::default(),
+        column_defs,
+        time_index,
+        primary_keys,
+        create_if_not_exists: create.if_not_exists,
+        table_options,
+        table_id: None,
+        engine: create.engine.clone(),
+    })
+}
+
+async fn create_file_expr(
+    create: CreateExternalTable,
+    query_ctx: &QueryContextRef,
+    local_file_access: &LocalFileAccess,
+    remote_storage_access: &RemoteStorageAccess,
+    catalog_name: String,
+    schema_name: String,
+    table_name: String,
+) -> Result<CreateTableExpr> {
+    let mut table_options = create.options.into_map();
+    let (object_store, files) =
+        prepare_file_table_files(&table_options, local_file_access, remote_storage_access)
+            .await
+            .context(PrepareFileTableSnafu)?;
 
     let file_column_schemas = infer_file_table_schema(&object_store, &files, &table_options)
         .await
@@ -190,7 +419,7 @@ pub(crate) async fn create_external_expr(
     );
 
     let column_defs = column_schemas_to_defs(table_column_schemas, &primary_keys)?;
-    let expr = CreateTableExpr {
+    Ok(CreateTableExpr {
         catalog_name,
         schema_name,
         table_name,
@@ -202,9 +431,7 @@ pub(crate) async fn create_external_expr(
         table_options,
         table_id: None,
         engine: create.engine.clone(),
-    };
-
-    Ok(expr)
+    })
 }
 
 /// Convert `CreateTable` statement to [`CreateTableExpr`] gRPC request.
@@ -319,6 +546,18 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
 
         // Handle column extensions (fulltext, inverted index, skipping index)
         let mut extensions = ColumnExtensions::default();
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.hll_options() {
+            extensions.hll_precision = Some(options.precision);
+        }
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.mg_options() {
+            extensions.mg_capacity = Some(options.capacity);
+        }
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.kll_options() {
+            extensions.kll_capacity = Some(options.capacity);
+        }
 
         // Add fulltext index options if present
         if let Ok(Some(opt)) = column_schema.fulltext_options()
@@ -805,6 +1044,17 @@ fn json_settings_to_proto(settings: JsonSettings) -> Result<PbJsonSettings> {
                 path: hint.path,
                 data_type: data_type as i32,
                 datatype_extension,
+                inverted_index: hint.inverted_index,
+                fulltext_index: hint
+                    .fulltext_index
+                    .map(column_def::json_fulltext_options_to_proto),
+                skipping_index: hint.skipping_index.map(|options| JsonSkippingIndexOptions {
+                    granularity: options.granularity,
+                    index_type: match options.index_type {
+                        SkippingIndexType::BloomFilter => PbSkippingIndexType::BloomFilter.into(),
+                    },
+                    false_positive_rate: options.false_positive_rate(),
+                }),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -824,6 +1074,14 @@ pub(crate) fn to_alter_table_expr(
         table_idents_to_full_name(alter_table.table_name(), query_ctx)
             .map_err(BoxedError::new)
             .context(ExternalSnafu)?;
+
+    // SQL must not reach the gRPC entry point's default-schema fallback.
+    ensure!(
+        !schema_name.is_empty(),
+        crate::error::SchemaNotFoundSnafu {
+            schema_info: &schema_name
+        }
+    );
 
     let kind = match alter_table.alter_operation {
         AlterTableOperation::AddConstraint(_) => {
@@ -953,6 +1211,33 @@ pub(crate) fn to_alter_table_expr(
                         false_positive_rate: options.false_positive_rate(),
                     })),
                 },
+                sql::statements::alter::SetIndexOperation::Hll {
+                    column_name,
+                    precision,
+                } => SetIndex {
+                    options: Some(set_index::Options::Hll(SetHll {
+                        column_name: column_name.value,
+                        precision: precision.into(),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Kll {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Kll(SetKll {
+                        column_name: column_name.value,
+                        capacity: capacity.into(),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Mg {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Mg(SetMg {
+                        column_name: column_name.value,
+                        capacity,
+                    })),
+                },
                 sql::statements::alter::SetIndexOperation::Inverted { column_name } => SetIndex {
                     options: Some(set_index::Options::Inverted(SetInverted {
                         column_name: column_name.value,
@@ -988,6 +1273,21 @@ pub(crate) fn to_alter_table_expr(
                         })),
                     }
                 }
+                sql::statements::alter::UnsetIndexOperation::Hll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Hll(UnsetHll {
+                        column_name: column_name.value,
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Kll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Kll(UnsetKll {
+                        column_name: column_name.value,
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Mg { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Mg(UnsetMg {
+                        column_name: column_name.value,
+                    })),
+                },
                 sql::statements::alter::UnsetIndexOperation::Inverted { column_name } => {
                     UnsetIndex {
                         options: Some(unset_index::Options::Inverted(UnsetInverted {
@@ -1119,6 +1419,13 @@ pub fn to_create_flow_task_expr(
         .map(|s| s.to_owned())
         .unwrap_or(query_ctx.current_schema());
 
+    ensure!(
+        !schema.is_empty(),
+        crate::error::SchemaNotFoundSnafu {
+            schema_info: &schema
+        }
+    );
+
     let sink_table_name = TableName {
         catalog_name: catalog,
         schema_name: schema,
@@ -1141,6 +1448,13 @@ pub fn to_create_flow_task_expr(
                 .schema()
                 .map(|s| s.to_string())
                 .unwrap_or(query_ctx.current_schema());
+
+            ensure!(
+                !schema.is_empty(),
+                crate::error::SchemaNotFoundSnafu {
+                    schema_info: &schema
+                }
+            );
 
             let table_name = TableName {
                 catalog_name: catalog,
@@ -1197,13 +1511,18 @@ fn sanitize_flow_name(mut flow_name: ObjectName) -> Result<String> {
 mod tests {
     use std::collections::HashMap;
 
+    use crate::error::Error;
+    use crate::relational::{MySqlColumn, MySqlColumnType};
     use api::v1::{SetDatabaseOptions, UnsetDatabaseOptions};
     use datatypes::extension::json::is_json2_extension_type;
+    use datatypes::json::{JsonSettings, JsonTypeHint};
+    use datatypes::schema::{FulltextOptions, SkippingIndexOptions};
     use datatypes::value::Value;
     use session::context::{QueryContext, QueryContextBuilder};
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
     use sql::statements::statement::Statement;
+    use store_api::region_request::{AlterKind as RegionAlterKind, RegionAlterRequest};
     use store_api::storage::ColumnDefaultConstraint;
 
     use super::*;
@@ -1437,6 +1756,39 @@ SELECT * FROM tql;
             "greptime.public.tql",
             to_dot_sep(expr.source_table_names[0].clone())
         );
+    }
+
+    #[test]
+    fn test_create_flow_requires_schema_for_unqualified_tables() {
+        let ctx = QueryContext::arc();
+        ctx.set_current_schema("");
+        for (sink, source, valid) in [
+            ("sink", "public.source", false),
+            ("public.sink", "source", false),
+            ("public.sink", "public.source", true),
+        ] {
+            let sql = format!("CREATE FLOW test_flow SINK TO {sink} AS SELECT * FROM {source}");
+            let stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+            let Statement::CreateFlow(flow) = stmt else {
+                unreachable!()
+            };
+            let result = to_create_flow_task_expr(flow, &ctx);
+            if valid {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(crate::error::Error::SchemaNotFound { ref schema_info, .. }) if schema_info.is_empty()),
+                    "{result:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1850,8 +2202,73 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
+    fn test_json_settings_roundtrip() {
+        let mut cases = vec![JsonSettings::default(), JsonSettings::new_v2()];
+        for backend in [FulltextBackend::Bloom, FulltextBackend::Tantivy] {
+            let options =
+                FulltextOptions::new(true, FulltextAnalyzer::Chinese, true, backend, 8, 0.05)
+                    .unwrap();
+            cases.push(
+                JsonSettings::try_new(
+                    vec![
+                        JsonTypeHint {
+                            path: vec!["nested".into(), "message".into()],
+                            data_type: ConcreteDataType::string_datatype(),
+                            inverted_index: true,
+                            skipping_index: Some(
+                                SkippingIndexOptions::new(8, 0.05, SkippingIndexType::BloomFilter)
+                                    .unwrap(),
+                            ),
+                            fulltext_index: Some(options),
+                        },
+                        JsonTypeHint {
+                            path: vec!["count".into()],
+                            data_type: ConcreteDataType::int64_datatype(),
+                            inverted_index: false,
+                            skipping_index: None,
+                            fulltext_index: None,
+                        },
+                    ],
+                    Some(0),
+                )
+                .unwrap(),
+            );
+        }
+        for settings in cases {
+            let wire = json_settings_to_proto(settings.clone()).unwrap();
+            let set_settings = api::v1::SetJsonSettings {
+                column_name: "payload".into(),
+                settings: Some(wire),
+            };
+            let expr = api::v1::AlterTableExpr {
+                kind: Some(AlterTableKind::SetJsonSettings(set_settings.clone())),
+                ..Default::default()
+            };
+            let request = common_grpc_expr::alter_expr_to_request(1, expr, None).unwrap();
+            let table::requests::AlterKind::SetJsonSettings { request } = request.alter_kind else {
+                panic!("expected JSON settings request");
+            };
+            assert_eq!(settings, request.settings);
+            let request = RegionAlterRequest::try_from(api::v1::region::AlterRequest {
+                kind: Some(api::v1::region::alter_request::Kind::SetJsonSettings(
+                    set_settings,
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+            let RegionAlterKind::SetJsonSettings {
+                settings: decoded, ..
+            } = request.kind
+            else {
+                panic!("expected JSON settings region request");
+            };
+            assert_eq!(settings, decoded);
+        }
+    }
+
+    #[test]
     fn test_to_alter_set_json_settings_expr() {
-        let sql = "ALTER TABLE monitor MODIFY COLUMN payload JSON2 (service STRING);";
+        let sql = "ALTER TABLE monitor MODIFY COLUMN payload JSON2 (service STRING INVERTED INDEX SKIPPING INDEX WITH (granularity='8'), message STRING);";
         let stmt =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap()
@@ -1870,8 +2287,18 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert_eq!("payload", modify.column_name);
         let settings = modify.settings.as_ref().unwrap();
         assert_eq!(Some(100), settings.max_auto_expanded_paths);
-        assert_eq!(1, settings.type_hints.len());
+        assert_eq!(2, settings.type_hints.len());
         assert_eq!(["service"], &settings.type_hints[0].path[..]);
+        assert!(settings.type_hints[0].inverted_index);
+        assert_eq!(
+            settings.type_hints[0]
+                .skipping_index
+                .as_ref()
+                .unwrap()
+                .granularity,
+            8
+        );
+        assert!(!settings.type_hints[1].inverted_index);
 
         let sql = "ALTER TABLE monitor MODIFY COLUMN payload JSON2;";
         let stmt =
@@ -2149,5 +2576,163 @@ WITH(
         let create_table = expr_to_create(&expr, Some('`')).unwrap();
         let new_sql = format!("{:#}", create_table);
         assert_eq!(sql, new_sql);
+    }
+
+    fn build_relational_expr_from_sql(
+        sql: &str,
+        remote_columns: &[MySqlColumn],
+    ) -> Result<CreateTableExpr> {
+        let stmt =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap();
+        let Statement::CreateExternalTable(create) = stmt else {
+            unreachable!()
+        };
+        build_relational_expr(
+            create,
+            &QueryContext::arc(),
+            "greptime".to_string(),
+            "public".to_string(),
+            "external_t".to_string(),
+            RelationalOptions {
+                connection: "mysql://root:secret@127.0.0.1:3306/testdb".to_string(),
+                remote_table: "testdb.sample".to_string(),
+            },
+            remote_columns,
+        )
+    }
+
+    #[test]
+    fn test_build_relational_expr_inferred() {
+        let sql = "CREATE EXTERNAL TABLE external_t ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let remote_columns = vec![
+            MySqlColumn {
+                name: "id".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "name".into(),
+                column_type: MySqlColumnType::new("varchar"),
+            },
+        ];
+        let expr = build_relational_expr_from_sql(sql, &remote_columns).unwrap();
+        let names: Vec<&str> = expr
+            .column_defs
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(names, ["id", "name", "greptime_timestamp"]);
+        assert_eq!(expr.time_index, "greptime_timestamp");
+        assert!(expr.primary_keys.is_empty());
+    }
+
+    #[test]
+    fn test_build_relational_expr_inferred_reserved_timestamp() {
+        let sql = "CREATE EXTERNAL TABLE external_t ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let remote_columns = vec![
+            MySqlColumn {
+                name: "id".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "greptime_timestamp".into(),
+                column_type: MySqlColumnType::new("timestamp"),
+            },
+        ];
+        let err = build_relational_expr_from_sql(sql, &remote_columns).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ReservedTimeIndexColumn { ref name, .. } if name.as_str() == "greptime_timestamp"
+        ));
+    }
+
+    #[test]
+    fn test_build_relational_expr_declared() {
+        // A relational external table has exactly one synthetic time index
+        // (`greptime_timestamp`), which is appended automatically; the declared
+        // column list must not carry a `TIME INDEX`.
+        let sql = "CREATE EXTERNAL TABLE external_t (host INT, ts TIMESTAMP) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let remote_columns = vec![
+            MySqlColumn {
+                name: "host".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "ts".into(),
+                column_type: MySqlColumnType::new("timestamp").with_fsp(3),
+            },
+            MySqlColumn {
+                name: "name".into(),
+                column_type: MySqlColumnType::new("varchar"),
+            },
+        ];
+        let expr = build_relational_expr_from_sql(sql, &remote_columns).unwrap();
+        let names: Vec<&str> = expr
+            .column_defs
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(names, ["host", "ts", "greptime_timestamp"]);
+        assert_eq!(expr.time_index, "greptime_timestamp");
+        assert!(expr.primary_keys.is_empty());
+    }
+
+    #[test]
+    fn test_build_relational_expr_declared_time_index_rejected() {
+        // Designating a remote column as the time index is not supported.
+        let sql = "CREATE EXTERNAL TABLE external_t (host INT, ts TIMESTAMP, TIME INDEX(ts)) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let remote_columns = vec![
+            MySqlColumn {
+                name: "host".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "ts".into(),
+                column_type: MySqlColumnType::new("timestamp").with_fsp(3),
+            },
+        ];
+        let err = build_relational_expr_from_sql(sql, &remote_columns).unwrap_err();
+        assert!(matches!(err, Error::RelationalTimeIndexNotSupported { .. }));
+    }
+
+    #[test]
+    fn test_build_relational_expr_declared_missing_column() {
+        let sql = "CREATE EXTERNAL TABLE external_t (host INT, missing INT, ts TIMESTAMP) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let remote_columns = vec![
+            MySqlColumn {
+                name: "host".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "ts".into(),
+                column_type: MySqlColumnType::new("timestamp").with_fsp(3),
+            },
+        ];
+        let err = build_relational_expr_from_sql(sql, &remote_columns).unwrap_err();
+        assert!(matches!(err, Error::InvalidSql { .. }));
+    }
+
+    #[test]
+    fn test_build_relational_expr_declared_reserved_timestamp() {
+        // `greptime_timestamp` is reserved for the synthetic time index, so a
+        // declared column with that name must be rejected.
+        let sql = "CREATE EXTERNAL TABLE external_t (host INT, greptime_timestamp TIMESTAMP) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let remote_columns = vec![
+            MySqlColumn {
+                name: "host".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "greptime_timestamp".into(),
+                column_type: MySqlColumnType::new("timestamp"),
+            },
+        ];
+        let err = build_relational_expr_from_sql(sql, &remote_columns).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ReservedTimeIndexColumn { ref name, .. } if name.as_str() == "greptime_timestamp"
+        ));
     }
 }

@@ -28,6 +28,7 @@ use auth::{
     PermissionTableTarget, PermissionTableTargets,
 };
 use client::OutputData;
+use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
 use common_catalog::{format_full_table_name, parse_optional_catalog_and_schema_from_db_string};
 use common_error::ext::BoxedError;
 use common_meta::rpc::ddl::TriggerReason;
@@ -35,9 +36,12 @@ use common_query::Output;
 use common_query::prelude::{GREPTIME_PHYSICAL_TABLE, greptime_value};
 use common_recordbatch::RecordBatches;
 use common_telemetry::{debug, tracing};
+use datatypes::data_type::ConcreteDataType;
+use datatypes::schema::Schema;
 use operator::insert::{
-    AutoCreateTableType, InserterRef, PerTableSemanticIndex, apply_per_table_semantic_options,
-    build_create_table_expr, fill_table_options_for_create, parse_per_table_semantic_index,
+    AutoCreateTableType, ExemplarBatch, InserterRef, PerTableSemanticIndex,
+    apply_per_table_semantic_options, build_create_table_expr, fill_table_options_for_create,
+    parse_per_table_semantic_index,
 };
 use operator::statement::StatementExecutor;
 use prost::Message;
@@ -52,16 +56,15 @@ use servers::query_handler::{
     PromStoreProtocolHandler, PromStoreProtocolHandlerRef, PromStoreResponse,
 };
 use session::context::QueryContextRef;
-use snafu::{OptionExt, ResultExt};
-use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
-use store_api::mito_engine_options::SST_FORMAT_KEY;
+use snafu::{OptionExt, ResultExt, ensure};
+use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::TableRef;
 use table::table_reference::TableReference;
 use tracing::instrument;
 
 use crate::error::{
     AmbiguousValueColumnSnafu, CatalogSnafu, ColumnNotFoundSnafu, ExecLogicalPlanSnafu,
-    PromStoreRemoteQueryPlanSnafu, ReadTableSnafu, Result,
+    InvalidPromRemoteReadSchemaSnafu, PromStoreRemoteQueryPlanSnafu, ReadTableSnafu, Result,
 };
 use crate::instance::Instance;
 
@@ -72,34 +75,6 @@ struct RemoteQueryOutput {
     timestamp_column_name: String,
     value_column_name: String,
     output: Output,
-}
-
-fn auto_create_table_type_for_prom_remote_write(
-    ctx: &QueryContextRef,
-    with_metric_engine: bool,
-) -> AutoCreateTableType {
-    if with_metric_engine {
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-            .to_string();
-        AutoCreateTableType::Logical(physical_table)
-    } else {
-        AutoCreateTableType::Physical
-    }
-}
-
-fn required_physical_table_for_create_type(create_type: &AutoCreateTableType) -> Option<&str> {
-    match create_type {
-        AutoCreateTableType::Logical(physical_table) => Some(physical_table.as_str()),
-        _ => None,
-    }
-}
-
-fn fill_metric_physical_table_options(table_options: &mut HashMap<String, String>) {
-    // We always enforce flat format in this ingestion path.
-    table_options.insert(SST_FORMAT_KEY.to_string(), "flat".to_string());
-    table_options.insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
 }
 
 #[inline]
@@ -172,7 +147,7 @@ async fn to_query_result(
     })
 }
 
-fn resolve_column_names(table_name: &str, table: &TableRef) -> Result<String> {
+fn resolve_value_column_name(table_name: &str, table: &TableRef) -> Result<String> {
     let columns = table
         .field_columns()
         .map(|column| column.name)
@@ -196,6 +171,29 @@ fn resolve_column_names(table_name: &str, table: &TableRef) -> Result<String> {
         }
         .fail(),
     }
+}
+
+fn ensure_string_label_columns(
+    schema: &Schema,
+    timestamp_column_name: &str,
+    value_column_name: &str,
+) -> Result<()> {
+    for column in schema.column_schemas() {
+        if column.name == timestamp_column_name || column.name == value_column_name {
+            continue;
+        }
+        // All remaining columns are emitted as labels, including non-key columns.
+        ensure!(
+            matches!(column.data_type, ConcreteDataType::String(_)),
+            InvalidPromRemoteReadSchemaSnafu {
+                detail: format!(
+                    "Prometheus remote read only supports string labels: column '{}' has type {:?}",
+                    column.name, column.data_type
+                ),
+            }
+        );
+    }
+    Ok(())
 }
 
 impl Instance {
@@ -232,7 +230,9 @@ impl Instance {
             .name
             .clone();
 
-        let value_column_name = resolve_column_names(table_name, &table)?;
+        let value_column_name = resolve_value_column_name(table_name, &table)?;
+
+        ensure_string_label_columns(&table.schema(), &timestamp_column_name, &value_column_name)?;
 
         let dataframe = self
             .query_engine
@@ -288,34 +288,34 @@ impl Instance {
 
 #[async_trait]
 impl PendingRowsSchemaAlterer for Instance {
+    fn auto_create_enabled(&self, ctx: &QueryContextRef) -> bool {
+        // An invalid hint also falls back; the ordinary path reports it.
+        self.inserter
+            .auto_create_disabled_reason(ctx)
+            .is_ok_and(|reason| reason.is_none())
+    }
+
     async fn create_tables_if_missing_batch(
         &self,
         catalog: &str,
         schema: &str,
         tables: &[(&str, &[api::v1::ColumnSchema])],
-        with_metric_engine: bool,
         ctx: QueryContextRef,
     ) -> ServerResult<()> {
         if tables.is_empty() {
             return Ok(());
         }
 
-        let create_type = auto_create_table_type_for_prom_remote_write(&ctx, with_metric_engine);
-        if let Some(physical_table) = required_physical_table_for_create_type(&create_type) {
-            self.create_metric_physical_table_if_missing(
-                catalog,
-                schema,
-                physical_table,
-                ctx.clone(),
-            )
-            .await?;
-        }
-
-        let engine = if matches!(create_type, AutoCreateTableType::Logical(_)) {
-            METRIC_ENGINE_NAME
-        } else {
-            common_catalog::consts::default_engine()
-        };
+        let physical_table = ctx
+            .extension(PHYSICAL_TABLE_PARAM)
+            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
+            .to_string();
+        self.inserter
+            .create_physical_table_on_demand(&ctx, physical_table.clone(), &self.statement_executor)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)?;
+        let create_type = AutoCreateTableType::Logical(physical_table);
 
         // Check which tables actually still need to be created (may have been
         // concurrently created by another request).
@@ -333,9 +333,10 @@ impl PendingRowsSchemaAlterer for Instance {
             }
 
             let table_ref = TableReference::full(catalog, schema, table_name);
-            let mut create_table_expr = build_create_table_expr(&table_ref, request_schema, engine)
-                .map_err(BoxedError::new)
-                .context(error::ExecuteGrpcQuerySnafu)?;
+            let mut create_table_expr =
+                build_create_table_expr(&table_ref, request_schema, METRIC_ENGINE_NAME)
+                    .map_err(BoxedError::new)
+                    .context(error::ExecuteGrpcQuerySnafu)?;
 
             let mut table_options = std::collections::HashMap::with_capacity(4);
             fill_table_options_for_create(&mut table_options, &create_type, &ctx);
@@ -358,37 +359,11 @@ impl PendingRowsSchemaAlterer for Instance {
             return Ok(());
         }
 
-        match create_type {
-            AutoCreateTableType::Logical(_) => {
-                // Use the batch API for logical tables.
-                self.statement_executor
-                    .create_logical_tables(&create_exprs, ctx, TriggerReason::AutoCreate)
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteGrpcQuerySnafu)?;
-            }
-            AutoCreateTableType::Physical => {
-                // Physical tables don't have a batch DDL path; create one at a time.
-                for mut expr in create_exprs {
-                    expr.table_options
-                        .insert(SST_FORMAT_KEY.to_string(), "flat".to_string());
-                    self.statement_executor
-                        .create_table_inner(&mut expr, None, ctx.clone(), TriggerReason::AutoCreate)
-                        .await
-                        .map_err(BoxedError::new)
-                        .context(error::ExecuteGrpcQuerySnafu)?;
-                }
-            }
-            create_type => {
-                return error::InvalidPromRemoteRequestSnafu {
-                    msg: format!(
-                        "prom remote write only supports logical or physical auto-create: {}",
-                        create_type.as_str()
-                    ),
-                }
-                .fail();
-            }
-        }
+        self.statement_executor
+            .create_logical_tables(&create_exprs, ctx, TriggerReason::AutoCreate)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)?;
 
         Ok(())
     }
@@ -487,6 +462,90 @@ impl Instance {
 
 #[async_trait]
 impl PromStoreProtocolHandler for Instance {
+    async fn prepare_metric_write(
+        &self,
+        request: RowInsertRequests,
+        ctx: QueryContextRef,
+    ) -> ServerResult<operator::insert::PreparedMetricInserts> {
+        let physical_table = ctx
+            .extension(PHYSICAL_TABLE_PARAM)
+            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
+            .to_string();
+        self.inserter
+            .prepare_metric_row_inserts(request, ctx, &self.statement_executor, physical_table)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)
+    }
+
+    async fn write_prepared_metric(
+        &self,
+        request: operator::insert::PreparedMetricInserts,
+        ctx: QueryContextRef,
+    ) -> ServerResult<Output> {
+        self.inserter
+            .handle_prepared_metric_inserts(request, ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)
+    }
+
+    async fn write_exemplars_prepared(
+        &self,
+        exemplars: ExemplarBatch,
+        ctx: QueryContextRef,
+    ) -> ServerResult<Output> {
+        self.write_exemplars_with_sources(exemplars, ctx, &[]).await
+    }
+
+    async fn write_exemplars_with_sources(
+        &self,
+        exemplars: ExemplarBatch,
+        ctx: QueryContextRef,
+        sources: &[table::metadata::TableInfoRef],
+    ) -> ServerResult<Output> {
+        self.inserter
+            .handle_exemplar_inserts(exemplars, ctx, &self.statement_executor, sources)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)
+    }
+
+    async fn pre_write_exemplars(
+        &self,
+        exemplars: &ExemplarBatch,
+        ctx: QueryContextRef,
+    ) -> ServerResult<()> {
+        self.plugins
+            .get::<PermissionCheckerRef>()
+            .as_ref()
+            .check_permission(ctx.current_user(), PermissionReq::Action(PROM_STORE_WRITE))
+            .context(AuthSnafu)?;
+        let interceptor_ref = self
+            .plugins
+            .get::<PromStoreProtocolInterceptorRef<servers::error::Error>>();
+        interceptor_ref.pre_write_exemplars(exemplars, ctx.clone())?;
+        if exemplars.is_empty() {
+            return Ok(());
+        }
+        let mut targets = Vec::with_capacity(1 + exemplars.sources().len());
+        targets.push(PermissionTableTarget::new(
+            ctx.current_catalog(),
+            ctx.current_schema(),
+            METRICS_EXEMPLARS_TABLE,
+        ));
+        targets.extend(exemplars.sources().iter().map(|name| {
+            PermissionTableTarget::new(ctx.current_catalog(), ctx.current_schema(), name)
+        }));
+        self.check_table_permission(
+            &ctx,
+            PermissionReq::Action(PROM_STORE_WRITE),
+            PermissionTableTargets::resolved(targets),
+        )
+        .context(AuthSnafu)?;
+        Ok(())
+    }
+
     async fn pre_write(
         &self,
         request: &RowInsertRequests,
@@ -594,14 +653,12 @@ impl PromStoreProtocolHandler for Instance {
                     .context(error::ExecuteQuerySnafu)?;
             }
         }
-        let targets = self
-            .resolve_query_permission_targets(
-                PermissionTableTargets::resolved(query_targets.clone()),
-                &ctx,
-            )
-            .await?;
-        self.check_table_permission(&ctx, PermissionReq::Action(PROM_STORE_READ), targets)
-            .context(AuthSnafu)?;
+        self.check_server_table_permission(
+            &ctx,
+            PermissionReq::Action(PROM_STORE_READ),
+            PermissionTableTargets::resolved(query_targets.clone()),
+        )
+        .await?;
 
         let response_type = negotiate_response_type(&request.accepted_response_types)?;
 
@@ -609,7 +666,8 @@ impl PromStoreProtocolHandler for Instance {
             prom_store::validate_matchers(&query.matchers)?;
         }
 
-        // TODO(dennis): use read_hints to speedup query if possible
+        // query_to_plan intersects valid time hints with each query's outer range.
+        // Other hints do not change raw samples or labels.
         let results = self
             .handle_remote_queries(ctx, &request.queries, &query_targets)
             .await?;
@@ -666,61 +724,6 @@ impl PromStoreProtocolHandler for Instance {
             }
             .fail(),
         }
-    }
-}
-
-impl Instance {
-    async fn create_metric_physical_table_if_missing(
-        &self,
-        catalog: &str,
-        schema: &str,
-        physical_table: &str,
-        ctx: QueryContextRef,
-    ) -> ServerResult<()> {
-        let table = self
-            .catalog_manager()
-            .table(catalog, schema, physical_table, Some(ctx.as_ref()))
-            .await
-            .map_err(BoxedError::new)
-            .context(error::ExecuteGrpcQuerySnafu)?;
-        if table.is_some() {
-            return Ok(());
-        }
-
-        let table_ref = TableReference::full(catalog, schema, physical_table);
-        let default_schema = vec![
-            api::v1::ColumnSchema {
-                column_name: common_query::prelude::greptime_timestamp().to_string(),
-                datatype: api::v1::ColumnDataType::TimestampMillisecond as i32,
-                semantic_type: api::v1::SemanticType::Timestamp as i32,
-                datatype_extension: None,
-                options: None,
-            },
-            api::v1::ColumnSchema {
-                column_name: common_query::prelude::greptime_value().to_string(),
-                datatype: api::v1::ColumnDataType::Float64 as i32,
-                semantic_type: api::v1::SemanticType::Field as i32,
-                datatype_extension: None,
-                options: None,
-            },
-        ];
-        let mut create_table_expr = build_create_table_expr(
-            &table_ref,
-            &default_schema,
-            common_catalog::consts::default_engine(),
-        )
-        .map_err(BoxedError::new)
-        .context(error::ExecuteGrpcQuerySnafu)?;
-        create_table_expr.engine = METRIC_ENGINE_NAME.to_string();
-        fill_metric_physical_table_options(&mut create_table_expr.table_options);
-
-        self.statement_executor
-            .create_table_inner(&mut create_table_expr, None, ctx, TriggerReason::AutoCreate)
-            .await
-            .map_err(BoxedError::new)
-            .context(error::ExecuteGrpcQuerySnafu)?;
-
-        Ok(())
     }
 }
 
@@ -817,68 +820,79 @@ mod tests {
     use std::sync::Arc;
 
     use api::prom_store::remote::LabelMatcher;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use session::context::QueryContext;
 
     use super::*;
 
     #[test]
-    fn test_auto_create_table_type_for_prom_remote_write_metric_engine() {
-        let mut query_ctx = QueryContext::with(
-            common_catalog::consts::DEFAULT_CATALOG_NAME,
-            common_catalog::consts::DEFAULT_SCHEMA_NAME,
-        );
-        query_ctx.set_extension(PHYSICAL_TABLE_PARAM, "metric_physical".to_string());
-        let ctx = Arc::new(query_ctx);
-
-        let create_type = auto_create_table_type_for_prom_remote_write(&ctx, true);
-        match create_type {
-            AutoCreateTableType::Logical(physical) => assert_eq!(physical, "metric_physical"),
-            _ => panic!("expected logical table create type"),
+    fn test_native_histogram_remote_read_response_negotiation() {
+        for accepted in [
+            vec![],
+            vec![ResponseType::Samples as i32],
+            vec![
+                ResponseType::StreamedXorChunks as i32,
+                ResponseType::Samples as i32,
+            ],
+        ] {
+            assert_eq!(
+                negotiate_response_type(&accepted).unwrap(),
+                ResponseType::Samples
+            );
         }
+        assert!(negotiate_response_type(&[ResponseType::StreamedXorChunks as i32]).is_err());
     }
 
     #[test]
-    fn test_auto_create_table_type_for_prom_remote_write_without_metric_engine() {
-        let ctx = Arc::new(QueryContext::with(
-            common_catalog::consts::DEFAULT_CATALOG_NAME,
-            common_catalog::consts::DEFAULT_SCHEMA_NAME,
-        ));
+    fn test_remote_read_label_types() {
+        use datatypes::schema::ColumnSchema;
 
-        let create_type = auto_create_table_type_for_prom_remote_write(&ctx, false);
-        match create_type {
-            AutoCreateTableType::Physical => {}
-            _ => panic!("expected physical table create type"),
+        for (label_type, supported) in [
+            (ConcreteDataType::string_datatype(), true),
+            (ConcreteDataType::large_string_datatype(), true),
+            (ConcreteDataType::utf8_view_datatype(), true),
+            (ConcreteDataType::binary_datatype(), false),
+            (ConcreteDataType::binary_view_datatype(), false),
+            (ConcreteDataType::json_datatype(), false),
+            (ConcreteDataType::vector_datatype(3), false),
+            (ConcreteDataType::int64_datatype(), false),
+            (ConcreteDataType::boolean_datatype(), false),
+            (
+                common_query::native_histogram::native_histogram_value_type().clone(),
+                false,
+            ),
+        ] {
+            let schema = Schema::new(vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                ColumnSchema::new("value", label_type.clone(), true),
+                ColumnSchema::new("label", ConcreteDataType::string_datatype(), true),
+            ]);
+            // Value columns are validated separately, regardless of their type.
+            ensure_string_label_columns(&schema, "ts", "value").unwrap();
+
+            let result = ensure_string_label_columns(&schema, "ts", "label");
+            assert_eq!(supported, result.is_ok(), "{label_type:?}");
+            if let Err(err) = result {
+                assert!(matches!(
+                    err,
+                    crate::error::Error::InvalidPromRemoteReadSchema { .. }
+                ));
+                assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+                assert!(
+                    err.to_string()
+                        .starts_with("Invalid Prometheus remote read schema: ")
+                );
+                assert!(
+                    err.to_string()
+                        .contains("only supports string labels: column 'value'")
+                );
+            }
         }
-    }
-
-    #[test]
-    fn test_required_physical_table_for_create_type() {
-        let logical = AutoCreateTableType::Logical("phy_table".to_string());
-        assert_eq!(
-            Some("phy_table"),
-            required_physical_table_for_create_type(&logical)
-        );
-
-        let physical = AutoCreateTableType::Physical;
-        assert_eq!(None, required_physical_table_for_create_type(&physical));
-    }
-
-    #[test]
-    fn test_metric_physical_table_options_forces_flat_sst_format() {
-        let mut table_options = HashMap::new();
-
-        fill_metric_physical_table_options(&mut table_options);
-
-        assert_eq!(
-            Some("flat"),
-            table_options.get(SST_FORMAT_KEY).map(String::as_str)
-        );
-        assert_eq!(
-            Some("true"),
-            table_options
-                .get(PHYSICAL_TABLE_METADATA_KEY)
-                .map(String::as_str)
-        );
     }
 
     fn query_with_database(database: &str) -> Query {

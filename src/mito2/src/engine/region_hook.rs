@@ -24,7 +24,7 @@
 //!   (see [`SstFileInfo`] and the coverage footnote).
 //!
 //! - [`on_manifest_updated`]: Fires after a manifest write is committed to the **live**
-//!   (normal) manifest directory. Writes to the staging directory (enter staging,
+//!   (normal) manifest directory. Actions staged in memory (enter staging,
 //!   operations during staging, the intermediate apply-staging edit) are suppressed —
 //!   their effects are accumulated and delivered in a single notification when the
 //!   staged actions are promoted to the live manifest. Receives the full
@@ -43,36 +43,53 @@
 //! ## Coverage
 //!
 //! Only manifest writes to the **normal** (live) manifest directory trigger
-//! `on_manifest_updated`. Writes to the staging manifest directory (operations
+//! `on_manifest_updated`. Actions staged in memory (operations
 //! that happen while the region is in staging mode) are intentionally suppressed:
 //! their effects are accumulated and delivered in a single notification when
-//! the staged actions are promoted to the live manifest via `exit_staging_on_success`.
+//! the staged actions are committed to the live manifest via `end_staging_locked`.
 //!
 //! | Scenario                     | `on_sst_files_written` | `on_manifest_updated` |
 //! |------------------------------|:----------------------:|:---------------------:|
 //! | Flush (memtable → SST)       | ✅ Yes                 | ✅ Yes                |
 //! | Local compaction             | ✅ Yes                 | ✅ Yes                |
-//! | Remote compaction            | ✅ (compactor node) ¹     | ✅ (compactor node) ¹    |
+//! | Pending WAL tail replay      | ✅ Yes                 | ✅ Yes                |
+//! | Remote compaction, per-unit  | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
+//! | Remote compaction, whole-plan | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
 //! | RegionEdit / bulk ingestion  | ❌ (files pre-written)  | ✅ Yes                |
 //! | Copy region                  | ❌ (object-store copy)  | ✅ Yes                |
 //! | Apply staging (promote)      | ❌ (delegates to edit)  | ✅ Yes ²               |
 //! | Alter (schema change)        | ❌ (no SST files)       | ✅ Yes                |
 //! | Truncate                     | ❌ (removes files)      | ✅ Yes                |
-//! | Enter staging                | ❌ (no SST files)       | ❌ (staging dir)      |
-//! | Operations during staging    | N/A                    | ❌ (staging dir)      |
+//! | Enter staging                | ❌ (no SST files)       | ❌ (in memory)        |
+//! | Operations during staging    | N/A                    | ❌ (in memory)        |
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
+//! | Writable catchup ³           | ❌ (no SST files) ⁴     | ✅ Yes                |
 //!
-//! ¹ Remote compaction runs on a dedicated compactor node via `open_compaction_region()`;
-//!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
-//!   `#[serde(skip)]` over the wire, so each [`SstInfo`] is rebuilt from [`FileMeta`] with
-//!   empty footer/index — see [`SstFileInfo`] for field-level detail.
-//! ² Apply staging fires `on_manifest_updated` once when `exit_staging_on_success` promotes
+//! ¹ Remote compaction never writes the region manifest on the Compactor. The owning
+//!   Datanode fires `on_sst_files_written` immediately before its manifest edit: inside
+//!   the guarded per-unit publication after revalidating the selected inputs, or in the
+//!   whole-plan result callback. `on_manifest_updated` fires on that Datanode when the
+//!   edit commits. `sst_infos` is `#[serde(skip)]` over the wire, so each [`SstInfo`] is
+//!   rebuilt from [`FileMeta`] with an empty footer/index — see [`SstFileInfo`] for
+//!   field-level detail.
+//! ² Apply staging fires `on_manifest_updated` once when `end_staging_locked` commits
 //!   all staged manifest actions (including the SST file additions) into the live manifest.
-//!   The intermediate staging `RegionEdit` is written to the staging directory and does not
+//!   The intermediate staging `RegionEdit` is staged in memory and does not
 //!   fire the hook — its file list is included in the promote notification.
+//! ³ Only under conditional manifest publication: the catchup commits a `RegionEdit` while the
+//!   region is still a Follower. A catchup that replays the WAL commits an empty edit. A handover
+//!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
+//!   region's pending tails with the source's new tail appended, and the raised committed
+//!   sequence.
+//! ⁴ Except the handover or takeover of a region at a metadata path (a metric engine's metadata
+//!   region): it replays the source's entries into SSTs, fires `on_sst_files_written` for them,
+//!   and its edit adds them instead of appending a tail.
 //!
 //! The following paths do **not** trigger any hook:
-//! - Follower region sync / catchup (manifest read-only; followers don't author changes)
+//! - Follower region sync, and a catchup that does not make the region writable (manifest
+//!   read-only; followers don't author changes). A catchup that makes the region writable
+//!   under conditional manifest publication commits an edit (³) and fires
+//!   `on_manifest_updated` for it.
 //! - GC / checkpoint / remap (internal bookkeeping, not logical state changes)
 //!
 //! An explicit region **drop** does fire lifecycle hooks — see
@@ -116,17 +133,22 @@
 //!
 //! ## Invocation points
 //!
-//! `on_sst_files_written` is invoked at the SST write site (flush task or compaction task),
-//! immediately after SST files are written but **before** the manifest is committed.
+//! `on_sst_files_written` is invoked at the SST write site (flush task, compaction task or
+//! tail replay task), immediately after SST files are written but **before** the manifest
+//! is committed.
 //!
-//! `on_manifest_updated` is funneled through [`ManifestContext::update_locked`],
-//! the sole caller of the low-level [`RegionManifestManager::update`], which
-//! packages each successful write into a [`PendingManifestHook`]. The caller
+//! `on_manifest_updated` is funneled through the shared write that
+//! [`ManifestContext::update_locked`] makes after it checks the Leader lease; the
+//! write calls the low-level [`RegionManifestManager::update_with_verification`]
+//! and packages each successful write into a [`PendingManifestHook`]. The caller
 //! owns the write lock, drops it, and *then* fires the receipt — the hook must
 //! never run under the lock. [`ManifestContext::update_manifest`] is the common
 //! case: it acquires the lock, delegates to `update_locked`, and fires the
-//! receipt in one go. Multi-step sequences (staging-exit, role-state backfill)
-//! call `update_locked` directly under their own held guard.
+//! receipt in one go. The role-state backfill calls `update_locked` directly
+//! under its own held guard; a replay of pending tails makes the same write
+//! without the Leader lease check, the end of staging builds its receipt in
+//! `commit_staged_locked`, and the edit of a catchup builds its receipt in
+//! [`ManifestContext::commit_catchup_locked`].
 //!
 //! Non-logical writes (GC, staging bookkeeping) call the manager's own methods
 //! directly and intentionally do not fire the hook.
@@ -148,9 +170,10 @@
 //! [`on_region_dropped`]: RegionHook::on_region_dropped
 //! [`on_region_files_removed`]: RegionHook::on_region_files_removed
 //! [`on_region_gc`]: RegionHook::on_region_gc
-//! [`RegionManifestManager::update`]: crate::manifest::manager::RegionManifestManager::update
+//! [`RegionManifestManager::update_with_verification`]: crate::manifest::manager::RegionManifestManager::update_with_verification
 //! [`ManifestContext::update_locked`]: crate::region::ManifestContext::update_locked
 //! [`ManifestContext::update_manifest`]: crate::region::ManifestContext::update_manifest
+//! [`ManifestContext::commit_catchup_locked`]: crate::region::ManifestContext::commit_catchup_locked
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -167,17 +190,18 @@ use crate::sst::file::FileMeta;
 use crate::sst::parquet::SstInfo;
 
 /// A deferred [`RegionHook::on_manifest_updated`] notification produced by a
-/// logical manifest write via [`ManifestContext::update_locked`](crate::region::ManifestContext::update_locked).
+/// logical manifest write via [`ManifestContext::update_locked`](crate::region::ManifestContext::update_locked),
+/// a replay of pending tails or the end of staging.
 ///
 /// Must be [`fire`](Self::fire)d **after** the manifest write lock is released
 /// (the hook may read the manifest). `#[must_use]` so a forgotten receipt warns.
 ///
 /// ## Staging suppression
 ///
-/// When `is_staging` is `true`, [`fire`](Self::fire) is a no-op — the write went to
-/// the staging manifest directory. The hook only observes writes to the live (normal)
+/// When `is_staging` is `true`, [`fire`](Self::fire) is a no-op — the actions were
+/// staged in memory. The hook only observes writes to the live (normal)
 /// manifest directory. Staging actions are accumulated and delivered in a single
-/// notification when `exit_staging_on_success` promotes them (`is_staging = false`).
+/// notification when `end_staging_locked` commits them (`is_staging = false`).
 #[must_use = "the region hook must be fired after releasing the manifest write lock"]
 pub(crate) struct PendingManifestHook {
     region_id: RegionId,
@@ -185,7 +209,7 @@ pub(crate) struct PendingManifestHook {
     action_list: Option<RegionMetaActionList>,
     version: ManifestVersion,
     hook: Option<RegionHookRef>,
-    /// Whether the manifest write went to the staging directory.
+    /// Whether the actions were staged in memory.
     /// When `true`, `fire()` is suppressed — the hook only observes live manifest writes.
     is_staging: bool,
 }
@@ -212,9 +236,9 @@ impl PendingManifestHook {
         self.version
     }
 
-    /// Fires the hook if one is registered, **unless** the write went to the staging
-    /// manifest directory (`is_staging = true`). Safe to call unconditionally:
-    /// it is a no-op when no hook is registered or when the write is staging-only.
+    /// Fires the hook if one is registered, **unless** the actions were staged in
+    /// memory (`is_staging = true`). Safe to call unconditionally:
+    /// it is a no-op when no hook is registered or when the actions were staged in memory.
     pub(crate) async fn fire(self) {
         if self.is_staging {
             return;
@@ -282,7 +306,9 @@ pub struct SstFileInfo<'a> {
 pub trait RegionHook: Send + Sync + Debug {
     /// Called after SST **data files** are physically written, before manifest commit.
     ///
-    /// This fires only when mito2 itself writes SST files (flush and compaction).
+    /// This fires only when mito2 itself writes SST files (flush, compaction, the replay
+    /// of pending WAL tails, and the replay of a source's WAL in the catchup of a region at a
+    /// metadata path).
     /// It does **not** fire when SST files are pre-written externally (bulk ingestion,
     /// copy region) or when only index files are written (async index build).
     ///
@@ -303,13 +329,17 @@ pub trait RegionHook: Send + Sync + Debug {
     /// (normal) manifest directory.
     ///
     /// Fires for: flush, compaction, region edit, copy region, alter, truncate,
-    /// async index build, and apply-staging promote. Does **not** fire for writes
-    /// to the staging manifest directory (enter staging, operations during staging,
+    /// async index build, apply-staging promote, and a catchup that makes the
+    /// region writable under conditional manifest publication (a `RegionEdit`
+    /// committed while the region is still a Follower, whose contents the module
+    /// docs list). Does **not**
+    /// fire for actions staged in memory (enter staging, operations during staging,
     /// the intermediate apply-staging edit) — those are suppressed because their
     /// effects are accumulated and delivered in a single promote notification.
     ///
     /// Does **not** fire for:
-    /// - Manifest reads / follower sync (no write)
+    /// - Follower sync and a catchup that does not make the region writable
+    ///   (no write)
     /// - GC / checkpoint (internal bookkeeping)
     /// - Failed manifest updates
     async fn on_manifest_updated(
@@ -328,7 +358,7 @@ pub trait RegionHook: Send + Sync + Debug {
     /// Fires once when a region becomes active via a create or open request —
     /// the natural counterpart to [`on_region_closed`] / [`on_region_dropped`].
     /// It does **not** fire for the compactor's transient compaction regions
-    /// (`open_compaction_region`), nor for the internal reopen performed during
+    /// (`CompactionRegionOpener::open`), nor for the internal reopen performed during
     /// follower catch-up / leadership promotion.
     ///
     /// On the **create** path it runs inline in the region worker loop; on the

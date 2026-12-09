@@ -19,30 +19,37 @@ use std::sync::Arc;
 
 use api::v1::SemanticType;
 use common_base::readable_size::ReadableSize;
+use datatypes::arrow::array::{AsArray, OffsetSizeTrait};
+use datatypes::arrow::datatypes::DataType;
+use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::json::JsonSettings;
 use datatypes::schema::ColumnEncoding;
+use parquet::arrow::parquet_to_arrow_schema;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, WriterPropertiesBuilder};
+use parquet::file::metadata::{KeyValue, ParquetMetaData};
+use parquet::file::properties::{
+    DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, EnabledStatistics, WriterPropertiesBuilder,
+};
 use parquet::schema::types::ColumnPath;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::FloatFieldEncoding;
+use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, SEQUENCE_COLUMN_NAME};
 use store_api::storage::{ColumnId, FileId};
 
 use crate::error::{CompressionOptionsSnafu, Result, WriteParquetSnafu};
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
-use crate::sst::file::FileTimeRange;
+use crate::sst::file::{FileFormat, FileTimeRange};
 use crate::sst::index::IndexOutput;
+use crate::sst::parquet::parallel_writer::EncodeRuntime;
 
 pub mod file_range;
 pub mod flat_format;
 pub mod format;
 pub(crate) mod helper;
-pub(crate) mod index_reader;
-pub(crate) mod index_writer;
 pub(crate) mod json_align;
 pub mod metadata;
+pub mod parallel_writer;
 pub mod prefilter;
 pub mod push_decoder;
 pub mod read_columns;
@@ -92,6 +99,345 @@ pub const DEFAULT_ROW_GROUP_SIZE: usize = 100 * 1024;
 /// decode primary keys from it.
 pub(crate) const COLUMN_INDEX_TRUNCATE_LENGTH: Option<usize> =
     parquet::file::properties::DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH;
+
+/// Applies the encodings of the time index and internal columns shared by every SST writer.
+pub(crate) fn apply_internal_column_encoding(
+    builder: WriterPropertiesBuilder,
+    metadata: &RegionMetadataRef,
+) -> WriterPropertiesBuilder {
+    let ts_col = ColumnPath::new(vec![
+        metadata.time_index_column().column_schema.name.clone(),
+    ]);
+    let seq_col = ColumnPath::new(vec![SEQUENCE_COLUMN_NAME.to_string()]);
+    let op_type_col = ColumnPath::new(vec![OP_TYPE_COLUMN_NAME.to_string()]);
+    builder
+        .set_column_encoding(seq_col.clone(), Encoding::DELTA_BINARY_PACKED)
+        .set_column_dictionary_enabled(seq_col, false)
+        .set_column_encoding(ts_col.clone(), Encoding::DELTA_BINARY_PACKED)
+        .set_column_dictionary_enabled(ts_col, false)
+        .set_column_compression(op_type_col, Compression::UNCOMPRESSED)
+}
+
+/// Average uncompressed bytes in one row group that [row_group_size_for] aims at.
+///
+/// Writers buffer a whole row group before writing it, so with megabyte-sized values a
+/// row-count limit alone does not bound writer memory.
+const TARGET_ROW_GROUP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Returns the row group size for data of `rows` rows and `bytes` uncompressed bytes.
+///
+/// The size comes from the average row width of the whole input, so a few wide rows at the
+/// start of a file do not shrink the row groups of the rest. Rows wider than the average can
+/// still make single row groups larger than the target.
+pub(crate) fn row_group_size_for(rows: u64, bytes: u64, configured: usize) -> usize {
+    if rows == 0 || bytes == 0 {
+        return configured;
+    }
+    let row_width = bytes.div_ceil(rows);
+    (TARGET_ROW_GROUP_BYTES / row_width).clamp(1, configured as u64) as usize
+}
+
+/// Returns the rows and the decoded bytes of the SSTs with `footers`, for [row_group_size_for].
+///
+/// Bytes are the largest decoded row group times the number of row groups, an upper bound, so
+/// skewed inputs only make output row groups smaller.
+pub(crate) fn decoded_input_size<'a>(
+    footers: impl IntoIterator<Item = &'a ParquetMetaData>,
+) -> (u64, u64) {
+    footers.into_iter().fold((0, 0), |(rows, bytes), footer| {
+        (
+            rows + footer.file_metadata().num_rows() as u64,
+            bytes + max_row_group_decoded_size(footer) * footer.num_row_groups() as u64,
+        )
+    })
+}
+
+/// Returns the bytes of string and binary values in `batch` once decoded.
+///
+/// Encoded parquet sizes undercount these values when dictionary encoding stores repeated
+/// values once. Dictionary-typed arrays are skipped: readers decode them as dictionaries too.
+pub(crate) fn var_len_value_bytes(batch: &RecordBatch) -> u64 {
+    fn span<O: OffsetSizeTrait>(offsets: &[O]) -> u64 {
+        match (offsets.first(), offsets.last()) {
+            (Some(first), Some(last)) => (last.as_usize() - first.as_usize()) as u64,
+            _ => 0,
+        }
+    }
+
+    batch
+        .columns()
+        .iter()
+        .map(|array| match array.data_type() {
+            DataType::Binary => span(array.as_binary::<i32>().value_offsets()),
+            DataType::LargeBinary => span(array.as_binary::<i64>().value_offsets()),
+            DataType::Utf8 => span(array.as_string::<i32>().value_offsets()),
+            DataType::LargeUtf8 => span(array.as_string::<i64>().value_offsets()),
+            DataType::BinaryView => array
+                .as_binary_view()
+                .views()
+                .iter()
+                .map(|view| *view as u32 as u64)
+                .sum(),
+            DataType::Utf8View => array
+                .as_string_view()
+                .views()
+                .iter()
+                .map(|view| *view as u32 as u64)
+                .sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Footer key holding the decoded bytes of string and binary values in the row group with the
+/// most such bytes.
+pub const MAX_ROW_GROUP_VALUE_BYTES_KEY: &str = "greptime:max_row_group_value_bytes";
+/// Footer key holding the largest average decoded bytes of string and binary values per row
+/// within one row group.
+pub const MAX_ROW_VALUE_WIDTH_KEY: &str = "greptime:max_row_value_width";
+
+/// Tracks, over the row groups of a file, the largest [var_len_value_bytes] of a row group and
+/// the largest of those bytes per row. Row groups are cut every `row_group_rows` rows from the
+/// start of the file like the parquet writers do; the last one may be shorter.
+#[derive(Debug)]
+pub struct RowGroupValueBytes {
+    row_group_rows: usize,
+    rows_in_current: usize,
+    current: u64,
+    max_bytes: u64,
+    max_width: u64,
+}
+
+impl RowGroupValueBytes {
+    pub fn new(row_group_rows: usize) -> Self {
+        Self {
+            row_group_rows: row_group_rows.max(1),
+            rows_in_current: 0,
+            current: 0,
+            max_bytes: 0,
+            max_width: 0,
+        }
+    }
+
+    /// Adds the next batch written to the file.
+    pub fn update(&mut self, batch: &RecordBatch) {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let len = (self.row_group_rows - self.rows_in_current).min(batch.num_rows() - offset);
+            self.current += var_len_value_bytes(&batch.slice(offset, len));
+            self.rows_in_current += len;
+            offset += len;
+            if self.rows_in_current == self.row_group_rows {
+                self.finish_row_group();
+            }
+        }
+    }
+
+    fn finish_row_group(&mut self) {
+        if self.rows_in_current > 0 {
+            self.max_bytes = self.max_bytes.max(self.current);
+            self.max_width = self
+                .max_width
+                .max(self.current.div_ceil(self.rows_in_current as u64));
+        }
+        self.current = 0;
+        self.rows_in_current = 0;
+    }
+
+    /// Returns the footer entries, or nothing when the file has no such values.
+    pub fn into_key_values(mut self) -> Vec<KeyValue> {
+        self.finish_row_group();
+        if self.max_bytes == 0 {
+            return Vec::new();
+        }
+        vec![
+            KeyValue::new(
+                MAX_ROW_GROUP_VALUE_BYTES_KEY.to_string(),
+                self.max_bytes.to_string(),
+            ),
+            KeyValue::new(
+                MAX_ROW_VALUE_WIDTH_KEY.to_string(),
+                self.max_width.to_string(),
+            ),
+        ]
+    }
+}
+
+/// Returns the uncompressed size of the largest row group of `metadata`, summed over its column
+/// chunks.
+///
+/// This is the value of `FileMeta::max_row_group_uncompressed_size`. Writers and the verifier of
+/// compaction outputs, including older versions, compute it the same way.
+pub(crate) fn max_row_group_uncompressed_size(metadata: &ParquetMetaData) -> u64 {
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| {
+            row_group
+                .columns()
+                .iter()
+                .map(|column| column.uncompressed_size() as u64)
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Returns the size of the largest row group of `metadata`, counting string and binary values
+/// at their decoded size (see [max_row_group_value_bytes]).
+pub fn max_row_group_decoded_size(metadata: &ParquetMetaData) -> u64 {
+    max_row_group_uncompressed_size(metadata).max(max_row_group_value_bytes(metadata))
+}
+
+/// Returns the [MAX_ROW_GROUP_VALUE_BYTES_KEY] value of the footer, or the same quantity derived
+/// from the column chunk size statistics when the footer predates the key.
+pub(crate) fn max_row_group_value_bytes(metadata: &ParquetMetaData) -> u64 {
+    footer_u64(metadata, MAX_ROW_GROUP_VALUE_BYTES_KEY).unwrap_or_else(|| {
+        row_group_value_bytes_from_size_statistics(metadata)
+            .into_iter()
+            .map(|(_, bytes)| bytes)
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// Returns the [MAX_ROW_VALUE_WIDTH_KEY] value of the footer, or the same quantity derived from
+/// the column chunk size statistics when the footer predates the key.
+pub(crate) fn max_row_value_width(metadata: &ParquetMetaData) -> u64 {
+    footer_u64(metadata, MAX_ROW_VALUE_WIDTH_KEY).unwrap_or_else(|| {
+        row_group_value_bytes_from_size_statistics(metadata)
+            .into_iter()
+            .filter(|(rows, _)| *rows > 0)
+            .map(|(rows, bytes)| bytes.div_ceil(rows))
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// Returns the value of `key`, or `None` when the footer has no parseable value for it.
+fn footer_u64(metadata: &ParquetMetaData, key: &str) -> Option<u64> {
+    metadata
+        .file_metadata()
+        .key_value_metadata()?
+        .iter()
+        .find(|kv| kv.key == key)?
+        .value
+        .as_deref()?
+        .parse()
+        .ok()
+}
+
+/// Returns `(num_rows, value_bytes)` of each row group, where `value_bytes` sums the
+/// `unencoded_byte_array_data_bytes` size statistic of the column chunks that
+/// [var_len_value_bytes] counts: top-level string and binary columns that readers do not decode
+/// as dictionaries.
+///
+/// This stands in for [MAX_ROW_GROUP_VALUE_BYTES_KEY] in footers written without it. Parquet
+/// writers record the statistic per value, so repeated dictionary-encoded values count every
+/// time. Column chunks written with statistics disabled lack the statistic and count as 0.
+fn row_group_value_bytes_from_size_statistics(metadata: &ParquetMetaData) -> Vec<(u64, u64)> {
+    let file = metadata.file_metadata();
+    let Ok(arrow_schema) = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())
+    else {
+        return Vec::new();
+    };
+    let counted: Vec<bool> = file
+        .schema_descr()
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(leaf, column)| {
+            if column.path().parts().len() != 1 {
+                return false;
+            }
+            let root = file.schema_descr().get_column_root_idx(leaf);
+            arrow_schema.fields().get(root).is_some_and(|field| {
+                matches!(
+                    field.data_type(),
+                    DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::BinaryView
+                        | DataType::Utf8View
+                )
+            })
+        })
+        .collect();
+
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| {
+            let bytes = row_group
+                .columns()
+                .iter()
+                .zip(&counted)
+                .filter(|(_, counted)| **counted)
+                .map(|(column, _)| {
+                    column.unencoded_byte_array_data_bytes().unwrap_or(0).max(0) as u64
+                })
+                .sum();
+            (row_group.num_rows().max(0) as u64, bytes)
+        })
+        .collect()
+}
+
+/// Values at least this long make min/max statistics of a field column useless for pruning,
+/// while untruncated statistics copy two whole values per row group into the footer.
+const LARGE_VALUE_STATS_THRESHOLD: usize = 64 * 1024;
+
+/// Returns string and binary field columns whose longest value in `batch` reaches
+/// [LARGE_VALUE_STATS_THRESHOLD].
+///
+/// Primary key and tag columns keep exact statistics: pruning decodes primary keys from them.
+pub(crate) fn large_value_fields(metadata: &RegionMetadataRef, batch: &RecordBatch) -> Vec<String> {
+    fn max_len<O: OffsetSizeTrait>(offsets: &[O]) -> usize {
+        offsets
+            .windows(2)
+            .map(|w| w[1].as_usize() - w[0].as_usize())
+            .max()
+            .unwrap_or(0)
+    }
+    fn max_view_len(views: &[u128]) -> usize {
+        views
+            .iter()
+            .map(|view| *view as u32 as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    metadata
+        .field_columns()
+        .filter_map(|column| {
+            let name = &column.column_schema.name;
+            let array = batch.column_by_name(name)?;
+            let max_len = match array.data_type() {
+                DataType::Binary => max_len(array.as_binary::<i32>().value_offsets()),
+                DataType::LargeBinary => max_len(array.as_binary::<i64>().value_offsets()),
+                DataType::Utf8 => max_len(array.as_string::<i32>().value_offsets()),
+                DataType::LargeUtf8 => max_len(array.as_string::<i64>().value_offsets()),
+                DataType::BinaryView => max_view_len(array.as_binary_view().views()),
+                DataType::Utf8View => max_view_len(array.as_string_view().views()),
+                _ => 0,
+            };
+            (max_len >= LARGE_VALUE_STATS_THRESHOLD).then(|| name.clone())
+        })
+        .collect()
+}
+
+/// Disables min/max statistics of `columns`.
+pub(crate) fn skip_statistics(
+    builder: WriterPropertiesBuilder,
+    columns: &[String],
+) -> WriterPropertiesBuilder {
+    columns.iter().fold(builder, |builder, name| {
+        builder.set_column_statistics_enabled(
+            ColumnPath::new(vec![name.clone()]),
+            EnabledStatistics::None,
+        )
+    })
+}
 
 /// Applies the per-column options declared with `COMPRESSION WITH (...)`.
 pub(crate) fn apply_column_compression(
@@ -171,6 +517,11 @@ pub struct WriteOptions {
     pub max_file_size: Option<usize>,
     /// Encoding policy for direct floating-point field columns.
     pub float_field_encoding: FloatFieldEncoding,
+    /// Maximum number of blocking tasks that encode the columns of a row group.
+    /// Values below 2 encode on the writing task.
+    pub encode_parallelism: usize,
+    /// Runtime whose blocking pool runs the parallel column encoding.
+    pub encode_runtime: EncodeRuntime,
 }
 
 impl Default for WriteOptions {
@@ -180,6 +531,8 @@ impl Default for WriteOptions {
             row_group_size: DEFAULT_ROW_GROUP_SIZE,
             max_file_size: None,
             float_field_encoding: FloatFieldEncoding::default(),
+            encode_parallelism: 1,
+            encode_runtime: EncodeRuntime::default(),
         }
     }
 }
@@ -196,6 +549,9 @@ pub struct SstInfo {
     pub file_size: u64,
     /// Maximum uncompressed row group size in bytes. 0 if unknown.
     pub max_row_group_uncompressed_size: u64,
+    /// Maximum row group size in bytes with string and binary values counted decoded. 0 if
+    /// unknown.
+    pub max_row_group_decoded_size: u64,
     /// Number of rows.
     pub num_rows: usize,
     /// Number of row groups
@@ -206,6 +562,8 @@ pub struct SstInfo {
     pub index_metadata: IndexOutput,
     /// Number of series
     pub num_series: u64,
+    /// Physical encoding and inventory of the finalized output.
+    pub format: FileFormat,
 }
 
 #[cfg(test)]
@@ -226,9 +584,9 @@ mod tests {
     use datafusion_expr::{BinaryExpr, Expr, Literal, Operator, col, lit};
     use datatypes::arrow;
     use datatypes::arrow::array::{
-        Array, ArrayRef, AsArray, BinaryDictionaryBuilder, Float32Array, Float64Array, Int32Array,
-        RecordBatch, StringArray, StringDictionaryBuilder, TimestampMillisecondArray, UInt8Array,
-        UInt64Array,
+        Array, ArrayRef, AsArray, BinaryArray, BinaryDictionaryBuilder, DictionaryArray,
+        Float32Array, Float64Array, Int32Array, RecordBatch, StringArray, StringDictionaryBuilder,
+        StructArray, TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
     use datatypes::arrow::util::pretty::pretty_format_batches;
@@ -240,19 +598,21 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::{ArrowWriter, AsyncArrowWriter};
     use parquet::basic::{Compression, Encoding, ZstdLevel};
-    use parquet::file::metadata::{KeyValue, PageIndexPolicy};
+    use parquet::file::metadata::{FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaDataReader};
     use parquet::file::properties::WriterProperties;
     use parquet::schema::types::ColumnPath;
     use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::mito_engine_options::FloatFieldEncoding;
     use store_api::region_request::PathType;
+    use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
     use store_api::storage::{ColumnSchema, RegionId};
     use table::predicate::Predicate;
     use tokio_util::compat::FuturesAsyncWriteCompatExt;
 
     use super::*;
     use crate::access_layer::{FilePathProvider, Metrics, RegionFilePathFactory, WriteType};
+    use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
     use crate::cache::index::result_cache::PredicateKey;
     use crate::cache::test_util::assert_parquet_metadata_equal;
     use crate::cache::{CacheManager, CacheStrategy};
@@ -265,8 +625,8 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::builder::FulltextIndexApplierBuilder;
     use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
     use crate::sst::index::{IndexBuildType, Indexer, IndexerBuilder, IndexerBuilderImpl};
-    use crate::sst::parquet::flat_format::FlatWriteFormat;
-    use crate::sst::parquet::metadata::extract_primary_key_range;
+    use crate::sst::parquet::flat_format::{FlatWriteFormat, time_index_column_index};
+    use crate::sst::parquet::metadata::{MetadataLoader, extract_primary_key_range};
     use crate::sst::parquet::reader::{ParquetReader, ParquetReaderBuilder, ReaderMetrics};
     use crate::sst::parquet::row_selection::RowGroupSelection;
     use crate::sst::parquet::writer::ParquetWriter;
@@ -277,8 +637,9 @@ mod tests {
     use crate::test_util::sst_util::{
         WriteChunkRecorder, build_test_binary_test_region_metadata,
         new_flat_source_from_record_batches, new_primary_key, new_record_batch_by_range,
-        new_record_batch_with_custom_sequence, new_sparse_primary_key, sst_file_handle,
-        sst_file_handle_with_file_id, sst_region_metadata, sst_region_metadata_with_encoding,
+        new_record_batch_with_binary_values, new_record_batch_with_custom_sequence,
+        new_sparse_primary_key, sst_file_handle, sst_file_handle_with_file_id, sst_region_metadata,
+        sst_region_metadata_with_encoding,
     };
 
     const FILE_DIR: &str = "/";
@@ -473,7 +834,8 @@ mod tests {
         }
     }
 
-    struct NoopIndexBuilder;
+    /// Builds an indexer with no enabled indexes for SST writer tests.
+    pub(crate) struct NoopIndexBuilder;
 
     #[async_trait::async_trait]
     impl IndexerBuilder for NoopIndexBuilder {
@@ -485,6 +847,54 @@ mod tests {
         ) -> Indexer {
             Indexer::default()
         }
+    }
+
+    #[tokio::test]
+    async fn test_parallel_encoding_writes_identical_file() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let metadata = Arc::new(sst_region_metadata());
+        let mut contents = Vec::new();
+        for encode_parallelism in [1, 3] {
+            let handle = sst_file_handle(0, 1000);
+            let file_path = FixedPathProvider {
+                region_file_id: handle.file_id(),
+            };
+            let path = file_path.build_sst_file_path(handle.file_id());
+            let source = new_flat_source_from_record_batches(vec![
+                new_record_batch_by_range(&["a", "d"], 0, 60),
+                new_record_batch_by_range(&["b", "f"], 0, 40),
+                new_record_batch_by_range(&["b", "h"], 100, 200),
+            ]);
+            let write_opts = WriteOptions {
+                row_group_size: 50,
+                encode_parallelism,
+                ..Default::default()
+            };
+
+            let mut metrics = Metrics::new(WriteType::Flush);
+            let mut writer = ParquetWriter::new_with_object_store(
+                object_store.clone(),
+                metadata.clone(),
+                IndexConfig::default(),
+                NoopIndexBuilder,
+                file_path,
+                &mut metrics,
+            )
+            .await;
+            let info = writer
+                .write_all_flat(source, None, &write_opts)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(200, info.num_rows);
+            assert_eq!(4, info.num_row_groups);
+            contents.push(object_store.read(&path).await.unwrap().to_vec());
+        }
+        assert!(
+            contents[0] == contents[1],
+            "parallel encoding changed the SST"
+        );
     }
 
     #[tokio::test]
@@ -629,22 +1039,21 @@ mod tests {
             ranges
         };
 
-        // Cache 4 row groups.
+        // Every byte block touched by the four row groups is retained. Blocks
+        // are shared across row groups, while file identity remains isolated.
+        let pages = cache.parquet_page_cache().unwrap();
         for i in 0..4 {
-            let lookup = cache
-                .get_page_ranges(handle.file_id().file_id(), i, &get_ranges(i))
-                .unwrap();
-            assert!(lookup.is_fully_cached());
+            for range in get_ranges(i) {
+                for page in range.start / crate::cache::parquet_page::PAGE_SIZE
+                    ..=(range.end - 1) / crate::cache::parquet_page::PAGE_SIZE
+                {
+                    assert!(pages.contains(handle.file_id(), page).await);
+                }
+            }
         }
-        let missing_range = 0..10;
-        let lookup = cache
-            .get_page_ranges(
-                handle.file_id().file_id(),
-                5,
-                std::slice::from_ref(&missing_range),
-            )
-            .unwrap();
-        assert_eq!(vec![0..10], lookup.missing_ranges);
+        let other =
+            crate::sst::file::RegionFileId::new(handle.file_id().region_id(), FileId::random());
+        assert!(!pages.contains(other, 0).await);
     }
 
     #[tokio::test]
@@ -1174,12 +1583,346 @@ mod tests {
         // Chunk statistics keep exact primary keys; pruning decodes them.
         let pk_stats = parquet_meta
             .row_group(0)
-            .column(column(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME))
+            .column(column(PRIMARY_KEY_COLUMN_NAME))
             .statistics()
             .unwrap();
         let pk = new_primary_key(&[&tag]);
         assert!(pk.len() > 64);
         assert_eq!(pk_stats.max_bytes_opt().unwrap(), pk.as_slice());
+    }
+
+    #[test]
+    fn test_large_view_values_skip_statistics() {
+        let metadata = build_test_binary_test_region_metadata();
+        let large = "x".repeat(LARGE_VALUE_STATS_THRESHOLD);
+        let columns: [ArrayRef; 2] = [
+            Arc::new(arrow::array::StringViewArray::from_iter_values([
+                "a", &large,
+            ])),
+            Arc::new(arrow::array::BinaryViewArray::from_iter_values([
+                b"a".as_slice(),
+                large.as_bytes(),
+            ])),
+        ];
+        for array in columns {
+            let schema = Schema::new(vec![Field::new("field_0", array.data_type().clone(), true)]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![array]).unwrap();
+            assert_eq!(large_value_fields(&metadata, &batch), ["field_0"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_large_field_values_skip_chunk_statistics() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let metadata = build_test_binary_test_region_metadata();
+        let tag = "t".repeat(100);
+        let values: Vec<Vec<u8>> = (0..8)
+            .map(|i| format!("{i:08}").into_bytes().repeat(32 * 1024))
+            .collect();
+        let batch = new_record_batch_with_binary_values(&tag, &values);
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch.slice(0, 0), batch]),
+                None,
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let parquet_meta = info.file_metadata.unwrap();
+        let schema = parquet_meta.file_metadata().schema_descr();
+        let column = |name: &str| {
+            (0..schema.num_columns())
+                .find(|i| schema.column(*i).name() == name)
+                .unwrap()
+        };
+        let row_group = parquet_meta.row_group(0);
+        assert!(row_group.column(column("field_0")).statistics().is_none());
+        // Primary keys keep exact statistics for pruning.
+        let pk_stats = row_group
+            .column(column(PRIMARY_KEY_COLUMN_NAME))
+            .statistics()
+            .unwrap();
+        assert_eq!(
+            pk_stats.max_bytes_opt().unwrap(),
+            new_primary_key(&[&tag]).as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dictionary_encoded_values_keep_file_meta_size_and_record_decoded_size() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let metadata = build_test_binary_test_region_metadata();
+        // 2048 copies of one 64 KiB value decode to 128 MiB but dictionary-encode to one value.
+        let values = vec![vec![7u8; 64 * 1024]; 2048];
+        let batch = new_record_batch_with_binary_values("a", &values);
+        let sst_path = file_path.build_sst_file_path(handle.file_id());
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let parquet_meta = info.file_metadata.as_ref().unwrap();
+        let schema = parquet_meta.file_metadata().schema_descr();
+        let field = (0..schema.num_columns())
+            .find(|i| schema.column(*i).name() == "field_0")
+            .unwrap();
+        assert!(parquet_meta.row_group(0).column(field).uncompressed_size() < 1024 * 1024);
+        let footer = MetadataLoader::new(object_store, &sst_path, info.file_size)
+            .load(&mut Default::default())
+            .await
+            .unwrap();
+        // Verifiers of compaction outputs, including older versions, sum the column chunk sizes
+        // of the stored footer and require the file metadata to match.
+        let column_chunk_sum = footer
+            .row_groups()
+            .iter()
+            .map(|rg| {
+                rg.columns()
+                    .iter()
+                    .map(|c| c.uncompressed_size() as u64)
+                    .sum::<u64>()
+            })
+            .max()
+            .unwrap();
+        assert_eq!(column_chunk_sum, info.max_row_group_uncompressed_size);
+        // Row group sizing reads the decoded size from the footer, and compaction admission from
+        // the file metadata.
+        assert!(max_row_group_decoded_size(&footer) >= 2048 * 64 * 1024);
+        assert_eq!(
+            max_row_group_decoded_size(&footer),
+            info.max_row_group_decoded_size
+        );
+        // Readers size batches by the decoded 64 KiB values, not the dictionary-encoded size.
+        assert_eq!(
+            1024,
+            estimate_batch_size(widest_row_group_statistic(&footer))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_row_group_statistics_follow_a_short_wide_tail_row_group() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let metadata = build_test_binary_test_region_metadata();
+        // Nine row groups of short values, then a two-row tail of repeated 64 KiB values that
+        // dictionary-encode to a single value.
+        let short = new_record_batch_with_binary_values("a", &vec![b"short".to_vec(); 72]);
+        let wide = new_record_batch_with_binary_values("a", &vec![vec![7u8; 64 * 1024]; 2]);
+        let ts_index = time_index_column_index(wide.num_columns());
+        let mut columns = wide.columns().to_vec();
+        columns[ts_index] = Arc::new(TimestampMillisecondArray::from_iter_values(72..74));
+        let wide = RecordBatch::try_new(wide.schema(), columns).unwrap();
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store,
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![short, wide]),
+                None,
+                &WriteOptions {
+                    row_group_size: 8,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(10, info.num_row_groups);
+        // The tail holds 64 KiB rows although the full row groups have eight rows.
+        let footer = info.file_metadata.as_ref().unwrap();
+        assert_eq!(
+            1024,
+            estimate_batch_size(widest_row_group_statistic(footer))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decoded_size_without_value_bytes_keys_uses_size_statistics() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let metadata = build_test_binary_test_region_metadata();
+        // 256 copies of one 32 KiB value decode to 8 MiB but dictionary-encode to one value. They
+        // stay below LARGE_VALUE_STATS_THRESHOLD, so the column keeps its size statistics like
+        // the files written before the footer keys existed. The long tag gives the primary key,
+        // which readers decode as a dictionary, size statistics as well.
+        let tag = "t".repeat(1024);
+        let values = vec![vec![7u8; 32 * 1024]; 256];
+        let batch = new_record_batch_with_binary_values(&tag, &values);
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store,
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let footer = info.file_metadata.as_ref().unwrap();
+        let file = footer.file_metadata();
+        let key_value_metadata: Vec<_> = file
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .filter(|kv| {
+                kv.key != MAX_ROW_GROUP_VALUE_BYTES_KEY && kv.key != MAX_ROW_VALUE_WIDTH_KEY
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            file.key_value_metadata().unwrap().len(),
+            key_value_metadata.len() + 2
+        );
+        let with_key_value_metadata = |key_value_metadata| {
+            ParquetMetaData::new(
+                FileMetaData::new(
+                    file.version(),
+                    file.num_rows(),
+                    file.created_by().map(str::to_string),
+                    Some(key_value_metadata),
+                    file.schema_descr_ptr(),
+                    file.column_orders().cloned(),
+                ),
+                footer.row_groups().to_vec(),
+            )
+        };
+        let mut malformed_key_value_metadata = key_value_metadata.clone();
+        for key in [MAX_ROW_GROUP_VALUE_BYTES_KEY, MAX_ROW_VALUE_WIDTH_KEY] {
+            malformed_key_value_metadata.push(KeyValue::new(key.to_string(), String::new()));
+        }
+        let legacy = with_key_value_metadata(key_value_metadata);
+        let malformed = with_key_value_metadata(malformed_key_value_metadata);
+
+        assert!(max_row_group_uncompressed_size(&legacy) < 1024 * 1024);
+        assert_eq!(256 * 32 * 1024, max_row_group_decoded_size(&legacy));
+        assert_eq!(
+            max_row_group_decoded_size(footer),
+            max_row_group_decoded_size(&legacy)
+        );
+        assert_eq!(
+            2048,
+            estimate_batch_size(widest_row_group_statistic(&legacy))
+        );
+        // Keys without a parseable value fall back like absent ones.
+        assert_eq!(
+            max_row_group_decoded_size(&legacy),
+            max_row_group_decoded_size(&malformed)
+        );
+        assert_eq!(
+            max_row_value_width(&legacy),
+            max_row_value_width(&malformed)
+        );
+    }
+
+    #[test]
+    fn test_size_statistics_fallback_counts_only_top_level_var_len_columns() {
+        // Like the footer keys, the fallback skips dictionary columns, which readers decode as
+        // dictionaries, and leaves nested in a struct, such as JSON2 columns.
+        let rows = 256;
+        let value = vec![7u8; 32 * 1024];
+        let text = "s".repeat(32 * 1024);
+        let binary: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            (0..rows).map(|_| value.as_slice()),
+        ));
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0; rows]),
+            Arc::new(BinaryArray::from_iter_values([value.as_slice()])),
+        ));
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("s", DataType::Utf8, false)),
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|_| text.as_str()),
+            )) as ArrayRef,
+        )]));
+        let batch = RecordBatch::try_from_iter([
+            ("binary", binary),
+            ("dictionary", dictionary),
+            ("nested", nested),
+        ])
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&Bytes::from(writer.into_inner().unwrap()))
+            .unwrap();
+
+        assert!(max_row_group_uncompressed_size(&footer) < 1024 * 1024);
+        assert_eq!(256 * 32 * 1024, max_row_group_decoded_size(&footer));
+        assert_eq!(
+            2048,
+            estimate_batch_size(widest_row_group_statistic(&footer))
+        );
+    }
+
+    #[test]
+    fn test_row_group_size_for_uses_average_width() {
+        // 64 rows of 4 MiB fill two 128 MiB row groups.
+        assert_eq!(32, row_group_size_for(64, 256 << 20, 102_400));
+        // A few wide rows next to many narrow ones must not shrink the row groups.
+        assert_eq!(
+            102_400,
+            row_group_size_for((10 << 20) + 2, (10 << 20) * 100 + (100 << 20), 102_400)
+        );
+        assert_eq!(102_400, row_group_size_for(0, 0, 102_400));
     }
 
     #[rstest::rstest]
@@ -1415,6 +2158,48 @@ mod tests {
         );
     }
 
+    async fn assert_inverted_and_bloom_artifacts(
+        manager: &crate::sst::index::puffin_manager::SstPuffinManager,
+        region_id: RegionId,
+        info: &SstInfo,
+    ) {
+        use crate::sst::file::{IndexType, RegionFileId, RegionIndexId};
+        use index::bloom_filter::reader::{BloomFilterReader, BloomFilterReaderImpl};
+        use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
+        use puffin::puffin_manager::{PuffinManager, PuffinReader};
+
+        let columns = |kind| {
+            info.index_metadata
+                .entries
+                .iter()
+                .filter(|entry| entry.kind.index_type() == kind)
+                .filter_map(|entry| entry.column_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(columns(IndexType::InvertedIndex), vec![0]);
+        assert_eq!(columns(IndexType::BloomFilterIndex), vec![1]);
+        let reader = manager
+            .reader(&RegionIndexId::new(
+                RegionFileId::new(region_id, info.file_id),
+                info.index_metadata.version,
+            ))
+            .await
+            .unwrap();
+        let blob = reader.blob("greptime-inverted-index-v1").await.unwrap();
+        assert!(blob.metadata().length > 0);
+        let inverted = InvertedIndexBlobReader::new(blob.reader().await.unwrap());
+        let metadata = inverted.metadata(None).await.unwrap();
+        assert_eq!(metadata.total_row_count, 200);
+        assert_eq!(
+            metadata.metas.keys().cloned().collect::<Vec<_>>(),
+            vec!["0".to_string()]
+        );
+        let blob = reader.blob("greptime-bloom-filter-v1-1").await.unwrap();
+        assert!(blob.metadata().length > 0);
+        let bloom = BloomFilterReaderImpl::new(blob.reader().await.unwrap());
+        assert_eq!(bloom.metadata(None).await.unwrap().row_count, 200);
+    }
+
     #[tokio::test]
     async fn test_write_read_with_index() {
         let mut env = TestEnv::new().await;
@@ -1442,6 +2227,7 @@ mod tests {
         let intermediate_manager = env.get_intermediate_manager();
 
         let indexer_builder = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager,
@@ -1453,9 +2239,11 @@ mod tests {
                     ..Default::default()
                 },
             },
-            inverted_index_config: Default::default(),
-            fulltext_index_config: Default::default(),
-            bloom_filter_index_config: Default::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
         };
 
         let mut metrics = Metrics::new(WriteType::Flush);
@@ -1478,13 +2266,13 @@ mod tests {
         assert!(info.file_size > 0);
         assert!(info.index_metadata.file_size > 0);
 
-        assert!(info.index_metadata.inverted_index.index_size > 0);
-        assert_eq!(info.index_metadata.inverted_index.row_count, 200);
-        assert_eq!(info.index_metadata.inverted_index.columns, vec![0]);
-
-        assert!(info.index_metadata.bloom_filter.index_size > 0);
-        assert_eq!(info.index_metadata.bloom_filter.row_count, 200);
-        assert_eq!(info.index_metadata.bloom_filter.columns, vec![1]);
+        assert_inverted_and_bloom_artifacts(
+            &env.get_puffin_manager()
+                .build(object_store.clone(), file_path.clone()),
+            metadata.region_id,
+            &info,
+        )
+        .await;
 
         assert_eq!(
             (
@@ -1503,7 +2291,7 @@ mod tests {
                 file_size: info.file_size,
                 max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
                 available_indexes: info.index_metadata.build_available_indexes(),
-                indexes: info.index_metadata.build_indexes(),
+                indexes: info.index_metadata.build_indexes().unwrap(),
                 index_file_size: info.index_metadata.file_size,
                 index_version: 0,
                 num_row_groups: info.num_row_groups,
@@ -1511,7 +2299,8 @@ mod tests {
                 sequence: None,
                 partition_expr: match &metadata.partition_expr {
                     Some(json_str) => partition::expr::PartitionExpr::from_json_str(json_str)
-                        .expect("partition expression should be valid JSON"),
+                        .expect("partition expression should be valid JSON")
+                        .map(Into::into),
                     None => None,
                 },
                 num_series: 0,
@@ -1620,6 +2409,7 @@ mod tests {
             .unwrap();
         let cached = index_result_cache
             .get(&plan.predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         // inverted index will search all row groups
         assert!(cached.contains_row_group(0));
@@ -1676,6 +2466,7 @@ mod tests {
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
             .get(&bloom_predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         assert!(cached.contains_row_group(2));
         assert!(cached.contains_row_group(3));
@@ -1749,37 +2540,12 @@ mod tests {
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
             .get(&bloom_predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         assert!(cached.contains_row_group(0));
         assert!(cached.contains_row_group(1));
         assert!(cached.contains_row_group(2));
         assert!(cached.contains_row_group(3));
-    }
-
-    fn new_record_batch_with_binary_values(tag: &str, values: &[Vec<u8>]) -> RecordBatch {
-        let metadata = build_test_binary_test_region_metadata();
-        let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
-        let num_rows = values.len();
-        let mut tag_0_builder = StringDictionaryBuilder::<UInt32Type>::new();
-        let mut pk_builder = BinaryDictionaryBuilder::<UInt32Type>::new();
-        let pk = new_primary_key(&[tag]);
-        for _ in 0..num_rows {
-            tag_0_builder.append_value(tag);
-            pk_builder.append(&pk).unwrap();
-        }
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(tag_0_builder.finish()),
-            Arc::new(datatypes::arrow::array::BinaryArray::from_iter_values(
-                values.iter().map(|v| v.as_slice()),
-            )),
-            Arc::new(TimestampMillisecondArray::from_iter_values(
-                0..num_rows as i64,
-            )),
-            Arc::new(pk_builder.finish()),
-            Arc::new(UInt64Array::from_value(1000, num_rows)),
-            Arc::new(UInt8Array::from_value(OpType::Put as u8, num_rows)),
-        ];
-        RecordBatch::try_new(flat_schema, columns).unwrap()
     }
 
     fn new_record_batch_with_binary(tags: &[&str], start: usize, end: usize) -> RecordBatch {
@@ -1986,6 +2752,7 @@ mod tests {
         let intermediate_manager = env.get_intermediate_manager();
 
         IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata,
             puffin_manager,
@@ -1997,9 +2764,11 @@ mod tests {
                     ..Default::default()
                 },
             },
-            inverted_index_config: Default::default(),
-            fulltext_index_config: Default::default(),
-            bloom_filter_index_config: Default::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
         }
     }
 
@@ -2044,7 +2813,7 @@ mod tests {
                 file_size: info.file_size,
                 max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
                 available_indexes: info.index_metadata.build_available_indexes(),
-                indexes: info.index_metadata.build_indexes(),
+                indexes: info.index_metadata.build_indexes().unwrap(),
                 index_file_size: info.index_metadata.file_size,
                 index_version: 0,
                 num_row_groups: info.num_row_groups,
@@ -2052,7 +2821,8 @@ mod tests {
                 sequence: None,
                 partition_expr: match &metadata.partition_expr {
                     Some(json_str) => partition::expr::PartitionExpr::from_json_str(json_str)
-                        .expect("partition expression should be valid JSON"),
+                        .expect("partition expression should be valid JSON")
+                        .map(Into::into),
                     None => None,
                 },
                 num_series: 0,
@@ -2105,6 +2875,7 @@ mod tests {
         let intermediate_manager = env.get_intermediate_manager();
 
         let indexer_builder = IndexerBuilderImpl {
+            index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata: metadata.clone(),
             puffin_manager,
@@ -2116,9 +2887,11 @@ mod tests {
                     ..Default::default()
                 },
             },
-            inverted_index_config: Default::default(),
-            fulltext_index_config: Default::default(),
-            bloom_filter_index_config: Default::default(),
+            registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
         };
 
         let mut metrics = Metrics::new(WriteType::Flush);
@@ -2141,13 +2914,13 @@ mod tests {
         assert!(info.file_size > 0);
         assert!(info.index_metadata.file_size > 0);
 
-        assert!(info.index_metadata.inverted_index.index_size > 0);
-        assert_eq!(info.index_metadata.inverted_index.row_count, 200);
-        assert_eq!(info.index_metadata.inverted_index.columns, vec![0]);
-
-        assert!(info.index_metadata.bloom_filter.index_size > 0);
-        assert_eq!(info.index_metadata.bloom_filter.row_count, 200);
-        assert_eq!(info.index_metadata.bloom_filter.columns, vec![1]);
+        assert_inverted_and_bloom_artifacts(
+            &env.get_puffin_manager()
+                .build(object_store.clone(), file_path.clone()),
+            metadata.region_id,
+            &info,
+        )
+        .await;
 
         assert_eq!(
             (
@@ -3078,7 +3851,7 @@ mod tests {
             metadata.clone(),
         );
 
-        let mut info = write_flat_sst(
+        let info = write_flat_sst(
             object_store.clone(),
             metadata.clone(),
             indexer_builder,
@@ -3091,12 +3864,49 @@ mod tests {
         assert!(info.file_size > 0);
         assert!(info.index_metadata.file_size > 0);
 
-        // Verify fulltext indexes were created
-        assert!(info.index_metadata.fulltext_index.index_size > 0);
-        assert_eq!(info.index_metadata.fulltext_index.row_count, 200);
-        // text_bloom (column_id 1) and text_tantivy (column_id 2)
-        info.index_metadata.fulltext_index.columns.sort_unstable();
-        assert_eq!(info.index_metadata.fulltext_index.columns, vec![1, 2]);
+        // Verify both persisted backends, not just their output descriptors.
+        use crate::sst::file::{RegionFileId, RegionIndexId};
+        use crate::sst::index::kind::IndexKind;
+        use index::bloom_filter::reader::{BloomFilterReader, BloomFilterReaderImpl};
+        use puffin::puffin_manager::{PuffinManager, PuffinReader};
+        let mut columns = info
+            .index_metadata
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == IndexKind::Fulltext)
+            .filter_map(|entry| entry.column_id)
+            .collect::<Vec<_>>();
+        columns.sort_unstable();
+        assert_eq!(columns, vec![1, 2]);
+        let manager = env
+            .get_puffin_manager()
+            .build(object_store.clone(), file_path.clone());
+        let reader = manager
+            .reader(&RegionIndexId::new(
+                RegionFileId::new(metadata.region_id, info.file_id),
+                info.index_metadata.version,
+            ))
+            .await
+            .unwrap();
+        let footer = reader.metadata().await.unwrap();
+        for key in [
+            "greptime-fulltext-index-bloom-v2-1",
+            "greptime-fulltext-index-v1-2",
+        ] {
+            assert!(
+                footer
+                    .blobs
+                    .iter()
+                    .any(|blob| blob.blob_type == key && blob.length > 0)
+            );
+        }
+        let blob = reader
+            .blob("greptime-fulltext-index-bloom-v2-1")
+            .await
+            .unwrap();
+        let bloom = BloomFilterReaderImpl::new(blob.reader().await.unwrap());
+        assert_eq!(bloom.metadata(None).await.unwrap().row_count, 200);
+        // The following query assertions exercise both backends against all 200 rows.
 
         assert_eq!(
             (

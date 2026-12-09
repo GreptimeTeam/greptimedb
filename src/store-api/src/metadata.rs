@@ -31,6 +31,7 @@ use common_macro::stack_trace_debug;
 use datatypes::arrow;
 use datatypes::arrow::datatypes::FieldRef;
 use datatypes::extension::json::json2_metadata_with_updated_settings;
+use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, Schema, SchemaRef};
 use datatypes::types::TimestampType;
 use itertools::Itertools;
@@ -39,10 +40,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{Location, OptionExt, ResultExt, Snafu, ensure};
 
 use crate::codec::PrimaryKeyEncoding;
+use crate::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME};
 use crate::region_request::{
     AddColumn, AddColumnLocation, AlterKind, ModifyColumnType, SetIndexOption, UnsetIndexOption,
 };
-use crate::storage::consts::is_internal_column;
+use crate::storage::consts::{ReservedColumnId, is_internal_column};
 use crate::storage::{ColumnId, RegionId};
 
 pub type Result<T> = std::result::Result<T, MetadataError>;
@@ -85,6 +87,23 @@ impl ColumnMetadata {
             semantic_type,
             column_id,
         })
+    }
+
+    /// Updates the table-wide sketch window carried by the time index for direct SST writers.
+    pub fn set_sketch_window(columns: &mut [Self], width: Option<String>) {
+        let Some(column) = columns
+            .iter_mut()
+            .find(|column| column.semantic_type == SemanticType::Timestamp)
+        else {
+            return;
+        };
+        let metadata = column.column_schema.mut_metadata();
+        let key = crate::mito_engine_options::SKETCH_TIME_WINDOW;
+        if let Some(width) = width {
+            metadata.insert(key.to_owned(), width);
+        } else {
+            metadata.remove(key);
+        }
     }
 
     /// Encodes a vector of `ColumnMetadata` into a JSON byte vector.
@@ -150,7 +169,9 @@ pub struct RegionMetadata {
     /// Columns in the region. Has the same order as columns
     /// in [schema](RegionMetadata::schema).
     pub column_metadatas: Vec<ColumnMetadata>,
-    /// Maintains an ordered list of primary keys
+    /// Primary key column IDs in declared order. Dense keys follow this order.
+    /// Metric-engine sparse keys start with table ID and TSID, followed by
+    /// non-null labels in label-name order, which can differ from this list.
     pub primary_key: Vec<ColumnId>,
 
     /// Immutable and unique id of a region.
@@ -476,6 +497,16 @@ impl RegionMetadata {
             }
         );
 
+        if self.primary_key_encoding == PrimaryKeyEncoding::Sparse {
+            ensure!(
+                self.primary_key
+                    .starts_with(&[ReservedColumnId::table_id(), ReservedColumnId::tsid()]),
+                InvalidMetaSnafu {
+                    reason: "sparse primary keys must start with (__table_id, __tsid)",
+                }
+            );
+        }
+
         if !self.primary_key.is_empty() {
             let mut pk_ids = HashSet::with_capacity(self.primary_key.len());
             // Checks column ids in the primary key is valid.
@@ -522,6 +553,27 @@ impl RegionMetadata {
                         ),
                     }
                 );
+
+                if self.primary_key_encoding == PrimaryKeyEncoding::Sparse {
+                    let schema = &column.column_schema;
+                    let valid = if *column_id == ReservedColumnId::table_id() {
+                        schema.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+                            && schema.data_type == ConcreteDataType::uint32_datatype()
+                            && !schema.is_nullable()
+                    } else if *column_id == ReservedColumnId::tsid() {
+                        schema.name == DATA_SCHEMA_TSID_COLUMN_NAME
+                            && schema.data_type == ConcreteDataType::uint64_datatype()
+                            && !schema.is_nullable()
+                    } else {
+                        !ReservedColumnId::is_reserved(*column_id) && schema.data_type.is_string()
+                    };
+                    ensure!(
+                        valid,
+                        InvalidMetaSnafu {
+                            reason: format!("invalid sparse primary key column {}", schema.name),
+                        }
+                    );
+                }
 
                 pk_ids.insert(column_id);
             }
@@ -658,11 +710,17 @@ impl RegionMetadataBuilder {
             } => self.set_json_settings(column_name, settings)?,
             AlterKind::SetIndexes { options } => self.set_indexes(options)?,
             AlterKind::UnsetIndexes { options } => self.unset_indexes(options)?,
-            AlterKind::SetRegionOptions { options: _ } => {
-                // nothing to be done with RegionMetadata
+            AlterKind::SetRegionOptions { options } => {
+                for option in options {
+                    if let crate::region_request::SetRegionOption::SketchWindow(width) = option {
+                        ColumnMetadata::set_sketch_window(&mut self.column_metadatas, width);
+                    }
+                }
             }
-            AlterKind::UnsetRegionOptions { keys: _ } => {
-                // nothing to be done with RegionMetadata
+            AlterKind::UnsetRegionOptions { keys } => {
+                if keys.contains(&crate::region_request::UnsetRegionOption::SketchWindow) {
+                    ColumnMetadata::set_sketch_window(&mut self.column_metadatas, None);
+                }
             }
             AlterKind::DropDefaults { names } => {
                 self.drop_defaults(names)?;
@@ -921,6 +979,9 @@ impl RegionMetadataBuilder {
                     current_fulltext_options,
                 )?;
             }
+            SetIndexOption::Sketch { options, .. } => {
+                options.apply(&mut column_metadata.column_schema)?;
+            }
             SetIndexOption::Inverted { .. } => {
                 column_metadata.column_schema.set_inverted_index(true)
             }
@@ -961,6 +1022,9 @@ impl RegionMetadataBuilder {
                     column_name,
                     current_fulltext_options,
                 )?;
+            }
+            UnsetIndexOption::Sketch { kind, .. } => {
+                kind.apply(&mut column_metadata.column_schema)?;
             }
             UnsetIndexOption::Inverted { .. } => {
                 column_metadata.column_schema.set_inverted_index(false)
@@ -1386,6 +1450,160 @@ mod test {
             .primary_key(vec![1])
             .partition_expr_json(Some("".to_string()));
         builder.build().unwrap()
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn alter_sketch_indexes_preserves_other_column_metadata() {
+        use crate::region_request::{SketchIndexKind, SketchIndexOptions};
+
+        let mut builder = RegionMetadataBuilder::from_existing(build_test_region_metadata());
+        let set = |options| SetIndexOption::Sketch {
+            column_name: "a".into(),
+            options,
+        };
+        let unset = |kind| UnsetIndexOption::Sketch {
+            column_name: "a".into(),
+            kind,
+        };
+        builder
+            .alter(AlterKind::SetIndexes {
+                options: vec![
+                    SetIndexOption::Inverted {
+                        column_name: "a".into(),
+                    },
+                    set(SketchIndexOptions::Hll(12)),
+                    set(SketchIndexOptions::Kll(128)),
+                    set(SketchIndexOptions::Mg(32)),
+                ],
+            })
+            .unwrap();
+        for _ in 0..2 {
+            builder
+                .alter(AlterKind::SetIndexes {
+                    options: vec![set(SketchIndexOptions::Hll(14))],
+                })
+                .unwrap();
+            builder
+                .alter(AlterKind::UnsetIndexes {
+                    options: vec![unset(SketchIndexKind::Kll)],
+                })
+                .unwrap();
+        }
+        let metadata = builder.build().unwrap();
+        let column = &metadata.column_by_name("a").unwrap().column_schema;
+        assert_eq!(column.hll_options().unwrap().unwrap().precision, 14);
+        assert_eq!(column.mg_options().unwrap().unwrap().capacity, 32);
+        assert!(column.kll_options().unwrap().is_none());
+        assert!(column.is_inverted_indexed());
+        assert!(
+            metadata
+                .column_by_name("b")
+                .unwrap()
+                .column_schema
+                .hll_options()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_sparse_primary_key_requires_reserved_columns() {
+        for primary_key in [vec![], vec![1]] {
+            let mut metadata = build_test_region_metadata();
+            if primary_key.is_empty() {
+                metadata.column_metadatas[0].semantic_type = SemanticType::Field;
+            }
+            metadata.primary_key = primary_key;
+            let mut builder = RegionMetadataBuilder::from_existing(metadata);
+            builder.primary_key_encoding(PrimaryKeyEncoding::Sparse);
+            let error = builder.build().unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+            assert!(
+                error
+                    .to_string()
+                    .contains("sparse primary keys must start with (__table_id, __tsid)")
+            );
+        }
+    }
+
+    #[test]
+    fn test_sparse_reserved_primary_key_contract() {
+        let mut builder = RegionMetadataBuilder::from_existing(build_test_region_metadata());
+        builder.primary_key_encoding(PrimaryKeyEncoding::Sparse);
+        builder.column_metadatas[0].column_schema.data_type = ConcreteDataType::string_datatype();
+        for (name, column_id, data_type) in [
+            (
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ReservedColumnId::table_id(),
+                ConcreteDataType::uint32_datatype(),
+            ),
+            (
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                ReservedColumnId::tsid(),
+                ConcreteDataType::uint64_datatype(),
+            ),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, data_type, false),
+                semantic_type: SemanticType::Tag,
+                column_id,
+            });
+        }
+        builder.primary_key(vec![
+            ReservedColumnId::table_id(),
+            ReservedColumnId::tsid(),
+            1,
+        ]);
+        let metadata = builder.build().unwrap();
+        let json = serde_json::to_string(&metadata).unwrap();
+        assert_eq!(
+            metadata,
+            serde_json::from_str::<RegionMetadata>(&json).unwrap()
+        );
+
+        for case in 0..12 {
+            let mut builder = RegionMetadataBuilder::from_existing(metadata.clone());
+            match case {
+                0 => builder.primary_key.swap(0, 1),
+                1 => {
+                    builder.primary_key.remove(0);
+                    builder.column_metadatas.remove(3);
+                }
+                2 => builder.column_metadatas[3].column_schema.set_nullable(),
+                3 => {
+                    builder.column_metadatas[3].column_schema.data_type =
+                        ConcreteDataType::uint64_datatype()
+                }
+                4 => builder.column_metadatas[4].column_schema.name = "wrong_name".into(),
+                5 => {
+                    builder.column_metadatas[0].column_schema.data_type =
+                        ConcreteDataType::int64_datatype()
+                }
+                6 => {
+                    builder.primary_key.remove(1);
+                    builder.column_metadatas.remove(4);
+                }
+                7 => builder.column_metadatas[4].column_schema.set_nullable(),
+                8 => {
+                    builder.column_metadatas[4].column_schema.data_type =
+                        ConcreteDataType::uint32_datatype()
+                }
+                9 => builder.column_metadatas[3].semantic_type = SemanticType::Field,
+                10 => builder.column_metadatas[4].semantic_type = SemanticType::Field,
+                11 => {
+                    builder.primary_key[0] = 10;
+                    builder.primary_key[1] = 11;
+                    builder.column_metadatas[3].column_id = 10;
+                    builder.column_metadatas[4].column_id = 11;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                builder.build().unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        }
     }
 
     #[test]

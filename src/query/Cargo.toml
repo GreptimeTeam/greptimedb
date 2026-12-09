@@ -72,6 +72,7 @@ session.workspace = true
 snafu.workspace = true
 sql.workspace = true
 sqlparser.workspace = true
+stacker.workspace = true
 store-api.workspace = true
 substrait.workspace = true
 table.workspace = true
@@ -81,9 +82,11 @@ uuid.workspace = true
 
 [dev-dependencies]
 arrow.workspace = true
+cache.workspace = true
 catalog = { workspace = true, features = ["testing"] }
 common-function.workspace = true
 common-macro.workspace = true
+common-procedure.workspace = true
 common-query = { workspace = true, features = ["testing"] }
 fastrand = "2.0"
 moka = { workspace = true, features = ["future"] }

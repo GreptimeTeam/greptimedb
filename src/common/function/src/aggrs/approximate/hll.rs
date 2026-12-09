@@ -25,7 +25,8 @@
 use std::sync::Arc;
 
 use common_query::prelude::*;
-use common_telemetry::trace;
+use common_sketch::SketchState;
+use common_sketch::hll::{HllState as HllSketch, HllValue};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::common::cast::{as_binary_array, as_string_array};
 use datafusion::common::not_impl_err;
@@ -35,8 +36,10 @@ use datafusion::logical_expr::{Accumulator as DfAccumulator, AggregateUDF};
 use datafusion::prelude::create_udaf;
 use datafusion_expr::Volatility;
 use datatypes::arrow::datatypes::DataType;
+#[cfg(test)]
 use hyperloglogplus::{HyperLogLog, HyperLogLogPlus};
 
+#[cfg(test)]
 use crate::utils::FixedRandomState;
 
 pub const HLL_NAME: &str = "hll";
@@ -44,10 +47,11 @@ pub const HLL_MERGE_NAME: &str = "hll_merge";
 
 const DEFAULT_PRECISION: u8 = 14;
 
+#[cfg(test)]
 pub(crate) type HllStateType = HyperLogLogPlus<String, FixedRandomState>;
 
 pub struct HllState {
-    hll: HllStateType,
+    hll: HllSketch,
 }
 
 impl std::fmt::Debug for HllState {
@@ -65,8 +69,7 @@ impl Default for HllState {
 impl HllState {
     pub fn new() -> Self {
         Self {
-            // Safety: the DEFAULT_PRECISION is fixed and valid
-            hll: HllStateType::new(DEFAULT_PRECISION, FixedRandomState::new()).unwrap(),
+            hll: HllSketch::new(DEFAULT_PRECISION).unwrap(),
         }
     }
 
@@ -100,17 +103,19 @@ impl HllState {
         )
     }
 
-    fn update(&mut self, value: &str) {
-        self.hll.insert(value);
+    fn update(&mut self, value: &str) -> DfResult<()> {
+        self.hll
+            .update_repeated(HllValue::String(value), 1)
+            .map_err(|e| DataFusionError::Execution(e.to_string()))
     }
 
     fn merge(&mut self, raw: &[u8]) {
-        if let Ok(serialized) = bincode::deserialize::<HllStateType>(raw)
-            && let Ok(()) = self.hll.merge(&serialized)
+        if let Ok(other) = HllSketch::decode(raw)
+            && self.hll.merge(&other).is_ok()
         {
             return;
         }
-        trace!("Warning: Failed to merge HyperLogLog from {:?}", raw);
+        common_telemetry::trace!("Failed to merge HLL state");
     }
 
     fn create_accumulator(acc_args: AccumulatorArgs) -> DfResult<Box<dyn DfAccumulator>> {
@@ -140,7 +145,7 @@ impl DfAccumulator for HllState {
             DataType::Utf8 => {
                 let string_array = as_string_array(array)?;
                 for value in string_array.iter().flatten() {
-                    self.update(value);
+                    self.update(value)?;
                 }
             }
             DataType::Binary => {
@@ -161,11 +166,10 @@ impl DfAccumulator for HllState {
     }
 
     fn evaluate(&mut self) -> DfResult<ScalarValue> {
-        Ok(ScalarValue::Binary(Some(
-            bincode::serialize(&self.hll).map_err(|e| {
-                DataFusionError::Internal(format!("Failed to serialize HyperLogLog: {}", e))
-            })?,
-        )))
+        let bytes = self.hll.encode().map_err(|err| {
+            DataFusionError::Internal(format!("Failed to serialize HyperLogLog: {err}"))
+        })?;
+        Ok(ScalarValue::Binary(Some(bytes)))
     }
 
     fn size(&self) -> usize {
@@ -173,11 +177,7 @@ impl DfAccumulator for HllState {
     }
 
     fn state(&mut self) -> DfResult<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::Binary(Some(
-            bincode::serialize(&self.hll).map_err(|e| {
-                DataFusionError::Internal(format!("Failed to serialize HyperLogLog: {}", e))
-            })?,
-        ))])
+        Ok(vec![self.evaluate()?])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> DfResult<()> {
@@ -200,9 +200,9 @@ mod tests {
     #[test]
     fn test_hll_basic() {
         let mut state = HllState::new();
-        state.update("1");
-        state.update("2");
-        state.update("3");
+        state.update("1").unwrap();
+        state.update("2").unwrap();
+        state.update("3").unwrap();
 
         let result = state.evaluate().unwrap();
         if let ScalarValue::Binary(Some(bytes)) = result {
@@ -216,8 +216,8 @@ mod tests {
     #[test]
     fn test_hll_roundtrip() {
         let mut state = HllState::new();
-        state.update("1");
-        state.update("2");
+        state.update("1").unwrap();
+        state.update("2").unwrap();
 
         // Serialize
         let serialized = state.evaluate().unwrap();
@@ -262,11 +262,11 @@ mod tests {
     #[test]
     fn test_hll_merge_batch() {
         let mut state1 = HllState::new();
-        state1.update("1");
+        state1.update("1").unwrap();
         let state1_binary = state1.evaluate().unwrap();
 
         let mut state2 = HllState::new();
-        state2.update("2");
+        state2.update("2").unwrap();
         let state2_binary = state2.evaluate().unwrap();
 
         let mut merged_state = HllState::new();
@@ -295,13 +295,13 @@ mod tests {
     fn test_hll_merge_function() {
         // Create two HLL states with different values
         let mut state1 = HllState::new();
-        state1.update("1");
-        state1.update("2");
+        state1.update("1").unwrap();
+        state1.update("2").unwrap();
         let state1_binary = state1.evaluate().unwrap();
 
         let mut state2 = HllState::new();
-        state2.update("2");
-        state2.update("3");
+        state2.update("2").unwrap();
+        state2.update("3").unwrap();
         let state2_binary = state2.evaluate().unwrap();
 
         // Create a merge state and merge both states

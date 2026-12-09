@@ -52,6 +52,10 @@ on:
         default: false
         description: 'Whether the artifact is a tarball (tar.gz) that needs to be extracted'
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   run-tests:
     name: Run Multi-language SDK Tests
@@ -83,10 +87,10 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
-      - name: Setup Python 3.8
+      - name: Setup Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: '3.8'
+          python-version: '3.13'
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v3

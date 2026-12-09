@@ -2,7 +2,7 @@
 ## @toml2docs:none-default
 node_id = 42
 
-## The default column prefix for auto-created time index, value, and native histogram columns.
+## The default column prefix for auto-created time index, value, native histogram, and exemplar-label columns.
 ## Legacy OTLP summary columns keep their historical `greptime_` prefix.
 ## @toml2docs:none-default
 default_column_prefix = "greptime"
@@ -37,6 +37,20 @@ timeout = "0s"
 ## The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.
 ## Set to 0 to disable limit.
 body_limit = "64MB"
+
+## HTTP server TLS options, using the same mode semantics as gRPC.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
 
 ## The gRPC server options.
 [grpc]
@@ -227,6 +241,8 @@ overwrite_entry_start_id = false
 #+ storage_provider = ""
 
 ## The path prefix of the WAL objects inside the storage provider.
+## In distributed mode, metasrv and all datanodes must use the same public root prefix and shared object storage.
+## A mismatched prefix prevents regions from opening; do not configure per-node root prefixes.
 ## The objects are written under `<prefix>/datanodes/<node_id>/epochs/<generation>`, which is derived from this prefix.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ prefix = "wal"
@@ -333,15 +349,19 @@ overwrite_entry_start_id = false
 
 ## The query engine options.
 [query]
+## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
+experimental_enable_factorized_join_agg = false
+
 ## Parallelism of the query engine.
 ## Default to 0, which means the number of CPU cores.
 parallelism = 0
 
-## Memory pool size for query execution operators (aggregation, sorting, join).
+## Memory pool size for query execution operators (aggregation, sorting, join,
+## and internal series merges during table scans).
 ## Supports absolute size (e.g., "2GB", "4GB") or percentage of system memory (e.g., "20%").
 ## Setting it to 0 disables the limit. Defaults to 0 (unlimited); this example sets it to `50%`.
 ## When this limit is reached, queries will fail with ResourceExhausted error.
-## NOTE: This does NOT limit memory used by table scans.
+## Projected Parquet row groups and streamed scan batches use scan_memory_limit separately.
 ## @toml2docs:none-default="0"
 memory_pool_size = "50%"
 
@@ -369,10 +389,35 @@ memory_pool_size = "50%"
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
 
+## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
+## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
+## external table scans. Unset or empty means no restriction.
+## Entries: `host`, `host:port`, `*.domain` (subdomains only), `*.domain:port`, or `[::1]:9000`.
+## An entry without a port matches any port.
+## Every request is checked, including credential requests, and redirects aren't followed.
+## GCS service account keys also need `oauth2.googleapis.com`; OSS needs `*.oss-<region>.aliyuncs.com`.
+## Credentials from instance metadata are unavailable while the list is set.
+## Don't list metadata services, such as `169.254.169.254`, or internal services: request paths
+## aren't restricted.
+## @toml2docs:none-default
+#+ remote_allowed_hosts = ["minio.internal:9000"]
+## Whether object storage in SQL statements may use the server's own credentials (environment
+## variables, credential files, or instance metadata) when no credentials are given. When false,
+## statements must provide credentials or use OSS `allow_anonymous`.
+allow_server_credentials = true
+
 ## The data storage options.
 [storage]
 ## The working home directory.
 data_home = "./greptimedb_data"
+
+## Whether to probe every remote object storage when the datanode starts.
+## The probe writes, reads, overwrites, lists and deletes an object under
+## `.greptime_probe/`, and a failure aborts startup. The probe lives at the storage
+## root, so the credentials must allow writes and deletes below the root. Disable it
+## when the credentials are scoped to narrower prefixes or when the storage may be
+## unavailable at startup.
+probe_on_startup = true
 
 ## The storage type used to store the data.
 ## - `File`: the data is stored in the local file system.
@@ -508,6 +553,8 @@ skip_ssl_validation = false
 
 ## The region engine options. You can configure multiple region engines.
 ## Each engine type (mito, file, metric) may appear only once; duplicates cause startup to fail.
+## The default configuration lists `mito` and `file`; `metric` is always registered, so naming
+## it only supplies its options rather than enabling the engine.
 [[region_engine]]
 
 ## The Mito engine options.
@@ -542,33 +589,33 @@ experimental_manifest_keep_removed_file_ttl = "1h"
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Under development; do not enable. Whether to enable series indexes.
-## Indexes are stored on the local filesystem under `{data_home}/series_index`.
+## Build certified series indexes for Narthex regions.
 #+ experimental_enable_series_index = false
 
-## Approximate series and range index size limit in open regions, shared across workers.
-## Workers periodically refresh usage and skip maintenance when full. In-flight reconciliation
-## can exceed the limit. Closed-region files, temporary output, catalogs, and old snapshots
-## retained by readers are not counted.
-## Minimum: 1KiB. Takes effect on restart.
-#+ experimental_series_index_max_size = "5GiB"
-
-## Whether to build and query range indexes when series indexes are enabled.
-## Obsolete range-index metadata and files are still cleaned up when disabled.
-#+ experimental_enable_range_index = false
-
-## Interval between series-index maintenance runs. Zero uses the default of 5 min.
+## Fallback interval for series-index maintenance. Zero uses the default of five minutes.
 #+ experimental_series_index_maintenance_interval = "5m"
 
-## Requested minimum series-index bucket width (default: 5 days), rounded up to
-## an exact multiple of each region's compaction time window.
+## Minimum age of a sample SST before an automatic series-index build considers it.
+## Zero disables the age check.
+#+ experimental_series_index_grace_period = "5s"
+
+## Series-index window width (default: 5 days). Native series indexes persist the
+## width on first build.
 #+ experimental_series_index_bucket_width = "5days"
+
+## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1.
+#+ experimental_series_index_min_files = 1
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
 #+ max_background_flushes = 4
 
 ## Max number of running background compaction jobs (default: 1/4 of cpu cores).
+## The same limit bounds engine-wide admission of local compaction units and
+## the merge-output budget of each automatic per-region pick. Outputs sharing
+## inputs form one unit. Expired SSTs may add one expiration-only unit outside
+## the merge-output budget; it still consumes a slot in the same admission limit.
+## Manual compaction keeps using the request's parallelism.
 ## @toml2docs:none-default="Auto"
 #+ max_background_compactions = 2
 
@@ -586,6 +633,13 @@ compress_manifest = false
 ## Options: "wait" (default, 10s), "wait(<duration>)", "fail"
 ## @toml2docs:none-default="wait"
 #+ experimental_compaction_on_exhausted = "wait"
+
+## Default per-output parallelism for input decoding and SST column encoding.
+## Each stage is bounded independently; this is not a global thread limit.
+## Values below 2 disable parallel decoding/encoding, but not the merge pipeline.
+## Tables can override it with 'compaction.experimental_output_parallelism' (positive integer).
+## @toml2docs:none-default="1"
+#+ experimental_compaction_output_parallelism = 1
 
 ## Interval to auto flush a region if it has not flushed yet.
 auto_flush_interval = "10m"
@@ -665,22 +719,33 @@ manifest_cache_size = "256MB"
 ## Buffer size for SST writing.
 sst_write_buffer_size = "8MB"
 
-## Maximum number of SST files to scan concurrently.
+## Maximum number of SST files to scan concurrently when the memory limit is disabled
+## or a scan includes extension sources not covered by row-group accounting.
 max_concurrent_scan_files = 384
 
 ## Whether to allow stale WAL entries read during replay.
 allow_stale_entries = false
 
-## Memory limit for table scans across all queries.
+## Memory limit for table scans across all queries and regions.
+## Defaults to 25% of cgroup memory, or host memory when no cgroup limit is available.
 ## Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "20%").
-## Setting it to 0 or "unlimited" disables the limit.
-scan_memory_limit = "unlimited"
-## Controls what happens when a scan cannot get memory immediately.
-## "fail" (default) fails fast and is the recommended option for most users.
-## "wait" / "wait(<duration>)" waits for memory to become available. This is mainly
-## for advanced tuning in bursty workloads where temporary contention is common and
-## higher latency is acceptable.
-## "wait" means "wait(10s)", not unlimited waiting.
+## Setting it to 0 or "unlimited" disables the limit and restores file-count checks.
+scan_memory_limit = "25%"
+
+## Memory accounting mode: "basic" (default) counts projected Parquet columns'
+## uncompressed row-group sizes while decoding, including files from older versions.
+## "extended" also counts cumulative streamed batches until stream drop.
+## Limited reservations round up to KB; unlimited accounting is byte-exact.
+## Internal series merges use query.memory_pool_size in both modes, sharing capacity
+## with other query operators on the executing node. Neither budget measures total process memory.
+scan_memory_mode = "basic"
+
+## Scan memory exhaustion always fails immediately.
+## Legacy "wait" / "wait(<duration>)" settings are deprecated. They are accepted
+## for upgrade compatibility, but startup logs a warning and treats them as "fail".
+## Change existing wait settings to "fail"; scans no longer wait for quota to free up.
+## This policy applies only to scan reservations. Series merges use the query pool
+## and fail immediately when that pool is exhausted.
 scan_memory_on_exhausted = "fail"
 
 ## Minimum time interval between two compactions.
@@ -697,8 +762,14 @@ schedule_compaction_after_edit = true
 ## Whether to enable flat format as the default SST format.
 default_flat_format = true
 
-## Whether to enable the experimental two-phase mode for eligible metric series scans.
-experimental_series_scan_v2 = false
+## Answers eligible scalar COUNT queries from SST metadata by default.
+## May read Parquet footers to verify row counts. Non-append files also require
+## proof of uniqueness and the absence of deletes.
+## The SST metadata cache (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
+## `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
+## Partial counts use captured source containers without a single-instant snapshot across partitions.
+## Append-mode scans only use full metadata counts.
+experimental_metadata_aggr = true
 
 ## The options for index in Mito engine.
 [region_engine.mito.index]
@@ -719,6 +790,12 @@ staging_size = "2GB"
 ## Defaults to 7 days.
 ## Setting it to "0s" to disable TTL.
 staging_ttl = "7d"
+
+## When to build indexes for new SST files.
+## - `sync`: build indexes while writing SST files during flush and compaction.
+## - `async`: build indexes in the background after the SST files are written. Queries read
+##   these files without indexes until the build finishes.
+build_mode = "sync"
 
 ## Cache size for inverted index metadata.
 metadata_cache_size = "64MiB"
@@ -817,7 +894,10 @@ enable = false
 lingering_time = "1h"
 
 ## Lingering time before deleting unknown files (files with undetermined expel time).
-## Only applies during full file listing GC.
+## It is also the age threshold of the sweep that reclaims temporary files left behind by
+## a crashed HDFS writer, and that sweep runs even if `enable` is false. HDFS advances the
+## modification time of a file under construction only as its blocks complete, so lowering
+## this value also shrinks the margin between the sweep and files that are still being written.
 ## This uses the object's last-modified timestamp as a heuristic (strict less-than comparison);
 ## do not configure this value too small in production to avoid deleting pre-manifest files
 ## from in-progress compaction or flush.
@@ -863,6 +943,8 @@ max_log_files = 720
 
 ## The maximum total size of managed log files in `dir`.
 ## Old closed log files are removed before writing when necessary. Active files may exceed it. Set to `0B` to disable.
+## Requires symbolic links in the log directory; initialization fails if they cannot be created.
+## On Windows, enable Developer Mode or leave this at `0B`.
 max_log_dir_size = "0B"
 
 ## The OTLP tracing export protocol. Can be `grpc`/`http`.

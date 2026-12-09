@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod exemplar;
+
 use std::sync::Arc;
 
 use api::prom_store::remote::ReadRequest;
@@ -20,10 +22,12 @@ use async_trait::async_trait;
 use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum_extra::TypedHeader;
 use common_catalog::consts::DEFAULT_SCHEMA_NAME;
+use common_error::ext::BoxedError;
+use common_memory_manager::OnExhaustedPolicy;
 use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_telemetry::tracing;
 use mime_guess::mime;
@@ -33,6 +37,7 @@ use prometheus::HistogramTimer;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use session::context::{Channel, QueryContext, QueryContextRef};
+use snafu::IntoError;
 use snafu::prelude::*;
 use table::requests::{
     METADATA_QUALITY_INFERRED, SEMANTIC_METRIC_METADATA_QUALITY, SEMANTIC_PER_TABLE_INDEX_KEY,
@@ -46,11 +51,12 @@ use crate::http::extractor::PipelineInfo;
 use crate::http::header::{
     CONTENT_TYPE_PROTOBUF_STR, GREPTIME_DB_HEADER_METRICS, write_cost_header_map,
 };
+use crate::http::memory_limit::BodyMemoryAccounting;
 use crate::prom_remote_write::decode::PromSeriesProcessor;
 use crate::prom_remote_write::v2::decode_remote_write_v2;
 use crate::prom_remote_write::validation::PromValidationMode;
 use crate::prom_remote_write::{
-    REMOTE_WRITE_V1_VERSION, REMOTE_WRITE_V2_VERSION, decode_remote_write_request,
+    self, REMOTE_WRITE_V1_VERSION, REMOTE_WRITE_V2_VERSION, decode_remote_write_request,
 };
 use crate::prom_store::{MAX_DECOMPRESSED_REQUEST_SIZE, snappy_decompress_limited};
 use crate::query_handler::{PipelineHandlerRef, PromStoreProtocolHandlerRef, PromStoreResponse};
@@ -74,6 +80,7 @@ pub struct PromStoreState {
     pub prom_store_handler: PromStoreProtocolHandlerRef,
     pub pipeline_handler: Option<PipelineHandlerRef>,
     pub prom_store_with_metric_engine: bool,
+    pub store_exemplars: bool,
     pub prom_validation_mode: PromValidationMode,
     pub pending_rows_batcher: Option<Arc<LogicalTablePendingRowsBatcher>>,
     /// Shared request-memory limiter used to charge decompressed remote
@@ -109,24 +116,46 @@ impl Default for RemoteWriteQuery {
 pub async fn remote_write(
     State(state): State<PromStoreState>,
     Query(params): Query<RemoteWriteQuery>,
-    Extension(query_ctx): Extension<QueryContext>,
+    (Extension(query_ctx), extensions): (Extension<QueryContext>, Extensions),
     content_type: Option<TypedHeader<headers::ContentType>>,
     pipeline_info: PipelineInfo,
     content_encoding: TypedHeader<headers::ContentEncoding>,
     body: Bytes,
 ) -> Result<axum::response::Response> {
     let is_zstd = content_encoding.contains(VM_ENCODING);
+    // Read after Bytes has collected every frame, including chunked-body reservations.
+    let body_reserved_bytes = extensions
+        .get::<BodyMemoryAccounting>()
+        .map_or(0, BodyMemoryAccounting::reserved_bytes);
 
     match remote_write_proto(content_type) {
         RemoteWriteProto::V1 => {
-            remote_write_v1(state, params, query_ctx, pipeline_info, is_zstd, body).await
+            remote_write_v1(
+                state,
+                params,
+                query_ctx,
+                pipeline_info,
+                is_zstd,
+                body,
+                body_reserved_bytes,
+            )
+            .await
         }
         RemoteWriteProto::V2 => {
             if let Some(response) = unsupported_remote_write_v2_encoding_response(&content_encoding)
             {
                 return Ok(response);
             }
-            remote_write_v2(state, params, query_ctx, pipeline_info, is_zstd, body).await
+            remote_write_v2(
+                state,
+                params,
+                query_ctx,
+                pipeline_info,
+                is_zstd,
+                body,
+                body_reserved_bytes,
+            )
+            .await
         }
         RemoteWriteProto::Unsupported(content_type) => Ok((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -143,16 +172,8 @@ async fn remote_write_v1(
     pipeline_info: PipelineInfo,
     is_zstd: bool,
     body: Bytes,
+    body_reserved_bytes: u64,
 ) -> Result<axum::response::Response> {
-    let PromStoreState {
-        prom_store_handler,
-        pipeline_handler,
-        prom_store_with_metric_engine,
-        prom_validation_mode,
-        pending_rows_batcher,
-        memory_limiter,
-    } = state;
-
     if let Some(response) = vm_proto_version_response(&params) {
         return Ok(response);
     }
@@ -161,21 +182,97 @@ async fn remote_write_v1(
         prepare_remote_write_context(&params, query_ctx, REMOTE_WRITE_V1_VERSION);
     let query_ctx = Arc::new(query_ctx);
 
+    match ingest_remote_write_v1(
+        &state,
+        &db,
+        pipeline_info,
+        is_zstd,
+        query_ctx,
+        body,
+        body_reserved_bytes,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            Ok((StatusCode::NO_CONTENT, write_cost_header_map(outcome.cost)).into_response())
+        }
+        Err(error) => Err(error.error),
+    }
+}
+
+/// The axum-free core of a remote-write v1 ingestion, shared with
+/// `COPY FROM STDIN WITH (FORMAT promwrite)`: decode, convert and write
+/// exactly as the HTTP endpoint does.
+pub(crate) async fn ingest_remote_write_v1(
+    state: &PromStoreState,
+    db: &str,
+    pipeline_info: PipelineInfo,
+    is_zstd: bool,
+    query_ctx: QueryContextRef,
+    body: Bytes,
+    body_reserved_bytes: u64,
+) -> std::result::Result<PromWriteResult, PromWriteError> {
+    let result = ingest_remote_write_v1_inner(
+        state,
+        pipeline_info,
+        is_zstd,
+        query_ctx,
+        body,
+        body_reserved_bytes,
+    )
+    .await;
+    // Account for partial writes as well as successful requests, regardless of transport.
+    let (samples, exemplars) = match &result {
+        Ok(outcome) => (outcome.written[0], outcome.written[2]),
+        Err(error) => (error.rows_written, error.exemplars_written),
+    };
+    record_remote_write_samples(db, REMOTE_WRITE_V1_VERSION, samples);
+    record_remote_write_exemplars(db, REMOTE_WRITE_V1_VERSION, exemplars);
+    result
+}
+
+async fn ingest_remote_write_v1_inner(
+    state: &PromStoreState,
+    pipeline_info: PipelineInfo,
+    is_zstd: bool,
+    query_ctx: QueryContextRef,
+    body: Bytes,
+    body_reserved_bytes: u64,
+) -> std::result::Result<PromWriteResult, PromWriteError> {
+    let PromStoreState {
+        prom_store_handler,
+        pipeline_handler,
+        prom_store_with_metric_engine,
+        store_exemplars,
+        prom_validation_mode,
+        pending_rows_batcher,
+        memory_limiter,
+    } = state;
+
+    let no_progress = |error: error::Error| PromWriteError {
+        error,
+        rows_written: 0,
+        exemplars_written: 0,
+    };
     let mut processor = PromSeriesProcessor::default_processor();
 
     if let Some(pipeline_name) = pipeline_info.pipeline_name {
         let pipeline_def = PipelineDefinition::from_name(
             &pipeline_name,
             to_pipeline_version(pipeline_info.pipeline_version.as_deref())
-                .context(PipelineSnafu)?,
+                .context(PipelineSnafu)
+                .map_err(no_progress)?,
             None,
         )
-        .context(PipelineSnafu)?;
-        let pipeline_handler = pipeline_handler.context(InternalSnafu {
-            err_msg: "pipeline handler is not set".to_string(),
-        })?;
+        .context(PipelineSnafu)
+        .map_err(no_progress)?;
+        let Some(pipeline_handler) = pipeline_handler else {
+            return Err(no_progress(error::Error::Internal {
+                err_msg: "pipeline handler is not set".to_string(),
+            }));
+        };
 
-        processor.set_pipeline(pipeline_handler, query_ctx.clone(), pipeline_def);
+        processor.set_pipeline(pipeline_handler.clone(), query_ctx.clone(), pipeline_def);
     }
 
     // Keep the decode guards alive until the batches are built: the
@@ -183,49 +280,121 @@ async fn remote_write_v1(
     let (mut decoded, decode_guards) = decode_remote_write_request(
         is_zstd,
         body,
-        prom_validation_mode,
+        *prom_validation_mode,
+        *store_exemplars,
         &mut processor,
-        &memory_limiter,
+        memory_limiter,
+        body_reserved_bytes,
     )
-    .await?;
+    .await
+    .map_err(no_progress)?;
 
     // Parsing borrows the decode buffer, but row building copies out of it: tag
     // values through `decode_string`, column names through `to_owned`, and the
     // borrowing `col_indexes` dies inside `as_insert_requests`. Nothing below
     // references the buffer, so it need not span the write — the same goes for
     // the decode guards charged against the aggregate memory quota.
+    let exemplars = std::mem::take(&mut decoded.exemplars);
     let req = if processor.use_pipeline {
         drop(decoded);
-        processor.exec_pipeline().await?
+        processor.exec_pipeline().await.map_err(no_progress)?
     } else {
         let req = decoded.as_insert_requests();
         drop(decoded);
         req
     };
     drop(decode_guards);
-    let batches = into_prom_write_batches(req, query_ctx);
+    let query_ctx = if exemplars.is_empty() {
+        query_ctx
+    } else {
+        // Reserve for row expansion before copying shared metric names and series labels.
+        let bytes = crate::exemplar::estimated_row_bytes(exemplars.values().map(Vec::as_slice))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(|| {
+                no_progress(error::MemoryLimitExceededSnafu.into_error(
+                    common_memory_manager::Error::MemoryLimitExceeded {
+                        requested_bytes: u64::MAX,
+                        limit_bytes: memory_limiter.limit_bytes(),
+                    },
+                ))
+            })?;
+        memory_limiter
+            .check_request_fits(bytes, body_reserved_bytes)
+            .map_err(no_progress)?;
+        // Holding body permits while waiting for expansion can stall concurrent requests.
+        let reservation = Arc::new(if body_reserved_bytes > 0 {
+            memory_limiter
+                .try_acquire(bytes)
+                .ok_or_else(|| {
+                    let source = common_memory_manager::Error::MemoryLimitExceeded {
+                        requested_bytes: bytes,
+                        limit_bytes: memory_limiter.limit_bytes(),
+                    };
+                    // Wait-policy contention must remain retryable by Remote Write senders.
+                    match memory_limiter.policy() {
+                        OnExhaustedPolicy::Wait { .. } => {
+                            error::OtherSnafu.into_error(BoxedError::new(source))
+                        }
+                        OnExhaustedPolicy::Fail => {
+                            error::MemoryLimitExceededSnafu.into_error(source)
+                        }
+                    }
+                })
+                .map_err(no_progress)?
+        } else {
+            memory_limiter
+                .acquire(bytes)
+                .await
+                .map_err(prom_remote_write::map_memory_acquire_timeout)
+                .map_err(no_progress)?
+        });
+        let mut ctx = query_ctx.fork();
+        ctx.set_write_progress(Arc::new(
+            session::write_progress::WriteProgress::with_reservation(
+                reservation.granted_bytes(),
+                reservation,
+            ),
+        ));
+        Arc::new(ctx)
+    };
+    let batches = into_prom_write_batches(req, query_ctx.clone());
+    if !exemplars.is_empty() {
+        let outcome = exemplar::write(
+            prom_store_handler.clone(),
+            pending_rows_batcher.clone(),
+            *prom_store_with_metric_engine,
+            batches,
+            Vec::new(),
+            exemplars,
+            query_ctx,
+        )
+        .await;
+        if let Some(error) = outcome.error {
+            return Err(PromWriteError {
+                error,
+                rows_written: outcome.written[0],
+                exemplars_written: outcome.written[2],
+            });
+        }
+        return Ok(PromWriteResult {
+            written: outcome.written,
+            cost: outcome.cost,
+            accepted: outcome.accepted,
+        });
+    }
 
-    let outcome = match write_prometheus_rows_with_progress(
-        prom_store_handler,
-        pending_rows_batcher,
-        prom_store_with_metric_engine,
+    write_prometheus_rows_with_progress(
+        prom_store_handler.clone(),
+        pending_rows_batcher.clone(),
+        *prom_store_with_metric_engine,
         batches,
     )
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            record_remote_write_samples(&db, REMOTE_WRITE_V1_VERSION, error.rows_written);
-            return Err(error.error);
-        }
-    };
-    record_remote_write_samples(&db, REMOTE_WRITE_V1_VERSION, outcome.rows_written);
-
-    Ok((
-        StatusCode::NO_CONTENT,
-        write_cost_header_map(outcome.write_cost),
-    )
-        .into_response())
+    .map(|outcome| PromWriteResult {
+        written: [outcome.rows_written, 0, 0],
+        cost: outcome.write_cost,
+        accepted: false,
+    })
 }
 
 async fn remote_write_v2(
@@ -235,76 +404,190 @@ async fn remote_write_v2(
     pipeline_info: PipelineInfo,
     is_zstd: bool,
     body: Bytes,
+    body_reserved_bytes: u64,
 ) -> Result<axum::response::Response> {
-    let PromStoreState {
-        prom_store_handler,
-        pipeline_handler: _,
-        prom_store_with_metric_engine,
-        prom_validation_mode: _,
-        pending_rows_batcher,
-        memory_limiter,
-    } = state;
-
     if let Some(response) = vm_proto_version_response(&params) {
         return Ok(response);
     }
 
-    // Pipeline processing is not supported for remote write v2 yet. Ignore the
-    // optional pipeline parameter and ingest samples directly.
-    let _ = pipeline_info;
+    // Pipeline processing is not supported for remote write v2 yet. Only the
+    // pipeline presence matters, for the exemplar restriction below.
+    let has_pipeline = pipeline_info.pipeline_name.is_some();
 
-    let (db, mut query_ctx, _timer) =
+    let (db, query_ctx, _timer) =
         prepare_remote_write_context(&params, query_ctx, REMOTE_WRITE_V2_VERSION);
 
-    let req = match decode_remote_write_v2(is_zstd, body, &memory_limiter).await {
+    match ingest_remote_write_v2(
+        &state,
+        &db,
+        has_pipeline,
+        is_zstd,
+        query_ctx,
+        body,
+        body_reserved_bytes,
+    )
+    .await
+    {
+        Ok(PromWriteResult {
+            written,
+            cost,
+            accepted,
+        }) => {
+            let mut headers = write_cost_header_map(cost);
+            append_remote_write_v2_written_headers(
+                &mut headers,
+                written[0],
+                written[1],
+                written[2],
+            );
+            let status = if accepted {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::NO_CONTENT
+            };
+            Ok((status, headers).into_response())
+        }
+        Err(error) => Ok(remote_write_v2_error_response(
+            error.error,
+            error.samples_written,
+            error.histograms_written,
+            error.exemplars_written,
+        )),
+    }
+}
+
+/// The axum-free core of a remote-write v2 ingestion, shared with
+/// `COPY FROM STDIN WITH (FORMAT promwrite, version 2)`. `db` labels the
+/// per-batch write-progress counters exactly as the HTTP route does.
+pub(crate) async fn ingest_remote_write_v2(
+    state: &PromStoreState,
+    db: &str,
+    has_pipeline: bool,
+    is_zstd: bool,
+    query_ctx: QueryContext,
+    body: Bytes,
+    body_reserved_bytes: u64,
+) -> std::result::Result<PromWriteResult, PromWriteV2Error> {
+    let PromStoreState {
+        prom_store_handler,
+        pending_rows_batcher,
+        prom_store_with_metric_engine,
+        store_exemplars,
+        memory_limiter,
+        ..
+    } = state;
+
+    let mut query_ctx = query_ctx;
+    let req = match decode_remote_write_v2(
+        is_zstd,
+        body,
+        *store_exemplars,
+        memory_limiter,
+        body_reserved_bytes,
+    )
+    .await
+    {
         Ok(req) => req,
-        Err(error) => return Ok(remote_write_v2_error_response(error, 0, 0, 0)),
+        Err(error) => {
+            return Err(PromWriteV2Error {
+                error,
+                samples_written: 0,
+                histograms_written: 0,
+                exemplars_written: 0,
+            });
+        }
     };
+    if has_pipeline && req.exemplar_count > 0 {
+        return Err(PromWriteV2Error {
+            error: error::NotSupportedSnafu {
+                feat: "pipelines with exemplars",
+            }
+            .build(),
+            samples_written: 0,
+            histograms_written: 0,
+            exemplars_written: 0,
+        });
+    }
     // The v2 per-series metadata upgrades the written tables' semantic options
     // (metric type/unit, declared quality) at auto-create time.
     if let Some(index) = req.semantic_index.encode(&query_ctx.current_schema()) {
         query_ctx.set_extension(SEMANTIC_PER_TABLE_INDEX_KEY, index);
     }
+    if req.exemplar_count > 0 {
+        let counter = crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+            .with_label_values(&[db, REMOTE_WRITE_V2_VERSION]);
+        query_ctx.set_write_progress(Arc::new(
+            session::write_progress::WriteProgress::with_reservation(
+                req.memory_guard.granted_bytes(),
+                req.memory_guard.clone(),
+            )
+            .with_observer(move |rows| counter.inc_by(rows)),
+        ));
+    }
     let query_ctx = Arc::new(query_ctx);
-    let sample_count = req.sample_count;
-    let histogram_count = req.histogram_count;
-    let sample_batches = into_prom_write_batches(req.samples, query_ctx.clone());
-    let histogram_batches = into_prom_write_batches(req.histograms, query_ctx);
-    let outcome = match write_prometheus_v2_rows_with_progress(
-        prom_store_handler,
-        pending_rows_batcher,
-        prom_store_with_metric_engine,
+    let (sample_count, histogram_count) = (req.sample_count, req.histogram_count);
+    let mut sample_batches = into_prom_write_batches(req.samples, query_ctx.clone());
+    let mut histogram_batches = into_prom_write_batches(req.histograms, query_ctx.clone());
+    for (batches, histogram) in [(&mut sample_batches, false), (&mut histogram_batches, true)] {
+        let counter = if histogram {
+            crate::metrics::PROM_STORE_REMOTE_WRITE_HISTOGRAMS
+                .with_label_values(&[db, REMOTE_WRITE_V2_VERSION])
+        } else {
+            crate::metrics::PROM_STORE_REMOTE_WRITE_SAMPLES
+                .with_label_values(&[db, REMOTE_WRITE_V2_VERSION])
+        };
+        for (ctx, _) in batches {
+            let counter = counter.clone();
+            let progress = session::write_progress::WriteProgress::with_reservation(
+                req.memory_guard.granted_bytes(),
+                req.memory_guard.clone(),
+            )
+            .with_observer(move |rows| counter.inc_by(rows));
+            let mut fork = ctx.fork();
+            fork.set_write_progress(Arc::new(progress));
+            *ctx = Arc::new(fork);
+        }
+    }
+    if req.exemplar_count > 0 {
+        let outcome = exemplar::write(
+            prom_store_handler.clone(),
+            pending_rows_batcher.clone(),
+            *prom_store_with_metric_engine,
+            sample_batches,
+            histogram_batches,
+            req.exemplars,
+            query_ctx,
+        )
+        .await;
+        if let Some(error) = outcome.error {
+            return Err(PromWriteV2Error {
+                error,
+                samples_written: outcome.written[0],
+                histograms_written: outcome.written[1],
+                exemplars_written: outcome.written[2],
+            });
+        }
+        return Ok(PromWriteResult {
+            written: outcome.written,
+            cost: outcome.cost,
+            accepted: outcome.accepted,
+        });
+    }
+    let outcome = write_prometheus_v2_rows_with_progress(
+        prom_store_handler.clone(),
+        pending_rows_batcher.clone(),
+        *prom_store_with_metric_engine,
         sample_batches,
         histogram_batches,
     )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            record_remote_write_samples(&db, REMOTE_WRITE_V2_VERSION, error.samples_written);
-            record_remote_write_histograms(&db, REMOTE_WRITE_V2_VERSION, error.histograms_written);
-            return Ok(remote_write_v2_error_response(
-                error.error,
-                error.samples_written,
-                error.histograms_written,
-                0,
-            ));
-        }
-    };
-    debug_assert_eq!(outcome.samples_written, sample_count);
-    debug_assert_eq!(outcome.histograms_written, histogram_count);
-    record_remote_write_samples(&db, REMOTE_WRITE_V2_VERSION, outcome.samples_written);
-    record_remote_write_histograms(&db, REMOTE_WRITE_V2_VERSION, outcome.histograms_written);
-
-    let mut headers = write_cost_header_map(outcome.write_cost);
-    append_remote_write_v2_written_headers(
-        &mut headers,
-        outcome.samples_written,
-        outcome.histograms_written,
-        0,
-    );
-
-    Ok((StatusCode::NO_CONTENT, headers).into_response())
+    .await?;
+    debug_assert!(outcome.samples_written <= sample_count);
+    debug_assert!(outcome.histograms_written <= histogram_count);
+    Ok(PromWriteResult {
+        written: [outcome.samples_written, outcome.histograms_written, 0],
+        cost: outcome.write_cost,
+        accepted: outcome.accepted,
+    })
 }
 
 fn vm_proto_version_response(params: &RemoteWriteQuery) -> Option<axum::response::Response> {
@@ -324,9 +607,28 @@ fn prepare_remote_write_context(
 ) -> (String, QueryContext, HistogramTimer) {
     let db = params.db.clone().unwrap_or_default();
     query_ctx.set_channel(Channel::Prometheus);
-    let physical_table = params
-        .physical_table
-        .clone()
+    stamp_remote_write_extensions(
+        &mut query_ctx,
+        params.physical_table.as_deref(),
+        remote_write_version,
+    );
+    let timer = crate::metrics::METRIC_HTTP_PROM_STORE_WRITE_ELAPSED
+        .with_label_values(&[db.as_str(), remote_write_version])
+        .start_timer();
+
+    (db, query_ctx, timer)
+}
+
+/// Stamps the remote-write context extensions shared by the HTTP
+/// endpoint and COPY FROM STDIN: physical table and the Prometheus
+/// semantic identity the batched and direct write paths both rely on.
+pub(crate) fn stamp_remote_write_extensions(
+    query_ctx: &mut QueryContext,
+    physical_table: Option<&str>,
+    remote_write_version: &str,
+) {
+    let physical_table = physical_table
+        .map(String::from)
         .unwrap_or_else(|| GREPTIME_PHYSICAL_TABLE.to_string());
     query_ctx.set_extension(PHYSICAL_TABLE_PARAM, physical_table);
     // Stamp the Prometheus metric identity here, before `as_req_iter` splits into the
@@ -338,11 +640,6 @@ fn prepare_remote_write_context(
     query_ctx.set_extension(SEMANTIC_SOURCE, SOURCE_PROMETHEUS);
     query_ctx.set_extension(SEMANTIC_SOURCE_VERSION, remote_write_version);
     query_ctx.set_extension(SEMANTIC_METRIC_METADATA_QUALITY, METADATA_QUALITY_INFERRED);
-    let timer = crate::metrics::METRIC_HTTP_PROM_STORE_WRITE_ELAPSED
-        .with_label_values(&[db.as_str(), remote_write_version])
-        .start_timer();
-
-    (db, query_ctx, timer)
 }
 
 struct PromWriteOutcome {
@@ -350,21 +647,32 @@ struct PromWriteOutcome {
     rows_written: u64,
 }
 
-struct PromWriteError {
-    error: error::Error,
-    rows_written: u64,
+pub(crate) struct PromWriteError {
+    pub(crate) error: error::Error,
+    pub(crate) rows_written: u64,
+    pub(crate) exemplars_written: u64,
+}
+
+/// Transport-independent remote-write outcome for samples, histograms and exemplars.
+pub(crate) struct PromWriteResult {
+    /// Written counts, or accepted counts when v2 asynchronous batching is enabled.
+    pub(crate) written: [u64; 3],
+    pub(crate) cost: usize,
+    pub(crate) accepted: bool,
 }
 
 struct PromWriteV2Outcome {
+    accepted: bool,
     write_cost: usize,
     samples_written: u64,
     histograms_written: u64,
 }
 
-struct PromWriteV2Error {
-    error: error::Error,
-    samples_written: u64,
-    histograms_written: u64,
+pub(crate) struct PromWriteV2Error {
+    pub(crate) error: error::Error,
+    pub(crate) samples_written: u64,
+    pub(crate) histograms_written: u64,
+    pub(crate) exemplars_written: u64,
 }
 
 type PromWriteBatch = (QueryContextRef, RowInsertRequests);
@@ -397,7 +705,7 @@ async fn preflight_prometheus_rows(
     }
     operator::insert::admit_row_insert_batches(batches)
         .await
-        .map_err(common_error::ext::BoxedError::new)
+        .map_err(BoxedError::new)
         .context(error::ExecuteGrpcQuerySnafu)?;
     Ok(())
 }
@@ -423,12 +731,16 @@ async fn write_prometheus_rows_with_progress(
             .map_err(|error| PromWriteError {
                 error,
                 rows_written: 0,
+                exemplars_written: 0,
             })?;
         // Destinations bound to another physical table must stay on the
         // ordinary insert path, which routes per destination; time index
         // units need no check — the bulk encode converts each request to
         // its destination's unit.
-        if batcher.accepts_bulk_destinations(batches.iter()).await {
+        if batcher
+            .accepts_bulk_destinations(batches.iter().map(|(ctx, request)| (ctx, request)))
+            .await
+        {
             let mut rows_written = 0;
             for (temp_ctx, reqs) in batches {
                 let rows =
@@ -438,6 +750,7 @@ async fn write_prometheus_rows_with_progress(
                         .map_err(|error| PromWriteError {
                             error,
                             rows_written,
+                            exemplars_written: 0,
                         })?;
                 rows_written += rows;
             }
@@ -465,6 +778,7 @@ async fn write_prometheus_rows_with_progress(
         .map_err(|error| PromWriteError {
             error,
             rows_written: 0,
+            exemplars_written: 0,
         })?;
     let output_count = outputs.len();
     let mut write_cost = 0;
@@ -473,6 +787,7 @@ async fn write_prometheus_rows_with_progress(
         let output = output.map_err(|error| PromWriteError {
             error,
             rows_written,
+            exemplars_written: 0,
         })?;
         write_cost += output.meta.cost;
         rows_written += rows;
@@ -481,6 +796,7 @@ async fn write_prometheus_rows_with_progress(
         return Err(PromWriteError {
             error: incomplete_prom_write_error(),
             rows_written,
+            exemplars_written: 0,
         });
     }
 
@@ -507,6 +823,7 @@ async fn write_prepared_prometheus_rows_with_progress(
             .map_err(|error| PromWriteError {
                 error,
                 rows_written,
+                exemplars_written: 0,
             })?;
         write_cost += output.meta.cost;
         rows_written += rows;
@@ -524,187 +841,124 @@ async fn write_prometheus_v2_rows_with_progress(
     sample_batches: Vec<PromWriteBatch>,
     histogram_batches: Vec<PromWriteBatch>,
 ) -> std::result::Result<PromWriteV2Outcome, PromWriteV2Error> {
-    if histogram_batches.is_empty() {
-        return write_prometheus_rows_with_progress(
-            prom_store_handler,
-            pending_rows_batcher,
-            prom_store_with_metric_engine,
-            sample_batches,
-        )
-        .await
-        .map(|outcome| PromWriteV2Outcome {
-            write_cost: outcome.write_cost,
-            samples_written: outcome.rows_written,
-            histograms_written: 0,
-        })
-        .map_err(|error| PromWriteV2Error {
-            error: error.error,
-            samples_written: error.rows_written,
-            histograms_written: 0,
-        });
-    }
-
     let sample_batch_count = sample_batches.len();
     let mut batches = sample_batches;
     batches.extend(histogram_batches);
-
-    if prom_store_with_metric_engine && let Some(batcher) = pending_rows_batcher {
-        // Same ordering as the v1 path: preflight (which may redirect the
-        // contexts) before the bulk eligibility decision, and the fallback
-        // reuses the prepared batches without re-running hooks or admission.
-        preflight_prometheus_rows(&prom_store_handler, &mut batches)
-            .await
-            .map_err(|error| PromWriteV2Error {
-                error,
-                samples_written: 0,
-                histograms_written: 0,
-            })?;
-        // Destinations bound to another physical table must stay on the
-        // ordinary insert path, which routes per destination; time index
-        // units need no check — the bulk encode converts each request to
-        // its destination's unit.
-        if batcher.accepts_bulk_destinations(batches.iter()).await {
-            return write_batched_prometheus_v2_rows_with_progress(
-                prom_store_handler,
-                batcher.as_ref(),
-                prom_store_with_metric_engine,
-                sample_batch_count,
-                batches,
-            )
-            .await;
-        }
-        return write_prepared_prometheus_v2_rows_with_progress(
-            prom_store_handler,
-            batches,
-            sample_batch_count,
-            prom_store_with_metric_engine,
-        )
-        .await;
-    }
-
-    let row_counts = batches
-        .iter()
-        .map(|(_, request)| prom_write_row_count(request))
-        .collect::<Vec<_>>();
-    let batch_count = batches.len();
-    let outputs = prom_store_handler
-        .write_all(batches, prom_store_with_metric_engine)
+    preflight_prometheus_rows(&prom_store_handler, &mut batches)
         .await
         .map_err(|error| PromWriteV2Error {
             error,
             samples_written: 0,
             histograms_written: 0,
+            exemplars_written: 0,
         })?;
-
-    let mut write_cost = 0;
-    let mut samples_written = 0;
-    let mut histograms_written = 0;
-    let mut output_count = 0;
-    for (index, (output, rows)) in outputs.into_iter().zip(row_counts).enumerate() {
-        let output = output.map_err(|error| PromWriteV2Error {
-            error,
-            samples_written,
-            histograms_written,
-        })?;
-        write_cost += output.meta.cost;
-        if index < sample_batch_count {
-            samples_written += rows;
-        } else {
-            histograms_written += rows;
-        }
-        output_count += 1;
-    }
-    if output_count != batch_count {
-        return Err(PromWriteV2Error {
-            error: incomplete_prom_write_error(),
-            samples_written,
-            histograms_written,
-        });
-    }
-
-    Ok(PromWriteV2Outcome {
-        write_cost,
-        samples_written,
-        histograms_written,
-    })
+    let batcher = if prom_store_with_metric_engine
+        && let Some(batcher) = pending_rows_batcher.as_ref()
+        && batcher
+            .accepts_bulk_destinations(batches.iter().map(|(ctx, request)| (ctx, request)))
+            .await
+    {
+        Some(batcher.as_ref() as &dyn PromWriteBatcher)
+    } else {
+        None
+    };
+    write_batched_prometheus_v2_rows_with_progress(
+        prom_store_handler,
+        batcher,
+        prom_store_with_metric_engine,
+        sample_batch_count,
+        batches,
+    )
+    .await
 }
 
-/// Writes already-preflighted batches through the ordinary (prepared) write
-/// path with v2 partial-progress accounting; the pre_write hooks and
-/// admission have already run.
-async fn write_prepared_prometheus_v2_rows_with_progress(
+async fn write_batched_prometheus_v2_rows_with_progress(
     prom_store_handler: PromStoreProtocolHandlerRef,
-    batches: Vec<PromWriteBatch>,
-    sample_batch_count: usize,
+    batcher: Option<&dyn PromWriteBatcher>,
     prom_store_with_metric_engine: bool,
+    sample_batch_count: usize,
+    mut batches: Vec<PromWriteBatch>,
 ) -> std::result::Result<PromWriteV2Outcome, PromWriteV2Error> {
+    let progress = batches
+        .iter_mut()
+        .map(|(ctx, _)| {
+            if ctx.write_progress().is_none() {
+                let mut fork = ctx.fork();
+                fork.set_write_progress(
+                    Arc::new(session::write_progress::WriteProgress::default()),
+                );
+                *ctx = Arc::new(fork);
+            }
+            ctx.write_progress().cloned().unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    let counts = || {
+        let samples = progress[..sample_batch_count]
+            .iter()
+            .map(|p| p.written())
+            .sum();
+        let histograms = progress[sample_batch_count..]
+            .iter()
+            .map(|p| p.written())
+            .sum();
+        (samples, histograms)
+    };
     let mut write_cost = 0;
-    let mut samples_written = 0;
-    let mut histograms_written = 0;
-    for (index, (ctx, request)) in batches.into_iter().enumerate() {
-        let rows = prom_write_row_count(&request);
-        let output = prom_store_handler
-            .write_prepared(request, ctx, prom_store_with_metric_engine)
-            .await
-            .map_err(|error| PromWriteV2Error {
-                error,
-                samples_written,
-                histograms_written,
-            })?;
-        write_cost += output.meta.cost;
-        if index < sample_batch_count {
-            samples_written += rows;
+    let mut samples_accepted = 0;
+    let mut histograms_accepted = 0;
+    for (index, (ctx, requests)) in batches.into_iter().enumerate() {
+        let result = if index < sample_batch_count
+            && let Some(batcher) = batcher
+        {
+            batcher
+                .submit(requests, ctx)
+                .await
+                .map(|rows| (rows, 0, false))
         } else {
-            histograms_written += rows;
+            prom_store_handler
+                .write_prepared(requests, ctx, prom_store_with_metric_engine)
+                .await
+                .map(|output| {
+                    let pending = !output.meta.write_completions.is_empty();
+                    let (rows, cost) = output.extract_rows_and_cost();
+                    (rows as u64, cost, pending)
+                })
+        };
+        match result {
+            Ok((rows, cost, pending)) => {
+                write_cost += cost;
+                if index < sample_batch_count {
+                    samples_accepted += rows;
+                } else {
+                    histograms_accepted += rows;
+                }
+                if pending {
+                    progress[index].mark_accepted();
+                }
+                if !progress[index].accepted() {
+                    progress[index].confirm(rows);
+                }
+            }
+            Err(error) => {
+                for progress in &progress {
+                    progress.wait().await;
+                }
+                let (samples_written, histograms_written) = counts();
+                return Err(PromWriteV2Error {
+                    error,
+                    samples_written,
+                    histograms_written,
+                    exemplars_written: 0,
+                });
+            }
         }
     }
     Ok(PromWriteV2Outcome {
         write_cost,
-        samples_written,
-        histograms_written,
-    })
-}
-
-async fn write_batched_prometheus_v2_rows_with_progress<B: PromWriteBatcher + ?Sized>(
-    prom_store_handler: PromStoreProtocolHandlerRef,
-    batcher: &B,
-    prom_store_with_metric_engine: bool,
-    sample_batch_count: usize,
-    batches: Vec<PromWriteBatch>,
-) -> std::result::Result<PromWriteV2Outcome, PromWriteV2Error> {
-    let mut samples_written = 0;
-    let mut histograms_written = 0;
-    let mut write_cost = 0;
-    let mut batches = batches.into_iter();
-    for (ctx, requests) in batches.by_ref().take(sample_batch_count) {
-        let rows = batcher
-            .submit(requests, ctx)
-            .await
-            .map_err(|error| PromWriteV2Error {
-                error,
-                samples_written,
-                histograms_written,
-            })?;
-        samples_written += rows;
-    }
-    for (ctx, requests) in batches {
-        let rows = prom_write_row_count(&requests);
-        let output = prom_store_handler
-            .write_prepared(requests, ctx, prom_store_with_metric_engine)
-            .await
-            .map_err(|error| PromWriteV2Error {
-                error,
-                samples_written,
-                histograms_written,
-            })?;
-        write_cost += output.meta.cost;
-        histograms_written += rows;
-    }
-
-    Ok(PromWriteV2Outcome {
-        write_cost,
-        samples_written,
-        histograms_written,
+        // PRW counts accepted rows on success; errors above report confirmed storage writes.
+        samples_written: samples_accepted,
+        histograms_written: histograms_accepted,
+        accepted: progress.iter().any(|p| p.accepted()),
     })
 }
 
@@ -732,13 +986,12 @@ fn record_remote_write_samples(db: &str, version: &str, rows: u64) {
         .inc_by(rows);
 }
 
-fn record_remote_write_histograms(db: &str, version: &str, rows: u64) {
-    if rows == 0 {
-        return;
+fn record_remote_write_exemplars(db: &str, version: &str, rows: u64) {
+    if rows != 0 {
+        crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+            .with_label_values(&[db, version])
+            .inc_by(rows);
     }
-    crate::metrics::PROM_STORE_REMOTE_WRITE_HISTOGRAMS
-        .with_label_values(&[db, version])
-        .inc_by(rows);
 }
 
 fn remote_write_v2_error_response(
@@ -872,23 +1125,237 @@ async fn decode_remote_read_request(
 ) -> Result<ReadRequest> {
     // Holds the memory permits for the decompressed bytes until the protobuf
     // decoding is finished.
-    let buf = snappy_decompress_limited(&body[..], MAX_DECOMPRESSED_REQUEST_SIZE, limiter).await?;
+    let buf =
+        snappy_decompress_limited(&body[..], MAX_DECOMPRESSED_REQUEST_SIZE, limiter, 0).await?;
 
     ReadRequest::decode(&buf[..]).context(error::DecodePromRemoteRequestSnafu)
 }
 
 #[cfg(test)]
+mod exemplar_accounting_tests {
+    use super::*;
+    use crate::http::{HttpOptions, HttpServerBuilder};
+    use crate::query_handler::PromStoreProtocolHandler;
+    use common_memory_manager::OnExhaustedPolicy;
+    use common_query::Output;
+    use tower::ServiceExt;
+
+    use axum::body::Body;
+    use axum::http::Request;
+
+    /// Reports written rows without touching counters, with an optional exemplar
+    /// failure, so ingestion accounting can be observed in isolation.
+    pub(crate) struct RecordingHandler {
+        pub(crate) fail_exemplars: bool,
+    }
+
+    #[async_trait]
+    impl PromStoreProtocolHandler for RecordingHandler {
+        async fn pre_write(&self, _: &RowInsertRequests, _: QueryContextRef) -> Result<()> {
+            Ok(())
+        }
+        async fn pre_write_exemplars(
+            &self,
+            _: &operator::insert::ExemplarBatch,
+            _: QueryContextRef,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn write_exemplars_prepared(
+            &self,
+            exemplars: operator::insert::ExemplarBatch,
+            _: QueryContextRef,
+        ) -> Result<Output> {
+            if self.fail_exemplars {
+                return Err(crate::error::NotSupportedSnafu {
+                    feat: "injected failure",
+                }
+                .build());
+            }
+            Ok(Output::new_with_affected_rows(exemplars.len()))
+        }
+        async fn write_prepared(
+            &self,
+            request: RowInsertRequests,
+            _: QueryContextRef,
+            _: bool,
+        ) -> Result<Output> {
+            Ok(Output::new_with_affected_rows(
+                prom_write_row_count(&request) as usize,
+            ))
+        }
+        async fn write(&self, _: RowInsertRequests, _: QueryContextRef, _: bool) -> Result<Output> {
+            unreachable!()
+        }
+        async fn write_all(&self, _: Vec<PromWriteBatch>, _: bool) -> Result<Vec<Result<Output>>> {
+            unreachable!()
+        }
+        async fn read(&self, _: ReadRequest, _: QueryContextRef) -> Result<PromStoreResponse> {
+            unreachable!()
+        }
+    }
+
+    async fn post_v1_exemplars(
+        db: &str,
+        handler: Arc<RecordingHandler>,
+        sample_count: usize,
+        exemplar_count: usize,
+        through_http: bool,
+    ) -> StatusCode {
+        use api::prom_store::remote;
+
+        let request = remote::WriteRequest {
+            // Separate sources keep sample writes on write_prepared rather than
+            // requiring the stub to resolve real metric-engine table identities.
+            timeseries: vec![
+                remote::TimeSeries {
+                    labels: vec![remote::Label {
+                        name: "__name__".into(),
+                        value: "counter_test_samples".into(),
+                    }],
+                    samples: (0..sample_count)
+                        .map(|i| remote::Sample {
+                            value: i as f64,
+                            timestamp: i as i64,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                remote::TimeSeries {
+                    labels: vec![remote::Label {
+                        name: "__name__".into(),
+                        value: "counter_test_metric".into(),
+                    }],
+                    exemplars: vec![remote::Exemplar::default(); exemplar_count],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let body = crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+        let memory_limiter = ServerMemoryLimiter::new(1024 * 1024, OnExhaustedPolicy::Fail);
+        if !through_http {
+            let state = PromStoreState {
+                prom_store_handler: handler,
+                pipeline_handler: None,
+                prom_store_with_metric_engine: true,
+                store_exemplars: true,
+                prom_validation_mode: PromValidationMode::Strict,
+                pending_rows_batcher: None,
+                memory_limiter,
+            };
+            let result = ingest_remote_write_v1(
+                &state,
+                db,
+                PipelineInfo {
+                    pipeline_name: None,
+                    pipeline_version: None,
+                    pipeline_params: Default::default(),
+                },
+                false,
+                QueryContext::arc(),
+                Bytes::from(body),
+                0,
+            )
+            .await;
+            return if result.is_ok() {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+        }
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_memory_limiter(memory_limiter)
+            .with_prom_handler(handler, None, true, true, PromValidationMode::Strict, None)
+            .build();
+        server
+            .build(server.make_app())
+            .unwrap()
+            .oneshot(
+                Request::post(format!("/v1/prometheus/write?db={db}"))
+                    .header(header::CONTENT_TYPE, "application/x-protobuf")
+                    .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn counter(db: &str, version: &str, exemplars: bool) -> u64 {
+        if exemplars {
+            crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+                .with_label_values(&[db, version])
+                .get()
+        } else {
+            crate::metrics::PROM_STORE_REMOTE_WRITE_SAMPLES
+                .with_label_values(&[db, version])
+                .get()
+        }
+    }
+
+    /// HTTP and direct core callers (COPY) count successful and partial writes
+    /// exactly once; transport wrappers must not duplicate core accounting.
+    #[tokio::test]
+    async fn v1_exemplar_counters_are_recorded_once() {
+        // Counters are process-global, so use an isolated db label and deltas.
+        let db = format!("once-{}", std::process::id());
+        for (through_http, fail_exemplars, samples, exemplars) in [
+            (true, false, 10, 2),
+            (true, true, 3, 1),
+            (false, false, 10, 2),
+            (false, true, 3, 1),
+        ] {
+            let samples_before = counter(&db, REMOTE_WRITE_V1_VERSION, false);
+            let exemplars_before = counter(&db, REMOTE_WRITE_V1_VERSION, true);
+            let response = post_v1_exemplars(
+                &db,
+                Arc::new(RecordingHandler { fail_exemplars }),
+                samples,
+                exemplars,
+                through_http,
+            )
+            .await;
+            assert_eq!(
+                response,
+                if fail_exemplars {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NO_CONTENT
+                }
+            );
+            // A failed exemplar write still leaves the successful samples counted.
+            assert_eq!(
+                counter(&db, REMOTE_WRITE_V1_VERSION, false) - samples_before,
+                samples as u64
+            );
+            assert_eq!(
+                counter(&db, REMOTE_WRITE_V1_VERSION, true) - exemplars_before,
+                if fail_exemplars { 0 } else { exemplars as u64 }
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use api::prom_store::remote::ReadRequest;
     use api::v1::{Row, RowInsertRequest, Rows};
     use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::{Router, middleware, routing};
     use common_query::Output;
     use pipeline::GreptimePipelineParams;
     use session::context::{QueryContext, QueryContextRef};
+    use tower::ServiceExt;
 
     use super::*;
+    use crate::http::memory_limit::memory_limit_middleware;
     use crate::prom_remote_write::validation::PromValidationMode;
     use crate::query_handler::PromStoreProtocolHandler;
 
@@ -986,9 +1453,14 @@ mod tests {
         preflight_prometheus_rows(&handler, &mut batches)
             .await
             .unwrap();
-        let Ok(outcome) =
-            write_batched_prometheus_v2_rows_with_progress(handler, &batcher, true, 1, batches)
-                .await
+        let Ok(outcome) = write_batched_prometheus_v2_rows_with_progress(
+            handler,
+            Some(&batcher),
+            true,
+            1,
+            batches,
+        )
+        .await
         else {
             panic!("mixed remote write should succeed")
         };
@@ -1021,11 +1493,130 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn test_mixed_write_requires_exemplar_destination_preflight() {
+        let handler = Arc::new(RecordingPromStoreHandler {
+            events: Default::default(),
+        });
+        let exemplar = crate::exemplar::Exemplar {
+            metric: "exemplar_source".into(),
+            series_labels: Default::default(),
+            labels: Default::default(),
+            timestamp: 1,
+            value: 1.0,
+        };
+        let outcome = exemplar::write(
+            handler.clone(),
+            None,
+            true,
+            vec![test_prom_write_batch("sample")],
+            vec![],
+            [(None, vec![exemplar])].into(),
+            QueryContext::arc(),
+        )
+        .await;
+
+        assert_eq!(outcome.written, [0, 0, 0]);
+        assert!(
+            matches!(outcome.error, Some(error::Error::NotSupported { feat }) if feat == "exemplar destination preflight")
+        );
+        let events = handler.events.lock().unwrap();
+        assert!(
+            events.iter().all(|event| event.starts_with("pre:")),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_async_v2_counts_acceptance_without_confirming_storage() {
+        let handler: PromStoreProtocolHandlerRef = Arc::new(RecordingPromStoreHandler {
+            events: Default::default(),
+        });
+        let mut batches = vec![
+            test_prom_write_batch("queued"),
+            test_prom_write_batch("queued"),
+        ];
+        let mut progress = Vec::new();
+        for (ctx, _) in &mut batches {
+            let tracker = Arc::new(session::write_progress::WriteProgress::default());
+            Arc::get_mut(ctx)
+                .unwrap()
+                .set_write_progress(tracker.clone());
+            progress.push(tracker);
+        }
+        preflight_prometheus_rows(&handler, &mut batches)
+            .await
+            .unwrap();
+        let Ok(outcome) =
+            write_batched_prometheus_v2_rows_with_progress(handler, None, true, 1, batches).await
+        else {
+            panic!("queued writes should be accepted")
+        };
+        assert!(outcome.accepted);
+        assert_eq!(outcome.samples_written, 1);
+        assert_eq!(outcome.histograms_written, 1);
+        assert!(progress.iter().all(|tracker| tracker.written() == 0));
+    }
+
     fn record_write_event(events: &Mutex<Vec<String>>, phase: &str, request: &RowInsertRequests) {
         events.lock().unwrap().push(format!(
             "{phase}:{}",
             request.inserts.first().unwrap().table_name
         ));
+    }
+
+    #[tokio::test]
+    async fn test_failed_request_waits_for_earlier_queued_writes() {
+        struct DelayedBatcher(
+            Mutex<
+                Option<(
+                    Arc<session::write_progress::WriteProgress>,
+                    session::write_progress::PendingWrite,
+                )>,
+            >,
+        );
+        #[async_trait]
+        impl PromWriteBatcher for DelayedBatcher {
+            async fn submit(
+                &self,
+                request: RowInsertRequests,
+                ctx: QueryContextRef,
+            ) -> Result<u64> {
+                let progress = ctx.write_progress().unwrap().clone();
+                let pending = progress.start();
+                progress.mark_accepted();
+                *self.0.lock().unwrap() = Some((progress, pending));
+                Ok(prom_write_row_count(&request))
+            }
+        }
+        let handler: PromStoreProtocolHandlerRef = Arc::new(RecordingPromStoreHandler {
+            events: Default::default(),
+        });
+        let batcher = DelayedBatcher(Mutex::new(None));
+        let mut batches = vec![
+            test_prom_write_batch("queued"),
+            test_prom_write_batch("partial"),
+        ];
+        preflight_prometheus_rows(&handler, &mut batches)
+            .await
+            .unwrap();
+        let write = write_batched_prometheus_v2_rows_with_progress(
+            handler,
+            Some(&batcher),
+            true,
+            1,
+            batches,
+        );
+        tokio::pin!(write);
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        let (progress, pending) = batcher.0.lock().unwrap().take().unwrap();
+        progress.add_written(1);
+        drop(pending);
+        let Err(error) = write.await else {
+            panic!("the second batch must fail")
+        };
+        assert_eq!(error.samples_written, 1);
+        assert_eq!(error.histograms_written, 1);
     }
 
     struct RecordingPromWriteBatcher {
@@ -1056,6 +1647,15 @@ mod tests {
             Ok(())
         }
 
+        async fn write_exemplars_prepared(
+            &self,
+            exemplars: operator::insert::ExemplarBatch,
+            _: QueryContextRef,
+        ) -> Result<Output> {
+            self.events.lock().unwrap().push("exemplar".into());
+            Ok(Output::new_with_affected_rows(exemplars.len()))
+        }
+
         async fn write_prepared(
             &self,
             request: RowInsertRequests,
@@ -1064,7 +1664,20 @@ mod tests {
         ) -> Result<Output> {
             assert_eq!(ctx.write_rows_to_admit("greptime", "public", 1), 0);
             record_write_event(&self.events, "direct", &request);
-            Ok(Output::new_with_affected_rows(0))
+            match request.inserts[0].table_name.as_str() {
+                "partial" => {
+                    ctx.write_progress().unwrap().add_written(1);
+                    return Err(InternalSnafu {
+                        err_msg: "one region failed",
+                    }
+                    .build());
+                }
+                "queued" => ctx.write_progress().unwrap().mark_accepted(),
+                _ => {}
+            }
+            Ok(Output::new_with_affected_rows(
+                prom_write_row_count(&request) as usize,
+            ))
         }
 
         async fn write(
@@ -1094,33 +1707,839 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_remote_write_v2_reports_confirmed_partial_and_queued_writes() {
+        for (name, expected_status, expected_count) in [
+            ("confirmed", StatusCode::NO_CONTENT, "2"),
+            ("partial", StatusCode::INTERNAL_SERVER_ERROR, "1"),
+            ("queued", StatusCode::ACCEPTED, "2"),
+        ] {
+            let request = crate::prom_remote_write::v2::test_util::request_with_labels_and_samples(
+                vec![("__name__", name)],
+                vec![api::greptime_proto::io::prometheus::write::v2::Sample::default(); 2],
+            );
+            let body =
+                Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+            let mut state = test_state();
+            state.prom_store_handler = Arc::new(RecordingPromStoreHandler {
+                events: Default::default(),
+            });
+            let response = remote_write_v2(
+                state,
+                RemoteWriteQuery::default(),
+                QueryContext::with("greptime", "public"),
+                pipeline_info(None),
+                false,
+                body,
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+                expected_count
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
+                "0"
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
+                "0"
+            );
+        }
+    }
+
+    struct ExemplarMemoryHandler {
+        limiter: ServerMemoryLimiter,
+        progress: Mutex<Option<Arc<session::write_progress::WriteProgress>>>,
+    }
+
+    #[async_trait]
+    impl PromStoreProtocolHandler for ExemplarMemoryHandler {
+        async fn pre_write(&self, _: &RowInsertRequests, _: QueryContextRef) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn pre_write_exemplars(
+            &self,
+            exemplars: &operator::insert::ExemplarBatch,
+            _: QueryContextRef,
+        ) -> Result<()> {
+            let estimated =
+                crate::exemplar::estimated_row_bytes(std::iter::once(exemplars.exemplars()))
+                    .unwrap();
+            assert!(self.limiter.used_bytes() >= estimated as u64);
+            Ok(())
+        }
+
+        async fn write_exemplars_prepared(
+            &self,
+            exemplars: operator::insert::ExemplarBatch,
+            ctx: QueryContextRef,
+        ) -> Result<Output> {
+            *self.progress.lock().unwrap() = Some(ctx.write_progress().unwrap().clone());
+            Ok(Output::new_with_affected_rows(exemplars.len()))
+        }
+
+        async fn write_prepared(
+            &self,
+            _: RowInsertRequests,
+            _: QueryContextRef,
+            _: bool,
+        ) -> Result<Output> {
+            unreachable!()
+        }
+
+        async fn write(&self, _: RowInsertRequests, _: QueryContextRef, _: bool) -> Result<Output> {
+            unreachable!()
+        }
+
+        async fn write_all(&self, _: Vec<PromWriteBatch>, _: bool) -> Result<Vec<Result<Output>>> {
+            unreachable!()
+        }
+
+        async fn read(&self, _: ReadRequest, _: QueryContextRef) -> Result<PromStoreResponse> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v1_exemplar_shared_series_expansion_is_charged() {
+        use api::prom_store::remote;
+
+        use crate::http::{HttpOptions, HttpServerBuilder};
+
+        for large_field in ["__name__", "host"] {
+            for count in [128, 1] {
+                let request = remote::WriteRequest {
+                    timeseries: vec![remote::TimeSeries {
+                        labels: ["__name__", "host"]
+                            .into_iter()
+                            .map(|name| remote::Label {
+                                name: name.into(),
+                                value: if name == large_field {
+                                    "x".repeat(64 * 1024)
+                                } else {
+                                    "metric".into()
+                                },
+                            })
+                            .collect(),
+                        exemplars: vec![remote::Exemplar::default(); count],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let limiter = ServerMemoryLimiter::new(1024 * 1024, OnExhaustedPolicy::Fail);
+                let handler = Arc::new(ExemplarMemoryHandler {
+                    limiter: limiter.clone(),
+                    progress: Mutex::new(None),
+                });
+                let server = HttpServerBuilder::new(HttpOptions::default())
+                    .with_memory_limiter(limiter.clone())
+                    .with_prom_handler(
+                        handler.clone(),
+                        None,
+                        true,
+                        true,
+                        PromValidationMode::Strict,
+                        None,
+                    )
+                    .build();
+                let response = server
+                    .build(server.make_app())
+                    .unwrap()
+                    .oneshot(
+                        Request::post("/v1/prometheus/write")
+                            .header(header::CONTENT_TYPE, "application/x-protobuf")
+                            .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                            .body(Body::from(
+                                crate::prom_store::snappy_compress(&request.encode_to_vec())
+                                    .unwrap(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let progress = handler.progress.lock().unwrap().take();
+                if count == 1 {
+                    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                    assert!(progress.is_some());
+                    assert!(limiter.used_bytes() >= 64 * 1024);
+                } else {
+                    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                    assert!(progress.is_none());
+                }
+                drop(progress);
+                assert_eq!(limiter.used_bytes(), 0);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_exemplar_v1_concurrent_body_reservations() {
+        use api::prom_store::remote;
+
+        use crate::http::{HttpOptions, HttpServerBuilder};
+
+        let wire = remote::WriteRequest {
+            timeseries: vec![remote::TimeSeries {
+                labels: vec![
+                    remote::Label {
+                        name: "__name__".into(),
+                        value: "metric".into(),
+                    },
+                    remote::Label {
+                        name: "job".into(),
+                        value: "api".into(),
+                    },
+                ],
+                exemplars: vec![remote::Exemplar::default()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let body = Bytes::from(crate::prom_store::snappy_compress(&wire).unwrap());
+        let body_length = body.len();
+        let request = |body: Body| {
+            Request::post("/v1/prometheus/write")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                .header(header::CONTENT_LENGTH, body_length)
+                .body(body)
+                .unwrap()
+        };
+
+        for policy in [OnExhaustedPolicy::default(), OnExhaustedPolicy::Fail] {
+            // Each request fits alone: 1 KiB for its body and 5 KiB for exemplar rows.
+            let limiter = ServerMemoryLimiter::new(6 * 1024, policy);
+            let handler = Arc::new(ExemplarMemoryHandler {
+                limiter: limiter.clone(),
+                progress: Mutex::new(None),
+            });
+            let server = HttpServerBuilder::new(HttpOptions::default())
+                .with_memory_limiter(limiter.clone())
+                .with_prom_handler(
+                    handler.clone(),
+                    None,
+                    true,
+                    true,
+                    PromValidationMode::Strict,
+                    None,
+                )
+                .build();
+            let app = server.build(server.make_app()).unwrap();
+            let single = app
+                .clone()
+                .oneshot(request(Body::from(body.clone())))
+                .await
+                .unwrap();
+            assert_eq!(single.status(), StatusCode::NO_CONTENT);
+            drop(handler.progress.lock().unwrap().take());
+            assert_eq!(limiter.used_bytes(), 0);
+
+            let (send_body, receive_body) = tokio::sync::oneshot::channel();
+            let delayed_body = body.clone();
+            let mut second = Box::pin(app.clone().oneshot(request(Body::from_stream(
+                futures::stream::once(async move {
+                    receive_body.await.unwrap();
+                    Ok::<_, std::io::Error>(delayed_body)
+                }),
+            ))));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            assert_eq!(limiter.used_bytes(), 1024);
+
+            let started = tokio::time::Instant::now();
+            let mut first = Box::pin(app.clone().oneshot(request(Body::from(body.clone()))));
+            let first_poll = futures::poll!(first.as_mut());
+            assert!(handler.progress.lock().unwrap().is_none());
+            send_body.send(()).unwrap();
+            let (first, second) = match first_poll {
+                std::task::Poll::Ready(first) => (first, second.await),
+                std::task::Poll::Pending => futures::join!(first, second),
+            };
+            assert_eq!(
+                first.unwrap().status(),
+                match policy {
+                    OnExhaustedPolicy::Wait { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                    OnExhaustedPolicy::Fail => StatusCode::TOO_MANY_REQUESTS,
+                }
+            );
+            assert_eq!(second.unwrap().status(), StatusCode::NO_CONTENT);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            assert!(handler.progress.lock().unwrap().take().is_some());
+            assert_eq!(limiter.used_bytes(), 0);
+
+            let retry = app
+                .oneshot(request(Body::from(body.clone())))
+                .await
+                .unwrap();
+            assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+            assert!(handler.progress.lock().unwrap().take().is_some());
+            assert_eq!(limiter.used_bytes(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_exemplar_row_memory_is_charged_and_retained() {
+        use api::greptime_proto::io::prometheus::write::v2;
+        use api::prom_store::remote;
+
+        use crate::http::{HttpOptions, HttpServerBuilder};
+
+        for (version, holds_body) in [(1, false), (1, true), (2, true)] {
+            for policy in [OnExhaustedPolicy::Fail, OnExhaustedPolicy::default()] {
+                for (distinct_tags, contended, expire) in [
+                    (true, false, false),
+                    (false, false, false),
+                    (false, true, false),
+                    (false, true, true),
+                ] {
+                    let mut v1 = remote::WriteRequest::default();
+                    let mut v2 = v2::Request {
+                        symbols: vec![String::new()],
+                        timeseries: vec![],
+                    };
+                    for index in 0..1024 {
+                        let labels = vec![
+                            remote::Label {
+                                name: "__name__".into(),
+                                value: format!("metric_{index}"),
+                            },
+                            remote::Label {
+                                name: format!("tag_{}", if distinct_tags { index } else { 0 }),
+                                value: "value".into(),
+                            },
+                        ];
+                        let mut labels_refs = Vec::new();
+                        for label in &labels {
+                            labels_refs
+                                .extend([v2.symbols.len() as u32, v2.symbols.len() as u32 + 1]);
+                            v2.symbols.extend([label.name.clone(), label.value.clone()]);
+                        }
+                        v1.timeseries.push(remote::TimeSeries {
+                            labels,
+                            samples: if expire {
+                                vec![remote::Sample::default()]
+                            } else {
+                                vec![]
+                            },
+                            exemplars: vec![remote::Exemplar::default()],
+                            ..Default::default()
+                        });
+                        v2.timeseries.push(v2::TimeSeries {
+                            labels_refs,
+                            samples: if expire {
+                                vec![v2::Sample::default()]
+                            } else {
+                                vec![]
+                            },
+                            exemplars: vec![v2::Exemplar::default()],
+                            ..Default::default()
+                        });
+                    }
+                    let (content_type, wire) = if version == 1 {
+                        ("application/x-protobuf", v1.encode_to_vec())
+                    } else {
+                        (
+                            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                            v2.encode_to_vec(),
+                        )
+                    };
+                    let limiter = ServerMemoryLimiter::new(16 * 1024 * 1024, policy);
+                    let mut occupied = contended
+                        .then(|| limiter.try_acquire(16 * 1024 * 1024 - 256 * 1024).unwrap());
+                    let handler = Arc::new(ExemplarMemoryHandler {
+                        limiter: limiter.clone(),
+                        progress: Mutex::new(None),
+                    });
+                    let server = HttpServerBuilder::new(HttpOptions::default())
+                        .with_memory_limiter(limiter.clone())
+                        .with_prom_handler(
+                            handler.clone(),
+                            None,
+                            true,
+                            true,
+                            PromValidationMode::Strict,
+                            None,
+                        )
+                        .build();
+                    let app = if holds_body {
+                        server.build(server.make_app()).unwrap()
+                    } else {
+                        // Exercise waiting without transport-owned permits.
+                        server
+                            .make_app()
+                            .layer(Extension(QueryContext::with("greptime", "public")))
+                    };
+                    let response = app.oneshot(
+                        Request::post("/v1/prometheus/write")
+                            .header(header::CONTENT_TYPE, content_type)
+                            .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                            .body(Body::from(
+                                crate::prom_store::snappy_compress(&wire).unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                    let started = tokio::time::Instant::now();
+                    tokio::pin!(response);
+                    let fail_fast = version == 1
+                        && holds_body
+                        && contended
+                        && matches!(policy, OnExhaustedPolicy::Wait { .. });
+                    if contended && matches!(policy, OnExhaustedPolicy::Wait { .. }) && !fail_fast {
+                        assert!(futures::poll!(response.as_mut()).is_pending());
+                        if !expire {
+                            drop(occupied.take());
+                        }
+                    }
+                    let response = response.await.unwrap();
+                    let timed_out =
+                        expire && matches!(policy, OnExhaustedPolicy::Wait { .. }) && !fail_fast;
+                    let rejected = timed_out
+                        || fail_fast
+                        || (contended && matches!(policy, OnExhaustedPolicy::Fail));
+                    assert_eq!(
+                        response.status(),
+                        if timed_out || fail_fast {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else if rejected {
+                            StatusCode::TOO_MANY_REQUESTS
+                        } else {
+                            StatusCode::NO_CONTENT
+                        },
+                        "version={version}, holds_body={holds_body}, distinct={distinct_tags}, contended={contended}, expire={expire}, policy={policy:?}"
+                    );
+                    if let OnExhaustedPolicy::Wait { timeout } = policy
+                        && timed_out
+                    {
+                        assert_eq!(started.elapsed(), timeout);
+                    } else {
+                        assert_eq!(started.elapsed(), Duration::ZERO);
+                    }
+                    let progress = handler.progress.lock().unwrap().take();
+                    if !rejected {
+                        assert!(progress.is_some());
+                        assert!(limiter.used_bytes() > 0);
+                        if version == 2 {
+                            assert_eq!(
+                                response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
+                                "1024"
+                            );
+                        }
+                    } else {
+                        assert!(progress.is_none());
+                    }
+                    drop(progress);
+                    assert_eq!(
+                        limiter.used_bytes(),
+                        occupied.as_ref().map_or(0, |guard| guard.granted_bytes())
+                    );
+                    drop(occupied);
+                    assert_eq!(limiter.used_bytes(), 0);
+                }
+            }
+        }
+
+        // Verify linear row/tag charging still rejects requests exceeding a small quota.
+        let mut small_req = remote::WriteRequest::default();
+        for index in 0..1024 {
+            small_req.timeseries.push(remote::TimeSeries {
+                labels: vec![
+                    remote::Label {
+                        name: "__name__".into(),
+                        value: format!("metric_{index}"),
+                    },
+                    remote::Label {
+                        name: format!("tag_{index}"),
+                        value: "value".into(),
+                    },
+                ],
+                exemplars: vec![remote::Exemplar::default()],
+                ..Default::default()
+            });
+        }
+        let limiter = ServerMemoryLimiter::new(512 * 1024, OnExhaustedPolicy::Fail);
+        let handler = Arc::new(ExemplarMemoryHandler {
+            limiter: limiter.clone(),
+            progress: Mutex::new(None),
+        });
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_memory_limiter(limiter.clone())
+            .with_prom_handler(
+                handler.clone(),
+                None,
+                true,
+                true,
+                PromValidationMode::Strict,
+                None,
+            )
+            .build();
+        let response = server
+            .build(server.make_app())
+            .unwrap()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header(header::CONTENT_TYPE, "application/x-protobuf")
+                    .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                    .body(Body::from(
+                        crate::prom_store::snappy_compress(&small_req.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(handler.progress.lock().unwrap().is_none());
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    fn memory_limited_prom_write_app(
+        limiter: ServerMemoryLimiter,
+        store_exemplars: bool,
+    ) -> Router {
+        let mut state = test_state();
+        state.store_exemplars = store_exemplars;
+        state.memory_limiter = limiter.clone();
+        Router::new()
+            .route("/write", routing::post(remote_write))
+            .with_state(state)
+            .layer(Extension(QueryContext::with("greptime", "public")))
+            .layer(middleware::from_fn_with_state(
+                limiter,
+                memory_limit_middleware,
+            ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_exemplar_v1_reservation_accounts_for_chunked_body() {
+        use api::prom_store::remote;
+
+        let wire = remote::WriteRequest {
+            timeseries: vec![remote::TimeSeries {
+                labels: vec![
+                    remote::Label {
+                        name: "__name__".into(),
+                        value: "metric".into(),
+                    },
+                    remote::Label {
+                        name: "job".into(),
+                        value: "api".into(),
+                    },
+                ],
+                exemplars: vec![remote::Exemplar::default()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let body = crate::prom_store::snappy_compress(&wire).unwrap();
+        // Each frame retains a 1 KiB body permit. The rows fit alone, but not alongside both.
+        let frames = body
+            .chunks(body.len().div_ceil(2))
+            .map(Bytes::copy_from_slice)
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 2);
+        let limiter = ServerMemoryLimiter::new(5 * 1024, OnExhaustedPolicy::default());
+        let started = tokio::time::Instant::now();
+        let response = memory_limited_prom_write_app(limiter.clone(), true)
+            .oneshot(
+                Request::post("/write")
+                    .header(header::CONTENT_TYPE, "application/x-protobuf")
+                    .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                    .body(Body::from_stream(futures::stream::iter(
+                        frames.into_iter().map(Ok::<_, std::io::Error>),
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_remote_write_v2_accounts_for_body_when_rejecting_or_waiting() {
+        let wire = api::greptime_proto::io::prometheus::write::v2::Request {
+            symbols: vec![
+                String::new(),
+                format!("{:?}", (0..2048).collect::<Vec<_>>()),
+            ],
+            timeseries: Vec::new(),
+        }
+        .encode_to_vec();
+        let decoded_bytes = wire.len().div_ceil(1024) * 1024;
+
+        for encoding in [DEFAULT_ENCODING, VM_ENCODING] {
+            let body = Bytes::from(if encoding == DEFAULT_ENCODING {
+                crate::prom_store::snappy_compress(&wire).unwrap()
+            } else {
+                zstd::stream::encode_all(wire.as_slice(), 3).unwrap()
+            });
+            for chunked in [false, true] {
+                // Small frames make their rounded permits exceed the rounded total body length.
+                let chunk_size = if chunked { 513 } else { body.len() };
+                let frames = body
+                    .chunks(chunk_size)
+                    .map(Bytes::copy_from_slice)
+                    .collect::<Vec<_>>();
+                let body_reserved: usize =
+                    frames.iter().map(|f| f.len().div_ceil(1024) * 1024).sum();
+                if chunked {
+                    assert!(body_reserved > body.len().div_ceil(1024) * 1024);
+                }
+                // Reject during decompression or scratch allocation; otherwise wait for contention.
+                for decoder_quota in [decoded_bytes - 1024, decoded_bytes, decoded_bytes + 1024] {
+                    let limit = (body_reserved + decoder_quota) as u64;
+                    let limiter = ServerMemoryLimiter::new(limit, OnExhaustedPolicy::default());
+                    let fits = decoder_quota > decoded_bytes;
+                    let occupied = fits.then(|| limiter.try_acquire(1024).unwrap());
+                    let app = memory_limited_prom_write_app(limiter.clone(), false);
+                    let mut request = Request::builder()
+                        .uri("/write")
+                        .method("POST")
+                        .header(
+                            header::CONTENT_TYPE,
+                            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                        )
+                        .header(header::CONTENT_ENCODING, encoding);
+                    let request_body = if chunked {
+                        Body::from_stream(futures::stream::iter(
+                            frames.clone().into_iter().map(Ok::<_, std::io::Error>),
+                        ))
+                    } else {
+                        request = request.header(header::CONTENT_LENGTH, body.len().to_string());
+                        Body::from(body.clone())
+                    };
+                    let started = tokio::time::Instant::now();
+                    let response = app.oneshot(request.body(request_body).unwrap());
+                    tokio::pin!(response);
+                    if let Some(occupied) = occupied {
+                        assert!(futures::poll!(response.as_mut()).is_pending());
+                        // A failed attempt releases decoder permits, retaining only the HTTP body.
+                        assert_eq!(limiter.used_bytes(), body_reserved as u64 + 1024);
+                        drop(occupied);
+                    }
+                    let response = response.await.unwrap();
+                    assert_eq!(
+                        response.status(),
+                        if fits {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::TOO_MANY_REQUESTS
+                        },
+                        "encoding={encoding}, chunked={chunked}, decoder_quota={decoder_quota}"
+                    );
+                    assert_eq!(started.elapsed(), Duration::ZERO);
+                    assert_eq!(
+                        response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+                        "0"
+                    );
+                    assert_eq!(limiter.used_bytes(), 0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_remote_write_v2_ignores_pipeline() {
-        let request = api::greptime_proto::io::prometheus::write::v2::Request {
+        use api::greptime_proto::io::prometheus::write::v2;
+
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_remote_write_v2_ignores_pipeline",
+        ) {
+            return;
+        }
+
+        let empty = v2::Request {
             symbols: vec![String::new()],
             timeseries: Vec::new(),
         };
-        let body =
-            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-
+        let empty_body =
+            Bytes::from(crate::prom_store::snappy_compress(&empty.encode_to_vec()).unwrap());
         let response = remote_write_v2(
             test_state(),
             RemoteWriteQuery::default(),
             QueryContext::with("greptime", "public"),
             pipeline_info(Some("pipeline")),
             false,
-            body,
+            empty_body,
+            0,
         )
         .await
         .unwrap();
-
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(
-            Some("0"),
-            response
-                .headers()
-                .get(REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER)
-                .map(|x| x.to_str().unwrap())
+            response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+            "0"
         );
+
+        let mixed = v2::Request {
+            symbols: vec![
+                String::new(),
+                "__name__".into(),
+                "sample_metric".into(),
+                "hist_metric".into(),
+            ],
+            timeseries: vec![
+                v2::TimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![
+                        v2::Sample {
+                            value: 1.0,
+                            timestamp: 1000,
+                            start_timestamp: 0,
+                        },
+                        v2::Sample {
+                            value: 2.0,
+                            timestamp: 2000,
+                            start_timestamp: 0,
+                        },
+                    ],
+                    exemplars: vec![v2::Exemplar {
+                        value: 1.5,
+                        timestamp: 1000,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                v2::TimeSeries {
+                    labels_refs: vec![1, 3],
+                    histograms: vec![v2::Histogram {
+                        timestamp: 1000,
+                        sum: 1.0,
+                        ..Default::default()
+                    }],
+                    exemplars: vec![
+                        v2::Exemplar {
+                            value: 0.5,
+                            timestamp: 1000,
+                            ..Default::default()
+                        },
+                        v2::Exemplar {
+                            value: 0.75,
+                            timestamp: 2000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+        };
+        let exemplar_only = v2::Request {
+            symbols: vec![String::new(), "__name__".into(), "sample_metric".into()],
+            timeseries: vec![v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                exemplars: vec![
+                    v2::Exemplar {
+                        value: 0.25,
+                        timestamp: 1000,
+                        ..Default::default()
+                    },
+                    v2::Exemplar {
+                        value: 0.5,
+                        timestamp: 2000,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let mixed_body =
+            Bytes::from(crate::prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap());
+        let exemplar_only_body = Bytes::from(
+            crate::prom_store::snappy_compress(&exemplar_only.encode_to_vec()).unwrap(),
+        );
+
+        let db = "v2_disabled_response_shapes";
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let written_exemplars = crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+            .with_label_values(&[db, REMOTE_WRITE_V2_VERSION]);
+        let state = |store_exemplars| PromStoreState {
+            prom_store_handler: Arc::new(super::exemplar_accounting_tests::RecordingHandler {
+                fail_exemplars: false,
+            }),
+            pipeline_handler: None,
+            prom_store_with_metric_engine: true,
+            store_exemplars,
+            prom_validation_mode: PromValidationMode::Strict,
+            pending_rows_batcher: None,
+            memory_limiter: ServerMemoryLimiter::default(),
+        };
+
+        for (body, store_exemplars, pipeline, status, headers, expected_dropped) in [
+            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and 0 exemplars.
+            (
+                &mixed_body,
+                false,
+                None,
+                StatusCode::NO_CONTENT,
+                ["2", "1", "0"],
+                3,
+            ),
+            // Disabled storage mixed batch + pipeline -> 204, pipeline ignored, exemplars dropped.
+            (
+                &mixed_body,
+                false,
+                Some("pipeline"),
+                StatusCode::NO_CONTENT,
+                ["2", "1", "0"],
+                3,
+            ),
+            // Enabled storage mixed batch + pipeline -> 400 rejecting pipelines with exemplars.
+            (
+                &mixed_body,
+                true,
+                Some("pipeline"),
+                StatusCode::BAD_REQUEST,
+                ["0", "0", "0"],
+                0,
+            ),
+            // Disabled storage exemplar-only batch -> 204 with all-zero headers (v1.3.2 compatibility).
+            (
+                &exemplar_only_body,
+                false,
+                None,
+                StatusCode::NO_CONTENT,
+                ["0", "0", "0"],
+                2,
+            ),
+        ] {
+            let before_dropped = dropped.get();
+            let before_written = written_exemplars.get();
+            let response = remote_write_v2(
+                state(store_exemplars),
+                RemoteWriteQuery {
+                    db: Some(db.into()),
+                    ..Default::default()
+                },
+                QueryContext::with("greptime", "public"),
+                pipeline_info(pipeline),
+                false,
+                body.clone(),
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+                headers[0]
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
+                headers[1]
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
+                headers[2]
+            );
+            assert_eq!(dropped.get() - before_dropped, expected_dropped);
+            assert_eq!(written_exemplars.get() - before_written, 0);
+        }
     }
 
     fn test_state() -> PromStoreState {
@@ -1128,6 +2547,7 @@ mod tests {
             prom_store_handler: Arc::new(NoopPromStoreHandler),
             pipeline_handler: None,
             prom_store_with_metric_engine: false,
+            store_exemplars: false,
             prom_validation_mode: PromValidationMode::Strict,
             pending_rows_batcher: None,
             memory_limiter: ServerMemoryLimiter::default(),

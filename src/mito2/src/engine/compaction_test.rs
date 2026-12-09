@@ -28,19 +28,20 @@ use common_time::Timestamp;
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::TimestampMillisecondType;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::region_engine::{PrepareRequest, RegionEngine, RegionRole, RegionScanner};
 use store_api::region_request::AlterKind::SetRegionOptions;
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionAlterRequest, RegionCloseRequest, RegionCompactRequest,
     RegionDeleteRequest, RegionFlushRequest, RegionOpenRequest, RegionRequest,
     RegionTruncateRequest, SetRegionOption, StagingPartitionDirective,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::{CompactionListener, EventListener};
+use crate::read::scan_region::Scanner;
 use crate::sst::file::RegionFileId;
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
@@ -212,6 +213,7 @@ async fn test_strict_window_output_file_size(
     assert!(version.ssts.levels()[0].files.is_empty());
     let primary_key_mapper = version.ssts.primary_key_mapper();
     let files = version.ssts.levels()[1].files().collect::<Vec<_>>();
+    let max_output_size = files.iter().map(|file| file.size()).max().unwrap();
     assert_eq!(
         6000,
         files
@@ -229,6 +231,14 @@ async fn test_strict_window_output_file_size(
             .collect::<Vec<_>>();
         if expect_split {
             assert!(window_files.len() > 1, "each window must split by size");
+            assert_eq!(
+                window_files.len() as u64,
+                window_files
+                    .iter()
+                    .map(|file| file.size())
+                    .sum::<u64>()
+                    .div_ceil(max_output_size)
+            );
         } else {
             assert_eq!(1, window_files.len(), "zero must disable size splitting");
         }
@@ -252,6 +262,35 @@ async fn test_strict_window_output_file_size(
     assert_eq!(
         sort_batches_and_print(&before, &["tag_0", "ts"]),
         sort_batches_and_print(&after, &["tag_0", "ts"])
+    );
+
+    // Fresh size-split outputs have disjoint series and must not look like
+    // independently written files sharing a boundary key to the TWCS picker.
+    // Raise the tiny split threshold so an overlap merge would be eligible by
+    // size; otherwise the output-count guard alone would reject these files.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: SetRegionOptions {
+                    options: vec![SetRegionOption::Twsc(
+                        "compaction.twcs.max_output_file_size".into(),
+                        format!("{max_output_size}B"),
+                    )],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let output_ids: HashSet<_> = files.iter().map(|file| file.file_id()).collect();
+    compact(&engine, region_id).await;
+    let version = engine.get_region(region_id).unwrap().version();
+    assert_eq!(
+        output_ids,
+        version.ssts.levels()[1]
+            .files()
+            .map(|file| file.file_id())
+            .collect()
     );
 }
 
@@ -386,6 +425,86 @@ async fn test_compaction_preserves_flush_sequences_across_generations(
     let engine = env.reopen_engine(engine, config).await;
     crate::test_util::reopen_region(&engine, region_id, table_dir, false, options).await;
     assert_eq!(expected, read_sequences(&engine, region_id).await);
+}
+
+/// A flush whose encoder keeps the memtable's own numbers proves them; one that
+/// stamps a uniform sequence does not, and a merge inherits only proved inputs.
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn test_flush_and_compaction_row_sequence_provenance(#[case] preserve_row_sequence: bool) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", &preserve_row_sequence.to_string())
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let columns = crate::test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    for start in [0, 10] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: columns.clone(),
+                rows: build_rows_for_key("a", start, start + 2, 0),
+            },
+        )
+        .await;
+        flush(&engine, region_id).await;
+    }
+
+    let version = engine.get_region(region_id).unwrap().version();
+    let flushed: Vec<_> = version.ssts.levels()[0].files().collect();
+    assert_eq!(2, flushed.len());
+    assert!(
+        flushed
+            .iter()
+            .all(|file| file.meta_ref().has_original_row_sequences() == preserve_row_sequence)
+    );
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: api::v1::region::compact_request::Options::StrictWindow(
+                    api::v1::region::StrictWindow {
+                        window_seconds: 3600,
+                    },
+                ),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let version = engine.get_region(region_id).unwrap().version();
+    let merged: Vec<_> = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .collect();
+    assert_eq!(
+        1,
+        merged.len(),
+        "the strict window must merge both flushed files"
+    );
+    assert_eq!(
+        preserve_row_sequence,
+        merged[0].meta_ref().has_original_row_sequences()
+    );
 }
 
 #[tokio::test]
@@ -542,6 +661,169 @@ async fn assert_partial_compaction_preserves_delete_order(flat_format: bool) {
         after.len(),
         reopened.len()
     );
+}
+
+/// Exercise the small-L1 fallback with real SST sizes, preserved tombstones,
+/// and both layouts. No fabricated file metadata or hand-picked merge inputs.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_inactive_small_l1_compaction_preserves_large_peer(
+    #[values(false, true)] flat_format: bool,
+    #[values(3600, 7200)] active_ts: usize,
+) {
+    let mut env = TestEnv::new().await;
+    let region_id = RegionId::new(1, 1);
+    let (engine, columns) = env_for_manual_compaction(&mut env, region_id, flat_format).await;
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(41);
+    let mut old_rows = build_rows_for_key("m", 10, 16, 0);
+    for _ in 0..30_000 {
+        old_rows.extend(build_rows_for_key(
+            &format!("a{:032x}", rand::Rng::random::<u128>(&mut rng)),
+            1,
+            2,
+            0,
+        ));
+    }
+    for _ in 0..2 {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: columns.clone(),
+                rows: old_rows.clone(),
+            },
+        )
+        .await;
+        flush(&engine, region_id).await;
+    }
+    compact(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let table_dir = region.table_dir().to_string();
+    let large = region.version().ssts.levels()[1]
+        .files()
+        .next()
+        .unwrap()
+        .clone();
+    const OUTPUT_SIZE: u64 = 64 * 1024;
+    assert!(large.size() > 8 * OUTPUT_SIZE);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: SetRegionOptions {
+                    options: vec![
+                        SetRegionOption::Twsc(
+                            "compaction.twcs.max_output_file_size".into(),
+                            "64KiB".into(),
+                        ),
+                        SetRegionOption::Twsc(
+                            "compaction.twcs.inactive_window.l1_merge_trigger".into(),
+                            "2".into(),
+                        ),
+                    ],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Each pair of L0 files becomes one small L1. The first contains a Delete
+    // masking the large SST; later pairs update other rows in its key/time box.
+    for ts in 10..14 {
+        for _ in 0..2 {
+            let rows = Rows {
+                schema: columns.clone(),
+                rows: build_rows_for_key("m", ts, ts + 2, ts),
+            };
+            if ts == 10 {
+                engine
+                    .handle_request(
+                        region_id,
+                        RegionRequest::Delete(RegionDeleteRequest {
+                            rows,
+                            hint: None,
+                            partition_expr_version: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                put_rows(&engine, region_id, rows).await;
+            }
+            flush(&engine, region_id).await;
+        }
+        compact(&engine, region_id).await;
+    }
+    put_and_flush(&engine, region_id, &columns, active_ts..active_ts + 1).await;
+    let version = region.version();
+    let small = version.ssts.levels()[1]
+        .files()
+        .filter(|file| file.file_id() != large.file_id())
+        .collect::<Vec<_>>();
+    assert_eq!(4, small.len());
+    assert!(small.iter().all(|file| file.size() <= OUTPUT_SIZE / 4));
+    let small_ids = small
+        .iter()
+        .map(|file| file.file_id())
+        .collect::<HashSet<_>>();
+    let pick = preview_regular_compaction(&engine, region_id).await;
+    assert_eq!(1, pick.outputs.len());
+    assert_eq!(
+        small_ids,
+        pick.outputs[0]
+            .inputs
+            .iter()
+            .map(|file| file.file_id())
+            .collect()
+    );
+    assert!(!pick.outputs[0].filter_deleted);
+    let before = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .pretty_print()
+    .unwrap();
+
+    // Even manual cleanup cannot rewrite the dominant peer within the closed
+    // merge's output bound, so it executes the same small-only fallback.
+    compact(&engine, region_id).await;
+    let version = region.version();
+    let l1 = version.ssts.levels()[1].files().collect::<Vec<_>>();
+    assert_eq!(2, l1.len());
+    assert!(l1.iter().any(|file| file.file_id() == large.file_id()));
+    let output = l1
+        .iter()
+        .find(|file| file.file_id() != large.file_id())
+        .unwrap();
+    assert!(!small_ids.contains(&output.file_id()));
+    assert_eq!(1, count_sst_deletes(&engine, region_id, output).await);
+    let after = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .pretty_print()
+    .unwrap();
+    assert_eq!(before, after);
+    crate::test_util::reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    let reopened = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .pretty_print()
+    .unwrap();
+    assert_eq!(before, reopened);
 }
 
 /// Region fixture containing only identifiers, so it cannot pin an old SST snapshot.
@@ -1194,7 +1476,7 @@ impl EventListener for UnitFailureGate {
 
 /// Distinguishes a rejected write from a lost reply after persistence.
 #[derive(Clone, Copy)]
-enum ManifestWriteFailure {
+pub(super) enum ManifestWriteFailure {
     BeforeWrite,
     AfterWrite,
 }
@@ -1205,6 +1487,18 @@ struct FailingManifestWriter {
     failure: ManifestWriteFailure,
 }
 
+impl ManifestWriteFailure {
+    pub(super) fn writer(
+        self,
+        inner: object_store::layers::mock::Writer,
+    ) -> object_store::layers::mock::Writer {
+        Box::new(FailingManifestWriter {
+            inner,
+            failure: self,
+        })
+    }
+}
+
 impl object_store::layers::mock::Write for FailingManifestWriter {
     /// Rejects the pre-write case before any bytes reach the real writer.
     async fn write(
@@ -1213,7 +1507,7 @@ impl object_store::layers::mock::Write for FailingManifestWriter {
     ) -> object_store::layers::mock::Result<()> {
         if matches!(self.failure, ManifestWriteFailure::BeforeWrite) {
             return Err(object_store::layers::mock::Error::new(
-                object_store::layers::mock::ErrorKind::PermissionDenied,
+                object_store::layers::mock::ErrorKind::Unsupported,
                 "manifest write rejected before persistence",
             ));
         }
@@ -1253,7 +1547,7 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
             if path.contains("/manifest/") && path.contains(".json") {
                 writes.fetch_add(1, Ordering::SeqCst);
                 if inject.swap(false, Ordering::SeqCst) {
-                    return Box::new(FailingManifestWriter { inner, failure });
+                    return failure.writer(inner);
                 }
             }
             inner
@@ -1376,6 +1670,88 @@ async fn test_compaction_unit_manifest_failure_preserves_outputs(
         usize::from(matches!(failure, ManifestWriteFailure::AfterWrite)),
         retained
     );
+}
+
+#[rstest::rstest]
+#[case::rejected(ManifestWriteFailure::BeforeWrite)]
+#[case::possibly_published(ManifestWriteFailure::AfterWrite)]
+#[tokio::test]
+async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
+    #[case] failure: ManifestWriteFailure,
+) {
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let inject = armed.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && inject.swap(false, Ordering::SeqCst)
+            {
+                Box::new(FailingManifestWriter { inner, failure })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(Default::default()).await;
+    let region_id = RegionId::new(44, 2);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let manifest = &region.manifest_ctx;
+    let edit = || RegionEdit {
+        compaction_time_window: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    };
+    let action = || RegionMetaActionList::with_action(RegionMetaAction::Edit(edit()));
+    let before = manifest.manifest_version().await;
+    // A stale precondition is terminal for the remote unit, not for the region.
+    // Its error would be classified as ambiguous if it came from the commit.
+    let stale = manifest
+        .update_manifest_for_remote_compaction(edit(), |_, _| {
+            crate::error::StaleCompactionExecutionSnafu { region_id }.fail()
+        })
+        .await
+        .unwrap_err();
+    assert!(stale.may_have_persisted_manifest_update());
+    assert!(!manifest.is_reload_pending());
+
+    armed.store(true, Ordering::SeqCst);
+    let error = manifest
+        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
+        .await
+        .unwrap_err();
+    let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
+    assert_eq!(ambiguous, error.may_have_persisted_manifest_update());
+    assert_eq!(ambiguous, manifest.is_reload_pending());
+    let store = {
+        let manager = manifest.manifest_manager.read().await;
+        assert!(!manager.is_conditional_publication());
+        assert_eq!(before, manager.manifest().manifest_version);
+        assert_eq!(before + 1, manager.last_version());
+        assert_eq!(ambiguous, manager.is_stopped());
+        manager.store()
+    };
+    let deltas = store.fetch_manifests(before + 1, before + 2).await.unwrap();
+    assert_eq!(usize::from(ambiguous), deltas.len());
+    if let Some((version, bytes)) = deltas.first() {
+        assert_eq!(before + 1, *version);
+        assert_eq!(action(), RegionMetaActionList::decode(bytes).unwrap());
+    }
+    let sibling = manifest
+        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
+        .await;
+    assert_eq!(ambiguous, sibling.is_err());
+    engine.stop().await.unwrap();
 }
 
 impl Drop for UnitVisibilityGuard {
@@ -1806,6 +2182,7 @@ async fn preview_regular_compaction(
         &version.options,
         None,
         None,
+        false,
     );
     let compaction_region = CompactionRegion {
         region_id,
@@ -1818,6 +2195,7 @@ async fn preview_regular_compaction(
         current_version: version.into(),
         file_purger: None,
         ttl: None,
+        remote_publication: None,
         max_parallelism: 1,
         plugins: common_base::Plugins::new(),
     };
@@ -2485,6 +2863,26 @@ async fn test_enter_staging_waits_for_picking_logical_cancellation_ack() {
     assert!(!compact_task.is_finished());
     assert!(!staging_task.is_finished());
 
+    // Moving EnterStaging into the compaction scheduler must keep import admission sealed.
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.edit_region(
+            region_id,
+            crate::manifest::action::RegionEdit {
+                files_to_add: vec![crate::sst::file::FileMeta {
+                    region_id,
+                    file_id: store_api::storage::FileId::random(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, error.status_code());
+
     gate_guard.release();
     let compact_err = tokio::time::timeout(Duration::from_secs(5), compact_task)
         .await
@@ -2688,16 +3086,29 @@ async fn test_worker_shutdown_fails_picking_waiter() {
 
 #[tokio::test]
 async fn test_compaction_region() {
-    test_compaction_region_with_format(false).await;
-    test_compaction_region_with_format(true).await;
+    for (engine_parallelism, table_parallelism) in [
+        (1, None),
+        (4, None),
+        (1, Some(4)),
+        (4, Some(1)),
+        (1, Some(usize::MAX)),
+    ] {
+        test_compaction_region_with_format(false, engine_parallelism, table_parallelism).await;
+        test_compaction_region_with_format(true, engine_parallelism, table_parallelism).await;
+    }
 }
 
-async fn test_compaction_region_with_format(flat_format: bool) {
+async fn test_compaction_region_with_format(
+    flat_format: bool,
+    output_parallelism: usize,
+    table_parallelism: Option<usize>,
+) {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
             default_flat_format: flat_format,
+            experimental_compaction_output_parallelism: output_parallelism,
             ..Default::default()
         })
         .await;
@@ -2714,10 +3125,16 @@ async fn test_compaction_region_with_format(flat_format: bool) {
         )
         .await;
 
-    let request = CreateRequestBuilder::new()
+    let mut builder = CreateRequestBuilder::new()
         .insert_option("compaction.type", "twcs")
-        .insert_option("experimental_sst_float_field_encoding", "byte_stream_split")
-        .build();
+        .insert_option("experimental_sst_float_field_encoding", "byte_stream_split");
+    if let Some(parallelism) = table_parallelism {
+        builder = builder.insert_option(
+            "compaction.experimental_output_parallelism",
+            &parallelism.to_string(),
+        );
+    }
+    let request = builder.build();
 
     let column_schemas = request
         .column_metadatas
@@ -2777,9 +3194,9 @@ async fn test_compaction_region_with_format(flat_format: bool) {
     //          -[15.........29]- (delete)
     //           [15.....24]
     // Count-first compaction consumes the first 4 SSTs as soon as the trigger is reached.
-    // The compacted output and final flush leave 2 SSTs.
+    // The manual compaction then merges the compacted output with the final flush.
     assert_eq!(
-        2,
+        1,
         scanner.num_files(),
         "unexpected files: {:?}",
         scanner.file_ids()
@@ -3831,4 +4248,569 @@ async fn test_open_overwrite_compaction_window_with_format(flat_format: bool) {
             version.options.compaction.time_window()
         );
     }
+}
+
+async fn receive_region_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<RegionId>) -> RegionId {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for worker progress")
+        .expect("worker event channel closed")
+}
+
+/// Holds admitted automatic units before I/O while observing real worker progress.
+struct AutomaticBatchGate {
+    starts: tokio::sync::mpsc::UnboundedSender<RegionId>,
+    flushes: tokio::sync::mpsc::UnboundedSender<RegionId>,
+    picks: std::sync::Mutex<HashMap<RegionId, usize>>,
+    resume: Semaphore,
+}
+
+#[async_trait]
+impl EventListener for AutomaticBatchGate {
+    async fn on_compaction_pick_begin(&self, region_id: RegionId) {
+        *self.picks.lock().unwrap().entry(region_id).or_default() += 1;
+    }
+
+    async fn on_compaction_unit_merge_begin(&self, region_id: RegionId, _: u64) {
+        let _ = self.starts.send(region_id);
+        self.resume.acquire().await.unwrap().forget();
+    }
+
+    fn on_flush_success(&self, region_id: RegionId) {
+        let _ = self.flushes.send(region_id);
+    }
+}
+
+struct AutomaticBatchGuard(Arc<AutomaticBatchGate>);
+
+impl Drop for AutomaticBatchGuard {
+    fn drop(&mut self) {
+        self.0.resume.add_permits(100);
+    }
+}
+
+#[rstest::rstest]
+#[case::single_region(1)]
+#[case::different_workers(2)]
+#[tokio::test]
+async fn test_automatic_units_share_engine_capacity_and_wait_for_batch_exit(
+    #[case] region_count: u32,
+) {
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (flushes, mut flushed) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(AutomaticBatchGate {
+        starts,
+        flushes,
+        picks: Default::default(),
+        resume: Semaphore::new(0),
+    });
+    let guard = AutomaticBatchGuard(gate.clone());
+    let time = Arc::new(MockTimeProvider::new(1000));
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine_with_time(
+            MitoConfig {
+                num_workers: 2,
+                max_background_compactions: 4,
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            None,
+            Some(gate.clone()),
+            time.clone(),
+        )
+        .await;
+    let regions: Vec<_> = (0..region_count)
+        .map(|n| RegionId::new(60 + n, 1))
+        .collect();
+    let mut schemas = HashMap::new();
+    for &region_id in &regions {
+        env.get_schema_metadata_manager()
+            .register_region_table_info(
+                region_id.table_id(),
+                "automatic_batch",
+                "test_catalog",
+                "test_schema",
+                None,
+                env.get_kv_backend(),
+            )
+            .await;
+        let create = CreateRequestBuilder::new()
+            .insert_option("compaction.type", "twcs")
+            .insert_option("compaction.twcs.time_window", "1h")
+            .insert_option("compaction.twcs.trigger_file_num", "4")
+            .insert_option("compaction.twcs.inactive_window_trigger_file_num", "4")
+            .build();
+        let columns = crate::test_util::rows_schema(&create);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        for window in 0..4 {
+            for _ in 0..4 {
+                put_and_flush(
+                    &engine,
+                    region_id,
+                    &columns,
+                    window * 3600..window * 3600 + 2,
+                )
+                .await;
+                assert_eq!(region_id, receive_region_event(&mut flushed).await);
+            }
+        }
+        schemas.insert(region_id, columns);
+    }
+    time.set_now(3_601_000);
+    // The first region can occupy all four slots, rather than remaining at P=1.
+    let first = regions[0];
+    put_and_flush(&engine, first, &schemas[&first], 0..2).await;
+    for _ in 0..4 {
+        assert_eq!(first, receive_region_event(&mut started).await);
+    }
+    assert_eq!(first, receive_region_event(&mut flushed).await);
+    if region_count == 2 {
+        let second = regions[1];
+        put_and_flush(&engine, second, &schemas[&second], 0..2).await;
+        assert_eq!(second, receive_region_event(&mut flushed).await);
+    }
+    // New flushes add a fifth window, but must not repick while this batch is blocked.
+    for _ in 0..4 {
+        put_and_flush(&engine, first, &schemas[&first], 4 * 3600..4 * 3600 + 2).await;
+        assert_eq!(first, receive_region_event(&mut flushed).await);
+    }
+    assert_eq!(1, gate.picks.lock().unwrap()[&first]);
+    assert!(started.try_recv().is_err());
+    // One exit is insufficient to repick the first region. A different worker can
+    // use the returned slot; if it had its own pool it would already have started.
+    gate.resume.add_permits(1);
+    if region_count == 2 {
+        assert_eq!(regions[1], receive_region_event(&mut started).await);
+        assert!(started.try_recv().is_err());
+        assert_eq!(1, gate.picks.lock().unwrap()[&first]);
+    }
+    drop(guard);
+    let mut followup_starts = HashMap::new();
+    for _ in 0..(1 + (region_count - 1) * 3) {
+        *followup_starts
+            .entry(receive_region_event(&mut started).await)
+            .or_insert(0) += 1;
+    }
+    assert_eq!(Some(&1), followup_starts.get(&first));
+    if region_count == 2 {
+        assert_eq!(Some(&3), followup_starts.get(&regions[1]));
+    }
+    assert!(gate.picks.lock().unwrap()[&first] >= 2);
+    // Manual waiters join after the automatic cycle. Completion checks actual
+    // manifest publication and the queued fifth-window follow-up, not just starts.
+    for &region_id in &regions {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.handle_request(
+                region_id,
+                RegionRequest::Compact(RegionCompactRequest::default()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        assert!(region.version().ssts.levels()[0].files.is_empty());
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let rows = RecordBatches::try_collect(stream).await.unwrap();
+        assert_eq!(
+            if region_id == first { 10 } else { 8 },
+            rows.iter().map(|b| b.num_rows()).sum::<usize>()
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_scanner_time_range_fingerprint() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let column_schemas = crate::test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let scanner = async || {
+        engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap()
+    };
+    let fp = |scanner: &store_api::region_engine::RegionScannerRef, start: i64, end: i64| {
+        scanner.time_range_fingerprint(Timestamp::new_second(start), Timestamp::new_second(end))
+    };
+    let put = |start: usize, end: usize| {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: column_schemas.clone(),
+                rows: crate::test_util::build_rows(start, end),
+            },
+        )
+    };
+
+    put(0, 10).await;
+    // Unflushed rows make their range unfingerprintable; other ranges are not affected.
+    let s = scanner().await;
+    assert_eq!(None, fp(&s, 0, 10));
+    let empty = fp(&s, 20, 30).unwrap();
+
+    crate::test_util::flush_region(&engine, region_id, None).await;
+    let before_late_write = scanner().await;
+    let flushed = fp(&before_late_write, 0, 10).unwrap();
+    assert_eq!(Some(empty.clone()), fp(&before_late_write, 20, 30));
+
+    // Regrouping the ranges keeps the rows the scan reads; a subset of them does not,
+    // although the files stay the same.
+    let mut prepared = scanner().await;
+    let ranges = prepared.properties().partitions[0].clone();
+    prepared
+        .prepare(PrepareRequest::default().with_ranges(vec![vec![], ranges]))
+        .unwrap();
+    assert_eq!(Some(flushed.clone()), fp(&prepared, 0, 10));
+    prepared
+        .prepare(PrepareRequest::default().with_ranges(vec![vec![]]))
+        .unwrap();
+    assert_eq!(None, fp(&prepared, 0, 10));
+
+    let snapshot = engine
+        .handle_query(
+            region_id,
+            ScanRequest {
+                snapshot_on_scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, fp(&snapshot, 0, 10));
+
+    // A late write into the flushed range, then flushed.
+    put(5, 6).await;
+    assert_eq!(None, fp(&scanner().await, 0, 10));
+    crate::test_util::flush_region(&engine, region_id, None).await;
+    let s = scanner().await;
+    let rewritten = fp(&s, 0, 10).unwrap();
+    assert_ne!(flushed, rewritten);
+    assert_eq!(Some(empty.clone()), fp(&s, 20, 30));
+    // A scanner keeps describing the files it was built on.
+    assert_eq!(Some(flushed), fp(&before_late_write, 0, 10));
+
+    // Compaction rewrites the rows into new files.
+    compact(&engine, region_id).await;
+    let compacted = fp(&scanner().await, 0, 10);
+    assert!(compacted.is_some());
+    assert_ne!(Some(rewritten), compacted);
+
+    // A sequential scan merges the memtable range [8, 11] with the file range [0, 9] and
+    // reads the live memtable up to the merged bounds, so [0, 5) is not fingerprintable
+    // although the memtable does not overlap it.
+    put(8, 12).await;
+    let s = scanner().await;
+    assert_eq!(None, fp(&s, 0, 5));
+    assert_eq!(Some(empty), fp(&s, 20, 30));
+
+    // The last row of series "5" moves out of [0, 10) when a newer row is flushed into a
+    // file outside it, while the files overlapping [0, 10) stay the same.
+    crate::test_util::flush_region(&engine, region_id, None).await;
+    let before = fp(&scanner().await, 0, 10);
+    assert!(before.is_some());
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas.clone(),
+            rows: crate::test_util::build_rows_for_key("5", 30, 31, 0),
+        },
+    )
+    .await;
+    crate::test_util::flush_region(&engine, region_id, None).await;
+    let last_row = engine
+        .handle_query(
+            region_id,
+            ScanRequest {
+                series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(before, fp(&scanner().await, 0, 10));
+    assert_eq!(None, fp(&last_row, 0, 10));
+}
+
+/// A scan fingerprints a range only when no memtable it reads covers it. A row written
+/// into that range while the scan runs must not reach the scan either, or states computed
+/// by the scan would not match the files the fingerprint lists.
+#[tokio::test]
+async fn test_scan_skips_rows_written_into_a_fingerprinted_range() {
+    // Flat regions use bulk memtables. The others can use time series memtables, which
+    // are simple bulk memtables when the region has no primary key.
+    for (flat, memtable, tag_num) in [
+        (true, None, 1),
+        (false, Some("time_series"), 1),
+        (false, Some("time_series"), 0),
+    ] {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                default_flat_format: flat,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let mut builder = CreateRequestBuilder::new().tag_num(tag_num);
+        if let Some(memtable) = memtable {
+            builder = builder.insert_option("memtable.type", memtable);
+        }
+        let request = builder.build();
+        let column_schemas = crate::test_util::rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let put = |key: &str, start: usize, end: usize, value: usize| {
+            let rows = if tag_num == 0 {
+                (start..end)
+                    .map(|ts| {
+                        api::v1::helper::row(vec![
+                            api::v1::value::ValueData::F64Value((value + ts - start) as f64),
+                            api::v1::value::ValueData::TimestampMillisecondValue(ts as i64 * 1000),
+                        ])
+                    })
+                    .collect()
+            } else {
+                crate::test_util::build_rows_for_key(key, start, end, value)
+            };
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: column_schemas.clone(),
+                    rows,
+                },
+            )
+        };
+        put("0", 0, 10, 0).await;
+        crate::test_util::flush_region(&engine, region_id, None).await;
+        put("20", 20, 22, 20).await;
+
+        let mut scanner = engine
+            .scanner(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let (start, end) = (Timestamp::new_second(0), Timestamp::new_second(10));
+        let fingerprint = match &scanner {
+            Scanner::Seq(s) => s.time_range_fingerprint(start, end),
+            Scanner::Unordered(s) => s.time_range_fingerprint(start, end),
+            Scanner::Series(s) => s.time_range_fingerprint(start, end),
+        };
+        assert!(fingerprint.is_some(), "{memtable:?} {tag_num}");
+        // Into a series the memtable holds, and into a new one.
+        put("20", 3, 4, 7777).await;
+        put("late", 4, 5, 8888).await;
+        scanner.set_target_partitions(1);
+        let output = RecordBatches::try_collect(scanner.scan().await.unwrap())
+            .await
+            .unwrap()
+            .pretty_print()
+            .unwrap();
+        assert!(!output.contains("7777"), "{memtable:?} {tag_num}: {output}");
+        assert!(!output.contains("8888"), "{memtable:?} {tag_num}: {output}");
+        assert!(
+            output.contains("1970-01-01T00:00:21"),
+            "{memtable:?} {tag_num}: {output}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_remote_twcs_publishes_second_group_before_first_fails() {
+    use common_base::Plugins;
+    use store_api::compaction_task;
+    use store_api::storage::FileId;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use crate::compaction::compactor::{Compactor, DefaultCompactor};
+    use crate::manifest::action::RegionEdit;
+    use crate::schedule::remote_job_scheduler::{
+        CompactionJob, CompactionJobResult, JobId, Notifier, RemoteJob, RemoteJobResult,
+        RemoteJobScheduler, RemoteJobSchedulerError, RemoteJobSchedulerRef,
+    };
+
+    struct SubmittedJob {
+        id: JobId,
+        job: CompactionJob,
+        notifier: Box<dyn Notifier>,
+    }
+
+    impl SubmittedJob {
+        fn inputs(&self) -> HashSet<FileId> {
+            let [output] = self.job.picker_output.outputs.as_slice() else {
+                panic!("expected one merge group per remote job");
+            };
+            assert!(output.inputs.len() >= 2);
+            output.inputs.iter().map(|f| f.meta_ref().file_id).collect()
+        }
+
+        async fn finish(self, region_edit: crate::error::Result<RegionEdit>) {
+            let result = CompactionJobResult {
+                job_id: self.id,
+                region_id: self.job.compaction_region.region_id,
+                start_time: self.job.start_time,
+                region_edit,
+            };
+            self.notifier
+                .notify(
+                    RemoteJobResult::CompactionJobResult(result),
+                    self.job.waiters,
+                )
+                .await;
+        }
+    }
+
+    struct HoldingScheduler(mpsc::UnboundedSender<SubmittedJob>);
+
+    #[async_trait]
+    impl RemoteJobScheduler for HoldingScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            let id = JobId::parse_str(&uuid::Uuid::new_v4().to_string()).unwrap();
+            self.0.send(SubmittedJob { id, job, notifier }).unwrap();
+            Ok(id)
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const FAILURE: &str = "injected held job failure";
+    let (tx, mut jobs) = mpsc::unbounded_channel();
+    let plugins = Plugins::new();
+    plugins.insert::<RemoteJobSchedulerRef>(Arc::new(HoldingScheduler(tx)));
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine_with_plugins(
+            MitoConfig {
+                max_background_compactions: 2,
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            plugins,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .insert_option("compaction.twcs.experimental_max_groups_per_window", "2")
+        .insert_option("compaction.twcs.remote_compaction", "true")
+        .insert_option("ttl", "forever")
+        .build();
+    let columns = crate::test_util::rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    // The default 16-input cap leaves enough L0 peers for another group in this window.
+    for ts in 0..20 {
+        put_and_flush(&engine, region_id, &columns, ts..ts + 1).await;
+    }
+    let region = engine.get_region(region_id).unwrap();
+    let live_ids = || {
+        region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.keys().copied())
+            .collect::<HashSet<_>>()
+    };
+    let original = live_ids();
+    assert_eq!(20, region.version().ssts.levels()[0].files.len());
+    let request = || {
+        engine.handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                parallelism: Some(2),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut caller = request();
+    let both = async { (jobs.recv().await.unwrap(), jobs.recv().await.unwrap()) };
+    let (held, mut second) = tokio::select! {
+        result = &mut caller => panic!("request returned before both jobs were submitted: {result:?}"),
+        jobs = timeout(WAIT, both) => jobs.expect("one regular pick must submit both remote jobs"),
+    };
+    let removed = second.inputs();
+    let held_inputs = held.inputs();
+    assert!(held_inputs.is_subset(&original) && held_inputs.is_disjoint(&removed));
+    let compactor = DefaultCompactor::new_with_cancel_token(Default::default());
+    let plan = std::mem::take(&mut second.job.picker_output);
+    let target = &second.job.compaction_region;
+    let merged = compactor.merge_ssts(target, plan).await.unwrap();
+    let (edit, _) = compactor.update_manifest(target, merged).await.unwrap();
+    assert!(!edit.files_to_add.is_empty());
+    let mut expected = &original - &removed;
+    expected.extend(edit.files_to_add.iter().map(|f| f.file_id));
+    second.finish(Ok(edit)).await;
+
+    // The notifier delivers a result, not an apply acknowledgement. Once the committing
+    // unit is released, only the held remote job contributes to the live phase.
+    timeout(WAIT, async {
+        loop {
+            let tasks = engine.inspect_compaction_tasks(&[]).await.unwrap();
+            if let [task] = tasks.as_slice()
+                && task.completed_units == Some(1)
+                && task.phase.as_ref() == compaction_task::PHASE_REMOTE
+            {
+                assert_eq!(Some(2), task.total_units);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker did not release the published unit independently");
+    let assert_files = || async {
+        let manifest = region.manifest_ctx.manifest().await;
+        assert_eq!(expected, manifest.files.keys().copied().collect());
+        assert_eq!(expected, live_ids());
+    };
+    assert_files().await;
+    // A separate manual caller still sees the active request, not a follow-up cycle.
+    let busy = timeout(WAIT, request()).await.unwrap().unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, busy.status_code());
+    assert!(futures::poll!(&mut caller).is_pending());
+    assert!(jobs.try_recv().is_err());
+
+    let failure = crate::error::RemoteCompactionSnafu {
+        region_id,
+        job_id: Some(held.id),
+        reason: FAILURE,
+    }
+    .fail();
+    held.finish(failure).await;
+    let err = timeout(WAIT, caller).await.unwrap().unwrap_err();
+    assert!(err.output_msg().contains(FAILURE), "{err:?}");
+    assert_files().await;
+    assert_eq!(
+        (0..20).map(|ts| ts * 1000).collect::<Vec<_>>(),
+        sorted_scan_timestamps(&engine, region_id).await
+    );
+    engine.stop().await.unwrap();
 }

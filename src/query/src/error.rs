@@ -332,6 +332,18 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "Native PromQL columns cannot be published for this relation, native: {:?}, expected: {:?}",
+        native,
+        expected,
+    ))]
+    NativeColumnsNotPublishable {
+        native: Vec<String>,
+        expected: Vec<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "Column schema mismatch in CTE {}, original: {:?}, expected: {:?}",
         cte_name,
         original,
@@ -341,13 +353,6 @@ pub enum Error {
         cte_name: String,
         original: Vec<String>,
         expected: Vec<String>,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to convert value for region pruning"))]
-    ConvertValue {
-        source: datatypes::error::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -382,6 +387,16 @@ pub enum Error {
         location: Location,
     },
 
+    /// A `Flow` declared a memory budget that this build does not support: the
+    /// `max_memory` flow option is an enterprise feature, so the query is refused
+    /// instead of silently running without the limit it asked for.
+    #[snafu(display("{}", reason))]
+    UnsupportedFlowMemoryBudget {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     Datatypes {
         source: datatypes::error::Error,
@@ -412,10 +427,11 @@ impl ErrorExt for Error {
             | UnsupportedVariable { .. }
             | ColumnSchemaNoDefault { .. }
             | CteColumnSchemaMismatch { .. }
-            | ConvertValue { .. }
             | TryIntoDuration { .. }
             | InvalidQueryContextExtension { .. }
             | ConflictingSnapshotSequence { .. } => StatusCode::InvalidArguments,
+
+            UnsupportedFlowMemoryBudget { .. } => StatusCode::Unsupported,
 
             BuildBackend { source, .. } => source.status_code(),
             ListObjects { .. } => StatusCode::StorageUnavailable,
@@ -445,6 +461,7 @@ impl ErrorExt for Error {
             MissingTableMutationHandler { .. } => StatusCode::Unexpected,
             GetRegionMetadata { .. } => StatusCode::RegionNotReady,
             TableReadOnly { .. } => StatusCode::Unsupported,
+            NativeColumnsNotPublishable { .. } => StatusCode::Unsupported,
 
             GetFulltextOptions { source, .. }
             | GetSkippingIndexOptions { source, .. }

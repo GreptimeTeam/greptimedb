@@ -9,7 +9,7 @@ default = []
 test = ["common-test-util", "rstest", "rstest_reuse", "rskafka"]
 testing = ["test"]
 test-shared-fs-region-migration = []
-enterprise = []
+enterprise = ["datatypes/enterprise", "store-api/enterprise"]
 hdfs-object-store = ["object-store/hdfs-object-store"]
 
 [lints]
@@ -28,6 +28,7 @@ bytemuck.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 common-base.workspace = true
+common-cache.workspace = true
 common-datasource.workspace = true
 common-error.workspace = true
 common-function.workspace = true
@@ -58,6 +59,7 @@ greptime-proto.workspace = true
 humantime.workspace = true
 humantime-serde.workspace = true
 index.workspace = true
+intern-arc.workspace = true
 itertools.workspace = true
 lazy_static = "1.4"
 log-store = { workspace = true }
@@ -88,6 +90,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+twox-hash.workspace = true
 uuid.workspace = true
 winner_tree.workspace = true
 zstd.workspace = true
@@ -127,6 +130,11 @@ harness = false
 required-features = ["testing"]
 
 [[bench]]
+name = "bench_metadata_aggr_overlap"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
 name = "bench_flat_merge"
 harness = false
 required-features = ["testing"]
@@ -154,3 +162,12 @@ required-features = ["testing"]
 name = "bench_dense_index_update"
 harness = false
 required-features = ["testing"]
+
+[[bench]]
+name = "bench_compaction_merge"
+harness = false
+required-features = ["test"]
+
+[[bench]]
+name = "bench_sparse_write"
+harness = false

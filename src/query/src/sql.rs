@@ -31,7 +31,9 @@ use common_catalog::consts::{
 use common_catalog::format_full_table_name;
 use common_datasource::file_format::{FileFormat, Format, infer_schemas};
 use common_datasource::lister::{Lister, Source};
-use common_datasource::object_store::{LocalFileAccess, build_backend_with_path};
+use common_datasource::object_store::{
+    LocalFileAccess, RemoteStorageAccess, build_backend_with_path,
+};
 use common_error::ext::BoxedError;
 use common_meta::SchemaOptions;
 use common_meta::ddl::create_flow::{FlowType, effective_eval_schedule_from_flow_info};
@@ -142,7 +144,7 @@ pub static DESCRIBE_TABLE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     ]))
 });
 
-static SHOW_CREATE_DATABASE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_DATABASE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("Database", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new(
@@ -153,21 +155,21 @@ static SHOW_CREATE_DATABASE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     ]))
 });
 
-static SHOW_CREATE_TABLE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_TABLE_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("Table", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new("Create Table", ConcreteDataType::string_datatype(), false),
     ]))
 });
 
-static SHOW_CREATE_FLOW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_FLOW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("Flow", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new("Create Flow", ConcreteDataType::string_datatype(), false),
     ]))
 });
 
-static SHOW_CREATE_VIEW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
+pub static SHOW_CREATE_VIEW_OUTPUT_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
     Arc::new(Schema::new(vec![
         ColumnSchema::new("View", ConcreteDataType::string_datatype(), false),
         ColumnSchema::new("Create View", ConcreteDataType::string_datatype(), false),
@@ -879,6 +881,14 @@ pub fn show_query_option(
             .map(|options| options.allow_query_fallback)
             .unwrap_or(false)
             .to_string(),
+        "query.experimental_enable_factorized_join_agg" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::FactorizedJoinAggOptions>()
+            .map(|options| options.enabled)
+            .unwrap_or(false)
+            .to_string(),
         "query.enable_remote_dynamic_filter_pushdown" => {
             crate::options::remote_dyn_filter_pushdown_enabled_from_extensions(
                 &context.query_ctx().extensions(),
@@ -886,6 +896,13 @@ pub fn show_query_option(
             .to_string()
         }
         "query.parallelism" => context.state().config().target_partitions().to_string(),
+        "query.experimental_native_promql" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::NativePromqlExtension>()
+            .is_some_and(|options| options.requested)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -927,6 +944,18 @@ pub fn show_query_option(
     )
     .context(error::CreateRecordBatchSnafu)?;
     Ok(Some(Output::new_with_record_batches(records)))
+}
+
+/// Returns the column name of a `SHOW VARIABLES` result: supported query
+/// options keep their spelling (see [`show_query_option`]), other variables
+/// are upper-cased (see [`show_variable`]).
+pub fn show_variable_column_name(variable: &ObjectName) -> String {
+    let name = sql::ast::object_name_to_string_unquoted(variable);
+    if session::query_options::canonical_query_option_name(&name).is_some() {
+        name
+    } else {
+        variable.to_string().to_uppercase()
+    }
 }
 
 pub fn show_variable(stmt: ShowVariables, query_ctx: QueryContextRef) -> Result<Output> {
@@ -1255,6 +1284,19 @@ pub async fn show_triggers(
     catalog_manager: &CatalogManagerRef,
     query_ctx: QueryContextRef,
 ) -> Result<Output> {
+    let dataframe =
+        show_triggers_dataframe(&stmt, query_engine, catalog_manager, query_ctx).await?;
+    dataframe_to_output(dataframe).await
+}
+
+/// Builds the [`DataFrame`] for `SHOW TRIGGERS` without executing it.
+#[cfg(feature = "enterprise")]
+pub async fn show_triggers_dataframe(
+    stmt: &sql::statements::show::trigger::ShowTriggers,
+    query_engine: &QueryEngineRef,
+    catalog_manager: &CatalogManagerRef,
+    query_ctx: QueryContextRef,
+) -> Result<DataFrame> {
     const TRIGGER_NAME: &str = "trigger_name";
     const TRIGGERS_COLUMN: &str = "Triggers";
 
@@ -1262,7 +1304,7 @@ pub async fn show_triggers(
     let like_field = Some(TRIGGER_NAME);
     let sort = vec![col(TRIGGER_NAME).sort(true, true)];
 
-    query_from_information_schema_table(
+    query_from_information_schema_dataframe(
         query_engine,
         catalog_manager,
         query_ctx,
@@ -1272,7 +1314,7 @@ pub async fn show_triggers(
         vec![],
         like_field,
         sort,
-        stmt.kind,
+        &stmt.kind,
     )
     .await
 }
@@ -1431,6 +1473,7 @@ fn describe_column_semantic_types(
 pub async fn prepare_file_table_files(
     options: &HashMap<String, String>,
     local_file_access: &LocalFileAccess,
+    remote_storage_access: &RemoteStorageAccess,
 ) -> Result<(ObjectStore, Vec<String>)> {
     let url = options
         .get(FILE_TABLE_LOCATION_KEY)
@@ -1443,7 +1486,7 @@ pub async fn prepare_file_table_files(
         .map(|x| Regex::new(x))
         .transpose()
         .context(error::BuildRegexSnafu)?;
-    let backend = build_backend_with_path(url, options, local_file_access)
+    let backend = build_backend_with_path(url, options, local_file_access, remote_storage_access)
         .await
         .context(error::BuildBackendSnafu)?;
     let source = if let Some(filename) = backend.object_path {
@@ -1655,13 +1698,14 @@ mod test {
     use table::TableRef;
     use table::test_util::MemTable;
 
-    use super::{describe_column_type_name, show_variable};
+    use super::{describe_column_type_name, show_query_option, show_variable};
     use crate::error;
     use crate::error::Result;
     use crate::sql::{
         DESCRIBE_TABLE_OUTPUT_SCHEMA, NO_STR, SEMANTIC_TYPE_FIELD, SEMANTIC_TYPE_TIME_INDEX,
         YES_STR, describe_table,
     };
+    use crate::{QueryEngine, QueryEngineFactory};
 
     #[test]
     fn test_describe_table_multiple_columns() -> Result<()> {
@@ -1761,6 +1805,117 @@ mod test {
         );
         assert!(exec_show_variable("TIME ZONE", "Asia/Shanghai").is_err());
         assert!(exec_show_variable("SYSTEM TIME ZONE", "Asia/Shanghai").is_err());
+    }
+
+    const NATIVE_PROMQL: &str = "query.experimental_native_promql";
+
+    /// `SHOW query.experimental_native_promql` reports the requested value: the request, over the
+    /// session `SET`, over the engine-wide default. It answers what the query asked for, not the
+    /// plan it got: a statement that allows query fallback still takes the existing plan.
+    #[test]
+    fn test_show_experimental_native_promql_reports_the_effective_value() {
+        let default_engine = native_promql_engine(false);
+        let enabled_engine = native_promql_engine(true);
+
+        // Nothing is stated per query, so the engine default answers.
+        for (engine, expected) in [(&default_engine, "false"), (&enabled_engine, "true")] {
+            let query_ctx = Arc::new(QueryContextBuilder::default().build());
+            assert_eq!(
+                expected,
+                exec_show_native_promql(engine.as_ref(), query_ctx)
+            );
+        }
+
+        // A session `SET`, read back before and after it changes.
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        query_ctx
+            .configuration_parameter()
+            .set_query_option(NATIVE_PROMQL, "true")
+            .unwrap();
+        assert_eq!(
+            "true",
+            exec_show_native_promql(default_engine.as_ref(), query_ctx.clone())
+        );
+        query_ctx
+            .configuration_parameter()
+            .set_query_option(NATIVE_PROMQL, "false")
+            .unwrap();
+        assert_eq!(
+            "false",
+            exec_show_native_promql(default_engine.as_ref(), query_ctx)
+        );
+
+        // A request value over a session value, which is what the view planner sets when it pins
+        // the route off for one statement.
+        let mut request = QueryContextBuilder::default().build();
+        request
+            .configuration_parameter()
+            .set_query_option(NATIVE_PROMQL, "true")
+            .unwrap();
+        request.set_extension(NATIVE_PROMQL, "false");
+        assert_eq!(
+            "false",
+            exec_show_native_promql(enabled_engine.as_ref(), Arc::new(request))
+        );
+    }
+
+    /// Sessions keep their own value.
+    #[test]
+    fn test_show_experimental_native_promql_is_isolated_between_sessions() {
+        let engine = native_promql_engine(false);
+        let configured = QueryContextBuilder::default().build();
+        configured
+            .configuration_parameter()
+            .set_query_option(NATIVE_PROMQL, "true")
+            .unwrap();
+        let plain = QueryContextBuilder::default().build();
+
+        assert_eq!(
+            "true",
+            exec_show_native_promql(engine.as_ref(), Arc::new(configured))
+        );
+        assert_eq!(
+            "false",
+            exec_show_native_promql(engine.as_ref(), Arc::new(plain))
+        );
+    }
+
+    /// A query engine that only states the native route option.
+    fn native_promql_engine(experimental_native_promql: bool) -> crate::QueryEngineRef {
+        QueryEngineFactory::new(
+            catalog::memory::MemoryCatalogManager::with_default_setup(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            crate::options::QueryOptions {
+                experimental_native_promql,
+                ..Default::default()
+            },
+        )
+        .query_engine()
+    }
+
+    /// Runs `SHOW query.experimental_native_promql` and returns the one value it reports.
+    fn exec_show_native_promql(
+        engine: &dyn QueryEngine,
+        query_ctx: Arc<session::context::QueryContext>,
+    ) -> String {
+        let stmt = ShowVariables {
+            variable: ObjectName::from(vec![
+                Ident::new("query"),
+                Ident::new("experimental_native_promql"),
+            ]),
+        };
+        let output = show_query_option(stmt, query_ctx, engine)
+            .unwrap()
+            .expect("the native route option is a supported query option");
+        let OutputData::RecordBatches(record) = output.data else {
+            unreachable!("SHOW answers record batches")
+        };
+        let record = record.take().first().cloned().unwrap();
+        record.iter_column_as_string(0).next().unwrap().unwrap()
     }
 
     fn exec_show_variable(variable: &str, tz: &str) -> Result<String> {

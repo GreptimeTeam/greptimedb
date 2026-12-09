@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
-use common_base::cancellation::CancellableFuture;
 use common_telemetry::{debug, error, info};
 use datatypes::arrow::datatypes::SchemaRef;
 use partition::expr::PartitionExpr;
+use prometheus::{Histogram, IntCounter};
 use smallvec::{SmallVec, smallvec};
 use snafu::{ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
@@ -34,12 +34,13 @@ use strum::IntoStaticStr;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::access_layer::{
-    AccessLayerRef, Metrics, OperationType, SstInfoArray, SstWriteRequest, WriteType,
+    AccessLayerRef, EncodedSstIndexBuildParams, Metrics, OperationType, SstInfoArray,
+    SstWriteRequest, WriteType,
 };
 use crate::cache::CacheManagerRef;
 use crate::compaction::{collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema};
-use crate::config::MitoConfig;
-use crate::engine::region_hook::SstFileInfo;
+use crate::config::{IndexBuildMode, MitoConfig};
+use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
 use crate::error::{
     Error, FlushCancelledSnafu, FlushRegionSnafu, JoinSnafu, RegionBusySnafu, RegionClosedSnafu,
     RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu,
@@ -47,29 +48,31 @@ use crate::error::{
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
 use crate::memtable::{
-    BoxedRecordBatchIterator, EncodedRange, MemtableRange, MemtableRanges, RangesOptions,
-    group_by_sequence,
+    BoxedRecordBatchIterator, EncodedData, EncodedRange, MemtableRange, MemtableRanges,
+    RangesOptions, group_by_sequence,
 };
 use crate::metrics::{
     FLUSH_BYTES_TOTAL, FLUSH_ELAPSED, FLUSH_FAILURE_TOTAL, FLUSH_FILE_TOTAL, FLUSH_REQUESTS_TOTAL,
-    INFLIGHT_FLUSH_COUNT,
+    INFLIGHT_FLUSH_COUNT, TAIL_REPLAY_BYTES_TOTAL, TAIL_REPLAY_ELAPSED, TAIL_REPLAY_FILE_TOTAL,
 };
 use crate::read::FlatSource;
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
-use crate::region::{ManifestContextRef, RegionLeaderState, RegionRoleState, parse_partition_expr};
+use crate::region::{ManifestContextRef, MitoRegion, RegionLeaderState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, DdlRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
     SenderBulkRequest, SenderDdlRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, RegionFileId, UncommittedSsts};
-use crate::sst::parquet::metadata::extract_primary_key_range;
+use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
+use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
+use crate::sst::parquet::writer::SstWriteContext;
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
+    row_group_size_for,
 };
 use crate::sst::{FlatSchemaOptions, FormatType, to_flat_sst_arrow_schema};
 use crate::wal::DurabilityBarrier;
@@ -96,6 +99,13 @@ pub trait WriteBufferManager: Send + Sync + std::fmt::Debug {
 
     /// We have freed `mem` bytes.
     fn free_mem(&self, mem: usize);
+
+    /// Frees `mem` bytes that a memtable gives back while it is still alive. Unlike
+    /// [Self::free_mem], it wakes the workers only when writes may be stalled on the
+    /// global limit, so frequent small releases do not wake every worker.
+    fn release_mem(&self, mem: usize) {
+        self.free_mem(mem);
+    }
 
     /// Returns the total memory used by memtables.
     fn memory_usage(&self) -> usize;
@@ -203,6 +213,15 @@ impl WriteBufferManager for WriteBufferManagerImpl {
         }
     }
 
+    fn release_mem(&self, mem: usize) {
+        let previous = self.memory_used.fetch_sub(mem, Ordering::Relaxed);
+        if previous >= self.global_write_buffer_size
+            && let Some(notifier) = &self.notifier
+        {
+            let _ = notifier.send(());
+        }
+    }
+
     fn memory_usage(&self) -> usize {
         self.memory_used.load(Ordering::Relaxed)
     }
@@ -219,6 +238,8 @@ pub enum FlushReason {
     EngineFull,
     /// Region reaches its write buffer threshold.
     RegionFull,
+    /// Flush to relieve retained WAL pressure.
+    WalPressure,
     /// Manual flush.
     Manual,
     /// Flush to alter table.
@@ -268,26 +289,53 @@ pub(crate) struct RegionFlushTask {
     pub(crate) senders: Vec<OutputTx>,
     /// Request sender to notify the worker.
     pub(crate) request_sender: mpsc::Sender<WorkerRequestWithTime>,
-
-    pub(crate) access_layer: AccessLayerRef,
     pub(crate) listener: WorkerListener,
-    pub(crate) engine_config: Arc<MitoConfig>,
-    pub(crate) row_group_size: Option<usize>,
-    pub(crate) cache_manager: CacheManagerRef,
     pub(crate) manifest_ctx: ManifestContextRef,
+    /// Writes the immutable memtables to SSTs.
+    pub(crate) sst_writer: MemtableSstWriter,
+    /// Waits until the WAL is durable through the entry id the flush records.
+    pub(crate) durability_barrier: DurabilityBarrier,
+}
+
+/// Writes the immutable memtables of a version to level 0 SSTs, for a flush or a tail replay.
+pub(crate) struct MemtableSstWriter {
+    region_id: RegionId,
+    /// Kind of the writes, which selects their metrics.
+    kind: MemtableWriteKind,
+    access_layer: AccessLayerRef,
+    engine_config: Arc<MitoConfig>,
+    row_group_size: Option<usize>,
+    cache_manager: CacheManagerRef,
+    /// Hook told of the written SSTs.
+    hook: Option<RegionHookRef>,
 
     /// Index options for the region.
-    pub(crate) index_options: IndexOptions,
-    /// Semaphore to control flush concurrency.
-    pub(crate) flush_semaphore: Arc<Semaphore>,
-    /// Whether the region is in staging mode.
-    pub(crate) is_staging: bool,
+    index_options: IndexOptions,
+    /// Semaphore to control concurrent SST writes.
+    write_semaphore: Arc<Semaphore>,
     /// Partition expression of the region.
     ///
     /// This is used to generate the file meta.
-    pub(crate) partition_expr: Option<String>,
-    /// Waits until the WAL is durable through the entry id the flush records.
-    pub(crate) durability_barrier: DurabilityBarrier,
+    partition_expr: Option<String>,
+}
+
+/// Kind of the writes of a [MemtableSstWriter].
+#[derive(Clone, Copy)]
+enum MemtableWriteKind {
+    /// Writes of a flush, for the reason its log names.
+    Flush(FlushReason),
+    /// Writes of the replay of pending WAL tails.
+    TailReplay,
+}
+
+impl MemtableWriteKind {
+    /// Returns the [WriteType] of the writes' metrics.
+    fn write_type(self) -> WriteType {
+        match self {
+            MemtableWriteKind::Flush(_) => WriteType::Flush,
+            MemtableWriteKind::TailReplay => WriteType::TailReplay,
+        }
+    }
 }
 
 struct FlushTaskWaiters {
@@ -382,8 +430,8 @@ impl RegionFlushTask {
         let timer = FLUSH_ELAPSED.with_label_values(&["total"]).start_timer();
         let uncommitted = UncommittedSsts::new(
             self.region_id,
-            self.access_layer.clone(),
-            Some(self.cache_manager.clone()),
+            self.sst_writer.access_layer.clone(),
+            Some(self.sst_writer.cache_manager.clone()),
         );
         self.listener.on_flush_begin(self.region_id).await;
         let flush_result = if state.is_cancelled() {
@@ -400,7 +448,7 @@ impl RegionFlushTask {
                     .memtables
                     .immutables()
                     .iter()
-                    .map(|m| m.id())
+                    .map(|(mem, _)| mem.id())
                     .collect();
                 let flush_finished = FlushFinished {
                     region_id: self.region_id,
@@ -411,7 +459,6 @@ impl RegionFlushTask {
                     _timer: timer,
                     edit,
                     memtables_to_remove,
-                    is_staging: self.is_staging,
                 };
                 WorkerRequest::Background {
                     region_id: self.region_id,
@@ -420,7 +467,10 @@ impl RegionFlushTask {
             }
             Err(e) => {
                 let err = Arc::new(e);
-                let failed = FlushFailed { err: err.clone() };
+                let failed = FlushFailed {
+                    err: err.clone(),
+                    senders: std::mem::take(&mut self.senders),
+                };
                 if failed.is_cancelled() {
                     info!("Flush cancelled for region {}", self.region_id);
                 } else {
@@ -430,7 +480,6 @@ impl RegionFlushTask {
                 timer.stop_and_discard();
                 uncommitted.cleanup().await;
 
-                self.on_failure(err.clone());
                 WorkerRequest::Background {
                     region_id: self.region_id,
                     notify: BackgroundNotify::FlushFailed(failed),
@@ -450,10 +499,200 @@ impl RegionFlushTask {
     ) -> Result<RegionEdit> {
         // We must use the immutable memtables list and entry ids from the `version_data`
         // for consistency as others might already modify the version in the `version_control`.
-        let version = &version_data.version;
-        let timer = FLUSH_ELAPSED
-            .with_label_values(&["flush_memtables"])
-            .start_timer();
+        let file_metas = self
+            .sst_writer
+            .write_ssts(&version_data.version, state, uncommitted)
+            .await?;
+
+        // The manifest may name only a durable entry as flushed. A log store
+        // that acknowledges appends before their entries are durable can have
+        // handed out `last_entry_id` for an entry that is still in its backlog.
+        // A DDL that cancels the flush must not wait behind that upload.
+        let cancellation = state.cancel_token();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return FlushCancelledSnafu.fail(),
+            result = self.durability_barrier.wait(version_data.last_entry_id) => result?,
+        }
+
+        let edit = RegionEdit {
+            files_to_add: file_metas,
+            files_to_remove: Vec::new(),
+            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+            compaction_time_window: None,
+            // The last entry has been flushed.
+            flushed_entry_id: Some(version_data.last_entry_id),
+            flushed_sequence: Some(version_data.committed_sequence),
+            committed_sequence: None,
+            ..Default::default()
+        };
+        info!("Applying {edit:?} to region {}", self.region_id);
+
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+
+        // Stop accepting cancellation once the flush is about to publish its manifest edit.
+        if !state.mark_commit_started() {
+            return FlushCancelledSnafu.fail();
+        }
+        self.listener.on_flush_commit_begin(self.region_id).await;
+
+        let expected_state = if matches!(self.reason, FlushReason::Downgrading) {
+            RegionLeaderState::Downgrading
+        } else {
+            RegionLeaderState::Writable
+        };
+        let manifest_version = match self
+            .manifest_ctx
+            .update_manifest(expected_state, action_list, false)
+            .await
+        {
+            Ok(manifest_version) => {
+                uncommitted.disarm_cleanup();
+                manifest_version
+            }
+            Err(e) => {
+                if e.may_have_persisted_manifest_update() {
+                    uncommitted.disarm_cleanup();
+                } else {
+                    info!(
+                        "Cleaning uncommitted SSTs because the manifest update was not persisted, region: {}, job: flush, error: {:?}",
+                        self.region_id, e
+                    );
+                    uncommitted.cleanup().await;
+                }
+                return Err(e);
+            }
+        };
+        info!(
+            "Successfully update manifest version to {manifest_version}, region: {}, reason: {}",
+            self.region_id,
+            self.reason.as_str()
+        );
+
+        Ok(edit)
+    }
+
+    /// Notify flush job status.
+    pub(crate) async fn send_worker_request(&self, request: WorkerRequest) {
+        if let Err(e) = self
+            .request_sender
+            .send(WorkerRequestWithTime::new(request))
+            .await
+        {
+            let request = e.0.request;
+            error!(
+                "Failed to notify flush job status for region {}, request: {:?}",
+                self.region_id, request
+            );
+            if let WorkerRequest::Background { notify, .. } = request {
+                let err = RegionClosedSnafu {
+                    region_id: self.region_id,
+                }
+                .build();
+                match notify {
+                    BackgroundNotify::FlushFinished(mut finished) => {
+                        finished.on_failure(err);
+                    }
+                    BackgroundNotify::FlushFailed(failed) => {
+                        let err = Arc::new(err);
+                        for sender in failed.senders {
+                            sender.send(Err(err.clone()).context(FlushRegionSnafu {
+                                region_id: self.region_id,
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Merge two flush tasks.
+    fn merge(&mut self, mut other: RegionFlushTask) {
+        assert_eq!(self.region_id, other.region_id);
+        // Now we only merge senders. They share the same flush reason.
+        self.senders.append(&mut other.senders);
+    }
+}
+
+impl MemtableSstWriter {
+    /// Creates a writer of the `region`'s immutable memtables for a flush with `reason`.
+    pub(crate) fn new_flush(
+        region: &MitoRegion,
+        reason: FlushReason,
+        row_group_size: Option<usize>,
+        engine_config: Arc<MitoConfig>,
+        cache_manager: CacheManagerRef,
+        write_semaphore: Arc<Semaphore>,
+    ) -> Self {
+        Self::new(
+            MemtableWriteKind::Flush(reason),
+            region,
+            row_group_size,
+            engine_config,
+            cache_manager,
+            write_semaphore,
+        )
+    }
+
+    /// Creates a writer of the `region`'s immutable memtables for a tail replay. Only
+    /// [TailReplayLimits::new_sst_writer](crate::tail_replay::TailReplayLimits::new_sst_writer)
+    /// calls it, with the replays' write semaphore.
+    pub(crate) fn new_tail_replay(
+        region: &MitoRegion,
+        engine_config: Arc<MitoConfig>,
+        cache_manager: CacheManagerRef,
+        write_semaphore: Arc<Semaphore>,
+    ) -> Self {
+        Self::new(
+            MemtableWriteKind::TailReplay,
+            region,
+            None,
+            engine_config,
+            cache_manager,
+            write_semaphore,
+        )
+    }
+
+    fn new(
+        kind: MemtableWriteKind,
+        region: &MitoRegion,
+        row_group_size: Option<usize>,
+        engine_config: Arc<MitoConfig>,
+        cache_manager: CacheManagerRef,
+        write_semaphore: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            region_id: region.region_id,
+            kind,
+            access_layer: region.access_layer.clone(),
+            engine_config,
+            // The request-provided size (e.g. manual flush) takes precedence over the
+            // region option.
+            row_group_size: row_group_size.or(region.version().options.max_row_group_row_count),
+            cache_manager,
+            hook: region.manifest_ctx.hook(),
+            index_options: region.version().options.index_options.clone(),
+            write_semaphore,
+            partition_expr: region.metadata().partition_expr.clone(),
+        }
+    }
+
+    /// Returns the cache manager the written SSTs go through.
+    pub(crate) fn cache_manager(&self) -> &CacheManagerRef {
+        &self.cache_manager
+    }
+
+    /// Writes the immutable memtables of `version` to level 0 SSTs, which `uncommitted`
+    /// tracks until a manifest edit references them, and returns their file metas. Its log
+    /// names the flush reason, or the write type when the write is not a flush.
+    pub(crate) async fn write_ssts(
+        &self,
+        version: &VersionRef,
+        state: &CancellableTaskState,
+        uncommitted: &UncommittedSsts,
+    ) -> Result<Vec<FileMeta>> {
+        let timer = self.write_elapsed().start_timer();
 
         let mut write_opts = WriteOptions {
             write_buffer_size: self.engine_config.sst_write_buffer_size,
@@ -476,7 +715,7 @@ impl RegionFlushTask {
             .await?;
 
         if !file_metas.is_empty() {
-            FLUSH_BYTES_TOTAL.inc_by(flushed_bytes);
+            self.bytes_total().inc_by(flushed_bytes);
         }
 
         let mut file_ids = Vec::with_capacity(file_metas.len());
@@ -490,7 +729,10 @@ impl RegionFlushTask {
         info!(
             "Successfully flush memtables, region: {}, reason: {}, files: {:?}, series count: {}, total_rows: {}, total_bytes: {}, cost: {:?}, encoded_part_count: {}, metrics: {:?}",
             self.region_id,
-            self.reason.as_str(),
+            match self.kind {
+                MemtableWriteKind::Flush(reason) => reason.as_str(),
+                MemtableWriteKind::TailReplay => WriteType::TailReplay.into(),
+            },
             file_ids,
             series_count,
             total_rows,
@@ -501,8 +743,7 @@ impl RegionFlushTask {
         );
         flush_metrics.observe();
 
-        let hook = self.manifest_ctx.hook();
-        if let Some(hook) = &hook {
+        if let Some(hook) = &self.hook {
             let files: Vec<SstFileInfo<'_>> = sst_infos
                 .iter()
                 .zip(file_metas.iter())
@@ -515,81 +756,7 @@ impl RegionFlushTask {
                 .await;
         }
 
-        // The manifest may name only a durable entry as flushed. A log store
-        // that acknowledges appends before their entries are durable can have
-        // handed out `last_entry_id` for an entry that is still in its backlog.
-        // A DDL that cancels the flush must not wait behind that upload.
-        let durable = self.durability_barrier.wait(version_data.last_entry_id);
-        tokio::pin!(durable);
-        match CancellableFuture::new(durable.as_mut(), state.cancel_handle()).await {
-            Ok(result) => result?,
-            Err(_) => return FlushCancelledSnafu.fail(),
-        }
-
-        let edit = RegionEdit {
-            files_to_add: file_metas,
-            files_to_remove: Vec::new(),
-            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-            compaction_time_window: None,
-            // The last entry has been flushed.
-            flushed_entry_id: Some(version_data.last_entry_id),
-            flushed_sequence: Some(version_data.committed_sequence),
-            committed_sequence: None,
-        };
-        info!(
-            "Applying {edit:?} to region {}, is_staging: {}",
-            self.region_id, self.is_staging
-        );
-
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-
-        // Stop accepting cancellation once the flush is about to publish its manifest edit.
-        if !state.mark_commit_started() {
-            return FlushCancelledSnafu.fail();
-        }
-        self.listener.on_flush_commit_begin(self.region_id).await;
-
-        let expected_state = if matches!(self.reason, FlushReason::Downgrading) {
-            RegionLeaderState::Downgrading
-        } else {
-            // Check if region is in staging mode
-            let current_state = self.manifest_ctx.current_state();
-            if current_state == RegionRoleState::Leader(RegionLeaderState::Staging) {
-                RegionLeaderState::Staging
-            } else {
-                RegionLeaderState::Writable
-            }
-        };
-        let manifest_version = match self
-            .manifest_ctx
-            .update_manifest(expected_state, action_list, self.is_staging)
-            .await
-        {
-            Ok(manifest_version) => {
-                uncommitted.disarm_cleanup();
-                manifest_version
-            }
-            Err(e) => {
-                if e.may_have_persisted_manifest_update() {
-                    uncommitted.disarm_cleanup();
-                } else {
-                    info!(
-                        "Cleaning uncommitted SSTs because the manifest update was not persisted, region: {}, job: flush, error: {:?}",
-                        self.region_id, e
-                    );
-                    uncommitted.cleanup().await;
-                }
-                return Err(e);
-            }
-        };
-        info!(
-            "Successfully update manifest version to {manifest_version}, region: {}, is_staging: {}, reason: {}",
-            self.region_id,
-            self.is_staging,
-            self.reason.as_str()
-        );
-
-        Ok(edit)
+        Ok(file_metas)
     }
 
     async fn do_flush_memtables(
@@ -604,11 +771,10 @@ impl RegionFlushTask {
         let mut flushed_bytes = 0;
         let mut series_count = 0;
         let mut encoded_part_count = 0;
-        let mut flush_metrics = Metrics::new(WriteType::Flush);
+        let mut flush_metrics = Metrics::new(self.kind.write_type());
         let partition_expr = parse_partition_expr(self.partition_expr.as_deref())?;
-        let hook = self.manifest_ctx.hook();
         let mut all_sst_infos = Vec::new();
-        for mem in memtables {
+        for (mem, _) in memtables {
             if mem.is_empty() {
                 // Skip empty memtables.
                 continue;
@@ -623,10 +789,18 @@ impl RegionFlushTask {
             flush_metrics.compact_memtable += compact_cost;
 
             let mem_stats = mem.stats();
+            // Size batches and row groups by the decoded rows, not the held bytes: an encoded
+            // memtable holds far fewer bytes than the batches it decodes to.
             let batch_size = crate::batch_size::estimate_batch_size([(
                 mem_stats.num_rows() as u64,
-                mem_stats.bytes_allocated() as u64,
+                mem_stats.decoded_bytes() as u64,
             )]);
+            let mut mem_write_opts = write_opts.clone();
+            mem_write_opts.row_group_size = row_group_size_for(
+                mem_stats.num_rows() as u64,
+                mem_stats.decoded_bytes() as u64,
+                write_opts.row_group_size,
+            );
             // Sets `for_flush` flag and propagates the reader batch size.
             let mem_ranges =
                 mem.ranges(None, RangesOptions::for_flush().with_batch_size(batch_size))?;
@@ -646,11 +820,11 @@ impl RegionFlushTask {
                 num_sources,
                 results,
             } = self
-                .flush_flat_mem_ranges(version, &write_opts, mem_ranges, state, uncommitted)
+                .flush_flat_mem_ranges(version, &mem_write_opts, mem_ranges, state, uncommitted)
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
-                let (max_sequence, ssts_written, metrics) = result?;
+                let (max_sequence, ssts_written, metrics, original_row_sequences) = result?;
                 if ssts_written.is_empty() {
                     // No data written.
                     continue;
@@ -673,6 +847,11 @@ impl RegionFlushTask {
                         .file_metadata
                         .as_ref()
                         .and_then(|meta| extract_primary_key_range(meta, &version.metadata));
+                    let dedup_marker_trusted = matches!(self.kind, MemtableWriteKind::Flush(_))
+                        && sst_info
+                            .file_metadata
+                            .as_deref()
+                            .is_some_and(has_deduped_sst_marker);
                     file_metas.push(Self::new_file_meta(
                         self.region_id,
                         max_sequence,
@@ -680,9 +859,11 @@ impl RegionFlushTask {
                         partition_expr.clone(),
                         pk_range,
                         version.options.preserve_row_sequence,
-                    ));
+                        dedup_marker_trusted,
+                        original_row_sequences.then_some(RowSequenceProvenance::Original),
+                    )?);
                 }
-                if hook.is_some() {
+                if self.hook.is_some() {
                     all_sst_infos.extend(ssts_written);
                 }
             }
@@ -731,46 +912,103 @@ impl RegionFlushTask {
             &version.options,
             field_column_start,
         )?;
+        let file_total = self.file_total();
         let mut tasks = Vec::with_capacity(flat_sources.encoded.len() + flat_sources.sources.len());
         let num_encoded = flat_sources.encoded.len();
+        let dedup_mode = (matches!(self.kind, MemtableWriteKind::Flush(_))
+            && !version.options.append_mode)
+            .then(|| version.options.merge_mode());
         for (source, max_sequence) in flat_sources.sources {
-            let write_request = self.new_write_request(version, max_sequence, source);
+            let write_request =
+                self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
+            // Flush sources are this region's own memtable rows, so their `__sequence`
+            // values are the numbers its allocator assigned. The writer keeps them only
+            // when it does not stamp a uniform sequence.
+            let original_row_sequences = write_request.keeps_source_row_sequences();
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
-            let semaphore = self.flush_semaphore.clone();
+            let semaphore = self.write_semaphore.clone();
             let uncommitted = uncommitted.clone();
+            let write_type = self.kind.write_type();
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
-                let mut metrics = Metrics::new(WriteType::Flush);
+                let mut metrics = Metrics::new(write_type);
+                // A cancellation can abort the write after a file exists, so each file is tracked
+                // before it is created.
+                let context = SstWriteContext {
+                    guard: Some(Arc::new(uncommitted.clone())),
+                    ..Default::default()
+                };
                 let ssts = access_layer
-                    .write_sst(write_request, &write_opts, &mut metrics)
+                    .write_sst_with_context(write_request, &write_opts, &mut metrics, context)
                     .await?;
                 uncommitted.track(&ssts);
-                FLUSH_FILE_TOTAL.inc_by(ssts.len() as u64);
-                Ok((max_sequence, ssts, metrics))
+                file_total.inc_by(ssts.len() as u64);
+                Ok((max_sequence, ssts, metrics, original_row_sequences))
             });
             tasks.push(task);
         }
-        for (encoded, max_sequence) in flat_sources.encoded {
+        let build_index = self.engine_config.index.build_mode == IndexBuildMode::Sync;
+        for (mut encoded, max_sequence) in flat_sources.encoded {
             let access_layer = self.access_layer.clone();
             let cache_manager = self.cache_manager.clone();
-            let region_id = version.metadata.region_id;
+            let region_id = self.region_id;
             let write_buffer_size = write_opts.write_buffer_size;
-            let semaphore = self.flush_semaphore.clone();
+            let semaphore = self.write_semaphore.clone();
             let uncommitted = uncommitted.clone();
+            let write_type = self.kind.write_type();
+            let index_build_params = build_index.then(|| EncodedSstIndexBuildParams {
+                metadata: version.metadata.clone(),
+                index_options: self.index_options.clone(),
+                inverted_index_config: self.engine_config.inverted_index.clone(),
+                fulltext_index_config: self.engine_config.fulltext_index.clone(),
+                bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
+            });
+            // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
+            // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
+            let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
+            // Index creation runs after the SST is uploaded, so cancellation can land after the
+            // upload. Own the files before uploading them.
+            match &encoded.data {
+                EncodedData::Parquet(_) => uncommitted
+                    .track_before_upload(encoded.sst_info.file_id, index_build_params.is_some()),
+                EncodedData::Narthex(..) => {
+                    uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+                }
+            }
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
-                let metrics = access_layer
-                    .put_sst(
-                        &encoded.data,
-                        RegionFileId::new(region_id, encoded.sst_info.file_id),
-                        &cache_manager,
-                        write_buffer_size,
-                    )
-                    .await?;
+                let mut metrics = Metrics::new(write_type);
+                match &encoded.data {
+                    EncodedData::Narthex(part) => {
+                        let start = Instant::now();
+                        access_layer
+                            .put_narthex_part(region_id, part, &cache_manager)
+                            .await?;
+                        metrics.write_batch = start.elapsed();
+                    }
+                    EncodedData::Parquet(data) => {
+                        access_layer
+                            .put_sst(
+                                data,
+                                region_id,
+                                &mut encoded.sst_info,
+                                &cache_manager,
+                                write_buffer_size,
+                                index_build_params,
+                                &mut metrics,
+                            )
+                            .await?
+                    }
+                }
                 uncommitted.track(std::slice::from_ref(&encoded.sst_info));
-                FLUSH_FILE_TOTAL.inc();
-                Ok((max_sequence, smallvec![encoded.sst_info], metrics))
+                file_total.inc();
+                Ok((
+                    max_sequence,
+                    smallvec![encoded.sst_info],
+                    metrics,
+                    original_row_sequences,
+                ))
             });
             tasks.push(task);
         }
@@ -781,12 +1019,17 @@ impl RegionFlushTask {
             .collect::<Vec<_>>();
         let join_all = futures::future::join_all(tasks);
         tokio::pin!(join_all);
-        let results = match CancellableFuture::new(join_all.as_mut(), state.cancel_handle()).await {
-            Ok(results) => results
+        let cancellation = state.cancel_token();
+        let results = match tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => None,
+            results = join_all.as_mut() => Some(results),
+        } {
+            Some(results) => results
                 .into_iter()
                 .map(|result| result.context(JoinSnafu))
                 .collect::<Result<Vec<_>>>()?,
-            Err(_) => {
+            None => {
                 for handle in abort_handles {
                     handle.abort();
                 }
@@ -803,6 +1046,7 @@ impl RegionFlushTask {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_file_meta(
         region_id: RegionId,
         max_sequence: u64,
@@ -810,31 +1054,37 @@ impl RegionFlushTask {
         partition_expr: Option<PartitionExpr>,
         primary_key_range: Option<(Bytes, Bytes)>,
         preserve_row_sequence: bool,
-    ) -> FileMeta {
+        dedup_marker_trusted: bool,
+        row_sequence_provenance: Option<RowSequenceProvenance>,
+    ) -> Result<FileMeta> {
         let (primary_key_min, primary_key_max) = match primary_key_range {
             Some((min, max)) => (Some(min), Some(max)),
             None => (None, None),
         };
-        FileMeta {
+        Ok(FileMeta {
             region_id,
             file_id: sst_info.file_id,
             time_range: sst_info.time_range,
             level: 0,
             file_size: sst_info.file_size,
             max_row_group_uncompressed_size: sst_info.max_row_group_uncompressed_size,
+            max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
             available_indexes: sst_info.index_metadata.build_available_indexes(),
-            indexes: sst_info.index_metadata.build_indexes(),
+            indexes: sst_info.index_metadata.build_indexes()?,
             index_file_size: sst_info.index_metadata.file_size,
             index_version: 0,
             num_rows: sst_info.num_rows as u64,
             num_row_groups: sst_info.num_row_groups,
             sequence: NonZeroU64::new(max_sequence),
-            partition_expr,
+            partition_expr: partition_expr.map(Into::into),
             num_series: sst_info.num_series,
             primary_key_min,
             primary_key_max,
             preserve_row_sequence,
-        }
+            dedup_marker_trusted,
+            row_sequence_provenance,
+            format: sst_info.format.clone(),
+        })
     }
 
     fn new_write_request(
@@ -849,6 +1099,7 @@ impl RegionFlushTask {
             .map(|f| f == FormatType::Flat)
             .unwrap_or(self.engine_config.default_flat_format);
         SstWriteRequest {
+            index_build_inputs: None,
             op_type: OperationType::Flush,
             metadata: version.metadata.clone(),
             source,
@@ -857,7 +1108,9 @@ impl RegionFlushTask {
             // contain Puts and retained delete barriers for the same row.
             max_sequence: (version.options.merge_mode() != MergeMode::LastNonNull)
                 .then_some(max_sequence),
-            sst_write_format: if flat_format {
+            sst_write_format: if version.options.sst_format == Some(FormatType::Narthex) {
+                FormatType::Narthex
+            } else if flat_format {
                 FormatType::Flat
             } else {
                 FormatType::PrimaryKey
@@ -871,45 +1124,39 @@ impl RegionFlushTask {
         }
     }
 
-    /// Notify flush job status.
-    pub(crate) async fn send_worker_request(&self, request: WorkerRequest) {
-        if let Err(e) = self
-            .request_sender
-            .send(WorkerRequestWithTime::new(request))
-            .await
-        {
-            let request = e.0.request;
-            error!(
-                "Failed to notify flush job status for region {}, request: {:?}",
-                self.region_id, request
-            );
-            if let WorkerRequest::Background {
-                notify: BackgroundNotify::FlushFinished(mut finished),
-                ..
-            } = request
-            {
-                finished.on_failure(
-                    RegionClosedSnafu {
-                        region_id: self.region_id,
-                    }
-                    .build(),
-                );
+    /// Returns the histogram that times [Self::write_ssts] for this writer's kind.
+    fn write_elapsed(&self) -> Histogram {
+        match self.kind {
+            MemtableWriteKind::TailReplay => {
+                TAIL_REPLAY_ELAPSED.with_label_values(&["write_chunk"])
             }
+            MemtableWriteKind::Flush(_) => FLUSH_ELAPSED.with_label_values(&["flush_memtables"]),
         }
     }
 
-    /// Merge two flush tasks.
-    fn merge(&mut self, mut other: RegionFlushTask) {
-        assert_eq!(self.region_id, other.region_id);
-        // Now we only merge senders. They share the same flush reason.
-        self.senders.append(&mut other.senders);
+    /// Returns the counter of SST bytes this writer writes.
+    fn bytes_total(&self) -> &'static IntCounter {
+        match self.kind {
+            MemtableWriteKind::TailReplay => &TAIL_REPLAY_BYTES_TOTAL,
+            MemtableWriteKind::Flush(_) => &FLUSH_BYTES_TOTAL,
+        }
+    }
+
+    /// Returns the counter of SST files this writer writes.
+    fn file_total(&self) -> &'static IntCounter {
+        match self.kind {
+            MemtableWriteKind::TailReplay => &TAIL_REPLAY_FILE_TOTAL,
+            MemtableWriteKind::Flush(_) => &FLUSH_FILE_TOTAL,
+        }
     }
 }
 
 struct FlushFlatMemResult {
     num_encoded: usize,
     num_sources: usize,
-    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics)>>,
+    /// Maximum input sequence, outputs, metrics, and whether the outputs keep the
+    /// source rows' own sequence numbers.
+    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics, bool)>>,
 }
 
 struct DoFlushMemtablesResult {
@@ -945,20 +1192,31 @@ fn memtable_flat_sources(
         sources: SmallVec::new(),
         encoded: SmallVec::new(),
     };
+    let components: Vec<_> = components
+        .into_iter()
+        .map(|component| {
+            let direct = match component.as_slice() {
+                [range] => range.encoded().filter(|encoded| match &encoded.data {
+                    EncodedData::Parquet(_) => options.sst_format != Some(FormatType::Narthex),
+                    // Schema-changing ALTER flushes before replacing the memtables. Tail
+                    // replay builds and flushes each chunk with one metadata snapshot.
+                    EncodedData::Narthex(_) => options.sst_format == Some(FormatType::Narthex),
+                }),
+                _ => None,
+            };
+            (component, direct)
+        })
+        .collect();
     let mut rows_remaining = components
         .iter()
-        .filter(|component| component.len() != 1 || component[0].encoded().is_none())
-        .flatten()
+        .filter(|(_, direct)| direct.is_none())
+        .flat_map(|(component, _)| component.iter())
         .map(MemtableRange::num_rows)
         .sum::<usize>();
     let mut pending = Vec::new();
     let mut pending_rows = 0;
-    for component in components {
-        // A standalone encoded component is an ordering barrier. Do not merge
-        // raw ranges on either side while uploading the intervening rows as-is.
-        if component.len() == 1
-            && let Some(encoded) = component[0].encoded()
-        {
+    for (component, direct) in components {
+        if let Some(encoded) = direct {
             if !pending.is_empty() {
                 flat_sources.sources.push(build_flush_source(
                     &schema,
@@ -1032,9 +1290,10 @@ fn build_flush_source(
         );
         return Ok((FlatSource::new_iter(schema, iter), max_sequence));
     }
+    // Encoded ranges are decoded before merging, so their decoded size sizes the batches.
     let batch_size = crate::batch_size::estimate_batch_size(ranges.iter().map(|range| {
         let stats = range.stats();
-        (stats.num_rows() as u64, stats.bytes_allocated() as u64)
+        (stats.num_rows() as u64, stats.decoded_bytes() as u64)
     }));
     let schemas = ranges
         .iter()
@@ -1285,13 +1544,13 @@ impl FlushScheduler {
             return Ok(());
         }
 
-        let closing = task.reason == FlushReason::Closing;
+        let reason = task.reason;
         let state = self.schedule_flush_task(version_control, task)?;
 
         // Add this region to status map.
         let _ = self.region_status.insert(
             region_id,
-            FlushStatus::new(region_id, version_control.clone(), state, closing),
+            FlushStatus::new(region_id, version_control.clone(), state, reason),
         );
 
         Ok(())
@@ -1483,6 +1742,23 @@ impl FlushScheduler {
         status.pending_bulk_writes.push(request);
     }
 
+    /// Whether staging is waiting for its memtables to flush.
+    pub(crate) fn has_pending_enter_staging(&self, region_id: RegionId) -> bool {
+        self.region_status.get(&region_id).is_some_and(|status| {
+            status
+                .pending_ddls
+                .iter()
+                .any(|ddl| matches!(ddl.request, DdlRequest::EnterStaging(_)))
+        })
+    }
+
+    /// Returns true if the region has a close-time flush.
+    pub(crate) fn has_close_time_flush(&self, region_id: RegionId) -> bool {
+        self.region_status
+            .get(&region_id)
+            .is_some_and(|status| status.closing)
+    }
+
     /// Returns true if the region has pending DDLs or a close-time flush.
     pub(crate) fn has_pending_ddls(&self, region_id: RegionId) -> bool {
         self.region_status
@@ -1528,14 +1804,14 @@ impl FlushStatus {
         region_id: RegionId,
         version_control: VersionControlRef,
         state: CancellableTaskState,
-        closing: bool,
+        reason: FlushReason,
     ) -> FlushStatus {
         FlushStatus {
             region_id,
             version_control,
             state,
             pending_task: None,
-            closing,
+            closing: reason == FlushReason::Closing,
             pending_ddls: Vec::new(),
             pending_writes: Vec::new(),
             pending_bulk_writes: Vec::new(),
@@ -1634,15 +1910,22 @@ impl FlushStatus {
 #[cfg(test)]
 mod tests {
     use api::v1::{OpType, Rows};
-    use common_error::ext::ErrorExt;
+    use common_base::readable_size::ReadableSize;
+    use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
     use datatypes::arrow::datatypes::Schema;
     use datatypes::arrow::record_batch::RecordBatch;
     use mito_codec::row_converter::build_primary_key_codec;
+    use object_store::ObjectStore;
+    use object_store::layers::mock::{
+        Buffer, Metadata, MockLayer, MockLayerBuilder, Result as MockResult, Write, Writer,
+    };
+    use object_store::services::Memory;
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::cache::CacheManager;
+    use crate::cache::write_cache::{WriteCache, WriteCacheUploadStoreWrapper};
     use crate::error::InvalidSchedulerStateSnafu;
     use crate::memtable::bulk::part::BulkPartConverter;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
@@ -1681,17 +1964,35 @@ mod tests {
             reason,
             senders: Vec::new(),
             request_sender,
-            access_layer: env.access_layer.clone(),
             listener: WorkerListener::default(),
+            manifest_ctx,
+            sst_writer: new_test_sst_writer(
+                env,
+                region_id,
+                reason,
+                Arc::new(CacheManager::default()),
+            ),
+            durability_barrier: DurabilityBarrier::noop(),
+        }
+    }
+
+    fn new_test_sst_writer(
+        env: &SchedulerEnv,
+        region_id: RegionId,
+        reason: FlushReason,
+        cache_manager: CacheManagerRef,
+    ) -> MemtableSstWriter {
+        MemtableSstWriter {
+            region_id,
+            kind: MemtableWriteKind::Flush(reason),
+            access_layer: env.access_layer.clone(),
             engine_config: Arc::new(MitoConfig::default()),
             row_group_size: None,
-            cache_manager: Arc::new(CacheManager::default()),
-            manifest_ctx,
+            cache_manager,
+            hook: None,
             index_options: IndexOptions::default(),
-            flush_semaphore: Arc::new(Semaphore::new(2)),
-            is_staging: false,
+            write_semaphore: Arc::new(Semaphore::new(2)),
             partition_expr: None,
-            durability_barrier: DurabilityBarrier::noop(),
         }
     }
 
@@ -1747,6 +2048,25 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    #[test]
+    fn test_release_mem_wakes_workers_only_when_writes_may_stall() {
+        let (sender, mut receiver) = watch::channel(());
+        let manager = WriteBufferManagerImpl::new(100).with_notifier(sender);
+        manager.reserve_mem(60);
+        manager.release_mem(10);
+        assert!(!receiver.has_changed().unwrap());
+
+        manager.reserve_mem(50);
+        assert!(manager.should_stall());
+        manager.release_mem(10);
+        assert!(receiver.has_changed().unwrap());
+        receiver.mark_unchanged();
+
+        // Freeing a dropped memtable always wakes the workers.
+        manager.free_mem(10);
+        assert!(receiver.has_changed().unwrap());
     }
 
     #[test]
@@ -1825,25 +2145,16 @@ mod tests {
 
         let version_control = Arc::new(builder.build());
         let (output_tx, output_rx) = oneshot::channel();
-        let mut task = RegionFlushTask {
-            region_id: builder.region_id(),
-            reason: FlushReason::Manual,
-            senders: Vec::new(),
-            request_sender: tx,
-            access_layer: env.access_layer.clone(),
-            listener: WorkerListener::default(),
-            engine_config: Arc::new(MitoConfig::default()),
-            row_group_size: None,
-            cache_manager: Arc::new(CacheManager::default()),
-            manifest_ctx: env
-                .mock_manifest_context(version_control.current().version.metadata.clone())
-                .await,
-            index_options: IndexOptions::default(),
-            flush_semaphore: Arc::new(Semaphore::new(2)),
-            is_staging: false,
-            partition_expr: None,
-            durability_barrier: DurabilityBarrier::noop(),
-        };
+        let manifest_ctx = env
+            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .await;
+        let mut task = new_test_flush_task(
+            &env,
+            builder.region_id(),
+            FlushReason::Manual,
+            tx,
+            manifest_ctx,
+        );
         task.push_sender(OptionOutputTx::from(output_tx));
         scheduler
             .schedule_flush(builder.region_id(), &version_control, task)
@@ -1924,9 +2235,9 @@ mod tests {
                     flushed_entry_id: None,
                     flushed_sequence: None,
                     committed_sequence: None,
+                    ..Default::default()
                 },
                 memtables_to_remove: smallvec![],
-                is_staging: false,
             }),
         };
 
@@ -1934,6 +2245,82 @@ mod tests {
 
         let output = output_rx.await.expect("waiter must receive explicit error");
         assert!(output.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_flush_failure_defers_waiter_notification_to_worker() {
+        let env = SchedulerEnv::new().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let builder = VersionControlBuilder::new();
+        let region_id = builder.region_id();
+        let version_control = builder.build();
+        let version_data = version_control.current();
+        let manifest_ctx = env
+            .mock_manifest_context(version_data.version.metadata.clone())
+            .await;
+        let mut task = new_test_flush_task(&env, region_id, FlushReason::Closing, tx, manifest_ctx);
+        let (output_tx, mut output_rx) = oneshot::channel();
+        task.push_sender(OptionOutputTx::from(output_tx));
+        let state = CancellableTaskState::new();
+        state.request_cancel();
+
+        // Cancellation exercises the job's failure path without depending on I/O or scheduling.
+        task.do_flush(version_data, state).await;
+        let request = rx.try_recv().unwrap().request;
+        assert!(matches!(
+            output_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let WorkerRequest::Background {
+            region_id: failed_region_id,
+            notify: BackgroundNotify::FlushFailed(failed),
+        } = request
+        else {
+            panic!("expected a flush failure notification");
+        };
+        assert_eq!(failed_region_id, region_id);
+        assert_eq!(failed.senders.len(), 1);
+        assert!(failed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_send_worker_request_failure_notifies_flush_failed_waiter() {
+        let env = SchedulerEnv::new().await;
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let builder = VersionControlBuilder::new();
+        let version_control = Arc::new(builder.build());
+        let manifest_ctx = env
+            .mock_manifest_context(version_control.current().version.metadata.clone())
+            .await;
+        let task = new_test_flush_task(
+            &env,
+            builder.region_id(),
+            FlushReason::Manual,
+            tx,
+            manifest_ctx,
+        );
+        let (output_tx, output_rx) = oneshot::channel();
+        let request = WorkerRequest::Background {
+            region_id: builder.region_id(),
+            notify: BackgroundNotify::FlushFailed(FlushFailed {
+                err: Arc::new(
+                    RegionBusySnafu {
+                        region_id: builder.region_id(),
+                    }
+                    .build(),
+                ),
+                senders: vec![OutputTx::new(output_tx)],
+            }),
+        };
+
+        task.send_worker_request(request).await;
+
+        let err = output_rx
+            .await
+            .expect("waiter must receive explicit error")
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Cancelled);
     }
 
     #[tokio::test]
@@ -2075,29 +2462,152 @@ mod tests {
         assert!(entries.iter().all(|entry| entry.path() != path));
     }
 
+    /// Completes an upload, cancels `state`, then stalls, so the writing task is aborted after
+    /// its object exists.
+    struct StallAfterUploadWriter {
+        inner: Writer,
+        state: CancellableTaskState,
+    }
+
+    impl Write for StallAfterUploadWriter {
+        async fn write(&mut self, bs: Buffer) -> MockResult<()> {
+            self.inner.write(bs).await
+        }
+
+        async fn close(&mut self) -> MockResult<Metadata> {
+            self.inner.close().await?;
+            self.state.request_cancel();
+            std::future::pending().await
+        }
+
+        async fn abort(&mut self) -> MockResult<()> {
+            self.inner.abort().await
+        }
+    }
+
+    struct StallAfterUploadStoreWrapper(MockLayer);
+
+    impl WriteCacheUploadStoreWrapper for StallAfterUploadStoreWrapper {
+        fn wrap(&self, store: ObjectStore, _op_type: OperationType) -> ObjectStore {
+            store.layer(self.0.clone())
+        }
+    }
+
+    async fn count_parquet_files(store: &ObjectStore) -> usize {
+        let entries = store.list_with("/").recursive(true).await.unwrap();
+        entries
+            .iter()
+            .filter(|entry| entry.path().ends_with(".parquet"))
+            .count()
+    }
+
     #[tokio::test]
-    async fn test_region_closed_notifies_pending_bulk_writes() {
+    async fn test_cancelled_write_deletes_uploaded_sst() {
+        let env = SchedulerEnv::new().await;
+        let state = CancellableTaskState::new();
+        let writer_state = state.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| {
+                Box::new(StallAfterUploadWriter {
+                    inner,
+                    state: writer_state.clone(),
+                })
+            }))
+            .build()
+            .unwrap();
+        let local_store = ObjectStore::new(Memory::default()).unwrap();
+        let write_cache = WriteCache::new(
+            local_store.clone(),
+            ReadableSize::mb(10),
+            None,
+            None,
+            false,
+            env.access_layer.puffin_manager_factory().clone(),
+            env.access_layer.intermediate_manager().clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_upload_store_wrapper(Some(Arc::new(StallAfterUploadStoreWrapper(layer))));
+        let cache_manager = Arc::new(
+            CacheManager::builder()
+                .write_cache(Some(Arc::new(write_cache)))
+                .build(),
+        );
+
+        let mut builder = VersionControlBuilder::new();
+        builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
+        let version_control = builder.build();
+        write_rows_to_version(&version_control.current().version, "host0", 0, 10);
+        version_control.freeze_mutable().unwrap();
+        let version = version_control.current().version;
+        let writer = new_test_sst_writer(
+            &env,
+            builder.region_id(),
+            FlushReason::Manual,
+            cache_manager.clone(),
+        );
+        let uncommitted = UncommittedSsts::new(
+            builder.region_id(),
+            env.access_layer.clone(),
+            Some(cache_manager),
+        );
+
+        // The write returns once its task, cancelled after the parquet upload, is aborted.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            writer.write_ssts(&version, &state, &uncommitted),
+        )
+        .await
+        .expect("cancelled write must return");
+        assert!(
+            matches!(result, Err(Error::FlushCancelled { .. })),
+            "{result:?}"
+        );
+        let remote_store = env.access_layer.object_store();
+        assert_eq!(1, count_parquet_files(remote_store).await);
+        assert_eq!(1, count_parquet_files(&local_store).await);
+        assert_eq!(1, uncommitted.num_tracked_files());
+
+        uncommitted.cleanup_for_test().await.unwrap();
+        assert_eq!(0, count_parquet_files(remote_store).await);
+        assert_eq!(0, count_parquet_files(&local_store).await);
+    }
+
+    #[tokio::test]
+    async fn test_region_closed_notifies_pending_requests() {
         let region_id = RegionId::new(1, 1);
         let version_control = Arc::new(VersionControlBuilder::new().build());
-        let (bulk_req, output_rx) = new_test_bulk_request(region_id);
+        let (write_req, write_rx) = new_test_write_request(region_id);
+        let (bulk_req, bulk_rx) = new_test_bulk_request(region_id);
+        let (ddl_tx, ddl_rx) = oneshot::channel();
         let status = FlushStatus {
             region_id,
             version_control,
             state: CancellableTaskState::new(),
             pending_task: None,
             closing: false,
-            pending_ddls: Vec::new(),
-            pending_writes: Vec::new(),
+            pending_ddls: vec![SenderDdlRequest {
+                region_id,
+                sender: OptionOutputTx::from(ddl_tx),
+                request: DdlRequest::Truncate(
+                    store_api::region_request::RegionTruncateRequest::All,
+                ),
+            }],
+            pending_writes: vec![write_req],
             pending_bulk_writes: vec![bulk_req],
         };
 
         status.on_region_closed(Arc::new(RegionClosedSnafu { region_id }.build()));
 
-        let err = output_rx
-            .await
-            .expect("pending bulk write must receive explicit error")
-            .unwrap_err();
+        for rx in [write_rx, bulk_rx] {
+            let err = rx.await.unwrap().unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::Cancelled);
+            assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+        }
+        let err = ddl_rx.await.unwrap().unwrap_err();
         assert_eq!(err.status_code(), StatusCode::Cancelled);
+        assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
 
     #[tokio::test]
@@ -2118,22 +2628,14 @@ mod tests {
             .await;
         // Creates 3 tasks.
         let mut tasks: Vec<_> = (0..3)
-            .map(|_| RegionFlushTask {
-                region_id: builder.region_id(),
-                reason: FlushReason::Manual,
-                senders: Vec::new(),
-                request_sender: tx.clone(),
-                access_layer: env.access_layer.clone(),
-                listener: WorkerListener::default(),
-                engine_config: Arc::new(MitoConfig::default()),
-                row_group_size: None,
-                cache_manager: Arc::new(CacheManager::default()),
-                manifest_ctx: manifest_ctx.clone(),
-                index_options: IndexOptions::default(),
-                flush_semaphore: Arc::new(Semaphore::new(2)),
-                is_staging: false,
-                partition_expr: None,
-                durability_barrier: DurabilityBarrier::noop(),
+            .map(|_| {
+                new_test_flush_task(
+                    &env,
+                    builder.region_id(),
+                    FlushReason::Manual,
+                    tx.clone(),
+                    manifest_ctx.clone(),
+                )
             })
             .collect();
         // Schedule first task.
@@ -2146,7 +2648,7 @@ mod tests {
         assert_eq!(1, job_scheduler.num_jobs());
         // Check the new version.
         let version_data = version_control.current();
-        assert_eq!(0, version_data.version.memtables.immutables()[0].id());
+        assert_eq!(0, version_data.version.memtables.immutables()[0].0.id());
         // Schedule remaining tasks.
         let output_rxs: Vec<_> = tasks
             .into_iter()
@@ -2169,6 +2671,7 @@ mod tests {
                 flushed_entry_id: None,
                 flushed_sequence: None,
                 committed_sequence: None,
+                ..Default::default()
             }),
             &[0],
             builder.file_purger(),
@@ -2292,6 +2795,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_tail_replay_does_not_trust_a_preencoded_bulk_marker() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        use crate::test_util::{
+            CreateRequestBuilder, TestEnv, build_rows_for_key, put_rows, rows_schema,
+        };
+
+        let mut env = TestEnv::new().await;
+        let config = Arc::new(MitoConfig::default());
+        let engine = env.create_engine(config.as_ref().clone()).await;
+        let region_id = RegionId::new(1, 1);
+        let create = CreateRequestBuilder::new()
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1")
+            .insert_option("memtable.bulk.encode_bytes_threshold", "1")
+            .build();
+        let schema = rows_schema(&create);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        for (start, end) in [(0, 3), (3, 6)] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: build_rows_for_key("a", start, end, 0),
+                },
+            )
+            .await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        for memtable in region.version().memtables.list_memtables() {
+            memtable.compact(false).unwrap();
+        }
+        region.version_control.freeze_mutable().unwrap();
+
+        let cache = Arc::new(CacheManager::default());
+        let writer = MemtableSstWriter::new_tail_replay(
+            &region,
+            config,
+            cache.clone(),
+            Arc::new(Semaphore::new(1)),
+        );
+        let uncommitted = UncommittedSsts::new(region_id, region.access_layer.clone(), Some(cache));
+        let written = writer
+            .do_flush_memtables(
+                &region.version(),
+                WriteOptions::default(),
+                &CancellableTaskState::new(),
+                &uncommitted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.encoded_part_count, 1);
+        let [file] = written.file_metas.as_slice() else {
+            panic!("expected one SST");
+        };
+        assert_eq!(file.num_rows, 6);
+        assert!(!file.dedup_marker_trusted);
+        let bytes = region
+            .access_layer
+            .object_store()
+            .read(&file.file_path(region.table_dir(), region.path_type()))
+            .await
+            .unwrap()
+            .to_bytes();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert!(has_deduped_sst_marker(reader.metadata()));
+        uncommitted.cleanup().await;
+        engine.stop().await.unwrap();
+    }
+
     #[test]
     fn test_memtable_flat_sources_uses_non_encoded_schema() -> Result<()> {
         struct TestIterBuilder {
@@ -2328,8 +2909,9 @@ mod tests {
 
             fn encoded_range(&self) -> Option<EncodedRange> {
                 self.batch.is_none().then(|| EncodedRange {
-                    data: Bytes::new(),
+                    data: EncodedData::Parquet(Bytes::new()),
                     sst_info: SstInfo::default(),
+                    _charges: Vec::new(),
                 })
             }
         }
@@ -2406,6 +2988,95 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_overlapping_ranges_merge_in_batches_sized_by_decoded_bytes() -> Result<()> {
+        struct BatchIterBuilder(RecordBatch);
+
+        impl IterBuilder for BatchIterBuilder {
+            fn build(
+                &self,
+                _metrics: Option<crate::memtable::MemScanMetrics>,
+            ) -> Result<crate::memtable::BoxedBatchIterator> {
+                unimplemented!()
+            }
+
+            fn is_record_batch(&self) -> bool {
+                true
+            }
+
+            fn build_record_batch(
+                &self,
+                _time_range: Option<(common_time::Timestamp, common_time::Timestamp)>,
+                _metrics: Option<crate::memtable::MemScanMetrics>,
+            ) -> Result<BoxedRecordBatchIterator> {
+                Ok(Box::new(std::iter::once(Ok(self.0.clone()))))
+            }
+
+            fn record_batch_schema_hint(&self) -> Option<SchemaRef> {
+                Some(self.0.schema())
+            }
+        }
+
+        const ROWS: usize = 100;
+        let metadata = metadata_for_test();
+        let schema = to_flat_sst_arrow_schema(
+            &metadata,
+            &FlatSchemaOptions::from_encoding(metadata.primary_key_encoding),
+        );
+        let mut ranges = std::collections::BTreeMap::new();
+        for id in 0..2 {
+            let pk_codec = build_primary_key_codec(&metadata);
+            let mut converter =
+                BulkPartConverter::new(&metadata, schema.clone(), ROWS, pk_codec, true);
+            // Interleaved timestamps, so the merge builds every output batch.
+            converter.append_key_values(&build_key_values_with_ts_seq_values(
+                &metadata,
+                "key".to_string(),
+                1,
+                (0..ROWS as i64).map(|i| i * 2 + id as i64),
+                std::iter::repeat_n(Some(1.0), ROWS),
+                1,
+            ))?;
+            let batch = converter.convert()?.batch;
+            // Encoded ranges hold far fewer bytes than their rows decode to; rows of 2 MiB
+            // make batches of 32 rows.
+            let stats = MemtableStats {
+                estimated_bytes: 1024,
+                decoded_bytes: Some(ROWS * 2 * 1024 * 1024),
+                num_rows: ROWS,
+                min_sequence: 1,
+                max_sequence: 2,
+                ..Default::default()
+            };
+            let context = MemtableRangeContext::new(
+                id as u32,
+                Box::new(BatchIterBuilder(batch)),
+                Default::default(),
+            );
+            ranges.insert(id, MemtableRange::new(Arc::new(context), stats));
+        }
+
+        let mut sources = memtable_flat_sources(
+            schema,
+            MemtableRanges { ranges },
+            &metadata,
+            &RegionOptions {
+                append_mode: true,
+                ..Default::default()
+            },
+            metadata.primary_key.len(),
+        )?;
+        assert_eq!(1, sources.sources.len());
+        let (source, _) = sources.sources.pop().unwrap();
+        let batch_rows: Vec<_> = source
+            .take_iter()
+            .map(|batch| batch.map(|batch| batch.num_rows()))
+            .collect::<Result<_>>()?;
+        assert_eq!(2 * ROWS, batch_rows.iter().sum::<usize>());
+        assert!(batch_rows.iter().all(|rows| *rows <= 32), "{batch_rows:?}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_schedule_pending_request_on_flush_success() {
         common_telemetry::init_default_ut_logging();
@@ -2425,22 +3096,14 @@ mod tests {
             .await;
         // Creates 2 tasks.
         let mut tasks: Vec<_> = (0..2)
-            .map(|_| RegionFlushTask {
-                region_id: builder.region_id(),
-                reason: FlushReason::Manual,
-                senders: Vec::new(),
-                request_sender: tx.clone(),
-                access_layer: env.access_layer.clone(),
-                listener: WorkerListener::default(),
-                engine_config: Arc::new(MitoConfig::default()),
-                row_group_size: None,
-                cache_manager: Arc::new(CacheManager::default()),
-                manifest_ctx: manifest_ctx.clone(),
-                index_options: IndexOptions::default(),
-                flush_semaphore: Arc::new(Semaphore::new(2)),
-                is_staging: false,
-                partition_expr: None,
-                durability_barrier: DurabilityBarrier::noop(),
+            .map(|_| {
+                new_test_flush_task(
+                    &env,
+                    builder.region_id(),
+                    FlushReason::Manual,
+                    tx.clone(),
+                    manifest_ctx.clone(),
+                )
             })
             .collect();
         // Schedule first task.
@@ -2467,7 +3130,7 @@ mod tests {
 
         // Check the new version.
         let version_data = version_control.current();
-        assert_eq!(0, version_data.version.memtables.immutables()[0].id());
+        assert_eq!(0, version_data.version.memtables.immutables()[0].0.id());
         // Assumes the flush job is finished.
         version_control.apply_edit(
             Some(RegionEdit {
@@ -2478,6 +3141,7 @@ mod tests {
                 flushed_entry_id: None,
                 flushed_sequence: None,
                 committed_sequence: None,
+                ..Default::default()
             }),
             &[0],
             builder.file_purger(),
@@ -2552,6 +3216,7 @@ mod tests {
                 flushed_entry_id: None,
                 flushed_sequence: None,
                 committed_sequence: None,
+                ..Default::default()
             }),
             &[0],
             builder.file_purger(),

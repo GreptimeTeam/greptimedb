@@ -19,8 +19,12 @@ on:
     # NIGHTLY_RELEASE_MAX_AGE_DAYS days, see the 'Check nightly release necessity' step.
     - cron: '0 0 * * 1-5'
   workflow_dispatch: # Allows you to run this workflow manually.
-    # Notes: The GitHub Actions ONLY support 10 inputs; this final input is the tenth.
     inputs:
+      ec2_volume_size:
+        description: Root volume size in GiB for each EC2 build runner
+        type: number
+        required: false
+        default: 500
       linux_amd64_runner:
         type: choice
         description: The runner uses to build linux-amd64 artifacts
@@ -57,9 +61,19 @@ on:
         description: Do not run integration tests during the build
         type: boolean
         default: true
-      build_linux_artifacts:
+      build_linux_amd64_artifacts:
         type: boolean
-        description: Build linux artifacts (amd64, arm64, and riscv64)
+        description: Build linux-amd64 artifacts (publishing always builds all Linux architectures)
+        required: false
+        default: false
+      build_linux_arm64_artifacts:
+        type: boolean
+        description: Build linux-arm64 artifacts (publishing always builds all Linux architectures)
+        required: false
+        default: false
+      build_linux_riscv64_artifacts:
+        type: boolean
+        description: Build linux-riscv64 artifacts (publishing always builds all Linux architectures)
         required: false
         default: false
       build_macos_artifacts:
@@ -109,12 +123,19 @@ env:
   # nightly release may run again; see the 'Check nightly release necessity' step.
   NIGHTLY_RELEASE_MAX_AGE_DAYS: 5
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   allocate-runners:
     name: Allocate runners
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' }}
     runs-on: ubuntu-latest
     outputs:
+      build-linux-amd64: ${{ steps.linux-architectures.outputs.amd64 }}
+      build-linux-arm64: ${{ steps.linux-architectures.outputs.arm64 }}
+      build-linux-riscv64: ${{ steps.linux-architectures.outputs.riscv64 }}
       linux-amd64-runner: ${{ steps.start-linux-amd64-runner.outputs.label }}
       linux-arm64-runner: ${{ steps.start-linux-arm64-runner.outputs.label }}
       macos-runner: ${{ inputs.macos_runner || vars.DEFAULT_MACOS_RUNNER }}
@@ -142,6 +163,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Publishing and automatic releases retain the full Linux build.
+      - name: Resolve Linux architectures
+        id: linux-architectures
+        env:
+          BUILD_LINUX_AMD64_ARTIFACTS: ${{ inputs.build_linux_amd64_artifacts }}
+          BUILD_LINUX_ARM64_ARTIFACTS: ${{ inputs.build_linux_arm64_artifacts }}
+          BUILD_LINUX_RISCV64_ARTIFACTS: ${{ inputs.build_linux_riscv64_artifacts }}
+          PUBLISH_GITHUB_RELEASE: ${{ inputs.publish_github_release }}
+          RELEASE_IMAGES: ${{ inputs.release_images }}
+        run: bash .github/scripts/release-linux-architectures.sh >> "$GITHUB_OUTPUT"
 
       - name: Check Rust toolchain version
         shell: bash
@@ -182,7 +214,7 @@ jobs:
           ./.github/scripts/check-version.sh "${{ steps.create-version.outputs.version }}"
 
       - name: Allocate linux-amd64 runner
-        if: ${{ (inputs.build_linux_artifacts || inputs.publish_github_release || inputs.release_images || github.event_name == 'push' || github.event_name == 'schedule') && steps.check-nightly.outputs.nightly-required == 'true' }}
+        if: ${{ (steps.linux-architectures.outputs.amd64 == 'true' || steps.linux-architectures.outputs.riscv64 == 'true') && steps.check-nightly.outputs.nightly-required == 'true' }}
         uses: ./.github/actions/start-runner
         id: start-linux-amd64-runner
         with:
@@ -192,11 +224,12 @@ jobs:
           aws-region: ${{ vars.EC2_RUNNER_REGION }}
           github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
           image-id: ${{ vars.EC2_RUNNER_LINUX_AMD64_IMAGE_ID }}
+          ec2-volume-size: ${{ inputs.ec2_volume_size || 500 }}
           security-group-id: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
           subnet-id: ${{ vars.EC2_RUNNER_SUBNET_ID }}
 
       - name: Allocate linux-arm64 runner
-        if: ${{ (inputs.build_linux_artifacts || inputs.publish_github_release || inputs.release_images || github.event_name == 'push' || github.event_name == 'schedule') && steps.check-nightly.outputs.nightly-required == 'true' }}
+        if: ${{ steps.linux-architectures.outputs.arm64 == 'true' && steps.check-nightly.outputs.nightly-required == 'true' }}
         uses: ./.github/actions/start-runner
         id: start-linux-arm64-runner
         with:
@@ -206,12 +239,13 @@ jobs:
           aws-region: ${{ vars.EC2_RUNNER_REGION }}
           github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
           image-id: ${{ vars.EC2_RUNNER_LINUX_ARM64_IMAGE_ID }}
+          ec2-volume-size: ${{ inputs.ec2_volume_size || 500 }}
           security-group-id: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
           subnet-id: ${{ vars.EC2_RUNNER_SUBNET_ID }}
 
   build-linux-amd64-artifacts:
     name: Build linux-amd64 artifacts
-    if: ${{ (inputs.build_linux_artifacts || inputs.publish_github_release || inputs.release_images || github.event_name == 'push' || github.event_name == 'schedule') && (github.event_name != 'schedule' || needs.allocate-runners.outputs.nightly-required == 'true') }}
+    if: ${{ needs.allocate-runners.outputs.build-linux-amd64 == 'true' && (github.event_name != 'schedule' || needs.allocate-runners.outputs.nightly-required == 'true') }}
     needs: [
       allocate-runners,
     ]
@@ -232,12 +266,12 @@ jobs:
           image-namespace: ${{ vars.ECR_IMAGE_NAMESPACE }}
           aws-ci-test-bucket: ${{ vars.AWS_CI_TEST_BUCKET }}
           aws-region: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
-          aws-access-key-id: ${{ secrets.AWS_CI_TEST_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_CI_TEST_SECRET_ACCESS_KEY }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   build-linux-arm64-artifacts:
     name: Build linux-arm64 artifacts
-    if: ${{ (inputs.build_linux_artifacts || inputs.publish_github_release || inputs.release_images || github.event_name == 'push' || github.event_name == 'schedule') && (github.event_name != 'schedule' || needs.allocate-runners.outputs.nightly-required == 'true') }}
+    if: ${{ needs.allocate-runners.outputs.build-linux-arm64 == 'true' && (github.event_name != 'schedule' || needs.allocate-runners.outputs.nightly-required == 'true') }}
     needs: [
       allocate-runners,
     ]
@@ -259,12 +293,12 @@ jobs:
           large-page-size: true
           aws-ci-test-bucket: ${{ vars.AWS_CI_TEST_BUCKET }}
           aws-region: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
-          aws-access-key-id: ${{ secrets.AWS_CI_TEST_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_CI_TEST_SECRET_ACCESS_KEY }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   build-linux-riscv64-artifacts:
     name: Build linux-riscv64 artifacts
-    if: ${{ (inputs.build_linux_artifacts || inputs.publish_github_release || inputs.release_images || github.event_name == 'push' || github.event_name == 'schedule') && (github.event_name != 'schedule' || needs.allocate-runners.outputs.nightly-required == 'true') }}
+    if: ${{ needs.allocate-runners.outputs.build-linux-riscv64 == 'true' && (github.event_name != 'schedule' || needs.allocate-runners.outputs.nightly-required == 'true') }}
     needs: [
       allocate-runners,
     ]
@@ -274,6 +308,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Set up Linux runner
+        uses: ./.github/actions/setup-linux-runner
+        with:
+          tools: make shasum
 
       - name: Prepare riscv64 dev-builder image
         shell: bash
@@ -493,9 +532,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: arduino/setup-protoc@v3
+      - uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          tool: protoc@3.23.4
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -701,6 +740,8 @@ jobs:
       query-regression-release,
     ]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # ncipollo/release-action creates the release with GITHUB_TOKEN.
     steps:
       - uses: actions/checkout@v4
         with:
@@ -716,6 +757,11 @@ jobs:
     name: Update compatibility versions
     needs: [allocate-runners, publish-github-release]
     if: ${{ needs.publish-github-release.result == 'success' }}
+    # Must cover what the called workflow's 'update' job requests; a caller's
+    # permissions are the ceiling for a reusable workflow.
+    permissions:
+      contents: write
+      pull-requests: write
     uses: ./.github/workflows/update-compat-versions.yml
     with:
       release_tag: ${{ needs.allocate-runners.outputs.version }}

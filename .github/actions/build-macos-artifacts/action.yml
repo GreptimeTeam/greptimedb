@@ -22,18 +22,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Cache cargo assets
-      id: cache
-      uses: actions/cache@v3
-      with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          target/
-        key: ${{ inputs.arch }}-build-cargo-${{ hashFiles('**/Cargo.lock') }}
-
     - name: Install protoc
       shell: bash
       run: |
@@ -43,6 +31,15 @@ runs:
       uses: actions-rust-lang/setup-rust-toolchain@v1
       with:
         target: ${{ inputs.arch }}
+        cache: false
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        # The two macOS matrix jobs share github.job and the runner type, and the
+        # default key does not include the target triple.
+        key: ${{ inputs.arch }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Start etcd # For integration tests.
       if: ${{ inputs.disable-run-tests == 'false' }}
@@ -64,6 +61,7 @@ runs:
       shell: bash
       env:
         CARGO_BUILD_RUSTFLAGS: "-Clink-arg=-Wl,-ld_classic"
+        RUST_MIN_STACK: 8388608 # 8 MiB, aligned with Rust CI and release tests.
         SQLNESS_OPTS: "--preserve-state"
       run: |
         make test sqlness-test

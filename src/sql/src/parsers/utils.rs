@@ -39,7 +39,9 @@ use snafu::{ResultExt, ensure};
 use sqlparser::dialect::Dialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use table::requests::{SEMANTIC_PREFIX, validate_semantic_option, validate_table_option};
+use table::requests::{
+    SEMANTIC_PREFIX, VALID_DDL_OPTION_KEYS, validate_semantic_option, validate_table_option,
+};
 
 use crate::error::{
     ConvertToLogicalExpressionSnafu, InvalidSqlSnafu, InvalidTableOptionSnafu, ParseSqlValueSnafu,
@@ -71,8 +73,6 @@ pub fn is_tql(dialect: &dyn Dialect, sql: &str) -> Result<bool> {
 }
 
 pub(crate) fn is_simple_tql_cte_query(query: &Query) -> bool {
-    use crate::parser::ParserContext;
-
     let Some(hybrid_cte) = &query.hybrid_cte else {
         return false;
     };
@@ -92,8 +92,8 @@ pub(crate) fn is_simple_tql_cte_query(query: &Query) -> bool {
         return false;
     };
 
-    let reference = ParserContext::canonicalize_identifier(reference).value;
-    let cte_name = ParserContext::canonicalize_identifier(cte.name.clone()).value;
+    let reference = crate::ast::normalize_ident(&reference);
+    let cte_name = crate::ast::normalize_ident(&cte.name);
     reference == cte_name
 }
 
@@ -423,15 +423,46 @@ pub fn convert_month_day_nano_to_duration(
     Ok(std::time::Duration::new(adjusted_seconds, nanos_remainder))
 }
 
+/// Parses submission options, accepting only scalar `wait` and `timeout` values.
+pub(crate) fn parse_ddl_options(parser: &mut Parser) -> Result<OptionMap> {
+    parse_with_options_inner(parser, true)
+}
+
 pub fn parse_with_options(parser: &mut Parser) -> Result<OptionMap> {
+    parse_with_options_inner(parser, false)
+}
+
+fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<OptionMap> {
     let options = parser
         .parse_options(Keyword::WITH)
         .context(SyntaxSnafu)?
         .into_iter()
         .map(parse_option_string)
         .collect::<Result<HashMap<String, OptionValue>>>()?;
+    #[cfg(feature = "enterprise")]
+    if let Some(value) = options.get(table::requests::SketchWindow::KEY) {
+        value
+            .as_string()
+            .unwrap_or_default()
+            .parse::<table::requests::SketchWindow>()
+            .map_err(|msg| InvalidSqlSnafu { msg }.build())?;
+        ensure!(
+            !options.contains_key(table::requests::LOGICAL_TABLE_METADATA_KEY),
+            InvalidSqlSnafu {
+                msg: "Set index.sketch.time_window on the physical table; logical tables inherit it"
+            }
+        );
+    }
+    // Validate before OptionMap can discard non-scalar secret options.
     for (key, value) in &options {
-        if key.starts_with(SEMANTIC_PREFIX) {
+        if ddl_only {
+            ensure!(
+                VALID_DDL_OPTION_KEYS.contains(&key.as_str()) && value.as_string().is_some(),
+                InvalidSqlSnafu {
+                    msg: format!("invalid DDL option '{key}': '{value}'")
+                }
+            );
+        } else if key.starts_with(SEMANTIC_PREFIX) {
             // Semantic keys are whitelisted and value-checked against their domain,
             // so a user cannot set an unknown key or an out-of-range value.
             let value = value.as_string().unwrap_or_default();

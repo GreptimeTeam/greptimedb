@@ -22,9 +22,12 @@ use arrow::compute;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
+use common_error::ext::BoxedError;
 use common_grpc::error::Error as GrpcError;
 use common_grpc::flight;
+use common_query::WriteProgress;
 use common_telemetry::tracing_context::TracingContext;
+use operator::write_dispatcher::TrackedWrite;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use partition::partition::PartitionRuleRef;
@@ -69,6 +72,42 @@ pub trait PhysicalFlushPartitionProvider: Send + Sync {
 pub trait PhysicalFlushWriteDispatcher: Send + Sync {
     /// Dispatches one physical flush together, sharing routing refreshes across its writes.
     async fn dispatch(&self, requests: Vec<RegionRequest>) -> Result<usize>;
+
+    async fn dispatch_tracked(
+        &self,
+        requests: Vec<TrackedWrite>,
+        inputs: usize,
+    ) -> Vec<WriteProgress> {
+        let mut progress = vec![WriteProgress::default(); inputs];
+        let total = requests.iter().map(|r| r.owners.len()).sum::<usize>();
+        let owners = requests
+            .iter()
+            .flat_map(|r| r.owners.iter().copied())
+            .collect::<Vec<_>>();
+        match self
+            .dispatch(requests.into_iter().map(|r| r.request).collect())
+            .await
+        {
+            Ok(rows) if rows == total => {
+                for owner in owners {
+                    progress[owner].affected_rows += 1;
+                }
+            }
+            Ok(_) => {
+                return vec![
+                    WriteProgress::failed(BoxedError::new(
+                        error::InternalSnafu {
+                            err_msg: "Unattributable physical write acknowledgement"
+                        }
+                        .build()
+                    ));
+                    inputs
+                ];
+            }
+            Err(error) => return vec![WriteProgress::failed(BoxedError::new(error)); inputs],
+        }
+        progress
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +165,22 @@ pub(crate) struct WriteDispatcherPhysicalFlushAdapter {
 
 #[async_trait]
 impl PhysicalFlushWriteDispatcher for WriteDispatcherPhysicalFlushAdapter {
+    async fn dispatch_tracked(
+        &self,
+        requests: Vec<TrackedWrite>,
+        inputs: usize,
+    ) -> Vec<WriteProgress> {
+        self.write_dispatcher
+            .dispatch_tracked(
+                requests,
+                inputs,
+                Some(
+                    &metrics::PENDING_ROWS_BATCH_FLUSH_STAGE_ELAPSED
+                        .with_label_values(&["flush_write_region"]),
+                ),
+            )
+            .await
+    }
     async fn dispatch(&self, requests: Vec<RegionRequest>) -> Result<usize> {
         self.write_dispatcher
             .dispatch_with_metrics(
@@ -195,6 +250,7 @@ pub(crate) fn plan_region_batch(
 }
 
 /// Partitions a physical flush while retaining columns needed for rerouting.
+#[cfg(test)]
 pub(crate) fn plan_region_batches(
     combined_batch: RecordBatch,
     physical_table_id: TableId,
@@ -216,50 +272,43 @@ pub(crate) fn plan_region_batches(
     Ok(planned_batches)
 }
 
-/// Encodes each region batch with the partition version used to select its rows.
-pub(crate) fn encode_region_write_requests(
-    planned_batches: Vec<PlannedRegionBatch>,
+/// Encodes a region batch with the partition version used to select its rows.
+pub(crate) fn encode_region_write_request(
+    planned: PlannedRegionBatch,
     skip_wal: bool,
     partition_versions: &HashMap<u32, Option<u64>>,
-) -> Result<Vec<RegionRequest>> {
-    let mut region_writes = Vec::with_capacity(planned_batches.len());
-    for planned in planned_batches {
-        let region_id = planned.region_id;
-        let (schema_bytes, data_header, payload) = {
-            let _timer = metrics::PENDING_ROWS_BATCH_FLUSH_STAGE_ELAPSED
-                .with_label_values(&["flush_physical_encode_ipc"])
-                .start_timer();
-            flight::record_batch_to_ipc(planned.batch).map_err(map_ipc_error)?
-        };
+) -> Result<RegionRequest> {
+    let region_id = planned.region_id;
+    let (schema_bytes, data_header, payload) = {
+        let _timer = metrics::PENDING_ROWS_BATCH_FLUSH_STAGE_ELAPSED
+            .with_label_values(&["flush_physical_encode_ipc"])
+            .start_timer();
+        flight::record_batch_to_ipc(planned.batch).map_err(map_ipc_error)?
+    };
 
-        let request = RegionRequest {
-            header: Some(RegionRequestHeader {
-                tracing_context: TracingContext::from_current_span().to_w3c(),
-                ..Default::default()
-            }),
-            body: Some(region_request::Body::BulkInsert(BulkInsertRequest {
-                skip_wal,
-                region_id: region_id.as_u64(),
-                partition_expr_version: partition_versions
-                    .get(&region_id.region_number())
-                    .copied()
-                    .flatten()
-                    .map(|value| PartitionExprVersion { value }),
-                // Set aligned_schema_version to None so that datanode will check the batch schema again to see if any
-                // column is missing.
-                aligned_schema_version: None,
-                body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
-                    schema: schema_bytes,
-                    data_header,
-                    payload,
-                })),
+    Ok(RegionRequest {
+        header: Some(RegionRequestHeader {
+            tracing_context: TracingContext::from_current_span().to_w3c(),
+            ..Default::default()
+        }),
+        body: Some(region_request::Body::BulkInsert(BulkInsertRequest {
+            skip_wal,
+            region_id: region_id.as_u64(),
+            partition_expr_version: partition_versions
+                .get(&region_id.region_number())
+                .copied()
+                .flatten()
+                .map(|value| PartitionExprVersion { value }),
+            // Set aligned_schema_version to None so that datanode will check the batch schema again to see if any
+            // column is missing.
+            aligned_schema_version: None,
+            body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
+                schema: schema_bytes,
+                data_header,
+                payload,
             })),
-        };
-
-        region_writes.push(request);
-    }
-
-    Ok(region_writes)
+        })),
+    })
 }
 
 pub(in crate::batcher::logical_table) fn map_ipc_error(error: GrpcError) -> Error {
@@ -277,19 +326,127 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
+    use api::region::RegionResponse;
     use api::v1::PartitionExprVersion;
-    use api::v1::region::{bulk_insert_request, region_request};
+    use api::v1::region::{
+        InsertRequest, InsertRequests, RegionRequest, bulk_insert_request, region_request,
+    };
     use arrow::array::{Array, BinaryArray, BooleanArray, StringArray, TimestampMillisecondArray};
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use common_grpc::flight::FlightDecoder;
+    use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
+    use common_meta::test_util::MockDatanodeManager;
+    use operator::test_util::{create_partition_rule_manager, prepare_mocked_backend};
+    use operator::write_dispatcher::{TrackedWrite, WriteDispatcher};
     use partition::partition::{PartitionRule, RegionMask};
     use store_api::storage::RegionId;
 
     use crate::batcher::logical_table::batch_convert::{self, RecordBatchWithTsIdx, TableBatch};
     use crate::batcher::logical_table::region_write::{
-        PlannedRegionBatch, encode_region_write_requests, plan_region_batches,
+        PhysicalFlushWriteDispatcher, PlannedRegionBatch, WriteDispatcherPhysicalFlushAdapter,
+        encode_region_write_request, plan_region_batches,
     };
+    use crate::metrics;
+
+    #[tokio::test]
+    async fn test_tracked_dispatch_records_flush_write_region_metric() {
+        let partitions = create_partition_rule_manager(prepare_mocked_backend().await).await;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let handler = DatanodeWatcher::new(sender).with_handler(|_, _| Ok(RegionResponse::new(1)));
+        let dispatcher = WriteDispatcherPhysicalFlushAdapter {
+            write_dispatcher: Arc::new(WriteDispatcher::new(
+                Arc::new(MockDatanodeManager::new(handler)),
+                partitions,
+            )),
+        };
+        let histogram = metrics::PENDING_ROWS_BATCH_FLUSH_STAGE_ELAPSED
+            .with_label_values(&["flush_write_region"]);
+        let before = histogram.get_sample_count();
+        let progress = dispatcher
+            .dispatch_tracked(
+                vec![TrackedWrite {
+                    request: RegionRequest {
+                        body: Some(region_request::Body::Inserts(InsertRequests {
+                            requests: vec![InsertRequest {
+                                region_id: RegionId::new(1, 1).as_u64(),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    },
+                    owners: vec![0],
+                }],
+                1,
+            )
+            .await;
+
+        assert_eq!(progress[0].affected_rows, 1);
+        assert!(progress[0].error.is_none());
+        assert_eq!(histogram.get_sample_count(), before + 1);
+    }
+
+    #[test]
+    fn test_physical_batch_routes_each_logical_table_id() {
+        use arrow::array::UInt32Array;
+        use datatypes::value::Value;
+        use partition::expr::col;
+        use partition::multi_dim::MultiDimPartitionRule;
+        use partition::partition::PartitionEvalContext;
+        use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+
+        use crate::batcher::logical_table::test_util::mock_aligned_tag_batch;
+
+        let tables = [10, 20].map(|table_id| TableBatch {
+            table_name: format!("metric_{table_id}"),
+            table_id,
+            batches: vec![mock_aligned_tag_batch("host", "node", 1000, 1.0)],
+            row_count: 1,
+        });
+        // Keep identity even when the rule at conversion time does not reference it.
+        let modified = batch_convert::transform_logical_batches_to_physical(
+            &tables,
+            &HashMap::from([("host".to_string(), 1)]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let combined = batch_convert::concat_modified_batches(&modified, &tables).unwrap();
+        let rule = MultiDimPartitionRule::try_new(
+            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()],
+            vec![1, 2],
+            vec![
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).lt(Value::UInt32(15)),
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).gt_eq(Value::UInt32(15)),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(rule.eval_context(), PartitionEvalContext::FromPayload);
+        let planned = plan_region_batches(combined.clone(), 1024, &rule).unwrap();
+        assert_eq!(planned.len(), 2);
+        for batch in planned {
+            let index = batch.region_id.region_number() as usize - 1;
+            let request = encode_region_write_request(batch, false, &HashMap::new()).unwrap();
+            let Some(region_request::Body::BulkInsert(request)) = request.body else {
+                panic!("expected bulk insert")
+            };
+            let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = request.body else {
+                panic!("expected IPC")
+            };
+            let decoded = FlightDecoder::try_from_schema_bytes(&ipc.schema)
+                .unwrap()
+                .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+                .unwrap();
+            assert_eq!(decoded, combined.slice(index, 1));
+            let ids = decoded
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            assert_eq!(ids.values().as_ref(), &[tables[index].table_id]);
+        }
+    }
 
     #[test]
     fn test_plan_region_batches_preserves_partition_columns_through_encoding() {
@@ -324,7 +481,8 @@ mod tests {
             &HashSet::from(["host"]),
         )
         .unwrap();
-        let combined_batch = batch_convert::concat_modified_batches(&modified).unwrap();
+        let combined_batch =
+            batch_convert::concat_modified_batches(&modified, &table_batches).unwrap();
         assert!(combined_batch.column_by_name("host").is_some());
         assert!(combined_batch.column_by_name("zone").is_none());
         let expected = combined_batch.clone();
@@ -341,18 +499,14 @@ mod tests {
         assert_eq!(2, planned_batches.len());
         assert_eq!(RegionId::new(1024, 1), planned_batches[0].region_id);
         assert_eq!(1, planned_batches[0].num_rows());
-        assert_eq!(4, planned_batches[0].batch.num_columns());
+        assert_eq!(5, planned_batches[0].batch.num_columns());
         assert_eq!(RegionId::new(1024, 2), planned_batches[1].region_id);
         assert_eq!(1, planned_batches[1].num_rows());
-        assert_eq!(4, planned_batches[1].batch.num_columns());
+        assert_eq!(5, planned_batches[1].batch.num_columns());
 
-        let writes = encode_region_write_requests(
-            planned_batches,
-            false,
-            &HashMap::from([(1, Some(7)), (2, Some(8))]),
-        )
-        .unwrap();
-        for (index, write) in writes.into_iter().enumerate() {
+        let partition_versions = HashMap::from([(1, Some(7)), (2, Some(8))]);
+        for (index, planned) in planned_batches.into_iter().enumerate() {
+            let write = encode_region_write_request(planned, false, &partition_versions).unwrap();
             let Some(region_request::Body::BulkInsert(request)) = write.body else {
                 panic!("expected bulk")
             };
@@ -383,9 +537,9 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_region_write_requests_builds_bulk_insert_requests() {
-        check_encode_region_write_requests(false);
-        check_encode_region_write_requests(true);
+    fn test_encode_region_write_request_builds_bulk_insert_request() {
+        check_encode_region_write_request(false);
+        check_encode_region_write_request(true);
     }
 
     struct TwoRegionPartitionRule {
@@ -424,7 +578,7 @@ mod tests {
         }
     }
 
-    fn check_encode_region_write_requests(skip_wal: bool) {
+    fn check_encode_region_write_request(skip_wal: bool) {
         let planned_batch = PlannedRegionBatch {
             region_id: RegionId::new(1024, 1),
             batch: RecordBatch::try_new(
@@ -445,15 +599,11 @@ mod tests {
             )
             .unwrap(),
         };
-        let writes = encode_region_write_requests(
-            vec![planned_batch],
-            skip_wal,
-            &HashMap::from([(1, Some(7))]),
-        )
-        .unwrap();
+        let write =
+            encode_region_write_request(planned_batch, skip_wal, &HashMap::from([(1, Some(7))]))
+                .unwrap();
 
-        assert_eq!(1, writes.len());
-        let Some(region_request::Body::BulkInsert(request)) = &writes[0].body else {
+        let Some(region_request::Body::BulkInsert(request)) = &write.body else {
             panic!("expected bulk insert request");
         };
         assert_eq!(RegionId::new(1024, 1).as_u64(), request.region_id);

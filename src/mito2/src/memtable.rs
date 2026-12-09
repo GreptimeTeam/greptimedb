@@ -167,6 +167,11 @@ impl RangesOptions {
 pub struct MemtableStats {
     /// The estimated bytes allocated by this memtable from heap.
     pub estimated_bytes: usize,
+    /// Estimated bytes of the rows once decoded, for sizing reads and counting written data.
+    /// `None` means `estimated_bytes`, as the memtable keeps its rows decoded. A memtable that
+    /// encodes rows in memory reports the bytes written into it, including rows deduplicated
+    /// later.
+    pub decoded_bytes: Option<usize>,
     /// The inclusive time range that this memtable contains. It is None if
     /// and only if the memtable is empty.
     pub time_range: Option<(Timestamp, Timestamp)>,
@@ -201,6 +206,11 @@ impl MemtableStats {
     /// Returns the estimated bytes allocated by this memtable.
     pub fn bytes_allocated(&self) -> usize {
         self.estimated_bytes
+    }
+
+    /// Returns the estimated bytes of the rows once decoded.
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes.unwrap_or(self.estimated_bytes)
     }
 
     /// Returns the time range of the memtable.
@@ -356,6 +366,9 @@ pub struct AllocTracker {
     bytes_allocated: AtomicUsize,
     /// Whether allocating is done.
     is_done_allocating: AtomicBool,
+    /// Serializes [Self::done_allocating] with charging and releasing, which all decide how
+    /// much of the allocated memory counts as mutable memory of the write buffer.
+    release: std::sync::Mutex<()>,
 }
 
 impl fmt::Debug for AllocTracker {
@@ -374,6 +387,7 @@ impl AllocTracker {
             write_buffer_manager,
             bytes_allocated: AtomicUsize::new(0),
             is_done_allocating: AtomicBool::new(false),
+            release: std::sync::Mutex::new(()),
         }
     }
 
@@ -391,6 +405,7 @@ impl AllocTracker {
     ///
     /// The region MUST ensure that it calls this method inside the region writer's write lock.
     pub(crate) fn done_allocating(&self) {
+        let _release = self.release.lock().unwrap();
         if let Some(write_buffer_manager) = &self.write_buffer_manager
             && self
                 .is_done_allocating
@@ -398,6 +413,40 @@ impl AllocTracker {
                 .is_ok()
         {
             write_buffer_manager.schedule_free_mem(self.bytes_allocated.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Charges `bytes` to this tracker until the returned charge drops.
+    ///
+    /// Memtables that replace their data, or hand it to readers, keep a charge with the data so
+    /// the write buffer stays charged until the last holder releases it.
+    pub(crate) fn charge(self: &Arc<Self>, bytes: usize) -> MemoryCharge {
+        let _release = self.release.lock().unwrap();
+        self.bytes_allocated.fetch_add(bytes, Ordering::Relaxed);
+        WRITE_BUFFER_BYTES.add(bytes as i64);
+        if let Some(write_buffer_manager) = &self.write_buffer_manager {
+            write_buffer_manager.reserve_mem(bytes);
+            // Frozen memory no longer counts as mutable memory.
+            if self.is_done_allocating.load(Ordering::Relaxed) {
+                write_buffer_manager.schedule_free_mem(bytes);
+            }
+        }
+        MemoryCharge {
+            tracker: self.clone(),
+            bytes,
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let _release = self.release.lock().unwrap();
+        self.bytes_allocated.fetch_sub(bytes, Ordering::Relaxed);
+        WRITE_BUFFER_BYTES.sub(bytes as i64);
+        if let Some(write_buffer_manager) = &self.write_buffer_manager {
+            // Freezing already removed the frozen bytes from the mutable memory.
+            if !self.is_done_allocating.load(Ordering::Relaxed) {
+                write_buffer_manager.schedule_free_mem(bytes);
+            }
+            write_buffer_manager.release_mem(bytes);
         }
     }
 
@@ -428,6 +477,36 @@ impl Drop for AllocTracker {
     }
 }
 
+/// Memory charged to an [AllocTracker] until this charge drops.
+///
+/// The charge keeps its tracker alive, so data still held by readers stays charged after its
+/// memtable is dropped. Ranges, and the iterators and encoded data built from them, hold the
+/// charge; batches that an iterator passes on without copying are not covered once it drops.
+pub(crate) struct MemoryCharge {
+    tracker: Arc<AllocTracker>,
+    bytes: usize,
+}
+
+impl MemoryCharge {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl fmt::Debug for MemoryCharge {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("MemoryCharge")
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Drop for MemoryCharge {
+    fn drop(&mut self) {
+        self.tracker.release(self.bytes);
+    }
+}
+
 /// Provider of memtable builders for regions.
 #[derive(Clone)]
 pub(crate) struct MemtableBuilderProvider {
@@ -437,8 +516,8 @@ pub(crate) struct MemtableBuilderProvider {
     compact_dispatcher: Arc<CompactDispatcher>,
 }
 
-/// Ensures JSON2 columns are not used with [`TimeSeriesMemtable`].
-pub(crate) fn ensure_json2_not_use_time_series_memtable(
+/// Ensures JSON2 columns use flat SST output after resolving the SST format.
+pub(crate) fn ensure_json2_uses_flat_format(
     metadata: &RegionMetadata,
     options: &RegionOptions,
 ) -> Result<()> {
@@ -447,10 +526,11 @@ pub(crate) fn ensure_json2_not_use_time_series_memtable(
         .iter()
         .any(|x| x.column_schema.data_type.is_json2())
     {
+        // Bulk memtables alone do not ensure the SST writer supports JSON2.
         ensure!(
-            !matches!(&options.memtable, Some(MemtableOptions::TimeSeries)),
+            options.sst_format == Some(FormatType::Flat),
             InvalidRegionOptionsSnafu {
-                reason: "JSON2 columns only support BulkMemtable",
+                reason: "JSON2 columns require sst_format=flat",
             }
         );
     }
@@ -461,9 +541,8 @@ impl MemtableBuilderProvider {
     pub(crate) fn new(
         write_buffer_manager: Option<WriteBufferManagerRef>,
         config: Arc<MitoConfig>,
+        compact_dispatcher: Arc<CompactDispatcher>,
     ) -> Self {
-        let compact_dispatcher =
-            Arc::new(CompactDispatcher::new(config.max_background_compactions));
         let default_bulk_memtable_config = BulkMemtableConfig::default_for_write_buffer_size(
             config.global_write_buffer_size.as_bytes() as usize,
         );
@@ -527,6 +606,9 @@ impl MemtableBuilderProvider {
                     .with_config(config.clone())
                     .with_row_group_size(options.row_group_size())
                     .with_float_field_encoding(options.float_field_encoding)
+                    .with_narthex_format(
+                        options.sst_format == Some(crate::sst::FormatType::Narthex),
+                    )
                     .with_compact_dispatcher(self.compact_dispatcher.clone()),
             ),
             Some(MemtableOptions::TimeSeries) => Arc::new(TimeSeriesMemtableBuilder::new(
@@ -552,6 +634,7 @@ impl MemtableBuilderProvider {
         .with_config(self.default_bulk_memtable_config.clone())
         .with_row_group_size(options.row_group_size())
         .with_float_field_encoding(options.float_field_encoding)
+        .with_narthex_format(options.sst_format == Some(crate::sst::FormatType::Narthex))
         .with_compact_dispatcher(self.compact_dispatcher.clone());
 
         if let Some(MemtableOptions::Bulk(config)) = &options.memtable {
@@ -612,19 +695,45 @@ pub(crate) struct MemScanMetricsData {
     pub(crate) prefilter_rows_filtered: usize,
 }
 
+pub(crate) enum EncodedData {
+    Parquet(Bytes),
+    Narthex(crate::series_index::samples::bulk::NarthexBulkPart),
+}
+
 /// Encoded range in the memtable.
 pub struct EncodedRange {
     /// Encoded file data.
-    pub data: Bytes,
+    pub(crate) data: EncodedData,
     /// Metadata of the encoded range.
     pub sst_info: SstInfo,
+    /// Keeps the write buffer charged for `data`.
+    pub(crate) _charges: Vec<Arc<MemoryCharge>>,
 }
+
+impl EncodedRange {
+    /// Returns the serialized bytes of a Parquet range.
+    pub fn parquet_data(&self) -> Option<&Bytes> {
+        match &self.data {
+            EncodedData::Parquet(bytes) => Some(bytes),
+            EncodedData::Narthex(_) => None,
+        }
+    }
+}
+
+/// Conservative exact-key discovery without decoding sample columns.
+pub type BoxedPrimaryKeyIterator = Box<dyn Iterator<Item = Bytes> + Send>;
 
 /// Builder to build an iterator to read the range.
 /// The builder should know the projection and the predicate to build the iterator.
 pub trait IterBuilder: Send + Sync {
     /// Returns the iterator to read the range.
     fn build(&self, metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator>;
+
+    /// Returns exact keys directly when the range has a separate key representation.
+    /// Keys may repeat and may include rows excluded by query visibility.
+    fn primary_keys(&self) -> Option<BoxedPrimaryKeyIterator> {
+        None
+    }
 
     /// Returns whether the iterator is a record batch iterator.
     fn is_record_batch(&self) -> bool {
@@ -754,17 +863,39 @@ pub struct MemtableRange {
     context: MemtableRangeContextRef,
     /// Statistics for this memtable range.
     stats: MemtableStats,
+    /// Inclusive time range of every row the range can yield, set only when
+    /// the range reads content captured when it was built.
+    captured_time_range: Option<(Timestamp, Timestamp)>,
 }
 
 impl MemtableRange {
     /// Creates a new range from context and stats.
     pub fn new(context: MemtableRangeContextRef, stats: MemtableStats) -> Self {
-        Self { context, stats }
+        Self {
+            context,
+            stats,
+            captured_time_range: None,
+        }
+    }
+
+    /// Marks the range as reading immutable content captured when it was
+    /// built, whose rows all lie in the inclusive `time_range`. Writes after
+    /// that never reach the range.
+    #[must_use]
+    pub(crate) fn with_captured_time_range(mut self, time_range: (Timestamp, Timestamp)) -> Self {
+        self.captured_time_range = Some(time_range);
+        self
     }
 
     /// Returns the statistics for this range.
     pub fn stats(&self) -> &MemtableStats {
         &self.stats
+    }
+
+    /// Returns the inclusive time range of the captured content, if the range
+    /// reads only content captured when it was built.
+    pub(crate) fn captured_time_range(&self) -> Option<(Timestamp, Timestamp)> {
+        self.captured_time_range
     }
 
     /// Returns the id of the memtable to read.
@@ -787,6 +918,10 @@ impl MemtableRange {
             time_range,
             time_filters,
         )))
+    }
+
+    pub(crate) fn primary_keys(&self) -> Option<BoxedPrimaryKeyIterator> {
+        self.context.builder.primary_keys()
     }
 
     /// Builds an iterator to read all rows in range.
@@ -898,6 +1033,37 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_charge_before_and_after_freezing() {
+        let manager = Arc::new(WriteBufferManagerImpl::new(1000));
+        let tracker = Arc::new(AllocTracker::new(Some(
+            manager.clone() as WriteBufferManagerRef
+        )));
+        let mutable = tracker.charge(100);
+        let released_after_freeze = tracker.charge(60);
+        assert_eq!(160, manager.memory_usage());
+        assert_eq!(160, manager.mutable_usage());
+        // Releasing a mutable charge frees both its total and its mutable usage.
+        drop(mutable);
+        assert_eq!(60, manager.mutable_usage());
+
+        tracker.done_allocating();
+        assert_eq!(0, manager.mutable_usage());
+        // Charges taken or released after freezing only change the total usage.
+        let frozen = tracker.charge(30);
+        drop(released_after_freeze);
+        assert_eq!(30, tracker.bytes_allocated());
+        assert_eq!(30, manager.memory_usage());
+        assert_eq!(0, manager.mutable_usage());
+
+        // A charge outlives the tracker's owner and keeps the memory charged.
+        drop(tracker);
+        assert_eq!(30, manager.memory_usage());
+        drop(frozen);
+        assert_eq!(0, manager.memory_usage());
+        assert_eq!(0, manager.mutable_usage());
+    }
+
+    #[test]
     fn test_alloc_tracker_without_done_allocating() {
         let manager = Arc::new(WriteBufferManagerImpl::new(1000));
         {
@@ -915,7 +1081,11 @@ mod tests {
 
     #[test]
     fn test_forced_bulk_memtable_preserves_bulk_config() {
-        let provider = MemtableBuilderProvider::new(None, Arc::new(MitoConfig::default()));
+        let provider = MemtableBuilderProvider::new(
+            None,
+            Arc::new(MitoConfig::default()),
+            Arc::new(CompactDispatcher::new(1)),
+        );
         let config = BulkMemtableConfig {
             merge_threshold: 7,
             encode_row_threshold: 11,
@@ -940,7 +1110,11 @@ mod tests {
             global_write_buffer_size: ReadableSize::gb(8),
             ..Default::default()
         };
-        let provider = MemtableBuilderProvider::new(None, Arc::new(config));
+        let provider = MemtableBuilderProvider::new(
+            None,
+            Arc::new(config),
+            Arc::new(CompactDispatcher::new(1)),
+        );
         let options = RegionOptions::default();
 
         let builder =
@@ -955,7 +1129,11 @@ mod tests {
             global_write_buffer_size: ReadableSize::gb(8),
             ..Default::default()
         };
-        let provider = MemtableBuilderProvider::new(None, Arc::new(config));
+        let provider = MemtableBuilderProvider::new(
+            None,
+            Arc::new(config),
+            Arc::new(CompactDispatcher::new(1)),
+        );
         let options = HashMap::from([("memtable.type".to_string(), "bulk".to_string())]);
 
         let options = provider
@@ -974,7 +1152,11 @@ mod tests {
             global_write_buffer_size: ReadableSize::gb(8),
             ..Default::default()
         };
-        let provider = MemtableBuilderProvider::new(None, Arc::new(config));
+        let provider = MemtableBuilderProvider::new(
+            None,
+            Arc::new(config),
+            Arc::new(CompactDispatcher::new(1)),
+        );
         let options = HashMap::from([
             ("memtable.type".to_string(), "bulk".to_string()),
             (
@@ -994,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn test_json2_requires_bulk_memtable() -> WhateverResult<()> {
+    fn test_json2_requires_flat_format() -> WhateverResult<()> {
         let mut metadata = sst_region_metadata();
         metadata.column_metadatas[2].column_schema.data_type =
             ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
@@ -1005,14 +1187,28 @@ mod tests {
             ..Default::default()
         };
 
-        let err = ensure_json2_not_use_time_series_memtable(&metadata, &options).unwrap_err();
+        let err = ensure_json2_uses_flat_format(&metadata, &options).unwrap_err();
         assert!(
             err.to_string()
-                .contains("JSON2 columns only support BulkMemtable")
+                .contains("JSON2 columns require sst_format=flat")
         );
 
+        options.memtable = None;
+        assert!(ensure_json2_uses_flat_format(&metadata, &options).is_err());
+
         options.memtable = Some(MemtableOptions::Bulk(BulkMemtableConfig::default()));
-        ensure_json2_not_use_time_series_memtable(&metadata, &options)?;
+        assert!(ensure_json2_uses_flat_format(&metadata, &options).is_err());
+
+        options.memtable = Some(MemtableOptions::TimeSeries);
+        options.sst_format = Some(FormatType::Flat);
+        ensure_json2_uses_flat_format(&metadata, &options)?;
+
+        options.sst_format = Some(FormatType::PrimaryKey);
+        options.primary_key_encoding = Some(PrimaryKeyEncoding::Sparse);
+        assert!(ensure_json2_uses_flat_format(&metadata, &options).is_err());
+
+        options.sst_format = Some(FormatType::Flat);
+        ensure_json2_uses_flat_format(&metadata, &options)?;
         Ok(())
     }
 }

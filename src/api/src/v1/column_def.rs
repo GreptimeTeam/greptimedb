@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datatypes::schema::{
     COMMENT_KEY, COMPRESSION_KEY, ColumnDefaultConstraint, ColumnSchema, CompressionOptions,
@@ -38,7 +36,16 @@ const SKIPPING_INDEX_GRPC_KEY: &str = "skipping_index";
 /// Key used to store SST compression options in gRPC column options.
 const COMPRESSION_GRPC_KEY: &str = "compression";
 
-const COLUMN_OPTION_MAPPINGS: [(&str, &str); 6] = [
+#[cfg(feature = "enterprise")]
+use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+const COLUMN_OPTION_MAPPINGS: &[(&str, &str)] = &[
+    #[cfg(feature = "enterprise")]
+    ("hll", HLL_KEY),
+    #[cfg(feature = "enterprise")]
+    ("kll", KLL_KEY),
+    #[cfg(feature = "enterprise")]
+    ("mg", MG_KEY),
     (FULLTEXT_GRPC_KEY, FULLTEXT_KEY),
     (INVERTED_INDEX_GRPC_KEY, INVERTED_INDEX_KEY),
     (SKIPPING_INDEX_GRPC_KEY, SKIPPING_INDEX_KEY),
@@ -66,34 +73,10 @@ pub fn try_as_column_schema(column_def: &ColumnDef) -> Result<ColumnSchema> {
         )
     };
 
-    let mut metadata = HashMap::new();
+    let mut metadata = collect_column_options(column_def.options.as_ref());
     if !column_def.comment.is_empty() {
         metadata.insert(COMMENT_KEY.to_string(), column_def.comment.clone());
     }
-    if let Some(options) = column_def.options.as_ref() {
-        if let Some(fulltext) = options.options.get(FULLTEXT_GRPC_KEY) {
-            metadata.insert(FULLTEXT_KEY.to_string(), fulltext.to_owned());
-        }
-        if let Some(inverted_index) = options.options.get(INVERTED_INDEX_GRPC_KEY) {
-            metadata.insert(INVERTED_INDEX_KEY.to_string(), inverted_index.to_owned());
-        }
-        if let Some(skipping_index) = options.options.get(SKIPPING_INDEX_GRPC_KEY) {
-            metadata.insert(SKIPPING_INDEX_KEY.to_string(), skipping_index.to_owned());
-        }
-        if let Some(compression) = options.options.get(COMPRESSION_GRPC_KEY) {
-            metadata.insert(COMPRESSION_KEY.to_string(), compression.to_owned());
-        }
-        if let Some(extension_name) = options.options.get(EXTENSION_TYPE_NAME_KEY) {
-            metadata.insert(EXTENSION_TYPE_NAME_KEY.to_string(), extension_name.clone());
-        }
-        if let Some(extension_metadata) = options.options.get(EXTENSION_TYPE_METADATA_KEY) {
-            metadata.insert(
-                EXTENSION_TYPE_METADATA_KEY.to_string(),
-                extension_metadata.clone(),
-            );
-        }
-    }
-
     let schema = ColumnSchema::new(&column_def.name, data_type.into(), column_def.is_nullable)
         .with_metadata(metadata);
     schema
@@ -158,7 +141,7 @@ pub fn collect_column_options(column_options: Option<&ColumnOptions>) -> Metadat
     };
 
     let mut metadata = Metadata::with_capacity(options.len());
-    for (x, y) in COLUMN_OPTION_MAPPINGS {
+    for &(x, y) in COLUMN_OPTION_MAPPINGS {
         if let Some(v) = options.get(x) {
             metadata.insert(y.to_string(), v.clone());
         }
@@ -169,36 +152,10 @@ pub fn collect_column_options(column_options: Option<&ColumnOptions>) -> Metadat
 /// Constructs a `ColumnOptions` from the given `ColumnSchema`.
 pub fn options_from_column_schema(column_schema: &ColumnSchema) -> Option<ColumnOptions> {
     let mut options = ColumnOptions::default();
-    if let Some(fulltext) = column_schema.metadata().get(FULLTEXT_KEY) {
-        options
-            .options
-            .insert(FULLTEXT_GRPC_KEY.to_string(), fulltext.to_owned());
-    }
-    if let Some(inverted_index) = column_schema.metadata().get(INVERTED_INDEX_KEY) {
-        options
-            .options
-            .insert(INVERTED_INDEX_GRPC_KEY.to_string(), inverted_index.clone());
-    }
-    if let Some(skipping_index) = column_schema.metadata().get(SKIPPING_INDEX_KEY) {
-        options
-            .options
-            .insert(SKIPPING_INDEX_GRPC_KEY.to_string(), skipping_index.clone());
-    }
-    if let Some(compression) = column_schema.metadata().get(COMPRESSION_KEY) {
-        options
-            .options
-            .insert(COMPRESSION_GRPC_KEY.to_string(), compression.clone());
-    }
-    if let Some(extension_name) = column_schema.metadata().get(EXTENSION_TYPE_NAME_KEY) {
-        options
-            .options
-            .insert(EXTENSION_TYPE_NAME_KEY.to_string(), extension_name.clone());
-    }
-    if let Some(extension_metadata) = column_schema.metadata().get(EXTENSION_TYPE_METADATA_KEY) {
-        options.options.insert(
-            EXTENSION_TYPE_METADATA_KEY.to_string(),
-            extension_metadata.clone(),
-        );
+    for &(key, metadata_key) in COLUMN_OPTION_MAPPINGS {
+        if let Some(value) = column_schema.metadata().get(metadata_key) {
+            options.options.insert(key.to_string(), value.clone());
+        }
     }
 
     (!options.options.is_empty()).then_some(options)
@@ -280,15 +237,127 @@ pub fn as_skipping_index_type(skipping_index_type: PbSkippingIndexType) -> Skipp
     }
 }
 
+/// Converts fulltext options for a JSON2 type hint to the wire representation.
+pub fn json_fulltext_options_to_proto(
+    options: FulltextOptions,
+) -> crate::v1::JsonFulltextIndexOptions {
+    crate::v1::JsonFulltextIndexOptions {
+        analyzer: match options.analyzer {
+            FulltextAnalyzer::English => Analyzer::English.into(),
+            FulltextAnalyzer::Chinese => Analyzer::Chinese.into(),
+        },
+        case_sensitive: options.case_sensitive,
+        backend: match options.backend {
+            FulltextBackend::Bloom => PbFulltextBackend::Bloom.into(),
+            FulltextBackend::Tantivy => PbFulltextBackend::Tantivy.into(),
+        },
+        granularity: options.granularity,
+        false_positive_rate: options.false_positive_rate(),
+    }
+}
+
+/// Validates fulltext options received for a JSON2 type hint.
+/// The presence of these options enables the fulltext index.
+pub fn json_fulltext_options_from_proto(
+    options: crate::v1::JsonFulltextIndexOptions,
+) -> datatypes::error::Result<FulltextOptions> {
+    let analyzer = Analyzer::try_from(options.analyzer).map_err(|_| {
+        datatypes::error::InvalidFulltextOptionSnafu {
+            msg: format!("Unknown fulltext analyzer: {}", options.analyzer),
+        }
+        .build()
+    })?;
+    let backend = PbFulltextBackend::try_from(options.backend).map_err(|_| {
+        datatypes::error::InvalidFulltextOptionSnafu {
+            msg: format!("Unknown fulltext backend: {}", options.backend),
+        }
+        .build()
+    })?;
+    FulltextOptions::new(
+        true,
+        as_fulltext_option_analyzer(analyzer),
+        options.case_sensitive,
+        as_fulltext_option_backend(backend),
+        options.granularity,
+        options.false_positive_rate,
+    )
+}
+
+/// Validates skipping options received for a JSON2 type hint.
+pub fn json_skipping_options_from_proto(
+    options: crate::v1::JsonSkippingIndexOptions,
+) -> datatypes::error::Result<SkippingIndexOptions> {
+    let index_type = PbSkippingIndexType::try_from(options.index_type).map_err(|_| {
+        datatypes::error::InvalidSkippingIndexOptionSnafu {
+            msg: format!("Unknown skipping index type: {}", options.index_type),
+        }
+        .build()
+    })?;
+    SkippingIndexOptions::new(
+        options.granularity,
+        options.false_positive_rate,
+        as_skipping_index_type(index_type),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-
     use common_base::readable_size::ReadableSize;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{CompressionOptions, FulltextAnalyzer, FulltextBackend};
 
+    use std::collections::HashMap;
+
     use super::*;
     use crate::v1::ColumnDataType;
+
+    #[test]
+    fn json_fulltext_options_roundtrip() {
+        for backend in [FulltextBackend::Bloom, FulltextBackend::Tantivy] {
+            let options =
+                FulltextOptions::new(true, FulltextAnalyzer::Chinese, true, backend, 8, 0.05)
+                    .unwrap();
+            let wire = json_fulltext_options_to_proto(options.clone());
+            assert_eq!(options, json_fulltext_options_from_proto(wire).unwrap());
+            let mut invalid = wire;
+            invalid.backend = 99;
+            assert!(json_fulltext_options_from_proto(invalid).is_err());
+            let mut invalid = wire;
+            invalid.analyzer = 99;
+            assert!(json_fulltext_options_from_proto(invalid).is_err());
+            let mut invalid = wire;
+            invalid.granularity = 0;
+            assert!(json_fulltext_options_from_proto(invalid).is_err());
+        }
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    #[test]
+    fn sketch_column_options_are_enterprise_only() {
+        let options = ColumnOptions {
+            options: ["hll", "kll", "mg"]
+                .map(|key| (key.to_owned(), "{}".to_owned()))
+                .into(),
+        };
+        assert!(collect_column_options(Some(&options)).is_empty());
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn sketch_column_options_roundtrip() {
+        let schema = ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true)
+            .with_metadata(HashMap::from([
+                (HLL_KEY.to_string(), r#"{"precision":12}"#.to_string()),
+                (KLL_KEY.to_string(), r#"{"capacity":128}"#.to_string()),
+                (MG_KEY.to_string(), r#"{"capacity":32}"#.to_string()),
+            ]));
+        let def = try_as_column_def(&schema, true).unwrap();
+        assert_eq!(
+            &collect_column_options(def.options.as_ref()),
+            schema.metadata()
+        );
+        assert_eq!(try_as_column_schema(&def).unwrap(), schema);
+    }
 
     #[test]
     fn test_try_as_column_schema() {

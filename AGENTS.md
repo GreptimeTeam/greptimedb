@@ -62,6 +62,7 @@ a module map, read/write paths, change-coupling points, and gotchas:
 - [`src/servers/AGENTS.md`](src/servers/AGENTS.md)
 - [`src/operator/AGENTS.md`](src/operator/AGENTS.md)
 - [`src/mito2/AGENTS.md`](src/mito2/AGENTS.md)
+- [`src/promql/AGENTS.md`](src/promql/AGENTS.md)
 - [`src/metric-engine/AGENTS.md`](src/metric-engine/AGENTS.md)
 - [`src/flow/AGENTS.md`](src/flow/AGENTS.md)
 - [`src/frontend/AGENTS.md`](src/frontend/AGENTS.md)
@@ -79,8 +80,9 @@ design, naming, and reuse guidance.
 
 - [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md) —
   repo-wide rules that are easy to violate and expensive to get wrong (persisted/
-  wire format compatibility, crate layering, async runtimes, error handling,
-  feature gating, the DataFusion fork).
+  wire format compatibility, `metasrv -> datanode -> frontend` rolling-upgrade
+  order, crate layering, async runtimes, error handling, feature gating, the
+  DataFusion fork).
 - [`.agents/generated-files.md`](.agents/generated-files.md) — tool-generated
   artifacts that must not be hand-edited (sqlness `.result`, `config/config.md`,
   Grafana dashboards, proto).
@@ -124,6 +126,17 @@ portability and validation guidance in
 
 ## Before opening a PR
 
+Create or update every pull request with the `greptimedb-create-pr` skill, not
+a personal skill of the same purpose and not by hand. The skill defines the PR
+title and description. Authors with access to the private review repository
+may also publish their rationale there; after pushing new commits to such a
+PR, for example review fixes, run the skill again to update the description
+and publish a revision.
+
+Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
+followed by a comparison with the rationale when one is published, is optional;
+install it as described in [`.agents/README.md`](.agents/README.md).
+
 1. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license
    header with `hawkeye format` followed by `hawkeye check`. Use the inception
    year from `licenserc.toml`, not the current year.
@@ -142,16 +155,7 @@ portability and validation guidance in
    `licenserc.toml` (`excludes`), and run `make check-enterprise-license`.
 9. Use a conventional-commit title, sign off commits (`git commit -s`), and sign
    the CLA.
-10. When creating or updating a pull request, follow
-   [`.github/pull_request_template.md`](.github/pull_request_template.md): include
-   the CLA statement, fill the change-intention section with enough detail, and
-   update checklist items accurately. "This PR requires documentation updates"
-   refers to the official docs site repository
-   ([`GreptimeTeam/docs`](https://github.com/GreptimeTeam/docs)), not to rustdoc
-   or comments in this repo. Check it only when that site would be wrong or
-   incomplete without a matching change; a change users cannot observe does not
-   need it.
-11. If the change must also land on release branches, add the matching
+10. If the change must also land on release branches, add the matching
    `backport-<target>` labels (e.g. `backport-v1.3` targets `release/v1.3`). The
    Backport workflow (`.github/workflows/backport.yml`) cherry-picks a merged PR
    onto each target branch and opens a backport PR automatically; on conflicts

@@ -44,7 +44,11 @@ use pgwire::messages::data::DataRow;
 use query::dist_analyze_output_schema;
 use query::planner::DfLogicalPlanner;
 use query::query_engine::DescribeResult;
-use query::sql::DESCRIBE_TABLE_OUTPUT_SCHEMA;
+use query::sql::{
+    DESCRIBE_TABLE_OUTPUT_SCHEMA, SHOW_CREATE_DATABASE_OUTPUT_SCHEMA,
+    SHOW_CREATE_FLOW_OUTPUT_SCHEMA, SHOW_CREATE_TABLE_OUTPUT_SCHEMA,
+    SHOW_CREATE_VIEW_OUTPUT_SCHEMA, show_variable_column_name,
+};
 use session::Session;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -56,11 +60,14 @@ use crate::SqlPlan;
 use crate::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
 use crate::postgres::types::*;
 use crate::postgres::utils::convert_err;
-use crate::postgres::{PostgresServerHandlerInner, fixtures};
+use crate::postgres::{PostgresServerHandlerInner, copy_in, fixtures};
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
 
 impl PostgresServerHandlerInner {
-    fn new_query_context(&self) -> QueryContextRef {
+    /// Creates a query context carrying this connection's batching
+    /// selection, so write paths can route through the pending-rows
+    /// batcher when it is enabled.
+    pub(super) fn new_query_context(&self) -> QueryContextRef {
         let mut ctx = self.session.new_query_context();
         Arc::make_mut(&mut ctx).set_batching_enabled(self.batching_enabled);
         ctx
@@ -87,47 +94,89 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
             return Ok(vec![Response::EmptyQuery]);
         }
 
+        // A leading COPY FROM STDIN takes over the connection for the copy
+        // sub-protocol; it is parsed textually so the WITH clause may carry
+        // options beyond sqlparser's COPY grammar. It must run alone.
+        if let Some(copy_from_stdin) = copy_in::copy_from_stdin_from_sql(query)? {
+            let response = self.begin_copy_in(copy_from_stdin).await?;
+            send_warning_opt(client, query_ctx).await?;
+            return Ok(vec![response]);
+        }
+
         let parsed_query = self.query_parser.compatibility_parser.parse(query);
 
-        let query = if let Ok(statements) = &parsed_query {
-            // Comments, whitespace and empty statements also require EmptyQueryResponse.
-            if statements.is_empty() {
-                return Ok(vec![Response::EmptyQuery]);
+        // A COPY FROM STDIN trailing other statements must be rejected;
+        // the textual scanner above only sees statement-leading COPYs.
+        if let Ok(statements) = &parsed_query
+            && statements.iter().any(copy_in::is_copy_from_stdin)
+        {
+            return Err(copy_in::copy_in_must_run_alone_error());
+        }
+
+        let queries = match &parsed_query {
+            Ok(statements) => {
+                // Comments, whitespace and empty statements also require EmptyQueryResponse.
+                if statements.is_empty() {
+                    return Ok(vec![Response::EmptyQuery]);
+                }
+                statements
+                    .iter()
+                    .map(|statement| (statement_to_query(statement), Some(statement)))
+                    .collect::<Vec<_>>()
             }
-            statements
-                .iter()
-                .map(statement_to_query)
-                .collect::<Vec<_>>()
-                .join(";")
-        } else {
-            query.to_string()
+            Err(_) => vec![(query.to_string(), None)],
         };
 
-        if let Some(resps) = fixtures::process(&query, query_ctx.clone()) {
-            send_warning_opt(client, query_ctx).await?;
-            Ok(resps)
-        } else {
-            let outputs = self.query_handler.do_query(&query, query_ctx.clone()).await;
-
-            let mut results = Vec::with_capacity(outputs.len());
-
-            let statements = parsed_query.ok();
-            for (idx, output) in outputs.into_iter().enumerate() {
-                let copy_format = statements
-                    .as_ref()
-                    .and_then(|stmts| stmts.get(idx))
-                    .and_then(check_copy_to_stdout);
-                let resp = if let Some(format) = &copy_format {
-                    output_to_copy_response(query_ctx.clone(), output, format)?
-                } else {
-                    output_to_query_response(query_ctx.clone(), output, &Format::UnifiedText)?
-                };
-                results.push(resp);
+        // Fixture statements are answered one by one; the statements between
+        // them run as one batch, so a fixture never swallows its neighbours.
+        let mut results = Vec::with_capacity(queries.len());
+        let mut batch = Vec::new();
+        for (query, statement) in queries {
+            if let Some(resps) = fixtures::process(&query, query_ctx.clone()) {
+                self.run_simple_batch(std::mem::take(&mut batch), &query_ctx, &mut results)
+                    .await?;
+                results.extend(resps);
+            } else {
+                batch.push((query, statement));
             }
-
-            send_warning_opt(client, query_ctx).await?;
-            Ok(results)
         }
+        self.run_simple_batch(batch, &query_ctx, &mut results)
+            .await?;
+
+        send_warning_opt(client, query_ctx).await?;
+        Ok(results)
+    }
+}
+
+impl PostgresServerHandlerInner {
+    async fn run_simple_batch(
+        &self,
+        batch: Vec<(String, Option<&SqlParserStatement>)>,
+        query_ctx: &QueryContextRef,
+        results: &mut Vec<Response>,
+    ) -> PgWireResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let query = batch
+            .iter()
+            .map(|(query, _)| query.as_str())
+            .collect::<Vec<_>>()
+            .join(";");
+        let outputs = self.query_handler.do_query(&query, query_ctx.clone()).await;
+        for (idx, output) in outputs.into_iter().enumerate() {
+            let copy_format = batch
+                .get(idx)
+                .and_then(|(_, statement)| *statement)
+                .and_then(check_copy_to_stdout);
+            let resp = if let Some(format) = &copy_format {
+                output_to_copy_response(query_ctx.clone(), output, format)?
+            } else {
+                output_to_query_response(query_ctx.clone(), output, &Format::UnifiedText)?
+            };
+            results.push(resp);
+        }
+        Ok(())
     }
 }
 
@@ -282,6 +331,36 @@ where
         _ => 0,
     };
 
+    // Render timestamps with an explicit session-timezone offset so the
+    // exported text carries the instant unambiguously: the timezone-aware
+    // COPY IN decoder honors embedded offsets, keeping COPY OUT -> COPY IN
+    // round trips exact in non-UTC sessions (matching SQL INSERT parity).
+    // This touches both halves of the encoder: the arrow schema drives
+    // value conversion into a tz-aware DateTime, and the pg field type
+    // selects the offset-bearing text format.
+    let arrow_schema_override = copy_out_schema_with_timezone(&schema, &query_ctx);
+    let pg_fields = if arrow_schema_override.is_some() {
+        pg_fields
+            .into_iter()
+            .map(|mut field| {
+                if field.datatype() == &Type::TIMESTAMP {
+                    field = FieldInfo::new(
+                        field.name().to_string(),
+                        None,
+                        None,
+                        Type::TIMESTAMPTZ,
+                        field.format(),
+                    )
+                    .with_type_size(field.type_size())
+                    .with_type_modifier(field.type_modifier());
+                }
+                field
+            })
+            .collect::<Vec<_>>()
+    } else {
+        pg_fields
+    };
+
     let pg_schema = Arc::new(pg_fields);
     let num_columns = pg_schema.len();
 
@@ -297,7 +376,8 @@ where
         schema.clone(),
         recordbatches_stream,
         copy_encoder,
-    );
+    )
+    .with_arrow_schema_override(arrow_schema_override);
 
     let copy_stream: RowStream<CopyData> = Box::pin(
         row_stream
@@ -336,6 +416,7 @@ impl DefaultQueryParser {
 pub struct PgSqlPlan {
     pub(crate) plan: SqlPlan,
     pub(crate) copy_to_stdout_format: Option<String>,
+    pub(crate) copy_from_stdin: Option<copy_in::CopyFromStdin>,
 }
 
 #[async_trait]
@@ -360,6 +441,19 @@ impl QueryParser for DefaultQueryParser {
             return Ok(Some(PgSqlPlan {
                 plan: SqlPlan::Shortcut(sql.to_string()),
                 copy_to_stdout_format: None,
+                copy_from_stdin: None,
+            }));
+        }
+
+        // A COPY FROM STDIN is parsed textually — not through sqlparser —
+        // so the WITH clause may carry options beyond sqlparser's COPY
+        // grammar; the extended query handler starts the copy sub-protocol
+        // when the statement is executed.
+        if let Some(copy_from_stdin) = copy_in::copy_from_stdin_from_sql(sql)? {
+            return Ok(Some(PgSqlPlan {
+                plan: SqlPlan::Shortcut(sql.to_string()),
+                copy_to_stdout_format: None,
+                copy_from_stdin: Some(copy_from_stdin),
             }));
         }
 
@@ -368,9 +462,16 @@ impl QueryParser for DefaultQueryParser {
             if statements.is_empty() {
                 return Ok(None);
             }
+            if statements.len() > 1 {
+                return Err(PgWireError::UserError(Box::new(
+                    PgErrorCode::Ec42601.to_err_info(
+                        "cannot insert multiple commands into a prepared statement".to_string(),
+                    ),
+                )));
+            }
             let first_stmt = statements.remove(0);
             let format = check_copy_to_stdout(&first_stmt);
-            (statement_to_query(&first_stmt), format)
+            (first_stmt.to_string(), format)
         } else {
             // bypass the error: it can run into error because of different
             // versions of sqlparser
@@ -400,11 +501,13 @@ impl QueryParser for DefaultQueryParser {
                 Ok(Some(PgSqlPlan {
                     plan: SqlPlan::Plan(logical_plan, stmt),
                     copy_to_stdout_format,
+                    copy_from_stdin: None,
                 }))
             } else {
                 Ok(Some(PgSqlPlan {
                     plan: SqlPlan::Statement(stmt, sql),
                     copy_to_stdout_format,
+                    copy_from_stdin: None,
                 }))
             }
         }
@@ -459,6 +562,14 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
 
         let pg_sql_plan = &portal.statement.statement;
         let sql_plan = &pg_sql_plan.plan;
+
+        // A COPY FROM STDIN takes over the connection for the copy
+        // sub-protocol.
+        if let Some(copy_from_stdin) = &pg_sql_plan.copy_from_stdin {
+            let response = self.begin_copy_in(copy_from_stdin.clone()).await?;
+            send_warning_opt(client, query_ctx).await?;
+            return Ok(response);
+        }
 
         let output = match sql_plan {
             SqlPlan::Empty => {
@@ -599,30 +710,18 @@ fn describe_fields(
             let schema: Schema = plan.schema().clone().try_into().map_err(convert_err)?;
             schema_to_pg(&schema, format, None).map_err(convert_err)
         }
-        // We can cover only part of show statements
-        // these show create statements will return 2 columns
-        SqlPlan::Statement(
-            Statement::ShowCreateDatabase(_)
-            | Statement::ShowCreateTable(_)
-            | Statement::ShowCreateFlow(_)
-            | Statement::ShowCreateView(_),
-            _,
-        ) => Ok(vec![
-            FieldInfo::new(
-                "name".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(0),
-            ),
-            FieldInfo::new(
-                "create_statement".to_string(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(1),
-            ),
-        ]),
+        SqlPlan::Statement(Statement::ShowCreateDatabase(_), _) => {
+            schema_to_pg(&SHOW_CREATE_DATABASE_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateTable(_), _) => {
+            schema_to_pg(&SHOW_CREATE_TABLE_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateFlow(_), _) => {
+            schema_to_pg(&SHOW_CREATE_FLOW_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
+        SqlPlan::Statement(Statement::ShowCreateView(_), _) => {
+            schema_to_pg(&SHOW_CREATE_VIEW_OUTPUT_SCHEMA, format, None).map_err(convert_err)
+        }
         #[cfg(feature = "enterprise")]
         SqlPlan::Statement(Statement::ShowCreateTrigger(_), _) => Ok(vec![
             FieldInfo::new(
@@ -686,15 +785,6 @@ fn describe_fields(
                 format.format_for(5),
             ),
         ]),
-
-        #[cfg(feature = "enterprise")]
-        SqlPlan::Statement(Statement::ShowTriggers(_), _) => Ok(vec![FieldInfo::new(
-            "name".to_string(),
-            None,
-            None,
-            Type::TEXT,
-            format.format_for(0),
-        )]),
         // we will not support other show statements for extended query protocol at least for now.
         // because the return columns is not predictable at this stage
         SqlPlan::Shortcut(query) => {
@@ -708,9 +798,8 @@ fn describe_fields(
                 Ok(vec![])
             }
         }
-        // Single column named after the variable (see `query::sql::show_variable`).
         SqlPlan::Statement(Statement::ShowVariables(show), _) => Ok(vec![FieldInfo::new(
-            show.variable.to_string().to_uppercase(),
+            show_variable_column_name(&show.variable),
             None,
             None,
             Type::TEXT,
@@ -780,6 +869,38 @@ impl ErrorHandler for PostgresServerHandlerInner {
             _ => info!("Postgres interface error: {}", error),
         }
     }
+}
+
+/// Rewrites timestamp fields of the table's arrow schema to carry the
+/// session timezone, so COPY OUT renders them with an explicit offset
+/// (`2024-01-01 08:00:00+08:00`). Returns `None` when there is nothing
+/// to rewrite (no naive timestamps or a UTC session leaving output as-is
+/// is fine either way — offsets are always unambiguous on re-import).
+fn copy_out_schema_with_timezone(
+    schema: &SchemaRef,
+    query_ctx: &QueryContextRef,
+) -> Option<Arc<arrow::datatypes::Schema>> {
+    let timezone = query_ctx.timezone().to_string();
+    let arrow_schema = schema.arrow_schema();
+    let mut changed = false;
+    let fields = arrow_schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            arrow::datatypes::DataType::Timestamp(unit, None) => {
+                changed = true;
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(arrow::datatypes::DataType::Timestamp(
+                        *unit,
+                        Some(Arc::from(timezone.as_str())),
+                    ))
+            }
+            _ => field.as_ref().clone(),
+        })
+        .collect::<Vec<_>>();
+    changed.then(|| Arc::new(arrow::datatypes::Schema::new(fields)))
 }
 
 fn check_copy_to_stdout(statement: &SqlParserStatement) -> Option<String> {
