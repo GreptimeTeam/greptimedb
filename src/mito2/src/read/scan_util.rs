@@ -1720,7 +1720,7 @@ pub(crate) async fn maybe_scan_flat_other_ranges(
     metrics: &PartitionMetrics,
     pre_filter_mode: PreFilterMode,
 ) -> Result<BoxedRecordBatchStream> {
-    // An extension range carries its own reader, which applies neither a piece cursor nor the
+    // An extension range carries its own reader, which applies neither a shard cursor nor the
     // proof a file states about its own numbers. A physical-sequence read cannot state what it
     // delivered through it, so it refuses the range instead of returning rows it never decided.
     if context.input.read_row_sequence {
@@ -1734,7 +1734,7 @@ pub(crate) async fn maybe_scan_flat_other_ranges(
             region_id: context.input.region_metadata().region_id,
             min_seq,
             max_seq,
-            reason: "a physical-sequence read cannot apply its piece cursors to an extension \
+            reason: "a physical-sequence read cannot apply its shard cursors to an extension \
                      range, so it would deliver rows it never decided"
                 .to_string(),
         }

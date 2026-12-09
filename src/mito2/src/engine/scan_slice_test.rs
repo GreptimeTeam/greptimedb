@@ -493,8 +493,8 @@ pub(crate) fn withdraw_row_sequence_proof(engine: &MitoEngine, region: RegionId)
 /// the range it could not serve. An ordinary read of the same file keeps every row: only the exact
 /// read lost the ability to decide which of its rows a cursor already consumed.
 #[tokio::test]
-async fn test_piece_scan_refuses_a_file_that_states_a_substituted_cut() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_refuses_substituted_rows").await;
+async fn test_shard_scan_refuses_a_file_that_states_a_substituted_cut() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_refuses_substituted_rows").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -516,7 +516,7 @@ async fn test_piece_scan_refuses_a_file_that_states_a_substituted_cut() {
     let err = scan_error(
         &engine,
         region,
-        piece_scan(
+        shard_scan(
             region,
             vec![CursorShard::whole_domain(region.as_u64(), 0)],
             0,
@@ -557,8 +557,8 @@ async fn test_piece_scan_refuses_a_file_that_states_a_substituted_cut() {
 /// statement a file can make and the exact read is refused for it like for any other bound: the
 /// rows it covers are exactly the ones no cursor can account for.
 #[tokio::test]
-async fn test_piece_scan_refuses_a_zero_cut() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_refuses_a_zero_cut").await;
+async fn test_shard_scan_refuses_a_zero_cut() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_refuses_a_zero_cut").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -579,7 +579,7 @@ async fn test_piece_scan_refuses_a_zero_cut() {
     let err = scan_error(
         &engine,
         region,
-        piece_scan(
+        shard_scan(
             region,
             vec![CursorShard::whole_domain(region.as_u64(), 0)],
             0,
@@ -599,8 +599,8 @@ async fn test_piece_scan_refuses_a_zero_cut() {
 /// The proof of a file of this region decides the read: a file that states no bound at all is
 /// refused on the same gate as a substituted one, and a read that did not opt in keeps its rows.
 #[tokio::test]
-async fn test_piece_scan_refuses_an_unproved_file_and_a_legacy_read_keeps_it() {
-    let mut env = TestEnv::with_prefix("test_piece_scan_unproved_file").await;
+async fn test_shard_scan_refuses_an_unproved_file_and_a_legacy_read_keeps_it() {
+    let mut env = TestEnv::with_prefix("test_shard_scan_unproved_file").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region = RegionId::new(1, 1);
 
@@ -620,7 +620,7 @@ async fn test_piece_scan_refuses_an_unproved_file_and_a_legacy_read_keeps_it() {
     let err = scan_error(
         &engine,
         region,
-        piece_scan(
+        shard_scan(
             region,
             vec![CursorShard::whole_domain(region.as_u64(), 0)],
             0,

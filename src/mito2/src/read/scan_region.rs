@@ -3003,7 +3003,7 @@ fn delivered_sequences(batch: &RecordBatch) -> Option<&UInt64Array> {
 /// filtering its rows by it would report an empty or a partial success.
 ///
 /// A file that states a substitution bound proves the opposite: some of its numbers may be
-/// values a writer substituted, so the exact read has no way to say which of its rows a piece
+/// values a writer substituted, so the exact read has no way to say which of its rows a shard
 /// cursor already consumed. It is refused rather than served as a look-alike, and the refusal
 /// names the file and the time range it covers so the caller knows what it could not read
 /// exactly.
@@ -5130,7 +5130,7 @@ mod tests {
     }
 
     /// A file that states a substitution bound is refused rather than served as a look-alike: the
-    /// exact read cannot tell which of its rows a piece cursor already consumed, so it names the
+    /// exact read cannot tell which of its rows a shard cursor already consumed, so it names the
     /// file and the time range it could not serve. A zero cut is the widest bound and fails
     /// closed for the same reason, and a read that did not opt in keeps its rows.
     #[test]

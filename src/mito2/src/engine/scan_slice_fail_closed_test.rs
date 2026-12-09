@@ -1637,7 +1637,7 @@ async fn test_exact_read_refuses_an_adopted_file_that_states_a_cut() {
 
     // Every domain this holder reads: its own, which it writes in even while it holds no row of
     // it, and the whole domain of each adopted creator.
-    let mut request = piece_scan(target, Vec::new(), 0, 20);
+    let mut request = shard_scan(target, Vec::new(), 0, 20);
     request.creator_cursor_shards = Some(Arc::new(BTreeMap::from([
         (
             target.as_u64(),
