@@ -2667,6 +2667,20 @@ pub async fn series_query(
             .await
         );
     }
+    // The range query returns a row per step for each series, and several `match[]` can select
+    // the same series. Prometheus lists each series once; sorting by labels keeps the order stable.
+    let mut unique_series = series
+        .into_iter()
+        .map(|labels| {
+            let mut labels = labels.into_iter().collect::<Vec<_>>();
+            labels.sort_unstable();
+            labels
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    unique_series.sort_unstable();
+    let series = unique_series.into_iter().map(HashMap::from_iter).collect();
     let merge_map = merge_map
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
