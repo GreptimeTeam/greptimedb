@@ -4087,6 +4087,37 @@ WITH ('repartition.column.hint' = ' host ')",
         );
     }
 
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_create_table_info_rejects_sketch_window_on_logical_table() {
+        let key = table::requests::SketchWindow::KEY;
+        let mut expr = create_expr_from_sql(
+            "CREATE TABLE metrics (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric",
+        );
+        expr.table_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        create_table_info(&expr, vec![]).unwrap();
+
+        expr.table_options.insert(key.into(), "10m".into());
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::UnrecognizedTableOption {
+                source: table::error::Error::PhysicalTableOption { key: rejected, .. },
+                ..
+            } if rejected == key
+        ));
+
+        expr.table_options.remove(LOGICAL_TABLE_METADATA_KEY);
+        expr.table_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options.get(key).map(String::as_str),
+            Some("10m")
+        );
+    }
+
     #[test]
     fn test_create_table_info_rejects_non_timestamp_time_index() {
         let expr = CreateTableExpr {

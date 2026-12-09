@@ -155,6 +155,15 @@ pub struct ColumnExtensions {
 
     /// Fulltext index options.
     pub fulltext_index_options: Option<OptionMap>,
+    /// HLL distinct-count sketch precision.
+    #[cfg(feature = "enterprise")]
+    pub hll_precision: Option<u8>,
+    /// MG frequent-items sketch capacity.
+    #[cfg(feature = "enterprise")]
+    pub mg_capacity: Option<u32>,
+    /// KLL quantile sketch parameters.
+    #[cfg(feature = "enterprise")]
+    pub kll_capacity: Option<u16>,
     /// Skipping index options.
     pub skipping_index_options: Option<OptionMap>,
     /// Inverted index options.
@@ -313,6 +322,19 @@ impl Column {
         }
         for option in &self.column_def.options {
             write!(f, " {option}")?;
+        }
+
+        #[cfg(feature = "enterprise")]
+        if let Some(precision) = self.extensions.hll_precision {
+            write!(f, " HLL INDEX WITH(precision={precision})")?;
+        }
+        #[cfg(feature = "enterprise")]
+        if let Some(capacity) = self.extensions.mg_capacity {
+            write!(f, " MG INDEX WITH(capacity={capacity})")?;
+        }
+        #[cfg(feature = "enterprise")]
+        if let Some(capacity) = self.extensions.kll_capacity {
+            write!(f, " KLL INDEX WITH(capacity={capacity})")?;
         }
 
         for (kind, options) in [
