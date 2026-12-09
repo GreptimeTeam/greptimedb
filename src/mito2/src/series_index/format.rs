@@ -49,6 +49,8 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
+    /// Already selected keys in exact key order. Sample fallback can skip their label decoding.
+    pub(crate) discovered_keys: Option<Arc<[ExactSeriesKey]>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
@@ -70,11 +72,35 @@ pub(crate) struct SamplesReadRequest {
     /// Allow the reader to return multiple series with an Arrow key dictionary.
     pub(crate) page_batches: bool,
     /// Exact selection. A block whose key is absent here is never read, even when its
-    /// coarse `(table_id, tsid)` is present. The reader derives its coarse pruning set
-    /// from these keys, so the selection cannot disagree with itself.
-    pub(crate) keys: Option<Arc<BTreeSet<ExactSeriesKey>>>,
+    /// coarse `(table_id, tsid)` is present.
+    pub(crate) keys: Option<Arc<SampleKeySelection>>,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+}
+
+/// The exact and coarse keys a query shares among its sample readers.
+#[derive(Debug)]
+pub(crate) struct SampleKeySelection {
+    keys: BTreeSet<ExactSeriesKey>,
+    ids: BTreeSet<MetricSeriesId>,
+}
+
+impl FromIterator<ExactSeriesKey> for SampleKeySelection {
+    fn from_iter<T: IntoIterator<Item = ExactSeriesKey>>(keys: T) -> Self {
+        let keys: BTreeSet<_> = keys.into_iter().collect();
+        let ids = keys.iter().map(ExactSeriesKey::id).collect();
+        Self { keys, ids }
+    }
+}
+
+impl SampleKeySelection {
+    pub(crate) fn keys(&self) -> &BTreeSet<ExactSeriesKey> {
+        &self.keys
+    }
+
+    pub(crate) fn ids(&self) -> &BTreeSet<MetricSeriesId> {
+        &self.ids
+    }
 }
 
 /// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
@@ -133,8 +159,9 @@ pub(crate) struct FloatPutBlock {
     pub(crate) sequence: PutSequence,
 }
 
-/// Arrow batches or a float Put block for one exact series key.
+/// Sample batches, typed Put blocks, or keys from a discovery scan.
 pub(crate) enum MergeSamples {
+    Key(ExactSeriesKey),
     Batch(SamplesBatch),
     FloatPut {
         key: ExactSeriesKey,
@@ -150,6 +177,24 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
+
+    /// Reads candidate series keys without applying sample row visibility.
+    fn read_series_keys(
+        &self,
+        table_id: Option<u32>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
+        let stream = self.read(SamplesReadRequest {
+            table_id,
+            memory_pool,
+            ..Default::default()
+        })?;
+        Ok(Box::pin(stream.and_then(|batch| async move {
+            batch
+                .into_key()
+                .ok_or_else(|| invalid("expected a series discovery key"))
+        })))
+    }
 
     /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
     fn read_for_merge(

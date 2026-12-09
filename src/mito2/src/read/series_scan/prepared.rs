@@ -67,8 +67,8 @@ use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
-    self, FormatReader, MergeSamples, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
-    SeriesReadRequest,
+    self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    SamplesReadRequest, SeriesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -356,7 +356,9 @@ impl ColumnarPreparedSource {
         };
         let mut retained_rows = 0_usize;
         let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
-        let prepare_reader = |reader: &dyn FormatReader| -> Result<_> {
+        let prepare_reader = |reader: &dyn FormatReader,
+                              discovered_keys: Option<Arc<[ExactSeriesKey]>>|
+         -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
@@ -370,7 +372,8 @@ impl ColumnarPreparedSource {
                 })
                 .collect::<Result<Vec<_>>>()?;
             tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            let (request, accepted) = series_read_request(&schema, &conjuncts);
+            let (mut request, accepted) = series_read_request(&schema, &conjuncts);
+            request.discovered_keys = discovered_keys;
             let projection = request
                 .projection
                 .iter()
@@ -408,11 +411,35 @@ impl ColumnarPreparedSource {
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
         let mut prefetched = None;
+        let discovered_key_reservation = reservation.new_empty();
+        let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
+        let mut first_sample_reader = true;
         while let Some((reader, window)) = series.readers.pop_front() {
+            if window.is_none()
+                && std::mem::take(&mut first_sample_reader)
+                && !candidates.is_empty()
+            {
+                // Snapshot the selected keys when the index readers have finished. The
+                // snapshot shares key bytes with the candidates.
+                let bytes = candidates
+                    .len()
+                    .saturating_mul(2 * std::mem::size_of::<ExactSeriesKey>());
+                if discovered_key_reservation
+                    .try_grow(bytes.saturating_add(64))
+                    .is_ok()
+                {
+                    discovered_keys = Some(candidates.keys().cloned().collect());
+                }
+            }
             let ((tags, filters, mut batches, elapsed), mut head) = match prefetched.take() {
                 Some((prepared, task)) => (prepared?, task),
                 None => {
-                    let (tags, filters, stream, elapsed) = prepare_reader(reader.as_ref())?;
+                    let exclusions = discovered_keys
+                        .as_ref()
+                        .filter(|_| window.is_none())
+                        .cloned();
+                    let (tags, filters, stream, elapsed) =
+                        prepare_reader(reader.as_ref(), exclusions)?;
                     ((tags, filters, Some(stream), elapsed), None)
                 }
             };
@@ -420,7 +447,7 @@ impl ColumnarPreparedSource {
             if window.is_some()
                 && let Some((next, Some(_))) = series.readers.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref()) {
+                let (prepared, task) = match prepare_reader(next.as_ref(), None) {
                     Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
                         // The worker reads the next index's first batch while this index is
                         // consumed. It retains only one prefetched batch.
@@ -685,6 +712,8 @@ impl ColumnarPreparedSource {
         preparation_metrics
             .counts
             .insert("prepare_retained_rows", retained_rows as u64);
+        drop(discovered_keys);
+        drop(discovered_key_reservation);
         let mut candidates: Vec<_> = candidates.into_values().collect();
         candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
@@ -820,12 +849,13 @@ impl ColumnarPreparedSource {
             // tree once for all sample readers in this range.
             let selection = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
             let sample_candidates = if samples.is_empty() { &[] } else { &candidates[range.clone()] };
-            let selection_bytes = sample_candidates.len() * (std::mem::size_of::<ExactSeriesKey>() + 32);
+            let selection_bytes = sample_candidates.len()
+                * (std::mem::size_of::<ExactSeriesKey>() + std::mem::size_of::<MetricSeriesId>() + 64);
             selection.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
             let keys = Arc::new(sample_candidates
                 .iter()
                 .map(|candidate| candidate.key.clone())
-                .collect::<BTreeSet<_>>());
+                .collect::<SampleKeySelection>());
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -840,9 +870,6 @@ impl ColumnarPreparedSource {
                 let keys = keys.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
-                    // Each sample reader derives its own coarse pruning set.
-                    let ids_bytes = range.len() * (std::mem::size_of::<MetricSeriesId>() + 32);
-                    reservation.try_grow(ids_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
                     let mut stage_metrics = crate::metrics::ColumnarReadMetrics::default();
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();
@@ -910,6 +937,7 @@ impl ColumnarPreparedSource {
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
+                            MergeSamples::Key(_) => Err(invalid("unexpected discovery key"))?,
                             MergeSamples::FloatPut { key, block } => {
                                 let ordinal = candidates[range.clone()]
                                     .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
