@@ -348,6 +348,15 @@ fn ineligible(
     {
         return Some("aggregate_shape");
     }
+    // DataFusion starts grouped float MIN and MAX from the finite extremes instead of the
+    // infinities, so the added slice key would turn an all-infinite result finite.
+    if agg.group_expr().is_empty()
+        && agg.aggr_expr().iter().any(|aggr| {
+            matches!(aggr.fun().name(), "min" | "max") && aggr.field().data_type().is_floating()
+        })
+    {
+        return Some("float_min_max");
+    }
     let request = scan.request();
     // Dynamic filters change while the query runs. Requests bound to a sequence or a
     // snapshot read a different view than the one the scanner fingerprints. Metric engine
