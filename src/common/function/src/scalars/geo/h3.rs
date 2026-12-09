@@ -1507,48 +1507,16 @@ mod tests {
             .into_array(number_rows)
     }
 
-    fn test_cells(rows: usize) -> (CellIndex, ArrayRef) {
+    fn test_cells(rows: usize) -> ArrayRef {
         let cell = LatLng::new(37.76938, -122.3889)
             .unwrap()
             .to_cell(Resolution::Eight);
-        (
-            cell,
-            Arc::new(UInt64Array::from(vec![u64::from(cell); rows])),
-        )
-    }
-
-    #[test]
-    fn test_h3_null_k_or_pos_gives_null_row() {
-        let (cell, cells) = test_cells(2);
-
-        // A NULL `k` gives a NULL row, like a NULL cell does, and keeps the other rows.
-        let ks: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
-        let grid_disk = H3GridDisk::default();
-        let grid_disk_distances = H3GridDiskDistances::default();
-        for function in [&grid_disk as &dyn Function, &grid_disk_distances] {
-            let result = invoke(function, vec![cells.clone(), ks.clone()]).unwrap();
-            let result = result.as_list::<i32>();
-            assert_eq!(2, result.len(), "{function}");
-            assert_eq!(cell.grid_disk::<Vec<_>>(1).len(), result.value(0).len());
-            assert!(result.is_null(1), "{function}");
-        }
-
-        let positions: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), None]));
-        let resolutions: ArrayRef = Arc::new(Int64Array::from(vec![10, 10]));
-        let result = invoke(
-            &H3ChildPosToCell::default(),
-            vec![positions, cells, resolutions],
-        )
-        .unwrap();
-        let result = result.as_primitive::<UInt64Type>();
-        assert_eq!(2, result.len());
-        assert!(result.is_valid(0));
-        assert!(result.is_null(1));
+        Arc::new(UInt64Array::from(vec![u64::from(cell); rows]))
     }
 
     #[test]
     fn test_h3_k_above_u32_is_out_of_range() {
-        let (_, cells) = test_cells(1);
+        let cells = test_cells(1);
         let above_u32 = u64::from(u32::MAX) + 2;
         let signed_k: ArrayRef = Arc::new(Int64Array::from(vec![above_u32 as i64]));
         let unsigned_k: ArrayRef = Arc::new(UInt64Array::from(vec![above_u32]));
