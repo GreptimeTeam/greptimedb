@@ -37,6 +37,7 @@
 //! the client yet.
 
 use std::fmt::{self, Debug, Formatter};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
@@ -56,7 +57,7 @@ use datafusion_common::{DataFusionError, Result};
 use datafusion_physical_expr::EquivalenceProperties;
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 
 /// The terminal outcome of the build side: the batches, or the error every caller observes.
 type Evaluation = std::result::Result<Arc<MaterializedBuild>, Arc<DataFusionError>>;
@@ -109,6 +110,20 @@ impl MaterializedBuild {
     }
 }
 
+/// The error of a stage whose build side the query abandoned.
+fn released_error() -> DataFusionError {
+    DataFusionError::Execution(
+        "the cached build side of the broadcast materialization was released".to_string(),
+    )
+}
+
+/// The error of a build side that the query abandoned before it was collected.
+fn cancelled_error() -> DataFusionError {
+    DataFusionError::Execution(
+        "the broadcast materialization was cancelled by the query that abandoned it".to_string(),
+    )
+}
+
 /// The contents of `lock`, whether or not another thread panicked while holding it.
 fn lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -118,9 +133,10 @@ fn lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///
 /// The resource failure of a time series query is reported as
 /// [`DataFusionError::ResourcesExhausted`], which the query level fallback cannot tell apart from
-/// any other resource failure, and an unencodable or oversized payload is a plain
-/// [`DataFusionError::External`]. The materialization therefore reports its own failures, so that
-/// the consumer of the output stream can recognize the stage in the error chain
+/// any other resource failure, an unencodable or oversized payload is a plain
+/// [`DataFusionError::External`], and so is the failure of a region that cannot run the remote
+/// join. The materialization therefore reports its own failures, so that the consumer of the
+/// output stream can recognize the stage in the error chain
 /// ([`BroadcastMaterializeError::is_in_chain`]) and retry the query with the plan it would have
 /// run without the broadcast.
 #[derive(Debug)]
@@ -143,6 +159,11 @@ pub enum BroadcastMaterializeError {
         payload: usize,
         /// The size one region request can carry.
         limit: usize,
+    },
+    /// A region that runs the remote join of the stage failed before it produced a batch.
+    RemoteRegion {
+        /// The failure the region reported, kept in the chain.
+        source: common_error::ext::BoxedError,
     },
 }
 
@@ -181,6 +202,10 @@ impl fmt::Display for BroadcastMaterializeError {
                 "the encoded broadcast build side is {payload} bytes, above the {limit} bytes one \
                  region request can carry"
             ),
+            Self::RemoteRegion { source } => write!(
+                f,
+                "the broadcast build side failed in a region before it produced a batch: {source}"
+            ),
         }
     }
 }
@@ -189,9 +214,17 @@ impl std::error::Error for BroadcastMaterializeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::ExceededMemoryPool { source, .. } => Some(source),
+            Self::RemoteRegion { source } => Some(source),
             Self::Encode { .. } | Self::PayloadTooLarge { .. } => None,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Counts the plan checks on this thread, so a test can assert that a query does not look for a
+    // stage to fall back from at all.
+    static PLAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Materializes the build side of a broadcast join and shares the batches with the
@@ -205,6 +238,11 @@ struct Inner {
     build: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
     evaluation: Arc<OnceCell<SharedEvaluation>>,
+    /// Cancels a build side that is still being read, so the query that abandons the stage gives
+    /// the memory it reserved back to the pool.
+    cancelled: watch::Sender<bool>,
+    /// Set once the query abandoned the stage, whatever its build side was doing at the time.
+    released: AtomicBool,
     properties: Arc<PlanProperties>,
 }
 
@@ -228,53 +266,74 @@ fn properties_of(schema: &SchemaRef) -> Arc<PlanProperties> {
 impl MaterializeExec {
     pub fn new(build: Arc<dyn ExecutionPlan>) -> Self {
         let schema = build.schema();
+        // The receiver of the channel is created per build side, in `materialize`.
+        let (cancelled, _) = watch::channel(false);
         Self {
             inner: Arc::new(Inner {
                 properties: properties_of(&schema),
                 schema,
                 build,
                 evaluation: Arc::new(OnceCell::new()),
+                cancelled,
+                released: AtomicBool::new(false),
             }),
         }
     }
 
     /// Whether `plan` holds this stage anywhere below it.
+    ///
+    /// Only a plan with the stage can fail on the materialization, so this is the one physical
+    /// condition of the query level fallback.
     pub(crate) fn is_in_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        #[cfg(test)]
+        PLAN_CHECKS.with(|checks| checks.set(checks.get() + 1));
+
         if plan.downcast_ref::<MaterializeExec>().is_some() {
             return true;
         }
         plan.children().iter().any(|child| Self::is_in_plan(child))
     }
 
-    /// Releases the cached build side of every stage of `plan`, so the pool of the query can hand
-    /// the memory to the plan that replaces it.
-    ///
-    /// The plan is left in place: the batch plan of the query that materialized the build side is
-    /// still referenced by its output metadata, and a release through this call reaches it as
-    /// well because every clone of a stage shares one evaluation cell. Returns whether there was a
-    /// cached build side to release.
-    pub(crate) fn release_cached_build(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if let Some(stage) = plan.downcast_ref::<MaterializeExec>() {
-            return stage.release();
-        }
-
-        // Every stage is visited: a plan may hold more than one broadcast join.
-        let mut released = false;
-        for child in plan.children() {
-            released |= Self::release_cached_build(child);
-        }
-        released
+    /// The number of plan checks of the current thread.
+    #[cfg(test)]
+    pub(crate) fn plan_checks() -> usize {
+        PLAN_CHECKS.with(|checks| checks.get())
     }
 
-    /// Drops the cached build side and returns whether there was one to drop.
-    fn release(&self) -> bool {
+    /// Stops every stage of `plan` and returns the memory of their build sides to the pool of the
+    /// query, so the plan that replaces them can ask for it.
+    ///
+    /// The plan is left in place: it is still referenced by the output metadata of the query, and
+    /// a release through this call reaches it as well because every clone of a stage shares one
+    /// evaluation cell.
+    pub(crate) async fn release_cached_build(plan: &Arc<dyn ExecutionPlan>) {
+        // Iterative, like the depth validation of the plan: a plan may be deeper than the stack.
+        let mut pending = vec![plan.clone()];
+        while let Some(plan) = pending.pop() {
+            if let Some(stage) = plan.downcast_ref::<MaterializeExec>() {
+                stage.release().await;
+                continue;
+            }
+            pending.extend(plan.children().into_iter().cloned());
+        }
+    }
+
+    /// Stops the build side of the stage and returns its memory to the pool of the query.
+    ///
+    /// A build side that is still being read holds the reservation of the batches it already
+    /// collected, and the shared future it runs in stays alive in the evaluation cell of the
+    /// stage. Cancelling it and awaiting its end drops those batches here, instead of leaving them
+    /// with a future that nobody polls again, for the whole life of the plan the query abandoned.
+    async fn release(&self) {
+        self.inner.released.store(true, Ordering::SeqCst);
+        // `send_replace` also stores when the build side subscribed already or not at all.
+        self.inner.cancelled.send_replace(true);
+
         let Some(evaluation) = self.inner.evaluation.get() else {
-            return false;
+            return;
         };
-        match evaluation.clone().now_or_never() {
-            Some(Ok(build)) => build.release(),
-            // A failed or in-flight evaluation holds nothing the pool could be given back.
-            Some(Err(_)) | None => false,
+        if let Ok(build) = evaluation.clone().await {
+            build.release();
         }
     }
 
@@ -285,21 +344,24 @@ impl MaterializeExec {
     /// [`DataFusionError::Shared`], which keeps the original error in its chain.
     pub async fn materialize(&self, context: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
         let build = self.inner.build.clone();
+        let cancelled = self.inner.cancelled.subscribe();
         let evaluation = self
             .inner
             .evaluation
-            .get_or_init(|| std::future::ready(Self::evaluate(build, context).boxed().shared()))
+            .get_or_init(|| {
+                std::future::ready(Self::evaluate(build, context, cancelled).boxed().shared())
+            })
             .await
             .clone();
 
-        let build = evaluation
-            .await
-            .map_err(|error| DataFusionError::from(&error))?;
-        build.batches().ok_or_else(|| {
-            DataFusionError::Execution(
-                "the cached build side of the broadcast materialization was released".to_string(),
-            )
-        })
+        let outcome = evaluation.await;
+        // A stage the query abandoned reports it, whether its build side failed, was cancelled or
+        // had already finished.
+        if self.inner.released.load(Ordering::SeqCst) {
+            return Err(released_error());
+        }
+        let build = outcome.map_err(|error| DataFusionError::from(&error))?;
+        build.batches().ok_or_else(released_error)
     }
 
     /// Rebuilds the stage over `build` with an empty evaluation cell: the cached outcome
@@ -310,7 +372,20 @@ impl MaterializeExec {
 
     /// Fully consumes the build side, whatever its size, as long as the memory pool of the query
     /// holds the batches it collects.
-    async fn evaluate(build: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>) -> Evaluation {
+    ///
+    /// The read stops when the query abandons the stage: the batches collected so far and their
+    /// reservation are dropped with this future.
+    async fn evaluate(
+        build: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+        mut cancelled: watch::Receiver<bool>,
+    ) -> Evaluation {
+        // The receiver marks the current value as seen when it is created, so the state is read
+        // once here: a stage that was already abandoned does not start reading at all.
+        if *cancelled.borrow() {
+            return Err(Arc::new(cancelled_error()));
+        }
+
         // The build side is distributed by region: the physical optimizer coalesces its
         // partitions from the `SinglePartition` requirement below, so every region of the build
         // side is broadcast rather than only the first one.
@@ -329,7 +404,15 @@ impl MaterializeExec {
         let mut counter = RecordBatchMemoryCounter::new();
 
         let mut batches = Vec::new();
-        while let Some(batch) = stream.next().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(Arc::new(cancelled_error())),
+                next = stream.next() => next,
+            };
+            let Some(batch) = next else {
+                break;
+            };
             let batch = batch.map_err(Arc::new)?;
             let requested = counter.count_batch(&batch);
             reservation.try_grow(requested).map_err(|source| {
@@ -456,6 +539,121 @@ pub(crate) mod test_support {
     use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_common::{DataFusionError, Result};
     use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
+
+    /// Emits `batches`, then never produces another batch, and reports whether its stream was
+    /// dropped: a build side whose next batch never arrives.
+    #[derive(Debug)]
+    pub(crate) struct PendingBuild {
+        batches: Vec<RecordBatch>,
+        schema: SchemaRef,
+        properties: Arc<PlanProperties>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl PendingBuild {
+        pub(crate) fn new(
+            batches: Vec<RecordBatch>,
+            schema: SchemaRef,
+        ) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema.clone()),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            ));
+            (
+                Arc::new(Self {
+                    batches,
+                    schema,
+                    properties,
+                    dropped: dropped.clone(),
+                }),
+                dropped,
+            )
+        }
+    }
+
+    impl DisplayAs for PendingBuild {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "PendingBuild")
+        }
+    }
+
+    impl ExecutionPlan for PendingBuild {
+        fn name(&self) -> &str {
+            "PendingBuild"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            let stream = PendingStream {
+                batches: self.batches.clone().into_iter(),
+                dropped: self.dropped.clone(),
+            };
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                stream,
+            )))
+        }
+    }
+
+    /// Yields its batches and then never produces another one, and counts its drop.
+    struct PendingStream {
+        batches: std::vec::IntoIter<RecordBatch>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl futures_util::Stream for PendingStream {
+        type Item = Result<RecordBatch>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            match self.batches.next() {
+                Some(batch) => std::task::Poll::Ready(Some(Ok(batch))),
+                // The next batch never arrives, and the reader is not woken up: it only makes
+                // progress when the query cancels it.
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    impl Drop for PendingStream {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     /// Emits `batches` as its only partition and counts every execution.
     #[derive(Debug)]
@@ -699,7 +897,7 @@ pub(crate) mod test_support {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::test_support::{CountingBuild, FailingBuild};
+    use super::test_support::{CountingBuild, FailingBuild, PendingBuild};
     use super::*;
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -949,16 +1147,14 @@ mod tests {
         assert_eq!(build, exec.materialize(context.clone()).await.unwrap());
         assert_eq!(held, pool.reserved());
 
-        assert!(MaterializeExec::release_cached_build(&plan));
+        MaterializeExec::release_cached_build(&plan).await;
         assert_eq!(
             0,
             pool.reserved(),
             "the reservation of the released build side is returned to the pool"
         );
-        assert!(
-            !MaterializeExec::release_cached_build(&plan),
-            "a build side is released once"
-        );
+        MaterializeExec::release_cached_build(&plan).await;
+        assert_eq!(0, pool.reserved(), "a build side is released once");
 
         let err = exec
             .materialize(context)
@@ -972,6 +1168,73 @@ mod tests {
             1,
             execution_count(&executions),
             "a released stage reads its build side again instead of reporting the release"
+        );
+    }
+
+    /// A build side that is still being read is cancelled when the query abandons the stage: the
+    /// batches it already reserved go back to the pool, its stream is dropped, and the stage
+    /// reports the release to the reader that was still waiting for it.
+    #[tokio::test]
+    async fn releasing_a_stage_that_is_still_reading_cancels_the_build_side() {
+        let build = vec![batch(vec![1i64; 128])];
+        let held = counted_memory(&build);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(held)))
+            .build()
+            .unwrap();
+        let pool = runtime.memory_pool.clone();
+        let context = Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)));
+
+        let (pending, dropped) = PendingBuild::new(build, int64_schema());
+        let exec = MaterializeExec::new(pending);
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec.clone());
+
+        // The build side reads its batch and then waits for one that never arrives.
+        let reader = exec.clone();
+        let reading = tokio::spawn({
+            let context = context.clone();
+            async move { reader.materialize(context).await }
+        });
+        for _ in 0..100 {
+            if pool.reserved() == held {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            held,
+            pool.reserved(),
+            "the batch of the in-flight build side holds its reservation"
+        );
+        assert_eq!(0, dropped.load(Ordering::SeqCst));
+
+        MaterializeExec::release_cached_build(&plan).await;
+        assert_eq!(
+            0,
+            pool.reserved(),
+            "the cancelled build side returns the reservation of its batches"
+        );
+        assert_eq!(
+            1,
+            dropped.load(Ordering::SeqCst),
+            "the build side of the abandoned stage is cancelled"
+        );
+
+        let released = reading
+            .await
+            .unwrap()
+            .expect_err("the stage was released while the build side was still being read");
+        assert!(
+            released.to_string().contains("was released"),
+            "unexpected error: {released}"
+        );
+        let again = exec
+            .materialize(context)
+            .await
+            .expect_err("the stage was released");
+        assert!(
+            again.to_string().contains("was released"),
+            "unexpected error: {again}"
         );
     }
 

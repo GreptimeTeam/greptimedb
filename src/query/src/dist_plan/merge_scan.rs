@@ -974,9 +974,21 @@ impl MergeScanExec {
                 if do_get_result.is_err() {
                     drop(subscriber_rollback.take());
                 }
+                let broadcast_stage = broadcast.is_some();
                 let mut stream = do_get_result.map_err(|e| {
                     MERGE_SCAN_ERRORS_TOTAL.inc();
-                    DataFusionError::External(Box::new(BoxedError::new(e)))
+                    let source = BoxedError::new(e);
+                    // Only a broadcast stage can be replaced by the plan without it, and the
+                    // region fails here before it produced a batch: a datanode that cannot decode
+                    // the payload of the build side (a rolling upgrade) or that runs out of memory
+                    // for its own copy of it fails at this point, and every probe region runs the
+                    // join against a full copy.
+                    if broadcast_stage {
+                        return DataFusionError::External(Box::new(
+                            BroadcastMaterializeError::RemoteRegion { source },
+                        ));
+                    }
+                    DataFusionError::External(Box::new(source))
                 })?;
 
                 if let Some(subscriber_rollback) = subscriber_rollback.as_mut() {
@@ -2714,6 +2726,71 @@ mod tests {
                 .extension(INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY)
                 .is_some(),
             "initial RDF registrations must be present in the do_get query context"
+        );
+    }
+
+    /// A region that fails before its first batch fails the query with the marker error when the
+    /// stage is a broadcast stage: the frontend then runs the plan without the materialized build
+    /// side, instead of failing on a region that cannot decode or hold its copy of the payload.
+    #[tokio::test]
+    async fn failed_do_get_of_a_broadcast_stage_carries_the_marker_error() {
+        let handler = Arc::new(FailingRegionQueryHandler::default());
+        let query_ctx = QueryContext::arc();
+        let state = Arc::new(QueryEngineState::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            Some(handler.clone()),
+            None,
+            None,
+            None,
+            false,
+            Plugins::default(),
+            QueryOptions::default(),
+        ));
+        let task_ctx = task_context_with_engine_state(state, query_ctx.clone());
+
+        let slot_schema = int64_schema(&["a", "b"]);
+        let slot = MaterializedInput::new(
+            Arc::new(DFSchema::try_from(slot_schema.arrow_schema().as_ref().clone()).unwrap()),
+            Vec::new(),
+        );
+        let remote_plan = slot.into_logical_plan();
+        let build_batch = record_batch(
+            slot_schema.clone(),
+            vec![
+                Arc::new(Int64Vector::from_slice([1, 2])) as _,
+                Arc::new(Int64Vector::from_slice([3, 4])) as _,
+            ],
+        );
+        let (build, _) = CountingBuild::new(
+            vec![build_batch.into_df_record_batch()],
+            slot_schema.arrow_schema().clone(),
+        );
+        let exec = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "table"),
+            vec![RegionId::new(1024, 1)],
+            remote_plan,
+            slot_schema.arrow_schema().as_ref(),
+            handler,
+            query_ctx,
+            1,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
+            build,
+        ))));
+
+        let mut stream = common_recordbatch::adapter::RecordBatchStreamAdapter::try_new(
+            exec.to_stream(task_ctx, 0).unwrap(),
+        )
+        .unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            BroadcastMaterializeError::is_in_chain(&error),
+            "the failure of a region of the build side must carry the marker, got: {error}"
         );
     }
 
