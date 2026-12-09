@@ -415,11 +415,11 @@ struct FlowScanDecision {
     skip_sst_files: bool,
     /// Whether this source scan must enforce the exact sequence range.
     exact_sequence_range: bool,
-    /// Whether the read bounds rows with cursor pieces instead of the handle's admission
+    /// Whether the read bounds rows with cursor shards instead of the handle's admission
     /// barrier, so a file adopted from another region is split into consumed and unconsumed
     /// rows.
     read_row_sequence: bool,
-    /// The cursor pieces the executing holder reads, keyed by the region that allocated the
+    /// The cursor shards the executing holder reads, keyed by the region that allocated the
     /// numbers. Only a physical row-sequence read carries them.
     creator_cursor_shards: Option<Arc<BTreeMap<u64, Vec<CursorShard>>>>,
 }
@@ -465,8 +465,8 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
     let apply_incremental = flow_extensions.validate_for_scan(region_id)?;
 
     // A region's own memtables and files carry numbers this region allocated, but a region-level
-    // bound cannot tell which piece a row belongs to, so it starts after the least advanced one.
-    // Another creator's pieces bound numbers this region never allocated, so they are no floor
+    // bound cannot tell which shard a row belongs to, so it starts after the least advanced one.
+    // Another creator's shards bound numbers this region never allocated, so they are no floor
     // here, and the holder's own snapshot stays the upper bound it always was.
     let memtable_min_sequence = if apply_incremental {
         flow_extensions.own_cursor(region_id)
@@ -487,19 +487,19 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         && memtable_min_sequence.is_some()
         && flow_extensions.incremental_mode == Some(FlowIncrementalMode::MemtableOnly);
 
-    // Only an exact incremental delta can act on a piece cursor: a memtable-only read never
+    // Only an exact incremental delta can act on a shard cursor: a memtable-only read never
     // carries row sequences, so it must not opt into a physical-sequence read.
     let read_row_sequence = apply_incremental
         && flow_extensions.read_row_sequence
         && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
 
-    // A payload that states its cursors piece by piece states expressions and upper bounds a
+    // A payload that states its cursors shard by shard states expressions and upper bounds a
     // request built from region-level numbers cannot carry. Refuse it rather than read it
     // without what it states.
-    if flow_extensions.states_piece_cursors() && !read_row_sequence {
+    if flow_extensions.states_shard_cursors() && !read_row_sequence {
         return InvalidQueryContextExtensionSnafu {
             reason: format!(
-                "{} states per-piece cursors, which only a physical piece read enforces: {}={} \
+                "{} states per-shard cursors, which only a physical shard read enforces: {}={} \
                  and {}=true are required.",
                 FLOW_INCREMENTAL_AFTER_SEQS,
                 FLOW_INCREMENTAL_MODE,
@@ -521,7 +521,7 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
             && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange),
         read_row_sequence,
         // A physical-sequence read is the only read that compares a row of an adopted file
-        // against the domain its number came from, so it is the only one that needs the pieces of
+        // against the domain its number came from, so it is the only one that needs the shards of
         // the creator it adopted from. The entries selected are this holder's own; grouping them
         // by creator is this lowering, not a second map on the wire.
         creator_cursor_shards: if read_row_sequence {
@@ -1301,17 +1301,17 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Two pieces of one creator reach the scan request with their own bounds: a single
-    /// region-level lower/upper bound would deliver the rows of the piece it dropped, or drop
-    /// those of the piece still owed.
+    /// Two shards of one creator reach the scan request with their own bounds: a single
+    /// region-level lower/upper bound would deliver the rows of the shard it dropped, or drop
+    /// those of the shard still owed.
     #[test]
-    fn test_scan_request_from_sequence_range_context_carries_every_piece() {
+    fn test_scan_request_from_sequence_range_context_carries_every_shard() {
         let region_id = test_region_id();
         let low = slice_expr(0, 50);
         let high = slice_expr(50, 100);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":{},"seq":10,"until":20}},{{"creator":{},"expr":{},"seq":30,"until":45}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":{},"seq":10,"until":20}},{{"creator":{},"expr":{},"seq":30,"until":45}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64(),
                 serde_json::to_string(&low).unwrap(),
@@ -1335,7 +1335,7 @@ mod tests {
                 ]
             )])
         );
-        // The request envelope is the least advanced piece, not the cursor of any row.
+        // The request envelope is the least advanced shard, not the cursor of any row.
         assert_eq!(request.memtable_min_sequence, Some(10));
         assert_eq!(request.memtable_max_sequence, Some(60));
     }
@@ -1349,7 +1349,7 @@ mod tests {
         let low = slice_expr(0, 50);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":5,"until":50}},{{"creator":{},"expr":{},"seq":2,"until":900}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":5,"until":50}},{{"creator":{},"expr":{},"seq":2,"until":900}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64(),
                 foreign_region_id.as_u64(),
@@ -1380,12 +1380,12 @@ mod tests {
         assert_eq!(request.memtable_max_sequence, Some(100));
     }
 
-    /// Each holder reads the pieces stated for it and no other: two holders may each owe a piece
-    /// of the same creator, and one holder may owe pieces of several creators. A piece states the
+    /// Each holder reads the shards stated for it and no other: two holders may each owe a shard
+    /// of the same creator, and one holder may owe shards of several creators. A shard states the
     /// creator it belongs to and is compared against that creator's numbers, never across
     /// creators.
     #[test]
-    fn test_scan_request_from_sequence_range_context_selects_the_executing_holders_pieces() {
+    fn test_scan_request_from_sequence_range_context_selects_the_executing_holders_shards() {
         let region_id = test_region_id();
         let other_holder_id = RegionId::new(region_id.table_id(), 2);
         let shared_creator_id = RegionId::new(region_id.table_id(), 3);
@@ -1394,7 +1394,7 @@ mod tests {
         let high = slice_expr(50, 100);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":{},"seq":10,"until":20}},{{"creator":{},"expr":null,"seq":40}}]}},"{}":{{"version":3,"pieces":[{{"creator":{},"expr":{},"seq":30,"until":45}},{{"creator":{},"expr":null,"seq":2,"until":9}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":{},"seq":10,"until":20}},{{"creator":{},"expr":null,"seq":40}}]}},"{}":{{"version":3,"shards":[{{"creator":{},"expr":{},"seq":30,"until":45}},{{"creator":{},"expr":null,"seq":2,"until":9}}]}}}}"#,
                 region_id.as_u64(),
                 shared_creator_id.as_u64(),
                 serde_json::to_string(&low).unwrap(),
@@ -1423,25 +1423,25 @@ mod tests {
                     ]
                 ),
             ]),
-            "the other holder's piece of the same creator is not this read's"
+            "the other holder's shard of the same creator is not this read's"
         );
-        // The creator is stated by each piece and survives the lowering: the entry of region 3
-        // carries region 3, and the holder's own piece names the holder, which allocated its
-        // numbers. Nothing is attributed from the key the piece was grouped under.
+        // The creator is stated by each shard and survives the lowering: the entry of region 3
+        // carries region 3, and the holder's own shard names the holder, which allocated its
+        // numbers. Nothing is attributed from the key the shard was grouped under.
         let stated = request.creator_cursor_shards.as_deref().unwrap();
         assert_eq!(
             stated[&shared_creator_id.as_u64()]
                 .first()
-                .map(|piece| piece.creator),
+                .map(|shard| shard.creator),
             Some(shared_creator_id.as_u64()),
-            "the foreign piece keeps the region that allocated its numbers"
+            "the foreign shard keeps the region that allocated its numbers"
         );
         assert_eq!(
             stated[&region_id.as_u64()]
                 .first()
-                .map(|piece| piece.creator),
+                .map(|shard| shard.creator),
             Some(region_id.as_u64()),
-            "the holder's own piece names the holder, which allocated its numbers"
+            "the holder's own shard names the holder, which allocated its numbers"
         );
         assert_eq!(request.memtable_min_sequence, Some(40));
         assert_eq!(request.memtable_max_sequence, Some(60));
@@ -1471,16 +1471,16 @@ mod tests {
     }
 
     /// Routing decides which regions take part, not the payload. A holder the payload does not
-    /// name still reads an exact physical piece read whose piece map is explicitly empty: the
+    /// name still reads an exact physical shard read whose shard map is explicitly empty: the
     /// engine refuses that against the layout it holds, so the read neither silently returns
     /// nothing new nor fails here as if the region were missing from the payload.
     #[test]
-    fn test_scan_request_from_sequence_range_context_lowers_an_unlisted_holder_to_no_piece() {
+    fn test_scan_request_from_sequence_range_context_lowers_an_unlisted_holder_to_no_shard() {
         let region_id = test_region_id();
         let listed_holder_id = RegionId::new(region_id.table_id(), 2);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
                 listed_holder_id.as_u64(),
                 listed_holder_id.as_u64(),
             ),
@@ -1494,7 +1494,7 @@ mod tests {
         assert_eq!(
             request.creator_cursor_shards,
             Some(Arc::new(BTreeMap::new())),
-            "an empty piece map is stated, not left absent"
+            "an empty shard map is stated, not left absent"
         );
         assert_eq!(request.memtable_min_sequence, None);
         assert_eq!(request.memtable_max_sequence, Some(60));
@@ -1503,7 +1503,7 @@ mod tests {
     }
 
     /// A region stated as one number is its complete value domain, which is what the engine
-    /// reads as a whole-domain piece.
+    /// reads as a whole-domain shard.
     #[test]
     fn test_scan_request_from_sequence_range_context_reads_a_scalar_as_whole_domain() {
         let region_id = test_region_id();
@@ -1534,7 +1534,7 @@ mod tests {
         let region_id = test_region_id();
         let foreign_region_id = RegionId::new(region_id.table_id(), 2);
         let bounded = format!(
-            r#"{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":2,"until":9}}]}}"#,
+            r#"{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":2,"until":9}}]}}"#,
             foreign_region_id.as_u64()
         );
 
@@ -1587,8 +1587,8 @@ mod tests {
     }
 
     /// A region-level payload that does not opt in keeps the legacy sequence-range read: no
-    /// physical row sequences, no cursor pieces, and the same envelope it always carried. A
-    /// piece payload in the same mode is refused instead (see the refusal test below).
+    /// physical row sequences, no cursor shards, and the same envelope it always carried. A
+    /// shard payload in the same mode is refused instead (see the refusal test below).
     #[test]
     fn test_scan_request_from_sequence_range_context_without_the_opt_in_stays_legacy() {
         let region_id = test_region_id();
@@ -1642,21 +1642,21 @@ mod tests {
         assert_eq!(request.memtable_min_sequence, Some(55));
     }
 
-    /// A sink scan keeps behaving like a plain read, piece cursors included, and a piece payload
+    /// A sink scan keeps behaving like a plain read, shard cursors included, and a shard payload
     /// neither reaches it nor refuses it.
     #[test]
     fn test_scan_request_from_sequence_range_context_keeps_sink_scans_plain() {
         let region_id = test_region_id();
-        let pieces = format!(
-            r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
+        let shards = format!(
+            r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
             region_id.as_u64(),
             region_id.as_u64()
         );
 
-        let opted_in = opted_in_sequence_range_context(pieces.clone(), &[(region_id, 60)]);
+        let opted_in = opted_in_sequence_range_context(shards.clone(), &[(region_id, 60)]);
         let unopted = QueryContextBuilder::default()
             .extensions(HashMap::from([
-                (FLOW_INCREMENTAL_AFTER_SEQS.to_string(), pieces),
+                (FLOW_INCREMENTAL_AFTER_SEQS.to_string(), shards),
                 (
                     FLOW_SINK_TABLE_ID.to_string(),
                     region_id.table_id().to_string(),
@@ -1687,7 +1687,7 @@ mod tests {
         let region_id = test_region_id();
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":9}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":9}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64()
             ),
@@ -1707,7 +1707,7 @@ mod tests {
         let region_id = test_region_id();
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"upper":20}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"upper":20}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64()
             ),
@@ -1719,15 +1719,15 @@ mod tests {
         assert!(format!("{err}").contains("unknown field"));
     }
 
-    /// Two pieces of one creator for the same value domain state two different cursors, and
+    /// Two shards of one creator for the same value domain state two different cursors, and
     /// nothing says which one bounds a row.
     #[test]
-    fn test_scan_request_from_sequence_range_context_refuses_an_ambiguous_piece() {
+    fn test_scan_request_from_sequence_range_context_refuses_an_ambiguous_shard() {
         let region_id = test_region_id();
         let expr = slice_expr(0, 50);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":{},"seq":10}},{{"creator":{},"expr":{},"seq":4}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":{},"seq":10}},{{"creator":{},"expr":{},"seq":4}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64(),
                 serde_json::to_string(&expr).unwrap(),
@@ -1742,11 +1742,11 @@ mod tests {
         assert!(format!("{err}").contains("more than one cursor"));
     }
 
-    /// A piece payload states expressions and upper bounds that a request built from
+    /// A shard payload states expressions and upper bounds that a request built from
     /// region-level numbers cannot carry. Without the opt-in the lowering refuses it instead of
     /// reading it as the region-level minimum.
     #[test]
-    fn test_scan_request_from_sequence_range_context_refuses_pieces_without_the_opt_in() {
+    fn test_scan_request_from_sequence_range_context_refuses_shards_without_the_opt_in() {
         let region_id = test_region_id();
         let query_ctx = QueryContextBuilder::default()
             .extensions(HashMap::from([
@@ -1757,7 +1757,7 @@ mod tests {
                 (
                     FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                     format!(
-                        r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
+                        r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
                         region_id.as_u64(),
                         region_id.as_u64()
                     ),
@@ -1773,10 +1773,10 @@ mod tests {
         assert!(message.contains(FLOW_INCREMENTAL_AFTER_SEQS), "{message}");
     }
 
-    /// A mode that never reads row sequences cannot enforce a piece payload either, even when
+    /// A mode that never reads row sequences cannot enforce a shard payload either, even when
     /// the query states the opt-in.
     #[test]
-    fn test_scan_request_from_memtable_only_context_refuses_pieces() {
+    fn test_scan_request_from_memtable_only_context_refuses_shards() {
         let region_id = test_region_id();
         let query_ctx = QueryContextBuilder::default()
             .extensions(HashMap::from([
@@ -1787,7 +1787,7 @@ mod tests {
                 (
                     FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                     format!(
-                        r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
+                        r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
                         region_id.as_u64(),
                         region_id.as_u64()
                     ),
@@ -1801,16 +1801,16 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
     }
 
-    /// A piece payload with no mode at all is refused too: it would otherwise become the
-    /// region-level read the piece form exists to replace.
+    /// A shard payload with no mode at all is refused too: it would otherwise become the
+    /// region-level read the shard form exists to replace.
     #[test]
-    fn test_scan_request_from_incremental_context_refuses_pieces_without_a_mode() {
+    fn test_scan_request_from_incremental_context_refuses_shards_without_a_mode() {
         let region_id = test_region_id();
         let query_ctx = QueryContextBuilder::default()
             .extensions(HashMap::from([(
                 FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                 format!(
-                    r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10}}]}}}}"#,
+                    r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10}}]}}}}"#,
                     region_id.as_u64(),
                     region_id.as_u64()
                 ),
@@ -1822,14 +1822,14 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
     }
 
-    /// A repeated field inside a piece is refused at the lowering: raw JSON is required to state
+    /// A repeated field inside a shard is refused at the lowering: raw JSON is required to state
     /// it, and a covering map would keep the last `until` and widen the read.
     #[test]
-    fn test_scan_request_from_sequence_range_context_refuses_a_repeated_piece_field() {
+    fn test_scan_request_from_sequence_range_context_refuses_a_repeated_shard_field() {
         let region_id = test_region_id();
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":20,"until":60}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20,"until":60}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64()
             ),
@@ -1842,15 +1842,15 @@ mod tests {
         assert!(format!("{err}").contains("duplicate field"));
     }
 
-    /// The lowering carries the pieces without the terminal-watermark (report) intent: no
-    /// `flow.return_region_seq` is stated, and nothing about the pieces depends on it.
+    /// The lowering carries the shards without the terminal-watermark (report) intent: no
+    /// `flow.return_region_seq` is stated, and nothing about the shards depends on it.
     #[test]
-    fn test_scan_request_from_sequence_range_context_carries_pieces_without_the_watermark_intent() {
+    fn test_scan_request_from_sequence_range_context_carries_shards_without_the_watermark_intent() {
         let region_id = test_region_id();
         let low = slice_expr(0, 50);
         let query_ctx = opted_in_sequence_range_context(
             format!(
-                r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":{},"seq":10,"until":20}}]}}}}"#,
+                r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":{},"seq":10,"until":20}}]}}}}"#,
                 region_id.as_u64(),
                 region_id.as_u64(),
                 serde_json::to_string(&low).unwrap()

@@ -31,7 +31,7 @@ use crate::error::{Error, InvalidQueryContextExtensionSnafu, Result};
 pub const FLOW_INCREMENTAL_AFTER_SEQS: &str = "flow.incremental_after_seqs";
 pub const FLOW_INCREMENTAL_MODE: &str = "flow.incremental_mode";
 /// Opts an incremental read into comparing a row's physical sequence against the
-/// [`FlowQueryExtensions::incremental_after_pieces`] cursors, which is what lets a scan split a
+/// [`FlowQueryExtensions::incremental_after_shards`] cursors, which is what lets a scan split a
 /// file it adopted from another region into consumed and unconsumed rows. Only Flow's
 /// `sequence_range` delta sets it.
 pub const FLOW_READ_ROW_SEQUENCE: &str = "flow.read_row_sequence";
@@ -220,22 +220,22 @@ pub struct FlowQueryExtensions {
     /// states for it: the region consumed its own complete value domain.
     ///
     /// Set only for a payload that states every region as one number. A payload that states any
-    /// region's cursors piece by piece is carried in [`Self::incremental_after_pieces`] instead,
-    /// so a region-level number is never derived from piece cursors and no stated bound is
+    /// region's cursors shard by shard is carried in [`Self::incremental_after_shards`] instead,
+    /// so a region-level number is never derived from shard cursors and no stated bound is
     /// dropped.
     pub incremental_after_seqs: Option<HashMap<u64, u64>>,
-    /// Maps a region that executes a read (the holder) -> every cursor piece that read owes, each
+    /// Maps a region that executes a read (the holder) -> every cursor shard that read owes, each
     /// stating the region that allocated its numbers in [`CursorShard::creator`].
     ///
-    /// A piece bounds the rows of the value domain [`CursorShard::partition_expr`] selects with
-    /// `seq < row sequence <= until`. Set for a payload that states any holder's cursors piece by
-    /// piece; a region that payload states as one number contributes its single whole-domain piece
-    /// of its own ([`CursorShard::whole_domain`]). Only a physical piece read can enforce these
+    /// A shard bounds the rows of the value domain [`CursorShard::partition_expr`] selects with
+    /// `seq < row sequence <= until`. Set for a payload that states any holder's cursors shard by
+    /// shard; a region that payload states as one number contributes its single whole-domain shard
+    /// of its own ([`CursorShard::whole_domain`]). Only a physical shard read can enforce these
     /// bounds.
-    pub incremental_after_pieces: Option<HashMap<u64, Vec<CursorShard>>>,
+    pub incremental_after_shards: Option<HashMap<u64, Vec<CursorShard>>>,
     /// Incremental read mode requested by the caller.
     pub incremental_mode: Option<FlowIncrementalMode>,
-    /// Whether the read bounds rows with [`Self::incremental_after_pieces`] instead of the
+    /// Whether the read bounds rows with [`Self::incremental_after_shards`] instead of the
     /// handle's admission barrier ([`FLOW_READ_ROW_SEQUENCE`]).
     pub read_row_sequence: bool,
     /// Whether the caller expects per-region watermark metadata in terminal metrics.
@@ -277,13 +277,13 @@ impl FlowQueryExtensions {
             })
             .transpose()?;
 
-        let (incremental_after_seqs, incremental_after_pieces) = match extensions
+        let (incremental_after_seqs, incremental_after_shards) = match extensions
             .get(FLOW_INCREMENTAL_AFTER_SEQS)
             .map(|value| parse_incremental_after_seqs(value.as_str()))
             .transpose()?
         {
             Some(ParsedCursors::Scalars(scalars)) => (Some(scalars), None),
-            Some(ParsedCursors::Pieces(pieces)) => (None, Some(pieces)),
+            Some(ParsedCursors::Shards(shards)) => (None, Some(shards)),
             None => (None, None),
         };
 
@@ -320,7 +320,7 @@ impl FlowQueryExtensions {
             } else {
                 FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
             };
-            if incremental_after_seqs.is_none() && incremental_after_pieces.is_none() {
+            if incremental_after_seqs.is_none() && incremental_after_shards.is_none() {
                 return Err(invalid_query_context_extension(format!(
                     "{} is required when {}={}.",
                     FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, mode
@@ -329,9 +329,9 @@ impl FlowQueryExtensions {
             let states_a_cursor = incremental_after_seqs
                 .as_ref()
                 .is_some_and(|cursors| !cursors.is_empty())
-                || incremental_after_pieces
+                || incremental_after_shards
                     .as_ref()
-                    .is_some_and(|pieces| !pieces.is_empty());
+                    .is_some_and(|shards| !shards.is_empty());
             if !states_a_cursor {
                 return Err(invalid_query_context_extension(format!(
                     "{} must not be empty when {}={}.",
@@ -342,7 +342,7 @@ impl FlowQueryExtensions {
 
         Ok(Some(Self {
             incremental_after_seqs,
-            incremental_after_pieces,
+            incremental_after_shards,
             incremental_mode,
             read_row_sequence,
             return_region_seq,
@@ -372,11 +372,11 @@ impl FlowQueryExtensions {
             }
 
             // The region-keyed form states one number per region it read, so a region it does
-            // not name has no cursor at all. The holder-keyed form states the pieces of each
+            // not name has no cursor at all. The holder-keyed form states the shards of each
             // holder that reads them, and a holder it does not name still reads: routing decides
             // which regions take part, not the payload, so that holder is lowered to an empty
-            // piece map the engine refuses on the layout it holds.
-            if !self.states_piece_cursors()
+            // shard map the engine refuses on the layout it holds.
+            if !self.states_shard_cursors()
                 && !self
                     .incremental_after_seqs
                     .as_ref()
@@ -392,41 +392,41 @@ impl FlowQueryExtensions {
         Ok(self.states_cursors())
     }
 
-    /// Whether the payload states a holder's cursors piece by piece instead of as one
+    /// Whether the payload states a holder's cursors shard by shard instead of as one
     /// region-level number.
     ///
-    /// Such a payload states the expressions, creators and upper bounds a piece read filters
+    /// Such a payload states the expressions, creators and upper bounds a shard read filters
     /// rows with, and none of them survive in a request built from region-level numbers alone.
-    pub fn states_piece_cursors(&self) -> bool {
-        self.incremental_after_pieces.is_some()
+    pub fn states_shard_cursors(&self) -> bool {
+        self.incremental_after_shards.is_some()
     }
 
     /// Whether the payload states a cursor for any region, in either form.
     fn states_cursors(&self) -> bool {
-        self.incremental_after_seqs.is_some() || self.incremental_after_pieces.is_some()
+        self.incremental_after_seqs.is_some() || self.incremental_after_shards.is_some()
     }
 
     pub fn should_collect_region_watermark(&self) -> bool {
         should_collect_region_watermark(self.return_region_seq, self.states_cursors())
     }
 
-    /// The cursor of the least advanced piece `holder` owes for the rows it allocated itself.
+    /// The cursor of the least advanced shard `holder` owes for the rows it allocated itself.
     ///
-    /// A read of the holder's own memtables and files cannot tell which piece a row belongs to,
+    /// A read of the holder's own memtables and files cannot tell which shard a row belongs to,
     /// so it has to start after the least advanced one: the highest bound would drop the rows of
-    /// a piece that has not been consumed yet. The result is a lower pruning bound for the whole
+    /// a shard that has not been consumed yet. The result is a lower pruning bound for the whole
     /// read, not the cursor of any row, and it is never written back as a cursor.
     ///
-    /// Only the holder's own pieces state anything about those rows. Another creator's numbers
+    /// Only the holder's own shards state anything about those rows. Another creator's numbers
     /// were allocated in a domain the holder does not own, so they are no floor for its
-    /// memtables, and a holder that states no piece of its own has no floor at all.
+    /// memtables, and a holder that states no shard of its own has no floor at all.
     pub fn own_cursor(&self, holder: RegionId) -> Option<SequenceNumber> {
-        match &self.incremental_after_pieces {
+        match &self.incremental_after_shards {
             Some(holders) => holders
                 .get(&holder.as_u64())?
                 .iter()
-                .filter(|piece| piece.creator == holder.as_u64())
-                .map(|piece| piece.seq)
+                .filter(|shard| shard.creator == holder.as_u64())
+                .map(|shard| shard.seq)
                 .min(),
             None => self
                 .incremental_after_seqs
@@ -436,31 +436,31 @@ impl FlowQueryExtensions {
         }
     }
 
-    /// The cursor pieces `holder` reads, keyed by the region that allocated their numbers, as a
+    /// The cursor shards `holder` reads, keyed by the region that allocated their numbers, as a
     /// scan request carries them.
     ///
-    /// Only a physical piece read of an adopted file needs them: it is the only read that
-    /// compares a row's number against the domain the number was allocated in. The pieces are
+    /// Only a physical shard read of an adopted file needs them: it is the only read that
+    /// compares a row's number against the domain the number was allocated in. The shards are
     /// carried as stated: the snapshot upper bound of the scanned region says nothing about the
     /// numbers another region allocated, so it must not cap their bounds. A region-keyed payload
-    /// contributes one whole-domain piece of the region itself
+    /// contributes one whole-domain shard of the region itself
     /// ([`CursorShard::whole_domain`]).
     ///
-    /// A holder the payload does not name reads no piece. The map is then empty rather than
-    /// absent: the holder still takes part in the read, and stating no piece is a claim the
+    /// A holder the payload does not name reads no shard. The map is then empty rather than
+    /// absent: the holder still takes part in the read, and stating no shard is a claim the
     /// engine refuses on the layout it holds instead of reading the rows as already consumed.
     pub fn holder_cursor_shards(
         &self,
         holder: RegionId,
     ) -> Option<Arc<BTreeMap<u64, Vec<CursorShard>>>> {
         let holder_id = holder.as_u64();
-        if let Some(holders) = &self.incremental_after_pieces {
+        if let Some(holders) = &self.incremental_after_shards {
             let mut by_creator: BTreeMap<u64, Vec<CursorShard>> = BTreeMap::new();
-            for piece in holders.get(&holder_id).map(Vec::as_slice).unwrap_or(&[]) {
+            for shard in holders.get(&holder_id).map(Vec::as_slice).unwrap_or(&[]) {
                 by_creator
-                    .entry(piece.creator)
+                    .entry(shard.creator)
                     .or_default()
-                    .push(piece.clone());
+                    .push(shard.clone());
             }
             return Some(Arc::new(by_creator));
         }
@@ -515,17 +515,17 @@ fn should_collect_region_watermark(
 }
 
 /// Version marker of the holder-keyed cursor form. A reader refuses a version it does not know,
-/// and names the one it replaced: version 2 keyed its pieces by the region that allocated the
+/// and names the one it replaced: version 2 keyed its shards by the region that allocated the
 /// numbers, which is a different statement from the region that reads them.
 const CURSOR_SHARD_VERSION: u64 = 3;
 
 /// The two shapes [`FLOW_INCREMENTAL_AFTER_SEQS`] has taken, kept apart so that a region-level
-/// number is never mistaken for a holder's pieces (or the reverse).
+/// number is never mistaken for a holder's shards (or the reverse).
 enum ParsedCursors {
     /// Region-keyed: one number per region, the region's complete value domain.
     Scalars(HashMap<u64, SequenceNumber>),
-    /// Holder-keyed: at least one holder stated its cursors piece by piece.
-    Pieces(HashMap<u64, Vec<CursorShard>>),
+    /// Holder-keyed: at least one holder stated its cursors shard by shard.
+    Shards(HashMap<u64, Vec<CursorShard>>),
 }
 
 /// Parses [`FLOW_INCREMENTAL_AFTER_SEQS`] in every shape it has taken.
@@ -533,17 +533,17 @@ enum ParsedCursors {
 /// * region-keyed: `{"<region_id>": seq}` — the region consumed its own complete value domain
 ///   ([`CursorShard::whole_domain`]). This is what a producer that only knows a region-level
 ///   cursor states, and it means exactly what it always meant;
-/// * holder-keyed: `{"<holder_region_id>": {"version": 3, "pieces": [{"creator": <region id>,
+/// * holder-keyed: `{"<holder_region_id>": {"version": 3, "shards": [{"creator": <region id>,
 ///   "expr": "<partition expr json>" | null, "seq": seq, "until": seq?}, ...]}}` — every cursor
-///   piece the read of that holder owes, each stating the region that allocated its numbers,
+///   shard the read of that holder owes, each stating the region that allocated its numbers,
 ///   `null` selecting that creator's complete value domain. `until` is optional, and an absent
 ///   key and an explicit `null` both state no upper bound.
 ///
-/// A payload that states any holder piece by piece is read as piece cursors for all of them, so
+/// A payload that states any holder shard by shard is read as shard cursors for all of them, so
 /// no stated creator, expression or bound can be dropped on the way to a scan.
 ///
-/// A missing or unknown `version`, an unknown or repeated field, a repeated holder or piece, a
-/// piece without a creator, a non-expression `expr`, and a bound below its own cursor are
+/// A missing or unknown `version`, an unknown or repeated field, a repeated holder or shard, a
+/// shard without a creator, a non-expression `expr`, and a bound below its own cursor are
 /// refused: each would otherwise silently change which rows the read delivers. A key that spells
 /// an id already stated is a repeated holder, not a new one.
 fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
@@ -555,8 +555,8 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
     })?;
 
     let mut scalars = HashMap::with_capacity(wire.0.len());
-    let mut pieces = HashMap::with_capacity(wire.0.len());
-    let mut states_pieces = false;
+    let mut shards = HashMap::with_capacity(wire.0.len());
+    let mut states_shards = false;
 
     for (raw_holder_id, cursor) in wire.0 {
         let holder_id = raw_holder_id.parse::<u64>().map_err(|_| {
@@ -566,8 +566,8 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
             ))
         })?;
 
-        // Both cursor forms land in `pieces`, so it remembers the ids already stated.
-        if pieces.contains_key(&holder_id) {
+        // Both cursor forms land in `shards`, so it remembers the ids already stated.
+        if shards.contains_key(&holder_id) {
             return Err(invalid_query_context_extension(format!(
                 "Duplicate holder region id {} in {}",
                 raw_holder_id, FLOW_INCREMENTAL_AFTER_SEQS
@@ -577,17 +577,17 @@ fn parse_incremental_after_seqs(value: &str) -> Result<ParsedCursors> {
         match cursor {
             WireCursor::Seq(seq) => {
                 scalars.insert(holder_id, seq);
-                pieces.insert(holder_id, vec![CursorShard::whole_domain(holder_id, seq)]);
+                shards.insert(holder_id, vec![CursorShard::whole_domain(holder_id, seq)]);
             }
-            WireCursor::Pieces(wire) => {
-                states_pieces = true;
-                pieces.insert(holder_id, holder_pieces(holder_id, wire)?);
+            WireCursor::Shards(wire) => {
+                states_shards = true;
+                shards.insert(holder_id, holder_shards(holder_id, wire)?);
             }
         }
     }
 
-    Ok(if states_pieces {
-        ParsedCursors::Pieces(pieces)
+    Ok(if states_shards {
+        ParsedCursors::Shards(shards)
     } else {
         ParsedCursors::Scalars(scalars)
     })
@@ -638,10 +638,10 @@ impl<'de> serde::Deserialize<'de> for UniqueHolders {
 }
 
 /// One holder's cursor as the extension states it: a single number for the region's complete
-/// value domain, or the versioned object that names each piece.
+/// value domain, or the versioned object that names each shard.
 enum WireCursor {
     Seq(SequenceNumber),
-    Pieces(WireHolderPieces),
+    Shards(WireHolderShards),
 }
 
 impl<'de> serde::Deserialize<'de> for WireCursor {
@@ -675,8 +675,8 @@ impl<'de> serde::Deserialize<'de> for WireCursor {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                WireHolderPieces::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-                    .map(WireCursor::Pieces)
+                WireHolderShards::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(WireCursor::Shards)
             }
         }
 
@@ -684,12 +684,12 @@ impl<'de> serde::Deserialize<'de> for WireCursor {
     }
 }
 
-/// The versioned object form of one holder's cursor pieces.
-struct WireHolderPieces {
-    pieces: Vec<WireCursorPiece>,
+/// The versioned object form of one holder's cursor shards.
+struct WireHolderShards {
+    shards: Vec<WireCursorShard>,
 }
 
-impl<'de> serde::Deserialize<'de> for WireHolderPieces {
+impl<'de> serde::Deserialize<'de> for WireHolderShards {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -697,10 +697,10 @@ impl<'de> serde::Deserialize<'de> for WireHolderPieces {
         struct HolderVisitor;
 
         impl<'de> serde::de::Visitor<'de> for HolderVisitor {
-            type Value = WireHolderPieces;
+            type Value = WireHolderShards;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a versioned object of the cursor pieces one region reads")
+                f.write_str("a versioned object of the cursor shards one region reads")
             }
 
             fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
@@ -710,10 +710,10 @@ impl<'de> serde::Deserialize<'de> for WireHolderPieces {
                 use serde::de::Error as _;
 
                 let mut version = None;
-                let mut pieces = None;
+                let mut shards = None;
                 while let Some(field) = map.next_key::<String>()? {
                     match field.as_str() {
-                        // Read before the pieces so a payload stating the version this build
+                        // Read before the shards so a payload stating the version this build
                         // replaced is named as such instead of failing on a field it does not
                         // have.
                         "version" => {
@@ -727,26 +727,26 @@ impl<'de> serde::Deserialize<'de> for WireHolderPieces {
                                 return Err(A::Error::custom(unsupported_cursor_version(stated)));
                             }
                         }
-                        "pieces" => {
-                            if pieces.is_some() {
+                        "shards" => {
+                            if shards.is_some() {
                                 return Err(A::Error::custom(
-                                    "duplicate field `pieces` in a holder cursor object",
+                                    "duplicate field `shards` in a holder cursor object",
                                 ));
                             }
-                            pieces = Some(map.next_value::<Vec<WireCursorPiece>>()?);
+                            shards = Some(map.next_value::<Vec<WireCursorShard>>()?);
                         }
                         other => {
                             return Err(A::Error::custom(format!(
                                 "unknown field `{other}` in a holder cursor object, expected \
-                                 `version` and `pieces`"
+                                 `version` and `shards`"
                             )));
                         }
                     }
                 }
 
-                let Some(pieces) = pieces else {
+                let Some(shards) = shards else {
                     return Err(A::Error::custom(
-                        "missing field `pieces` in a holder cursor object",
+                        "missing field `shards` in a holder cursor object",
                     ));
                 };
                 if version.is_none() {
@@ -754,7 +754,7 @@ impl<'de> serde::Deserialize<'de> for WireHolderPieces {
                         "missing field `version` in a holder cursor object",
                     ));
                 }
-                Ok(WireHolderPieces { pieces })
+                Ok(WireHolderShards { shards })
             }
         }
 
@@ -766,9 +766,9 @@ impl<'de> serde::Deserialize<'de> for WireHolderPieces {
 fn unsupported_cursor_version(stated: u64) -> String {
     if stated == 2 {
         format!(
-            "Unsupported cursor version 2 in {}: a version 2 payload keys its pieces by the \
+            "Unsupported cursor version 2 in {}: a version 2 payload keys its shards by the \
              region that allocated the numbers, not by the region that reads them; this build \
-             reads version {}, which states the creator region inside each piece",
+             reads version {}, which states the creator region inside each shard",
             FLOW_INCREMENTAL_AFTER_SEQS, CURSOR_SHARD_VERSION
         )
     } else {
@@ -779,23 +779,23 @@ fn unsupported_cursor_version(stated: u64) -> String {
     }
 }
 
-/// One cursor piece as the extension states it.
+/// One cursor shard as the extension states it.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireCursorPiece {
-    /// Region that allocated the numbers this piece bounds. Required: one holder reads pieces of
-    /// several creators, so a piece cannot be attributed from the key it sits under.
+struct WireCursorShard {
+    /// Region that allocated the numbers this shard bounds. Required: one holder reads shards of
+    /// several creators, so a shard cannot be attributed from the key it sits under.
     creator: RegionId,
-    /// Identity of the value domain this piece selects.
+    /// Identity of the value domain this shard selects.
     expr: WireExpr,
     seq: WireSeq,
-    /// Inclusive upper bound of the piece's delta. An absent key and an explicit `null` both
+    /// Inclusive upper bound of the shard's delta. An absent key and an explicit `null` both
     /// state no bound.
     #[serde(default)]
     until: Option<WireSeq>,
 }
 
-/// The identity of the value domain a piece selects, `null` for the region's complete value
+/// The identity of the value domain a shard selects, `null` for the region's complete value
 /// domain.
 ///
 /// The key is required and its absence is refused: it is a different statement from an explicit
@@ -855,26 +855,26 @@ impl WireSeq {
     }
 }
 
-/// Turns the pieces one holder's value states into the cursor pieces its read owes.
-fn holder_pieces(holder_id: u64, wire: WireHolderPieces) -> Result<Vec<CursorShard>> {
-    if wire.pieces.is_empty() {
+/// Turns the shards one holder's value states into the cursor shards its read owes.
+fn holder_shards(holder_id: u64, wire: WireHolderShards) -> Result<Vec<CursorShard>> {
+    if wire.shards.is_empty() {
         return Err(invalid_query_context_extension(format!(
-            "Holder region {} states no cursor piece in {}",
+            "Holder region {} states no cursor shard in {}",
             holder_id, FLOW_INCREMENTAL_AFTER_SEQS
         )));
     }
 
-    let mut pieces = Vec::with_capacity(wire.pieces.len());
-    for piece in wire.pieces {
-        let creator = piece.creator;
+    let mut shards = Vec::with_capacity(wire.shards.len());
+    for shard in wire.shards {
+        let creator = shard.creator;
         let creator_id = creator.as_u64();
-        let seq = piece.seq.value(creator_id)?;
-        let until = match piece.until {
+        let seq = shard.seq.value(creator_id)?;
+        let until = match shard.until {
             Some(until) => {
                 let until = until.value(creator_id)?;
                 if until < seq {
                     return Err(invalid_query_context_extension(format!(
-                        "Invalid cursor piece in {} for region {}: upper bound {} sits below its \
+                        "Invalid cursor shard in {} for region {}: upper bound {} sits below its \
                          own cursor {}, which owes no row at all",
                         FLOW_INCREMENTAL_AFTER_SEQS, creator_id, until, seq
                     )));
@@ -883,26 +883,26 @@ fn holder_pieces(holder_id: u64, wire: WireHolderPieces) -> Result<Vec<CursorSha
             }
             None => None,
         };
-        let partition_expr = match piece.expr.0 {
+        let partition_expr = match shard.expr.0 {
             Some(expr) => Some(validate_partition_expr(creator_id, &expr)?),
             None => None,
         };
-        pieces.push(match until {
+        shards.push(match until {
             Some(until) => CursorShard::new(creator_id, partition_expr, seq).with_until(until),
             None => CursorShard::new(creator_id, partition_expr, seq),
         });
     }
 
-    reject_repeated_pieces(holder_id, &pieces)?;
-    Ok(pieces)
+    reject_repeated_shards(holder_id, &shards)?;
+    Ok(shards)
 }
 
-/// Two pieces of one holder that name the same creator and expression state two different
+/// Two shards of one holder that name the same creator and expression state two different
 /// cursors for the same value domain, and nothing in the payload says which of them bounds a row.
-fn reject_repeated_pieces(holder_id: u64, pieces: &[CursorShard]) -> Result<()> {
-    let mut identities = pieces
+fn reject_repeated_shards(holder_id: u64, shards: &[CursorShard]) -> Result<()> {
+    let mut identities = shards
         .iter()
-        .map(|piece| (piece.creator, piece.partition_expr.as_deref()))
+        .map(|shard| (shard.creator, shard.partition_expr.as_deref()))
         .collect::<Vec<_>>();
     identities.sort_unstable();
     if let Some(repeated) = identities.windows(2).find(|pair| pair[0] == pair[1]) {
@@ -1304,20 +1304,20 @@ mod flow_extension_tests {
         assert!(format!("{err}").contains(FLOW_INCREMENTAL_AFTER_SEQS));
     }
 
-    /// The payload a producer of holder pieces writes: the same holder map this build reads back.
-    fn encode_holder_pieces(holders: &HashMap<u64, Vec<CursorShard>>) -> String {
+    /// The payload a producer of holder shards writes: the same holder map this build reads back.
+    fn encode_holder_shards(holders: &HashMap<u64, Vec<CursorShard>>) -> String {
         let encoded = holders
             .iter()
-            .map(|(holder, pieces)| {
-                let pieces = pieces
+            .map(|(holder, shards)| {
+                let shards = shards
                     .iter()
-                    .map(|piece| {
+                    .map(|shard| {
                         let mut encoded = serde_json::Map::from_iter([
-                            ("creator".to_string(), serde_json::json!(piece.creator)),
-                            ("expr".to_string(), serde_json::json!(piece.partition_expr)),
-                            ("seq".to_string(), serde_json::json!(piece.seq)),
+                            ("creator".to_string(), serde_json::json!(shard.creator)),
+                            ("expr".to_string(), serde_json::json!(shard.partition_expr)),
+                            ("seq".to_string(), serde_json::json!(shard.seq)),
                         ]);
-                        if let Some(until) = piece.until {
+                        if let Some(until) = shard.until {
                             encoded.insert("until".to_string(), serde_json::json!(until));
                         }
                         serde_json::Value::Object(encoded)
@@ -1325,7 +1325,7 @@ mod flow_extension_tests {
                     .collect::<Vec<_>>();
                 (
                     holder.to_string(),
-                    serde_json::json!({"version": CURSOR_SHARD_VERSION, "pieces": pieces}),
+                    serde_json::json!({"version": CURSOR_SHARD_VERSION, "shards": shards}),
                 )
             })
             .collect::<serde_json::Map<_, _>>();
@@ -1333,7 +1333,7 @@ mod flow_extension_tests {
     }
 
     /// The payload a producer writes and the map this build reads back are one holder map:
-    /// encoding these pieces and parsing them returns the same holders, creators, expressions,
+    /// encoding these shards and parsing them returns the same holders, creators, expressions,
     /// cursors and bounds.
     #[test]
     fn test_parse_flow_extensions_after_seqs_round_trips_the_holder_map() {
@@ -1348,16 +1348,16 @@ mod flow_extension_tests {
             (9, vec![CursorShard::whole_domain(8, 5)]),
         ]);
 
-        let parsed = parse_after_seqs(&encode_holder_pieces(&holders)).unwrap();
+        let parsed = parse_after_seqs(&encode_holder_shards(&holders)).unwrap();
 
-        assert!(parsed.states_piece_cursors());
-        assert_eq!(parsed.incremental_after_pieces, Some(holders));
+        assert!(parsed.states_shard_cursors());
+        assert_eq!(parsed.incremental_after_shards, Some(holders));
     }
 
     /// The region-keyed form states a region's own complete value domain, so it decodes as the
-    /// single whole-domain piece of that region it always meant.
+    /// single whole-domain shard of that region it always meant.
     #[test]
-    fn test_parse_flow_extensions_after_seqs_region_form_is_the_whole_domain_piece() {
+    fn test_parse_flow_extensions_after_seqs_region_form_is_the_whole_domain_shard() {
         let parsed = parse_after_seqs(r#"{"7":10,"8":"20"}"#).unwrap();
 
         assert_eq!(
@@ -1365,10 +1365,10 @@ mod flow_extension_tests {
             Some(HashMap::from([(7, 10), (8, 20)]))
         );
         assert_eq!(
-            parsed.incremental_after_pieces, None,
-            "a region-level number is not a piece cursor"
+            parsed.incremental_after_shards, None,
+            "a region-level number is not a shard cursor"
         );
-        assert!(!parsed.states_piece_cursors());
+        assert!(!parsed.states_shard_cursors());
         assert_eq!(
             parsed.holder_cursor_shards(RegionId::from_u64(7)),
             Some(Arc::new(BTreeMap::from([(
@@ -1388,15 +1388,15 @@ mod flow_extension_tests {
         assert!(!parsed.read_row_sequence);
     }
 
-    /// Every piece a holder states reaches its read with its own creator, expression, cursor and
+    /// Every shard a holder states reaches its read with its own creator, expression, cursor and
     /// bound: a read that received one bound for the holder instead would deliver the rows of the
-    /// pieces it dropped.
+    /// shards it dropped.
     #[test]
-    fn test_parse_flow_extensions_after_seqs_keeps_every_piece() {
+    fn test_parse_flow_extensions_after_seqs_keeps_every_shard() {
         let low = slice_expr(0, 50);
         let high = slice_expr(50, 100);
         let value = format!(
-            r#"{{"7":{{"version":3,"pieces":[{{"creator":7,"expr":{},"seq":10,"until":20}},{{"creator":8,"expr":{},"seq":30,"until":45}},{{"creator":7,"expr":null,"seq":4}}]}}}}"#,
+            r#"{{"7":{{"version":3,"shards":[{{"creator":7,"expr":{},"seq":10,"until":20}},{{"creator":8,"expr":{},"seq":30,"until":45}},{{"creator":7,"expr":null,"seq":4}}]}}}}"#,
             serde_json::to_string(&low).unwrap(),
             serde_json::to_string(&high).unwrap()
         );
@@ -1404,7 +1404,7 @@ mod flow_extension_tests {
         let parsed = parse_after_seqs(&value).unwrap();
 
         assert_eq!(
-            parsed.incremental_after_pieces,
+            parsed.incremental_after_shards,
             Some(HashMap::from([(
                 7,
                 vec![
@@ -1414,8 +1414,8 @@ mod flow_extension_tests {
                 ]
             )]))
         );
-        assert!(parsed.states_piece_cursors());
-        // The holder's floor is the least advanced of its own pieces, a pruning bound only: it is
+        assert!(parsed.states_shard_cursors());
+        // The holder's floor is the least advanced of its own shards, a pruning bound only: it is
         // not the cursor of any row and not another creator's bound.
         assert_eq!(Some(4), parsed.own_cursor(RegionId::from_u64(7)));
         assert_eq!(parsed.incremental_after_seqs, None);
@@ -1438,13 +1438,13 @@ mod flow_extension_tests {
         assert_eq!(
             parsed.holder_cursor_shards(RegionId::from_u64(9)),
             Some(Arc::new(BTreeMap::new())),
-            "a holder the payload does not name reads no piece"
+            "a holder the payload does not name reads no shard"
         );
     }
 
-    /// A piece that states no `until` is unbounded above, and an explicit `null` states the same.
+    /// A shard that states no `until` is unbounded above, and an explicit `null` states the same.
     #[test]
-    fn test_parse_flow_extensions_after_seqs_piece_without_a_bound_still_reads() {
+    fn test_parse_flow_extensions_after_seqs_shard_without_a_bound_still_reads() {
         let low = slice_expr(0, 50);
         let expected = Some(HashMap::from([(
             7,
@@ -1456,12 +1456,12 @@ mod flow_extension_tests {
 
         for (case, until) in [("absent", ""), ("null", r#","until":null"#)] {
             let value = format!(
-                r#"{{"7":{{"version":3,"pieces":[{{"creator":7,"expr":{},"seq":10{until}}},{{"creator":8,"expr":null,"seq":4}}]}}}}"#,
+                r#"{{"7":{{"version":3,"shards":[{{"creator":7,"expr":{},"seq":10{until}}},{{"creator":8,"expr":null,"seq":4}}]}}}}"#,
                 serde_json::to_string(&low).unwrap()
             );
 
             assert_eq!(
-                parse_after_seqs(&value).unwrap().incremental_after_pieces,
+                parse_after_seqs(&value).unwrap().incremental_after_shards,
                 expected,
                 "{case}: {value}"
             );
@@ -1473,36 +1473,36 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_a_bound_below_its_cursor() {
         let message = assert_refused(
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10,"until":9}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10,"until":9}]}}"#,
         );
         assert!(message.contains("below its own cursor"), "{message}");
 
         // An empty delta is not inverted.
         assert!(
             parse_after_seqs(
-                r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10,"until":10}]}}"#
+                r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10,"until":10}]}}"#
             )
             .is_ok()
         );
     }
 
-    /// Two pieces of one holder that name the same creator and expression state two different
+    /// Two shards of one holder that name the same creator and expression state two different
     /// cursors for the same value domain; nothing in the payload says which one bounds a row.
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_two_cursors_for_one_expression() {
         let expr = slice_expr(0, 50);
         let value = format!(
-            r#"{{"7":{{"version":3,"pieces":[{{"creator":8,"expr":{},"seq":10}},{{"creator":8,"expr":{},"seq":4}}]}}}}"#,
+            r#"{{"7":{{"version":3,"shards":[{{"creator":8,"expr":{},"seq":10}},{{"creator":8,"expr":{},"seq":4}}]}}}}"#,
             serde_json::to_string(&expr).unwrap(),
             serde_json::to_string(&expr).unwrap()
         );
         let message = assert_refused(&value);
         assert!(message.contains("more than one cursor"), "{message}");
 
-        // A whole-domain piece and an expression piece select different domains.
+        // A whole-domain shard and an expression shard select different domains.
         assert!(
             parse_after_seqs(&format!(
-                r#"{{"7":{{"version":3,"pieces":[{{"creator":8,"expr":null,"seq":10}},{{"creator":8,"expr":{},"seq":4}}]}}}}"#,
+                r#"{{"7":{{"version":3,"shards":[{{"creator":8,"expr":null,"seq":10}},{{"creator":8,"expr":{},"seq":4}}]}}}}"#,
                 serde_json::to_string(&slice_expr(0, 50)).unwrap()
             ))
             .is_ok()
@@ -1511,7 +1511,7 @@ mod flow_extension_tests {
         // compared, because a row's number belongs to the domain of the region that allocated it.
         assert!(
             parse_after_seqs(&format!(
-                r#"{{"7":{{"version":3,"pieces":[{{"creator":8,"expr":{},"seq":10}},{{"creator":9,"expr":{},"seq":4}}]}}}}"#,
+                r#"{{"7":{{"version":3,"shards":[{{"creator":8,"expr":{},"seq":10}},{{"creator":9,"expr":{},"seq":4}}]}}}}"#,
                 serde_json::to_string(&slice_expr(0, 50)).unwrap(),
                 serde_json::to_string(&slice_expr(0, 50)).unwrap()
             ))
@@ -1524,8 +1524,8 @@ mod flow_extension_tests {
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_a_field_this_build_does_not_read() {
         for value in [
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10,"upper":20}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10}],"until":20}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10,"upper":20}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10}],"until":20}}"#,
         ] {
             let message = assert_refused(value);
             assert!(message.contains("unknown field"), "{value}: {message}");
@@ -1540,15 +1540,15 @@ mod flow_extension_tests {
     }
 
     /// Two spellings of one holder region id are two entries for one holder, so the map keeps one
-    /// of the two cursors: a whole-domain scalar would replace a bounded piece and deliver the
+    /// of the two cursors: a whole-domain scalar would replace a bounded shard and deliver the
     /// rows the bound excludes.
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_an_aliased_holder() {
         for value in [
-            r#"{"7":5,"8":{"version":3,"pieces":[{"creator":8,"expr":null,"seq":2,"until":9}]},"08":2}"#,
-            r#"{"7":5,"08":2,"8":{"version":3,"pieces":[{"creator":8,"expr":null,"seq":2,"until":9}]}}"#,
+            r#"{"7":5,"8":{"version":3,"shards":[{"creator":8,"expr":null,"seq":2,"until":9}]},"08":2}"#,
+            r#"{"7":5,"08":2,"8":{"version":3,"shards":[{"creator":8,"expr":null,"seq":2,"until":9}]}}"#,
             r#"{"7":5,"007":2}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":2,"until":9}]},"07":5}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":2,"until":9}]},"07":5}"#,
         ] {
             let message = assert_refused(value);
             assert!(
@@ -1558,7 +1558,7 @@ mod flow_extension_tests {
         }
 
         // A padded spelling of an id no other key states stays a holder of its own, and a
-        // well-formed piece cursor is still read as the bound it states.
+        // well-formed shard cursor is still read as the bound it states.
         assert_eq!(
             parse_after_seqs(r#"{"7":5,"8":2,"09":3}"#)
                 .unwrap()
@@ -1567,7 +1567,7 @@ mod flow_extension_tests {
         );
         assert_eq!(
             parse_after_seqs(
-                r#"{"8":{"version":3,"pieces":[{"creator":8,"expr":null,"seq":2,"until":9}]}}"#
+                r#"{"8":{"version":3,"shards":[{"creator":8,"expr":null,"seq":2,"until":9}]}}"#
             )
             .unwrap()
             .holder_cursor_shards(RegionId::from_u64(8)),
@@ -1585,79 +1585,79 @@ mod flow_extension_tests {
     fn test_parse_flow_extensions_after_seqs_rejects_a_repeated_field() {
         for value in [
             // The last `until` wins in a map: 60 would widen the read past 20.
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10,"until":20,"until":60}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10,"seq":40}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"expr":null,"seq":10}]}}"#,
-            // The last `creator` wins in a map: the piece would be attributed to the wrong
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10,"until":20,"until":60}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10,"seq":40}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"expr":null,"seq":10}]}}"#,
+            // The last `creator` wins in a map: the shard would be attributed to the wrong
             // region and its cursor compared in the wrong domain.
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"creator":8,"expr":null,"seq":10}]}}"#,
-            r#"{"7":{"version":3,"version":3,"pieces":[{"creator":7,"expr":null,"seq":10}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":10}],"pieces":[]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"creator":8,"expr":null,"seq":10}]}}"#,
+            r#"{"7":{"version":3,"version":3,"shards":[{"creator":7,"expr":null,"seq":10}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":10}],"shards":[]}}"#,
         ] {
             let message = assert_refused(value);
             assert!(message.contains("duplicate field"), "{value}: {message}");
         }
     }
 
-    /// A payload that states any holder piece by piece is read as piece cursors for all of them,
-    /// so no stated bound is dropped and the whole request needs a piece read. A region-level
-    /// number is that holder's own whole domain, not a piece of another region.
+    /// A payload that states any holder shard by shard is read as shard cursors for all of them,
+    /// so no stated bound is dropped and the whole request needs a shard read. A region-level
+    /// number is that holder's own whole domain, not a shard of another region.
     #[test]
-    fn test_parse_flow_extensions_after_seqs_mixes_forms_as_pieces() {
+    fn test_parse_flow_extensions_after_seqs_mixes_forms_as_shards() {
         let parsed = parse_after_seqs(
-            r#"{"7":10,"8":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":5,"until":6}]}}"#,
+            r#"{"7":10,"8":{"version":3,"shards":[{"creator":7,"expr":null,"seq":5,"until":6}]}}"#,
         )
         .unwrap();
 
-        assert!(parsed.states_piece_cursors());
+        assert!(parsed.states_shard_cursors());
         assert_eq!(parsed.incremental_after_seqs, None);
         assert_eq!(
-            parsed.incremental_after_pieces,
+            parsed.incremental_after_shards,
             Some(HashMap::from([
                 (7, vec![CursorShard::whole_domain(7, 10)]),
                 (8, vec![CursorShard::whole_domain(7, 5).with_until(6)]),
             ]))
         );
         assert_eq!(Some(10), parsed.own_cursor(RegionId::from_u64(7)));
-        // Holder 8 states pieces of region 7 only, so nothing bounds the rows it allocated.
+        // Holder 8 states shards of region 7 only, so nothing bounds the rows it allocated.
         assert_eq!(None, parsed.own_cursor(RegionId::from_u64(8)));
     }
 
-    /// Old bytes must not be reinterpreted as new semantics. A version 2 payload keyed its pieces
+    /// Old bytes must not be reinterpreted as new semantics. A version 2 payload keyed its shards
     /// by the region that allocated the numbers, so reading that key as the region that reads the
-    /// pieces would attribute every piece to the wrong region: it is named as such. Any other
+    /// shards would attribute every shard to the wrong region: it is named as such. Any other
     /// version, and every shape this build cannot decode, is refused too.
     #[test]
     fn test_parse_flow_extensions_after_seqs_rejects_unknown_versions_and_shapes() {
         for value in [
             r#"{"7":{"version":2,"shards":[{"expr":null,"seq":1}]}}"#,
-            r#"{"7":{"version":2,"pieces":[{"creator":7,"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"version":2,"shards":[{"creator":7,"expr":null,"seq":1}]}}"#,
         ] {
             let message = assert_refused(value);
             assert!(message.contains("version 2"), "{value}: {message}");
             assert!(
-                message.contains("keys its pieces by the region that allocated"),
+                message.contains("keys its shards by the region that allocated"),
                 "{value}: {message}"
             );
         }
 
         for value in [
-            r#"{"7":{"version":4,"pieces":[{"creator":7,"expr":null,"seq":1}]}}"#,
-            r#"{"7":{"version":"3","pieces":[{"creator":7,"expr":null,"seq":1}]}}"#,
-            r#"{"7":{"pieces":[{"creator":7,"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"version":4,"shards":[{"creator":7,"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"version":"3","shards":[{"creator":7,"expr":null,"seq":1}]}}"#,
+            r#"{"7":{"shards":[{"creator":7,"expr":null,"seq":1}]}}"#,
             r#"{"7":{"version":3}}"#,
-            r#"{"7":{"version":3,"pieces":[]}}"#,
+            r#"{"7":{"version":3,"shards":[]}}"#,
             r#"{"7":[10]}"#,
-            r#"{"7":{"version":3,"pieces":[{"seq":1}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"seq":1}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":7,"seq":1}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":"x","expr":null,"seq":1}]}}"#,
-            r#"{"7":{"version":3,"pieces":["not-a-piece"]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":"not-json","seq":1}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":"","seq":1}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":1,"until":"nope"}]}}"#,
-            r#"{"7":{"version":3,"pieces":[{"creator":7,"expr":null,"seq":1,"until":-1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":7,"seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":"x","expr":null,"seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":["not-a-shard"]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":"not-json","seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":"","seq":1}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":1,"until":"nope"}]}}"#,
+            r#"{"7":{"version":3,"shards":[{"creator":7,"expr":null,"seq":1,"until":-1}]}}"#,
         ] {
             assert_refused(value);
         }
@@ -1678,7 +1678,7 @@ mod flow_extension_tests {
             .unwrap()
             .unwrap();
         assert!(parsed.read_row_sequence);
-        assert!(!parsed.states_piece_cursors());
+        assert!(!parsed.states_shard_cursors());
         assert_eq!(
             parsed.holder_cursor_shards(RegionId::from_u64(7)),
             Some(Arc::new(BTreeMap::from([(
@@ -1773,9 +1773,9 @@ mod flow_extension_tests {
     }
 
     #[test]
-    fn test_should_collect_region_watermark_true_for_piece_cursors() {
+    fn test_should_collect_region_watermark_true_for_shard_cursors() {
         let parsed = FlowQueryExtensions {
-            incremental_after_pieces: Some(HashMap::from([(
+            incremental_after_shards: Some(HashMap::from([(
                 1,
                 vec![CursorShard::whole_domain(1, 10)],
             )])),
@@ -1784,7 +1784,7 @@ mod flow_extension_tests {
         assert!(parsed.should_collect_region_watermark());
     }
 
-    /// The holder-keyed form states the pieces of the holders that read them, and routing decides
+    /// The holder-keyed form states the shards of the holders that read them, and routing decides
     /// which regions take part: a region it does not name still reads, so validating it is not an
     /// error. The region-keyed form does state every region it reads, and it is refused there.
     #[test]
@@ -1799,7 +1799,7 @@ mod flow_extension_tests {
             (
                 FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
                 format!(
-                    r#"{{"{}":{{"version":3,"pieces":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
+                    r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":null,"seq":10,"until":20}}]}}}}"#,
                     source_region_id.as_u64(),
                     source_region_id.as_u64()
                 ),
@@ -1809,7 +1809,7 @@ mod flow_extension_tests {
             .unwrap()
             .unwrap();
 
-        assert!(parsed.states_piece_cursors());
+        assert!(parsed.states_shard_cursors());
         assert_eq!(parsed.incremental_after_seqs, None);
         assert!(parsed.validate_for_scan(source_region_id).unwrap());
         assert!(
