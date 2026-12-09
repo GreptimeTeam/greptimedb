@@ -214,6 +214,7 @@ pub struct GreptimeDbClusterBuilder {
     store_providers: Option<Vec<StorageType>>,
     datanodes: Option<u32>,
     datanode_registration_timeout: Duration,
+    datanode_max_concurrent_queries: usize,
     mito_config: Option<mito2::config::MitoConfig>,
     datanode_wal_config: DatanodeWalConfig,
     metasrv_wal_config: MetasrvWalConfig,
@@ -230,6 +231,9 @@ pub struct GreptimeDbClusterBuilder {
     event_recorder_options: EventRecorderOptions,
     real_datanode_grpc_addr: bool,
     frontend_real_datanode_grpc: bool,
+    /// Whether the frontend reaches the datanodes over their real TCP addresses instead of the
+    /// in-process duplex lane (see [`GreptimeDbClusterBuilder::with_frontend_tcp_datanode_clients`]).
+    frontend_tcp_datanode_clients: bool,
     query_options: query::options::QueryOptions,
 }
 
@@ -259,6 +263,7 @@ impl GreptimeDbClusterBuilder {
             store_providers: None,
             datanodes: None,
             datanode_registration_timeout: Duration::from_secs(10),
+            datanode_max_concurrent_queries: 0,
             mito_config: None,
             datanode_wal_config: DatanodeWalConfig::default(),
             metasrv_wal_config: MetasrvWalConfig::default(),
@@ -275,6 +280,7 @@ impl GreptimeDbClusterBuilder {
             event_recorder_options: EventRecorderOptions::default(),
             real_datanode_grpc_addr: false,
             frontend_real_datanode_grpc: false,
+            frontend_tcp_datanode_clients: false,
             query_options: query::options::QueryOptions::default(),
         }
     }
@@ -307,6 +313,12 @@ impl GreptimeDbClusterBuilder {
     /// Overrides the Mito config of each datanode in the test cluster.
     pub fn with_mito_config(mut self, config: mito2::config::MitoConfig) -> Self {
         self.mito_config = Some(config);
+        self
+    }
+
+    #[must_use]
+    pub fn with_datanode_max_concurrent_queries(mut self, limit: usize) -> Self {
+        self.datanode_max_concurrent_queries = limit;
         self
     }
 
@@ -413,6 +425,22 @@ impl GreptimeDbClusterBuilder {
         self
     }
 
+    /// Makes the frontend reach every datanode over the datanode's real TCP address instead of the
+    /// in-process duplex lane.
+    ///
+    /// The duplex lane keeps in-process traffic out of [`DatanodeRpcStats`], which is what most
+    /// tests want. A test that counts the frontend's own Flight requests needs them on the wire, so
+    /// it turns the in-process lane off here; this requires
+    /// [`Self::with_real_datanode_grpc_addr`] so that each datanode is listening.
+    #[must_use]
+    pub fn with_frontend_tcp_datanode_clients(
+        mut self,
+        frontend_tcp_datanode_clients: bool,
+    ) -> Self {
+        self.frontend_tcp_datanode_clients = frontend_tcp_datanode_clients;
+        self
+    }
+
     /// Overrides query options for this test cluster's frontend.
     #[must_use]
     pub fn with_query_options(mut self, options: query::options::QueryOptions) -> Self {
@@ -493,6 +521,7 @@ impl GreptimeDbClusterBuilder {
                     &datanode_instances,
                     &datanode_options,
                     &datanode_rpc_stats,
+                    self.frontend_tcp_datanode_clients,
                 )
                 .await;
 
@@ -561,8 +590,13 @@ impl GreptimeDbClusterBuilder {
         let instance = self
             .create_datanode(options.clone(), cluster.metasrv_connection.clone())
             .await;
-        let (addr, client) =
-            create_datanode_client(&instance, &options.grpc.server_addr, None).await;
+        let (addr, client) = create_datanode_client(
+            &instance,
+            &options.grpc.server_addr,
+            None,
+            self.frontend_tcp_datanode_clients,
+        )
+        .await;
         cluster
             .datanode_clients
             .insert_client(Peer::new(node_id, addr), client)
@@ -640,6 +674,10 @@ impl GreptimeDbClusterBuilder {
                 );
             }
             opts.node_id = Some(datanode_id);
+            opts.max_concurrent_queries = self.datanode_max_concurrent_queries;
+            if self.datanode_max_concurrent_queries > 0 {
+                opts.concurrent_query_limiter_timeout = Duration::from_millis(250);
+            }
             if self.real_datanode_grpc_addr {
                 // Give every datanode its own address, so that the other datanodes can
                 // reach it (see `with_real_datanode_grpc_addr`).
