@@ -241,11 +241,6 @@ impl FloatAggregator {
             existing_bytes
                 .saturating_add(label_workspace.saturating_mul(3))
                 .saturating_add(pending_bytes(self.schema.fields.len()))
-                .saturating_add(
-                    self.labels
-                        .len()
-                        .saturating_mul(std::mem::size_of::<&str>()),
-                )
                 // A realloc keeps both buffers alive while it copies, so growth admits the new
                 // buffer beside the old one already in `retained`. Same for the map.
                 .saturating_add(if self.groups.len() == group_capacity {
@@ -262,30 +257,13 @@ impl FloatAggregator {
                     0
                 }),
         )?;
-        let labels: Vec<&str> = self.labels.iter().map(|label| &**label).collect();
-        let grouping = if self.by {
-            Grouping::By(&labels)
-        } else {
-            Grouping::Without(&labels)
-        };
-        let metric = grouping.apply(&series.metric)?;
+        let metric = grouping_labels(&series.metric, self.by, &self.labels)?;
         let key = label_key(&metric);
         let key_retained = key
             .capacity()
             .saturating_mul(size_of::<(Arc<str>, Arc<str>)>());
-        let new_group = !self.group_index.contains_key(&key);
+        let group_count = self.groups.len();
         let old_map_backing = hash_map_backing_bytes(map_capacity);
-        let group_capacity_growth = if new_group && self.groups.len() == group_capacity {
-            group_capacity.saturating_mul(2).max(4)
-        } else {
-            group_capacity
-        };
-        if new_group && group_capacity_growth > group_capacity {
-            self.groups.reserve(1);
-        }
-        if new_group && self.group_index.len() == self.group_index.capacity() {
-            self.group_index.reserve(1);
-        }
         let index = match self.group_index.entry(key) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
@@ -299,7 +277,7 @@ impl FloatAggregator {
                 index
             }
         };
-        if new_group {
+        if self.groups.len() != group_count {
             self.retained = self
                 .retained
                 .saturating_add(metric_bytes(&metric))
@@ -315,7 +293,6 @@ impl FloatAggregator {
                         .saturating_sub(old_map_backing),
                 );
         }
-        drop(labels);
         drop(metric);
         self.retained = self.groups[index].accumulate(
             series,
@@ -988,41 +965,34 @@ impl Grouping<'_> {
         Ok(())
     }
 
-    /// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels.
     fn apply(self, input: &SeriesLabels) -> Result<SeriesLabels> {
         match self {
-            Self::By(labels) => {
-                let name = if labels.contains(&"__name__") {
-                    input.name().filter(|name| !name.is_empty()).map(Arc::from)
-                } else {
-                    None
-                };
-                rebuild_labels(input, name, |label| labels.contains(&label))
-            }
-            Self::Without(labels) => rebuild_labels(input, None, |label| !labels.contains(&label)),
+            Self::By(labels) => grouping_labels(input, true, labels),
+            Self::Without(labels) => grouping_labels(input, false, labels),
         }
     }
+}
+
+/// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels.
+fn grouping_labels(
+    input: &SeriesLabels,
+    by: bool,
+    labels: &[impl AsRef<str>],
+) -> Result<SeriesLabels> {
+    let contains = |label: &str| labels.iter().any(|name| name.as_ref() == label);
+    let name = if by && contains("__name__") {
+        input.name().filter(|name| !name.is_empty()).map(Arc::from)
+    } else {
+        None
+    };
+    rebuild_labels(input, name, |label| by == contains(label))
 }
 
 type LabelKey = Vec<(Arc<str>, Arc<str>)>;
 
 fn metric_bytes(metric: &SeriesLabels) -> usize {
     metric
-        .name()
-        .map_or(0, str::len)
-        .saturating_add(
-            metric
-                .tags()
-                .iter()
-                .map(|tag| tag.name.len() + tag.value.len())
-                .sum::<usize>(),
-        )
-        .saturating_add(
-            metric
-                .tags()
-                .len()
-                .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>()),
-        )
+        .logical_owned_bytes()
         .saturating_add(std::mem::size_of::<SeriesLabels>())
 }
 
@@ -1030,8 +1000,7 @@ fn grouping_workspace_bytes(metric: &SeriesLabels) -> usize {
     metric_bytes(metric)
         .saturating_add(
             metric
-                .tags()
-                .len()
+                .tag_count()
                 .saturating_add(1)
                 .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>()),
         )

@@ -187,10 +187,10 @@ pub(crate) fn map_arithmetic_literal(
     op: ArithmeticOp,
     scalar: ScalarOperand,
 ) -> Result<(Series, bool)> {
-    validate_grid_series(schema, series)?;
     if is_float_series(series) {
         return Ok((map_arithmetic(schema, series, op, scalar)?, false));
     }
+    validate_grid_series(schema, series)?;
 
     let mut dropped_histogram = false;
     let fields = series
@@ -302,12 +302,16 @@ fn map_float_fields(
     map: impl Fn(&Float64Array) -> Float64Array,
 ) -> Result<Series> {
     validate_float_series(schema, series)?;
-    let fields = series
-        .fields
-        .iter()
-        .map(|samples| map_samples(samples, &map))
-        .collect::<Result<Vec<_>>>()?;
-    let fields = SeriesFields::try_from_vec(fields).map_err(series_error)?;
+    let fields = match series.fields.as_slice() {
+        [field] => SeriesFields::one(map_samples(field, &map)?),
+        fields => {
+            let fields = fields
+                .iter()
+                .map(|samples| map_samples(samples, &map))
+                .collect::<Result<Vec<_>>>()?;
+            SeriesFields::try_from_vec(fields).map_err(series_error)?
+        }
+    };
     Series::try_new(schema, series.metric.clone(), series.time.clone(), fields)
         .map_err(series_error)
 }
@@ -342,12 +346,7 @@ pub(crate) fn rebuild_labels(
     name: Option<Arc<str>>,
     keep: impl Fn(&str) -> bool,
 ) -> Result<SeriesLabels> {
-    let tags = metric
-        .tags()
-        .iter()
-        .filter(|label| !label.value.is_empty() && keep(&label.name))
-        .cloned()
-        .collect();
+    let tags = metric.select_tags(|label, value| !value.is_empty() && keep(label));
     SeriesLabels::try_new(name, tags).map_err(series_error)
 }
 
@@ -455,16 +454,34 @@ impl ArithmeticOp {
     }
 
     fn apply(self, floats: &Float64Array, scalar: ScalarOperand) -> Float64Array {
-        match scalar {
-            ScalarOperand::Left(scalar) => floats.unary(|sample| self.calculate(scalar, sample)),
-            ScalarOperand::Right(scalar) => floats.unary(|sample| self.calculate(sample, scalar)),
+        // Choose a concrete operation before walking the array so the compiler can vectorize it.
+        match self {
+            Self::Add => scalar.map(floats, |a, b| a + b),
+            Self::Subtract => scalar.map(floats, |a, b| a - b),
+            Self::Multiply => scalar.map(floats, |a, b| a * b),
+            Self::Divide => scalar.map(floats, |a, b| a / b),
+            Self::Modulo => scalar.map(floats, |a, b| a % b),
+            Self::Power => scalar.map(floats, f64::powf),
+            Self::Atan2 => scalar.map(floats, f64::atan2),
+        }
+    }
+}
+
+impl ScalarOperand {
+    fn map(self, floats: &Float64Array, f: impl Fn(f64, f64) -> f64) -> Float64Array {
+        match self {
+            Self::Left(scalar) => floats.unary(|sample| f(scalar, sample)),
+            Self::Right(scalar) => floats.unary(|sample| f(sample, scalar)),
         }
     }
 }
 
 fn map_samples(samples: &Samples, map: &impl Fn(&Float64Array) -> Float64Array) -> Result<Samples> {
-    let chunks = samples
-        .segments()
+    let segments = samples.segments();
+    if let [segment] = segments {
+        return map_float_segment(segment, map);
+    }
+    let chunks = segments
         .iter()
         .map(|segment| map_float_segment(segment, map))
         .collect::<Result<Vec<_>>>()?;
@@ -524,13 +541,7 @@ pub(crate) fn validate_grid_series<'a>(
             "Series operators require an evaluated grid time axis".into(),
         ));
     }
-    Series::try_new(
-        schema,
-        series.metric.clone(),
-        series.time.clone(),
-        series.fields.clone(),
-    )
-    .map_err(series_error)?;
+    series.validate(schema).map_err(series_error)?;
     Ok(time)
 }
 

@@ -24,13 +24,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
+use datafusion::arrow::array::Float64Array;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datatypes::series::histogram::{CounterResetHint, HistogramBatchBuilder, HistogramView};
 use datatypes::series::samples::{
-    DenseSamplesRef, FieldSpec, RowCursor, SampleRef, Series, SeriesSchema,
+    DenseSamplesRef, FieldSpec, RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
-use datatypes::series::time::{EvalGrid, GridRunPair, GridSpan, TimeAxis};
+use datatypes::series::time::{EvalGrid, GridRange, GridRunPair, GridSpan, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
 
 use crate::functions::{NativeHistogramAdd, NativeHistogramSub};
@@ -1368,11 +1369,36 @@ fn merge_single_field(
     schema: Arc<SeriesSchema>,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
-    let mut builder = GridSeriesBuilder::try_new(schema)?;
+    let mut builder = GridSeriesBuilder::try_new(schema.clone())?;
+    let grid = schema.eval_grid.as_ref().ok_or_else(|| {
+        DataFusionError::Execution("vector result requires an evaluation grid".into())
+    })?;
     let series = fields.iter().map(|results| results.series.len()).sum();
     let mut output = Vec::with_capacity(series);
     for results in fields {
         for (_, rows) in results.series {
+            // The duplicate check has already established strictly increasing positions.
+            // A contiguous float result can use one grid run and one values allocation.
+            if let Some((&first, &last)) = rows.points.first().zip(rows.points.last())
+                && last.checked_sub(first) == Some(rows.points.len() - 1)
+                && rows
+                    .values
+                    .iter()
+                    .all(|value| matches!(value, Some(GridSample::Float(_))))
+            {
+                let len = rows.points.len();
+                budget.grow(merge_series_column_bytes(len, 1))?;
+                let time =
+                    TimeAxis::Grid(GridRange::try_new(grid.clone(), first, len).map_err(external)?);
+                let mut values = Vec::with_capacity(len);
+                values.extend(rows.values.into_iter().filter_map(|value| match value {
+                    Some(GridSample::Float(value)) => Some(value),
+                    _ => None,
+                }));
+                let fields = SeriesFields::one(Samples::from_float(Float64Array::from(values)));
+                output.push(Series::try_new(&schema, rows.metric, time, fields).map_err(external)?);
+                continue;
+            }
             builder.begin_series();
             budget.grow(merge_series_columns_of(
                 rows.points
@@ -1402,8 +1428,6 @@ fn merge_series_columns(samples: &[(usize, usize, GridSample)], fields: usize) -
 /// field's value and validity (doubled for capacity) and histogram index column. Counting index
 /// columns for every field over-reserves rather than missing one.
 fn merge_series_columns_of(points: impl Iterator<Item = usize>, fields: usize) -> usize {
-    let row = 2 * fields.saturating_mul(std::mem::size_of::<f64>() + 1)
-        + fields.saturating_mul(std::mem::size_of::<Option<u32>>());
     let mut rows = 0usize;
     let mut consumed: Option<usize> = None;
     for point in points {
@@ -1412,6 +1436,12 @@ fn merge_series_columns_of(points: impl Iterator<Item = usize>, fields: usize) -
             consumed = Some(point);
         }
     }
+    merge_series_column_bytes(rows, fields)
+}
+
+fn merge_series_column_bytes(rows: usize, fields: usize) -> usize {
+    let row = 2 * fields.saturating_mul(std::mem::size_of::<f64>() + 1)
+        + fields.saturating_mul(std::mem::size_of::<Option<u32>>());
     rows.saturating_mul(row)
 }
 

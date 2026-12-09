@@ -3683,6 +3683,63 @@ fn the_one_field_merge_bills_the_rows_the_multi_field_merge_bills() {
 }
 
 #[test]
+fn dense_single_field_merge_preserves_offset_and_float_bits() {
+    let schema = field_schema(1, &budget_grid(12));
+    let metric = metric_of(&Labels::from([(
+        "__name__".to_string(),
+        "dense".to_string(),
+    )]));
+    let values = [-0.0, f64::from_bits(0x7ff8_0000_0000_0010), 6.5];
+    let points = vec![4, 5, 6];
+    let expected = points
+        .iter()
+        .copied()
+        .zip(values.iter().map(|value| value.to_bits()))
+        .collect::<Points>();
+    let mut results = Results::default();
+    results.totals.rows = points.len();
+    results.totals.kept = points.len();
+    results.series.insert(
+        key_of(&metric),
+        ResultRows {
+            metric,
+            groups: vec![0; points.len()],
+            points,
+            values: values
+                .into_iter()
+                .map(|value| Some(GridSample::Float(value)))
+                .collect(),
+        },
+    );
+    let mut admitted = 0;
+    let mut reserve = |total| {
+        admitted = total;
+        Ok(())
+    };
+
+    let output = merge_single_field(vec![results], schema, &mut Budget::new(&mut reserve))
+        .expect("dense one-field merge");
+    let [series] = output.as_slice() else {
+        panic!("expected one result series");
+    };
+    assert_eq!(series.time.as_grid_range().unwrap().start(), 4);
+    // The Prometheus comparison helper normalizes NaN payloads.
+    let mut cursor = series.fields.as_slice()[0].cursor();
+    let actual = series
+        .time
+        .positions()
+        .map(|(position, row)| {
+            let SampleRef::Float(value) = cursor.at(row) else {
+                panic!("expected a dense float sample");
+            };
+            (position, value.to_bits())
+        })
+        .collect::<Points>();
+    assert_eq!(actual, expected);
+    assert!(admitted > 0);
+}
+
+#[test]
 fn a_column_reservation_over_the_limit_reaches_the_caller() {
     let schema = field_schema(1, &budget_grid(12));
     // The first figure the merge asks for is its phase.

@@ -7743,6 +7743,36 @@ fn a_binary_operand_reserves_what_it_retains() {
     }
 }
 
+#[test]
+fn a_complete_dense_operand_assembles_without_rebuilding_its_fields() {
+    let grid = grid(0, 1000, 16);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let values = Float64Array::from(vec![4.0, 5.0]);
+    let chunk = evaluated_array_chunk_of(&schema, metric(), 4, values.clone(), true);
+    let mut operand = RetainedInput::default();
+
+    operand.retain(chunk, Reader::Vector).unwrap();
+    assert_eq!(
+        operand.assembly_bytes(&schema),
+        Some(std::mem::size_of::<Series>())
+    );
+
+    let assembled = operand.assemble(&schema, Reader::Vector).unwrap();
+    let [series] = assembled.as_slice() else {
+        panic!("a complete chunk must remain one series");
+    };
+    let range = series.time.as_grid_range().unwrap();
+    assert_eq!(range.start(), 4);
+    assert_eq!(range.len(), 2);
+    let Some(DenseSamplesRef::Float(assembled_values)) = series.fields.as_slice()[0].dense() else {
+        panic!("the float field must remain dense");
+    };
+    assert_eq!(
+        assembled_values.values().inner().data_ptr(),
+        values.values().inner().data_ptr()
+    );
+}
+
 /// Two chunks that are each the first to reference a histogram table are each billed their table,
 /// not just their column of indices.
 #[test]
