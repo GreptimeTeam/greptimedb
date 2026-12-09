@@ -2461,6 +2461,33 @@ pub async fn test_mysql_prepare_stmt_insert_timestamp(store_type: StorageType) {
     let x: DateTime<Utc> = rows[2].get("ts");
     assert_eq!(x.to_string(), "2023-12-19 13:20:01.123 UTC");
 
+    // Microsecond columns keep the sub-millisecond part.
+    sqlx::query("create table demo_us(i bigint, ts timestamp(6) time index)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (i, micros) in [(0, 123100), (1, 123200)] {
+        sqlx::query("insert into demo_us values(?, ?)")
+            .bind(i)
+            .bind(
+                NaiveDate::from_ymd_opt(2023, 12, 19)
+                    .and_then(|x| x.and_hms_micro_opt(13, 20, 1, micros))
+                    .unwrap(),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let rows = sqlx::query("select i, ts from demo_us order by i")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let x: DateTime<Utc> = rows[0].get("ts");
+    assert_eq!(x.to_string(), "2023-12-19 13:20:01.123100 UTC");
+    let x: DateTime<Utc> = rows[1].get("ts");
+    assert_eq!(x.to_string(), "2023-12-19 13:20:01.123200 UTC");
+
     let _ = server.shutdown().await;
     guard.remove_all().await;
 }

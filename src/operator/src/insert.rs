@@ -56,7 +56,9 @@ use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
 use common_meta::rpc::ddl::TriggerReason;
 use common_query::Output;
-use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
+use common_query::native_histogram::{
+    is_native_histogram_value_type, native_histogram_column_schema, native_histogram_value_type,
+};
 use common_query::prelude::{
     EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
 };
@@ -2484,32 +2486,10 @@ impl Inserter {
         let table_reference = TableReference::full(catalog_name, &schema_name, &physical_table);
         debug!("Ensuring physical metric table `{table_reference}` exists for insert");
 
-        // schema with timestamp and field column
-        let default_schema = vec![
-            ColumnSchema {
-                column_name: greptime_timestamp().to_string(),
-                datatype: api::helper::timestamp_datatype(
-                    self.auto_create_physical_table_timestamp_unit,
-                ) as _,
-                semantic_type: SemanticType::Timestamp as _,
-                datatype_extension: None,
-                options: None,
-            },
-            ColumnSchema {
-                column_name: greptime_value().to_string(),
-                datatype: ColumnDataType::Float64 as _,
-                semantic_type: SemanticType::Field as _,
-                datatype_extension: None,
-                options: None,
-            },
-        ];
-        let create_table_expr =
-            &mut build_create_table_expr(&table_reference, &default_schema, default_engine())?;
-
-        create_table_expr.engine = METRIC_ENGINE_NAME.to_string();
-        create_table_expr
-            .table_options
-            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+        let create_table_expr = &mut build_metric_physical_create_table_expr(
+            &table_reference,
+            self.auto_create_physical_table_timestamp_unit,
+        )?;
         apply_retention_ttl_hint(&mut create_table_expr.table_options, ctx);
 
         // create physical table
@@ -3313,6 +3293,44 @@ pub fn apply_per_table_semantic_options(
             table_options.insert(key.clone(), value.clone());
         }
     }
+}
+
+/// Builds a `CreateTableExpr` for an auto-created physical metric table with
+/// the given time index unit and both the float (`greptime_value`) and native
+/// histogram (`greptime_native_histogram`) sample fields.
+pub fn build_metric_physical_create_table_expr(
+    table: &TableReference<'_>,
+    unit: TimeUnit,
+) -> Result<CreateTableExpr> {
+    let histogram_column = native_histogram_column_schema().map_err(|err| {
+        InvalidInsertRequestSnafu {
+            reason: err.to_string(),
+        }
+        .build()
+    })?;
+    let default_schema = [
+        ColumnSchema {
+            column_name: greptime_timestamp().to_string(),
+            datatype: api::helper::timestamp_datatype(unit) as _,
+            semantic_type: SemanticType::Timestamp as _,
+            datatype_extension: None,
+            options: None,
+        },
+        ColumnSchema {
+            column_name: greptime_value().to_string(),
+            datatype: ColumnDataType::Float64 as _,
+            semantic_type: SemanticType::Field as _,
+            datatype_extension: None,
+            options: None,
+        },
+        histogram_column,
+    ];
+    let mut create_table_expr =
+        build_create_table_expr(table, &default_schema, METRIC_ENGINE_NAME)?;
+    create_table_expr
+        .table_options
+        .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+    Ok(create_table_expr)
 }
 
 pub fn build_create_table_expr(

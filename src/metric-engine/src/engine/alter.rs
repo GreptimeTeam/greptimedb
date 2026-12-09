@@ -17,8 +17,6 @@ mod validate;
 
 use std::collections::{BTreeSet, HashMap};
 
-use api::v1::SemanticType;
-use common_query::native_histogram::is_native_histogram_value_type;
 use extract_new_columns::extract_new_columns;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::ColumnMetadata;
@@ -30,8 +28,8 @@ use validate::validate_alter_region_requests;
 use crate::engine::MetricEngineInner;
 use crate::engine::region_metadata;
 use crate::error::{
-    AddingFieldColumnSnafu, LogicalRegionNotFoundSnafu, PhysicalRegionNotFoundSnafu, Result,
-    SerializeColumnMetadataSnafu, UnexpectedRequestSnafu,
+    LogicalRegionNotFoundSnafu, PhysicalRegionNotFoundSnafu, Result, SerializeColumnMetadataSnafu,
+    UnexpectedRequestSnafu,
 };
 use crate::utils::{append_manifest_info, encode_manifest_info_to_extensions};
 
@@ -120,8 +118,6 @@ impl MetricEngineInner {
     ) -> Result<AffectedRows> {
         // Checks all alter requests are add columns.
         validate_alter_region_requests(&requests)?;
-        self.validate_logical_field_alters(physical_region_id, &requests)
-            .await?;
 
         // Finds new columns to add
         let mut new_column_indices = HashMap::new();
@@ -213,45 +209,6 @@ impl MetricEngineInner {
         );
 
         Ok(0)
-    }
-
-    async fn validate_logical_field_alters(
-        &self,
-        physical_region_id: RegionId,
-        requests: &[(RegionId, RegionAlterRequest)],
-    ) -> Result<()> {
-        // Logical metric tables have one field column. Native histograms are a
-        // special struct field, so field alters must leave exactly that field.
-        for (region_id, request) in requests {
-            let AlterKind::AddColumns { columns } = &request.kind else {
-                unreachable!()
-            };
-            let added_fields = columns
-                .iter()
-                .filter(|col| col.column_metadata.semantic_type == SemanticType::Field)
-                .collect::<Vec<_>>();
-            let Some(&first_added_field) = added_fields.first() else {
-                continue;
-            };
-
-            let existing_columns = self
-                .load_logical_columns(physical_region_id, *region_id)
-                .await?;
-            ensure!(
-                added_fields.len() == 1
-                    && is_native_histogram_value_type(
-                        &first_added_field.column_metadata.column_schema.data_type
-                    )
-                    && existing_columns
-                        .iter()
-                        .all(|col| col.semantic_type != SemanticType::Field),
-                AddingFieldColumnSnafu {
-                    name: first_added_field.column_metadata.column_schema.name.clone(),
-                }
-            );
-        }
-
-        Ok(())
     }
 
     async fn alter_physical_region(
