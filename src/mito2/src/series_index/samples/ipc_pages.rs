@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -389,7 +389,7 @@ impl Decoder {
         cache: Option<(&MetadataCache, &MetadataPart)>,
         prefetched: Option<Bytes>,
         request: &SamplesReadRequest,
-        ids: Option<&BTreeSet<MetricSeriesId>>,
+        ids: Option<&[MetricSeriesId]>,
         projection: &[usize],
         schema: SchemaRef,
         disk_schema: SchemaRef,
@@ -419,9 +419,9 @@ impl Decoder {
             && group.key_end - group.payload_end <= 32 * 1024
             && (ids.is_some_and(|ids| ids.len() == 1)
                 || ids.is_some_and(|ids| {
-                    ids.range(group.root.bounds.first..=group.root.bounds.last)
-                        .nth(3)
-                        .is_some()
+                    let first = ids.partition_point(|id| *id < group.root.bounds.first);
+                    ids.get(first + 3)
+                        .is_some_and(|id| *id <= group.root.bounds.last)
                 }));
         let whole_table_metadata = !needs_samples
             && ids.is_none()
@@ -497,7 +497,7 @@ impl Decoder {
             tsid: u64::from_le_bytes(entry[4..12].try_into().unwrap()),
         };
         let end_at = |entry: &[u8; 14]| u16::from_le_bytes([entry[12], entry[13]]);
-        let point = ids.filter(|ids| ids.len() == 1).and_then(BTreeSet::first);
+        let point = ids.filter(|ids| ids.len() == 1).and_then(<[_]>::first);
         let (first, last) = if let Some(id) = point {
             // The writer sorts sparse keys by their big-endian table and series
             // prefix. Take the whole ID run to preserve exact-key collisions.
@@ -525,7 +525,7 @@ impl Decoder {
             )?;
             let start = previous;
             previous = current.end;
-            if ids.is_none_or(|ids| ids.contains(&current.id))
+            if ids.is_none_or(|ids| ids.binary_search(&current.id).is_ok())
                 && request.table_id.is_none_or(|id| id == current.id.table_id)
             {
                 selected.push((i, start, current));

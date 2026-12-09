@@ -28,6 +28,7 @@ use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::consts::ReservedColumnId;
 
+use crate::cache::columnar::SampleDiscoveryCache;
 use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::series_index::MetricSeriesId;
 use crate::series_index::artifact::ArtifactMetadata;
@@ -83,14 +84,20 @@ pub(crate) struct SamplesReadRequest {
 #[derive(Debug)]
 pub(crate) struct SampleKeySelection {
     keys: BTreeSet<ExactSeriesKey>,
-    ids: BTreeSet<MetricSeriesId>,
+    /// Sorted, distinct series IDs for probing the bounds of sample files and pages.
+    ids: Box<[MetricSeriesId]>,
 }
 
 impl FromIterator<ExactSeriesKey> for SampleKeySelection {
     fn from_iter<T: IntoIterator<Item = ExactSeriesKey>>(keys: T) -> Self {
         let keys: BTreeSet<_> = keys.into_iter().collect();
-        let ids = keys.iter().map(ExactSeriesKey::id).collect();
-        Self { keys, ids }
+        let mut ids: Vec<_> = keys.iter().map(ExactSeriesKey::id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self {
+            keys,
+            ids: ids.into_boxed_slice(),
+        }
     }
 }
 
@@ -99,7 +106,7 @@ impl SampleKeySelection {
         &self.keys
     }
 
-    pub(crate) fn ids(&self) -> &BTreeSet<MetricSeriesId> {
+    pub(crate) fn ids(&self) -> &[MetricSeriesId] {
         &self.ids
     }
 }
@@ -303,6 +310,15 @@ pub(crate) enum MergeSamples {
 }
 
 pub(crate) trait SamplesFormatReader: Send + Sync {
+    /// Resolves a metadata cache entry when this reader pins an immutable sample file.
+    fn sample_discovery_cache(
+        &self,
+        _table_id: Option<u32>,
+        _predicates: Vec<(u32, Box<str>)>,
+    ) -> Option<SampleDiscoveryCache> {
+        None
+    }
+
     fn supports_page_batches(&self) -> bool {
         false
     }

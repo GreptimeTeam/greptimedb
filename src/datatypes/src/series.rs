@@ -98,16 +98,23 @@ impl<'de> serde::Deserialize<'de> for SeriesLabels {
 /// Shared, bounded series metadata and the owner of its memory reservation.
 /// Columns map logical label names to UTF-8 arrays; null labels are absent.
 pub struct SeriesLabelBatch {
-    batch: RecordBatch,
-    columns: Vec<(Arc<str>, usize)>,
+    columns: Vec<(Arc<str>, StringArray)>,
+    row_sizes: Box<[LabelRowSize]>,
+    estimated_size: usize,
     _owner: Arc<dyn Any + Send + Sync>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LabelRowSize {
+    text: usize,
+    tags: usize,
 }
 
 impl std::fmt::Debug for SeriesLabelBatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeriesLabelBatch")
-            .field("rows", &self.batch.num_rows())
-            .field("columns", &self.columns)
+            .field("rows", &self.row_sizes.len())
+            .field("labels", &self.columns.len())
             .finish_non_exhaustive()
     }
 }
@@ -120,19 +127,57 @@ impl SeriesLabelBatch {
         owner: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self> {
         columns.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if columns.iter().any(|(name, index)| {
-            name.as_ref() == "__name__"
-                || batch
-                    .columns()
-                    .get(*index)
-                    .is_none_or(|a| !a.as_any().is::<StringArray>())
-        }) || columns.windows(2).any(|p| p[0].0 == p[1].0)
+        if columns.iter().any(|(name, _)| name.as_ref() == "__name__")
+            || columns.windows(2).any(|p| p[0].0 == p[1].0)
         {
             return invalid_series("invalid batch label mapping");
         }
+
+        let mut labels = Vec::with_capacity(columns.len());
+        let mut row_sizes = vec![LabelRowSize::default(); batch.num_rows()].into_boxed_slice();
+        let arc_header = 2 * std::mem::size_of::<usize>();
+        let rows = row_sizes.len();
+        let mut estimated_size = (std::mem::size_of::<Self>() + arc_header)
+            .saturating_add(
+                labels
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Arc<str>, StringArray)>()),
+            )
+            .saturating_add(std::mem::size_of_val(row_sizes.as_ref()))
+            .saturating_add(
+                rows.saturating_mul(std::mem::size_of::<BatchLabels>() + 2 * arc_header),
+            );
+        for (name, index) in columns {
+            let Some(strings) = batch
+                .columns()
+                .get(index)
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            else {
+                return invalid_series("invalid batch label mapping");
+            };
+            estimated_size = estimated_size
+                .saturating_add(strings.get_buffer_memory_size())
+                .saturating_add(name.len() + arc_header);
+            for (size, value) in row_sizes.iter_mut().zip(strings) {
+                if let Some(value) = value {
+                    size.text = size
+                        .text
+                        .saturating_add(name.len())
+                        .saturating_add(value.len());
+                    size.tags += 1;
+                    // Vec-to-Arc conversion may temporarily retain both label arrays.
+                    estimated_size = estimated_size
+                        .saturating_add(2 * std::mem::size_of::<Label>())
+                        .saturating_add(value.len())
+                        .saturating_add(arc_header + std::mem::align_of::<usize>());
+                }
+            }
+            labels.push((name, strings.clone()));
+        }
         Ok(Self {
-            batch,
-            columns,
+            columns: labels,
+            row_sizes,
+            estimated_size,
             _owner: owner,
         })
     }
@@ -142,44 +187,12 @@ impl SeriesLabelBatch {
     /// array. Additional independent views of a row need their own reservation.
     /// This is a reservation estimate, not an allocator-exact accounting contract.
     pub fn estimated_size(&self) -> usize {
-        let arc_header = 2 * std::mem::size_of::<usize>();
-        let row_views = self
-            .batch
-            .num_rows()
-            .saturating_mul(std::mem::size_of::<BatchLabels>() + arc_header);
-        let mut bytes = self
-            .batch
-            .get_array_memory_size()
-            .saturating_add(std::mem::size_of::<Self>() + arc_header)
-            .saturating_add(
-                self.columns
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(Arc<str>, usize)>()),
-            )
-            .saturating_add(row_views);
-        for (name, column) in &self.columns {
-            bytes = bytes.saturating_add(name.len() + arc_header);
-            for row in 0..self.batch.num_rows() {
-                if let Some(value) = self.value(*column, row) {
-                    // Vec-to-Arc conversion may temporarily retain both label arrays.
-                    bytes = bytes
-                        .saturating_add(2 * std::mem::size_of::<Label>())
-                        .saturating_add(value.len())
-                        .saturating_add(arc_header + std::mem::align_of::<usize>());
-                }
-            }
-        }
-        bytes.saturating_add(self.batch.num_rows().saturating_mul(arc_header))
+        self.estimated_size
     }
+}
 
-    fn value(&self, column: usize, row: usize) -> Option<&str> {
-        let strings = self
-            .batch
-            .column(column)
-            .as_any()
-            .downcast_ref::<StringArray>()?;
-        (!strings.is_null(row)).then(|| strings.value(row))
-    }
+fn batch_label_value(strings: &StringArray, row: usize) -> Option<&str> {
+    (!strings.is_null(row)).then(|| strings.value(row))
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +207,22 @@ struct BatchLabels {
     row: usize,
     // Existing consumers requesting owned labels share one lazy materialization.
     materialized: OnceLock<Arc<[Label]>>,
+}
+
+impl BatchLabels {
+    fn select_tags(&self, keep: impl Fn(&str, &str) -> bool) -> Vec<Label> {
+        self.batch
+            .columns
+            .iter()
+            .filter_map(|(name, column)| {
+                let value = batch_label_value(column, self.row)?;
+                keep(name, value).then(|| Label {
+                    name: name.clone(),
+                    value: Arc::from(value),
+                })
+            })
+            .collect()
+    }
 }
 
 impl PartialEq for SeriesLabels {
@@ -249,41 +278,50 @@ impl SeriesLabels {
                     .saturating_add(tag.value.len())
             }),
             LabelStorage::Batch(labels) => {
-                labels
-                    .batch
-                    .columns
-                    .iter()
-                    .fold(name_bytes, |bytes, (name, column)| {
-                        labels
-                            .batch
-                            .value(*column, labels.row)
-                            .map_or(bytes, |value| {
-                                bytes.saturating_add(name.len()).saturating_add(value.len())
-                            })
-                    })
+                name_bytes.saturating_add(labels.batch.row_sizes[labels.row].text)
             }
         }
+    }
+
+    /// Counts ordinary labels without materializing a batch-backed row.
+    pub fn tag_count(&self) -> usize {
+        match &self.tags {
+            LabelStorage::Owned(tags) => tags.len(),
+            LabelStorage::Batch(labels) => labels.batch.row_sizes[labels.row].tags,
+        }
+    }
+
+    /// Estimates the strings and tag entries retained by an owned label set.
+    pub fn logical_owned_bytes(&self) -> usize {
+        self.logical_byte_size().saturating_add(
+            self.tag_count()
+                .saturating_mul(std::mem::size_of::<Label>()),
+        )
     }
 
     /// Returns ordinary labels sorted by name.
     pub fn tags(&self) -> &[Label] {
         match &self.tags {
             LabelStorage::Owned(tags) => tags,
-            LabelStorage::Batch(labels) => labels.materialized.get_or_init(|| {
-                labels
-                    .batch
-                    .columns
-                    .iter()
-                    .filter_map(|(name, column)| {
-                        labels.batch.value(*column, labels.row).map(|value| Label {
-                            name: name.clone(),
-                            value: Arc::from(value),
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                    .into()
-            }),
+            LabelStorage::Batch(labels) => labels
+                .materialized
+                .get_or_init(|| labels.select_tags(|_, _| true).into()),
         }
+    }
+
+    /// Clones only matching ordinary labels, without materializing the rest of a batch row.
+    pub fn select_tags(&self, keep: impl Fn(&str, &str) -> bool) -> Vec<Label> {
+        let tags = match &self.tags {
+            LabelStorage::Owned(tags) => tags,
+            LabelStorage::Batch(labels) => match labels.materialized.get() {
+                Some(tags) => tags,
+                None => return labels.select_tags(keep),
+            },
+        };
+        tags.iter()
+            .filter(|tag| keep(&tag.name, &tag.value))
+            .cloned()
+            .collect()
     }
 
     /// Creates a shared row view without encoding keys or allocating owned label strings.
@@ -292,7 +330,7 @@ impl SeriesLabels {
         batch: Arc<SeriesLabelBatch>,
         row: usize,
     ) -> Result<Self> {
-        if row >= batch.batch.num_rows() {
+        if row >= batch.row_sizes.len() {
             return invalid_series("series label row out of bounds");
         }
         Ok(Self {
@@ -315,7 +353,7 @@ impl SeriesLabels {
                 .columns
                 .binary_search_by(|(name, _)| name.as_ref().cmp(label))
                 .ok()?;
-            labels.batch.value(labels.batch.columns[i].1, labels.row)
+            batch_label_value(&labels.batch.columns[i].1, labels.row)
         } else {
             self.tags()
                 .binary_search_by(|tag| tag.name.as_ref().cmp(label))

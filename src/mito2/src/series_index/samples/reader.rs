@@ -38,6 +38,7 @@ use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    SampleDiscoveryCache,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
@@ -52,8 +53,8 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit, codec,
-    histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit,
+    ValueColumn, codec, histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -406,6 +407,19 @@ impl SamplesReader {
     }
 }
 impl SamplesFormatReader for SamplesReader {
+    fn sample_discovery_cache(
+        &self,
+        table_id: Option<u32>,
+        predicates: Vec<(u32, Box<str>)>,
+    ) -> Option<SampleDiscoveryCache> {
+        self.cache.as_ref()?.sample_discovery(
+            self.handle.file_id(),
+            self.manifest.generation,
+            table_id,
+            predicates,
+        )
+    }
+
     fn supports_page_batches(&self) -> bool {
         self.manifest.layout == SamplesLayout::ArrowIpc
     }
@@ -501,14 +515,6 @@ impl SamplesReader {
                 .project(&projection)
                 .map_err(|e| invalid(format!("sample projection: {e}")))?,
         );
-        let field_ids: HashSet<_> = projection
-            .iter()
-            .filter(|&&index| index >= 5)
-            // The exact series key column is appended after the data fields and has no
-            // column id of its own.
-            .filter_map(|&index| self.manifest.fields.get(index - 5))
-            .map(|field| field.column_id)
-            .collect();
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
         let prefix = self.prefix.clone();
@@ -618,16 +624,10 @@ impl SamplesReader {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
+            let payload_projection = PayloadProjection::new(&projection, &manifest.fields);
             let samples = samples_meta(&handle)?;
-            // One decoder and one scratch per stream, reused by every block. The decoder holds
-            // the only zstd context this stream builds, and the scratch keeps its containers
-            // instead of rebuilding them per block. Neither is shared with another stream.
-            //
-            // What the stream keeps between blocks is one decompression context (bounded by a
-            // frame's window, which the writer caps at the block's chunk limit) plus the output
-            // scratch its release keeps. It is deliberately not charged to the pool: the native
-            // prepared-samples path supplies an unbounded pool today (TODO: forward
-            // `QueryScanContext`), so a charge here would report rather than enforce.
+            // The stream reuses its output and read buffers. Only the synchronous decoder
+            // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
             // Only the consumer identity is hoisted: a reservation still belongs to one block's
@@ -703,6 +703,8 @@ impl SamplesReader {
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
+                        let table_span = request.table_id.filter(|_| ids.is_none())
+                            .map(|table_id| leaf_table_span(blocks, table_id));
                         let mut prefetched = PrefetchedBlocks::default();
                         for (block_index, block) in blocks.iter().enumerate() {
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
@@ -733,14 +735,23 @@ impl SamplesReader {
                                     prior.group() == group_id && prior.key() == block.key
                                 });
                             let mut owner = false;
-                            if matches(block.bounds(), &request, ids) {
+                            let selected = match &table_span {
+                                Some(span) => span.contains(&block_index)
+                                    && overlaps_time(block.min, block.max, &request),
+                                None => matches(block.bounds(), &request, ids),
+                            };
+                            if selected {
                                 if let std::collections::hash_map::Entry::Vacant(slot) =
                                     group_keys.entry(key_id)
                                 {
                                     let carried = spanning_key.as_ref().filter(|key|
                                         loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
                                         && key.id() == block.id && key.bytes().len() == block.key.length as usize);
-                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
+                                    block.key.validate(group.keys())?;
+                                    let key = match frames.resident_key(group.payload_end, block.key, carried, keys_reservation.as_ref())? {
+                                        Some(key) => key,
+                                        None => frames.load_key(&keys, group, block.key, carried, keys_reservation.as_ref(), &mut metrics).await?,
+                                    };
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -803,12 +814,12 @@ impl SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &field_ids, &request, ids, &projection, group.areas(), &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), &mut metrics).await?;
                                 }
                                 *metrics.counts.entry("blocks").or_default() += 1;
                                 *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
                                 let prepared = prefetched.plan(block_index);
-                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &field_ids, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
+                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
@@ -955,22 +966,53 @@ impl GroupKeyReader<'_> {
         Ok(())
     }
 
-    async fn key(
+    /// Resolves a validated key reference from the currently decoded frame, when it fits.
+    fn resident_key(
+        &self,
+        key_start: u64,
+        key: metadata::KeyRef,
+        carried: Option<&Arc<ExactSeriesKey>>,
+        pool: Option<&MemoryReservation>,
+    ) -> Result<Option<Arc<ExactSeriesKey>>> {
+        use super::key_pages::PAGE_BYTES;
+
+        let Some((index, page)) = self.cached.as_ref() else {
+            return Ok(None);
+        };
+        let position = key.offset - key_start;
+        if position / PAGE_BYTES as u64 != *index as u64 {
+            return Ok(None);
+        }
+        let start = (position % PAGE_BYTES as u64) as usize;
+        let Some(bytes) = start
+            .checked_add(key.length as usize)
+            .and_then(|end| page.get(start..end))
+        else {
+            return Ok(None);
+        };
+        if let Some(prior) = carried.filter(|prior| prior.bytes() == bytes) {
+            return Ok(Some(Arc::clone(prior)));
+        }
+        reserve_scan(pool, retained_key_bytes(key.length))?;
+        self.reuse_or_decode_key(bytes)
+            .map(|key| Some(Arc::new(key)))
+    }
+
+    async fn load_key(
         &mut self,
         reader: &PartArea,
         group: &metadata::Group,
-        block: &Block,
+        key: metadata::KeyRef,
         carried: Option<&Arc<ExactSeriesKey>>,
         pool: Option<&MemoryReservation>,
         metrics: &mut ColumnarReadMetrics,
     ) -> Result<Arc<ExactSeriesKey>> {
         use super::key_pages::PAGE_BYTES;
-        block.key.validate(group.keys())?;
-        let mut position = block.key.offset - group.payload_end;
-        let length = block.key.length as usize;
+        let mut position = key.offset - group.payload_end;
+        let length = key.length as usize;
         let spans_frames = position % PAGE_BYTES as u64 + length as u64 > PAGE_BYTES as u64;
         let assembly_bytes = if spans_frames { length } else { 0 };
-        let charge = retained_key_bytes(block.key.length) + assembly_bytes;
+        let charge = retained_key_bytes(key.length) + assembly_bytes;
         if carried.is_none() {
             reserve_scan(pool, charge)?;
         }
@@ -1068,15 +1110,20 @@ impl GroupKeyReader<'_> {
     }
 }
 
+/// Leaf decoding validates ordering by table and series ID.
+fn leaf_table_span(blocks: &[Block], table_id: u32) -> std::ops::Range<usize> {
+    let start = blocks.partition_point(|block| block.id.table_id < table_id);
+    let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
+    start..end
+}
+
+fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
+    !request.start.is_some_and(|start| max < start) && !request.end.is_some_and(|end| min >= end)
+}
+
 /// Bounds-only pruning. Selection itself is exact and decided by [`owns`].
-fn matches(
-    bounds: Bounds,
-    request: &SamplesReadRequest,
-    ids: Option<&BTreeSet<MetricSeriesId>>,
-) -> bool {
-    if request.start.is_some_and(|start| bounds.max < start)
-        || request.end.is_some_and(|end| bounds.min >= end)
-    {
+fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSeriesId]>) -> bool {
+    if !overlaps_time(bounds.min, bounds.max, request) {
         return false;
     }
     let mut first = bounds.first;
@@ -1088,8 +1135,20 @@ fn matches(
             tsid: u64::MAX,
         });
     }
-    first <= last && ids.is_none_or(|ids| ids.range(first..=last).next().is_some())
+    if first > last {
+        return false;
+    }
+    ids.is_none_or(|ids| {
+        if let [id] = ids {
+            return first <= *id && *id <= last;
+        }
+        ids.get(ids.partition_point(|id| *id < first))
+            .is_some_and(|id| *id <= last)
+    })
 }
+/// Lists the physical positions that overlap this request. The decoded page size bounds
+/// the output, so selection can use one stream-local buffer without a heap allocation.
+
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
     cache: Option<&MetadataCache>,
@@ -1233,22 +1292,75 @@ enum DecodedBlock {
     FloatPut(FloatPutBlock),
 }
 
-fn block_payload_columns<'a>(
-    block: &'a Block,
-    needs_time: bool,
-    projection: &'a [usize],
-    field_ids: &'a HashSet<u32>,
-) -> impl Iterator<Item = &'a Column> {
-    block
-        .columns
-        .iter()
-        .filter(move |column| match column.role {
-            1 => needs_time,
-            2 => projection.contains(&3),
-            3 => projection.contains(&4),
-            4 => field_ids.contains(&column.id),
-            _ => false,
-        })
+enum PayloadFields {
+    None,
+    One { index: usize, float_put: bool },
+    Many(HashSet<u32>),
+}
+
+struct PayloadProjection<'a> {
+    time: bool,
+    sequence: bool,
+    operation: bool,
+    fields: PayloadFields,
+    manifest_fields: &'a [ValueColumn],
+}
+
+impl<'a> PayloadProjection<'a> {
+    fn new(projection: &[usize], manifest_fields: &'a [ValueColumn]) -> Self {
+        let time = projection.contains(&2);
+        let sequence = projection.contains(&3);
+        let operation = projection.contains(&4);
+        let mut selected = projection.iter().filter_map(|&column| {
+            let index = column.checked_sub(5)?;
+            manifest_fields.get(index).map(|field| (index, field))
+        });
+        let fields = match (selected.next(), selected.next()) {
+            (Some((index, field)), None) => PayloadFields::One {
+                index,
+                float_put: time && sequence && operation && !field.is_histogram(),
+            },
+            (Some((_, first)), Some((_, second))) => PayloadFields::Many(
+                [first.column_id, second.column_id]
+                    .into_iter()
+                    .chain(selected.map(|(_, field)| field.column_id))
+                    .collect(),
+            ),
+            _ => PayloadFields::None,
+        };
+        Self {
+            time,
+            sequence,
+            operation,
+            fields,
+            manifest_fields,
+        }
+    }
+
+    fn columns<'b>(
+        &'b self,
+        block: &'b Block,
+        needs_time: bool,
+    ) -> impl Iterator<Item = &'b Column> {
+        let (mandatory, fields) = block.columns.split_at(3);
+        let values = match &self.fields {
+            PayloadFields::None => &[],
+            PayloadFields::One { index, .. } => block
+                .field_column(*index, self.manifest_fields)
+                .map(std::slice::from_ref)
+                .unwrap_or_default(),
+            PayloadFields::Many(_) => fields,
+        };
+        let values = values.iter().filter(|column| match &self.fields {
+            PayloadFields::Many(ids) => ids.contains(&column.id),
+            _ => true,
+        });
+        mandatory
+            .iter()
+            .zip([needs_time, self.sequence, self.operation])
+            .filter_map(|(column, required)| required.then_some(column))
+            .chain(values)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1261,7 +1373,7 @@ async fn read_block(
     allow_float_put: bool,
     buffers_consumer: Option<&MemoryConsumer>,
     projection: &[usize],
-    field_ids: &HashSet<u32>,
+    payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
     prefetched: &mut PrefetchedBlocks,
     scratch: &mut ReadScratch,
@@ -1270,7 +1382,7 @@ async fn read_block(
 ) -> Result<Option<(DecodedBlock, Option<MemoryReservation>)>> {
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
-    let needs_time = boundary || projection.contains(&2);
+    let needs_time = boundary || payload_projection.time;
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
         .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
@@ -1280,9 +1392,7 @@ async fn read_block(
     let payload_bytes = if let Some(plan) = &prepared {
         plan.payload_bytes
     } else {
-        columns.extend(block_payload_columns(
-            block, needs_time, projection, field_ids,
-        ));
+        columns.extend(payload_projection.columns(block, needs_time));
         scratch.ranges.clear();
         let mut stored = 0;
         let mut decoded = 0;
@@ -1319,9 +1429,7 @@ async fn read_block(
         if result.is_err() && !prefetched.buffers.is_empty() {
             release_read_ahead(prefetched, &mut scratch.buffers);
             if prepared.take().is_some() {
-                columns.extend(block_payload_columns(
-                    block, needs_time, projection, field_ids,
-                ));
+                columns.extend(payload_projection.columns(block, needs_time));
             }
             result = reservation.try_grow(bytes);
         }
@@ -1395,8 +1503,6 @@ async fn read_block(
     }
     metrics.add_elapsed("columnar_decode", decode_started.elapsed());
     if boundary {
-        // Release the decoder's context and oversized scratch before waiting for the remaining
-        // payloads, and keep the decoder itself: the stream owns one, it is not rebuilt.
         decoder.release();
         let remaining = columns
             .into_iter()
@@ -1418,24 +1524,16 @@ async fn read_block(
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
         && block.columns[2].payload.encoding == 6
-        && projection.contains(&2)
-        && projection.contains(&3)
-        && projection.contains(&4)
-        && field_ids.len() == 1
-        && let Some(field) = manifest
-            .fields
-            .iter()
-            .find(|field| field_ids.contains(&field.column_id))
-        && !field.is_histogram()
-        && let Some(value) = block.columns.iter().find(|c| {
-            c.role == 4
-                && c.id == field.column_id
-                && c.nulls == 0
-                && matches!(
-                    c.payload.encoding,
-                    FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
-                )
-        })
+        && let PayloadFields::One {
+            index,
+            float_put: true,
+        } = &payload_projection.fields
+        && let Some(value) = block.field_column(*index, payload_projection.manifest_fields)
+        && value.nulls == 0
+        && matches!(
+            value.payload.encoding,
+            FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
+        )
     {
         let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
         require(
@@ -1541,12 +1639,12 @@ async fn read_block(
                     Arc::new(values.slice(selected.start, selected.len()))
                 }
                 field => {
+                    let field_index = field - 5;
                     let field = manifest
                         .fields
-                        .get(field - 5)
+                        .get(field_index)
                         .ok_or_else(|| invalid("unknown sample field"))?;
-                    let id = field.column_id;
-                    let column = block.columns.iter().find(|c| c.role == 4 && c.id == id);
+                    let column = block.field_column(field_index, &manifest.fields);
                     if field.is_histogram() {
                         let data_type = schema
                             .field(
@@ -1896,10 +1994,9 @@ async fn prefetch_blocks(
     reader: &PartArea,
     blocks: &[Block],
     start: usize,
-    field_ids: &HashSet<u32>,
+    payload_projection: &PayloadProjection<'_>,
     request: &SamplesReadRequest,
-    ids: Option<&BTreeSet<MetricSeriesId>>,
-    projection: &[usize],
+    ids: Option<&[MetricSeriesId]>,
     areas: Areas,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
@@ -1917,13 +2014,9 @@ async fn prefetch_blocks(
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
         // A boundary block keeps the per-block plan for timestamp pruning.
-        let selected = block_payload_columns(
-            block,
-            boundary || projection.contains(&2),
-            projection,
-            field_ids,
-        )
-        .filter(|column| !boundary || column.role == 1);
+        let selected = payload_projection
+            .columns(block, boundary || payload_projection.time)
+            .filter(|column| !boundary || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
         let first = ranges.len();
@@ -2032,6 +2125,70 @@ mod tests {
         assert_eq!(prefetched.end, 11);
         assert!(prefetched.buffers.is_empty());
         assert_eq!(current[&3], b"full".as_slice());
+}
+
+#[test]
+    fn resident_key_reuses_exact_carried_key_and_checks_frame_bounds() {
+        let id = MetricSeriesId {
+            table_id: 1,
+            tsid: 7,
+        };
+        let bytes = bytes::Bytes::from_static(b"exact");
+        let exact = Arc::new(ExactSeriesKey::from_ipc_directory(id, bytes.clone()));
+        let selection = BTreeSet::from([exact.as_ref().clone()]);
+        let reader = GroupKeyReader {
+            selection: Some(&selection),
+            cached: Some((1, bytes)),
+            ..Default::default()
+        };
+        let base = 32;
+        let offset = base + super::super::key_pages::PAGE_BYTES as u64;
+        let key = metadata::KeyRef { offset, length: 5 };
+
+        let carried = reader
+            .resident_key(base, key, Some(&exact), None)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&carried, &exact));
+        let selected = reader.resident_key(base, key, None, None).unwrap().unwrap();
+        assert_eq!(selected, exact);
+
+        for key in [
+            metadata::KeyRef { offset, length: 6 },
+            metadata::KeyRef {
+                offset: base,
+                length: 5,
+            },
+        ] {
+            assert!(
+                reader
+                    .resident_key(base, key, None, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn leaf_table_span_contains_only_requested_table_blocks() {
+        let blocks = [1, 1, 3, 3, 4].map(|table_id| Block {
+            id: MetricSeriesId { table_id, tsid: 0 },
+            key: metadata::KeyRef {
+                offset: 0,
+                length: 1,
+            },
+            min: 0,
+            max: 0,
+            ordinal: 0,
+            rows: 1,
+            columns: vec![],
+        });
+        assert_eq!(leaf_table_span(&blocks, 0), 0..0);
+        assert_eq!(leaf_table_span(&blocks, 1), 0..2);
+        assert_eq!(leaf_table_span(&blocks, 2), 2..2);
+        assert_eq!(leaf_table_span(&blocks, 3), 2..4);
+        assert_eq!(leaf_table_span(&blocks, 4), 4..5);
+        assert_eq!(leaf_table_span(&blocks, 5), 5..5);
     }
 
     #[test]
