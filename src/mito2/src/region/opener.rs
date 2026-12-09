@@ -630,12 +630,14 @@ impl RegionOpener {
             TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
 
         // Updates region options by manifest before creating version.
-        let (version_builder, initial_ssts) = version_builder_from_manifest(
+        let mut initial_ssts = SstStatistics::default();
+        let version_builder = version_builder_from_manifest(
             &manifest,
             metadata,
             file_purger.clone(),
             mutable,
             region_options,
+            Some(&mut initial_ssts),
         );
         let version = version_builder.build();
         let flushed_entry_id = version.flushed_entry_id;
@@ -821,35 +823,35 @@ pub(crate) fn version_builder_from_manifest(
     file_purger: FilePurgerRef,
     mutable: TimePartitions,
     region_options: RegionOptions,
-) -> (VersionBuilder, SstStatistics) {
-    // Seed the first heartbeat while rebuilding file handles, before publishing the region.
-    let mut stats = SstStatistics::default();
+    initial_ssts: Option<&mut SstStatistics>,
+) -> VersionBuilder {
     let region_id = metadata.region_id;
-    let builder = VersionBuilder::new(metadata, mutable)
-        .add_series_indexes(
-            file_purger.clone(),
-            manifest
-                .series_indexes
-                .values()
-                .inspect(|meta| stats.add_series_index(region_id, meta))
-                .cloned(),
-        )
-        .add_files(
-            file_purger,
-            manifest
-                .files
-                .values()
-                .inspect(|meta| stats.add_file(region_id, meta))
-                .cloned(),
-        )
+    let builder = VersionBuilder::new(metadata, mutable);
+    let indexes = manifest.series_indexes.values().cloned();
+    let files = manifest.files.values().cloned();
+    // Only opening a region needs to seed its first heartbeat sample.
+    let builder = match initial_ssts {
+        Some(stats) => builder
+            .add_series_indexes(
+                file_purger.clone(),
+                indexes.inspect(|meta| stats.add_series_index(region_id, meta)),
+            )
+            .add_files(
+                file_purger,
+                files.inspect(|meta| stats.add_file(region_id, meta)),
+            ),
+        None => builder
+            .add_series_indexes(file_purger.clone(), indexes)
+            .add_files(file_purger, files),
+    };
+    builder
         .flushed_entry_id(manifest.flushed_entry_id)
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
         .compaction_time_window(manifest.compaction_time_window)
         .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
-        .pending_tails(manifest.pending_tails.clone());
-    (builder, stats)
+        .pending_tails(manifest.pending_tails.clone())
 }
 
 /// Updates region options by persistent options.

@@ -633,13 +633,7 @@ impl RegionServer {
     }
 
     pub(crate) fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
-        let engine = self
-            .inner
-            .region_map
-            .get(&region_id)?
-            .value()
-            .clone()
-            .into_engine();
+        let engine = Arc::clone(self.inner.region_map.get(&region_id)?.value());
         engine.heartbeat_statistic(region_id)
     }
 
