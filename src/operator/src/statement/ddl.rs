@@ -32,8 +32,8 @@ use catalog::CatalogManagerRef;
 use chrono::Utc;
 use common_base::regex_pattern::NAME_PATTERN_REG;
 use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, is_ddl_reserved_table, is_readonly_schema,
-    is_readonly_table,
+    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, is_ddl_reserved_table,
+    is_readonly_schema, is_readonly_table,
 };
 use common_catalog::{format_full_flow_name, format_full_table_name};
 use common_error::ext::BoxedError;
@@ -101,7 +101,7 @@ use sqlparser::ast::{
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::TTL_KEY;
+use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -117,12 +117,13 @@ use crate::error::{
     self, AlterExprToRequestSnafu, BuildDfLogicalPlanSnafu, CatalogSnafu, ColumnDataTypeSnafu,
     ColumnNotFoundSnafu, ConvertSchemaSnafu, CreateLogicalTablesSnafu,
     DeserializePartitionExprSnafu, EmptyDdlExprSnafu, ExternalSnafu, ExtractTableNamesSnafu,
-    FlowNotFoundSnafu, InvalidPartitionRuleSnafu, InvalidPartitionSnafu, InvalidSqlSnafu,
-    InvalidTableNameSnafu, InvalidViewNameSnafu, InvalidViewStmtSnafu, NotSupportedSnafu,
-    PartitionExprToPbSnafu, Result, RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu,
-    SchemaNotFoundSnafu, SchemaReadOnlySnafu, SerializePartitionExprSnafu, SubstraitCodecSnafu,
-    TableAlreadyExistsSnafu, TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu,
-    TableReadOnlySnafu, UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
+    FlowNotFoundSnafu, InvalidPartitionColumnsSnafu, InvalidPartitionRuleSnafu,
+    InvalidPartitionSnafu, InvalidSqlSnafu, InvalidTableNameSnafu, InvalidViewNameSnafu,
+    InvalidViewStmtSnafu, NotSupportedSnafu, PartitionExprToPbSnafu, Result,
+    RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu, SchemaNotFoundSnafu, SchemaReadOnlySnafu,
+    SerializePartitionExprSnafu, SubstraitCodecSnafu, TableAlreadyExistsSnafu,
+    TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu, TableReadOnlySnafu,
+    UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
@@ -664,6 +665,7 @@ impl StatementExecutor {
         );
 
         let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
+        validate_partition_columns(create_table, &partition_cols)?;
         let mut table_info = create_table_info(create_table, partition_cols)?;
 
         let resp = self
@@ -2579,6 +2581,44 @@ impl StatementExecutor {
     }
 }
 
+/// Rejects partition columns the engine's deduplication cannot see across.
+///
+/// A deduplicating engine (everything except append-only tables) keys a row by
+/// its primary keys plus the time index, and deduplicates inside one region. If
+/// a partition expression reads a column outside that key, two rows sharing the
+/// same key can hash/range into different regions and both survive. Append-only
+/// tables keep duplicates by design, so they are free to partition on any
+/// column.
+fn validate_partition_columns(
+    create_table: &CreateTableExpr,
+    partition_cols: &[String],
+) -> Result<()> {
+    if is_append_only(create_table) {
+        return Ok(());
+    }
+
+    ensure!(
+        partition_cols
+            .iter()
+            .all(|col| col == &create_table.time_index || create_table.primary_keys.contains(col)),
+        InvalidPartitionColumnsSnafu {
+            table: &create_table.table_name,
+            reason: "partition column must belong to primary keys or be the time index, \
+                     unless the table is append-only (append_mode = 'true')",
+        }
+    );
+    Ok(())
+}
+
+/// Returns whether the table created by `create_table` keeps duplicate rows.
+fn is_append_only(create_table: &CreateTableExpr) -> bool {
+    create_table.engine == FILE_ENGINE
+        || create_table
+            .table_options
+            .get(APPEND_MODE_KEY)
+            .is_some_and(|mode| mode == "true")
+}
+
 /// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
 pub fn parse_partitions(
     create_table: &CreateTableExpr,
@@ -4031,6 +4071,47 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_validate_partition_columns() {
+        let create_table = CreateTableExpr {
+            table_name: "my_table".to_string(),
+            time_index: "ts".to_string(),
+            primary_keys: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["b".to_string(), "a".to_string()],
+            vec!["ts".to_string()],
+        ] {
+            validate_partition_columns(&create_table, &partition_columns).unwrap();
+        }
+
+        let err = validate_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns when creating table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // Append-only tables keep duplicates, so any column may partition them.
+        let mut append_only = create_table.clone();
+        append_only
+            .table_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        assert!(is_append_only(&append_only));
+        validate_partition_columns(&append_only, &["c".to_string()]).unwrap();
+
+        // The file engine never deduplicates rows.
+        let mut file_engine = create_table.clone();
+        file_engine.engine = FILE_ENGINE.to_string();
+        assert!(is_append_only(&file_engine));
+        validate_partition_columns(&file_engine, &["c".to_string()]).unwrap();
     }
 
     #[test]
