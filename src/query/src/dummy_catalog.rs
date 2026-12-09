@@ -464,17 +464,39 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
 
     let apply_incremental = flow_extensions.validate_for_scan(region_id)?;
 
+    let memtable_max_sequence = query_ctx.get_snapshot(region_id.as_u64());
+
+    // Only an exact incremental delta can bound rows by a shard cursor: a memtable-only read never
+    // carries row sequences, so it must not opt into a physical-sequence read. A round that states
+    // no incremental mode is a full or bootstrap one, and whatever it states about shards only
+    // decides how each delivered row is reported — a round that states none still reports the
+    // shards the engine derives from the rows it delivers — so the opt-in itself is the whole
+    // request, and there is no stated range for it to apply.
+    let read_row_sequence = match flow_extensions.incremental_mode {
+        Some(FlowIncrementalMode::SequenceRange) => {
+            apply_incremental && flow_extensions.read_row_sequence
+        }
+        Some(FlowIncrementalMode::MemtableOnly) => false,
+        None => flow_extensions.read_row_sequence,
+    };
+
+    let exact_sequence_range = apply_incremental
+        && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
+
+    // A read that states its shards only to report what it delivers bounds no row by them, so it
+    // takes no floor: a full or bootstrap round delivers every row its filters select, and a floor
+    // would drop the rows below it from a snapshot meant to deliver all of them.
+    let reports_shards_without_bounding = read_row_sequence && !exact_sequence_range;
+
     // A region's own memtables and files carry numbers this region allocated, but a region-level
     // bound cannot tell which shard a row belongs to, so it starts after the least advanced one.
     // Another creator's shards bound numbers this region never allocated, so they are no floor
     // here, and the holder's own snapshot stays the upper bound it always was.
-    let memtable_min_sequence = if apply_incremental {
+    let memtable_min_sequence = if apply_incremental && !reports_shards_without_bounding {
         flow_extensions.own_cursor(region_id)
     } else {
         None
     };
-
-    let memtable_max_sequence = query_ctx.get_snapshot(region_id.as_u64());
 
     // `skip_sst_files` is only valid for memtable-only incremental deltas,
     // identified by a lower checkpoint bound. A snapshot upper bound without an
@@ -487,24 +509,17 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         && memtable_min_sequence.is_some()
         && flow_extensions.incremental_mode == Some(FlowIncrementalMode::MemtableOnly);
 
-    // Only an exact incremental delta can act on a shard cursor: a memtable-only read never
-    // carries row sequences, so it must not opt into a physical-sequence read.
-    let read_row_sequence = apply_incremental
-        && flow_extensions.read_row_sequence
-        && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange);
-
-    // A payload that states its cursors shard by shard states expressions and upper bounds a
     // request built from region-level numbers cannot carry. Refuse it rather than read it
     // without what it states.
     if flow_extensions.states_shard_cursors() && !read_row_sequence {
         return InvalidQueryContextExtensionSnafu {
             reason: format!(
-                "{} states per-shard cursors, which only a physical shard read enforces: {}={} \
-                 and {}=true are required.",
+                "{} states per-shard cursors, which only a physical shard read enforces: \
+                 {}=true is required, and {}={} bounds rows by them.",
                 FLOW_INCREMENTAL_AFTER_SEQS,
+                FLOW_READ_ROW_SEQUENCE,
                 FLOW_INCREMENTAL_MODE,
-                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-                FLOW_READ_ROW_SEQUENCE
+                FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE
             ),
         }
         .fail();
@@ -517,8 +532,7 @@ fn decide_flow_scan(query_ctx: &QueryContext, region_id: RegionId) -> Result<Flo
         memtable_min_sequence,
         memtable_max_sequence,
         skip_sst_files,
-        exact_sequence_range: apply_incremental
-            && flow_extensions.incremental_mode == Some(FlowIncrementalMode::SequenceRange),
+        exact_sequence_range,
         read_row_sequence,
         // A physical-sequence read is the only read that compares a row of an adopted file
         // against the domain its number came from, so it is the only one that needs the shards of
@@ -1642,6 +1656,28 @@ mod tests {
         assert_eq!(request.memtable_min_sequence, Some(55));
     }
 
+    /// A full or bootstrap round opts into the physical row sequence without stating a mode: it
+    /// reads every row its filters select, so the read bounds no row and states no floor, and it
+    /// carries no shard until a round reports one.
+    #[test]
+    fn test_scan_request_from_a_full_round_opt_in_without_cursors_reads_the_physical_sequence() {
+        let region_id = test_region_id();
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (FLOW_RETURN_REGION_SEQ.to_string(), "true".to_string()),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+            ]))
+            .build();
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert!(!request.exact_sequence_range);
+        assert_eq!(request.creator_cursor_shards, None);
+        assert!(request.snapshot_on_scan);
+        assert_eq!(request.memtable_min_sequence, None);
+    }
+
     /// A sink scan keeps behaving like a plain read, shard cursors included, and a shard payload
     /// neither reaches it nor refuses it.
     #[test]
@@ -1801,10 +1837,11 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
     }
 
-    /// A shard payload with no mode at all is refused too: it would otherwise become the
-    /// region-level read the shard form exists to replace.
+    /// A shard payload that states no mode is a full round's, and a full round that does not opt
+    /// into the physical row sequence cannot enforce one: refused rather than read as the
+    /// region-level minimum the shard form exists to replace.
     #[test]
-    fn test_scan_request_from_incremental_context_refuses_shards_without_a_mode() {
+    fn test_scan_request_from_incremental_context_refuses_shards_without_the_opt_in() {
         let region_id = test_region_id();
         let query_ctx = QueryContextBuilder::default()
             .extensions(HashMap::from([(
@@ -1867,6 +1904,47 @@ mod tests {
             BTreeMap::from([(
                 region_id.as_u64(),
                 vec![CursorShard::new(region_id.as_u64(), Some(low), 10).with_until(20)]
+            )])
+        );
+    }
+
+    /// A full or bootstrap round states shards without an incremental mode: the scan reads the
+    /// physical sequence so each delivered row is reported under its shard, and states no exact
+    /// range, so no row is bounded by a cursor it states.
+    #[test]
+    fn test_scan_request_from_a_full_round_context_states_pieces_without_a_bound() {
+        let region_id = test_region_id();
+        let low = slice_expr(0, 50);
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([
+                (FLOW_RETURN_REGION_SEQ.to_string(), "true".to_string()),
+                (FLOW_READ_ROW_SEQUENCE.to_string(), "true".to_string()),
+                (
+                    FLOW_INCREMENTAL_AFTER_SEQS.to_string(),
+                    format!(
+                        r#"{{"{}":{{"version":3,"shards":[{{"creator":{},"expr":{},"seq":10}}]}}}}"#,
+                        region_id.as_u64(),
+                        region_id.as_u64(),
+                        serde_json::to_string(&low).unwrap()
+                    ),
+                ),
+            ]))
+            .build();
+
+        let request = scan_request_from_query_context(region_id, &query_ctx).unwrap();
+
+        assert!(request.read_row_sequence);
+        assert!(
+            !request.exact_sequence_range,
+            "a full round states no range to bound its shards with"
+        );
+        assert_eq!(request.memtable_min_sequence, None);
+        assert!(request.snapshot_on_scan);
+        assert_eq!(
+            shards_of(&request),
+            BTreeMap::from([(
+                region_id.as_u64(),
+                vec![CursorShard::new(region_id.as_u64(), Some(low), 10)]
             )])
         );
     }

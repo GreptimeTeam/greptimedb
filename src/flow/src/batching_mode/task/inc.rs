@@ -340,9 +340,69 @@ impl BatchingTask {
                 })?,
             };
             extensions.push((FLOW_INCREMENTAL_AFTER_SEQS, after_seqs));
+            return Ok(extensions);
+        }
+
+        // A full or bootstrap round reads every row its windows select, so it states no cursor of
+        // its own. Its pieces only name what it delivers — which is how a creator that reaches the
+        // round solely through an adopted file gets into the map the next delta reads with.
+        //
+        // The physical read does not depend on stating them: a capable source is read by its row
+        // sequences so the round reports the boundaries it covered, and a round with no piece to
+        // name yet — a bootstrap, or a task restored with no map — still reports the ones the
+        // engine can derive from the rows it delivers.
+        if self.proves_physical_sequence_read().await? {
+            extensions.push((FLOW_READ_ROW_SEQUENCE, "true".to_string()));
+            if let Some(payload) = self.full_round_piece_payload()? {
+                extensions.push((FLOW_INCREMENTAL_AFTER_SEQS, payload));
+            }
         }
 
         Ok(extensions)
+    }
+
+    /// Whether every source table proves the physical-sequence read this task would state.
+    ///
+    /// A flow that requires an exact read fails instead of reading approximately.
+    async fn proves_physical_sequence_read(&self) -> Result<bool, Error> {
+        match self.sequence_range_capable().await {
+            Ok(capable) => Ok(capable),
+            Err(err) => {
+                if self.config.exact_sequence_range_required {
+                    return Err(err);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// The pieces a full or bootstrap round states so that what it delivers is reported piece by
+    /// piece, or `None` when nothing is known to state.
+    ///
+    /// The round states no cursor: the pieces bound no row, they name the piece each delivered row
+    /// belongs to, and they are the previous round's map without the region-level checkpoints
+    /// beside it. A round that reported nothing states nothing — there is no piece to name a row
+    /// by, and a payload naming no region is refused rather than read as a bound. Such a round is
+    /// still read by its row sequences when the source proves them; the caller decides that, not
+    /// this payload.
+    ///
+    /// Every holder the map names also states its own domain from `0`: a piece read is checked
+    /// against the domains the holder reads before any row is read, and an entry that named only a
+    /// creator whose file the holder adopted would describe a layout the holder cannot match. The
+    /// round bounds no row, so the figure is where it starts reading, not where it stopped.
+    fn full_round_piece_payload(&self) -> Result<Option<String>, Error> {
+        let Some(watermarks) = self
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.piece_watermarks(self))
+        else {
+            return Ok(None);
+        };
+        let holders = watermarks
+            .iter()
+            .map(|watermark| (watermark.scanned_region, 0))
+            .collect::<BTreeMap<u64, u64>>();
+        self.piece_cursor_payload(&holders)
     }
 
     /// The extensions of a caller-fenced incremental delta over exactly `pieces`.

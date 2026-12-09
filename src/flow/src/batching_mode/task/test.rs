@@ -3488,6 +3488,144 @@ async fn test_memtable_only_producer_keeps_region_cursors_despite_piece_watermar
     );
 }
 
+/// A full or bootstrap round reads every row its windows select, so it states no cursor: the
+/// pieces the execution reports are stated so that every row it delivers — the rows of a creator
+/// it only reaches through an adopted file included — is reported under the piece it belongs to.
+#[tokio::test]
+async fn test_full_round_states_the_pieces_the_execution_reports() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let low = "k0 >= 0 AND k0 < 50";
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![piece(1024, 1024, None, 10), piece(1024, 512, Some(low), 7)],
+        })));
+
+    let extensions = task
+        .build_flow_query_extensions(false, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        extensions,
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                format!(
+                    r#"{{"1024":{{"version":3,"pieces":[{{"creator":1024,"expr":null,"seq":10}},{{"creator":512,"expr":{},"seq":7}}]}}}}"#,
+                    serde_json::to_string(low).unwrap()
+                ),
+            ),
+        ],
+        "a full round states the pieces of the map and no incremental mode beside them"
+    );
+}
+
+/// A holder the report names only by a creator it adopted a file from still states its own domain:
+/// every piece read is checked against the domains the holder reads before a row is, and the round
+/// bounds no row, so the figure it states for itself is where it starts reading.
+#[tokio::test]
+async fn test_full_round_states_each_holders_own_domain_beside_the_foreign_pieces() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![piece(1024, 512, None, 7)],
+        })));
+
+    let extensions = task
+        .build_flow_query_extensions(false, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        extensions,
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+            (
+                FLOW_INCREMENTAL_AFTER_SEQS,
+                r#"{"1024":{"version":3,"pieces":[{"creator":512,"expr":null,"seq":7},{"creator":1024,"expr":null,"seq":0}]}}"#
+                    .to_string(),
+            ),
+        ],
+        "the holder states its own domain from 0 beside the piece of the adopted file"
+    );
+}
+
+/// The round a flow starts a task with, and the round it comes back to when the previous one
+/// reported nothing: there is no piece to name a row by, so the round states no cursor. A capable
+/// source is still read by its row sequences, so the boundaries this round covers reach the next
+/// delta instead of the one after it.
+#[tokio::test]
+async fn test_full_round_without_reported_pieces_reads_the_physical_sequence() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts_and_required(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+        true,
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "mito", true).await;
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: Vec::new(),
+        })));
+
+    assert_eq!(
+        vec![
+            ("flow.return_region_seq", "true".to_string()),
+            (FLOW_READ_ROW_SEQUENCE, "true".to_string()),
+        ],
+        task.build_flow_query_extensions(false, false)
+            .await
+            .unwrap(),
+        "a full round with no piece to name is still read by its row sequences"
+    );
+}
+
+/// A source that cannot prove a physical-sequence read keeps the round it has: the pieces are not
+/// stated, and the round is read exactly as it was before any of them existed.
+#[tokio::test]
+async fn test_full_round_states_no_pieces_when_the_source_cannot_prove_a_physical_read() {
+    let parts = new_test_task_engine_and_plan_with_query_and_opts(
+        "SELECT number, ts FROM numbers_with_ts",
+        "numbers_with_ts",
+        incremental_batch_opts(),
+    )
+    .await;
+    configure_source_capability(&parts.query_engine, "file", true).await;
+    let task = parts
+        .task
+        .with_execution(Some(Arc::new(PieceWatermarkExecution {
+            watermarks: vec![piece(1024, 1024, None, 10)],
+        })));
+
+    assert_eq!(
+        vec![("flow.return_region_seq", "true".to_string())],
+        task.build_flow_query_extensions(false, false)
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn test_build_flow_query_extensions_switches_with_checkpoint_mode() {
     let (task, _) = new_test_task_engine_and_plan_with_query(
