@@ -186,7 +186,7 @@ fn test_drop_table_lock_key_includes_table_name() {
     assert!(
         keys.iter().any(|key| matches!(
             key,
-            StringKey::Exclusive(key) if key == "__table_name_lock/greptime.public.foo"
+            StringKey::Exclusive(key) if key == "__table_name_lock/greptime/public/foo"
         )),
         "drop lock keys should include the table name: {keys:?}"
     );
@@ -1791,7 +1791,7 @@ async fn test_undrop_table_lock_key_includes_original_table_name_before_prepare(
     assert!(
         keys.iter().any(|key| matches!(
             key,
-            StringKey::Exclusive(key) if key == "__table_name_lock/greptime.public.foo"
+            StringKey::Exclusive(key) if key == "__table_name_lock/greptime/public/foo"
         )),
         "undrop lock keys should include the original table name: {keys:?}"
     );
