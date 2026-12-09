@@ -33,24 +33,19 @@ const MAX_DEFAULT_BYTES: ReadableSize = ReadableSize::gb(8);
 
 /// Controls the frontend-local cache of PromQL range-query chunks.
 ///
-/// The cache is disabled by default. When enabled, a range query whose expression is
-/// in the window allowlist is cut into canonical chunks, and a chunk a request has
-/// read is reused until it reaches `ttl`.
+/// The cache is disabled by default. When enabled, a range query whose expression is in
+/// the window allowlist is cut into canonical chunks, and a chunk is reused while the
+/// source table it reads has been proved by the background refresher.
 ///
-/// The defaults are the transitional, VM-style bounds of that opt-in cache: output
-/// points within 5 minutes (`tail`) of wall-clock now bypass the cache, and a cached
-/// chunk can be served for at most 30 minutes (`ttl`) from the read that produced it.
-///
-/// Nothing probes the source: a chunk is served without the frontend asking whether
-/// the data behind it moved, and `ttl` is the whole freshness rule. The cache is
-/// therefore a bounded-staleness one — a write reaches a served chunk within `ttl`,
-/// and a late write can stay invisible for that long — which is the trade it makes
-/// for never reading the source on the request path. It does not detect late or
-/// backfill writes: no automatic late/backfill invalidation, no per-write or
-/// cross-frontend broadcast, and no epoch are added, so an entry leaves by aging out
-/// or through the manual reset endpoint (`POST /debug/reset_promql_rollup_cache`),
-/// which is served whenever the cache is enabled, behind the same HTTP auth as the
-/// other `/debug` operational routes.
+/// The refresher probes the sequence of every source table a request asked for once per
+/// `refresh_interval` and invalidates the chunks whose input the new rows reach. That
+/// probe, which runs every second or so, is what keeps a served chunk fresh: a write —
+/// late, backfilled, or on another frontend — reaches a served chunk within one round,
+/// and `max_age` is not the freshness mechanism, only the last-resort backstop behind it.
+/// The request path never probes: it reads the table's readiness, and a table no round has
+/// proved yet answers from storage. The manual reset endpoint
+/// (`POST /debug/reset_promql_rollup_cache`) stays available, behind the same HTTP auth as
+/// the other `/debug` operational routes, as the local escape hatch it always was.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PromqlRollupCacheOptions {
@@ -72,14 +67,24 @@ pub struct PromqlRollupCacheOptions {
     /// that recent window is always read from storage and never enters the cache.
     #[serde(with = "humantime_serde")]
     pub tail: Duration,
-    /// How long a cached chunk is served, counted from the read that produced it.
-    /// The default is 30 minutes, which bounds how long a cached chunk can be served.
+    /// How often the background refresher probes an active source table.
     ///
-    /// It is the cache's whole freshness rule: no probe decides that a chunk is still
-    /// current, so this age alone bounds how stale a served answer may be. An entry
-    /// reaching it is dropped, and the next request for that chunk reads storage.
+    /// It bounds how stale a served chunk can be, and it is the only thing it
+    /// controls: no request waits for a round, and no request measures one.
     #[serde(with = "humantime_serde")]
-    pub ttl: Duration,
+    pub refresh_interval: Duration,
+    /// The last-resort age backstop, not a freshness bound.
+    ///
+    /// Freshness is the background refresher's job: it proves a source table's sequence
+    /// once per `refresh_interval` — seconds — and drops every chunk whose input the new
+    /// rows reach. This bound only covers what that probe cannot describe: a truncate, a
+    /// TTL or compaction removal, a DELETE mixed with a distant PUT, a physical table
+    /// renamed or reused, and a refresher that stalled without failing. Nothing else would
+    /// ever take such an entry out, so this is the backstop of last resort. It does not
+    /// have to be long: the cache is in memory and every entry dies with the process, so
+    /// an hour is enough for that role, and shortening it only adds misses.
+    #[serde(with = "humantime_serde")]
+    pub max_age: Duration,
 }
 
 impl Default for PromqlRollupCacheOptions {
@@ -89,7 +94,8 @@ impl Default for PromqlRollupCacheOptions {
             max_bytes: default_max_bytes(get_total_memory_readable()),
             chunk: Duration::from_secs(300),
             tail: Duration::from_secs(300),
-            ttl: Duration::from_secs(1_800),
+            refresh_interval: Duration::from_secs(1),
+            max_age: Duration::from_secs(3_600),
         }
     }
 }
@@ -106,7 +112,13 @@ fn default_max_bytes(memory: Option<ReadableSize>) -> ReadableSize {
 impl PromqlRollupCacheOptions {
     /// Validates the options and builds the cache configuration.
     pub fn config(&self) -> Result<PromqlRollupCacheConfig, ConfigError> {
-        PromqlRollupCacheConfig::new(self.max_bytes.0, self.tail, self.chunk, self.ttl)
+        PromqlRollupCacheConfig::new(
+            self.max_bytes.0,
+            self.tail,
+            self.chunk,
+            self.refresh_interval,
+            self.max_age,
+        )
     }
 }
 
@@ -162,9 +174,34 @@ mod tests {
         assert_eq!(options.config(), Err(ConfigError::Chunk));
 
         let options = PromqlRollupCacheOptions {
-            ttl: Duration::ZERO,
+            refresh_interval: Duration::ZERO,
             ..Default::default()
         };
-        assert_eq!(options.config(), Err(ConfigError::Ttl));
+        assert_eq!(options.config(), Err(ConfigError::RefreshInterval));
+
+        let options = PromqlRollupCacheOptions {
+            max_age: Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(options.config(), Err(ConfigError::MaxAge));
+    }
+
+    #[test]
+    fn defaults_are_disabled_and_valid() {
+        let options = PromqlRollupCacheOptions::default();
+        assert!(!options.enable);
+        assert_eq!(Duration::from_secs(1), options.refresh_interval);
+        assert!(options.config().is_ok());
+    }
+
+    #[test]
+    fn the_default_max_age_is_a_last_resort_backstop() {
+        let options = PromqlRollupCacheOptions::default();
+        // One hour: long enough that the refresher, never this bound, decides freshness.
+        assert_eq!(Duration::from_secs(3_600), options.max_age);
+        assert!(
+            options.max_age > options.refresh_interval * 1_000,
+            "the age backstop stays orders of magnitude longer than one refresh round"
+        );
     }
 }

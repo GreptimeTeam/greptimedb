@@ -15,10 +15,17 @@
 //! Cache-aware execution of one PromQL range query.
 //!
 //! [`PromqlRollupCache::plan`] splits the statement into canonical chunks and direct
-//! spans. A hit serves the stored rows; a miss executes the chunk's subwindow
-//! ([`windowed_eval_stmt`]), reads it to the end, and inserts it; a direct span (the
-//! partial chunks at either edge and the tail) is executed and never inserted. There
-//! is no single-flight: concurrent misses on one chunk each execute it.
+//! spans. A hit serves the stored rows; a run of adjacent misses executes one subwindow
+//! ([`windowed_eval_stmt`]) covering the whole run, reads it to the end, and publishes
+//! each chunk of it under the sequence the read reported; a direct span (the partial
+//! chunks at either edge and the tail) is executed and never inserted. There is no
+//! single-flight: concurrent misses on one chunk each execute it.
+//!
+//! A fill is published only when the read behind it reported the region sequences it
+//! opened at and named exactly the table the request was admitted for: a payload whose
+//! read cannot be ordered against a background invalidation, or that was read from
+//! another incarnation of the name, is never published, and the request answers from the
+//! rows it read.
 //!
 //! Annotations are recorded per window read, not per chunk: a run of consecutive misses
 //! is one read, so every chunk of the run carries that read's warnings and infos
@@ -27,6 +34,7 @@
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -38,12 +46,18 @@ use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotat
 use common_recordbatch::{RecordBatch, RecordBatches};
 use common_time::timestamp::TimeUnit;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::ExecutionPlan;
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
+use query::metrics::terminal_recordbatch_metrics_from_plan;
+use query::options::FLOW_RETURN_REGION_SEQ;
 use query::parser::{PromQuery, QueryStatement};
+use query::plan::scanned_table_ids;
 use query::promql::planner::plan_is_native;
-use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_table};
+use query::promql::window::{
+    WindowGrid, max_input_range_ms, windowed_eval_stmt, windowed_source_table,
+};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
@@ -51,8 +65,8 @@ use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
-    CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PlanSchema, PromqlRollupCache, QueryIdentity,
-    QueryRoute, TimeChunk, TimeChunkKey,
+    Admission, CachedAnnotations, ChunkPlan, DirectSpan, Lookup, PlanSchema, PromqlRollupCache,
+    QueryIdentity, QueryRoute, SourceTable, TimeChunk, TimeChunkKey,
 };
 
 impl Instance {
@@ -110,18 +124,40 @@ impl Instance {
         else {
             return Ok(None);
         };
+        // The original plan and the id the name resolves to must name the same table
+        // incarnation. A table can be rebuilt under its name between planning this request
+        // and resolving that name; admitting the new incarnation here would let the request
+        // hit its chunks even though its own plan read the old table. The window replan is
+        // checked again before publication, because the name can move once more while the
+        // request reads.
+        if scanned_table_ids(plan) != BTreeSet::from([table_id]) {
+            return Ok(None);
+        }
         let Some(identity) =
             Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx, table_id)
         else {
             return Ok(None);
         };
+        // Admitting registers the source table for the background refresher; it never
+        // probes, and it never waits. A table no round has proved yet executes and fills
+        // exactly like a proved one, but serves nothing from memory.
+        let admission = cache.admit(&SourceTable::from(&identity), std::time::Instant::now());
         let executor = StatementWindowExecutor {
             instance: self,
             query_ctx: query_ctx.clone(),
             alias,
             cancellation_handle,
         };
-        match execute_range(&executor, cache, identity, eval_stmt, SystemTime::now()).await? {
+        match execute_range(
+            &executor,
+            cache,
+            identity,
+            eval_stmt,
+            SystemTime::now(),
+            &admission,
+        )
+        .await?
+        {
             RangeOutcome::Merged { rows, annotations } => {
                 Self::record_annotations(query_ctx, &annotations);
                 Ok(Some(rows))
@@ -289,11 +325,15 @@ impl StatementWindowExecutor<'_> {
     /// the window's id stays its own. The snapshot and SST-bound maps *are* shared, and
     /// are empty here because a request that carries either bypasses the cache before
     /// this point.
+    /// The read reports the region sequences it opened at, which is what orders a fill
+    /// against a background invalidation. A read that cannot report them is never
+    /// published, so the hint is part of the cached path rather than an optimization.
     fn window_context(&self) -> (QueryContextRef, Option<PromqlAnnotationCollector>) {
         let query_id = generate_remote_query_id();
         let collector = promql_annotation_collector(&query_id);
         let mut query_ctx = (*self.query_ctx).clone();
         query_ctx.set_extension(REMOTE_QUERY_ID_EXTENSION_KEY, query_id);
+        query_ctx.set_extension(FLOW_RETURN_REGION_SEQ, "true");
         (Arc::new(query_ctx), Some(collector))
     }
 }
@@ -310,6 +350,12 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
+        // The tables this window's own plan reads, taken from the plan before it is executed
+        // and before its sort is removed. A window is planned from scratch, so planning it can
+        // resolve another incarnation of the source table than the request was admitted for —
+        // a metric logical table rebuilt under its name keeps the name and moves its id — and a
+        // payload read from the other one must not be published under the admitted one's key.
+        let source_table_ids = scanned_table_ids(&plan);
         // The cached path answers an unordered result only, and its spans are
         // concatenated in time order, which the sort would only undo.
         let plan = crate::instance::promql::remove_output_sort(plan);
@@ -324,6 +370,11 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
         let output = map_query_output(output)
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
+        // The plan outlives the rows, and its terminal region metrics are the read's own
+        // report of the sequences it opened at. They are read once the rows are fully
+        // consumed, so a streamed window reports its finished scan and not the scan it was
+        // still running.
+        let executed = output.meta.plan.clone();
         let rows = match output.data {
             OutputData::RecordBatches(batches) => batches,
             OutputData::Stream(stream) => {
@@ -347,6 +398,7 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
                 .build());
             }
         };
+        let read_through = region_sequence_of(executed);
         let mut warnings = Vec::new();
         let mut infos = Vec::new();
         if let Some(collector) = &collector {
@@ -355,6 +407,8 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
         Ok(WindowOutput {
             rows,
             annotations: CachedAnnotations::new(warnings, infos),
+            read_through,
+            source_table_ids,
         })
     }
 }
@@ -374,6 +428,23 @@ pub(crate) struct WindowOutput {
     pub rows: RecordBatches,
     /// The PromQL annotations the window's read recorded.
     pub annotations: CachedAnnotations,
+    /// The source sequence the read reached, per region.
+    ///
+    /// It is read from the request's terminal region metrics, which the window asks for
+    /// with the region-sequence hint. Empty means the read did not report it, and a window
+    /// that cannot report it is never published: a payload nothing can order against an
+    /// invalidation must not be served. A window served from memory publishes nothing, so
+    /// it reports nothing.
+    pub read_through: BTreeMap<u64, u64>,
+    /// The catalog tables the window's own plan read.
+    ///
+    /// A fill publishes only when this is exactly the one table the request was admitted
+    /// for: a replan can resolve another incarnation of the same name — a metric logical
+    /// table rebuilt under it — and a payload read from *that* table must not be stored
+    /// under the key of the admitted one. Empty means the plan reported no identity at
+    /// all, which is the same refusal. A window served from memory publishes nothing, so
+    /// it reports nothing.
+    pub source_table_ids: BTreeSet<TableId>,
 }
 
 /// What a cache-aware range execution produced.
@@ -393,17 +464,33 @@ pub(crate) enum RangeOutcome {
 }
 
 /// Executes `stmt`, serving its chunks from `cache` and executing only the spans the
-/// plan says must be read. `now` places the tail.
+/// plan says must be read. `now` places the tail and is what the fill of every miss
+/// captures before it reads.
+///
+/// `admission` is the state of the request's source table, captured before the request read
+/// anything: whether a chunk may be served is re-read from the table under its lock on every
+/// lookup, and every fill of the request is judged against the cursors that state has
+/// committed by the time it returns.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
     identity: QueryIdentity,
     stmt: &EvalStmt,
     now: SystemTime,
+    admission: &Admission,
 ) -> server_error::Result<RangeOutcome>
 where
     E: WindowExecutor + ?Sized,
 {
+    // The entire request must bypass if its input dependency cannot be bounded: deciding
+    // this before planning or executing any span avoids a partial fill.
+    let (Ok(input_range_ms), Ok(lookback_ms)) = (
+        max_input_range_ms(&stmt.expr),
+        i64::try_from(stmt.lookback_delta.as_millis()),
+    ) else {
+        return Ok(RangeOutcome::Bypassed);
+    };
+    let dependency_history_ms = input_range_ms.max(lookback_ms);
     let planned = match cache.plan(identity, stmt, now) {
         ChunkPlan::Bypass(_) => return Ok(RangeOutcome::Bypassed),
         ChunkPlan::Planned(planned) => planned,
@@ -421,7 +508,7 @@ where
 
     // A lookup is local, so resolving every span first is what tells the misses that are
     // adjacent apart from the hits between them.
-    let steps = resolve(cache, planned.chunks(), planned.direct());
+    let steps = resolve(cache, admission, planned.chunks(), planned.direct(), now);
     let mut merged = MergedRows::default();
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
@@ -456,8 +543,18 @@ where
                     keys.push(*key);
                     next += 1;
                 }
-                let Some(annotations) =
-                    fill_misses(executor, cache, &keys, stmt, &grid, &mut merged).await?
+                let Some(annotations) = fill_misses(
+                    executor,
+                    cache,
+                    admission,
+                    &keys,
+                    stmt,
+                    &grid,
+                    now,
+                    dependency_history_ms,
+                    &mut merged,
+                )
+                .await?
                 else {
                     return Ok(RangeOutcome::Bypassed);
                 };
@@ -486,15 +583,21 @@ enum Step<'a> {
 }
 
 /// Every span of the plan in time order, each resolved to what serving it takes.
+///
+/// A chunk the cache must not answer — its key is another table's — is treated as a miss:
+/// the read still answers the request, and the cache refuses to publish it for the same
+/// reason it refused to serve it.
 fn resolve<'a>(
     cache: &PromqlRollupCache,
+    admission: &Admission,
     chunks: &'a [TimeChunkKey],
     direct: &'a [DirectSpan],
+    now: SystemTime,
 ) -> Vec<Step<'a>> {
     ascending_spans(chunks, direct)
         .into_iter()
         .map(|span| match span {
-            Span::Chunk(key) => match cache.lookup(key) {
+            Span::Chunk(key) => match cache.lookup(admission, key, now) {
                 Lookup::Hit {
                     payload,
                     annotations,
@@ -502,7 +605,7 @@ fn resolve<'a>(
                     payload,
                     annotations,
                 },
-                Lookup::Miss(_) => Step::Miss(key),
+                Lookup::Miss(_) | Lookup::Bypass(_) => Step::Miss(key),
             },
             Span::Direct(direct) => Step::Direct(direct),
         })
@@ -522,31 +625,46 @@ fn resolve<'a>(
 /// Annotations belong to the read, not to the chunk: one window answered the whole run, so
 /// every chunk of it stores the same [`CachedAnnotations`] and a hit of any one of them
 /// replays what that read said, including messages about points outside the chunk served.
+///
+/// The run is one fill: the guard is declared before the read, with the run's whole input
+/// history as its dependency, and every chunk of the run is published against it or not at
+/// all. What is published is what the read reported — the region sequences it opened at — so
+/// a chunk the run read is never stored under a table or a sequence the read cannot vouch for.
+#[allow(clippy::too_many_arguments)]
 async fn fill_misses<E>(
     executor: &E,
     cache: &PromqlRollupCache,
+    admission: &Admission,
     keys: &[&TimeChunkKey],
     stmt: &EvalStmt,
     grid: &WindowGrid,
+    now: SystemTime,
+    dependency_history_ms: i64,
     merged: &mut MergedRows,
 ) -> server_error::Result<Option<Arc<CachedAnnotations>>>
 where
     E: WindowExecutor + ?Sized,
 {
     let chunks = keys.iter().map(|key| key.chunk()).collect::<Vec<_>>();
-    let window = match (chunks.first(), chunks.last()) {
-        (Some(first), Some(last)) => {
-            execute_span(
-                executor,
-                stmt,
-                grid,
-                TimeChunk::new(first.start_ms(), last.end_ms()),
-            )
-            .await?
-        }
+    let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else {
         // `keys` is the run of misses the caller found, so it is never empty.
-        _ => return Ok(None),
+        return Ok(None);
     };
+    // The history the run folds, which is what a dirty source range has to reach to make
+    // this read stale. It is declared before the read, so the fill is judged against the
+    // cursors the table has committed by the time it returns.
+    let dependency = TimeChunk::new(
+        first.start_ms().saturating_sub(dependency_history_ms),
+        last.end_ms(),
+    );
+    let fill = cache.begin_fill(admission, dependency, now);
+    let window = execute_span(
+        executor,
+        stmt,
+        grid,
+        TimeChunk::new(first.start_ms(), last.end_ms()),
+    )
+    .await?;
     let parts = split_window(window.rows, &chunks)?;
     // A chunk's payload is taken before its rows join the merge, which consumes them; it
     // is stored only once the whole run joined it, so a schema that changed under the plan
@@ -560,9 +678,27 @@ where
             return Ok(None);
         }
     }
+    // The key is the admitted table's incarnation, and planning the window again is what
+    // could resolve another one under the same name: a metric logical table rebuilt under it
+    // keeps the name and only moves its id, so the replanned window may read table B while
+    // the key would store its rows as table A's. Only a window that read exactly the admitted
+    // table is published; one that read nothing identifiable, another table, or several
+    // tables answers the request with the rows it read and leaves the cache alone.
+    let publishable = window.source_table_ids.len() == 1
+        && window
+            .source_table_ids
+            .contains(&admission.table().table_id());
     let annotations = Arc::new(window.annotations);
-    for (key, payload) in keys.iter().zip(payloads) {
-        cache.insert(key, Arc::new(payload), annotations.clone());
+    if publishable {
+        for (key, payload) in keys.iter().zip(payloads) {
+            cache.insert(
+                &fill,
+                key,
+                &window.read_through,
+                Arc::new(payload),
+                annotations.clone(),
+            );
+        }
     }
     Ok(Some(annotations))
 }
@@ -711,6 +847,30 @@ fn chunk_of(chunks: &[TimeChunk], ms: i64) -> server_error::Result<usize> {
     }
 }
 
+/// The source sequence a window's read opened at, per region, or nothing when the plan did
+/// not report it.
+///
+/// The map is what a fill publishes with and what a lookup compares against an
+/// invalidation, so it is taken from the read itself and never derived from a clock.
+fn region_sequence_of(executed: Option<Arc<dyn ExecutionPlan>>) -> BTreeMap<u64, u64> {
+    let Some(metrics) = executed.and_then(terminal_recordbatch_metrics_from_plan) else {
+        return BTreeMap::new();
+    };
+    // Every participating region has to be proved. A region the plan could not bound makes
+    // the whole read unbindable, and the collection is all-or-nothing so that no region is
+    // silently dropped from the vector a fill publishes with.
+    metrics
+        .region_watermarks
+        .into_iter()
+        .map(|entry| {
+            entry
+                .watermark
+                .map(|watermark| (entry.region_id, watermark))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()
+        .unwrap_or_default()
+}
+
 /// A copy of `rows`, which the cache hands out by shared reference.
 ///
 /// The batches themselves are reference counted, so a copy shares their buffers; only
@@ -834,7 +994,7 @@ impl MergedRows {
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use common_recordbatch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
@@ -846,7 +1006,9 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
-    use crate::promql_query_cache::{PromqlRollupCacheConfig, QueryRoute};
+    use crate::promql_query_cache::{
+        DirtySpan, PromqlRollupCacheConfig, QueryRoute, SourceTable, TableProof,
+    };
 
     /// One minute, the step every test statement evaluates on.
     const STEP_MS: i64 = 60_000;
@@ -859,8 +1021,6 @@ mod tests {
     const CHUNK_TARGET: Duration = Duration::from_secs(300);
     /// A five-minute-aligned instant, standing in for 10:00.
     const HEAD_MS: i64 = 36_000_000;
-    /// The ttl every test configures.
-    const TTL: Duration = Duration::from_secs(3_600);
     /// The id the table every test reads resolves to.
     const CPU_TABLE_ID: u32 = 1024;
 
@@ -915,9 +1075,48 @@ mod tests {
     /// A cache whose tail is empty, so every point of a historical statement is
     /// cacheable, and whose chunk is five steps of a one-minute grid.
     fn test_cache() -> PromqlRollupCache {
-        let config = PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, CHUNK_TARGET, TTL)
-            .expect("the test configuration is valid");
+        let config = PromqlRollupCacheConfig::new(
+            1 << 20,
+            Duration::ZERO,
+            CHUNK_TARGET,
+            Duration::from_secs(1),
+            Duration::from_secs(3_600),
+        )
+        .expect("the test configuration is valid");
         PromqlRollupCache::new(config)
+    }
+
+    /// The source sequence every executing window reports, past the cursor the test
+    /// baseline commits.
+    fn window_sequence() -> BTreeMap<u64, u64> {
+        BTreeMap::from([(1, 100)])
+    }
+
+    /// The source table of [`identity`].
+    fn source_table() -> SourceTable {
+        SourceTable::from(&identity("cpu"))
+    }
+
+    /// Admits the test source table, proves it once, and answers the admission a request
+    /// gets afterwards.
+    ///
+    /// The first round of a table is its baseline and replaces the state the table is
+    /// registered under, so the admission comes after it. A later call does not probe again:
+    /// a round that found the whole table dirty would drop what earlier requests filled.
+    fn open(cache: &PromqlRollupCache) -> Admission {
+        let table = source_table();
+        cache.admit(&table, Instant::now());
+        if cache.cursors(&table).is_empty() {
+            cache.record_refresh(
+                &table,
+                TableProof {
+                    cursors: BTreeMap::from([(1, 11)]),
+                    source_version: 1,
+                    dirty: DirtySpan::Everything,
+                },
+            );
+        }
+        cache.admit(&table, Instant::now())
     }
 
     /// The points of `stmt`'s evaluation grid, in order.
@@ -1076,6 +1275,8 @@ mod tests {
             Ok(WindowOutput {
                 rows: rows_of(&stmt),
                 annotations,
+                read_through: window_sequence(),
+                source_table_ids: BTreeSet::from([CPU_TABLE_ID]),
             })
         }
     }
@@ -1105,6 +1306,8 @@ mod tests {
             Ok(WindowOutput {
                 rows: wide_rows(&stmt),
                 annotations: CachedAnnotations::default(),
+                read_through: window_sequence(),
+                source_table_ids: BTreeSet::from([CPU_TABLE_ID]),
             })
         }
     }
@@ -1123,6 +1326,8 @@ mod tests {
             Ok(WindowOutput {
                 rows: rows_at(&points),
                 annotations: CachedAnnotations::default(),
+                read_through: window_sequence(),
+                source_table_ids: BTreeSet::from([CPU_TABLE_ID]),
             })
         }
     }
@@ -1145,6 +1350,8 @@ mod tests {
             Ok(WindowOutput {
                 rows,
                 annotations: CachedAnnotations::default(),
+                read_through: window_sequence(),
+                source_table_ids: BTreeSet::from([CPU_TABLE_ID]),
             })
         }
     }
@@ -1156,9 +1363,18 @@ mod tests {
         query: &str,
     ) -> server_error::Result<RangeOutcome> {
         // The wall clock is the real one and the tail is empty, so every point of a
-        // historical statement is cacheable, and an entry is younger than the ttl
+        // historical statement is cacheable, and an entry is younger than the max age
         // unless a test says otherwise.
-        execute_range(executor, cache, identity(query), stmt, SystemTime::now()).await
+        let admission = open(cache);
+        execute_range(
+            executor,
+            cache,
+            identity(query),
+            stmt,
+            SystemTime::now(),
+            &admission,
+        )
+        .await
     }
 
     fn merged(outcome: RangeOutcome) -> RecordBatches {
@@ -1316,8 +1532,9 @@ mod tests {
         let mut readings = Vec::new();
         for _ in 0..2 {
             let executor = RecordingExecutor::default();
+            let admission = open(&cache);
             let rows = merged(
-                execute_range(&executor, &cache, identity("cpu"), &stmt, now)
+                execute_range(&executor, &cache, identity("cpu"), &stmt, now, &admission)
                     .await
                     .unwrap(),
             );
@@ -1364,8 +1581,9 @@ mod tests {
         );
 
         let executor = RecordingExecutor::default();
+        let admission = open(&cache);
         merged(
-            execute_range(&executor, &cache, identity("cpu"), &stmt, now)
+            execute_range(&executor, &cache, identity("cpu"), &stmt, now, &admission)
                 .await
                 .unwrap(),
         );
@@ -1463,6 +1681,7 @@ mod tests {
         let mut stepped_identity = identity("cpu");
         stepped_identity.step_ms = 2 * STEP_MS;
         let executor = RecordingExecutor::default();
+        let admission = open(&cache);
         merged(
             execute_range(
                 &executor,
@@ -1470,6 +1689,7 @@ mod tests {
                 stepped_identity,
                 &stepped,
                 SystemTime::now(),
+                &admission,
             )
             .await
             .unwrap(),
