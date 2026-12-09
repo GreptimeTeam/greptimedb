@@ -42,6 +42,11 @@ pub(crate) enum QueueStateError {
 
 impl QueueState {
     /// Applies the one-way `Open -> Draining -> Closed` transition.
+    ///
+    /// This only checks that the edge exists in the lifecycle; it does not
+    /// inspect queue contents. Before taking `Draining -> Closed` the caller
+    /// must itself ensure that every admitted record has been drained.
+    /// Closing early is a caller error, not a transition error.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "write-queue consumer lands in a later PR")

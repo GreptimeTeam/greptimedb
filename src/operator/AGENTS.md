@@ -36,13 +36,14 @@ Tests live in the module that owns the behavior (`ledger.rs`, `state.rs`,
 `settlement.rs`). Only lifecycle tests that genuinely span layers belong in
 `src/operator/src/write_queue/tests.rs`.
 
-The budget uses `parking_lot::Mutex` rather than `std::sync::Mutex`. Internal
-locks participate in retained-memory accounting, and `std::sync::Mutex` has
-Darwin/macOS lazy-allocation behavior that can invalidate the intended
-estimate. `parking_lot::Mutex` avoids that lazy allocation and the poisoning
-paths, keeping the account consistent across platforms. This is a
-cross-platform accounting-correctness choice, not style, and the estimate is
-still not an exact measure of allocator consumption.
+The budget uses `parking_lot::Mutex` rather than `std::sync::Mutex`. This is
+the budget manager's own lock: it guards the retained counters and is not a
+retained-memory charge itself. The choice avoids the poisoning and
+error-recovery paths of `std::sync::Mutex`, and it avoids Darwin/macOS
+lazy-allocation behavior that would matter for locks embedded in per-record
+objects whose layout the accounting counts; this layer has no such per-record
+objects. It is a design choice for the accounting model, not style, and the
+estimate is still not an exact measure of allocator consumption.
 
 ## Change coupling
 

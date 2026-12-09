@@ -101,23 +101,24 @@ pub(crate) enum FinalSettlement {
 /// field that is set, and no set field derives
 /// [`FinalSettlement::ReplayNotSent`].
 ///
-/// The default leaves every fact unset, which derives
+/// An evidence value with every fact unset derives
 /// [`FinalSettlement::ReplayNotSent`]: a claim that no replay was submitted and
 /// that no submission uncertainty remains unresolved. It is not a
-/// representation of "no evidence recorded yet".
+/// representation of "no evidence recorded yet"; there is deliberately no
+/// default value, so a caller must construct the fields it actually means.
 ///
 /// Authorization alone does not invalidate the claim: an attempt that was
 /// authorized and then reliably cancelled before its transport invocation
 /// started was never submitted. Once an invocation may have entered the
 /// may-submit phase, its unresolved outcome must be recorded through
-/// [`Self::issue_unknown`] rather than left unset, because the default would
+/// [`Self::issue_unknown`] rather than left unset, because unset facts
 /// otherwise assert a proof the coordinator does not have. If the coordinator
 /// cannot prove whether the invocation started — for example after an abnormal
 /// worker exit — it must record unresolved evidence instead of leaving the
-/// default. This model has no separate "unknown, not yet recorded" state: a
+/// facts unset. This model has no separate "unknown, not yet recorded" state: a
 /// future replay coordinator must settle only after it can distinguish these
 /// cases. None of these facts is first-round evidence.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
@@ -204,15 +205,5 @@ mod tests {
                 "{evidence:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_default_evidence_derives_replay_not_sent() {
-        // The default means "no replay submitted and no unresolved submission
-        // evidence exists", not an unresolved submission outcome.
-        assert_eq!(
-            FinalSettlement::from_evidence(SettlementEvidence::default()),
-            FinalSettlement::ReplayNotSent
-        );
     }
 }
