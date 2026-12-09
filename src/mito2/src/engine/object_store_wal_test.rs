@@ -598,8 +598,8 @@ enum StaleCommit {
 
 /// A commit is stale because the Leader deadline of its writer passes while it is written, or,
 /// with `awaiting_leader_lease`, because a catchup made its writer writable and no Leader lease
-/// confirmed it; the cases cover the commits such a writer still makes: the flushes of its
-/// downgrade and of its close. Meanwhile a new holder of the region commits the same version with
+/// confirmed it; the cases cover the commits such a writer still makes: a full flush requested
+/// while it is downgrading, and the flush of its close. Meanwhile a new holder of the region commits the same version with
 /// a catchup, acknowledges rows that stay in the WAL, and checkpoint cleanup deletes the version's
 /// name.
 #[rstest]
@@ -622,7 +622,7 @@ enum StaleCommit {
     false
 )]
 #[case::end_staging(StaleCommit::EndStaging, 0, false)]
-#[case::downgrade_flush_awaiting_leader_lease(
+#[case::flush_while_downgrading_awaiting_leader_lease(
     StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
     1,
     true
@@ -643,6 +643,8 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     // makes the region await its Leader lease commits version 3.
     let blocked_version = if awaiting_leader_lease { 4 } else { 3 };
     let (blocker, layer) = CheckpointTaskBlocker::block_delta_write(blocked_version);
+    // Armed only for the late commit, so a setup step that writes the blocked version fails.
+    blocker.set_armed(false);
     let mut env = TestEnv::with_prefix("stale-manifest-commit")
         .await
         .with_mock_layer(layer);
@@ -685,6 +687,8 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     let ssts = count_ssts(&store, &region_dir).await;
 
+    assert_eq!(blocked_version, next_manifest_version(&region).await);
+    blocker.set_armed(true);
     let engine = old_leader.clone();
     let mut commit = tokio::spawn(async move {
         match commit {
@@ -830,7 +834,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
 
 /// Returns the lines of a table that [scan_rows] printed in sorted order, since the order of a
 /// scan's rows is unspecified.
-fn sorted_lines(table: &str) -> Vec<&str> {
+pub(crate) fn sorted_lines(table: &str) -> Vec<&str> {
     let mut lines: Vec<_> = table.lines().collect();
     lines.sort_unstable();
     lines
