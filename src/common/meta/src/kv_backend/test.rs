@@ -305,7 +305,8 @@ pub(crate) async fn test_kv_prefix_treats_wildcard_bytes_literally(kv_backend: &
     let matching_key = b"source_%\\/value";
     // Interpreting the prefix as LIKE syntax would also match this key.
     let other_key = b"sourceX/value";
-    for key in [matching_key.as_slice(), other_key.as_slice()] {
+    let upper_bound_key = b"source_%\\0";
+    for key in [matching_key.as_slice(), other_key, upper_bound_key] {
         kv_backend
             .put(PutRequest::new().with_key(key).with_value("value"))
             .await
@@ -330,7 +331,12 @@ pub(crate) async fn test_kv_prefix_treats_wildcard_bytes_literally(kv_backend: &
     assert_eq!(deleted.deleted, 1);
     assert_eq!(deleted.prev_kvs, read.kvs);
     assert!(kv_backend.get(matching_key).await.unwrap().is_none());
-    assert!(kv_backend.delete(other_key, true).await.unwrap().is_some());
+    for key in [other_key.as_slice(), upper_bound_key] {
+        assert!(
+            kv_backend.delete(key, true).await.unwrap().is_some(),
+            "prefix delete removed {key:?}"
+        );
+    }
 }
 
 pub async fn test_kv_range_2(kv_backend: &impl KvBackend) {
