@@ -899,81 +899,6 @@ pub enum SketchIndexKind {
     Mg,
 }
 
-impl TryFrom<v1::SetSketch> for SetIndexOption {
-    type Error = MetadataError;
-    fn try_from(sketch: v1::SetSketch) -> Result<Self> {
-        #[cfg(not(feature = "enterprise"))]
-        {
-            let _ = sketch;
-            InvalidRawRegionRequestSnafu {
-                err: "sketch indexes require enterprise support",
-            }
-            .fail()
-        }
-        #[cfg(feature = "enterprise")]
-        {
-            use v1::set_sketch::Options;
-            let options = match sketch.options.context(InvalidRawRegionRequestSnafu {
-                err: "missing sketch options",
-            })? {
-                Options::HllPrecision(value) => {
-                    SketchIndexOptions::Hll(u8::try_from(value).map_err(|_| {
-                        InvalidRawRegionRequestSnafu {
-                            err: "HLL precision exceeds u8",
-                        }
-                        .build()
-                    })?)
-                }
-                Options::KllCapacity(value) => {
-                    SketchIndexOptions::Kll(u16::try_from(value).map_err(|_| {
-                        InvalidRawRegionRequestSnafu {
-                            err: "KLL capacity exceeds u16",
-                        }
-                        .build()
-                    })?)
-                }
-                Options::MgCapacity(value) => SketchIndexOptions::Mg(value),
-            };
-            Ok(Self::Sketch {
-                column_name: sketch.column_name,
-                options,
-            })
-        }
-    }
-}
-
-impl TryFrom<v1::UnsetSketch> for UnsetIndexOption {
-    type Error = MetadataError;
-    fn try_from(sketch: v1::UnsetSketch) -> Result<Self> {
-        #[cfg(not(feature = "enterprise"))]
-        {
-            let _ = sketch;
-            InvalidRawRegionRequestSnafu {
-                err: "sketch indexes require enterprise support",
-            }
-            .fail()
-        }
-        #[cfg(feature = "enterprise")]
-        {
-            use v1::unset_sketch::Kind;
-            let kind = match Kind::try_from(sketch.kind).context(DecodeProtoSnafu)? {
-                Kind::Hll => SketchIndexKind::Hll,
-                Kind::Kll => SketchIndexKind::Kll,
-                Kind::Mg => SketchIndexKind::Mg,
-                Kind::Unspecified => {
-                    return InvalidRawRegionRequestSnafu {
-                        err: "missing sketch kind",
-                    }
-                    .fail();
-                }
-            };
-            Ok(Self::Sketch {
-                column_name: sketch.column_name,
-                kind,
-            })
-        }
-    }
-}
 impl SketchIndexKind {
     /// Applies this change to the column's sketch metadata.
     pub fn apply(&self, column: &mut ColumnSchema) -> Result<()> {
@@ -1125,7 +1050,40 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
                 )
                 .context(InvalidIndexOptionSnafu)?,
             },
-            v1::set_index::Options::Sketch(sketch) => Self::try_from(sketch)?,
+            #[cfg(not(feature = "enterprise"))]
+            v1::set_index::Options::Hll(_)
+            | v1::set_index::Options::Kll(_)
+            | v1::set_index::Options::Mg(_) => {
+                return InvalidRawRegionRequestSnafu {
+                    err: "sketch indexes require enterprise support",
+                }
+                .fail();
+            }
+            #[cfg(feature = "enterprise")]
+            v1::set_index::Options::Hll(hll) => Self::Sketch {
+                column_name: hll.column_name,
+                options: SketchIndexOptions::Hll(u8::try_from(hll.precision).map_err(|_| {
+                    InvalidRawRegionRequestSnafu {
+                        err: "HLL precision exceeds u8",
+                    }
+                    .build()
+                })?),
+            },
+            #[cfg(feature = "enterprise")]
+            v1::set_index::Options::Kll(kll) => Self::Sketch {
+                column_name: kll.column_name,
+                options: SketchIndexOptions::Kll(u16::try_from(kll.capacity).map_err(|_| {
+                    InvalidRawRegionRequestSnafu {
+                        err: "KLL capacity exceeds u16",
+                    }
+                    .build()
+                })?),
+            },
+            #[cfg(feature = "enterprise")]
+            v1::set_index::Options::Mg(mg) => Self::Sketch {
+                column_name: mg.column_name,
+                options: SketchIndexOptions::Mg(mg.capacity),
+            },
             v1::set_index::Options::Inverted(i) => SetIndexOption::Inverted {
                 column_name: i.column_name,
             },
@@ -1192,7 +1150,30 @@ impl TryFrom<v1::UnsetIndex> for UnsetIndexOption {
             v1::unset_index::Options::Fulltext(f) => UnsetIndexOption::Fulltext {
                 column_name: f.column_name,
             },
-            v1::unset_index::Options::Sketch(sketch) => Self::try_from(sketch)?,
+            #[cfg(not(feature = "enterprise"))]
+            v1::unset_index::Options::Hll(_)
+            | v1::unset_index::Options::Kll(_)
+            | v1::unset_index::Options::Mg(_) => {
+                return InvalidRawRegionRequestSnafu {
+                    err: "sketch indexes require enterprise support",
+                }
+                .fail();
+            }
+            #[cfg(feature = "enterprise")]
+            v1::unset_index::Options::Hll(hll) => Self::Sketch {
+                column_name: hll.column_name,
+                kind: SketchIndexKind::Hll,
+            },
+            #[cfg(feature = "enterprise")]
+            v1::unset_index::Options::Kll(kll) => Self::Sketch {
+                column_name: kll.column_name,
+                kind: SketchIndexKind::Kll,
+            },
+            #[cfg(feature = "enterprise")]
+            v1::unset_index::Options::Mg(mg) => Self::Sketch {
+                column_name: mg.column_name,
+                kind: SketchIndexKind::Mg,
+            },
             v1::unset_index::Options::Inverted(i) => UnsetIndexOption::Inverted {
                 column_name: i.column_name,
             },
@@ -2453,44 +2434,100 @@ mod tests {
 
     #[test]
     fn sketch_index_wire_feature_boundary() {
-        use v1::set_sketch::Options;
-        use v1::unset_sketch::Kind;
+        use v1::set_index::Options as Set;
+        use v1::unset_index::Options as Unset;
 
-        let set_request = |options| v1::SetIndex {
-            options: Some(v1::set_index::Options::Sketch(v1::SetSketch {
-                column_name: "__table_id".into(),
-                options,
-            })),
+        let name = "__table_id";
+        let hll = |precision| {
+            Set::Hll(v1::SetHll {
+                column_name: name.into(),
+                precision,
+            })
         };
-        let unset_request = |kind| v1::UnsetIndex {
-            options: Some(v1::unset_index::Options::Sketch(v1::UnsetSketch {
-                column_name: "__table_id".into(),
-                kind,
-            })),
+        let kll = |capacity| {
+            Set::Kll(v1::SetKll {
+                column_name: name.into(),
+                capacity,
+            })
         };
-        for (options, kind) in [
-            (Options::HllPrecision(12), Kind::Hll),
-            (Options::KllCapacity(128), Kind::Kll),
-            (Options::MgCapacity(32), Kind::Mg),
+        let mg = |capacity| {
+            Set::Mg(v1::SetMg {
+                column_name: name.into(),
+                capacity,
+            })
+        };
+        for (set, unset, options, kind) in [
+            (
+                hll(12),
+                Unset::Hll(v1::UnsetHll {
+                    column_name: name.into(),
+                }),
+                SketchIndexOptions::Hll(12),
+                SketchIndexKind::Hll,
+            ),
+            (
+                kll(128),
+                Unset::Kll(v1::UnsetKll {
+                    column_name: name.into(),
+                }),
+                SketchIndexOptions::Kll(128),
+                SketchIndexKind::Kll,
+            ),
+            (
+                mg(32),
+                Unset::Mg(v1::UnsetMg {
+                    column_name: name.into(),
+                }),
+                SketchIndexOptions::Mg(32),
+                SketchIndexKind::Mg,
+            ),
         ] {
-            assert_eq!(
-                SetIndexOption::try_from(set_request(Some(options))).is_ok(),
-                cfg!(feature = "enterprise")
-            );
-            assert_eq!(
-                UnsetIndexOption::try_from(unset_request(kind.into())).is_ok(),
-                cfg!(feature = "enterprise")
+            let set = SetIndexOption::try_from(v1::SetIndex { options: Some(set) });
+            let unset = UnsetIndexOption::try_from(v1::UnsetIndex {
+                options: Some(unset),
+            });
+            if cfg!(feature = "enterprise") {
+                assert_eq!(
+                    set.unwrap(),
+                    SetIndexOption::Sketch {
+                        column_name: name.into(),
+                        options
+                    }
+                );
+                assert_eq!(
+                    unset.unwrap(),
+                    UnsetIndexOption::Sketch {
+                        column_name: name.into(),
+                        kind
+                    }
+                );
+            } else {
+                assert!(set.is_err());
+                assert!(unset.is_err());
+            }
+        }
+
+        assert!(SetIndexOption::try_from(v1::SetIndex::default()).is_err());
+        assert!(UnsetIndexOption::try_from(v1::UnsetIndex::default()).is_err());
+        for invalid in [hll(256), kll(65_536)] {
+            assert!(
+                SetIndexOption::try_from(v1::SetIndex {
+                    options: Some(invalid)
+                })
+                .is_err()
             );
         }
-        for invalid in [
-            None,
-            Some(Options::HllPrecision(256)),
-            Some(Options::KllCapacity(65_536)),
-        ] {
-            assert!(SetIndexOption::try_from(set_request(invalid)).is_err());
-        }
-        for invalid in [0, i32::MAX] {
-            assert!(UnsetIndexOption::try_from(unset_request(invalid)).is_err());
+        #[cfg(feature = "enterprise")]
+        for missing_parameter in [hll(0), kll(0), mg(0)] {
+            let SetIndexOption::Sketch { options, .. } = SetIndexOption::try_from(v1::SetIndex {
+                options: Some(missing_parameter),
+            })
+            .unwrap() else {
+                unreachable!();
+            };
+            let mut column = ColumnSchema::new(name, ConcreteDataType::string_datatype(), true);
+            assert!(options.apply(&mut column).is_err());
+            assert!(column.metadata().is_empty());
         }
     }
 

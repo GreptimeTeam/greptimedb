@@ -27,10 +27,10 @@ use api::v1::{
     DropColumns, DropDefaults, ExpireAfter, FulltextBackend as PbFulltextBackend,
     JsonSettings as PbJsonSettings, JsonSkippingIndexOptions, JsonTypeHint as PbJsonTypeHint,
     ModifyColumnType, ModifyColumnTypes, RenameTable, SemanticType, SetDatabaseOptions,
-    SetDefaults, SetFulltext, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetSkipping,
-    SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName, UnsetDatabaseOptions,
-    UnsetFulltext, UnsetIndex, UnsetIndexes, UnsetInverted, UnsetSkipping, UnsetTableOptions,
-    set_index, unset_index,
+    SetDefaults, SetFulltext, SetHll, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetKll,
+    SetMg, SetSkipping, SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName,
+    UnsetDatabaseOptions, UnsetFulltext, UnsetHll, UnsetIndex, UnsetIndexes, UnsetInverted,
+    UnsetKll, UnsetMg, UnsetSkipping, UnsetTableOptions, set_index, unset_index,
 };
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
@@ -1215,27 +1215,27 @@ pub(crate) fn to_alter_table_expr(
                     column_name,
                     precision,
                 } => SetIndex {
-                    options: Some(set_index::Options::Sketch(api::v1::SetSketch {
+                    options: Some(set_index::Options::Hll(SetHll {
                         column_name: column_name.value,
-                        options: Some(api::v1::set_sketch::Options::HllPrecision(precision.into())),
+                        precision: precision.into(),
                     })),
                 },
                 sql::statements::alter::SetIndexOperation::Kll {
                     column_name,
                     capacity,
                 } => SetIndex {
-                    options: Some(set_index::Options::Sketch(api::v1::SetSketch {
+                    options: Some(set_index::Options::Kll(SetKll {
                         column_name: column_name.value,
-                        options: Some(api::v1::set_sketch::Options::KllCapacity(capacity.into())),
+                        capacity: capacity.into(),
                     })),
                 },
                 sql::statements::alter::SetIndexOperation::Mg {
                     column_name,
                     capacity,
                 } => SetIndex {
-                    options: Some(set_index::Options::Sketch(api::v1::SetSketch {
+                    options: Some(set_index::Options::Mg(SetMg {
                         column_name: column_name.value,
-                        options: Some(api::v1::set_sketch::Options::MgCapacity(capacity)),
+                        capacity,
                     })),
                 },
                 sql::statements::alter::SetIndexOperation::Inverted { column_name } => SetIndex {
@@ -1274,21 +1274,18 @@ pub(crate) fn to_alter_table_expr(
                     }
                 }
                 sql::statements::alter::UnsetIndexOperation::Hll { column_name } => UnsetIndex {
-                    options: Some(unset_index::Options::Sketch(api::v1::UnsetSketch {
+                    options: Some(unset_index::Options::Hll(UnsetHll {
                         column_name: column_name.value,
-                        kind: api::v1::unset_sketch::Kind::Hll.into(),
                     })),
                 },
                 sql::statements::alter::UnsetIndexOperation::Kll { column_name } => UnsetIndex {
-                    options: Some(unset_index::Options::Sketch(api::v1::UnsetSketch {
+                    options: Some(unset_index::Options::Kll(UnsetKll {
                         column_name: column_name.value,
-                        kind: api::v1::unset_sketch::Kind::Kll.into(),
                     })),
                 },
                 sql::statements::alter::UnsetIndexOperation::Mg { column_name } => UnsetIndex {
-                    options: Some(unset_index::Options::Sketch(api::v1::UnsetSketch {
+                    options: Some(unset_index::Options::Mg(UnsetMg {
                         column_name: column_name.value,
-                        kind: api::v1::unset_sketch::Kind::Mg.into(),
                     })),
                 },
                 sql::statements::alter::UnsetIndexOperation::Inverted { column_name } => {
