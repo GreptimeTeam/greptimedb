@@ -46,7 +46,7 @@ use snafu::{ResultExt, ensure};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use crate::App;
-use crate::config::{DATANODE_ENV_PREFIX, load_server_options};
+use crate::config::load_server_options;
 use crate::datanode::builder::InstanceBuilder;
 use crate::datanode::objbench::ObjbenchCommand;
 #[cfg(feature = "dev-tools")]
@@ -277,7 +277,7 @@ pub struct StartCommand {
     http_addr: Option<String>,
     #[clap(long)]
     http_timeout: Option<u64>,
-    #[clap(long, default_value = DATANODE_ENV_PREFIX)]
+    #[clap(long, default_value = "GREPTIMEDB_DATANODE")]
     env_prefix: String,
 }
 

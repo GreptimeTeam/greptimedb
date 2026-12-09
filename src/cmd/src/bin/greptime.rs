@@ -22,7 +22,7 @@ use cmd::datanode::builder::InstanceBuilder;
 use cmd::error::DaemonizeSnafu;
 use cmd::error::{InitTlsProviderSnafu, Result};
 use cmd::options::{GlobalOptions, GreptimeOptions};
-use cmd::{App, cli, config, datanode, flownode, frontend, metasrv, standalone, user};
+use cmd::{App, cli, datanode, flownode, frontend, metasrv, standalone, user};
 use common_base::Plugins;
 use common_version::{product_name, verbose_version, version};
 use servers::install_default_crypto_provider;
@@ -67,9 +67,6 @@ enum SubCommand {
     /// Manage user credentials.
     #[clap(name = "user")]
     User(user::Command),
-
-    /// Check a server configuration file without starting the server.
-    CheckConfig(config::CheckConfigCommand),
 }
 
 type DaemonOptions = GreptimeOptions<StandaloneOptions>;
@@ -211,7 +208,6 @@ async fn start(cli: Command, daemon_options: Option<DaemonOptions>) -> Result<()
                 .await
         }
         SubCommand::User(cmd) => cmd.run(),
-        SubCommand::CheckConfig(cmd) => cmd.run(),
     }
 }
 

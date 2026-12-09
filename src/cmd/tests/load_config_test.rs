@@ -14,11 +14,11 @@
 
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::Duration;
 
-use cmd::options::GreptimeOptions;
+use clap::Parser;
+use cmd::options::{GlobalOptions, GreptimeOptions};
 use common_base::memory_limit::MemoryLimit;
 use common_base::readable_size::ReadableSize;
 use common_base::secrets::ExposeSecret;
@@ -47,17 +47,10 @@ use servers::tls::{TlsMode, TlsOption};
 use standalone::options::StandaloneOptions;
 use store_api::path_utils::WAL_DIR;
 
-fn run_with_config(args: &[&str], path: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_greptime"))
-        .args(args)
-        .args(["--env-prefix", "CHECK_CONFIG_TEST", "-c"])
-        .arg(path)
-        .output()
-        .unwrap()
-}
+const TEST_ENV_PREFIX: &str = "SERVER_CONFIG_TEST";
 
 #[test]
-fn test_misplaced_write_cache_is_rejected_on_start_and_config_check() {
+fn test_startup_rejects_misplaced_write_cache() {
     let mut file = create_named_temp_file();
     write!(
         file,
@@ -75,12 +68,16 @@ fn test_misplaced_write_cache_is_rejected_on_start_and_config_check() {
     )
     .unwrap();
 
-    #[cfg(unix)]
     let reserved_grpc_addr = DatanodeOptions::default().grpc.bind_addr;
+    // The conflicting gRPC address keeps Standalone from serving if key validation regresses.
     let commands: &[&[&str]] = &[
-        &["check-config", "datanode"],
         &["datanode", "start"],
-        // The reserved gRPC address prevents creating a live daemon if the key check regresses.
+        &[
+            "standalone",
+            "start",
+            "--grpc-bind-addr",
+            &reserved_grpc_addr,
+        ],
         #[cfg(unix)]
         &[
             "standalone",
@@ -90,8 +87,13 @@ fn test_misplaced_write_cache_is_rejected_on_start_and_config_check() {
             &reserved_grpc_addr,
         ],
     ];
-    for args in commands {
-        let output = run_with_config(args, file.path());
+    for &args in commands {
+        let output = Command::new(env!("CARGO_BIN_EXE_greptime"))
+            .args(args)
+            .args(["--env-prefix", TEST_ENV_PREFIX, "-c"])
+            .arg(file.path())
+            .output()
+            .unwrap();
         assert!(!output.status.success(), "{args:?} accepted the config");
         let error = String::from_utf8(output.stderr).unwrap();
         for key in [
@@ -108,7 +110,7 @@ fn test_misplaced_write_cache_is_rejected_on_start_and_config_check() {
 }
 
 #[test]
-fn test_check_config_accepts_write_cache_in_mito_and_legacy_input_keys() {
+fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
     let mut file = create_named_temp_file();
     file.write_all(
         br#"
@@ -141,20 +143,29 @@ fn test_check_config_accepts_write_cache_in_mito_and_legacy_input_keys() {
     )
     .unwrap();
 
-    let output = run_with_config(&["check-config", "standalone"], file.path());
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let opts = cmd::standalone::Command::parse_from([
+        "standalone",
+        "start",
+        "--env-prefix",
+        TEST_ENV_PREFIX,
+        "-c",
+        file.path().to_str().unwrap(),
+    ])
+    .load_options(&GlobalOptions::default())
+    .unwrap();
+    let mito = find_mito(&opts.component.region_engine);
+    assert!(mito.enable_write_cache);
+    assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
+    assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
 }
 
 #[test]
-fn test_check_config_accepts_quoted_source_paths() {
+fn test_datanode_startup_loads_quoted_source_paths() {
     let mut file = create_named_temp_file();
     write!(
         file,
         r#"
+        node_id = 1
         "logging.level" = "warn"
         "region_engine[0].mito.write_cache_size" = "20GiB"
         "region_engine[-2].mito.write_cache_ttl" = "8h"
@@ -162,26 +173,20 @@ fn test_check_config_accepts_quoted_source_paths() {
     )
     .unwrap();
 
-    let output = run_with_config(&["check-config", "datanode"], file.path());
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn test_check_config_accepts_example_configs() {
-    for component in ["datanode", "flownode", "frontend", "metasrv", "standalone"] {
-        let path =
-            common_test_util::find_workspace_path(&format!("config/{component}.example.toml"));
-        let output = run_with_config(&["check-config", component], &path);
-        assert!(
-            output.status.success(),
-            "{component}: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
+    let opts = cmd::datanode::Command::parse_from([
+        "datanode",
+        "start",
+        "--env-prefix",
+        TEST_ENV_PREFIX,
+        "-c",
+        file.path().to_str().unwrap(),
+    ])
+    .load_options(&GlobalOptions::default())
+    .unwrap();
+    assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
+    let mito = find_mito(&opts.component.region_engine);
+    assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
+    assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
 }
 
 #[test]

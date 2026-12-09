@@ -44,7 +44,7 @@ use servers::configurator::GrpcBuilderConfiguratorRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::config::{FLOWNODE_ENV_PREFIX, load_server_options};
+use crate::config::load_server_options;
 use crate::error::{
     BuildCacheRegistrySnafu, MetaClientInitSnafu, MissingConfigSnafu, OtherSnafu, Result,
     ShutdownFlownodeSnafu, StartFlownodeSnafu,
@@ -157,7 +157,7 @@ struct StartCommand {
     #[clap(short, long)]
     config_file: Option<String>,
     /// The prefix of environment variables, default is `GREPTIMEDB_FLOWNODE`;
-    #[clap(long, default_value = FLOWNODE_ENV_PREFIX)]
+    #[clap(long, default_value = "GREPTIMEDB_FLOWNODE")]
     env_prefix: String,
     #[clap(long)]
     http_addr: Option<String>,

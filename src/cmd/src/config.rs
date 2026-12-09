@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use clap::{Parser, ValueEnum};
 use common_config::{ConfigFile, Configurable};
 use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::object_store::ObjectStoreWalConfig;
@@ -28,53 +27,6 @@ use standalone::options::StandaloneOptions;
 
 use crate::error::{IllegalConfigSnafu, LoadLayeredConfigSnafu, Result};
 use crate::options::GreptimeOptions;
-
-pub(crate) const DATANODE_ENV_PREFIX: &str = "GREPTIMEDB_DATANODE";
-pub(crate) const FLOWNODE_ENV_PREFIX: &str = "GREPTIMEDB_FLOWNODE";
-pub(crate) const FRONTEND_ENV_PREFIX: &str = "GREPTIMEDB_FRONTEND";
-pub(crate) const METASRV_ENV_PREFIX: &str = "GREPTIMEDB_METASRV";
-pub(crate) const STANDALONE_ENV_PREFIX: &str = "GREPTIMEDB_STANDALONE";
-
-/// Validates a server TOML file without starting the server.
-#[derive(Parser)]
-pub struct CheckConfigCommand {
-    /// Server component that will load the configuration.
-    #[arg(value_enum)]
-    component: Component,
-    /// Path to the server TOML file.
-    #[arg(short, long)]
-    config_file: String,
-    /// Override the component's environment variable prefix.
-    #[arg(long)]
-    env_prefix: Option<String>,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Component {
-    Datanode,
-    Flownode,
-    Frontend,
-    Metasrv,
-    Standalone,
-}
-
-impl CheckConfigCommand {
-    /// Checks the layered options and fails if the TOML file contains unknown server keys.
-    pub fn run(&self) -> Result<()> {
-        match self.component {
-            Component::Datanode => self.check::<DatanodeOptions>(DATANODE_ENV_PREFIX),
-            Component::Flownode => self.check::<FlownodeOptions>(FLOWNODE_ENV_PREFIX),
-            Component::Frontend => self.check::<FrontendOptions>(FRONTEND_ENV_PREFIX),
-            Component::Metasrv => self.check::<MetasrvOptions>(METASRV_ENV_PREFIX),
-            Component::Standalone => self.check::<StandaloneOptions>(STANDALONE_ENV_PREFIX),
-        }
-    }
-
-    fn check<T: ServerConfig>(&self, default_env_prefix: &str) -> Result<()> {
-        let env_prefix = self.env_prefix.as_deref().unwrap_or(default_env_prefix);
-        load_server_options::<T>(Some(&self.config_file), env_prefix).map(|_| ())
-    }
-}
 
 /// Loads server options and rejects unrecognized TOML keys before startup.
 pub(crate) fn load_server_options<T: ServerConfig>(
@@ -235,5 +187,27 @@ fn include_fields(shape: &mut Value, additional: Value) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_test_util::find_workspace_path;
+
+    use super::*;
+
+    #[test]
+    fn test_startup_loader_accepts_shipped_examples() {
+        fn load_example<T: ServerConfig>(component: &str) {
+            let path = find_workspace_path(&format!("config/{component}.example.toml"));
+            load_server_options::<T>(Some(path.to_str().unwrap()), "SERVER_CONFIG_EXAMPLE_TEST")
+                .unwrap_or_else(|error| panic!("{component}: {error:?}"));
+        }
+
+        load_example::<DatanodeOptions>("datanode");
+        load_example::<FlownodeOptions>("flownode");
+        load_example::<FrontendOptions>("frontend");
+        load_example::<MetasrvOptions>("metasrv");
+        load_example::<StandaloneOptions>("standalone");
     }
 }

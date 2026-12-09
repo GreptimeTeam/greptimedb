@@ -80,7 +80,7 @@ use standalone::{
 };
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::config::{STANDALONE_ENV_PREFIX, load_server_options};
+use crate::config::load_server_options;
 use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile};
@@ -364,7 +364,7 @@ pub struct StartCommand {
     tls_watch: bool,
     #[clap(long)]
     user_provider: Option<SecretString>,
-    #[clap(long, default_value = STANDALONE_ENV_PREFIX)]
+    #[clap(long, default_value = "GREPTIMEDB_STANDALONE")]
     pub env_prefix: String,
     /// The working home directory of this standalone instance.
     #[clap(long)]

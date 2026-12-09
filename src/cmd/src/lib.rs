@@ -24,7 +24,7 @@ use common_telemetry::{error, info, warn};
 use crate::error::Result;
 
 pub mod cli;
-pub mod config;
+mod config;
 pub mod datanode;
 pub mod error;
 pub mod flownode;

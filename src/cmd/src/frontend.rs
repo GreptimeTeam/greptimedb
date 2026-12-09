@@ -57,7 +57,7 @@ use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::config::{FRONTEND_ENV_PREFIX, load_server_options};
+use crate::config::load_server_options;
 use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
@@ -240,7 +240,7 @@ pub struct StartCommand {
     user_provider: Option<SecretString>,
     #[clap(long)]
     disable_dashboard: Option<bool>,
-    #[clap(long, default_value = FRONTEND_ENV_PREFIX)]
+    #[clap(long, default_value = "GREPTIMEDB_FRONTEND")]
     pub env_prefix: String,
 }
 

@@ -29,7 +29,7 @@ use meta_srv::metasrv::BackendImpl;
 use snafu::ResultExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::config::{METASRV_ENV_PREFIX, load_server_options};
+use crate::config::load_server_options;
 use crate::error::{self, Result, StartMetaServerSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
@@ -168,7 +168,7 @@ pub struct StartCommand {
     /// User provider for admin authentication; authenticated users must have permission for admin operations.
     #[clap(long)]
     user_provider: Option<SecretString>,
-    #[clap(long, default_value = METASRV_ENV_PREFIX)]
+    #[clap(long, default_value = "GREPTIMEDB_METASRV")]
     env_prefix: String,
     /// The working home directory of this metasrv instance.
     #[clap(long)]
