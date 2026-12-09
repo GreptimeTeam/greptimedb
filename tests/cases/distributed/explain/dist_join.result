@@ -167,23 +167,20 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 | 0_| 0_|_SortPreservingMergeExec: [p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST] REDACTED
 |_|_|_SortExec: expr=[p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST, b_val@5 ASC NULLS LAST, b_id@3 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
 |_|_|_MergeScanExec: REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_MaterializeExec REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
 |_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
-|_|_|_LazyMemoryExec: partitions=1, batch_generators=[VecBatchGenerator] REDACTED
-|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
 |_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 0_|_FilterExec: b_key@1 IS NOT NULL REDACTED

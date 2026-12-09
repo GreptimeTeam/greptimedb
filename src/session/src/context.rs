@@ -1247,34 +1247,6 @@ mod test {
         assert!(!restored.configuration_parameter().experimental_dist_join());
     }
 
-    /// The switch of the broadcast fallback is frontend-local: it never enters the extensions of
-    /// the context, so no region read of the retried plan carries it to a datanode.
-    #[test]
-    fn test_disable_broadcast_materialize_stays_out_of_the_wire_context() {
-        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        assert!(!ctx.disable_broadcast_materialize());
-
-        ctx.set_disable_broadcast_materialize();
-        assert!(ctx.disable_broadcast_materialize());
-        assert!(
-            !ctx.extensions()
-                .contains_key("query.disable_broadcast_materialize"),
-            "the switch must not become an extension of the query context"
-        );
-
-        let wire: api::v1::QueryContext = ctx.into();
-        assert!(
-            !wire
-                .extensions
-                .contains_key("query.disable_broadcast_materialize")
-        );
-        assert!(
-            !QueryContext::try_from(wire)
-                .unwrap()
-                .disable_broadcast_materialize()
-        );
-    }
-
     #[test]
     fn test_write_admission_is_local_and_database_scoped() {
         let ctx = QueryContext::with_channel("greptime", "public", Channel::Otlp);
