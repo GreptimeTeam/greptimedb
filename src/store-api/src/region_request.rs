@@ -44,7 +44,7 @@ use datatypes::error::time_index_not_widening_error;
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::{JsonSettings, JsonTypeHint};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{FulltextOptions, SkippingIndexOptions};
+use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions};
 use num_enum::TryFromPrimitive;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::{OptionExt, ResultExt, ensure};
@@ -976,7 +976,7 @@ impl TryFrom<v1::UnsetSketch> for UnsetIndexOption {
 }
 impl SketchIndexKind {
     /// Applies this change to the column's sketch metadata.
-    pub fn apply(&self, column: &mut datatypes::schema::ColumnSchema) -> Result<()> {
+    pub fn apply(&self, column: &mut ColumnSchema) -> Result<()> {
         #[cfg(not(feature = "enterprise"))]
         {
             let _ = column;
@@ -997,8 +997,41 @@ impl SketchIndexKind {
     }
 }
 impl SketchIndexOptions {
+    /// Checks inline sketch declarations on a newly added column.
+    pub fn validate_added_column(column: &ColumnSchema) -> Result<()> {
+        #[cfg(feature = "enterprise")]
+        {
+            use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+            if !column.metadata().is_empty()
+                && [HLL_KEY, KLL_KEY, MG_KEY]
+                    .iter()
+                    .any(|key| column.metadata().contains_key(*key))
+            {
+                return Self::validate_column_type(column);
+            }
+        }
+        #[cfg(not(feature = "enterprise"))]
+        let _ = column;
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn validate_column_type(column: &ColumnSchema) -> Result<()> {
+        ensure!(
+            !column.data_type.is_json2(),
+            InvalidRawRegionRequestSnafu {
+                err: format!(
+                    "Sketch indexes on JSON2 column {} are unsupported",
+                    column.name
+                ),
+            }
+        );
+        Ok(())
+    }
+
     /// Applies this change to the column's sketch metadata.
-    pub fn apply(&self, column: &mut datatypes::schema::ColumnSchema) -> Result<()> {
+    pub fn apply(&self, column: &mut ColumnSchema) -> Result<()> {
         #[cfg(not(feature = "enterprise"))]
         {
             let _ = column;
@@ -1009,15 +1042,7 @@ impl SketchIndexOptions {
         }
         #[cfg(feature = "enterprise")]
         {
-            ensure!(
-                !column.data_type.is_json2(),
-                InvalidRawRegionRequestSnafu {
-                    err: format!(
-                        "Sketch indexes on JSON2 column {} are unsupported",
-                        column.name
-                    ),
-                }
-            );
+            Self::validate_column_type(column)?;
             match self {
                 Self::Hll(precision) => column
                     .set_hll_options(&datatypes::schema::HllOptions {
@@ -1543,6 +1568,7 @@ impl AddColumn {
     /// It allows adding existing columns. However, the existing column must have the same metadata
     /// and the location must be None.
     pub fn validate(&self, metadata: &RegionMetadata) -> Result<()> {
+        SketchIndexOptions::validate_added_column(&self.column_metadata.column_schema)?;
         ensure!(
             self.column_metadata.column_schema.is_nullable()
                 || self
@@ -2384,11 +2410,29 @@ mod tests {
             ConcreteDataType::json2(JsonNativeType::object()),
             true,
         );
+        let metadata = new_metadata();
+        let validate_add = |column: &ColumnSchema| {
+            let def = api::v1::column_def::try_as_column_def(column, false).unwrap();
+            AddColumn::try_from(v1::region::AddColumn {
+                column_def: Some(RegionColumnDef {
+                    column_def: Some(def),
+                    column_id: 5,
+                }),
+                location: None,
+            })
+            .unwrap()
+            .validate(&metadata)
+        };
         for (options, kind, key) in [
             (SketchIndexOptions::Hll(12), SketchIndexKind::Hll, HLL_KEY),
             (SketchIndexOptions::Kll(128), SketchIndexKind::Kll, KLL_KEY),
             (SketchIndexOptions::Mg(32), SketchIndexKind::Mg, MG_KEY),
         ] {
+            validate_add(&column).unwrap();
+            let mut tag = ColumnSchema::new("tag", ConcreteDataType::string_datatype(), true);
+            options.apply(&mut tag).unwrap();
+            validate_add(&tag).unwrap();
+
             let err = options.apply(&mut column).unwrap_err();
             assert!(
                 err.to_string()
@@ -2400,6 +2444,8 @@ mod tests {
             column
                 .mut_metadata()
                 .insert(key.to_string(), "{}".to_string());
+            let err = validate_add(&column).unwrap_err();
+            assert!(err.to_string().contains("JSON2 column payload"));
             kind.apply(&mut column).unwrap();
             assert!(!column.metadata().contains_key(key));
         }

@@ -29,7 +29,7 @@ use datatypes::json::{JsonSettings, JsonTypeHint};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, Schema, SkippingIndexOptions};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::region_request::{SetRegionOption, UnsetRegionOption};
+use store_api::region_request::{SetRegionOption, SketchIndexOptions, UnsetRegionOption};
 use table::metadata::{TableId, TableMeta};
 use table::requests::{
     AddColumnRequest, AlterKind, AlterTableRequest, AnnotationFamily, ModifyColumnTypeRequest,
@@ -210,6 +210,8 @@ pub fn alter_expr_to_request(
                             column: &column_def.name,
                         },
                     )?;
+                    SketchIndexOptions::validate_added_column(&schema)
+                        .context(error::InvalidSketchIndexRequestSnafu)?;
                     Ok(AddColumnRequest {
                         column_schema: schema,
                         is_key: column_def.semantic_type == SemanticType::Tag as i32,
