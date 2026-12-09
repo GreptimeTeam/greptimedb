@@ -27,7 +27,6 @@ use rustls::server::ParsedCertificate;
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use rustls_pemfile::{certs, private_key};
 use snafu::ResultExt;
-use strum::AsRefStr;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{IsolationLevel, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -40,8 +39,8 @@ use crate::kv_backend::ClosableKvBackendRef;
 use crate::kv_backend::rds::{
     Executor, ExecutorFactory, ExecutorImpl, KvQueryExecutor, RDS_BATCH_SIZE,
     RDS_STORE_OP_BATCH_DELETE, RDS_STORE_OP_BATCH_GET, RDS_STORE_OP_BATCH_PUT,
-    RDS_STORE_OP_RANGE_DELETE, RDS_STORE_OP_RANGE_QUERY, RDS_STORE_TXN_RETRY_COUNT, RdsStore,
-    Transaction, ensure_rustls_crypto_provider_installed,
+    RDS_STORE_OP_RANGE_DELETE, RDS_STORE_OP_RANGE_QUERY, RDS_STORE_TXN_RETRY_COUNT, RangeTemplate,
+    RdsStore, Transaction, ensure_rustls_crypto_provider_installed, range_template,
 };
 use crate::rpc::KeyValue;
 use crate::rpc::store::{
@@ -96,84 +95,6 @@ fn key_value_from_row(r: Row) -> KeyValue {
     KeyValue {
         key: r.get(0),
         value: r.get(1),
-    }
-}
-
-const EMPTY: &[u8] = &[0];
-
-/// Type of range template.
-#[derive(Debug, Clone, Copy, AsRefStr)]
-enum RangeTemplateType {
-    Point,
-    Range,
-    Full,
-    LeftBounded,
-    // Kept distinct for metrics; the SQL uses the same byte bounds as Range.
-    Prefix,
-}
-
-impl RangeTemplateType {
-    /// Builds the parameters using the bounds defined by [RangeRequest].
-    fn build_params(&self, key: Vec<u8>, range_end: Vec<u8>) -> Vec<Vec<u8>> {
-        match self {
-            RangeTemplateType::Point | RangeTemplateType::LeftBounded => vec![key],
-            RangeTemplateType::Range | RangeTemplateType::Prefix => vec![key, range_end],
-            RangeTemplateType::Full => vec![],
-        }
-    }
-}
-
-/// Templates for range request.
-#[derive(Debug, Clone)]
-struct RangeTemplate {
-    point: String,
-    range: String,
-    full: String,
-    left_bounded: String,
-}
-
-impl RangeTemplate {
-    /// Gets the template for the given type.
-    fn get(&self, typ: RangeTemplateType) -> &str {
-        match typ {
-            RangeTemplateType::Point => &self.point,
-            RangeTemplateType::Range | RangeTemplateType::Prefix => &self.range,
-            RangeTemplateType::Full => &self.full,
-            RangeTemplateType::LeftBounded => &self.left_bounded,
-        }
-    }
-
-    /// Adds limit to the template.
-    fn with_limit(template: &str, limit: i64) -> String {
-        if limit == 0 {
-            return format!("{};", template);
-        }
-        format!("{} LIMIT {};", template, limit)
-    }
-}
-
-fn is_prefix_range(start: &[u8], end: &[u8]) -> bool {
-    match (start.split_last(), end.split_last()) {
-        (Some((start_last, start_prefix)), Some((end_last, end_prefix))) => {
-            start_last.checked_add(1) == Some(*end_last) && start_prefix == end_prefix
-        }
-        _ => false,
-    }
-}
-
-/// Determine the template type for range request.
-fn range_template(key: &[u8], range_end: &[u8]) -> RangeTemplateType {
-    match (key, range_end) {
-        (_, &[]) => RangeTemplateType::Point,
-        (EMPTY, EMPTY) => RangeTemplateType::Full,
-        (_, EMPTY) => RangeTemplateType::LeftBounded,
-        (start, end) => {
-            if is_prefix_range(start, end) {
-                RangeTemplateType::Prefix
-            } else {
-                RangeTemplateType::Range
-            }
-        }
     }
 }
 

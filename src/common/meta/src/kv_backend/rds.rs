@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use common_telemetry::{debug, info};
+use strum::AsRefStr;
 
 use crate::error::{Error, RdsTransactionRetryFailedSnafu, Result, UnexpectedSnafu};
 use crate::kv_backend::txn::{
@@ -54,6 +55,84 @@ mod mysql;
 pub use mysql::MySqlStore;
 
 const RDS_STORE_TXN_RETRY_COUNT: usize = 3;
+
+const EMPTY: &[u8] = &[0];
+
+/// Type of range template.
+#[derive(Debug, Clone, Copy, AsRefStr)]
+enum RangeTemplateType {
+    Point,
+    Range,
+    Full,
+    LeftBounded,
+    // Kept distinct for metrics; the SQL uses the same byte bounds as Range.
+    Prefix,
+}
+
+impl RangeTemplateType {
+    /// Builds the parameters using the bounds defined by [RangeRequest].
+    fn build_params(&self, key: Vec<u8>, range_end: Vec<u8>) -> Vec<Vec<u8>> {
+        match self {
+            RangeTemplateType::Point | RangeTemplateType::LeftBounded => vec![key],
+            RangeTemplateType::Range | RangeTemplateType::Prefix => vec![key, range_end],
+            RangeTemplateType::Full => vec![],
+        }
+    }
+}
+
+/// Templates for range request.
+#[derive(Debug, Clone)]
+struct RangeTemplate {
+    point: String,
+    range: String,
+    full: String,
+    left_bounded: String,
+}
+
+impl RangeTemplate {
+    /// Gets the template for the given type.
+    fn get(&self, typ: RangeTemplateType) -> &str {
+        match typ {
+            RangeTemplateType::Point => &self.point,
+            RangeTemplateType::Range | RangeTemplateType::Prefix => &self.range,
+            RangeTemplateType::Full => &self.full,
+            RangeTemplateType::LeftBounded => &self.left_bounded,
+        }
+    }
+
+    /// Adds limit to the template.
+    fn with_limit(template: &str, limit: i64) -> String {
+        if limit == 0 {
+            return format!("{};", template);
+        }
+        format!("{} LIMIT {};", template, limit)
+    }
+}
+
+fn is_prefix_range(start: &[u8], end: &[u8]) -> bool {
+    match (start.split_last(), end.split_last()) {
+        (Some((start_last, start_prefix)), Some((end_last, end_prefix))) => {
+            start_last.checked_add(1) == Some(*end_last) && start_prefix == end_prefix
+        }
+        _ => false,
+    }
+}
+
+/// Determine the template type for range request.
+fn range_template(key: &[u8], range_end: &[u8]) -> RangeTemplateType {
+    match (key, range_end) {
+        (_, &[]) => RangeTemplateType::Point,
+        (EMPTY, EMPTY) => RangeTemplateType::Full,
+        (_, EMPTY) => RangeTemplateType::LeftBounded,
+        (start, end) => {
+            if is_prefix_range(start, end) {
+                RangeTemplateType::Prefix
+            } else {
+                RangeTemplateType::Range
+            }
+        }
+    }
+}
 
 /// Maximum keys or key-value pairs per statement, read once on first use.
 /// `GREPTIME_RDS_BATCH_SIZE` accepts 1..=65_535; other values use 65_535.
