@@ -105,13 +105,28 @@ impl SimplePredicate {
                 };
                 let (regex, regex_negative) = Self::maybe_build_regex(op, literal).ok()?;
                 Some(Self::Comparison {
-                    literal: datafusion_common::utils::normalize_float_zero_scalar(literal.clone())
-                        .to_scalar()
-                        .ok()?,
+                    literal: Self::literal_scalar(literal)?,
                     op,
                     regex,
                     regex_negative,
                 })
+            }
+            Expr::InList(in_list) if !in_list.negated => {
+                Self::check_column(&in_list.expr, column_type)?;
+                let mut literals = Vec::with_capacity(in_list.list.len());
+                for member in &in_list.list {
+                    let Expr::Literal(literal, _) = member else {
+                        return None;
+                    };
+                    if literal.is_null() {
+                        return None;
+                    }
+                    literals.push(Self::literal_scalar(literal)?);
+                }
+                if literals.is_empty() {
+                    return None;
+                }
+                Some(Self::OrEqChain { literals })
             }
             Expr::IsNull(column) | Expr::IsNotNull(column) => {
                 Self::check_column(column, column_type)?;
@@ -143,6 +158,12 @@ impl SimplePredicate {
             }
             _ => None,
         }
+    }
+
+    fn literal_scalar(literal: &ScalarValue) -> Option<Scalar<ArrayRef>> {
+        datafusion_common::utils::normalize_float_zero_scalar(literal.clone())
+            .to_scalar()
+            .ok()
     }
 
     fn equality_literals(&self) -> Option<Vec<Scalar<ArrayRef>>> {
@@ -501,7 +522,7 @@ mod tests {
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::{BinaryExpr, Expr, Literal, Operator, col, lit};
     use datafusion::physical_expr::create_physical_expr;
-    use datafusion_common::arrow::array::ArrayRef;
+    use datafusion_common::arrow::array::{ArrayRef, Datum};
     use datafusion_common::arrow::buffer::BooleanBuffer;
     use datafusion_common::{Column, DFSchema, ScalarValue};
     use datatypes::arrow::array::{
@@ -554,13 +575,10 @@ mod tests {
             right: Box::new(1.lit()),
         });
         assert!(SimpleFilterEvaluator::try_new(&expr).is_none());
-        for negated in [false, true] {
-            let membership = col("label").in_list(vec![lit(""), lit("lo")], negated);
-            assert!(SimpleFilterEvaluator::try_new(&membership).is_none());
-            assert!(
-                SimpleFilterEvaluator::try_new(&col("label").is_null().or(membership)).is_none()
-            );
-        }
+        // `NOT IN` is not an equality disjunction.
+        let not_in = col("label").in_list(vec![lit(""), lit("lo")], true);
+        assert!(SimpleFilterEvaluator::try_new(&not_in).is_none());
+        assert!(SimpleFilterEvaluator::try_new(&col("label").is_null().or(not_in)).is_none());
         for expr in [
             col("other").is_null().or(col("label").not_eq(lit("lo"))),
             col("a.label")
@@ -599,6 +617,87 @@ mod tests {
             );
         }
         assert!(SimpleFilterEvaluator::try_new(&expr).is_none());
+    }
+
+    fn chain_literals(predicate: &SimplePredicate) -> Vec<ScalarValue> {
+        let SimplePredicate::OrEqChain { literals } = predicate else {
+            panic!("expected an equality chain, got {predicate:?}");
+        };
+        literals
+            .iter()
+            .map(|literal| ScalarValue::try_from_array(literal.get().0, 0).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn in_list_becomes_equality_chain() {
+        let column_type = DataType::Utf8;
+        let in_list = col("label").in_list(vec![lit("a"), lit("b"), lit("c")], false);
+        let or_chain = col("label")
+            .eq(lit("a"))
+            .or(col("label").eq(lit("b")))
+            .or(col("label").eq(lit("c")));
+
+        let predicate = SimplePredicate::try_new(&in_list, Some(&column_type)).unwrap();
+        assert_eq!(
+            vec![
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(Some("b".to_string())),
+                ScalarValue::Utf8(Some("c".to_string())),
+            ],
+            chain_literals(&predicate)
+        );
+
+        let chain_predicate = SimplePredicate::try_new(&or_chain, Some(&column_type)).unwrap();
+        assert_eq!(chain_literals(&chain_predicate), chain_literals(&predicate));
+
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("b"),
+            Some("c"),
+            None,
+            Some("a"),
+            Some("d"),
+        ]));
+        let expected = BooleanBuffer::from(vec![true, true, false, true, false]);
+        let in_evaluator = SimpleFilterEvaluator::try_new(&in_list).unwrap();
+        assert_eq!(expected, in_evaluator.evaluate_array(&input).unwrap());
+        let chain_evaluator = SimpleFilterEvaluator::try_new(&or_chain).unwrap();
+        assert_eq!(
+            chain_evaluator.evaluate_array(&input).unwrap(),
+            in_evaluator.evaluate_array(&input).unwrap()
+        );
+    }
+
+    #[test]
+    fn in_list_rejects_non_equality_disjunctions() {
+        let column_type = DataType::Utf8;
+        for expr in [
+            col("label").in_list(vec![lit("a"), lit("b")], true),
+            col("label").in_list(vec![lit("a"), col("other")], false),
+            col("label").in_list(vec![lit("a"), lit(ScalarValue::Utf8(None))], false),
+            col("label").in_list(Vec::<Expr>::new(), false),
+        ] {
+            assert!(
+                SimplePredicate::try_new(&expr, Some(&column_type)).is_none(),
+                "{expr}"
+            );
+        }
+
+        // A cast column is only supported when its type can be resolved.
+        let cast = Expr::Cast(datafusion::logical_expr::Cast::new(
+            Box::new(col("absent")),
+            DataType::Utf8,
+        ));
+        let expr = cast.in_list(vec![lit("a"), lit("b")], false);
+        assert!(
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| None).is_none(),
+            "{expr}"
+        );
+        assert!(
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
+                .is_some(),
+            "{expr}"
+        );
     }
 
     #[tokio::test]

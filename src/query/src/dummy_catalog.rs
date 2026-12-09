@@ -779,8 +779,12 @@ mod tests {
             col("k0").is_null().or(cast_label.not_eq(lit("lo"))),
             col("k0").is_null().or(col("v0").not_eq(lit(1.0))),
             cast_field.eq(lit("1")),
+            // `IN` is recognized as the same equality chain `OR` produces, and storage evaluates
+            // that chain precisely on tag columns through the same evaluator and encoded-key fast
+            // path, so the tag column is Exact just like the equivalent `OR` form.
             col("k0").in_list(vec![lit(""), lit("lo")], false),
             col("k0").in_list(vec![lit(""), lit("lo")], true),
+            col("v0").in_list(vec![lit(1.0), lit(2.0)], false),
         ];
         assert_eq!(
             provider
@@ -791,6 +795,7 @@ mod tests {
                 TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
             ]

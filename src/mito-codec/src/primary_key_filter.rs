@@ -606,6 +606,44 @@ mod tests {
     }
 
     #[test]
+    fn test_dense_primary_key_filter_in_list_fast_path() {
+        let metadata = setup_metadata();
+        let pk = encode_dense_pk(&metadata, create_test_row());
+        let codec = DensePrimaryKeyCodec::new(&metadata);
+        let pod = || Expr::Column(Column::from_name("pod"));
+
+        let matching = pod().in_list(
+            vec![
+                "greptime-frontend-6989d9899-22221".lit(),
+                "greptime-frontend-6989d9899-22222".lit(),
+            ],
+            false,
+        );
+        let filter = SimpleFilterEvaluator::try_new(&matching).unwrap();
+        let fast_path =
+            CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).unwrap();
+        let CompiledFastPath::InList(encoded) = &fast_path else {
+            panic!("an IN list must compile to the encoded-key fast path");
+        };
+        assert_eq!(2, encoded.len());
+
+        let mut filter =
+            DensePrimaryKeyFilter::new(metadata.clone(), Arc::new(vec![filter]), codec.clone());
+        assert!(filter.matches(&pk).unwrap());
+
+        let non_matching = pod().in_list(
+            vec![
+                "greptime-frontend-6989d9899-22221".lit(),
+                "greptime-frontend-6989d9899-22223".lit(),
+            ],
+            false,
+        );
+        let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
+        let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
+        assert!(!filter.matches(&pk).unwrap());
+    }
+
+    #[test]
     fn test_dense_primary_key_filter_float_eq_fallback() {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
         builder
