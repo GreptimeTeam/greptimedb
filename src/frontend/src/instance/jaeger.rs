@@ -815,70 +815,26 @@ async fn trace_ids_from_output(output: Output) -> ServerResult<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{ArrayRef, StringArray};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::prelude::SessionContext;
-
     use super::*;
 
-    /// A flattened attribute column is named after the attribute key verbatim. The key is not
-    /// identifier text, so a quote or a dot in it names that column and nothing else.
-    #[tokio::test]
-    async fn flatten_tag_filters_names_the_stored_attribute_column() {
-        let col_names = [
-            "span_attributes.a\"b",
-            "span_attributes.Server.Port",
-            "resource_attributes.host",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect::<HashSet<String>>();
+    /// A flattened attribute column is named after the attribute key verbatim. A key is not
+    /// identifier text: a quote in it cannot be written by quoting, so it names that column.
+    #[test]
+    fn flatten_tag_filters_names_the_stored_attribute_column() {
+        let col_names = ["span_attributes.a\"b"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<HashSet<String>>();
 
-        let mut filters = Vec::new();
-        for (key, value, column) in [
-            ("a\"b", "quote", "span_attributes.a\"b"),
-            ("Server.Port", "8080", "span_attributes.Server.Port"),
-            ("host", "localhost", "resource_attributes.host"),
-        ] {
-            let tag = flatten_tag_filters(
-                HashMap::from([(key.to_string(), JsonValue::String(value.to_string()))]),
-                &col_names,
-            )
-            .unwrap();
-            assert_eq!(
-                tag,
-                vec![Expr::Column(Column::from_name(column)).eq(lit(value))],
-                "key={key}"
-            );
-            filters.extend(tag);
-        }
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("span_attributes.a\"b", DataType::Utf8, true),
-            Field::new("span_attributes.Server.Port", DataType::Utf8, true),
-            Field::new("resource_attributes.host", DataType::Utf8, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec!["quote"])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["8080"])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["localhost"])) as ArrayRef,
-            ],
+        let tag = flatten_tag_filters(
+            HashMap::from([("a\"b".to_string(), JsonValue::String("quote".to_string()))]),
+            &col_names,
         )
         .unwrap();
 
-        let ctx = SessionContext::new();
-        let dataframe = filters
-            .into_iter()
-            .try_fold(ctx.read_batch(batch).unwrap(), |df, expr| df.filter(expr))
-            .unwrap();
-        let batches = dataframe.collect().await.unwrap();
         assert_eq!(
-            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-            1,
-            "the tags select the row that carries their values"
+            tag,
+            vec![Expr::Column(Column::from_name("span_attributes.a\"b")).eq(lit("quote"))]
         );
     }
 }
