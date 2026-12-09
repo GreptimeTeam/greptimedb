@@ -734,7 +734,10 @@ impl RegionOpener {
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(topic_latest_entry_id),
             region_stats: RegionStats {
-                initial_ssts,
+                initial_usage: super::RegionStorageStats::from_version(
+                    &version_control.current().version,
+                    initial_ssts,
+                ),
                 ..RegionStats::new()
             },
             stats: self.stats.clone(),

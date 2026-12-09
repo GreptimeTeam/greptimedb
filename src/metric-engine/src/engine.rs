@@ -1588,6 +1588,7 @@ mod test {
         let physical_region_id = env.default_physical_region_id();
 
         assert!(env.metric().region_statistic(logical_region_id).is_none());
+        env.mito().refresh_heartbeat_usage();
         let physical = env.metric().region_statistic(physical_region_id).unwrap();
         assert!(
             env.metric()

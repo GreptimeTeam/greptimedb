@@ -71,7 +71,7 @@ use crate::memtable::MemtableId;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, FileTimeRange};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::sst::version::SstStatistics;
@@ -298,10 +298,43 @@ pub struct MitoRegion {
     stats: ManifestStats,
 }
 
+/// Storage usage sampled from one version, so a flush cannot move rows between samples.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RegionStorageStats {
+    num_rows: u64,
+    memtable_size: u64,
+    wal_size: u64,
+    sst_size: u64,
+    sst_num: u64,
+    index_size: u64,
+    time_range: Option<FileTimeRange>,
+}
+
+impl RegionStorageStats {
+    pub(crate) fn from_version(version: &VersionRef, ssts: SstStatistics) -> Self {
+        let memtables = &version.memtables;
+        let time_range = match (ssts.time_range, memtables.time_range()) {
+            (Some((sst_min, sst_max)), Some((mem_min, mem_max))) => {
+                Some((sst_min.min(mem_min), sst_max.max(mem_max)))
+            }
+            (range, None) | (None, range) => range,
+        };
+        Self {
+            num_rows: ssts.num_rows + memtables.num_rows(),
+            memtable_size: (memtables.mutable_usage() + memtables.immutables_usage()) as u64,
+            wal_size: (memtables.decoded_bytes() as f32 * ESTIMATED_WAL_FACTOR) as u64,
+            sst_size: ssts.sst_size,
+            sst_num: ssts.num_files,
+            index_size: ssts.index_size,
+            time_range,
+        }
+    }
+}
+
 /// Runtime statistics of a region.
 #[derive(Debug)]
 pub(crate) struct RegionStats {
-    pub(crate) initial_ssts: SstStatistics,
+    pub(crate) initial_usage: RegionStorageStats,
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
     /// Parquet bytes committed by flushes since this region instance was opened.
@@ -315,7 +348,7 @@ pub(crate) struct RegionStats {
 impl RegionStats {
     pub(crate) fn new() -> Self {
         Self {
-            initial_ssts: SstStatistics::default(),
+            initial_usage: RegionStorageStats::default(),
             written_bytes: Arc::new(AtomicU64::new(0)),
             ingested_parquet_bytes: AtomicU64::new(0),
             query_cpu_time: Arc::new(AtomicU64::new(0)),
@@ -1062,33 +1095,22 @@ impl MitoRegion {
     /// Returns the region statistic.
     pub(crate) fn region_statistic(&self) -> RegionStatistic {
         let version = self.version();
-        let ssts = version.ssts.statistics(self.region_id);
-        self.statistic_with_ssts(&version, ssts)
+        self.statistic_with_usage(&version, self.storage_usage(&version))
     }
 
-    pub(crate) fn statistic_with_ssts(
+    pub(crate) fn storage_usage(&self, version: &VersionRef) -> RegionStorageStats {
+        RegionStorageStats::from_version(version, version.ssts.statistics(self.region_id))
+    }
+
+    pub(crate) fn statistic_with_usage(
         &self,
         version: &VersionRef,
-        sst_stats: SstStatistics,
+        usage: RegionStorageStats,
     ) -> RegionStatistic {
-        let memtables = &version.memtables;
-        let memtable_usage = (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
-
         let flushed_entry_id = version.flushed_entry_id;
-
-        let wal_usage = self.estimated_wal_usage(memtables.decoded_bytes() as u64);
         let manifest_usage = self.manifest_size();
-        let num_rows = sst_stats.num_rows + memtables.num_rows();
         let manifest_version = self.stats.manifest_version();
         let file_removed_cnt = self.stats.file_removed_cnt();
-
-        let time_range = match (sst_stats.time_range, memtables.time_range()) {
-            (Some((sst_min, sst_max)), Some((mem_min, mem_max))) => {
-                Some((sst_min.min(mem_min), sst_max.max(mem_max)))
-            }
-            (range, None) | (None, range) => range,
-        };
-
         let topic_latest_entry_id = self.topic_latest_entry_id.load(Ordering::Relaxed);
         let written_bytes = self.region_stats.written_bytes.load(Ordering::Relaxed);
         let query_cpu_time = self.region_stats.query_cpu_time.load(Ordering::Relaxed);
@@ -1098,13 +1120,13 @@ impl MitoRegion {
             .load(Ordering::Relaxed);
 
         RegionStatistic {
-            num_rows,
-            memtable_size: memtable_usage,
-            wal_size: wal_usage,
+            num_rows: usage.num_rows,
+            memtable_size: usage.memtable_size,
+            wal_size: usage.wal_size,
             manifest_size: manifest_usage,
-            sst_size: sst_stats.sst_size,
-            sst_num: sst_stats.num_files,
-            index_size: sst_stats.index_size,
+            sst_size: usage.sst_size,
+            sst_num: usage.sst_num,
+            index_size: usage.index_size,
             manifest: RegionManifestInfo::Mito {
                 manifest_version,
                 flushed_entry_id,
@@ -1119,16 +1141,10 @@ impl MitoRegion {
                 .load(Ordering::Relaxed),
             query_cpu_time,
             query_scanned_bytes,
-            min_timestamp: time_range.map(|(min, _)| min),
-            max_timestamp: time_range.map(|(_, max)| max),
+            min_timestamp: usage.time_range.map(|(min, _)| min),
+            max_timestamp: usage.time_range.map(|(_, max)| max),
             has_pending_tails: version.has_pending_tails(),
         }
-    }
-
-    /// Estimated WAL size in bytes.
-    /// Use the decoded size of the memtable rows to estimate the size of wal.
-    fn estimated_wal_usage(&self, memtable_decoded_bytes: u64) -> u64 {
-        ((memtable_decoded_bytes as f32) * ESTIMATED_WAL_FACTOR) as u64
     }
 
     /// Sets the state of the region to given state if the current state equals to

@@ -332,11 +332,11 @@ impl HeartbeatTask {
                             .with_label_values(&["refresh_scan"])
                             .start_timer();
                         let sampled_at = common_time::util::current_time_millis() / 1000;
-                        engine.refresh_heartbeat_ssts();
+                        engine.refresh_heartbeat_usage();
                         metrics::HEARTBEAT_SST_SNAPSHOT_TIMESTAMP.set(sampled_at);
                     });
                     if let Err(e) = refresh.await {
-                        error!(e; "Failed to refresh heartbeat SST statistics");
+                        error!(e; "Failed to refresh heartbeat storage usage");
                     }
                     tokio::time::sleep(Duration::from_millis(interval)).await;
                 }

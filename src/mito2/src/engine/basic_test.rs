@@ -871,15 +871,24 @@ async fn test_heartbeat_sst_snapshot() {
         .await
         .unwrap();
     put_rows(&engine, region_id, rows).await;
-    assert_eq!(engine.heartbeat_statistic(region_id).unwrap().num_rows, 10);
+    assert_eq!(engine.heartbeat_statistic(region_id).unwrap().num_rows, 0);
+    engine.refresh_heartbeat_usage();
+    let before_flush = engine.heartbeat_statistic(region_id).unwrap();
+    assert_eq!(before_flush.num_rows, 10);
+    assert!(before_flush.memtable_size > 0);
 
     flush_region(&engine, region_id, None).await;
     let fresh = engine.region_statistic(region_id).unwrap();
     let cached = engine.heartbeat_statistic(region_id).unwrap();
     assert!(fresh.sst_num > 0);
     assert_eq!(cached.sst_num, 0);
+    assert_eq!(cached.num_rows, fresh.num_rows);
+    assert_eq!(cached.min_timestamp, fresh.min_timestamp);
+    assert_eq!(cached.max_timestamp, fresh.max_timestamp);
+    assert_eq!(cached.memtable_size, before_flush.memtable_size);
+    assert_eq!(cached.wal_size, before_flush.wal_size);
     assert_eq!(cached.manifest, fresh.manifest);
-    engine.refresh_heartbeat_ssts();
+    engine.refresh_heartbeat_usage();
     assert_eq!(
         engine.heartbeat_statistic(region_id).unwrap().sst_num,
         fresh.sst_num
