@@ -31,6 +31,10 @@ pub(crate) enum RejectReason {
     /// The reservation cannot fit the byte budget even in an empty budget, or
     /// summing its components overflowed.
     RecordTooLarge,
+    /// A release would have underflowed a retained counter. The ledger no
+    /// longer trusts its counters and rejects every reservation; the state is
+    /// permanent and has no reset.
+    LedgerPoisoned,
 }
 
 /// Tracks the retained byte and record-slot budget of the process-local write
@@ -46,6 +50,12 @@ pub(crate) enum RejectReason {
 /// A multi-component reservation checks the whole reservation before mutating
 /// either counter, so a rejected reservation leaves both counters unchanged.
 /// Reservations are taken in full or not at all within one critical section.
+///
+/// A release that would underflow a retained counter poisons the ledger: the
+/// release leaves the counters unchanged, and every later reservation is
+/// rejected with [`RejectReason::LedgerPoisoned`]. Poisoning is permanent;
+/// a poisoned ledger stops deducting on later releases because its counters
+/// are no longer trusted.
 #[derive(Clone)]
 #[cfg_attr(
     not(test),
@@ -60,11 +70,11 @@ pub(crate) struct MemoryBudget {
 /// Holds one reservation in a [`MemoryBudget`] and releases it when dropped.
 ///
 /// Every guard is created for an amount the budget already committed, so the
-/// retained counters cover its release. The ownership invariant is asserted in
-/// debug builds; release builds saturate the counter instead of underflowing.
-/// A guard cannot be created outside the budget's reservation paths, so a
-/// release that exceeds the retained amount can only follow an already broken
-/// invariant.
+/// retained counters cover its release. A guard cannot be created outside the
+/// budget's reservation paths, so a release that exceeds the retained amount
+/// can only follow an already broken invariant. Such a release poisons the
+/// ledger instead of underflowing a counter or panicking: the counters are
+/// left unchanged, and every later reservation is rejected.
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
@@ -83,6 +93,9 @@ pub(crate) struct ChargeGuard {
 struct BudgetState {
     retained_bytes: u64,
     retained_records: u64,
+    /// Set when a release would underflow a counter. Reset is intentionally
+    /// impossible: the counters are no longer trusted.
+    poisoned: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +121,7 @@ impl MemoryBudget {
             state: Arc::new(Mutex::new(BudgetState {
                 retained_bytes: 0,
                 retained_records: 0,
+                poisoned: false,
             })),
         }
     }
@@ -116,9 +130,13 @@ impl MemoryBudget {
     ///
     /// The caller computes `bytes`; the budget adds no hidden overhead and
     /// does not inspect what the amount covers. The returned guard owns the
-    /// charge and releases it when dropped.
+    /// charge and releases it when dropped. A poisoned ledger rejects the
+    /// reservation with [`RejectReason::LedgerPoisoned`].
     pub(crate) fn reserve(&self, bytes: u64) -> Result<ChargeGuard, RejectReason> {
         let mut state = self.state.lock();
+        if state.poisoned {
+            return Err(RejectReason::LedgerPoisoned);
+        }
         let retained_bytes = state
             .retained_bytes
             .checked_add(bytes)
@@ -139,21 +157,26 @@ impl MemoryBudget {
     /// together and returns one guard per independent charge, in the order
     /// `(request, record, completion, record_slot)`.
     ///
-    /// A rejected reservation leaves both counters unchanged: every fallible
-    /// check runs before either counter is mutated, under one lock. Overflow
-    /// in the size arithmetic returns [`RejectReason::RecordTooLarge`] before
-    /// the budget state is inspected.
+    /// A poisoned ledger rejects the reservation with
+    /// [`RejectReason::LedgerPoisoned`] before either counter is inspected.
+    /// Otherwise a rejected reservation leaves both counters unchanged: every
+    /// fallible check runs before either counter is mutated, under one lock.
+    /// Overflow in the size arithmetic returns [`RejectReason::RecordTooLarge`]
+    /// before a counter is charged.
     pub(crate) fn reserve_components(
         &self,
         request_bytes: u64,
         record_bytes: u64,
         completion_bytes: u64,
     ) -> Result<(ChargeGuard, ChargeGuard, ChargeGuard, ChargeGuard), RejectReason> {
+        let mut state = self.state.lock();
+        if state.poisoned {
+            return Err(RejectReason::LedgerPoisoned);
+        }
         let total_bytes = request_bytes
             .checked_add(record_bytes)
             .and_then(|bytes| bytes.checked_add(completion_bytes))
             .ok_or(RejectReason::RecordTooLarge)?;
-        let mut state = self.state.lock();
         // A reservation that cannot fit in an empty budget is too large; one
         // that fits alone can only be rejected by the current retained usage.
         if total_bytes > self.max_bytes {
@@ -220,22 +243,30 @@ impl MemoryBudget {
 impl Drop for ChargeGuard {
     fn drop(&mut self) {
         let mut state = self.budget.lock();
-        // The critical section runs no user code and mutates one counter, so it
-        // cannot leave a partially updated state. `parking_lot::Mutex` does not
-        // poison. Every guard is created for a charge the budget already
-        // committed, so under the budget's reservation invariants the retained
-        // counter covers this release; the assertion documents that invariant.
-        // Only a guard constructed outside the reservation paths could violate
-        // it. Saturating the counter keeps a release build from underflowing if
-        // the invariant is ever broken.
+        // The critical section runs no user code and mutates at most one
+        // counter. `parking_lot::Mutex` does not poison, so the ledger tracks
+        // its own poisoned state. Every guard is created for a charge the
+        // budget already committed, so the retained counter covers this
+        // release; a shortfall can only follow an already broken invariant.
+        // Poison instead of underflowing or panicking, leave the counters
+        // unchanged, and let every later reservation fail.
+        if state.poisoned {
+            return;
+        }
         match self.charge {
             Charge::Bytes(bytes) => {
-                debug_assert!(state.retained_bytes >= bytes);
-                state.retained_bytes = state.retained_bytes.saturating_sub(bytes);
+                if state.retained_bytes < bytes {
+                    state.poisoned = true;
+                    return;
+                }
+                state.retained_bytes -= bytes;
             }
             Charge::Record => {
-                debug_assert!(state.retained_records > 0);
-                state.retained_records = state.retained_records.saturating_sub(1);
+                if state.retained_records == 0 {
+                    state.poisoned = true;
+                    return;
+                }
+                state.retained_records -= 1;
             }
         }
     }
@@ -247,6 +278,7 @@ impl fmt::Display for RejectReason {
             Self::FullRecords => "record budget is full",
             Self::FullBytes => "byte budget is full",
             Self::RecordTooLarge => "reservation exceeds the byte budget",
+            Self::LedgerPoisoned => "ledger is poisoned by a budget invariant violation",
         };
         f.write_str(reason)
     }
@@ -481,6 +513,114 @@ mod tests {
 
         drop(reserved);
         assert_eq!(budget.retained_records(), 0);
+        assert_eq!(budget.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn test_byte_underflow_poisons_the_ledger() {
+        let budget = MemoryBudget::new(100, 10);
+        let guard = budget.reserve(10).unwrap();
+        // Fault injection: only a broken invariant can make the retained
+        // bytes too small for an outstanding guard.
+        budget.state.lock().retained_bytes = 5;
+        drop(guard);
+
+        assert!(budget.state.lock().poisoned);
+        assert_eq!(budget.retained_bytes(), 5);
+        assert!(matches!(
+            budget.reserve(1),
+            Err(RejectReason::LedgerPoisoned)
+        ));
+    }
+
+    #[test]
+    fn test_record_slot_underflow_poisons_the_ledger() {
+        let budget = MemoryBudget::new(100, 10);
+        let (request, record, completion, slot) = budget.reserve_components(1, 2, 3).unwrap();
+        budget.state.lock().retained_records = 0;
+        drop(slot);
+
+        assert!(budget.state.lock().poisoned);
+        assert_eq!(budget.retained_bytes(), 6);
+        assert!(matches!(
+            budget.reserve_components(1, 1, 1),
+            Err(RejectReason::LedgerPoisoned)
+        ));
+
+        // The remaining guards release nothing once the ledger is poisoned,
+        // and dropping them neither panics nor clears the poison.
+        drop(request);
+        drop(record);
+        drop(completion);
+        assert!(budget.state.lock().poisoned);
+        assert_eq!(budget.retained_bytes(), 6);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn test_poisoned_ledger_rejects_reservations_without_mutation() {
+        let budget = MemoryBudget::new(100, 10);
+        let guard = budget.reserve(10).unwrap();
+        budget.state.lock().retained_bytes = 5;
+        drop(guard);
+        assert!(budget.state.lock().poisoned);
+
+        let (retained_bytes, retained_records) = {
+            let state = budget.state.lock();
+            (state.retained_bytes, state.retained_records)
+        };
+
+        assert!(matches!(
+            budget.reserve(1),
+            Err(RejectReason::LedgerPoisoned)
+        ));
+        // Poisoning takes precedence over the size-arithmetic rejection.
+        assert!(matches!(
+            budget.reserve_components(u64::MAX, 1, 0),
+            Err(RejectReason::LedgerPoisoned)
+        ));
+        assert!(matches!(
+            budget.reserve_components(1, 1, 1),
+            Err(RejectReason::LedgerPoisoned)
+        ));
+
+        let state = budget.state.lock();
+        assert_eq!(state.retained_bytes, retained_bytes);
+        assert_eq!(state.retained_records, retained_records);
+    }
+
+    #[test]
+    fn test_poisoned_state_is_irreversible() {
+        let budget = MemoryBudget::new(100, 10);
+        let failing = budget.reserve(10).unwrap();
+        let later = budget.reserve(20).unwrap();
+        budget.state.lock().retained_bytes = 5;
+
+        drop(failing);
+        assert!(budget.state.lock().poisoned);
+
+        // A later healthy release neither clears the poison nor mutates the
+        // untrusted counters.
+        drop(later);
+        assert!(budget.state.lock().poisoned);
+        assert_eq!(budget.retained_bytes(), 5);
+        assert!(matches!(
+            budget.reserve(1),
+            Err(RejectReason::LedgerPoisoned)
+        ));
+    }
+
+    #[test]
+    fn test_normal_release_keeps_the_ledger_healthy() {
+        let budget = MemoryBudget::new(100, 10);
+        let guard = budget.reserve(10).unwrap();
+        drop(guard);
+        assert!(!budget.state.lock().poisoned);
+        assert_eq!(budget.retained_bytes(), 0);
+
+        let guard = budget.reserve(10).unwrap();
+        drop(guard);
+        assert!(!budget.state.lock().poisoned);
         assert_eq!(budget.retained_bytes(), 0);
     }
 }
