@@ -34,7 +34,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: RegionCreateRequest,
     ) -> Result<AffectedRows> {
         // Direct SST writers receive RegionMetadata without the region options. Carry the
-        // immutable table window on the time index so all writers use the same bucket grid.
+        // table window on the time index so all writers use the same bucket grid.
         #[cfg(feature = "enterprise")]
         let request = {
             use store_api::mito_engine_options::SketchWindow;
@@ -43,16 +43,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 let window = value
                     .parse::<SketchWindow>()
                     .map_err(|reason| crate::error::InvalidRegionOptionsSnafu { reason }.build())?;
-                if let Some(column) = request
-                    .column_metadatas
-                    .iter_mut()
-                    .find(|c| c.semantic_type == api::v1::SemanticType::Timestamp)
-                {
-                    column.column_schema.mut_metadata().insert(
-                        SketchWindow::KEY.to_owned(),
-                        format!("{}ms", window.milliseconds()),
-                    );
-                }
+                store_api::metadata::ColumnMetadata::set_sketch_window(
+                    &mut request.column_metadatas,
+                    Some(window.to_string()),
+                );
             }
             request
         };

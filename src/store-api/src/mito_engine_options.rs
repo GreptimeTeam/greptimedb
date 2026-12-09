@@ -17,6 +17,9 @@
 
 use std::collections::HashMap;
 
+/// Table option controlling the event-time bucket of sketch indexes.
+pub const SKETCH_TIME_WINDOW: &str = "index.sketch.time_window";
+
 /// Event-time bucket shared by the sketch indexes of one physical table.
 #[cfg(feature = "enterprise")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,9 +27,9 @@ pub struct SketchWindow(i64);
 
 #[cfg(feature = "enterprise")]
 impl SketchWindow {
-    pub const KEY: &'static str = "index.sketch.time_window";
+    pub const KEY: &'static str = SKETCH_TIME_WINDOW;
 
-    /// Reads the create-time option from table options or the region time index metadata.
+    /// Reads the configured window from table options or the region time index metadata.
     pub fn from_options(options: &HashMap<String, String>) -> Result<Self, String> {
         options
             .get(Self::KEY)
@@ -38,6 +41,13 @@ impl SketchWindow {
     /// Width in whole milliseconds, as used by the persisted sketch directory.
     pub fn milliseconds(self) -> i64 {
         self.0
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl std::fmt::Display for SketchWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}ms", self.0)
     }
 }
 
@@ -260,6 +270,8 @@ mod tests {
 
     #[test]
     fn test_is_mito_engine_option_key() {
+        #[cfg(feature = "enterprise")]
+        assert!(is_mito_engine_option_key(SketchWindow::KEY));
         assert!(is_mito_engine_option_key("ttl"));
         assert!(is_mito_engine_option_key("write_buffer_size"));
         assert!(is_mito_engine_option_key("auto_flush_interval"));

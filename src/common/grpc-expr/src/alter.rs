@@ -145,6 +145,9 @@ fn set_index_option_from_proto(set_index: api::v1::SetIndex) -> Result<SetIndexO
             )
             .context(InvalidIndexOptionSnafu)?,
         },
+        api::v1::set_index::Options::Sketch(sketch) => {
+            SetIndexOption::try_from(sketch).context(error::InvalidSketchIndexRequestSnafu)?
+        }
         api::v1::set_index::Options::Inverted(i) => SetIndexOption::Inverted {
             column_name: i.column_name,
         },
@@ -169,6 +172,9 @@ fn unset_index_option_from_proto(unset_index: api::v1::UnsetIndex) -> Result<Uns
         api::v1::unset_index::Options::Fulltext(f) => UnsetIndexOption::Fulltext {
             column_name: f.column_name,
         },
+        api::v1::unset_index::Options::Sketch(sketch) => {
+            UnsetIndexOption::try_from(sketch).context(error::InvalidSketchIndexRequestSnafu)?
+        }
         api::v1::unset_index::Options::Inverted(i) => UnsetIndexOption::Inverted {
             column_name: i.column_name,
         },

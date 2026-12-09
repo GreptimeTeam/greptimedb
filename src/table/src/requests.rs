@@ -27,15 +27,14 @@ use common_time::range::TimestampRange;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::json::JsonSettings;
 use datatypes::prelude::VectorRef;
-use datatypes::schema::{
-    ColumnDefaultConstraint, ColumnSchema, FulltextOptions, Schema, SkippingIndexOptions,
-};
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
 use greptime_proto::v1::region::{build_index_request, compact_request};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
-    LOGICAL_TABLE_METADATA_KEY, MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
-    PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PHYSICAL_TABLE_METADATA_KEY,
+    PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
 };
 #[cfg(feature = "enterprise")]
 pub use store_api::mito_engine_options::SketchWindow;
@@ -49,6 +48,7 @@ use store_api::mito_engine_options::{
     TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key,
     normalize_twcs_trigger_options,
 };
+pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
 use crate::error::{
@@ -843,50 +843,6 @@ pub enum AlterKind {
 pub struct SetDefaultRequest {
     pub column_name: String,
     pub default_constraint: Option<ColumnDefaultConstraint>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SetIndexOption {
-    Fulltext {
-        column_name: String,
-        options: FulltextOptions,
-    },
-    Inverted {
-        column_name: String,
-    },
-    Skipping {
-        column_name: String,
-        options: SkippingIndexOptions,
-    },
-}
-
-impl SetIndexOption {
-    /// Returns the column name of the index option.
-    pub fn column_name(&self) -> &str {
-        match self {
-            SetIndexOption::Fulltext { column_name, .. } => column_name,
-            SetIndexOption::Inverted { column_name, .. } => column_name,
-            SetIndexOption::Skipping { column_name, .. } => column_name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum UnsetIndexOption {
-    Fulltext { column_name: String },
-    Inverted { column_name: String },
-    Skipping { column_name: String },
-}
-
-impl UnsetIndexOption {
-    /// Returns the column name of the index option.
-    pub fn column_name(&self) -> &str {
-        match self {
-            UnsetIndexOption::Fulltext { column_name, .. } => column_name,
-            UnsetIndexOption::Inverted { column_name, .. } => column_name,
-            UnsetIndexOption::Skipping { column_name, .. } => column_name,
-        }
-    }
 }
 
 #[derive(Debug)]

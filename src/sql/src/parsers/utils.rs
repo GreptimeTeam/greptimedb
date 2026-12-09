@@ -441,13 +441,15 @@ fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<Optio
         .collect::<Result<HashMap<String, OptionValue>>>()?;
     #[cfg(feature = "enterprise")]
     if let Some(value) = options.get(table::requests::SketchWindow::KEY) {
+        value
+            .as_string()
+            .unwrap_or_default()
+            .parse::<table::requests::SketchWindow>()
+            .map_err(|msg| InvalidSqlSnafu { msg }.build())?;
         ensure!(
-            value
-                .as_string()
-                .is_some_and(|s| s.parse::<table::requests::SketchWindow>().is_ok())
-                && !options.contains_key("on_physical_table"),
-            InvalidTableOptionSnafu {
-                key: table::requests::SketchWindow::KEY
+            !options.contains_key(table::requests::LOGICAL_TABLE_METADATA_KEY),
+            InvalidSqlSnafu {
+                msg: "Set index.sketch.time_window on the physical table; logical tables inherit it"
             }
         );
     }

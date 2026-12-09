@@ -883,7 +883,154 @@ pub struct SetDefault {
     pub default_constraint: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+/// Parameters of the algorithm being altered on one column.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub enum SketchIndexOptions {
+    Hll(u8),
+    Kll(u16),
+    Mg(u32),
+}
+
+/// Identifies the sketch to remove while preserving other column indexes.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub enum SketchIndexKind {
+    Hll,
+    Kll,
+    Mg,
+}
+
+impl TryFrom<v1::SetSketch> for SetIndexOption {
+    type Error = MetadataError;
+    fn try_from(sketch: v1::SetSketch) -> Result<Self> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let _ = sketch;
+            InvalidRawRegionRequestSnafu {
+                err: "sketch indexes require enterprise support",
+            }
+            .fail()
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            use v1::set_sketch::Options;
+            let options = match sketch.options.context(InvalidRawRegionRequestSnafu {
+                err: "missing sketch options",
+            })? {
+                Options::HllPrecision(value) => {
+                    SketchIndexOptions::Hll(u8::try_from(value).map_err(|_| {
+                        InvalidRawRegionRequestSnafu {
+                            err: "HLL precision exceeds u8",
+                        }
+                        .build()
+                    })?)
+                }
+                Options::KllCapacity(value) => {
+                    SketchIndexOptions::Kll(u16::try_from(value).map_err(|_| {
+                        InvalidRawRegionRequestSnafu {
+                            err: "KLL capacity exceeds u16",
+                        }
+                        .build()
+                    })?)
+                }
+                Options::MgCapacity(value) => SketchIndexOptions::Mg(value),
+            };
+            Ok(Self::Sketch {
+                column_name: sketch.column_name,
+                options,
+            })
+        }
+    }
+}
+
+impl TryFrom<v1::UnsetSketch> for UnsetIndexOption {
+    type Error = MetadataError;
+    fn try_from(sketch: v1::UnsetSketch) -> Result<Self> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let _ = sketch;
+            InvalidRawRegionRequestSnafu {
+                err: "sketch indexes require enterprise support",
+            }
+            .fail()
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            use v1::unset_sketch::Kind;
+            let options = match Kind::try_from(sketch.kind).context(DecodeProtoSnafu)? {
+                Kind::Hll => SketchIndexKind::Hll,
+                Kind::Kll => SketchIndexKind::Kll,
+                Kind::Mg => SketchIndexKind::Mg,
+                Kind::Unspecified => {
+                    return InvalidRawRegionRequestSnafu {
+                        err: "missing sketch kind",
+                    }
+                    .fail();
+                }
+            };
+            Ok(Self::Sketch {
+                column_name: sketch.column_name,
+                options,
+            })
+        }
+    }
+}
+impl SketchIndexKind {
+    /// Applies this change to the column's sketch metadata.
+    pub fn apply(&self, column: &mut datatypes::schema::ColumnSchema) -> Result<()> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let _ = column;
+            InvalidRawRegionRequestSnafu {
+                err: "sketch indexes require enterprise support",
+            }
+            .fail()
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            match self {
+                Self::Hll => column.unset_hll_options(),
+                Self::Kll => column.unset_kll_options(),
+                Self::Mg => column.unset_mg_options(),
+            };
+            Ok(())
+        }
+    }
+}
+impl SketchIndexOptions {
+    /// Applies this change to the column's sketch metadata.
+    pub fn apply(&self, column: &mut datatypes::schema::ColumnSchema) -> Result<()> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let _ = column;
+            InvalidRawRegionRequestSnafu {
+                err: "sketch indexes require enterprise support",
+            }
+            .fail()
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            match self {
+                Self::Hll(precision) => column
+                    .set_hll_options(&datatypes::schema::HllOptions {
+                        precision: *precision,
+                    })
+                    .context(InvalidIndexOptionSnafu),
+                Self::Kll(capacity) => column
+                    .set_kll_options(&datatypes::schema::KllOptions {
+                        capacity: *capacity,
+                    })
+                    .context(InvalidIndexOptionSnafu),
+                Self::Mg(capacity) => column
+                    .set_mg_options(&datatypes::schema::MgOptions {
+                        capacity: *capacity,
+                    })
+                    .context(InvalidIndexOptionSnafu),
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub enum SetIndexOption {
     Fulltext {
         column_name: String,
@@ -896,13 +1043,18 @@ pub enum SetIndexOption {
         column_name: String,
         options: SkippingIndexOptions,
     },
+    Sketch {
+        column_name: String,
+        options: SketchIndexOptions,
+    },
 }
 
 impl SetIndexOption {
     /// Returns the column name of the index option.
     pub fn column_name(&self) -> &String {
         match self {
-            SetIndexOption::Fulltext { column_name, .. } => column_name,
+            SetIndexOption::Sketch { column_name, .. }
+            | SetIndexOption::Fulltext { column_name, .. } => column_name,
             SetIndexOption::Inverted { column_name } => column_name,
             SetIndexOption::Skipping { column_name, .. } => column_name,
         }
@@ -910,11 +1062,7 @@ impl SetIndexOption {
 
     /// Returns true if the index option is fulltext.
     pub fn is_fulltext(&self) -> bool {
-        match self {
-            SetIndexOption::Fulltext { .. } => true,
-            SetIndexOption::Inverted { .. } => false,
-            SetIndexOption::Skipping { .. } => false,
-        }
+        matches!(self, Self::Fulltext { .. })
     }
 }
 
@@ -943,6 +1091,7 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
                 )
                 .context(InvalidIndexOptionSnafu)?,
             },
+            v1::set_index::Options::Sketch(sketch) => Self::try_from(sketch)?,
             v1::set_index::Options::Inverted(i) => SetIndexOption::Inverted {
                 column_name: i.column_name,
             },
@@ -964,28 +1113,35 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub enum UnsetIndexOption {
-    Fulltext { column_name: String },
-    Inverted { column_name: String },
-    Skipping { column_name: String },
+    Fulltext {
+        column_name: String,
+    },
+    Inverted {
+        column_name: String,
+    },
+    Skipping {
+        column_name: String,
+    },
+    Sketch {
+        column_name: String,
+        options: SketchIndexKind,
+    },
 }
 
 impl UnsetIndexOption {
     pub fn column_name(&self) -> &String {
         match self {
-            UnsetIndexOption::Fulltext { column_name } => column_name,
+            UnsetIndexOption::Sketch { column_name, .. }
+            | UnsetIndexOption::Fulltext { column_name, .. } => column_name,
             UnsetIndexOption::Inverted { column_name } => column_name,
             UnsetIndexOption::Skipping { column_name } => column_name,
         }
     }
 
     pub fn is_fulltext(&self) -> bool {
-        match self {
-            UnsetIndexOption::Fulltext { .. } => true,
-            UnsetIndexOption::Inverted { .. } => false,
-            UnsetIndexOption::Skipping { .. } => false,
-        }
+        matches!(self, Self::Fulltext { .. })
     }
 }
 
@@ -1001,6 +1157,7 @@ impl TryFrom<v1::UnsetIndex> for UnsetIndexOption {
             v1::unset_index::Options::Fulltext(f) => UnsetIndexOption::Fulltext {
                 column_name: f.column_name,
             },
+            v1::unset_index::Options::Sketch(sketch) => Self::try_from(sketch)?,
             v1::unset_index::Options::Inverted(i) => UnsetIndexOption::Inverted {
                 column_name: i.column_name,
             },
@@ -1668,6 +1825,8 @@ pub enum SetRegionOption {
     SkipWal(bool),
     /// Overrides per-output compaction parallelism; None restores the engine default.
     CompactionOutputParallelism(Option<usize>),
+    /// Canonical millisecond duration stored in the time index metadata.
+    SketchWindow(Option<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1682,6 +1841,8 @@ enum SetRegionOptionSerde {
     PreserveRowSequence(bool),
     SkipWal(bool),
     CompactionOutputParallelism(Option<usize>),
+    /// Canonical millisecond duration stored in the time index metadata.
+    SketchWindow(Option<String>),
 }
 
 impl Serialize for SetRegionOption {
@@ -1700,6 +1861,7 @@ impl Serialize for SetRegionOption {
             Self::Twsc(key, value) => SetRegionOptionSerde::Twsc(key.clone(), value.clone()),
             Self::Format(value) => SetRegionOptionSerde::Format(value.clone()),
             Self::AppendMode(value) => SetRegionOptionSerde::AppendMode(*value),
+            Self::SketchWindow(value) => SetRegionOptionSerde::SketchWindow(value.clone()),
             Self::AutoFlushInterval(value) => SetRegionOptionSerde::AutoFlushInterval(*value),
             Self::MaxRowGroupRowCount(value) => SetRegionOptionSerde::MaxRowGroupRowCount(*value),
             Self::PreserveRowSequence(value) => SetRegionOptionSerde::PreserveRowSequence(*value),
@@ -1732,6 +1894,7 @@ impl From<SetRegionOptionSerde> for SetRegionOption {
             SetRegionOptionSerde::Twsc(key, value) => Self::Twsc(key, value),
             SetRegionOptionSerde::Format(value) => Self::Format(value),
             SetRegionOptionSerde::AppendMode(value) => Self::AppendMode(value),
+            SetRegionOptionSerde::SketchWindow(value) => Self::SketchWindow(value),
             SetRegionOptionSerde::AutoFlushInterval(value) => Self::AutoFlushInterval(value),
             SetRegionOptionSerde::MaxRowGroupRowCount(value) => Self::MaxRowGroupRowCount(value),
             SetRegionOptionSerde::PreserveRowSequence(value) => Self::PreserveRowSequence(value),
@@ -1765,6 +1928,13 @@ impl TryFrom<&PbOption> for SetRegionOption {
     fn try_from(value: &PbOption) -> std::result::Result<Self, Self::Error> {
         let PbOption { key, value } = value;
         match key.as_str() {
+            #[cfg(feature = "enterprise")]
+            crate::mito_engine_options::SKETCH_TIME_WINDOW => {
+                let width = value
+                    .parse::<crate::mito_engine_options::SketchWindow>()
+                    .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?;
+                Ok(Self::SketchWindow(Some(width.to_string())))
+            }
             WRITE_BUFFER_SIZE_KEY => {
                 let size = value
                     .parse::<ReadableSize>()
@@ -1874,6 +2044,7 @@ impl From<&UnsetRegionOption> for SetRegionOption {
             }
             UnsetRegionOption::Ttl => SetRegionOption::Ttl(Default::default()),
             UnsetRegionOption::MaxRowGroupRowCount => SetRegionOption::MaxRowGroupRowCount(None),
+            UnsetRegionOption::SketchWindow => Self::SketchWindow(None),
             UnsetRegionOption::WriteBufferSize => SetRegionOption::WriteBufferSize(None),
             UnsetRegionOption::PreserveRowSequence => SetRegionOption::PreserveRowSequence(false),
             UnsetRegionOption::CompactionOutputParallelism => {
@@ -1889,6 +2060,8 @@ impl TryFrom<&str> for UnsetRegionOption {
     fn try_from(key: &str) -> Result<Self> {
         match key.to_ascii_lowercase().as_str() {
             TTL_KEY => Ok(Self::Ttl),
+            #[cfg(feature = "enterprise")]
+            crate::mito_engine_options::SKETCH_TIME_WINDOW => Ok(Self::SketchWindow),
             WRITE_BUFFER_SIZE_KEY => Ok(Self::WriteBufferSize),
             TWCS_TRIGGER_FILE_NUM => Ok(Self::TwcsTriggerFileNum),
             TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM => Ok(Self::TwcsActiveWindowTriggerFileNum),
@@ -1921,6 +2094,7 @@ pub enum UnsetRegionOption {
     TwcsActiveWindowL1MergeTrigger,
     CompactionOutputParallelism,
     TwcsExperimentalMaxGroupsPerWindow,
+    SketchWindow,
 }
 
 impl UnsetRegionOption {
@@ -1938,6 +2112,7 @@ impl UnsetRegionOption {
             Self::TwcsTimeWindow => TWCS_TIME_WINDOW,
             Self::MaxRowGroupRowCount => MAX_ROW_GROUP_ROW_COUNT,
             Self::PreserveRowSequence => PRESERVE_ROW_SEQUENCE,
+            Self::SketchWindow => crate::mito_engine_options::SKETCH_TIME_WINDOW,
             Self::CompactionOutputParallelism => COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
         }
     }
@@ -2187,6 +2362,49 @@ mod tests {
 
     use super::*;
     use crate::metadata::RegionMetadataBuilder;
+
+    #[test]
+    fn sketch_index_wire_feature_boundary() {
+        use v1::set_sketch::Options;
+        use v1::unset_sketch::Kind;
+
+        let set_request = |options| v1::SetIndex {
+            options: Some(v1::set_index::Options::Sketch(v1::SetSketch {
+                column_name: "__table_id".into(),
+                options,
+            })),
+        };
+        let unset_request = |kind| v1::UnsetIndex {
+            options: Some(v1::unset_index::Options::Sketch(v1::UnsetSketch {
+                column_name: "__table_id".into(),
+                kind,
+            })),
+        };
+        for (options, kind) in [
+            (Options::HllPrecision(12), Kind::Hll),
+            (Options::KllCapacity(128), Kind::Kll),
+            (Options::MgCapacity(32), Kind::Mg),
+        ] {
+            assert_eq!(
+                SetIndexOption::try_from(set_request(Some(options))).is_ok(),
+                cfg!(feature = "enterprise")
+            );
+            assert_eq!(
+                UnsetIndexOption::try_from(unset_request(kind.into())).is_ok(),
+                cfg!(feature = "enterprise")
+            );
+        }
+        for invalid in [
+            None,
+            Some(Options::HllPrecision(256)),
+            Some(Options::KllCapacity(65_536)),
+        ] {
+            assert!(SetIndexOption::try_from(set_request(invalid)).is_err());
+        }
+        for invalid in [0, i32::MAX] {
+            assert!(UnsetIndexOption::try_from(unset_request(invalid)).is_err());
+        }
+    }
 
     #[test]
     fn test_cancel_compaction_request_conversion() {

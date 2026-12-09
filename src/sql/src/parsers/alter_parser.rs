@@ -411,7 +411,7 @@ impl ParserContext<'_> {
                 && column.extensions.mg_capacity.is_none(),
             InvalidColumnOptionSnafu {
                 name: column.name().to_string(),
-                msg: "ADD COLUMN does not support inline indexes"
+                msg: "ADD COLUMN does not support inline sketch indexes"
             }
         );
         // These attributes need ALTER-specific execution support.
@@ -552,54 +552,62 @@ impl ParserContext<'_> {
         &mut self,
         column_name: Ident,
     ) -> Result<AlterTableOperation> {
-        match self.parser.next_token() {
-            TokenWithSpan {
-                token: Token::Word(w),
-                ..
-            } if w.keyword == Keyword::FULLTEXT => {
-                self.parser
-                    .expect_keyword(Keyword::INDEX)
-                    .context(error::SyntaxSnafu)?;
-                Ok(AlterTableOperation::UnsetIndex {
-                    options: UnsetIndexOperation::Fulltext { column_name },
-                })
-            }
-
-            TokenWithSpan {
-                token: Token::Word(w),
-                ..
-            } if w.value.eq_ignore_ascii_case(INVERTED) => {
-                self.parser
-                    .expect_keyword(Keyword::INDEX)
-                    .context(error::SyntaxSnafu)?;
-                Ok(AlterTableOperation::UnsetIndex {
-                    options: UnsetIndexOperation::Inverted { column_name },
-                })
-            }
-
-            TokenWithSpan {
-                token: Token::Word(w),
-                ..
-            } if w.value.eq_ignore_ascii_case("SKIPPING") => {
-                self.parser
-                    .expect_keyword(Keyword::INDEX)
-                    .context(error::SyntaxSnafu)?;
-                Ok(AlterTableOperation::UnsetIndex {
-                    options: UnsetIndexOperation::Skipping { column_name },
-                })
-            }
-            _ => self.expected(
-                format!(
-                    "{:?} OR INVERTED INDEX OR SKIPPING INDEX",
-                    Keyword::FULLTEXT
-                )
-                .as_str(),
-                self.parser.peek_token(),
-            ),
-        }
+        let token = self.parser.next_token();
+        let Token::Word(word) = &token.token else {
+            return self.expected("index type after UNSET", token);
+        };
+        let options = match word.value.to_ascii_uppercase().as_str() {
+            "FULLTEXT" => UnsetIndexOperation::Fulltext { column_name },
+            INVERTED => UnsetIndexOperation::Inverted { column_name },
+            "SKIPPING" => UnsetIndexOperation::Skipping { column_name },
+            #[cfg(feature = "enterprise")]
+            "HLL" => UnsetIndexOperation::Hll { column_name },
+            #[cfg(feature = "enterprise")]
+            "KLL" => UnsetIndexOperation::Kll { column_name },
+            #[cfg(feature = "enterprise")]
+            "MG" => UnsetIndexOperation::Mg { column_name },
+            _ => return self.expected("index type after UNSET", token),
+        };
+        self.parser
+            .expect_keyword(Keyword::INDEX)
+            .context(error::SyntaxSnafu)?;
+        Ok(AlterTableOperation::UnsetIndex { options })
     }
 
     fn parse_alter_column_set_index(&mut self, column_name: Ident) -> Result<AlterTableOperation> {
+        #[cfg(feature = "enterprise")]
+        if let Token::Word(word) = self.parser.peek_token().token {
+            match word.value.to_ascii_uppercase().as_str() {
+                "HLL" => {
+                    let precision = Self::parse_hll_index(&mut self.parser, &column_name, false)?;
+                    return Ok(AlterTableOperation::SetIndex {
+                        options: SetIndexOperation::Hll {
+                            column_name,
+                            precision,
+                        },
+                    });
+                }
+                "KLL" => {
+                    let capacity = Self::parse_kll_index(&mut self.parser, &column_name, false)?;
+                    return Ok(AlterTableOperation::SetIndex {
+                        options: SetIndexOperation::Kll {
+                            column_name,
+                            capacity,
+                        },
+                    });
+                }
+                "MG" => {
+                    let capacity = Self::parse_mg_index(&mut self.parser, &column_name, false)?;
+                    return Ok(AlterTableOperation::SetIndex {
+                        options: SetIndexOperation::Mg {
+                            column_name,
+                            capacity,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
         match self.parser.next_token() {
             TokenWithSpan {
                 token: Token::Word(w),
@@ -1839,6 +1847,32 @@ MODIFY COLUMN attrs JSON2 (
                 }
             }
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn alter_sketch_index_feature_boundary() {
+        for (index, parameter) in [
+            ("HLL", "precision=12"),
+            ("KLL", "capacity=128"),
+            ("MG", "capacity=32"),
+        ] {
+            for clause in [
+                format!("SET {index} INDEX WITH({parameter})"),
+                format!("UNSET {index} INDEX"),
+            ] {
+                let sql = format!("ALTER TABLE metric MODIFY COLUMN __table_id {clause}");
+                let result = ParserContext::create_with_dialect(
+                    &sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                );
+                if cfg!(feature = "enterprise") {
+                    assert_eq!(result.unwrap()[0].to_string(), sql);
+                } else {
+                    assert!(result.is_err(), "{sql}");
+                }
+            }
         }
     }
 

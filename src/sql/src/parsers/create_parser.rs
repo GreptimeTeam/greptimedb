@@ -934,43 +934,25 @@ impl<'a> ParserContext<'a> {
         if let Token::Word(word) = parser.peek_token().token {
             match word.value.to_ascii_uppercase().as_str() {
                 "HLL" => {
-                    let mut options = datatypes::schema::HllOptions::default();
-                    options.precision = Self::parse_sketch_parameter(
+                    column_extensions.hll_precision = Some(Self::parse_hll_index(
                         parser,
                         column_name,
-                        "HLL",
-                        "precision",
-                        options.precision,
                         column_extensions.hll_precision.is_some(),
-                    )?;
-                    options.validate().context(error::SetSketchOptionSnafu)?;
-                    column_extensions.hll_precision = Some(options.precision);
+                    )?);
                 }
                 "KLL" => {
-                    let mut options = datatypes::schema::KllOptions::default();
-                    options.capacity = Self::parse_sketch_parameter(
+                    column_extensions.kll_capacity = Some(Self::parse_kll_index(
                         parser,
                         column_name,
-                        "KLL",
-                        "capacity",
-                        options.capacity,
                         column_extensions.kll_capacity.is_some(),
-                    )?;
-                    options.validate().context(error::SetSketchOptionSnafu)?;
-                    column_extensions.kll_capacity = Some(options.capacity);
+                    )?);
                 }
                 "MG" => {
-                    let mut options = datatypes::schema::MgOptions::default();
-                    options.capacity = Self::parse_sketch_parameter(
+                    column_extensions.mg_capacity = Some(Self::parse_mg_index(
                         parser,
                         column_name,
-                        "MG",
-                        "capacity",
-                        options.capacity,
                         column_extensions.mg_capacity.is_some(),
-                    )?;
-                    options.validate().context(error::SetSketchOptionSnafu)?;
-                    column_extensions.mg_capacity = Some(options.capacity);
+                    )?);
                 }
                 _ => {
                     return Self::parse_remaining_column_extensions(
@@ -984,6 +966,66 @@ impl<'a> ParserContext<'a> {
             return Ok(true);
         }
         Self::parse_remaining_column_extensions(parser, column_name, column_type, column_extensions)
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn parse_hll_index(
+        parser: &mut Parser<'_>,
+        column_name: &Ident,
+        declared: bool,
+    ) -> Result<u8> {
+        let mut options = datatypes::schema::HllOptions::default();
+        options.precision = Self::parse_sketch_parameter(
+            parser,
+            column_name,
+            "HLL",
+            "precision",
+            options.precision,
+            declared,
+        )?;
+        options.validate().context(error::SetSketchOptionSnafu)?;
+
+        Ok(options.precision)
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn parse_kll_index(
+        parser: &mut Parser<'_>,
+        column_name: &Ident,
+        declared: bool,
+    ) -> Result<u16> {
+        let mut options = datatypes::schema::KllOptions::default();
+        options.capacity = Self::parse_sketch_parameter(
+            parser,
+            column_name,
+            "KLL",
+            "capacity",
+            options.capacity,
+            declared,
+        )?;
+        options.validate().context(error::SetSketchOptionSnafu)?;
+
+        Ok(options.capacity)
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn parse_mg_index(
+        parser: &mut Parser<'_>,
+        column_name: &Ident,
+        declared: bool,
+    ) -> Result<u32> {
+        let mut options = datatypes::schema::MgOptions::default();
+        options.capacity = Self::parse_sketch_parameter(
+            parser,
+            column_name,
+            "MG",
+            "capacity",
+            options.capacity,
+            declared,
+        )?;
+        options.validate().context(error::SetSketchOptionSnafu)?;
+
+        Ok(options.capacity)
     }
 
     #[cfg(feature = "enterprise")]
@@ -3054,6 +3096,16 @@ ENGINE=mito";
         assert_eq!(
             parse("", "WITH ('index.sketch.time_window'='10m')").is_ok(),
             cfg!(feature = "enterprise")
+        );
+        #[cfg(feature = "enterprise")]
+        assert!(
+            parse(
+                "",
+                "WITH ('index.sketch.time_window'='10m', on_physical_table='phy')"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("logical tables inherit it")
         );
         for width in ["0s", "100us", "bad"] {
             assert!(parse("", &format!("WITH ('index.sketch.time_window'='{width}')")).is_err());

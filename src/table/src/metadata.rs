@@ -408,6 +408,20 @@ impl TableMeta {
                         new_options.extra_options.remove(MERGE_MODE_KEY);
                     }
                 }
+                SetRegionOption::SketchWindow(width) => {
+                    let key = store_api::mito_engine_options::SKETCH_TIME_WINDOW;
+                    ensure!(
+                        !self.options.extra_options.contains_key(
+                            store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY
+                        ),
+                        error::PhysicalTableOptionSnafu { key }
+                    );
+                    if let Some(width) = width {
+                        new_options.extra_options.insert(key.into(), width.clone());
+                    } else {
+                        new_options.extra_options.remove(key);
+                    }
+                }
                 SetRegionOption::AutoFlushInterval(new_interval) => {
                     if let Some(interval) = new_interval {
                         new_options.extra_options.insert(
@@ -705,6 +719,18 @@ impl TableMeta {
                     current_fulltext_options,
                 )?;
             }
+            SetIndexOption::Sketch {
+                column_name,
+                options,
+            } => {
+                options.apply(column_schema).map_err(|error| {
+                    error::InvalidColumnOptionSnafu {
+                        column_name,
+                        msg: error.to_string(),
+                    }
+                    .build()
+                })?;
+            }
             SetIndexOption::Inverted { column_name } => {
                 debug_assert_eq!(column_schema.name, *column_name);
                 column_schema.set_inverted_index(true);
@@ -735,6 +761,18 @@ impl TableMeta {
                     column_name,
                     current_fulltext_options.clone(),
                 )?
+            }
+            UnsetIndexOption::Sketch {
+                column_name,
+                options,
+            } => {
+                options.apply(column_schema).map_err(|error| {
+                    error::InvalidColumnOptionSnafu {
+                        column_name,
+                        msg: error.to_string(),
+                    }
+                    .build()
+                })?;
             }
             UnsetIndexOption::Inverted { .. } => {
                 column_schema.set_inverted_index(false);

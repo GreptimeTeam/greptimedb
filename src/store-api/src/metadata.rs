@@ -89,6 +89,23 @@ impl ColumnMetadata {
         })
     }
 
+    /// Updates the table-wide sketch window carried by the time index for direct SST writers.
+    pub fn set_sketch_window(columns: &mut [Self], width: Option<String>) {
+        let Some(column) = columns
+            .iter_mut()
+            .find(|column| column.semantic_type == SemanticType::Timestamp)
+        else {
+            return;
+        };
+        let metadata = column.column_schema.mut_metadata();
+        let key = crate::mito_engine_options::SKETCH_TIME_WINDOW;
+        if let Some(width) = width {
+            metadata.insert(key.to_owned(), width);
+        } else {
+            metadata.remove(key);
+        }
+    }
+
     /// Encodes a vector of `ColumnMetadata` into a JSON byte vector.
     pub fn encode_list(columns: &[Self]) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(columns)
@@ -693,11 +710,17 @@ impl RegionMetadataBuilder {
             } => self.set_json_settings(column_name, settings)?,
             AlterKind::SetIndexes { options } => self.set_indexes(options)?,
             AlterKind::UnsetIndexes { options } => self.unset_indexes(options)?,
-            AlterKind::SetRegionOptions { options: _ } => {
-                // nothing to be done with RegionMetadata
+            AlterKind::SetRegionOptions { options } => {
+                for option in options {
+                    if let crate::region_request::SetRegionOption::SketchWindow(width) = option {
+                        ColumnMetadata::set_sketch_window(&mut self.column_metadatas, width);
+                    }
+                }
             }
-            AlterKind::UnsetRegionOptions { keys: _ } => {
-                // nothing to be done with RegionMetadata
+            AlterKind::UnsetRegionOptions { keys } => {
+                if keys.contains(&crate::region_request::UnsetRegionOption::SketchWindow) {
+                    ColumnMetadata::set_sketch_window(&mut self.column_metadatas, None);
+                }
             }
             AlterKind::DropDefaults { names } => {
                 self.drop_defaults(names)?;
@@ -956,6 +979,9 @@ impl RegionMetadataBuilder {
                     current_fulltext_options,
                 )?;
             }
+            SetIndexOption::Sketch { options, .. } => {
+                options.apply(&mut column_metadata.column_schema)?;
+            }
             SetIndexOption::Inverted { .. } => {
                 column_metadata.column_schema.set_inverted_index(true)
             }
@@ -996,6 +1022,9 @@ impl RegionMetadataBuilder {
                     column_name,
                     current_fulltext_options,
                 )?;
+            }
+            UnsetIndexOption::Sketch { options, .. } => {
+                options.apply(&mut column_metadata.column_schema)?;
             }
             UnsetIndexOption::Inverted { .. } => {
                 column_metadata.column_schema.set_inverted_index(false)
@@ -1421,6 +1450,61 @@ mod test {
             .primary_key(vec![1])
             .partition_expr_json(Some("".to_string()));
         builder.build().unwrap()
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn alter_sketch_indexes_preserves_other_column_metadata() {
+        use crate::region_request::{SketchIndexKind, SketchIndexOptions};
+
+        let mut builder = RegionMetadataBuilder::from_existing(build_test_region_metadata());
+        let set = |options| SetIndexOption::Sketch {
+            column_name: "a".into(),
+            options,
+        };
+        let unset = |kind| UnsetIndexOption::Sketch {
+            column_name: "a".into(),
+            options: kind,
+        };
+        builder
+            .alter(AlterKind::SetIndexes {
+                options: vec![
+                    SetIndexOption::Inverted {
+                        column_name: "a".into(),
+                    },
+                    set(SketchIndexOptions::Hll(12)),
+                    set(SketchIndexOptions::Kll(128)),
+                    set(SketchIndexOptions::Mg(32)),
+                ],
+            })
+            .unwrap();
+        for _ in 0..2 {
+            builder
+                .alter(AlterKind::SetIndexes {
+                    options: vec![set(SketchIndexOptions::Hll(14))],
+                })
+                .unwrap();
+            builder
+                .alter(AlterKind::UnsetIndexes {
+                    options: vec![unset(SketchIndexKind::Kll)],
+                })
+                .unwrap();
+        }
+        let metadata = builder.build().unwrap();
+        let column = &metadata.column_by_name("a").unwrap().column_schema;
+        assert_eq!(column.hll_options().unwrap().unwrap().precision, 14);
+        assert_eq!(column.mg_options().unwrap().unwrap().capacity, 32);
+        assert!(column.kll_options().unwrap().is_none());
+        assert!(column.is_inverted_indexed());
+        assert!(
+            metadata
+                .column_by_name("b")
+                .unwrap()
+                .column_schema
+                .hll_options()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

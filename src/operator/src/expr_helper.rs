@@ -1211,6 +1211,33 @@ pub(crate) fn to_alter_table_expr(
                         false_positive_rate: options.false_positive_rate(),
                     })),
                 },
+                sql::statements::alter::SetIndexOperation::Hll {
+                    column_name,
+                    precision,
+                } => SetIndex {
+                    options: Some(set_index::Options::Sketch(api::v1::SetSketch {
+                        column_name: column_name.value,
+                        options: Some(api::v1::set_sketch::Options::HllPrecision(precision.into())),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Kll {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Sketch(api::v1::SetSketch {
+                        column_name: column_name.value,
+                        options: Some(api::v1::set_sketch::Options::KllCapacity(capacity.into())),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Mg {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Sketch(api::v1::SetSketch {
+                        column_name: column_name.value,
+                        options: Some(api::v1::set_sketch::Options::MgCapacity(capacity)),
+                    })),
+                },
                 sql::statements::alter::SetIndexOperation::Inverted { column_name } => SetIndex {
                     options: Some(set_index::Options::Inverted(SetInverted {
                         column_name: column_name.value,
@@ -1246,6 +1273,24 @@ pub(crate) fn to_alter_table_expr(
                         })),
                     }
                 }
+                sql::statements::alter::UnsetIndexOperation::Hll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Sketch(api::v1::UnsetSketch {
+                        column_name: column_name.value,
+                        kind: api::v1::unset_sketch::Kind::Hll.into(),
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Kll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Sketch(api::v1::UnsetSketch {
+                        column_name: column_name.value,
+                        kind: api::v1::unset_sketch::Kind::Kll.into(),
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Mg { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Sketch(api::v1::UnsetSketch {
+                        column_name: column_name.value,
+                        kind: api::v1::unset_sketch::Kind::Mg.into(),
+                    })),
+                },
                 sql::statements::alter::UnsetIndexOperation::Inverted { column_name } => {
                     UnsetIndex {
                         options: Some(unset_index::Options::Inverted(UnsetInverted {
