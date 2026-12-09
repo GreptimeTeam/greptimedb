@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use api::v1::SemanticType;
-use common_query::native_histogram::is_native_histogram_value_type;
 use snafu::ensure;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::{AlterKind, RegionAlterRequest};
@@ -48,10 +47,7 @@ pub fn extract_new_columns<'a>(
                 crate::engine::validate_shared_column(*region_id, existing, &col.column_metadata)?;
             } else {
                 ensure!(
-                    col.column_metadata.semantic_type != SemanticType::Field
-                        || is_native_histogram_value_type(
-                            &col.column_metadata.column_schema.data_type
-                        ),
+                    col.column_metadata.semantic_type != SemanticType::Field,
                     AddingFieldColumnSnafu {
                         name: column_name.to_string(),
                     }
@@ -187,6 +183,40 @@ mod tests {
             &physical_columns,
             &mut new_column_indices,
             &mut new_columns,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::AddingFieldColumn { .. }));
+    }
+
+    #[test]
+    fn test_extract_new_columns_rejects_native_histogram_field_alter() {
+        let requests = vec![(
+            RegionId::new(1, 1),
+            RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                common_query::prelude::greptime_native_histogram(),
+                                common_query::native_histogram::native_histogram_value_type()
+                                    .clone(),
+                                true,
+                            ),
+                            semantic_type: SemanticType::Field,
+                            column_id: 0,
+                        },
+                        location: None,
+                    }],
+                },
+            },
+        )];
+
+        let err = extract_new_columns(
+            &requests,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
         )
         .unwrap_err();
 

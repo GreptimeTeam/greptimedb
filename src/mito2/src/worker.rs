@@ -278,6 +278,7 @@ impl WorkerGroup {
 
         let workers = (0..config.num_workers)
             .map(|id| {
+                let id_string = id.to_string();
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -308,6 +309,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
                 }
                 .start()
             })
@@ -591,6 +593,13 @@ impl WorkerGroup {
         let wal = Wal::new(log_store);
         let workers = (0..config.num_workers)
             .map(|id| {
+                #[cfg(test)]
+                let stalling_count = IntGauge::new("test_write_stalling", "test").unwrap();
+                #[cfg(not(test))]
+                let stalling_count = {
+                    let id_string = id.to_string();
+                    WRITE_STALLING.with_label_values(&[&id_string])
+                };
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -621,6 +630,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    stalling_count,
                 }
                 .start()
             })
@@ -649,6 +659,11 @@ impl WorkerGroup {
     /// Returns the purge scheduler.
     pub(crate) fn purge_scheduler(&self) -> &SchedulerRef {
         &self.purge_scheduler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.worker(region_id).stalling_count.get()
     }
 }
 
@@ -764,6 +779,7 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
+    stalling_count: IntGauge,
 }
 
 impl<S: LogStore> WorkerStarter<S> {
@@ -804,6 +820,8 @@ impl<S: LogStore> WorkerStarter<S> {
             });
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
+        #[cfg(test)]
+        let worker_stalling_count = self.stalling_count.clone();
         let mut worker_thread = RegionWorkerLoop {
             id: self.id,
             config: self.config.clone(),
@@ -850,7 +868,7 @@ impl<S: LogStore> WorkerStarter<S> {
             last_periodical_check_millis: now,
             flush_sender: self.flush_sender,
             flush_receiver: self.flush_receiver,
-            stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
+            stalling_count: self.stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
             region_edit_queues: RegionEditQueues::default(),
@@ -885,6 +903,8 @@ impl<S: LogStore> WorkerStarter<S> {
             running,
             #[cfg(test)]
             memtable_compact_dispatcher: self.memtable_compact_dispatcher.clone(),
+            #[cfg(test)]
+            stalling_count: worker_stalling_count,
         })
     }
 }
@@ -913,6 +933,8 @@ pub(crate) struct RegionWorker {
     /// Dispatcher for bulk memtable compactions, shared by all workers in the group.
     /// Kept only so tests can check that every worker holds the same one.
     memtable_compact_dispatcher: Arc<CompactDispatcher>,
+    #[cfg(test)]
+    stalling_count: IntGauge,
 }
 
 impl RegionWorker {
@@ -1935,11 +1957,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_role_state: SettableRegionRoleState,
         mut sender: oneshot::Sender<SetRegionRoleStateResponse>,
     ) {
+        let downgrade = region_role_state.is_downgrade();
+        // A downgrade whose caller gave up is dropped here, before it fences writes, or under the
+        // manifest lock, keeping the fence set here; the migration may have rolled back since.
+        if downgrade && sender.is_closed() {
+            info!("Region {region_id} drops a change to {region_role_state:?} nobody waits for");
+            return;
+        }
         if let Some(region) = self.regions.get_region(region_id) {
-            if matches!(
-                region_role_state,
-                SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-            ) {
+            if downgrade {
                 // Fence writes here: writes the worker handles later see
                 // Downgrading, and earlier ones have finished. This only
                 // changes a writable or staging leader, but always fences
@@ -1959,10 +1985,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
-                let result = region
-                    .set_role_state_gracefully(region_role_state, drain)
+                let result = match region
+                    .set_role_state_gracefully(region_role_state, drain, || sender.is_closed())
                     .await
-                    .map(|()| region.version_control.current().last_entry_id);
+                {
+                    Ok(false) => {
+                        info!(
+                            "Region {region_id} drops a change to {region_role_state:?} nobody waits for"
+                        );
+                        return;
+                    }
+                    result => result.map(|_| region.version_control.current().last_entry_id),
+                };
                 if let Err(e) = &result {
                     error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
                 }

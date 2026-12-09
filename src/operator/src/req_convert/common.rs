@@ -111,8 +111,11 @@ fn prepare_rows(rows: &mut Option<Rows>) -> Result<()> {
 
         for idx in &indexes {
             for row in &mut rows.rows {
-                if let Some(value_data) = row.values[*idx].value_data.take() {
-                    row.values[*idx].value_data = Some(encode_string_to_jsonb_binary(value_data)?);
+                // Short rows are reported by the column count check that runs after this.
+                if let Some(value) = row.values.get_mut(*idx)
+                    && let Some(value_data) = value.value_data.take()
+                {
+                    value.value_data = Some(encode_string_to_jsonb_binary(value_data)?);
                 }
             }
         }
@@ -127,18 +130,26 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
     };
 
     for (col_idx, schema) in rows.schema.iter().enumerate() {
-        let column_type =
-            ColumnDataTypeWrapper::try_new(schema.datatype, schema.datatype_extension.clone())
-                .context(ColumnDataTypeSnafu)?
-                .into();
-
-        let ConcreteDataType::Vector(d) = column_type else {
-            return Ok(());
+        // Resolves the enum alone so unknown datatypes are rejected without building
+        // a full type for every column.
+        let datatype = ColumnDataTypeWrapper::try_new(schema.datatype, None)
+            .context(ColumnDataTypeSnafu)?
+            .datatype();
+        if datatype != ColumnDataType::Vector {
+            continue;
+        }
+        let ConcreteDataType::Vector(d) =
+            ColumnDataTypeWrapper::new(datatype, schema.datatype_extension.clone()).into()
+        else {
+            continue;
         };
 
         for row in &rows.rows {
-            let value = &row.values[col_idx].value_data;
-            if let Some(data) = value {
+            // Short rows are reported by the column count check that runs after this.
+            if let Some(Value {
+                value_data: Some(data),
+            }) = row.values.get(col_idx)
+            {
                 validate_vector_col(data, d.dim)?;
             }
         }
@@ -615,6 +626,69 @@ mod tests {
         }];
         let row_count = 3;
         assert!(columns_to_rows(columns, row_count).is_err());
+    }
+
+    #[test]
+    fn test_preprocess_checks_vector_dim_after_other_columns() {
+        let mut requests = vec![RowInsertRequest {
+            table_name: "t".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        ..Default::default()
+                    },
+                    ColumnSchema {
+                        column_name: "v".to_string(),
+                        datatype: ColumnDataType::Vector as i32,
+                        datatype_extension: Some(ColumnDataTypeExtension {
+                            type_ext: Some(TypeExt::VectorType(VectorTypeExtension { dim: 3 })),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::StringValue("h".to_string())),
+                        },
+                        Value {
+                            value_data: Some(ValueData::BinaryValue(vec![0; 4])),
+                        },
+                    ],
+                }],
+            }),
+        }];
+        let err = preprocess_row_insert_requests(&mut requests).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Expecting 12 bytes of data for vector column, but got 4"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_preprocess_rejects_unknown_datatype_after_other_columns() {
+        let mut requests = vec![RowInsertRequest {
+            table_name: "t".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        ..Default::default()
+                    },
+                    ColumnSchema {
+                        column_name: "x".to_string(),
+                        datatype: i32::MAX,
+                        ..Default::default()
+                    },
+                ],
+                rows: vec![],
+            }),
+        }];
+        assert!(preprocess_row_insert_requests(&mut requests).is_err());
     }
 
     #[test]

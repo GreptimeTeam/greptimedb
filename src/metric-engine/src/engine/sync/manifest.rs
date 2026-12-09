@@ -127,7 +127,6 @@ mod tests {
     };
     use store_api::storage::RegionId;
 
-    use crate::metadata_region::MetadataRegion;
     use crate::test_util::TestEnv;
 
     #[tokio::test]
@@ -214,10 +213,13 @@ mod tests {
             .unwrap();
 
         // Create a follower engine.
-        let (follower_mito, follower_metric) = env.create_follower_engine().await;
+        let (_follower_mito, follower_metric) = env.create_follower_engine().await;
         let metric_engine = env.metric();
         let engine_inner = env.metric().inner;
         let region_id = env.default_logical_region_id();
+        // Fills the follower's caches with the schema before the alter.
+        let metadata = follower_metric.get_metadata(region_id).await.unwrap();
+        assert!(metadata.column_by_name("tag1").is_none());
         let request = test_alter_logical_region_request();
 
         engine_inner
@@ -250,19 +252,17 @@ mod tests {
         let new_opened_logical_region_ids = response.new_opened_logical_region_ids().unwrap();
         assert!(new_opened_logical_region_ids.is_empty());
 
-        let logical_region_id = env.default_logical_region_id();
-        let metadata_region = MetadataRegion::new(follower_mito.clone());
-        let semantic_type = metadata_region
-            .column_semantic_type(physical_region_id, logical_region_id, "tag1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(semantic_type, SemanticType::Tag);
-        let timestamp_index = metadata_region
-            .column_semantic_type(physical_region_id, logical_region_id, greptime_timestamp())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(timestamp_index, SemanticType::Timestamp);
+        let metadata = follower_metric.get_metadata(region_id).await.unwrap();
+        assert_eq!(
+            metadata.column_by_name("tag1").unwrap().semantic_type,
+            SemanticType::Tag
+        );
+        assert_eq!(
+            metadata
+                .column_by_name(greptime_timestamp())
+                .unwrap()
+                .semantic_type,
+            SemanticType::Timestamp
+        );
     }
 }

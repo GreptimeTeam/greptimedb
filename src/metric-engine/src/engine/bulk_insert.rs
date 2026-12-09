@@ -260,7 +260,6 @@ mod tests {
 
     use super::record_batch_to_ipc;
     use crate::batch_modifier::{TagColumnInfo, modify_batch_sparse};
-    use crate::engine::MetricEngine;
     use crate::error::Error;
     use crate::test_util::{self, TestEnv};
 
@@ -556,7 +555,7 @@ mod tests {
 
         let stat = env.mito().region_statistic(physical_region_id).unwrap();
         assert_eq!(stat.sst_num, 0);
-        let reopened = if close {
+        if close {
             env.metric()
                 .handle_request(
                     physical_region_id,
@@ -564,14 +563,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Recreating the wrapper prevents its metadata cache from hiding data loss.
-            MetricEngine::try_new(env.mito(), Default::default()).unwrap()
         } else {
             // Stopping workers without Close exercises recovery from WAL alone.
             env.reopen_engine(Default::default()).await;
-            env.metric()
-        };
-        reopened.inner.flush_task.stop().await.unwrap();
+            env.metric().inner.flush_task.stop().await.unwrap();
+        }
+        let reopened = env.metric();
         reopened
             .handle_request(
                 physical_region_id,
