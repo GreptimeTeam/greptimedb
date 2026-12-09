@@ -1,0 +1,52 @@
+.github/workflows/rust.yml
+  s_17057bba187655::t_6c3ef8ffee14a6 222-231
+  s_17057bba187655::t_69ffe3ec13dae1 221
+src/api/Cargo.toml
+  s_17057bba187655::t_46e480e4800593 7-9
+src/api/src/v1/column_def.rs
+  s_17057bba187655::t_336e8059285c1c 18-19,39-45,47-48,144,155,334-345,347-353
+src/mito2/Cargo.toml
+  s_17057bba187655::t_c1a03390a087c3 12
+src/mito2/src/worker/handle_create.rs
+  s_17057bba187655::t_fdc3888f092c79 36-58
+src/sql/Cargo.toml
+  s_17057bba187655::t_86ecb97d5de981 11
+src/sql/src/error.rs
+  s_17057bba187655::t_802b01967d38c3 276-278,399-401
+src/sql/src/parsers/alter_parser.rs
+  s_17057bba187655::t_c0ea79668a0c4d 407-416
+src/sql/src/parsers/create_parser.rs
+  s_17057bba187655::t_ef857738c4a859 931,934-1012,1014,1016,1019,1022-1025,1027-1029,1031-1032,1034-1040,3040-3062,3065,3091-3106,3108-3111
+src/sql/src/parsers/utils.rs
+  s_17057bba187655::t_340fe012f2d688 442-453
+src/sql/src/statements/create.rs
+  s_17057bba187655::t_4c381114369a12 158-163,165,327-335
+src/store-api/Cargo.toml
+  s_17057bba187655::t_e1f605c9eb25f5 7-9
+src/store-api/src/mito_engine_options.rs
+  s_17057bba187655::t_1e6d121a5e2549 20-72,231-232
+src/table/Cargo.toml
+  s_17057bba187655::t_e024d0b2030fe7 9
+src/table/src/requests.rs
+  s_17057bba187655::t_d3d5b40e950d8a 40-41
+src/operator/src/expr_helper.rs
+  s_17057bba187655::t_cf9219bc2d17a2 550-557
+src/sql/src/statements.rs
+  s_17057bba187655::t_24f8c5111c7e5d 153-164,169
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "df1ce1ba2c54b81ace62deb6927f74f6adb19f47",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}

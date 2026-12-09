@@ -1,0 +1,77 @@
+src/store-api/src/metadata.rs
+  s_17057bba187655::t_ef9f83ffa0137f 92-93,98-108,713-718,720-722,1508
+  s_17057bba187655::t_fb766501f42830 94-97,1461-1480,1482-1491,1499-1507
+  s_17057bba187655::t_1d1c458f791f20 1455-1460,1481,1492-1498
+  s_17057bba187655::t_0ef51e90ae3c5f 723,982-984,1026-1028,1509
+src/mito2/src/worker/handle_alter.rs
+  s_17057bba187655::t_f8811e417b0ccc 150-167
+  s_17057bba187655::t_a5519488229209 352-364,510
+src/query/src/sql/show_create_table.rs
+  s_17057bba187655::t_d08f8b2101cd04 203-211,365-380
+  s_17057bba187655::t_276e250834ec81 381
+src/mito2/src/worker/handle_create.rs
+  s_17057bba187655::t_ef9f83ffa0137f 46,49
+  s_17057bba187655::t_fb766501f42830 47-48
+  s_17057bba187655::t_7b5eca6a985075 37
+src/table/src/requests.rs
+  s_17057bba187655::t_d08f8b2101cd04 34,36-37
+src/sql/src/parsers/create_parser.rs
+  s_17057bba187655::t_d08f8b2101cd04 3100-3108
+  s_17057bba187655::t_1c65b6286e6b78 3109
+src/sql/src/parsers/utils.rs
+  s_17057bba187655::t_d08f8b2101cd04 444-448,450-452
+src/sql/src/parsers/alter_parser.rs
+  s_17057bba187655::t_d08f8b2101cd04 414
+  s_17057bba187655::t_1d1c458f791f20 555-570,574,578-610,1853-1854,1864,1870-1875
+  s_17057bba187655::t_e95e5a6cfecdc9 571-573,1855-1863,1865-1869
+  s_17057bba187655::t_bfb1e4a7714401 1876-1878
+src/store-api/src/region_request.rs
+  s_17057bba187655::t_ef9f83ffa0137f 1936
+  s_17057bba187655::t_fb766501f42830 939,972,2373-2374,2379-2380,2388-2395,2397-2401
+  s_17057bba187655::t_1d1c458f791f20 912,941-942,955,974-975,987,996-997,1009,1029-1030,2367-2372,2375-2378,2381-2387,2396,2402-2407
+  s_17057bba187655::t_f9a2fc0bc9495c 886-911,913-938,940,943-954,956-971,973,976-986,988-995,998-1008,1010-1028,1031-1033,1046-1049,1056-1057,1065,1094,1116,1118-1130,1136-1137,1144,1160,1828-1829,1844-1845,1864,1897,1931-1935,1937,2047,2063-2064,2097,2115,2366,2408
+src/store-api/src/mito_engine_options.rs
+  s_17057bba187655::t_ef9f83ffa0137f 48-50
+  s_17057bba187655::t_d08f8b2101cd04 273-274
+  s_17057bba187655::t_ea7b94ae194e6a 20-22,30,32,47,51-53
+src/mito2/src/engine/create_test.rs
+  s_17057bba187655::t_f8811e417b0ccc 157-209
+  s_17057bba187655::t_ffb7706232a8a3 90-93,97-102,111-113,118,131-134,143,149,154-156
+  s_17057bba187655::t_57a5591affbab6 74-75,80
+  s_17057bba187655::t_fb766501f42830 94-96,103-110,114-117,119-130,135-142,144-148,150-153
+  s_17057bba187655::t_d08f8b2101cd04 52-73,76-79,81-89
+Cargo.lock
+  s_17057bba187655::t_d78535b4f01055 1660,6202,6814,8086,9394,11683,11731,11744,13279,14204,14774,15400
+Cargo.toml
+  s_17057bba187655::t_4d7b8c85492d9c 175
+src/common/grpc-expr/src/alter.rs
+  s_17057bba187655::t_280c0ac8eab6df 148-150,175-177
+src/common/grpc-expr/src/error.rs
+  s_17057bba187655::t_db23277d2394f9 115-120,211
+src/store-api/Cargo.toml
+  s_2b0a194e2f6b86::t_4a48d7d300307a 8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "47016b626cdd9986964f6b6cc59310104c0a5e02",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_2b0a194e2f6b86": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25503-deaa-7b82-bc4e-e68bd6d137f9",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
