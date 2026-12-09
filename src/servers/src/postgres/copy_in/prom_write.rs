@@ -36,12 +36,14 @@
 //! - `physical_table 'name'` — the `?physical_table=` query parameter.
 //! - `pipeline_name`/`pipeline_version` — the pipeline headers (v1
 //!   only; for v2 they are accepted and ignored by the core, exactly
-//!   like the HTTP route — except that their presence still feeds the
-//!   pipelines-with-exemplars restriction).
+//!   like the HTTP route — except that when `prom_store.store_exemplars`
+//!   is enabled, their presence still feeds the pipelines-with-exemplars
+//!   restriction for retained exemplars).
 //!
 //! One COPY statement is one bounded ingestion request (see
 //! [`crate::postgres::copy_in::COPY_IN_MAX_PAYLOAD_BYTES`]); the row
-//! count includes samples, histograms and exemplars. With asynchronous v2
+//! count includes samples, histograms and stored exemplars (`0` when
+//! `prom_store.store_exemplars` is disabled). With asynchronous v2
 //! batching it reports accepted counts; COPY cannot distinguish HTTP 202
 //! acceptance from completed writes or return partial counts on an error.
 

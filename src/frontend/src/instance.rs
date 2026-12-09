@@ -158,6 +158,7 @@ pub struct Instance {
     trace_aux_cache: otlp::TraceAuxCache,
     trace_aux_limiter: Option<RequestLimiter>,
     otlp_resource_info: bool,
+    otlp_store_exemplars: bool,
     suspend: Arc<AtomicBool>,
     /// The frontend-local rollup cache of PromQL range queries, when one is
     /// installed.
