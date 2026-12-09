@@ -19,8 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use api::helper::vectors_to_rows;
 use api::v1::region::{StrictWindow, compact_request};
-use api::v1::{ColumnSchema, Rows};
+use api::v1::value::ValueData;
+use api::v1::{ColumnSchema, Row, Rows};
 use async_trait::async_trait;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
@@ -32,6 +34,7 @@ use common_time::util::current_time_millis;
 use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::value::Value;
+use datatypes::vectors::Helper;
 use futures::TryStreamExt;
 use log_store::ObjectStoreLogStore;
 use object_store::ObjectStore;
@@ -777,33 +780,31 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
     let reopened = new_holder.get_region(region_id).unwrap();
     assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
-    let expected: Vec<_> = (0..15).map(|i| (i, i as f64)).collect();
-    assert_eq!(expected, tags_and_fields(&new_holder, region_id).await);
+    assert_eq!(build_rows(0, 15), scan_rows(&new_holder, region_id).await);
 }
 
-/// Returns the tag and the field of every row of the region, ordered by tag.
-async fn tags_and_fields(engine: &MitoEngine, region_id: RegionId) -> Vec<(usize, f64)> {
+/// Returns the rows of the region in the order of their timestamps.
+async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> Vec<Row> {
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
         .await
         .unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
-    let mut rows: Vec<(usize, f64)> = batches
+    let mut rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
-            batch
-                .iter_column_as_string(0)
-                .zip(batch.iter_column_as_string(1))
-                .map(|(tag, field)| {
-                    (
-                        tag.unwrap().parse().unwrap(),
-                        field.unwrap().parse().unwrap(),
-                    )
-                })
-                .collect::<Vec<_>>()
+            let columns: Vec<_> = batch
+                .columns()
+                .iter()
+                .map(|column| Helper::try_into_vector(column.clone()).unwrap())
+                .collect();
+            vectors_to_rows(columns.iter(), batch.num_rows())
         })
         .collect();
-    rows.sort_by_key(|(tag, _)| *tag);
+    rows.sort_by_key(|row| match row.values[2].value_data {
+        Some(ValueData::TimestampMillisecondValue(ts)) => ts,
+        ref other => panic!("{other:?}"),
+    });
     rows
 }
 
