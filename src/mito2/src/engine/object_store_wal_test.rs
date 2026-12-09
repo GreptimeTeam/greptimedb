@@ -124,9 +124,19 @@ pub(crate) async fn create_region(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> (String, Vec<api::v1::ColumnSchema>) {
-    let request = CreateRequestBuilder::new()
+    create_region_at(engine, region_id, PathType::Bare).await
+}
+
+/// As [create_region], at a path of `path_type`.
+pub(crate) async fn create_region_at(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    path_type: PathType,
+) -> (String, Vec<api::v1::ColumnSchema>) {
+    let mut request = CreateRequestBuilder::new()
         .insert_option(WAL_OPTIONS_KEY, &wal_options()[WAL_OPTIONS_KEY])
         .build();
+    request.path_type = path_type;
     let table_dir = request.table_dir.clone();
     let schema = rows_schema(&request);
     engine
@@ -531,9 +541,18 @@ pub(crate) async fn create_leased_region_on(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> (String, Vec<ColumnSchema>, Instant) {
+    create_leased_region_at(engine, region_id, PathType::Bare).await
+}
+
+/// As [create_leased_region_on], at a path of `path_type`.
+pub(crate) async fn create_leased_region_at(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    path_type: PathType,
+) -> (String, Vec<ColumnSchema>, Instant) {
     engine.require_write_lease();
     engine.freeze_lease_clock(Instant::now());
-    let (table_dir, schema) = create_region(engine, region_id).await;
+    let (table_dir, schema) = create_region_at(engine, region_id, path_type).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     engine
         .set_region_role_with_lease(

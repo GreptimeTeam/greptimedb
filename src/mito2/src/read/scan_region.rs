@@ -56,13 +56,14 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
     PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
-    same_partition_ranges,
 };
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
     TimeSeriesRowSelector,
 };
-use table::predicate::{Predicate, build_time_range_predicate, extract_time_range_from_expr};
+use table::predicate::{
+    Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -1272,15 +1273,15 @@ impl ScanInputBuilder {
                 _ => false,
             };
 
-            // Route time-only exprs that the legacy extractor recognizes into
-            // `time_only_exprs` so the implication walker
-            // (`implied_time_range_from_exprs`, called below) can attempt to drop
-            // them from the cache key when the partition's `FileTimeRange` is fully
-            // covered, then stringify them into the fingerprint's `time_filters`
-            // bucket. Time-only exprs that the extractor doesn't recognize stay in
-            // `filters` and never get stripped — conservatively correct.
+            // `date_bin`/`date_trunc` are recognized by the derive extractor but
+            // skipped by this one. They stay in `filters` (the fingerprint) because
+            // `implied_time_range_from_exprs` cannot use them, and putting them in
+            // `time_only_exprs` would make the walker return `None` and prevent it
+            // from stripping sibling plain time bounds. Other shapes, including
+            // `OR`, keep the previous `time_only_exprs` routing.
             if is_time_only
-                && extract_time_range_from_expr(&time_index_name, ts_col_unit, expr).is_some()
+                && extract_time_range_without_bucketing(&time_index_name, ts_col_unit, expr)
+                    .is_some()
             {
                 time_only_exprs.push(expr);
             } else {
@@ -2280,7 +2281,6 @@ impl StreamContext {
     /// time range unfingerprintable, and no other range gets rows from memtables.
     pub(crate) fn time_range_fingerprint(
         &self,
-        partitions: &[Vec<PartitionRange>],
         start: Timestamp,
         end: Timestamp,
     ) -> Option<TimeRangeFingerprint> {
@@ -2289,18 +2289,16 @@ impl StreamContext {
         if !input.extension_ranges.is_empty() {
             return None;
         }
-        // A series row selector picks rows across the whole scan, so a file outside the
-        // range can change the rows selected inside it.
+        // A snapshot bound hides rows of files that keep their source sequences, and two
+        // scans of the same files can bind different bounds. A series row selector picks
+        // rows across the whole scan, so a file outside the range can change the rows
+        // selected inside it.
         if input.sequence_range.is_some()
+            || input.snapshot_sequence.is_some()
             || input.compaction
             || !input.filter_deleted
             || input.series_row_selector.is_some()
         {
-            return None;
-        }
-        // `prepare` may hand the scanner a subset of its ranges, while the files below are
-        // all the files it was built with.
-        if !same_partition_ranges(partitions, &[self.partition_ranges()]) {
             return None;
         }
         let overlaps = |(min, max): (Timestamp, Timestamp)| min < end && max >= start;
@@ -2326,7 +2324,7 @@ impl StreamContext {
             .map(|file| {
                 let meta = file.meta_ref();
                 (
-                    file.file_id().file_id().as_bytes().to_vec(),
+                    file.file_id().file_id(),
                     file.region_id().as_u64(),
                     meta.index_version,
                     meta.sequence.map_or(0, |s| s.get()),
@@ -2350,7 +2348,7 @@ impl StreamContext {
             MergeMode::LastNonNull => 1,
         });
         for (file_id, source_region, index_version, sequence, preserve_row_sequence) in files {
-            bytes.extend_from_slice(&file_id);
+            bytes.extend_from_slice(file_id.as_bytes());
             bytes.extend_from_slice(&source_region.to_le_bytes());
             bytes.extend_from_slice(&index_version.to_le_bytes());
             bytes.extend_from_slice(&sequence.to_le_bytes());
@@ -3254,6 +3252,37 @@ mod tests {
         assert_eq!(
             input.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_scan_fingerprint_keeps_date_trunc_and_plain_bound_separate() {
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let date_trunc =
+            datafusion::functions::datetime::date_trunc().call(vec![lit("day"), col("ts")]);
+        let input = new_scan_input(
+            metadata,
+            vec![
+                date_trunc.gt_eq(ts_lit(1000)),
+                col("ts").gt_eq(ts_lit(2000)),
+                col("k0").eq(lit("foo")),
+            ],
+        )
+        .await
+        .build();
+
+        let fingerprint = input.scan_fingerprint().unwrap();
+        // The implication walker cannot use `date_trunc`, so it stays in the
+        // fingerprint and must not disable stripping of the sibling plain bound.
+        assert!(
+            fingerprint
+                .filters()
+                .iter()
+                .any(|filter| filter.contains("date_trunc"))
+        );
+        assert_eq!(
+            vec![col("ts").gt_eq(ts_lit(2000)).to_string()],
+            fingerprint.time_filters().to_vec()
         );
     }
 

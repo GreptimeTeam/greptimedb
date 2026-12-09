@@ -54,6 +54,9 @@ pub const TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM: &str =
 /// Option key for the inactive-window L1 compaction threshold.
 pub const TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER: &str =
     "compaction.twcs.inactive_window.l1_merge_trigger";
+/// Maximum independent regular TWCS input groups picked from one window per plan.
+pub const TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW: &str =
+    "compaction.twcs.experimental_max_groups_per_window";
 /// Option key for twcs max output file size.
 pub const TWCS_MAX_OUTPUT_FILE_SIZE: &str = "compaction.twcs.max_output_file_size";
 /// Option key for twcs time window.
@@ -63,7 +66,7 @@ pub const TWCS_REMOTE_COMPACTION: &str = "compaction.twcs.remote_compaction";
 /// Option key for twcs fallback to local.
 pub const TWCS_FALLBACK_TO_LOCAL: &str = "compaction.twcs.fallback_to_local";
 /// Table options that configure compaction.
-pub const COMPACTION_OPTION_KEYS: [&str; 11] = [
+pub const COMPACTION_OPTION_KEYS: [&str; 12] = [
     COMPACTION_TYPE,
     COMPACTION_OVERRIDE,
     TWCS_TRIGGER_FILE_NUM,
@@ -71,6 +74,7 @@ pub const COMPACTION_OPTION_KEYS: [&str; 11] = [
     TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
     TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_MAX_OUTPUT_FILE_SIZE,
     TWCS_TIME_WINDOW,
     TWCS_REMOTE_COMPACTION,
@@ -223,6 +227,9 @@ mod tests {
         ));
         assert!(is_mito_engine_option_key(
             "compaction.twcs.inactive_window.l1_merge_trigger"
+        ));
+        assert!(is_mito_engine_option_key(
+            "compaction.twcs.experimental_max_groups_per_window"
         ));
         assert!(is_mito_engine_option_key("compaction.twcs.time_window"));
         assert!(is_mito_engine_option_key("storage"));
