@@ -423,6 +423,8 @@ impl SliceAggExec {
     }
 
     /// Looks each slice up in the cache against the fingerprint the scanner gives it.
+    /// Each fingerprint walks the files and ranges of the scan, so the lookup costs
+    /// slices × files comparisons, with slices capped at `MAX_SLICES`.
     fn look_up_slices(&self, scan: &RegionScanExec) -> SliceLookup {
         let mut lookup = SliceLookup::default();
         for &(lo, hi) in &self.slices {

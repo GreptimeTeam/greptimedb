@@ -124,3 +124,9 @@ impl SliceCacheStore {
         SLICE_AGG_CACHE_BYTES.add(bytes as i64 - last as i64);
     }
 }
+
+impl Drop for SliceCacheStore {
+    fn drop(&mut self) {
+        SLICE_AGG_CACHE_BYTES.sub(*self.reported_bytes.get_mut() as i64);
+    }
+}

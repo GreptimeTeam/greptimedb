@@ -38,6 +38,7 @@ use common_recordbatch::{
 use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::warn;
+use common_time::Timestamp;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::context::TaskContext;
 use datafusion::logical_expr::Operator;
@@ -67,12 +68,13 @@ use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
+use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
 use store_api::region_engine::{
     BoundTag, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
-    RegionScannerRef, SendableRawSeriesStream,
+    RegionScannerRef, SendableRawSeriesStream, TimeRangeFingerprint,
 };
 use store_api::storage::{ScanRequest, TimeSeriesDistribution};
 
@@ -375,7 +377,7 @@ impl RegionScanExec {
         &self.request
     }
 
-    pub fn scanner_metadata(&self) -> store_api::metadata::RegionMetadataRef {
+    pub fn scanner_metadata(&self) -> RegionMetadataRef {
         self.scanner.lock().unwrap().metadata()
     }
 
@@ -398,9 +400,9 @@ impl RegionScanExec {
     /// See [store_api::region_engine::RegionScanner::time_range_fingerprint].
     pub fn time_range_fingerprint(
         &self,
-        start: common_time::Timestamp,
-        end: common_time::Timestamp,
-    ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Option<TimeRangeFingerprint> {
         self.scanner
             .lock()
             .unwrap()
