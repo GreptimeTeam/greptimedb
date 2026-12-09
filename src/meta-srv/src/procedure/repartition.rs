@@ -2403,7 +2403,8 @@ mod tests {
         let to_exprs = vec![range_expr("col1", 0, 50), range_expr("col1", 50, 100)];
         let mut procedure = RepartitionProcedure::new(
             RepartitionFrom::Unpartitioned {
-                partition_columns: vec!["col1".to_string()],
+                // The first split uses col1, but col2 must remain legal for a later split.
+                partition_columns: vec!["col2".to_string(), "col1".to_string()],
             },
             to_exprs.clone(),
             context,
@@ -2423,7 +2424,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .target_partition_key_indices,
-            vec![0]
+            vec![2, 0]
         );
 
         let update_status = procedure
@@ -2434,7 +2435,7 @@ mod tests {
         assert_parent_state::<AllocateRegion>(&procedure);
         assert_eq!(
             table_partition_key_indices(&procedure.context).await,
-            vec![0]
+            vec![2, 0]
         );
 
         let build_allocate_status = procedure
