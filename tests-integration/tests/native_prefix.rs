@@ -56,9 +56,8 @@ fn evaluated_frame_schema(tree: &NativeTree) -> datafusion::common::DFSchemaRef 
 }
 
 // Sends `rate[10s]` on an 8,192-position grid for 16 hosts over 16 region-scan partitions to the
-// datanode's remote-read entry point. Each host's chain spans many batches, and partition
-// coalescing is not chain-atomic; whatever boundaries the merge produces, every chain must decode,
-// arrive complete and in time order, and close exactly once. The parallelism-one path is exercised
+// datanode's remote-read entry point. Each host's chain spans many batches and must arrive with
+// every timestamp and value in order and exactly one close. The parallelism-one path is exercised
 // by `native_prefix_executes_over_real_mito_region`.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_prefix_multi_partition_multi_chunk_chains() {
