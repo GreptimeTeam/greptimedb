@@ -14,7 +14,7 @@
 
 //! Tests for regions whose WAL options select the object store WAL.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -574,34 +574,51 @@ pub(crate) async fn count_ssts(store: &ObjectStore, region_dir: &str) -> usize {
         .count()
 }
 
+/// The late commit of a stale writer.
+enum StaleCommit {
+    Request(RegionRequest),
+    /// Ends staging that staged an edit.
+    EndStaging,
+}
+
 /// A commit is stale because the Leader deadline of its writer passes while it is written, or,
 /// with `awaiting_leader_lease`, because a catchup made its writer writable and no Leader lease
 /// confirmed it; the cases cover the commits such a writer still makes: the flushes of its
-/// downgrade and of its close.
+/// downgrade and of its close. Meanwhile a new holder of the region acknowledges rows, commits the
+/// same version and checkpoint cleanup deletes its name.
 #[rstest]
-#[case::flush(RegionRequest::Flush(RegionFlushRequest::default()), 1, false)]
-#[case::compaction(
-    RegionRequest::Compact(RegionCompactRequest {
-        options: compact_request::Options::StrictWindow(StrictWindow { window_seconds: 3600 }),
-        ..Default::default()
-    }),
+#[case::flush(
+    StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
     1,
     false
 )]
-#[case::truncate(RegionRequest::Truncate(RegionTruncateRequest::All), 0, false)]
+#[case::compaction(
+    StaleCommit::Request(RegionRequest::Compact(RegionCompactRequest {
+        options: compact_request::Options::StrictWindow(StrictWindow { window_seconds: 3600 }),
+        ..Default::default()
+    })),
+    1,
+    false
+)]
+#[case::truncate(
+    StaleCommit::Request(RegionRequest::Truncate(RegionTruncateRequest::All)),
+    0,
+    false
+)]
+#[case::end_staging(StaleCommit::EndStaging, 0, false)]
 #[case::downgrade_flush_awaiting_leader_lease(
-    RegionRequest::Flush(RegionFlushRequest::default()),
+    StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
     1,
     true
 )]
 #[case::close_flush_awaiting_leader_lease(
-    RegionRequest::Close(RegionCloseRequest { flush_on_close: true }),
+    StaleCommit::Request(RegionRequest::Close(RegionCloseRequest { flush_on_close: true })),
     1,
     true
 )]
 #[tokio::test]
 async fn test_stale_commit_on_deleted_delta_name_conflicts(
-    #[case] commit: RegionRequest,
+    #[case] commit: StaleCommit,
     #[case] new_ssts: usize,
     #[case] awaiting_leader_lease: bool,
 ) {
@@ -627,16 +644,19 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     if awaiting_leader_lease {
         promote_to_await_leader_lease(&old_leader, region_id).await;
     }
+    let region = old_leader.get_region(region_id).unwrap();
+    if matches!(commit, StaleCommit::EndStaging) {
+        stage_file_edit(&old_leader, &region).await;
+    }
     put_rows(&old_leader, region_id, rows(6)).await;
     // A close turns the region downgrading itself.
-    if awaiting_leader_lease && !matches!(commit, RegionRequest::Close(_)) {
+    if awaiting_leader_lease && !matches!(commit, StaleCommit::Request(RegionRequest::Close(_))) {
         old_leader
             .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
             .await
             .unwrap();
     }
 
-    let region = old_leader.get_region(region_id).unwrap();
     let (manifest, checkpoint) = {
         let mut manager = region.manifest_ctx.manifest_manager.write().await;
         manager.wait_for_pending_checkpoint().await;
@@ -650,10 +670,23 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     let ssts = count_ssts(&store, &region_dir).await;
 
     let engine = old_leader.clone();
-    let commit = tokio::spawn(async move { engine.handle_request(region_id, commit).await });
+    let commit = tokio::spawn(async move {
+        match commit {
+            StaleCommit::Request(request) => {
+                engine.handle_request(region_id, request).await.map(|_| ())
+            }
+            StaleCommit::EndStaging => match engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Leader)
+                .await
+                .unwrap()
+            {
+                SetRegionRoleStateResponse::InvalidTransition(error) => Err(error),
+                response => panic!("{response:?}"),
+            },
+        }
+    });
     blocker.wait_until_blocked().await;
     let version = region.version_control.current().version;
-    let entry_ids = stored_entry_ids(&log_store, region_id).await;
 
     let new_holder = env
         .create_engine_with_log_store(checkpoint_every_commit_config(), log_store.clone())
@@ -661,16 +694,31 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     new_holder.require_write_lease();
     let open = RegionRequest::Open(open_request(table_dir.clone()));
     new_holder.handle_request(region_id, open).await.unwrap();
+    new_holder.freeze_lease_clock(Instant::now());
+    new_holder
+        .set_region_role_with_lease(
+            region_id,
+            RegionRole::Leader,
+            Instant::now(),
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    let held = new_holder.get_region(region_id).unwrap();
+    assert_eq!(blocked_version, next_manifest_version(&held).await);
+    // The new holder acknowledges rows in durable mode, and its flush commits the blocked version.
+    put_rows(&new_holder, region_id, rows(9)).await;
+    flush_region(&new_holder, region_id, None).await;
     let delta = gen_path(
         &manifest_dir(&region_dir),
         &delta_file(blocked_version),
         CompressionType::Gzip,
     );
     {
-        let held = new_holder.get_region(region_id).unwrap();
         let mut manager = held.manifest_ctx.manifest_manager.write().await;
-        assert_eq!(blocked_version - 1, manager.last_version());
-        while manager.last_version() < blocked_version || store.exists(&delta).await.unwrap() {
+        assert_eq!(blocked_version, manager.last_version());
+        manager.wait_for_pending_checkpoint().await;
+        while store.exists(&delta).await.unwrap() {
             manager
                 .update_with_verification(nop_action(), false, true, || false)
                 .await
@@ -678,6 +726,8 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
             manager.wait_for_pending_checkpoint().await;
         }
     }
+    let files = manifest_file_ids(&held).await;
+    let entry_ids = stored_entry_ids(&log_store, region_id).await;
 
     if awaiting_leader_lease {
         assert!(region.manifest_ctx.awaits_leader_lease());
@@ -712,12 +762,28 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
         &version,
         &region.version_control.current().version
     ));
-    assert_eq!(ssts + new_ssts, count_ssts(&store, &region_dir).await);
+    // The new holder flushed one SST.
+    assert_eq!(ssts + new_ssts + 1, count_ssts(&store, &region_dir).await);
     assert!(store.exists(&delta).await.unwrap());
     assert_eq!(entry_ids, stored_entry_ids(&log_store, region_id).await);
 
+    // The late delta lies below the new holder's checkpoint, so a reopen ignores it.
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
-    assert_eq!(9, count_rows(&new_holder, region_id).await);
+    let reopened = new_holder.get_region(region_id).unwrap();
+    assert_eq!(files, manifest_file_ids(&reopened).await);
+    assert_eq!(12, count_rows(&new_holder, region_id).await);
+}
+
+/// Returns the ids of the files in the manifest of `region`.
+async fn manifest_file_ids(region: &MitoRegionRef) -> HashSet<FileId> {
+    region
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .keys()
+        .copied()
+        .collect()
 }
 
 #[tokio::test]
@@ -919,6 +985,50 @@ fn enter_staging_request() -> RegionRequest {
     })
 }
 
+/// Enters staging and stages an edit that adds a file the region already has.
+async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
+    let region_id = region.region_id;
+    let file = region
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    engine
+        .handle_request(region_id, enter_staging_request())
+        .await
+        .unwrap();
+    let partition_expr = region
+        .manifest_ctx
+        .staging_partition_info()
+        .unwrap()
+        .partition_expr()
+        .unwrap()
+        .to_string();
+    let (sender, receiver) = oneshot::channel();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(
+            region_id,
+            WorkerRequest::EditRegion(
+                RegionEditRequest::new(
+                    region_id,
+                    edit_files(vec![file.as_ref().clone()], vec![]),
+                    false,
+                    sender,
+                )
+                .for_staging(partition_expr),
+            ),
+        )
+        .await
+        .unwrap();
+    receiver.await.unwrap().unwrap();
+}
+
 /// Fences the region as a version conflict does, without notifying its worker.
 async fn fence(region: &MitoRegionRef) {
     let mut manager = region.manifest_ctx.manifest_manager.write().await;
@@ -1049,45 +1159,7 @@ async fn test_end_of_staging_after_deadline_sends_nothing() {
     put_range(&engine, region_id, &schema, 0, 3).await;
     flush_region(&engine, region_id, None).await;
     let region = engine.get_region(region_id).unwrap();
-    let file = region
-        .manifest_ctx
-        .manifest()
-        .await
-        .files
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    engine
-        .handle_request(region_id, enter_staging_request())
-        .await
-        .unwrap();
-    let partition_expr = region
-        .manifest_ctx
-        .staging_partition_info()
-        .unwrap()
-        .partition_expr()
-        .unwrap()
-        .to_string();
-    let (sender, receiver) = oneshot::channel();
-    engine
-        .inner
-        .workers
-        .submit_to_worker(
-            region_id,
-            WorkerRequest::EditRegion(
-                RegionEditRequest::new(
-                    region_id,
-                    edit_files(vec![file.as_ref().clone()], vec![]),
-                    false,
-                    sender,
-                )
-                .for_staging(partition_expr),
-            ),
-        )
-        .await
-        .unwrap();
-    receiver.await.unwrap().unwrap();
+    stage_file_edit(&engine, &region).await;
     let version = next_manifest_version(&region).await;
 
     engine.freeze_lease_clock(deadline);
@@ -2469,45 +2541,7 @@ async fn test_end_of_staging_conflict_reloads_region() {
     put_range(&engine, region_id, &schema, 0, 3).await;
     flush_region(&engine, region_id, None).await;
     let old = engine.get_region(region_id).unwrap();
-    let file = old
-        .manifest_ctx
-        .manifest()
-        .await
-        .files
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    engine
-        .handle_request(region_id, enter_staging_request())
-        .await
-        .unwrap();
-    let partition_expr = old
-        .manifest_ctx
-        .staging_partition_info()
-        .unwrap()
-        .partition_expr()
-        .unwrap()
-        .to_string();
-    let (sender, receiver) = oneshot::channel();
-    engine
-        .inner
-        .workers
-        .submit_to_worker(
-            region_id,
-            WorkerRequest::EditRegion(
-                RegionEditRequest::new(
-                    region_id,
-                    edit_files(vec![file.as_ref().clone()], vec![]),
-                    false,
-                    sender,
-                )
-                .for_staging(partition_expr),
-            ),
-        )
-        .await
-        .unwrap();
-    receiver.await.unwrap().unwrap();
+    stage_file_edit(&engine, &old).await;
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     let version = next_manifest_version(&old).await;
     let store = env.get_object_store().unwrap();
