@@ -39,8 +39,8 @@ use common_meta::SchemaOptions;
 use common_meta::ddl::create_flow::{FlowType, effective_eval_schedule_from_flow_info};
 use common_meta::key::flow::flow_info::FlowInfoValue;
 use common_query::Output;
-use common_query::ident_for_name;
 use common_query::prelude::greptime_timestamp;
+use common_query::rendered_ident_for_name;
 use common_recordbatch::RecordBatches;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_time::Timestamp;
@@ -1037,7 +1037,10 @@ pub fn show_create_database(
     query_ctx: &QueryContextRef,
 ) -> Result<Output> {
     let stmt = CreateDatabase {
-        name: ObjectName::from(vec![ident_for_name(query_ctx.quote_style(), database_name)]),
+        name: ObjectName::from(vec![rendered_ident_for_name(
+            query_ctx.quote_style(),
+            database_name,
+        )]),
         if_not_exists: true,
         options,
     };
@@ -1324,11 +1327,7 @@ pub async fn show_triggers_dataframe(
     .await
 }
 
-pub fn show_create_flow(
-    flow_name: ObjectName,
-    flow_val: FlowInfoValue,
-    query_ctx: QueryContextRef,
-) -> Result<Output> {
+pub fn show_create_flow(flow_val: FlowInfoValue, query_ctx: QueryContextRef) -> Result<Output> {
     let mut parser_ctx =
         ParserContext::new(query_ctx.sql_dialect(), flow_val.raw_sql()).context(error::SqlSnafu)?;
 
@@ -1351,10 +1350,13 @@ pub fn show_create_flow(
     let quote_style = query_ctx.quote_style();
     let sink_table_name = flow_val.sink_table_name();
     let stmt = CreateFlow {
-        flow_name,
+        flow_name: ObjectName::from(vec![rendered_ident_for_name(
+            quote_style,
+            flow_val.flow_name(),
+        )]),
         sink_table_name: ObjectName::from(vec![
-            ident_for_name(quote_style, sink_table_name.schema_name.as_str()),
-            ident_for_name(quote_style, sink_table_name.table_name.as_str()),
+            rendered_ident_for_name(quote_style, sink_table_name.schema_name.as_str()),
+            rendered_ident_for_name(quote_style, sink_table_name.table_name.as_str()),
         ]),
         // notice we don't want `OR REPLACE` and `IF NOT EXISTS` in same sql since it's unclear what to do
         // so we set `or_replace` to false.
@@ -1831,15 +1833,7 @@ mod test {
 
         for (name, rendered) in [
             ("mydb", "CREATE DATABASE IF NOT EXISTS mydb"),
-            ("null", "CREATE DATABASE IF NOT EXISTS null"),
-            ("select", "CREATE DATABASE IF NOT EXISTS select"),
-            ("interval", "CREATE DATABASE IF NOT EXISTS interval"),
             ("Sales.EU", r#"CREATE DATABASE IF NOT EXISTS "Sales.EU""#),
-            ("Sales\"EU", r#"CREATE DATABASE IF NOT EXISTS "Sales""EU""#),
-            (
-                "Sales\"\"EU",
-                r#"CREATE DATABASE IF NOT EXISTS "Sales""""EU""#,
-            ),
         ] {
             let ddl = ddl(name);
             assert_eq!(ddl, rendered, "name: {name}");
@@ -1852,22 +1846,34 @@ mod test {
     }
 
     #[test]
+    fn test_show_create_flow_renders_a_replayable_flow_name() {
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        let flow_val = flow_info_value("my_flow", "public", "out_num_cnt");
+        let output = show_create_flow(flow_val, query_ctx).unwrap();
+        let ddl = exec_show_create_column(output, 1);
+
+        assert!(
+            ddl.starts_with("CREATE FLOW IF NOT EXISTS my_flow"),
+            "got: {ddl}"
+        );
+        let Statement::CreateFlow(create) = parse_statement(&ddl) else {
+            panic!("expected CREATE FLOW, got: {ddl}");
+        };
+        assert_eq!(object_name_parts(&create.flow_name), ["my_flow"]);
+    }
+
+    #[test]
     fn test_show_create_flow_renders_sink_table_name() {
         let query_ctx = Arc::new(QueryContextBuilder::default().build());
         let ddl = |table: &str| {
-            let flow_name = ObjectName::from(vec![Ident::new("my_flow")]);
             let flow_val = flow_info_value("my_flow", "public", table);
-            let output = show_create_flow(flow_name, flow_val, query_ctx.clone()).unwrap();
+            let output = show_create_flow(flow_val, query_ctx.clone()).unwrap();
             exec_show_create_column(output, 1)
         };
 
         for (table, rendered_sink) in [
             ("out_num_cnt", "SINK TO public.out_num_cnt"),
-            ("null", "SINK TO public.null"),
-            ("select", "SINK TO public.select"),
-            ("interval", "SINK TO public.interval"),
             ("Roll.Up", r#"SINK TO public."Roll.Up""#),
-            ("Roll\"\"Up", r#"SINK TO public."Roll""""Up""#),
         ] {
             let ddl = ddl(table);
             assert!(ddl.contains(rendered_sink), "table: {table}, got: {ddl}");

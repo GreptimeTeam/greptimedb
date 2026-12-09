@@ -316,8 +316,7 @@ impl StatementExecutor {
                 flow_name: &flow_name,
             })?;
 
-        query::sql::show_create_flow(obj_name.clone(), flow_val, query_ctx)
-            .context(error::ExecuteStatementSnafu)
+        query::sql::show_create_flow(flow_val, query_ctx).context(error::ExecuteStatementSnafu)
     }
 
     #[cfg(feature = "enterprise")]

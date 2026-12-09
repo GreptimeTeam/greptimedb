@@ -283,7 +283,11 @@ pub enum AddColumnLocation {
 
 /// Renders a stored name so that re-parsing it yields the same name: plain
 /// lowercase identifiers stay bare, anything else is delimited.
-pub fn ident_for_name(quote: char, name: &str) -> Ident {
+///
+/// The returned `Ident` carries the delimiters in its `value` with no
+/// `quote_style`, so it is display text only: build an `ObjectName` from it, do
+/// not read `value` back as a name.
+pub fn rendered_ident_for_name(quote: char, name: &str) -> Ident {
     let mut chars = name.chars();
     let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -304,7 +308,7 @@ impl Display for AddColumnLocation {
         match self {
             AddColumnLocation::First => write!(f, r#"FIRST"#),
             AddColumnLocation::After { column_name } => {
-                write!(f, r#"AFTER {}"#, ident_for_name('"', column_name))
+                write!(f, r#"AFTER {}"#, rendered_ident_for_name('"', column_name))
             }
         }
     }
@@ -330,10 +334,10 @@ pub type OutputCost = usize;
 
 #[cfg(test)]
 mod tests {
-    use super::ident_for_name;
+    use super::rendered_ident_for_name;
 
     #[test]
-    fn test_ident_for_name_delimits_only_what_must_be_delimited() {
+    fn test_rendered_ident_for_name_delimits_only_what_must_be_delimited() {
         for (name, expected) in [
             ("", r#""""#),
             ("_", "_"),
@@ -354,7 +358,7 @@ mod tests {
             ("time", "time"),
         ] {
             assert_eq!(
-                ident_for_name('"', name).to_string(),
+                rendered_ident_for_name('"', name).to_string(),
                 expected,
                 "name: {name}"
             );

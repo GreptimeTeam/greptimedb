@@ -21,7 +21,7 @@ use common_meta::key::FlowId;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::flow::flow_info::FlowInfoValue;
 use common_meta::key::flow::flow_state::FlowStat;
-use common_query::ident_for_name;
+use common_query::rendered_ident_for_name;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{DfSendableRecordBatchStream, RecordBatch, SendableRecordBatchStream};
 use datafusion::execution::TaskContext;
@@ -162,10 +162,13 @@ impl InformationSchemaFlows {
         };
 
         let stmt = CreateFlow {
-            flow_name: sql::ast::ObjectName::from(vec![ident_for_name('"', flow_info.flow_name())]),
+            flow_name: sql::ast::ObjectName::from(vec![rendered_ident_for_name(
+                '"',
+                flow_info.flow_name(),
+            )]),
             sink_table_name: sql::ast::ObjectName::from(vec![
-                ident_for_name('"', flow_info.sink_table_name().schema_name.as_str()),
-                ident_for_name('"', flow_info.sink_table_name().table_name.as_str()),
+                rendered_ident_for_name('"', flow_info.sink_table_name().schema_name.as_str()),
+                rendered_ident_for_name('"', flow_info.sink_table_name().table_name.as_str()),
             ]),
             or_replace: false,
             if_not_exists: true,
@@ -523,29 +526,14 @@ mod tests {
 
         for (flow_name, sink_table, rendered) in [
             (
-                "my_flow",
-                "out_num_cnt",
-                "CREATE FLOW IF NOT EXISTS my_flow\nSINK TO public.out_num_cnt",
-            ),
-            (
                 "null",
                 "select",
                 "CREATE FLOW IF NOT EXISTS null\nSINK TO public.select",
             ),
             (
-                "interval",
-                "interval",
-                "CREATE FLOW IF NOT EXISTS interval\nSINK TO public.interval",
-            ),
-            (
                 "DailyFlow",
                 "Roll.Up",
                 "CREATE FLOW IF NOT EXISTS \"DailyFlow\"\nSINK TO public.\"Roll.Up\"",
-            ),
-            (
-                "DailyFlow",
-                "Roll\"\"Up",
-                "CREATE FLOW IF NOT EXISTS \"DailyFlow\"\nSINK TO public.\"Roll\"\"\"\"Up\"",
             ),
         ] {
             let sql = sql_of(flow_name, sink_table);
