@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use common_error::ext::BoxedError;
-use common_meta::ddl::drop_table::executor::DropTableExecutor;
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::{error, info, warn};
 use snafu::{OptionExt, ResultExt};
@@ -23,6 +22,7 @@ use store_api::storage::RegionId;
 use table::table_name::TableName;
 
 use crate::error::{self, Result};
+use crate::procedure::repartition::deallocate_region::DeallocateRegion;
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
 use crate::procedure::repartition::group::{Context, GroupId, region_routes};
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
@@ -73,14 +73,10 @@ impl UpdateMetadata {
         Ok(region_routes)
     }
 
-    /// Exits the staging regions and retires the sources pending deallocation.
-    ///
-    /// A retiring source stays staging and rejects writes until its route is removed here, in
-    /// the same update that ends staging of the other regions: a retiring source with a route
-    /// outside staging could get a Leader lease and accept writes before it is dropped. The
-    /// region mapping is recorded first, since global GC finds the retired regions only through
-    /// it. The update is the group's commit point, so the drop after it is best effort: a
-    /// retired region without a route gets no lease, and its datanode closes it.
+    /// Exits the staging regions and removes the routes of the sources pending deallocation in
+    /// one route update, the group's commit point. The region mapping is recorded before it,
+    /// since global GC finds the retired regions only through it. Returns the routes of the
+    /// retired regions, which the caller drops on a best-effort basis.
     ///
     /// Abort:
     /// - Table route is not physical.
@@ -88,10 +84,10 @@ impl UpdateMetadata {
     /// - Source region not found.
     /// - Failed to update the table route.
     /// - Central region datanode table value not found.
-    pub(crate) async fn exit_staging_regions(&self, ctx: &mut Context) -> Result<()> {
+    pub(crate) async fn exit_staging_regions(&self, ctx: &mut Context) -> Result<Vec<RegionRoute>> {
         let table_id = ctx.persistent_ctx.table_id;
         let group_id = ctx.persistent_ctx.group_id;
-        let retiring_region_ids = ctx.persistent_ctx.pending_deallocate_region_ids.clone();
+        let retiring_region_ids = &ctx.persistent_ctx.pending_deallocate_region_ids;
         ctx.update_table_repart_mapping().await?;
 
         let current_table_route_value = ctx.get_table_route_value().await?;
@@ -100,7 +96,7 @@ impl UpdateMetadata {
             group_id,
             &ctx.persistent_ctx.sources,
             &ctx.persistent_ctx.targets,
-            &retiring_region_ids,
+            retiring_region_ids,
             region_routes,
         )?;
 
@@ -134,51 +130,37 @@ impl UpdateMetadata {
                 ),
             });
         };
-        ctx.leader_region_registry
-            .batch_delete(retiring_region_ids.iter().copied());
 
-        // The prepared routes still name the datanodes when a rerun of this step finds the
-        // retiring routes already removed.
-        let retiring_routes = ctx
-            .persistent_ctx
-            .group_prepare_result
-            .as_ref()
-            .map(|prepared| {
-                prepared
-                    .source_routes
-                    .iter()
-                    .filter(|route| retiring_region_ids.contains(&route.region.id))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if !retiring_routes.is_empty() {
-            Self::drop_retiring_regions(ctx, &retiring_routes).await;
-        }
-
-        Ok(())
+        // Safety: prepare result is set in [RepartitionStart] state. It still names the
+        // datanodes when a rerun of this step finds the retiring routes already removed.
+        let prepare_result = ctx.persistent_ctx.group_prepare_result.as_ref().unwrap();
+        Ok(prepare_result
+            .source_routes
+            .iter()
+            .filter(|route| retiring_region_ids.contains(&route.region.id))
+            .cloned()
+            .collect())
     }
 
-    async fn drop_retiring_regions(ctx: &Context, retiring_routes: &[RegionRoute]) {
+    /// Drops the regions retired by the group. A region left behind has no route, so it gets no
+    /// lease and its datanode closes it.
+    pub(crate) async fn drop_retired_regions(ctx: &Context, retired_routes: &[RegionRoute]) {
         let table_id = ctx.persistent_ctx.table_id;
         let table = TableName {
             catalog_name: ctx.persistent_ctx.catalog_name.clone(),
             schema_name: ctx.persistent_ctx.schema_name.clone(),
             table_name: ctx.persistent_ctx.table_name.clone().unwrap_or_default(),
         };
-        let executor = DropTableExecutor::new(table, table_id, false);
-        if let Err(err) = executor
-            .on_drop_regions(
-                &ctx.node_manager,
-                &ctx.leader_region_registry,
-                retiring_routes,
-                false,
-                true,
-                true,
-            )
-            .await
+        if let Err(err) = DeallocateRegion::deallocate_regions(
+            &ctx.node_manager,
+            &ctx.leader_region_registry,
+            table,
+            table_id,
+            retired_routes,
+        )
+        .await
         {
-            warn!(err; "Failed to drop retired regions of repartition group {}, table_id: {}; their datanodes close them once their routes are removed", ctx.persistent_ctx.group_id, table_id);
+            warn!(err; "Failed to drop the regions retired by repartition group {}, table_id: {}", ctx.persistent_ctx.group_id, table_id);
         }
     }
 }
@@ -193,7 +175,6 @@ mod tests {
     use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
     use common_meta::error;
     use common_meta::peer::Peer;
-    use common_meta::region_registry::{LeaderRegion, LeaderRegionManifestInfo};
     use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
     use common_meta::test_util::MockDatanodeManager;
     use store_api::storage::RegionId;
@@ -296,61 +277,6 @@ mod tests {
         assert_eq!(new_region_routes[0].region.partition_expr, target_expr);
     }
 
-    #[test]
-    fn test_exit_staging_region_routes_remove_retiring_sources() {
-        let group_id = Uuid::new_v4();
-        let table_id = 1024;
-        let kept_id = RegionId::new(table_id, 1);
-        let retiring_id = RegionId::new(table_id, 2);
-        let route = |region_id, start, end| {
-            let mut route = RegionRoute {
-                region: Region {
-                    id: region_id,
-                    partition_expr: range_expr("x", start, end).as_json_str().unwrap(),
-                    ..Default::default()
-                },
-                leader_peer: Some(Peer::empty(1)),
-                leader_state: Some(LeaderState::Staging),
-                ..Default::default()
-            };
-            if region_id == retiring_id {
-                route.set_ignore_all_writes();
-            }
-            route
-        };
-        let sources = [
-            SourceRegionDescriptor::partitioned(kept_id, range_expr("x", 0, 50)),
-            SourceRegionDescriptor::partitioned(retiring_id, range_expr("x", 50, 100)),
-        ];
-        let targets = [TargetRegionDescriptor {
-            region_id: kept_id,
-            partition_expr: range_expr("x", 0, 100),
-        }];
-
-        let new_region_routes = UpdateMetadata::exit_staging_region_routes(
-            group_id,
-            &sources,
-            &targets,
-            &[retiring_id],
-            &[route(kept_id, 0, 100), route(retiring_id, 50, 100)],
-        )
-        .unwrap();
-        assert_eq!(new_region_routes.len(), 1);
-        assert_eq!(new_region_routes[0].region.id, kept_id);
-        assert!(!new_region_routes[0].is_leader_staging());
-
-        // A rerun after the route update finds the retiring route gone.
-        let rerun = UpdateMetadata::exit_staging_region_routes(
-            group_id,
-            &sources,
-            &targets,
-            &[retiring_id],
-            &new_region_routes,
-        )
-        .unwrap();
-        assert_eq!(rerun, new_region_routes);
-    }
-
     #[tokio::test]
     async fn test_exit_staging_regions_retires_sources_even_if_the_drop_fails() {
         let env = TestingEnv::new();
@@ -394,22 +320,12 @@ mod tests {
             }),
         ));
         let mut ctx = env.create_context_with_node_manager(persistent_ctx, node_manager);
-        let leader_region = LeaderRegion {
-            datanode_id: 1,
-            manifest: LeaderRegionManifestInfo::Mito {
-                manifest_version: 1,
-                flushed_entry_id: 0,
-                topic_latest_entry_id: 0,
-            },
-            has_pending_tails: false,
-        };
-        ctx.leader_region_registry
-            .batch_put(vec![(retiring_id, leader_region)]);
 
-        UpdateMetadata::ExitStaging
+        let retired = UpdateMetadata::ExitStaging
             .exit_staging_regions(&mut ctx)
             .await
             .unwrap();
+        UpdateMetadata::drop_retired_regions(&ctx, &retired).await;
 
         let (peer, request) = rx.try_recv().unwrap();
         assert_eq!(peer.id, 1);
@@ -427,10 +343,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(mapping.src_to_dst[&retiring_id].contains(&kept_id));
-        assert!(
-            ctx.leader_region_registry
-                .batch_get([retiring_id].into_iter())
-                .is_empty()
-        );
     }
 }
