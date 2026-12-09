@@ -1195,9 +1195,8 @@ impl RowWriter {
     }
 
     fn finish(&mut self) -> HashMap<Column, String> {
-        let Some(current) = self.current.take() else {
-            return HashMap::new();
-        };
+        // A row whose tags are all NULL never fills `current`, but it is still a series.
+        let current = self.current.take().unwrap_or_else(|| self.template.clone());
         current
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
@@ -1215,15 +1214,13 @@ impl RowWriter {
             for (j, array) in record_batch.columns().iter().enumerate() {
                 let column = schema.column_name_by_index(j).into();
 
+                // Prometheus has no NULL label value: an absent tag is an absent label.
                 if array.is_null(i) {
-                    self.insert(column, "Null");
                     continue;
                 }
 
                 match array.data_type() {
-                    DataType::Null => {
-                        self.insert(column, "Null");
-                    }
+                    DataType::Null => {}
                     DataType::Boolean => {
                         let array = array.as_boolean();
                         let v = array.value(i);
