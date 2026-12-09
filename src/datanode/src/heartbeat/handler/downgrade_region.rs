@@ -47,7 +47,8 @@ impl DowngradeRegionsHandler {
 
         let region_server_moved = ctx.region_server.clone();
 
-        // Ignores flush request
+        // Ignores flush request. A follower already rejects writes, so a failed change below does
+        // not leave its write fence unconfirmed.
         if !writable {
             warn!(
                 "Region: {region_id} is not writable, flush_timeout: {:?}",
@@ -56,9 +57,14 @@ impl DowngradeRegionsHandler {
             return ctx.downgrade_to_follower_gracefully(region_id).await;
         }
 
-        // If flush_timeout is not set, directly convert region to follower.
+        // If flush_timeout is not set, directly convert region to follower. This change is then the
+        // one that fences the leader's writes.
         if flush_timeout.is_none() {
-            return ctx.downgrade_to_follower_gracefully(region_id).await;
+            let reply = ctx.downgrade_to_follower_gracefully(region_id).await;
+            return DowngradeRegionReply {
+                write_fence_unconfirmed: reply.error.is_some(),
+                ..reply
+            };
         }
 
         // Sets region to downgrading,
@@ -84,6 +90,7 @@ impl DowngradeRegionsHandler {
                     region_id,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
+                    write_fence_unconfirmed: true,
                     ..Default::default()
                 };
             }
@@ -93,6 +100,7 @@ impl DowngradeRegionsHandler {
                     region_id,
                     exists: true,
                     error: Some(InstructionError::from_error(&err)),
+                    write_fence_unconfirmed: true,
                     ..Default::default()
                 };
             }
@@ -241,7 +249,7 @@ mod tests {
     use std::time::Duration;
 
     use api::v1::Rows;
-    use common_error::ext::RetryHint;
+    use common_error::ext::{BoxedError, RetryHint};
     use common_meta::heartbeat::handler::{HandleControl, HeartbeatResponseHandler};
     use common_meta::heartbeat::mailbox::MessageMeta;
     use common_meta::instruction::{DowngradeRegion, Instruction};
@@ -253,17 +261,20 @@ mod tests {
     use log_store::ObjectStoreLogStore;
     use mito2::config::MitoConfig;
     use mito2::engine::MITO_ENGINE_NAME;
+    use mito2::engine::listener::EventListener;
     use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, rows_schema};
     use object_store::ObjectStore;
     use object_store::services::Memory;
     use store_api::region_engine::{
         RegionEngine, RegionRole, SetRegionRoleStateResponse, SetRegionRoleStateSuccess,
+        SettableRegionRoleState,
     };
     use store_api::region_request::{
         AlterKind, RegionAlterRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest,
         RegionRequest, SetRegionOption,
     };
     use store_api::storage::RegionId;
+    use tokio::sync::Notify;
     use tokio::time::Instant;
 
     use crate::error;
@@ -299,6 +310,7 @@ mod tests {
             assert!(!reply.exists);
             assert!(reply.error.is_none());
             assert!(reply.last_entry_id.is_none());
+            assert!(!reply.write_fence_unconfirmed);
         }
     }
 
@@ -317,7 +329,7 @@ mod tests {
 
                     Ok(0)
                 }));
-                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_, _| {
                     Ok(SetRegionRoleStateResponse::success(
                         SetRegionRoleStateSuccess::mito(1024),
                     ))
@@ -343,6 +355,7 @@ mod tests {
             assert!(reply.exists);
             assert!(reply.error.is_none());
             assert_eq!(reply.last_entry_id.unwrap(), 1024);
+            assert!(!reply.write_fence_unconfirmed);
         }
     }
 
@@ -354,7 +367,7 @@ mod tests {
             MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |region_engine| {
                 region_engine.mock_role = Some(Some(RegionRole::Leader));
                 region_engine.handle_request_delay = Some(Duration::from_secs(100));
-                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_, _| {
                     Ok(SetRegionRoleStateResponse::success(
                         SetRegionRoleStateSuccess::mito(1024),
                     ))
@@ -379,6 +392,7 @@ mod tests {
         assert!(reply.exists);
         assert!(reply.error.as_ref().unwrap().message.contains("timeout"));
         assert!(reply.last_entry_id.is_none());
+        assert!(!reply.write_fence_unconfirmed);
     }
 
     #[tokio::test]
@@ -389,7 +403,7 @@ mod tests {
             MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |region_engine| {
                 region_engine.mock_role = Some(Some(RegionRole::Leader));
                 region_engine.handle_request_delay = Some(Duration::from_millis(300));
-                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_, _| {
                     Ok(SetRegionRoleStateResponse::success(
                         SetRegionRoleStateSuccess::mito(1024),
                     ))
@@ -453,7 +467,7 @@ mod tests {
                     }
                     .fail()
                 }));
-                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_, _| {
                     Ok(SetRegionRoleStateResponse::success(
                         SetRegionRoleStateSuccess::mito(1024),
                     ))
@@ -516,7 +530,7 @@ mod tests {
             MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |region_engine| {
                 region_engine.mock_role = Some(Some(RegionRole::Leader));
                 region_engine.handle_set_readonly_gracefully_mock_fn =
-                    Some(Box::new(|_| Ok(SetRegionRoleStateResponse::NotFound)));
+                    Some(Box::new(|_, _| Ok(SetRegionRoleStateResponse::NotFound)));
             });
         mock_region_server.register_test_region(region_id, mock_engine);
         let kv_backend = Arc::new(MemoryKvBackend::new());
@@ -534,6 +548,7 @@ mod tests {
         assert!(!reply.exists);
         assert!(reply.error.is_none());
         assert!(reply.last_entry_id.is_none());
+        assert!(!reply.write_fence_unconfirmed);
     }
 
     #[tokio::test]
@@ -543,7 +558,7 @@ mod tests {
         let (mock_engine, _) =
             MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |region_engine| {
                 region_engine.mock_role = Some(Some(RegionRole::Leader));
-                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_, _| {
                     error::UnexpectedSnafu {
                         violated: "Failed to set region to readonly",
                     }
@@ -573,6 +588,255 @@ mod tests {
                 .contains("Failed to set region to readonly")
         );
         assert!(reply.last_entry_id.is_none());
+        assert!(reply.write_fence_unconfirmed);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RoleChange {
+        Success,
+        NotFound,
+        InvalidTransition,
+        Error,
+    }
+
+    impl RoleChange {
+        fn response(self) -> error::Result<SetRegionRoleStateResponse> {
+            match self {
+                RoleChange::Success => Ok(SetRegionRoleStateResponse::success(
+                    SetRegionRoleStateSuccess::mito(1024),
+                )),
+                RoleChange::NotFound => Ok(SetRegionRoleStateResponse::NotFound),
+                RoleChange::InvalidTransition => Ok(
+                    SetRegionRoleStateResponse::invalid_transition(BoxedError::new(
+                        error::UnexpectedSnafu {
+                            violated: "mock invalid transition",
+                        }
+                        .build(),
+                    )),
+                ),
+                RoleChange::Error => error::UnexpectedSnafu {
+                    violated: "mock role change failed",
+                }
+                .fail(),
+            }
+        }
+    }
+
+    /// A downgrade reports an unconfirmed write fence only when the role change that fences a
+    /// leader's writes fails; a later failure comes after the region stopped accepting writes.
+    #[tokio::test]
+    async fn test_downgrade_reports_unconfirmed_write_fence_only_if_fencing_change_fails() {
+        let timeout = Some(Duration::from_secs(1));
+        // Each case: the flush timeout, whether the region is writable, how the changes to
+        // DowngradingLeader and to Follower end, whether the flush fails, the injected failure the
+        // reply ends in (None for a region that is not found), and the flag the downgrade reports.
+        // Without a flush timeout, the change to Follower fences the writes.
+        let cases = [
+            (
+                timeout,
+                true,
+                RoleChange::InvalidTransition,
+                RoleChange::Success,
+                false,
+                Some("mock invalid transition"),
+                true,
+            ),
+            (
+                timeout,
+                true,
+                RoleChange::Error,
+                RoleChange::Success,
+                false,
+                Some("mock role change failed"),
+                true,
+            ),
+            (
+                timeout,
+                true,
+                RoleChange::NotFound,
+                RoleChange::Success,
+                false,
+                None,
+                false,
+            ),
+            (
+                timeout,
+                true,
+                RoleChange::Success,
+                RoleChange::Success,
+                true,
+                Some("mock flush failed"),
+                false,
+            ),
+            (
+                timeout,
+                true,
+                RoleChange::Success,
+                RoleChange::Error,
+                false,
+                Some("mock role change failed"),
+                false,
+            ),
+            (
+                timeout,
+                true,
+                RoleChange::Success,
+                RoleChange::InvalidTransition,
+                false,
+                Some("mock invalid transition"),
+                false,
+            ),
+            (
+                timeout,
+                false,
+                RoleChange::Error,
+                RoleChange::InvalidTransition,
+                false,
+                Some("mock invalid transition"),
+                false,
+            ),
+            (
+                None,
+                true,
+                RoleChange::Success,
+                RoleChange::InvalidTransition,
+                false,
+                Some("mock invalid transition"),
+                true,
+            ),
+            (
+                None,
+                false,
+                RoleChange::Success,
+                RoleChange::InvalidTransition,
+                false,
+                Some("mock invalid transition"),
+                false,
+            ),
+        ];
+        for (flush_timeout, writable, downgrading, follower, flush_fails, failure, expected) in
+            cases
+        {
+            let mock_region_server = mock_region_server();
+            let region_id = RegionId::new(1024, 1);
+            let (mock_engine, _) =
+                MockRegionEngine::with_custom_apply_fn(MITO_ENGINE_NAME, |region_engine| {
+                    region_engine.mock_role = Some(Some(if writable {
+                        RegionRole::Leader
+                    } else {
+                        RegionRole::Follower
+                    }));
+                    region_engine.handle_request_mock_fn = Some(Box::new(move |_, _| {
+                        if flush_fails {
+                            error::UnexpectedSnafu {
+                                violated: "mock flush failed",
+                            }
+                            .fail()
+                        } else {
+                            Ok(0)
+                        }
+                    }));
+                    region_engine.handle_set_readonly_gracefully_mock_fn =
+                        Some(Box::new(move |_, state| match state {
+                            SettableRegionRoleState::DowngradingLeader => downgrading.response(),
+                            _ => follower.response(),
+                        }));
+                });
+            mock_region_server.register_test_region(region_id, mock_engine);
+            let kv_backend = Arc::new(MemoryKvBackend::new());
+            let handler_context = HandlerContext::new_for_test(mock_region_server, kv_backend);
+
+            let reply = DowngradeRegionsHandler
+                .handle(
+                    &handler_context,
+                    vec![DowngradeRegion {
+                        region_id,
+                        flush_timeout,
+                    }],
+                )
+                .await;
+            let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
+            // Every case ends in the failure its mock injects, not in the handler's timeout.
+            match failure {
+                Some(failure) => {
+                    let error = reply.error.as_ref().unwrap();
+                    assert!(error.message.contains(failure), "{reply:?}");
+                }
+                None => assert!(!reply.exists && reply.error.is_none(), "{reply:?}"),
+            }
+            assert_eq!(
+                expected, reply.write_fence_unconfirmed,
+                "timeout: {flush_timeout:?}, writable: {writable}, {downgrading:?}, {follower:?}, flush fails: {flush_fails}, {reply:?}"
+            );
+        }
+    }
+
+    /// Parks an ALTER in Altering until released.
+    #[derive(Default)]
+    struct AlteringListener {
+        altering: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl EventListener for AlteringListener {
+        async fn on_notify_region_change_result_begin(&self, _: RegionId) {
+            self.altering.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    /// A Mito region that an ALTER keeps in Altering refuses the downgrade, and the reply says the
+    /// write fence is unconfirmed: the region accepts writes again once the ALTER ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_downgrade_refused_while_altering_reports_unconfirmed_write_fence() {
+        let mut region_server = mock_region_server();
+        let mut engine_env = TestEnv::with_prefix("downgrade-while-altering").await;
+        let listener = Arc::new(AlteringListener::default());
+        let engine = engine_env
+            .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+            .await;
+        region_server.register_engine(Arc::new(engine.clone()));
+        let region_id = RegionId::new(1024, 1);
+        let request = CreateRequestBuilder::new().build();
+        region_server
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let alter = RegionAlterRequest {
+            kind: AlterKind::DropColumns {
+                names: vec!["field_0".to_string()],
+            },
+        };
+        let alter = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .handle_request(region_id, RegionRequest::Alter(alter))
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), listener.altering.notified())
+            .await
+            .unwrap();
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let handler_context = HandlerContext::new_for_test(region_server, kv_backend);
+
+        let reply = DowngradeRegionsHandler
+            .handle(
+                &handler_context,
+                vec![DowngradeRegion {
+                    region_id,
+                    flush_timeout: Some(Duration::from_secs(10)),
+                }],
+            )
+            .await;
+        listener.release.notify_one();
+        let reply = &reply.unwrap().expect_downgrade_regions_reply()[0];
+        let error = reply.error.as_ref().unwrap();
+        assert_eq!(RetryHint::Retryable, error.retry_hint, "{error:?}");
+        assert!(reply.write_fence_unconfirmed);
+        alter.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -607,7 +871,7 @@ mod tests {
             },
             DowngradeRegion {
                 region_id: region_id1,
-                flush_timeout: Some(Duration::from_secs(1)),
+                flush_timeout: None,
             },
         ]);
         let mut heartbeat_env = HeartbeatResponseTestEnv::new();
@@ -625,6 +889,7 @@ mod tests {
         assert!(reply[1].exists);
         assert!(reply[1].error.is_none());
         assert_eq!(reply[1].last_entry_id, Some(0));
+        assert!(reply.iter().all(|reply| !reply.write_fence_unconfirmed));
 
         assert_eq!(engine.role(region_id).unwrap(), RegionRole::Follower);
         assert_eq!(engine.role(region_id1).unwrap(), RegionRole::Follower);
@@ -648,7 +913,7 @@ mod tests {
                     };
                     error::UnexpectedSnafu { violated }.fail()
                 }));
-                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_| {
+                region_engine.handle_set_readonly_gracefully_mock_fn = Some(Box::new(|_, _| {
                     Ok(SetRegionRoleStateResponse::success(
                         SetRegionRoleStateSuccess::mito(1024),
                     ))

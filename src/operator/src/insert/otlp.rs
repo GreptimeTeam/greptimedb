@@ -25,7 +25,7 @@ use api::v1::{
     ColumnDataType, ColumnDef, ColumnSchema, Row, RowInsertRequest, Rows, SemanticType, Value,
 };
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::prelude::{greptime_timestamp, greptime_value};
+use common_query::prelude::{greptime_native_histogram, greptime_timestamp, greptime_value};
 use common_time::timestamp::TimeUnit;
 use datatypes::schema::ColumnSchema as DataColumn;
 use session::context::QueryContextRef;
@@ -393,6 +393,14 @@ fn default_physical_columns(unit: TimeUnit) -> Vec<(DataColumn, SemanticType)> {
             DataColumn::new(greptime_value(), ConcreteDataType::float64_datatype(), true),
             SemanticType::Field,
         ),
+        (
+            DataColumn::new(
+                greptime_native_histogram(),
+                native_histogram_value_type().clone(),
+                true,
+            ),
+            SemanticType::Field,
+        ),
     ]
 }
 
@@ -721,19 +729,19 @@ mod tests {
         };
         let mut omitted = row();
         validate_and_fill_rows(&mut omitted, &columns).unwrap();
-        assert_eq!(omitted.schema[2].column_name, "host");
+        assert_eq!(omitted.schema[3].column_name, "host");
         assert_eq!(
-            omitted.rows[0].values[2].value_data,
+            omitted.rows[0].values[3].value_data,
             Some(ValueData::StringValue("unknown".into()))
         );
-        omitted.rows[0].values[2] = Value::default();
+        omitted.rows[0].values[3] = Value::default();
         assert!(validate_and_fill_rows(&mut omitted, &columns).is_err());
-        columns[2].0 = DataColumn::new("host", ConcreteDataType::string_datatype(), false);
+        columns[3].0 = DataColumn::new("host", ConcreteDataType::string_datatype(), false);
         assert!(validate_and_fill_rows(&mut row(), &columns).is_err());
-        columns[2].0.set_nullable();
+        columns[3].0.set_nullable();
         let mut nullable = row();
         validate_and_fill_rows(&mut nullable, &columns).unwrap();
-        assert_eq!(nullable.rows[0].values[2].value_data, None);
+        assert_eq!(nullable.rows[0].values[3].value_data, None);
     }
 
     #[test]

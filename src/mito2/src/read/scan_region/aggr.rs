@@ -92,9 +92,8 @@ pub(crate) async fn prepare(
         verify_residual_bounds(input, &classification.remaining).await?;
     }
     let check_keys = classification.key_filter || check_overlap;
-    let check_rows = !input.append_mode;
     let proven: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
-        .map(|index| file_evidence(input, input.files[index].clone(), check_keys, check_rows))
+        .map(|index| file_evidence(input, input.files[index].clone(), check_keys))
         .buffered(input.max_concurrent_scan_files.max(1))
         .try_collect()
         .await
@@ -169,9 +168,9 @@ fn file_evidence(
     input: &ScanInput,
     file: FileHandle,
     check_keys: bool,
-    check_rows: bool,
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
+    let append_mode = input.append_mode;
     let reader = input
         .access_layer
         .read_sst(file.clone())
@@ -186,18 +185,24 @@ fn file_evidence(
         if !bounds_match(&file, &sst, time_id, check_keys) {
             return Err(());
         }
-        Ok(!check_rows || footer_proves_visible_rows(&sst.parquet_metadata(), file.num_rows()))
+        Ok(footer_proves_visible_rows(
+            &sst.parquet_metadata(),
+            file.num_rows(),
+            append_mode,
+        ))
     }
     .boxed()
 }
 
-/// The footer and manifest must agree. Without the writer's uniqueness claim,
-/// only a single physical row is independently known to be unique.
-fn footer_proves_visible_rows(metadata: &ParquetMetaData, manifest_rows: usize) -> bool {
-    let footer = metadata.file_metadata();
-    let unique = manifest_rows == 1 || has_deduped_sst_marker(metadata);
-    unique
-        && usize::try_from(footer.num_rows()) == Ok(manifest_rows)
+/// Checks the physical row count for every candidate whose footer was read.
+/// Non-append files also need evidence of uniqueness and the absence of deletes.
+fn footer_proves_visible_rows(
+    metadata: &ParquetMetaData,
+    manifest_rows: usize,
+    append_mode: bool,
+) -> bool {
+    (append_mode || manifest_rows == 1 || has_deduped_sst_marker(metadata))
+        && usize::try_from(metadata.file_metadata().num_rows()) == Ok(manifest_rows)
         && metadata
             .row_groups()
             .iter()
@@ -205,7 +210,7 @@ fn footer_proves_visible_rows(metadata: &ParquetMetaData, manifest_rows: usize) 
                 total.checked_add(usize::try_from(group.num_rows()).ok()?)
             })
             == Some(manifest_rows)
-        && has_only_puts(metadata.row_groups())
+        && (append_mode || has_only_puts(metadata.row_groups()))
 }
 
 /// Files of one scan classified against its pinned read view.
@@ -978,12 +983,23 @@ mod tests {
         ] {
             let rows = ops.len();
             let footer = metadata(name, ops, statistics, certified);
-            assert_eq!(
-                footer_proves_visible_rows(&footer, rows),
-                expected,
-                "{footer:?}"
-            );
-            assert!(!footer_proves_visible_rows(&footer, rows + 1));
+            for (append_mode, visible) in [(false, expected), (true, true)] {
+                assert_eq!(
+                    footer_proves_visible_rows(&footer, rows, append_mode),
+                    visible,
+                    "append_mode={append_mode}, {footer:?}"
+                );
+                assert!(!footer_proves_visible_rows(&footer, rows + 1, append_mode));
+            }
+        }
+
+        let footer = metadata(OP_TYPE_COLUMN_NAME, vec![Some(put); 4], stats, true);
+        let missing_group = ParquetMetaData::new(
+            footer.file_metadata().clone(),
+            vec![footer.row_group(0).clone()],
+        );
+        for append_mode in [false, true] {
+            assert!(!footer_proves_visible_rows(&missing_group, 4, append_mode));
         }
     }
 
