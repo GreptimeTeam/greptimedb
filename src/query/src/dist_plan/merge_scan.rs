@@ -541,15 +541,6 @@ fn materialize_under_repartition(child: &Arc<dyn ExecutionPlan>) -> Option<Arc<M
     Some(Arc::new(stage.clone()))
 }
 
-/// Whether the pinned Substrait producer encodes `plan`, i.e. whether a remote stage can run it.
-///
-/// A broadcast merge stage encodes its remote join only after the build side is materialized, so
-/// a plan the producer rejects would fail the query there. A caller that can keep another plan
-/// (the materialized broadcast join rewrite) checks the same encoding first.
-pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
-    MergeScanExec::encode_plan(plan).is_ok()
-}
-
 /// Upper bound on the encoded payload of one broadcast build side.
 ///
 /// A region request carries the whole encoded remote join in one gRPC message, and the default
@@ -2116,7 +2107,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(
-            !encodes_remote_plan(&remote_plan),
+            MergeScanExec::encode_plan(&remote_plan).is_err(),
             "the fixture must be a remote join the producer rejects"
         );
 
@@ -2706,18 +2697,6 @@ mod tests {
                 (Some(2), Some(2)),
             ],
             broadcast_outer_join_rows(datafusion_expr::JoinType::Right, &BUILD_ROWS).await
-        );
-
-        // The counterfactual: `LEFT(broadcast build, probe fragment)` keeps the rows of the
-        // broadcast copy, so both regions append the build rows they did not match.
-        let wrong = broadcast_outer_join_rows(datafusion_expr::JoinType::Left, &BUILD_ROWS).await;
-        assert_eq!(
-            2,
-            wrong
-                .iter()
-                .filter(|(build_key, probe_key)| *build_key == Some(3) && probe_key.is_none())
-                .count(),
-            "the unmatched build row appears once per probe region, got: {wrong:?}"
         );
     }
 

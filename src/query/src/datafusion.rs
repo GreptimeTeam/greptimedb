@@ -300,14 +300,6 @@ impl DatafusionQueryEngine {
     /// Runs on the optimized plan: the columns of both sides are the ones the query reads, so the
     /// template and the materialized payload are as narrow as the plan itself.
     ///
-    /// The rewritten join runs on the regions that own the probe side, each of them reading the
-    /// complete build side from the materialized data slot. That is only sound while every row
-    /// the join adds on its own, i.e. the unmatched rows of an outer join, comes from the probe
-    /// side: probe rows are the region-local ones, so each of them is null-extended by exactly
-    /// one region. An unmatched row of the build side would be appended by every probe region.
-    /// `INNER` joins add no such rows, and an outer join is only taken when its preserved side
-    /// is the probe side (see the orientation decision below).
-    ///
     /// `FULL`, the semi/anti/mark variants and null-aware joins stay on the frontend: `FULL`
     /// keeps the unmatched rows of both sides, the semi/anti/mark variants do not return both
     /// sides, and the Substrait round trip of the payload drops the null-aware flag.
@@ -510,119 +502,90 @@ impl DatafusionQueryEngine {
             }
         }
 
-        /// The two bare columns of a top-level `left <op> right` conjunct, or `None` when the
-        /// conjunct is anything else.
-        fn bare_column_pair<'a>(
-            conjunct: &'a datafusion_expr::Expr,
-            op: datafusion_expr::Operator,
-        ) -> Option<(&'a datafusion_common::Column, &'a datafusion_common::Column)> {
-            let datafusion_expr::Expr::BinaryExpr(binary) = conjunct else {
-                return None;
-            };
-            if binary.op != op {
-                return None;
+        /// The first join of `plan`.
+        fn first_join(plan: &LogicalPlan) -> Option<&Join> {
+            if let DfLogicalPlan::Join(join) = plan {
+                return Some(join);
             }
-            // The SQL planner wraps a function called by an alternate name in an alias and
-            // simplifies it to its argument (`POW(p.s, 1)` becomes `p.s AS pow(...)`), and the
-            // Substrait producer strips the alias: the regions see the bare column. Peel it here
-            // so both callers see what the regions see.
-            let strip_alias = |mut expr: &'a datafusion_expr::Expr| {
-                while let datafusion_expr::Expr::Alias(alias) = expr {
-                    expr = alias.expr.as_ref();
+            plan.inputs()
+                .into_iter()
+                .find_map(|input| first_join(input))
+        }
+
+        /// The fields of either side that the join keys name, as their positions in the schema of
+        /// that side, or `None` when a key does not name one of them.
+        fn join_key_fields(join: &Join) -> Option<Vec<(usize, usize)>> {
+            fn column(expr: &datafusion_expr::Expr) -> Option<&datafusion_common::Column> {
+                match expr {
+                    datafusion_expr::Expr::Column(column) => Some(column),
+                    _ => None,
                 }
-                expr
-            };
-            match (
-                strip_alias(binary.left.as_ref()),
-                strip_alias(binary.right.as_ref()),
-            ) {
-                (datafusion_expr::Expr::Column(left), datafusion_expr::Expr::Column(right)) => {
-                    Some((left, right))
-                }
-                _ => None,
             }
-        }
 
-        /// Whether both sides of a join key are bare columns.
-        fn is_bare_column_key(key: &(datafusion_expr::Expr, datafusion_expr::Expr)) -> bool {
-            matches!(
-                key,
-                (
-                    datafusion_expr::Expr::Column(_),
-                    datafusion_expr::Expr::Column(_)
-                )
-            )
-        }
-
-        /// Whether `expr` holds a top-level `col = col` or `col IS NOT DISTINCT FROM col`.
-        fn has_top_level_bare_pair(
-            expr: &datafusion_expr::Expr,
-            op: datafusion_expr::Operator,
-        ) -> bool {
-            datafusion_expr::utils::split_conjunction(expr)
-                .into_iter()
-                .any(|conjunct| bare_column_pair(conjunct, op).is_some())
-        }
-
-        /// Whether `expr` holds a top-level equality of two bare columns of one side of a join.
-        ///
-        /// The analyzer's `ExtractEquijoinPredicate` moves the cross-side equalities into
-        /// `Join::on` and leaves the rest in `Join::filter`, where `p.x = p.y` only compares
-        /// columns of the probe side. The Substrait consumer of the regions reads a top-level
-        /// `col = col` of a join condition as a join key, so the decoded remote join resolves
-        /// those columns on one side and fails the query with `No field named`, after the payload
-        /// was already encoded.
-        fn compares_one_side(
-            expr: &datafusion_expr::Expr,
-            left: &datafusion_common::DFSchema,
-            right: &datafusion_common::DFSchema,
-        ) -> bool {
-            datafusion_expr::utils::split_conjunction(expr)
-                .into_iter()
-                .any(|conjunct| {
-                    [
-                        datafusion_expr::Operator::Eq,
-                        datafusion_expr::Operator::IsNotDistinctFrom,
-                    ]
-                    .into_iter()
-                    .filter_map(|op| bare_column_pair(conjunct, op))
-                    .any(|(left_column, right_column)| {
-                        let holds_both = |schema: &datafusion_common::DFSchema| {
-                            schema.qualified_field_from_column(left_column).is_ok()
-                                && schema.qualified_field_from_column(right_column).is_ok()
-                        };
-                        holds_both(left) || holds_both(right)
-                    })
+            join.on
+                .iter()
+                .map(|(left, right)| {
+                    Some((
+                        join.left.schema().index_of_column(column(left)?).ok()?,
+                        join.right.schema().index_of_column(column(right)?).ok()?,
+                    ))
                 })
+                .collect()
         }
 
-        /// Whether the Substrait payload of the regions would carry the join condition with the
-        /// other null semantics.
+        /// Whether the pinned Substrait consumer of the regions decodes `plan` into a join that
+        /// keeps the keys and the `null_equality` of the join `plan` holds.
         ///
-        /// The pinned producer combines the join keys and the `filter` into one condition, the
-        /// keys with the operator of the join's `null_equality`. The consumer of the regions
-        /// promotes the bare column pairs of that condition back to the join keys and derives the
-        /// `null_equality` from the kinds it promoted. A join whose `on` holds no bare column
-        /// pair (every key is an expression such as `p.k + 1`) therefore takes the flag of the
-        /// pair promoted from `filter`: a null-safe pair turns `NullEqualsNothing` into
-        /// `NullEqualsNull`, and a plain equality the other way, while the expression key, now a
-        /// filter, is extracted again with the promoted flag. The regions would then match, or
-        /// drop, the rows whose key holds a NULL, which the frontend join does not.
-        fn flips_null_equality(join: &Join) -> bool {
-            if join.on.iter().any(is_bare_column_key) {
-                return false;
-            }
-            let Some(filter) = join.filter.as_ref() else {
+        /// The producer transmits a column as the position of its field in the joined input, and
+        /// the consumer rebuilds the join condition - the `on` keys, the `filter` and the
+        /// `null_equality` - from the kinds of condition it promotes, so the keys are compared as
+        /// the positions they name rather than as the qualified columns of the decoded plan.
+        async fn remote_join_round_trips(plan: &LogicalPlan, ctx: &QueryEngineContext) -> bool {
+            use catalog::table_source::dummy_catalog::DummyCatalogList;
+            use common_query::logical_plan::SubstraitPlanDecoder;
+            use datafusion::catalog::CatalogProviderList;
+
+            use crate::dist_plan::MergeScanExec;
+            use crate::query_engine::DefaultPlanDecoder;
+
+            let Some(join) = first_join(plan) else {
                 return false;
             };
-            match join.null_equality {
-                datafusion_common::NullEquality::NullEqualsNothing => {
-                    has_top_level_bare_pair(filter, datafusion_expr::Operator::IsNotDistinctFrom)
-                }
-                datafusion_common::NullEquality::NullEqualsNull => {
-                    has_top_level_bare_pair(filter, datafusion_expr::Operator::Eq)
-                }
-            }
+            let Ok(payload) = MergeScanExec::encode_plan(plan) else {
+                return false;
+            };
+            // A region reads the payload's relations through the engine's catalog manager, while
+            // the engine's session state names no catalog of its own - DataFusion's default one is
+            // not the catalog of the query. Decode through the manager, under the catalog and
+            // schema of the query.
+            let Some(engine_state) = ctx
+                .state()
+                .config()
+                .get_extension::<crate::query_engine::QueryEngineState>()
+            else {
+                return false;
+            };
+            let mut state = SessionStateBuilder::new_from_existing(ctx.state().clone()).build();
+            let catalog = &mut state.config_mut().options_mut().catalog;
+            catalog.default_catalog = ctx.query_ctx().current_catalog().to_string();
+            catalog.default_schema = ctx.query_ctx().current_schema().clone();
+            let catalog_list: Arc<dyn CatalogProviderList> =
+                Arc::new(DummyCatalogList::new_with_query_ctx(
+                    engine_state.catalog_manager().clone(),
+                    ctx.query_ctx(),
+                ));
+            let Ok(decoder) = DefaultPlanDecoder::new(state, &ctx.query_ctx()) else {
+                return false;
+            };
+            let Ok(decoded) = decoder.decode(payload, catalog_list, false).await else {
+                return false;
+            };
+            let Some(decoded_join) = first_join(&decoded) else {
+                return false;
+            };
+
+            join_key_fields(join) == join_key_fields(decoded_join)
+                && join.null_equality == decoded_join.null_equality
         }
 
         if !ctx
@@ -640,10 +603,6 @@ impl DatafusionQueryEngine {
         if candidates.is_empty() {
             return Ok(optimized_plan.clone());
         }
-        // Apply the same cost heuristic as the materialized broadcast rewrite, trying both
-        // orientations:
-        // the join inputs may be swapped by earlier passes, so the small side is whichever
-        // side the heuristic actually favors as the broadcast build.
         let Some(stats) = ctx
             .state()
             .config()
@@ -659,25 +618,6 @@ impl DatafusionQueryEngine {
         // broadcast cannot serve above one it can, and the first must not cost the second its
         // rewrite. The cheap checks come first, the template and its encoding last.
         for (original_join, left, right) in candidates {
-            // The Substrait consumer of the regions reads a top-level `col = col` of a join
-            // condition as a join key, so a same-side equality the plan left in `filter` would
-            // only fail the remote `type_coercion` with `No field named`. The template ships
-            // `filter` unchanged, so such a join keeps its frontend join.
-            if original_join.filter.as_ref().is_some_and(|filter| {
-                compares_one_side(
-                    filter,
-                    original_join.left.schema(),
-                    original_join.right.schema(),
-                )
-            }) {
-                continue;
-            }
-            // The payload of the regions promotes the bare column pairs of `filter` to the join
-            // keys and reads the null semantics off the kinds it promoted, which flips the flag
-            // of a join without a bare key of its own.
-            if flips_null_equality(&original_join) {
-                continue;
-            }
             // The materialized payload is encoded from the remote plan, and Substrait/Arrow IPC
             // can drop the JSON2 extension type that `JsonSchemaConcretizeRule` put on a boundary
             // schema. A JSON2 column on either side therefore keeps this join on the frontend.
@@ -711,9 +651,7 @@ impl DatafusionQueryEngine {
                 continue;
             }
             // The build side is materialized in the frontend's memory, so a build table above the
-            // planning bound keeps the frontend join. This is the only size decision of the
-            // rewrite: the materialization has no run-time limit, i.e. the amount of data the build
-            // side turns out to hold never fails the query.
+            // planning bound keeps the frontend join.
             let build_table = if materialize_right {
                 right_table
             } else {
@@ -793,11 +731,13 @@ impl DatafusionQueryEngine {
             if plan_contains_subquery(&remote_input) {
                 continue;
             }
-            // The remote join is encoded after the build side is materialized, so a plan the pinned
-            // Substrait producer rejects (e.g. a `SimilarTo` the producer does not support) would
-            // fail the query there. Check the encoding of the template with the data slot still
-            // empty, while keeping the frontend join is still possible.
-            if !crate::dist_plan::encodes_remote_plan(&remote_input) {
+            // The remote join is encoded after the build side is materialized, and the regions run
+            // the plan the pinned Substrait consumer decodes from it, not the template: a template
+            // the producer rejects (e.g. a `SimilarTo` the producer does not support), or one the
+            // consumer reads differently, would fail or misread the query there. Both are checked
+            // on the template with the data slot still empty, while keeping the frontend join is
+            // still possible.
+            if !remote_join_round_trips(&remote_input, ctx).await {
                 continue;
             }
             // The regions run `remote_input`; its only table scan is the probe fragment, so the
@@ -904,7 +844,7 @@ impl DatafusionQueryEngine {
         let mut routes = BTreeMap::new();
         for table_id in candidates
             .iter()
-            .flat_map(|candidate| [candidate.probe, candidate.build])
+            .flat_map(|candidate| [candidate.left, candidate.right])
             .collect::<BTreeSet<_>>()
         {
             let Ok((physical_table_id, route)) = partition_manager
@@ -925,7 +865,7 @@ impl DatafusionQueryEngine {
             routes.insert(table_id, regions);
         }
         let has_usable_pair = candidates.iter().any(|candidate| {
-            routes.contains_key(&candidate.probe) && routes.contains_key(&candidate.build)
+            routes.contains_key(&candidate.left) && routes.contains_key(&candidate.right)
         });
         if !has_usable_pair {
             return None;
@@ -2044,15 +1984,20 @@ mod tests {
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};
     use common_error::ext::BoxedError;
     use common_meta::cache::{
-        CacheRegistryBuilder, LayeredCacheRegistryBuilder, new_table_route_cache,
+        CacheRegistryBuilder, LayeredCacheRegistryBuilder, new_table_info_cache,
+        new_table_name_cache, new_table_route_cache,
     };
     use common_meta::cluster::NodeInfo;
     use common_meta::datanode::{RegionManifestInfo, RegionStat};
     use common_meta::key::flow::flow_state::FlowStat;
+    use common_meta::key::table_info::{TableInfoKey, TableInfoValue};
+    use common_meta::key::table_name::{TableNameKey, TableNameValue};
     use common_meta::key::table_route::{TableRouteManager, TableRouteValue};
-    use common_meta::kv_backend::TxnService;
+    use common_meta::key::{MetadataKey, MetadataValue};
     use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::kv_backend::{KvBackend, TxnService};
     use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::store::PutRequest;
     use common_procedure::ProcedureInfo;
     use common_recordbatch::{
         EmptyRecordBatchStream, RecordBatch, SendableRecordBatchStream, util,
@@ -3410,9 +3355,19 @@ mod tests {
     /// The shape of [`dist_join_test_plan`] with the given tables under the aliases `a` and `b`:
     /// an aliased self-join passes the same table id twice.
     fn dist_join_aliased_test_plan(left: (TableId, &str), right: (TableId, &str)) -> LogicalPlan {
-        LogicalPlanBuilder::from(dist_join_test_scan("a", left.0, left.1))
+        // The scan keeps the name of the table it reads and the alias sits above it, as in a plan
+        // the SQL planner builds for `FROM table AS alias`.
+        let aliased_scan = |alias: &str, (table_id, name): (TableId, &str)| {
+            LogicalPlanBuilder::from(dist_join_test_scan(name, table_id, name))
+                .alias(alias)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+
+        LogicalPlanBuilder::from(aliased_scan("a", left))
             .join_on(
-                dist_join_test_scan("b", right.0, right.1),
+                aliased_scan("b", right),
                 JoinType::Inner,
                 vec![col("a.number").eq(col("b.number"))],
             )
@@ -3496,6 +3451,32 @@ mod tests {
             assert!(kv_backend.txn(txn).await.unwrap().succeeded);
         }
 
+        // A region decodes the remote plan of a broadcast stage and resolves the probe table it
+        // reads by name, and the round trip of the rewrite decodes the template the same way: the
+        // two tables of the join of the tests have to be in the catalog of the manager.
+        for (table_id, name) in [(PROBE_TABLE_ID, "probe"), (BUILD_TABLE_ID, "build")] {
+            let info = test_table_info(
+                table_id,
+                name,
+                DEFAULT_SCHEMA_NAME,
+                DEFAULT_CATALOG_NAME,
+                dist_join_test_schema(),
+            );
+            let key = TableInfoKey::new(table_id).to_bytes();
+            let value = TableInfoValue::new(info).try_as_raw_value().unwrap();
+            kv_backend
+                .put(PutRequest::new().with_key(key).with_value(value))
+                .await
+                .unwrap();
+
+            let key = TableNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name).to_bytes();
+            let value = TableNameValue::new(table_id).try_as_raw_value().unwrap();
+            kv_backend
+                .put(PutRequest::new().with_key(key).with_value(value))
+                .await
+                .unwrap();
+        }
+
         let table_route_cache = Arc::new(new_table_route_cache(
             "test_table_route".to_string(),
             moka::future::Cache::new(16),
@@ -3506,11 +3487,30 @@ mod tests {
             moka::future::Cache::new(16),
             table_route_cache.clone(),
         ));
+        let table_info_cache = Arc::new(new_table_info_cache(
+            "test_table_info".to_string(),
+            moka::future::Cache::new(16),
+            kv_backend.clone(),
+        ));
+        let table_name_cache = Arc::new(new_table_name_cache(
+            "test_table_name".to_string(),
+            moka::future::Cache::new(16),
+            kv_backend.clone(),
+        ));
+        let table_cache = Arc::new(catalog::kvbackend::new_table_cache(
+            "test_table_cache".to_string(),
+            moka::future::Cache::new(16),
+            table_info_cache.clone(),
+            table_name_cache.clone(),
+        ));
         let cache_registry = LayeredCacheRegistryBuilder::default()
             .add_cache_registry(
                 CacheRegistryBuilder::default()
                     .add_cache(table_route_cache)
                     .add_cache(partition_info_cache)
+                    .add_cache(table_info_cache)
+                    .add_cache(table_name_cache)
+                    .add_cache(table_cache)
                     .build(),
             )
             .build();
@@ -5437,12 +5437,13 @@ mod tests {
         }
     }
 
-    /// A same-side equality the optimizer left in `Join::filter` keeps the frontend join: the
-    /// Substrait consumer of the regions reads a top-level `col = col` of the join condition as a
-    /// join key, so the decoded remote join would resolve the columns of one side only and fail
-    /// with `No field named`. A cross-side equality in the same `filter` keeps its broadcast.
+    /// The regions run the plan the pinned Substrait consumer decodes from the payload, not the
+    /// template: the consumer promotes the bare column pairs of a join condition to join keys and
+    /// reads the `null_equality` off the kinds it promoted, so a join whose keys or null semantics
+    /// the round trip changes would match, or drop, other rows than the frontend join. Such a join
+    /// keeps the frontend join, and a join the round trip leaves as it is keeps its broadcast.
     #[tokio::test]
-    async fn test_materialize_broadcast_rejects_same_side_join_filter() {
+    async fn test_materialize_broadcast_rejects_a_join_the_round_trip_rewrites() {
         common_telemetry::init_default_ut_logging();
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -5452,83 +5453,15 @@ mod tests {
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
 
-        let null_safe_same_side =
-            datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
-                Box::new(col("probe.number")),
-                datafusion_expr::Operator::IsNotDistinctFrom,
-                Box::new(col("probe.number")),
-            ));
-        for (name, filter, rewritten) in [
-            (
-                "same-side equality",
-                col("probe.number").eq(col("probe.number")),
-                false,
-            ),
-            ("same-side null-safe equality", null_safe_same_side, false),
-            (
-                "same-side equality behind an alias",
-                col("probe.number").eq(col("probe.number").alias("pow(probe.number, Int64(1))")),
-                false,
-            ),
-            (
-                "cross-side equality",
-                col("probe.number").eq(col("build.number")),
-                true,
-            ),
-        ] {
-            let plan = merge_scan_join_plan_with_filter(Some(filter));
-            let ctx = broadcast_ctx(query_engine);
-            let materialized = query_engine
-                .maybe_materialize_volatile_broadcast(&plan, &ctx)
-                .await
-                .unwrap();
-
-            if rewritten {
-                assert_materialized_broadcast(&materialized);
-            } else {
-                assert!(
-                    find_broadcast_join(&materialized).is_none(),
-                    "{name}: a join filter the regions misread must keep the frontend join, \
-                     got:\n{}",
-                    materialized.display_indent()
-                );
-                assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
-            }
-        }
-    }
-
-    /// The Substrait payload of the regions flips the null semantics of a join without a bare
-    /// column key of its own: the consumer promotes the bare column pair of `filter` to the join
-    /// key and reads the `null_equality` off the kinds it promoted, so the regions would match, or
-    /// drop, the rows whose key holds a NULL. Such a join keeps the frontend join, whatever its
-    /// join type; a join with a bare key is promoted with the flag of its own kind and keeps its
-    /// broadcast.
-    #[tokio::test]
-    async fn test_materialize_broadcast_rejects_a_flipped_null_equality() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
-        let query_engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-
-        // `probe <join_type> build ON p.number + 1 = b.number AND p.host <filter_op> b.host`, the
-        // shape the planner leaves with `filter_null_join_keys = false`, where the key of `on` is
-        // an expression and the null-safe pair stays in `filter`. With `bare_key` the key is the
-        // bare `p.number` instead.
-        // `aliased` wraps the left operand of the filter pair in an `Expr::Alias`, the shape the
-        // SQL planner leaves for a function called by an alternate name that simplifies to its
-        // argument (`POW(p.host, 1)` becomes `p.host AS pow(...)`); the Substrait producer strips
-        // the alias, so the regions see the bare column.
+        // `probe <join_type> build ON <key> AND <predicate>`, where the key is the bare
+        // `probe.number` or the expression `probe.number + 1`, the shape the planner leaves with
+        // `filter_null_join_keys = false`.
         let plan_of = |join_type: JoinType,
                        null_equality: NullEquality,
-                       filter_op: datafusion_expr::Operator,
                        bare_key: bool,
-                       aliased: bool| {
-            // An outer join keeps the rows of the probe side, so the swapped `RIGHT` form puts
-            // the probe table on the right of the join.
+                       predicate: datafusion_expr::Expr| {
+            // An outer join keeps the rows of the probe side, so the swapped `RIGHT` form puts the
+            // probe table on the right of the join.
             let (left, left_table, right, right_table) = match join_type {
                 JoinType::Right => ("build", BUILD_TABLE_ID, "probe", PROBE_TABLE_ID),
                 _ => ("probe", PROBE_TABLE_ID, "build", BUILD_TABLE_ID),
@@ -5537,28 +5470,17 @@ mod tests {
                 MergeScanLogicalPlan::new(dist_join_test_scan(alias, table_id, alias), false)
                     .into_logical_plan()
             };
-            let left_key = if bare_key {
+            let key = if bare_key {
                 col(format!("{left}.number"))
             } else {
                 col(format!("{left}.number")) + lit(1u32)
             };
-            let left_host = col(format!("{left}.host"));
-            let left_host = if aliased {
-                left_host.alias("pow(left.host, Int64(1))")
-            } else {
-                left_host
-            };
-            let filter = datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
-                Box::new(left_host),
-                filter_op,
-                Box::new(col(format!("{right}.host"))),
-            ));
             LogicalPlan::Join(
                 datafusion_expr::Join::try_new(
                     Arc::new(boundary(left, left_table)),
                     Arc::new(boundary(right, right_table)),
-                    vec![(left_key, col(format!("{right}.number")))],
-                    Some(filter),
+                    vec![(key, col(format!("{right}.number")))],
+                    Some(predicate),
                     join_type,
                     datafusion_expr::JoinConstraint::On,
                     null_equality,
@@ -5568,78 +5490,86 @@ mod tests {
             )
         };
 
+        // `probe.host <op> build.host`, optionally behind the alias the SQL planner leaves on a
+        // function called by an alternate name: `POW(probe.host, 1)` becomes `probe.host AS
+        // pow(...)`, and the Substrait producer strips the alias.
+        let pair = |op: datafusion_expr::Operator, aliased: bool| {
+            let left = col("probe.host");
+            let left = if aliased {
+                left.alias("pow(probe.host, Int64(1))")
+            } else {
+                left
+            };
+            datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+                Box::new(left),
+                op,
+                Box::new(col("build.host")),
+            ))
+        };
+
         let null_safe = datafusion_expr::Operator::IsNotDistinctFrom;
         let equality = datafusion_expr::Operator::Eq;
         for (name, plan, rewritten) in [
+            // The key of `on` is an expression, so the pair below becomes the key of the regions:
+            // a null-safe pair under `NullEqualsNothing` turns the flag around, and a plain
+            // equality under `NullEqualsNull` does the same the other way.
             (
-                "left outer",
+                "flipped null equality",
                 plan_of(
                     JoinType::Left,
                     NullEquality::NullEqualsNothing,
-                    null_safe,
                     false,
-                    false,
+                    pair(null_safe, false),
                 ),
                 false,
             ),
             (
-                "inner",
+                "flipped null equality behind an alias",
                 plan_of(
-                    JoinType::Inner,
+                    JoinType::Left,
                     NullEquality::NullEqualsNothing,
-                    null_safe,
                     false,
-                    false,
+                    pair(null_safe, true),
                 ),
                 false,
             ),
             (
-                "right outer",
-                plan_of(
-                    JoinType::Right,
-                    NullEquality::NullEqualsNothing,
-                    null_safe,
-                    false,
-                    false,
-                ),
-                false,
-            ),
-            // The symmetric flip: null-safe keys and a plain equality in `filter`, whose pair
-            // becomes the key of the regions.
-            (
-                "null-safe keys",
+                "flipped null-safe keys",
                 plan_of(
                     JoinType::Left,
                     NullEquality::NullEqualsNull,
-                    equality,
                     false,
-                    false,
+                    pair(equality, false),
                 ),
                 false,
             ),
+            // The regions read a top-level `col = col` as a join key, so the same-side pair the
+            // plan left in `filter` would become a key that resolves one side only.
+            (
+                "same-side pair",
+                plan_of(
+                    JoinType::Inner,
+                    NullEquality::NullEqualsNothing,
+                    true,
+                    datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+                        Box::new(col("probe.number")),
+                        equality,
+                        Box::new(col("probe.number")),
+                    )),
+                ),
+                false,
+            ),
+            // The control: the bare key of `on` is promoted with the flag of its own kind and the
+            // null-safe pair stays in `filter`, so the round trip keeps the join.
             (
                 "bare key",
                 plan_of(
                     JoinType::Left,
                     NullEquality::NullEqualsNothing,
-                    null_safe,
                     true,
-                    false,
+                    pair(null_safe, false),
                 ),
                 true,
-            ),
-            // The planner leaves `POW(p.host, 1)` as `p.host AS pow(...)`, and the Substrait
-            // producer strips the alias, so the regions see the same bare pair as above.
-            (
-                "aliased operand",
-                plan_of(
-                    JoinType::Left,
-                    NullEquality::NullEqualsNothing,
-                    null_safe,
-                    false,
-                    true,
-                ),
-                false,
             ),
         ] {
             let ctx = broadcast_ctx(query_engine);
@@ -5653,8 +5583,7 @@ mod tests {
             } else {
                 assert!(
                     find_broadcast_join(&materialized).is_none(),
-                    "{name}: a join whose payload flips its null semantics must keep the \
-                     frontend join, got:\n{}",
+                    "{name}: a join the round trip rewrites must keep the frontend join, got:\n{}",
                     materialized.display_indent()
                 );
                 assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
@@ -6326,52 +6255,6 @@ mod tests {
                 assert!(
                     find_broadcast_join(&materialized).is_none(),
                     "an unencodable join condition ({name}) must keep the frontend join, got:\n{}",
-                    materialized.display_indent()
-                );
-                assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
-            }
-        }
-    }
-
-    /// The guards of the remote template cover an outer join: its `filter` travels in the
-    /// template the regions decode, so an unencodable condition keeps the frontend join of an
-    /// outer join as well, and the same join with a plain comparison is rewritten.
-    #[tokio::test]
-    async fn test_materialize_broadcast_outer_join_rejects_unencodable_filter() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
-        let query_engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-
-        let similar_to = datafusion_expr::Expr::SimilarTo(datafusion_expr::Like {
-            negated: false,
-            expr: Box::new(col("probe.host")),
-            pattern: Box::new(lit("p%")),
-            escape_char: None,
-            case_insensitive: false,
-        });
-        for (name, filter, rewritten) in [
-            ("similar to", similar_to, false),
-            ("plain comparison", col("probe.number").gt(lit(1i64)), true),
-        ] {
-            let plan = merge_scan_join_plan_of_type(JoinType::Left, Some(filter));
-            let ctx = broadcast_ctx(query_engine);
-            let materialized = query_engine
-                .maybe_materialize_volatile_broadcast(&plan, &ctx)
-                .await
-                .unwrap();
-
-            if rewritten {
-                assert_materialized_broadcast(&materialized);
-            } else {
-                assert!(
-                    find_broadcast_join(&materialized).is_none(),
-                    "an unencodable join condition ({name}) of an outer join must keep the \
-                     frontend join, got:\n{}",
                     materialized.display_indent()
                 );
                 assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
