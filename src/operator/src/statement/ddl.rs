@@ -712,8 +712,8 @@ impl StatementExecutor {
 
         // Retention is enforced on the physical table only. Drop it from logical
         // creates (ingest hints, DDL exported by older versions), but keep
-        // `ttl=instant`: the inserter reads it from the logical table to forward
-        // rows to flows without persisting them.
+        // `ttl=instant`: the inserter reads it from the logical table so an
+        // instant write is discarded instead of persisted.
         let create_table_exprs = create_table_exprs
             .iter()
             .cloned()
