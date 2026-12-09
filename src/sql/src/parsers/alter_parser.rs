@@ -552,26 +552,87 @@ impl ParserContext<'_> {
         &mut self,
         column_name: Ident,
     ) -> Result<AlterTableOperation> {
-        let token = self.parser.next_token();
-        let Token::Word(word) = &token.token else {
-            return self.expected("index type after UNSET", token);
-        };
-        let options = match word.value.to_ascii_uppercase().as_str() {
-            "FULLTEXT" => UnsetIndexOperation::Fulltext { column_name },
-            INVERTED => UnsetIndexOperation::Inverted { column_name },
-            "SKIPPING" => UnsetIndexOperation::Skipping { column_name },
+        match self.parser.next_token() {
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.keyword == Keyword::FULLTEXT => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Fulltext { column_name },
+                })
+            }
+
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case(INVERTED) => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Inverted { column_name },
+                })
+            }
+
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("SKIPPING") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Skipping { column_name },
+                })
+            }
             #[cfg(feature = "enterprise")]
-            "HLL" => UnsetIndexOperation::Hll { column_name },
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("HLL") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Hll { column_name },
+                })
+            }
             #[cfg(feature = "enterprise")]
-            "KLL" => UnsetIndexOperation::Kll { column_name },
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("KLL") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Kll { column_name },
+                })
+            }
             #[cfg(feature = "enterprise")]
-            "MG" => UnsetIndexOperation::Mg { column_name },
-            _ => return self.expected("index type after UNSET", token),
-        };
-        self.parser
-            .expect_keyword(Keyword::INDEX)
-            .context(error::SyntaxSnafu)?;
-        Ok(AlterTableOperation::UnsetIndex { options })
+            TokenWithSpan {
+                token: Token::Word(w),
+                ..
+            } if w.value.eq_ignore_ascii_case("MG") => {
+                self.parser
+                    .expect_keyword(Keyword::INDEX)
+                    .context(error::SyntaxSnafu)?;
+                Ok(AlterTableOperation::UnsetIndex {
+                    options: UnsetIndexOperation::Mg { column_name },
+                })
+            }
+            _ => self.expected(
+                format!(
+                    "{:?} OR INVERTED INDEX OR SKIPPING INDEX",
+                    Keyword::FULLTEXT
+                )
+                .as_str(),
+                self.parser.peek_token(),
+            ),
+        }
     }
 
     fn parse_alter_column_set_index(&mut self, column_name: Ident) -> Result<AlterTableOperation> {
@@ -1988,6 +2049,16 @@ MODIFY COLUMN attrs JSON2 (
             }
             _ => unreachable!(),
         }
+
+        let quoted = r#"ALTER TABLE test_table MODIFY COLUMN a UNSET "FULLTEXT" INDEX"#;
+        assert!(
+            ParserContext::create_with_dialect(
+                quoted,
+                &GreptimeDbDialect {},
+                ParseOptions::default()
+            )
+            .is_err()
+        );
 
         let sql = "ALTER TABLE test_table MODIFY COLUMN a UNSET FULLTEXT INDEX";
         let mut result =
