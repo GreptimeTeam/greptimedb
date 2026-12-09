@@ -27,10 +27,10 @@ use api::v1::{
     DropColumns, DropDefaults, ExpireAfter, FulltextBackend as PbFulltextBackend,
     JsonSettings as PbJsonSettings, JsonSkippingIndexOptions, JsonTypeHint as PbJsonTypeHint,
     ModifyColumnType, ModifyColumnTypes, RenameTable, SemanticType, SetDatabaseOptions,
-    SetDefaults, SetFulltext, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetSkipping,
-    SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName, UnsetDatabaseOptions,
-    UnsetFulltext, UnsetIndex, UnsetIndexes, UnsetInverted, UnsetSkipping, UnsetTableOptions,
-    set_index, unset_index,
+    SetDefaults, SetFulltext, SetHll, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetKll,
+    SetMg, SetSkipping, SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName,
+    UnsetDatabaseOptions, UnsetFulltext, UnsetHll, UnsetIndex, UnsetIndexes, UnsetInverted,
+    UnsetKll, UnsetMg, UnsetSkipping, UnsetTableOptions, set_index, unset_index,
 };
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
@@ -546,6 +546,18 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
 
         // Handle column extensions (fulltext, inverted index, skipping index)
         let mut extensions = ColumnExtensions::default();
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.hll_options() {
+            extensions.hll_precision = Some(options.precision);
+        }
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.mg_options() {
+            extensions.mg_capacity = Some(options.capacity);
+        }
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.kll_options() {
+            extensions.kll_capacity = Some(options.capacity);
+        }
 
         // Add fulltext index options if present
         if let Ok(Some(opt)) = column_schema.fulltext_options()
@@ -1199,6 +1211,33 @@ pub(crate) fn to_alter_table_expr(
                         false_positive_rate: options.false_positive_rate(),
                     })),
                 },
+                sql::statements::alter::SetIndexOperation::Hll {
+                    column_name,
+                    precision,
+                } => SetIndex {
+                    options: Some(set_index::Options::Hll(SetHll {
+                        column_name: column_name.value,
+                        precision: precision.into(),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Kll {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Kll(SetKll {
+                        column_name: column_name.value,
+                        capacity: capacity.into(),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Mg {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Mg(SetMg {
+                        column_name: column_name.value,
+                        capacity,
+                    })),
+                },
                 sql::statements::alter::SetIndexOperation::Inverted { column_name } => SetIndex {
                     options: Some(set_index::Options::Inverted(SetInverted {
                         column_name: column_name.value,
@@ -1234,6 +1273,21 @@ pub(crate) fn to_alter_table_expr(
                         })),
                     }
                 }
+                sql::statements::alter::UnsetIndexOperation::Hll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Hll(UnsetHll {
+                        column_name: column_name.value,
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Kll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Kll(UnsetKll {
+                        column_name: column_name.value,
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Mg { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Mg(UnsetMg {
+                        column_name: column_name.value,
+                    })),
+                },
                 sql::statements::alter::UnsetIndexOperation::Inverted { column_name } => {
                     UnsetIndex {
                         options: Some(unset_index::Options::Inverted(UnsetInverted {

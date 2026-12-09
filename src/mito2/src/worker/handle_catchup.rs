@@ -77,6 +77,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// takeover waits for a lease of its candidate, while it replays or hands the region over up
     /// to that bound, before it commits (see [hand_over]). For any other catchup `takeover` is
     /// None, and a takeover without it fails.
+    ///
+    /// A catchup that nobody waits for any more when it would commit fails instead: the
+    /// migration may have rolled back since. Without conditional manifest publication the check
+    /// runs once in [`crate::region::ManifestContext::commit_catchup`], before the steps that
+    /// make the region writable.
     pub(crate) async fn handle_catchup_request(
         &mut self,
         region_id: RegionId,
@@ -265,6 +270,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         upto,
                         candidate,
                         replay.as_ref(),
+                        || finish.sender.is_closed(),
                     )
                     .await
                     {
@@ -292,7 +298,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
                         .with_acknowledged_entry_id(last_entry_id);
                     match task.run().await {
-                        Ok(_) if request.set_writable => region.manifest_ctx.commit_catchup().await,
+                        Ok(_) if request.set_writable => {
+                            region
+                                .manifest_ctx
+                                .commit_catchup(|| finish.sender.is_closed())
+                                .await
+                        }
                         result => result.map(|()| None),
                     }
                 }
@@ -471,13 +482,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             let ctx = &replacement.manifest_ctx;
                             let mut manager = ctx.manifest_manager.write().await;
                             candidate.check(region_id, &manager)?;
-                            ctx.commit_catchup_locked(&mut manager, RegionEdit::default())
-                                .await
-                                .map(Some)
+                            ctx.commit_catchup_locked(&mut manager, RegionEdit::default(), || {
+                                sender.is_closed()
+                            })
+                            .await
+                            .map(Some)
                         }
                         .await
                     }
-                    None => replacement.manifest_ctx.commit_catchup().await,
+                    None => {
+                        replacement
+                            .manifest_ctx
+                            .commit_catchup(|| sender.is_closed())
+                            .await
+                    }
                 };
                 committed.map(|hook| {
                     catchup_hook = hook;

@@ -527,10 +527,11 @@ fn bucket_within_slice(
         1
     } else {
         let cast = args[1].downcast_ref::<CastExpr>()?;
+        // The time index has no time zone, and a cast to one shifts the epoch value.
         if !is_ts(cast.expr())
             || !matches!(
                 cast.cast_type(),
-                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, _)
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, None)
             )
         {
             return None;

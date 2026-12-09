@@ -100,6 +100,14 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
         if expected_col.column_schema.data_type == file_col.column_schema.data_type {
             return Some(values);
         }
+        // Min/max stay valid bounds only if the cast keeps the order, e.g. 9 and 10 become
+        // '9' and '10', but '10' < '9' as strings.
+        if !cast_preserves_order(
+            &file_col.column_schema.data_type,
+            &expected_col.column_schema.data_type,
+        ) {
+            return None;
+        }
         let file_arrow_type = file_col.column_schema.data_type.as_arrow_type();
         let expected_arrow_type = expected_col.column_schema.data_type.as_arrow_type();
         let values = if values.data_type() == &file_arrow_type {
@@ -208,6 +216,13 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
         // TODO(LFC): Impl it.
         None
     }
+}
+
+/// Returns whether casting values from `from` to `to` keeps their order, so cast min/max
+/// stats are still valid bounds.
+fn cast_preserves_order(from: &ConcreteDataType, to: &ConcreteDataType) -> bool {
+    let numeric = |data_type: &ConcreteDataType| data_type.is_numeric() || data_type.is_decimal();
+    (numeric(from) && numeric(to)) || (from.is_timestamp() && to.is_timestamp())
 }
 
 /// Returns whether casting a non-NULL value from `from` to `to` is guaranteed
@@ -395,6 +410,25 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_cast_preserves_order() {
+        let int64 = ConcreteDataType::int64_datatype();
+        let float64 = ConcreteDataType::float64_datatype();
+        let string = ConcreteDataType::string_datatype();
+        assert!(cast_preserves_order(
+            &ConcreteDataType::int32_datatype(),
+            &int64
+        ));
+        assert!(cast_preserves_order(&int64, &float64));
+        assert!(cast_preserves_order(
+            &ConcreteDataType::timestamp_millisecond_datatype(),
+            &ConcreteDataType::timestamp_microsecond_datatype()
+        ));
+        assert!(!cast_preserves_order(&int64, &string));
+        assert!(!cast_preserves_order(&string, &int64));
+        assert!(!cast_preserves_order(&float64, &string));
     }
 
     #[test]
