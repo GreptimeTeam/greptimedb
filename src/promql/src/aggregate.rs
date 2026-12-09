@@ -1287,7 +1287,6 @@ impl Group {
         let words = fold.op.state_words();
         let point_words = fold.point_words();
         let field_words = fold.field_index * words;
-        let single_field_sum = fold.width == 1 && fold.op == AggregateOp::Sum;
         for run in time.runs() {
             let mut position = run.position;
             let mut remaining = &values[run.row..run.row + run.len];
@@ -1299,17 +1298,9 @@ impl Group {
                     self.block_states(position / BLOCK_POINTS, fold, budget, retained)?;
                 retained = admitted;
                 let run_states = &mut states[offset * point_words..(offset + len) * point_words];
-                if single_field_sum {
-                    let (points, tail) = run_states.as_chunks_mut::<3>();
-                    debug_assert!(tail.is_empty());
-                    for (point, &sample) in points.iter_mut().zip(samples) {
-                        update_sum_state(point, sample);
-                    }
-                } else {
-                    for (point, &sample) in run_states.chunks_exact_mut(point_words).zip(samples) {
-                        FloatState::new(&mut point[field_words..field_words + words], fold.op)
-                            .update(sample);
-                    }
+                for (point, &sample) in run_states.chunks_exact_mut(point_words).zip(samples) {
+                    FloatState::new(&mut point[field_words..field_words + words], fold.op)
+                        .update(sample);
                 }
                 position += len;
                 remaining = rest;
@@ -1799,7 +1790,9 @@ impl<'a> FloatState<'a> {
                     words[1] = 1.0;
                 }
                 AggregateOp::Sum => {
-                    update_sum_state(words.first_chunk_mut().unwrap(), sample);
+                    words[0] = sample;
+                    words[1] = 0.0;
+                    words[2] = 1.0;
                 }
                 // Prometheus starts the sum of squared deviations at NaN for a non-finite sample.
                 AggregateOp::Stddev | AggregateOp::Stdvar => {
@@ -1819,7 +1812,7 @@ impl<'a> FloatState<'a> {
         }
         match op {
             AggregateOp::Sum => {
-                update_sum_state(words.first_chunk_mut().unwrap(), sample);
+                (words[0], words[1]) = kahan_inc(sample, words[0], words[1]);
             }
             AggregateOp::Avg => update_avg(words, sample),
             AggregateOp::Count => words[0] += 1.0,
@@ -1843,16 +1836,6 @@ impl<'a> FloatState<'a> {
                 words[2] = count;
             }
         }
-    }
-}
-
-fn update_sum_state([value, compensation, seen]: &mut [f64; 3], sample: f64) {
-    if *seen == 0.0 {
-        *value = sample;
-        *compensation = 0.0;
-        *seen = 1.0;
-    } else {
-        (*value, *compensation) = kahan_inc(sample, *value, *compensation);
     }
 }
 

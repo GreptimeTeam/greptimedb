@@ -91,7 +91,7 @@ pub struct Categorizer {}
 impl Categorizer {
     pub fn check_plan(
         plan: &LogicalPlan,
-        partition_cols: Option<&AliasMapping>,
+        partition_cols: Option<AliasMapping>,
     ) -> DfResult<Commutativity> {
         // Subquery is treated separately in `inspect_plan_with_subquery`. To avoid rewrite the
         // "maybe rewritten" plan, stop the check here.
@@ -99,8 +99,7 @@ impl Categorizer {
             return Ok(Commutativity::Unimplemented);
         }
 
-        let empty_partition_cols = AliasMapping::new();
-        let partition_cols = partition_cols.unwrap_or(&empty_partition_cols);
+        let partition_cols = partition_cols.unwrap_or_default();
 
         let comm = match plan {
             LogicalPlan::Projection(proj) => {
@@ -131,7 +130,7 @@ impl Categorizer {
                     .any(|expr| matches!(expr, Expr::GroupingSet(_)));
                 let is_all_steppable =
                     !has_grouping_set && is_all_aggr_exprs_steppable(&aggr.aggr_expr);
-                let matches_partition = Self::check_partition(&aggr.group_expr, partition_cols);
+                let matches_partition = Self::check_partition(&aggr.group_expr, &partition_cols);
                 if !matches_partition && is_all_steppable {
                     debug!("Plan is steppable: {plan}");
                     return Ok(Commutativity::TransformedCommutative {
@@ -189,7 +188,7 @@ impl Categorizer {
                 }
             }
             LogicalPlan::Extension(extension) => {
-                Self::check_extension_plan(extension.node.as_ref() as _, partition_cols)
+                Self::check_extension_plan(extension.node.as_ref() as _, &partition_cols)
             }
             LogicalPlan::Distinct(_) => {
                 if partition_cols.is_empty() {
@@ -1465,7 +1464,7 @@ mod test {
             fetch: None,
         });
         assert!(matches!(
-            Categorizer::check_plan(&plan, Some(&AliasMapping::new())).unwrap(),
+            Categorizer::check_plan(&plan, Some(Default::default())).unwrap(),
             Commutativity::Commutative
         ));
     }

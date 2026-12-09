@@ -55,7 +55,6 @@ use promql::extension_plan::{
 use regex::Regex;
 use store_api::data_source::DataSource;
 use store_api::storage::ScanRequest;
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::metadata::{
     FilterPushDownType, TableId, TableInfoBuilder, TableInfoRef, TableMeta, TableType,
 };
@@ -90,12 +89,11 @@ fn ordinary_encodable_plan_reports_encodability() {
         .build()
         .unwrap();
 
-    let encoded = DFLogicalSubstraitConvertor
-        .encode(&plan, DefaultSerializer)
-        .unwrap();
-    let encoder = DefaultSerializer::encoder();
-    assert_eq!(encoder.encode(&plan).unwrap(), encoded);
-    assert!(encoder.check_encodable(&plan).is_ok());
+    assert!(
+        DFLogicalSubstraitConvertor
+            .encode(&plan, DefaultSerializer)
+            .is_ok()
+    );
 
     let rewriter = PlanRewriter::new(&plan);
     assert!(rewriter.whole_plan_encodable);

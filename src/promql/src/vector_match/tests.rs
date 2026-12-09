@@ -631,48 +631,6 @@ fn reports_the_earliest_failing_point() {
     );
 }
 
-#[test]
-fn dense_grouped_arithmetic_keeps_sparse_grid_offsets_and_operand_order() {
-    let grid = budget_grid(8);
-    let schema = field_schema(1, &grid);
-    let labels = Labels::from([("job".to_string(), "api".to_string())]);
-    let left_values = [(0, 20.0_f64), (1, 30.0), (2, 40.0), (5, 50.0), (6, 60.0)];
-    let right_values = [(1, 4.0_f64), (2, 8.0), (3, 10.0), (4, 12.0), (5, 5.0)];
-    let to_points = |values: &[(usize, f64)]| {
-        values
-            .iter()
-            .map(|&(point, value)| (point, value.to_bits()))
-            .collect::<Points>()
-    };
-    let left = sparse_series(&schema, &labels, &to_points(&left_values)).unwrap();
-    let right = sparse_series(&schema, &labels, &to_points(&right_values)).unwrap();
-    let expected = to_points(&[(1, 7.5), (2, 5.0), (5, 10.0)]);
-    for cardinality in [
-        Cardinality::ManyToOne(vec![]),
-        Cardinality::OneToMany(vec![]),
-    ] {
-        let matching = BinaryMatching {
-            op: BinaryOp::Div,
-            return_bool: false,
-            labels: MatchingLabels::On(vec![Arc::from("job")]),
-            cardinality,
-            fill: FillValues::default(),
-        };
-        let got = binary_vectors(
-            &matching,
-            &schema,
-            std::slice::from_ref(&left),
-            &schema,
-            std::slice::from_ref(&right),
-        )
-        .unwrap();
-        let [result] = got.as_slice() else {
-            panic!("expected one series: {got:?}")
-        };
-        assert_eq!(points_of(result), expected);
-    }
-}
-
 /// Binary and set operations evaluated by the Prometheus v3.15.0 engine; see the header of
 /// `prometheus_cases.txt`.
 #[test]

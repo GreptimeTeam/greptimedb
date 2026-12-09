@@ -460,14 +460,12 @@ impl DatafusionQueryEngine {
                 .map_err(Into::into);
         }
 
-        let analyzed_plan = {
-            let _timer = metrics::ANALYZE_LOGICAL_ELAPSED.start_timer();
-            state.analyzer().execute_and_check(
-                logical_plan.clone(),
-                state.config_options(),
-                |_, _| {},
-            )?
-        };
+        // analyze first
+        let analyzed_plan = state.analyzer().execute_and_check(
+            logical_plan.clone(),
+            state.config_options(),
+            |_, _| {},
+        )?;
 
         expr_depth::validate_plan(&analyzed_plan)?;
         logger.after_analyze = Some(analyzed_plan.clone());
@@ -478,9 +476,8 @@ impl DatafusionQueryEngine {
         let optimized_plan = if let DfLogicalPlan::Extension(ext) = &analyzed_plan
             && ext.node.name() == MergeScanLogicalPlan::name()
         {
-            analyzed_plan
+            analyzed_plan.clone()
         } else {
-            let _timer = metrics::OPTIMIZE_LOGICAL_ELAPSED.start_timer();
             state
                 .optimizer()
                 .optimize(analyzed_plan, state, |_, _| {})?
@@ -488,15 +485,12 @@ impl DatafusionQueryEngine {
 
         expr_depth::validate_plan(&optimized_plan)?;
         common_telemetry::debug!("Create physical plan, optimized plan: {optimized_plan}");
-        let optimized_plan = logger.after_optimize.insert(optimized_plan);
+        logger.after_optimize = Some(optimized_plan.clone());
 
-        let physical_plan = {
-            let _timer = metrics::BUILD_PHYSICAL_ELAPSED.start_timer();
-            state
-                .query_planner()
-                .create_physical_plan(optimized_plan, state)
-                .await?
-        };
+        let physical_plan = state
+            .query_planner()
+            .create_physical_plan(&optimized_plan, state)
+            .await?;
 
         logger.phy_plan = Some(physical_plan.clone());
         drop(logger);

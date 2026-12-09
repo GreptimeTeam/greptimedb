@@ -64,7 +64,14 @@ impl SubstraitPlan for DFLogicalSubstraitConvertor {
         plan: &Self::Plan,
         serializer: impl SerializerRegistry + 'static,
     ) -> Result<Bytes, Self::Error> {
-        LogicalPlanEncoder::new(serializer).encode(plan)
+        let plan = UnFixStateUdafOrderingAnalyzer {}
+            .analyze(plan.clone(), &Default::default())
+            .context(EncodeDfPlanSnafu)?;
+        let mut buf = BytesMut::new();
+        let substrait_plan = self.to_sub_plan(&plan, serializer)?;
+        substrait_plan.encode(&mut buf).context(EncodeRelSnafu)?;
+
+        Ok(buf.freeze())
     }
 }
 
@@ -89,49 +96,12 @@ impl DFLogicalSubstraitConvertor {
         plan: &LogicalPlan,
         serializer: impl SerializerRegistry + 'static,
     ) -> Result<Box<Plan>, Error> {
-        LogicalPlanEncoder::new(serializer).produce(plan)
-    }
-}
-
-/// Reuses the immutable DataFusion state for producers using the same serializer registry.
-/// A producer still owns its extension declarations for each plan.
-pub struct LogicalPlanEncoder {
-    state: SessionState,
-}
-
-impl LogicalPlanEncoder {
-    /// Builds the default encoding state with the supplied extension serializer.
-    pub fn new(serializer: impl SerializerRegistry + 'static) -> Self {
         let state = SessionStateBuilder::new()
             .with_config(SessionConfig::new())
             .with_runtime_env(Arc::new(RuntimeEnv::default()))
             .with_default_features()
             .with_serializer_registry(Arc::new(serializer))
             .build();
-        Self { state }
-    }
-
-    /// Encodes a logical plan with the ordering expected by the Substrait consumer.
-    pub fn encode(&self, plan: &LogicalPlan) -> Result<Bytes, Error> {
-        let plan = self.prepare(plan)?;
-        let mut buf = BytesMut::new();
-        plan.encode(&mut buf).context(EncodeRelSnafu)?;
-        Ok(buf.freeze())
-    }
-
-    /// Verifies that the state-aggregate analyzer and producer can encode this plan.
-    pub fn check_encodable(&self, plan: &LogicalPlan) -> Result<(), Error> {
-        self.prepare(plan).map(|_| ())
-    }
-
-    fn prepare(&self, plan: &LogicalPlan) -> Result<Box<Plan>, Error> {
-        let plan = UnFixStateUdafOrderingAnalyzer {}
-            .analyze(plan.clone(), &Default::default())
-            .context(EncodeDfPlanSnafu)?;
-        self.produce(&plan)
-    }
-
-    fn produce(&self, plan: &LogicalPlan) -> Result<Box<Plan>, Error> {
-        to_substrait_plan(plan, &self.state).context(EncodeDfPlanSnafu)
+        to_substrait_plan(plan, &state).context(EncodeDfPlanSnafu)
     }
 }

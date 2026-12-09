@@ -42,7 +42,7 @@ use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{Samples, SeriesFields, SeriesSchema};
 use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::stream::BoxStream;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use snafu::Location;
 use snafu::{IntoError, ResultExt};
 use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
@@ -168,7 +168,7 @@ impl RawSeriesStream for RawStream {
 /// The resolver must preserve identity and key ordering; output keys are opaque identities.
 pub(crate) fn with_series_labels(
     stream: SendableRawSeriesStream,
-    mut resolve: impl FnMut(&[u8]) -> Result<(Buffer, datatypes::series::SeriesLabels), BoxedError>
+    resolve: impl Fn(Buffer) -> Result<(Buffer, datatypes::series::SeriesLabels), BoxedError>
     + Send
     + Sync
     + 'static,
@@ -178,12 +178,14 @@ pub(crate) fn with_series_labels(
         label_source: stream.label_source().clone(),
         label_decode_spec: None,
         ordering: stream.ordering(),
-        inner: Box::pin(stream.map(move |result| {
-            let mut chunk = result?;
-            let (key, labels) = resolve(chunk.primary_key.as_slice())?;
-            chunk.primary_key = key;
-            chunk.metric = Some(labels);
-            Ok(chunk)
+        inner: Box::pin(stream.and_then(move |mut chunk| {
+            let key = resolve(chunk.primary_key.clone());
+            async move {
+                let (key, labels) = key?;
+                chunk.primary_key = key;
+                chunk.metric = Some(labels);
+                Ok(chunk)
+            }
         })),
     })
 }

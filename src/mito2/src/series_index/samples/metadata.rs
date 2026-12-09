@@ -17,8 +17,8 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
-    invalid, require, unsupported, valid_rows,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, histogram, invalid,
+    require, unsupported, valid_rows,
 };
 
 pub(super) const HEADER_SIZE: u64 = 16;
@@ -428,25 +428,6 @@ impl BlockOrder {
 }
 
 impl Block {
-    /// Finds a value column using the projection's position in the validated manifest.
-    pub(super) fn field_column(
-        &self,
-        field_index: usize,
-        manifest_fields: &[ValueColumn],
-    ) -> Option<&Column> {
-        let fields = &self.columns[3..];
-        if fields.len() == manifest_fields.len() {
-            return fields.get(field_index);
-        }
-        let id = manifest_fields.get(field_index)?.column_id;
-        // Descriptors preserve manifest order and omit all-null fields. At most this many
-        // omitted columns can shift the target to an earlier position.
-        let omitted = manifest_fields.len() - fields.len();
-        let start = field_index.saturating_sub(omitted);
-        let end = (field_index + 1).min(fields.len());
-        fields[start..end].iter().find(|column| column.id == id)
-    }
-
     /// The ordering boundary this block contributes, scoped to its group.
     pub(crate) fn order(&self, group: u64) -> BlockOrder {
         BlockOrder {

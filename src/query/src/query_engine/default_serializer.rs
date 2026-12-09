@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use catalog::CatalogManagerRef;
@@ -34,15 +34,13 @@ use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
-#[cfg(test)]
-use substrait::SubstraitPlan;
 use substrait::df_logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
 use substrait::error::{DecodeDfPlanSnafu, DecodeRelSnafu};
 use substrait::extension_serializer::ExtensionSerializer;
 use substrait::substrait_proto_df::proto::{
     ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, Type,
 };
-use substrait::{DFLogicalSubstraitConvertor, Extensions, LogicalPlanEncoder};
+use substrait::{DFLogicalSubstraitConvertor, Extensions, SubstraitPlan};
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::query_engine::QueryEngineState;
@@ -50,14 +48,6 @@ use crate::query_engine::QueryEngineState;
 /// Extended [`substrait::extension_serializer::ExtensionSerializer`] but supports [`MergeScanLogicalPlan`] serialization.
 #[derive(Debug)]
 pub struct DefaultSerializer;
-
-impl DefaultSerializer {
-    pub(crate) fn encoder() -> &'static LogicalPlanEncoder {
-        static ENCODER: LazyLock<LogicalPlanEncoder> =
-            LazyLock::new(|| LogicalPlanEncoder::new(DefaultSerializer));
-        &ENCODER
-    }
-}
 
 impl SerializerRegistry for DefaultSerializer {
     fn serialize_logical_plan(&self, node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
@@ -69,8 +59,8 @@ impl SerializerRegistry for DefaultSerializer {
 
             let input = merge_scan.input();
             let is_placeholder = merge_scan.is_placeholder();
-            let input = Self::encoder()
-                .encode(input)
+            let input = DFLogicalSubstraitConvertor
+                .encode(input, DefaultSerializer)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
                 .to_vec();
 
