@@ -15,6 +15,8 @@
 //! Mito region engine.
 
 #[cfg(test)]
+mod abandoned_catchup_test;
+#[cfg(test)]
 mod alter_test;
 #[cfg(test)]
 mod append_mode_test;
