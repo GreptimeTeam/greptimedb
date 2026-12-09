@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -241,16 +241,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Query resolution step out of the representable millisecond range: {:?}",
-        step
-    ))]
-    StepOutOfRange {
-        step: Duration,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid regular expression in label_replace(): {}", regex))]
     InvalidRegularExpression {
         regex: String,
@@ -303,7 +293,6 @@ impl ErrorExt for Error {
             | UnsupportedMatcherOp { .. }
             | TimestampOutOfRange { .. }
             | SystemTimeOutOfRange { .. }
-            | StepOutOfRange { .. }
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
             | InvalidDestinationLabelName { .. }

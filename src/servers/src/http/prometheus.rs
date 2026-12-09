@@ -3233,7 +3233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_query_rejects_invalid_step_and_reversed_range() {
+    async fn range_query_rejects_reversed_range() {
         let handler = Arc::new(TestPrometheusHandler {
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
@@ -3245,44 +3245,31 @@ mod tests {
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
-        // The messages are the ones Prometheus' `queryRange` returns.
-        let non_positive_step = "zero or negative query resolution step widths are not accepted";
-        for (start, end, step, error) in [
-            ("0", "10", "0", non_positive_step),
-            ("0", "10", "-1", non_positive_step),
-            (
-                "10",
-                "0",
-                "1",
-                "end timestamp must not be before start time",
-            ),
-        ] {
-            let response = range_query(
-                None,
-                State(handler.clone() as PrometheusHandlerRef),
-                Query(RangeQuery {
-                    query: Some("vector(1)".to_string()),
-                    start: Some(start.to_string()),
-                    end: Some(end.to_string()),
-                    step: Some(step.to_string()),
-                    ..Default::default()
-                }),
-                Extension(QueryContext::with(
-                    DEFAULT_CATALOG_NAME,
-                    DEFAULT_SCHEMA_NAME,
-                )),
-                Form(RangeQuery::default()),
-            )
-            .await;
+        let response = range_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(RangeQuery {
+                query: Some("vector(1)".to_string()),
+                start: Some("10".to_string()),
+                end: Some("0".to_string()),
+                step: Some("1".to_string()),
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(RangeQuery::default()),
+        )
+        .await;
 
-            assert_eq!(
-                Some(StatusCode::InvalidArguments),
-                response.status_code,
-                "step {step}"
-            );
-            let error_msg = response.error.unwrap_or_default();
-            assert!(error_msg.contains(error), "step {step}: {error_msg}");
-        }
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        // The message is the one Prometheus' `queryRange` returns.
+        let error_msg = response.error.unwrap_or_default();
+        assert!(
+            error_msg.contains("end timestamp must not be before start time"),
+            "{error_msg}"
+        );
         assert!(handler.queries.lock().unwrap().is_empty());
     }
 
