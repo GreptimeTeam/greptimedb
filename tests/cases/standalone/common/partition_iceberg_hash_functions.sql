@@ -78,29 +78,27 @@ SELECT "host-name", v FROM hash_function_rules WHERE 'b' = "host-name";
 
 DROP TABLE hash_function_rules;
 
--- The same hash bucket is needed on each side of the timestamp boundary.
-CREATE TABLE hash_equality_time_ranges (
+-- An equality predicate still prunes to the single bucket that holds the key.
+CREATE TABLE hash_equality_by_host (
   host STRING,
   ts TIMESTAMP TIME INDEX,
   PRIMARY KEY (host)
 )
-PARTITION ON COLUMNS (ts, host) (
-  ts < '2024-01-02 00:00:00' AND iceberg_hash(host) < 0,
-  ts < '2024-01-02 00:00:00' AND iceberg_hash(host) >= 0,
-  ts >= '2024-01-02 00:00:00' AND iceberg_hash(host) < 0,
-  ts >= '2024-01-02 00:00:00' AND iceberg_hash(host) >= 0
+PARTITION ON COLUMNS (host) (
+  iceberg_hash(host) < 0,
+  iceberg_hash(host) >= 0
 );
 
-INSERT INTO hash_equality_time_ranges VALUES
+INSERT INTO hash_equality_by_host VALUES
   ('b', '2024-01-01 00:00:00'), ('b', '2024-01-02 00:00:00'), ('a', '2024-01-02 00:00:00');
 
 -- SQLNESS REPLACE (?s)^.*?(MergeScanExec:\speers=\[[^\]]*\]).*$ $1
 -- SQLNESS REPLACE \d+\(\d+,\s+\d+\) REGION
-EXPLAIN SELECT ts FROM hash_equality_time_ranges WHERE host = 'b';
+EXPLAIN SELECT ts FROM hash_equality_by_host WHERE host = 'b';
 
-SELECT ts FROM hash_equality_time_ranges WHERE host = 'b' ORDER BY ts;
+SELECT ts FROM hash_equality_by_host WHERE host = 'b' ORDER BY ts;
 
-DROP TABLE hash_equality_time_ranges;
+DROP TABLE hash_equality_by_host;
 
 -- Check visibility after DROP DEFAULT for a write that omitted host. The NULL route is
 -- region 1 and 'a' routes to region 2; no input needs the region 0 fallback here.

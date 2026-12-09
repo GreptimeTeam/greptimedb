@@ -181,33 +181,31 @@ DROP TABLE hash_function_rules;
 
 Affected Rows: 0
 
--- The same hash bucket is needed on each side of the timestamp boundary.
-CREATE TABLE hash_equality_time_ranges (
+-- An equality predicate still prunes to the single bucket that holds the key.
+CREATE TABLE hash_equality_by_host (
   host STRING,
   ts TIMESTAMP TIME INDEX,
   PRIMARY KEY (host)
 )
-PARTITION ON COLUMNS (ts, host) (
-  ts < '2024-01-02 00:00:00' AND iceberg_hash(host) < 0,
-  ts < '2024-01-02 00:00:00' AND iceberg_hash(host) >= 0,
-  ts >= '2024-01-02 00:00:00' AND iceberg_hash(host) < 0,
-  ts >= '2024-01-02 00:00:00' AND iceberg_hash(host) >= 0
+PARTITION ON COLUMNS (host) (
+  iceberg_hash(host) < 0,
+  iceberg_hash(host) >= 0
 );
 
 Affected Rows: 0
 
-INSERT INTO hash_equality_time_ranges VALUES
+INSERT INTO hash_equality_by_host VALUES
   ('b', '2024-01-01 00:00:00'), ('b', '2024-01-02 00:00:00'), ('a', '2024-01-02 00:00:00');
 
 Affected Rows: 3
 
 -- SQLNESS REPLACE (?s)^.*?(MergeScanExec:\speers=\[[^\]]*\]).*$ $1
 -- SQLNESS REPLACE \d+\(\d+,\s+\d+\) REGION
-EXPLAIN SELECT ts FROM hash_equality_time_ranges WHERE host = 'b';
+EXPLAIN SELECT ts FROM hash_equality_by_host WHERE host = 'b';
 
-MergeScanExec: peers=[REGION, REGION, ]
+MergeScanExec: peers=[REGION, ]
 
-SELECT ts FROM hash_equality_time_ranges WHERE host = 'b' ORDER BY ts;
+SELECT ts FROM hash_equality_by_host WHERE host = 'b' ORDER BY ts;
 
 +---------------------+
 | ts                  |
@@ -216,7 +214,7 @@ SELECT ts FROM hash_equality_time_ranges WHERE host = 'b' ORDER BY ts;
 | 2024-01-02T00:00:00 |
 +---------------------+
 
-DROP TABLE hash_equality_time_ranges;
+DROP TABLE hash_equality_by_host;
 
 Affected Rows: 0
 

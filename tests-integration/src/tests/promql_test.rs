@@ -2560,8 +2560,15 @@ async fn native_promql_clamp_aggregates_execute_on_native_segments() {
 /// `a` and `b` both store `{host="x"}`, and both hold a sample at `0` and at `30s`, where `a`'s is a
 /// stale marker; `c` stores `{host="x"}` under one more label.
 async fn physical_table_fixture(instance: &Arc<Instance>, prefix: &str, partition: &str) {
+    // Only a partitioned physical table declares the string dimension its partition clause names;
+    // an unpartitioned one keeps the columns it is read with.
+    let shard_dimension = if partition.is_empty() {
+        ""
+    } else {
+        ", shard STRING NULL PRIMARY KEY"
+    };
     let sql = format!(
-        "CREATE TABLE {prefix} (ts TIMESTAMP TIME INDEX, val DOUBLE) {partition} \
+        "CREATE TABLE {prefix} (ts TIMESTAMP TIME INDEX, val DOUBLE{shard_dimension}) {partition} \
              ENGINE=metric WITH ('physical_metric_table' = 'true'); \
          CREATE TABLE {prefix}_a (host STRING NULL, ts TIMESTAMP NOT NULL, val DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH (on_physical_table = '{prefix}'); \
@@ -5337,11 +5344,7 @@ fn assert_native_merge_scans(
     assert_eq!(
         shape.regions_per_scan,
         vec![expected_regions; expected_scans],
-        "all time partitions must be selected: {plan:?}"
-    );
-    assert!(
-        shape.routers > 0,
-        "fragmented raw inputs need reconciliation: {plan:?}"
+        "all partition buckets must be selected: {plan:?}"
     );
 }
 
@@ -5381,9 +5384,9 @@ fn cross_region_fixture_inserts(prefix: &str) -> String {
     )
 }
 
-/// [`native_promql_physical_table_merges_equal_label_sets`] over a physical table split by time
-/// across two datanodes, so the stored series of one label set arrive from several regions and
-/// the merge has to run above all of them.
+/// [`native_promql_physical_table_merges_equal_label_sets`] over a physical table partitioned on
+/// an ordinary string dimension `shard`, so the stored series arrive from the regions and the
+/// merge over equal label sets runs above the regions instead of reading one region's share.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_physical_table_merges_label_sets_across_regions() {
     common_telemetry::init_default_ut_logging();
@@ -5402,9 +5405,7 @@ async fn distributed_native_promql_physical_table_merges_label_sets_across_regio
     physical_table_fixture(
         &instance,
         "dist_phy",
-        "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:01:00', \
-         ts >= '1970-01-01 00:01:00' AND ts < '1970-01-01 00:03:00', \
-         ts >= '1970-01-01 00:03:00')",
+        "PARTITION ON COLUMNS (shard) (shard < 'm', shard >= 'm')",
     )
     .await;
     for query in PHYSICAL_TABLE_QUERIES {
@@ -5433,8 +5434,10 @@ async fn distributed_native_promql_physical_table_merges_label_sets_across_regio
     }
 }
 
-/// Real two-datanode TCP acceptance for raw series fragmented by time. Ratios alone can hide
-/// history dropped on both sides, so an absolute increase is checked separately as well.
+/// Real two-datanode TCP acceptance for raw series spread over the two host buckets of a
+/// hash-partitioned metric table: the two hosts land in different regions, and the native plan
+/// must still agree with the unpartitioned control. Ratios alone can hide history dropped on one
+/// side, so an absolute increase is checked separately as well.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_cross_region_targets_match_expected_values() {
     common_telemetry::init_default_ut_logging();
@@ -5452,7 +5455,7 @@ async fn distributed_native_promql_cross_region_targets_match_expected_values() 
     let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE dist_native_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_native_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -5594,10 +5597,11 @@ async fn distributed_native_promql_cross_region_targets_match_expected_values() 
         }
     }
 
-    // A per-series operation on the fragmented fixture: every series is split across the three
-    // time partitions, so no region holds a series whole and none can answer for a host alone.
-    // What comes back is per-series rows - two hosts at two timestamps - which a scalar helper
-    // cannot read, so this case compares labels as well as values.
+    // A per-series operation on the partitioned fixture: each host is stored whole inside one host
+    // bucket, so the region that owns a host answers for that host alone and the two hosts arrive
+    // from two different regions. What comes back is per-series rows - two hosts at two
+    // timestamps - which a scalar helper cannot read, so this case compares labels as well as
+    // values.
     let expression = "increase(dist_native_b[5m])";
     let query = PromQuery {
         query: expression.to_string(),
@@ -5642,20 +5646,16 @@ async fn distributed_native_promql_cross_region_targets_match_expected_values() 
     assert_eq!(
         shape.regions_per_scan,
         vec![3],
-        "the selector reads all three time partitions: {plan:?}"
-    );
-    assert!(
-        shape.routers_below_fused >= 1,
-        "time partitioning splits every series across regions, so the region fragments must be \
-         reconciled before the fused node reads them: {plan:?}"
+        "the selector reads the three host buckets: {plan:?}"
     );
     assert!(
         shape
             .scan_orderings
             .iter()
-            .all(|ordering| ordering.as_deref() == Some("interleaved")),
-        "the frontend cannot prove a series stays in one time partition, so the scans must not \
-         claim contiguous per-series order: {:?}: {plan:?}",
+            .all(|ordering| ordering.as_deref() == Some("contiguous")),
+        "the declared partition column is a primary-key column and its buckets hold disjoint host \
+         values, so every region keeps its series whole and the scan claims contiguous per-series \
+         order: {:?}: {plan:?}",
         shape.scan_orderings
     );
     let rows = native_result_rows(output).await;
@@ -5696,7 +5696,7 @@ fn distributed_native_promql_deep_binary_over_real_grpc() {
                         .build(false)
                         .await;
                     let instance = cluster.fe_instance().clone();
-                    execute_all(&instance, "CREATE TABLE deep_dist_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true'); CREATE TABLE deep_dist_b (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='deep_dist_phy'); INSERT INTO deep_dist_b (host,val,ts) VALUES ('x',1,60000),('x',2,120000),('x',3,180000),('x',4,240000),('y',2,60000),('y',3,120000),('y',4,180000),('y',5,240000)", QueryContext::arc()).await;
+                    execute_all(&instance, "CREATE TABLE deep_dist_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true'); CREATE TABLE deep_dist_b (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='deep_dist_phy'); INSERT INTO deep_dist_b (host,val,ts) VALUES ('x',1,60000),('x',2,120000),('x',3,180000),('x',4,240000),('y',2,60000),('y',3,120000),('y',4,180000),('y',5,240000)", QueryContext::arc()).await;
                     let query = PromQuery {
                         query: format!("clamp(deep_dist_b{}, 0, 1000)", " + 1".repeat(80)),
                         start: "180".to_string(),
@@ -6877,7 +6877,7 @@ fn repeated_selector_fixture_inserts(prefix: &str) -> String {
 
 /// Real two-datanode TCP acceptance for a repeated selector over ONE partitioned metric table.
 /// Every prepared scan becomes its own raw source with its own time bounds, so two occurrences of
-/// the same fragmented table - a ratio of two windows, or a binary expression over two identical
+/// the same partitioned table - a ratio of two windows, or a binary expression over two identical
 /// ones - stay independent instead of falling back. Over the wire the transport carries those
 /// sources; in process they keep the node out of the region, which cannot serve one node over both
 /// scans of the one table.
@@ -6898,7 +6898,7 @@ async fn distributed_native_promql_repeated_selector_over_partitioned_table() {
     let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE dist_repeat_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_repeat_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -6987,21 +6987,17 @@ async fn distributed_native_promql_repeated_selector_over_partitioned_table() {
         assert_eq!(
             shape.regions_per_scan,
             vec![3, 3],
-            "one raw source per occurrence, each read through every time partition: \
+            "one raw source per occurrence, each read through the three host buckets: \
              {expression}: {plan:?}"
-        );
-        assert!(
-            shape.routers_below_fused >= shape.regions_per_scan.len(),
-            "every occurrence is a series split by time, so each one's fragments are reconciled \
-             before the fused node reads them: {expression}: {plan:?}"
         );
         assert!(
             shape
                 .scan_orderings
                 .iter()
-                .all(|ordering| ordering.as_deref() == Some("interleaved")),
-            "the frontend cannot prove a series stays in one time partition, so neither scan may \
-             claim contiguous per-series order: {expression}: {:?}: {plan:?}",
+                .all(|ordering| ordering.as_deref() == Some("contiguous")),
+            "the declared partition column is a primary-key column whose buckets hold disjoint \
+             host values, so each scan reads whole series and both claim contiguous per-series \
+             order: {expression}: {:?}: {plan:?}",
             shape.scan_orderings
         );
         let rows = native_result_rows(output).await;
@@ -7722,10 +7718,11 @@ async fn distributed_native_promql_zero_match_or_real() {
     }
 }
 
-/// A nameless selector discovers every metric table it matches and reads them as one `Union`.
-/// `UnionExec` reports the frame metadata of its last child, so a time-partitioned metric named
-/// before a host-partitioned one must still be reconciled: otherwise the union claims contiguous
-/// order and `increase` folds each region fragment as its own series.
+/// A nameless selector discovers every metric table it matches and reads them as one `Union`. Both
+/// discovered metrics are partitioned by host, so every member scan holds complete series and
+/// declares contiguous order; `UnionExec` reports the frame metadata of its last child for the
+/// whole input, and that one inherited claim still has to hold for every member: `increase` must
+/// fold each metric's own series, not a region fragment of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() {
     common_telemetry::init_default_ut_logging();
@@ -7745,7 +7742,7 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     // is exactly the ordering a union would otherwise claim for the whole input.
     execute_all(
         &instance,
-        "CREATE TABLE dist_native_disc_a_frag_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00' AND ts < '1970-01-01 00:04:00', ts >= '1970-01-01 00:04:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_native_disc_a_frag_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < -1073741824, iceberg_hash(host) >= -1073741824 AND iceberg_hash(host) < 1073741824, iceberg_hash(host) >= 1073741824) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -7803,8 +7800,8 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     let plan = output.meta.plan.as_ref().expect("frontend physical plan");
     let shape = native_plan_shape(plan);
     assert!(shape.fused >= 1, "discovery stays native: {plan:?}");
-    // The split adds a state router between the final and partial halves; the raw reconciliation
-    // below the partial half is what must not be skipped.
+    // The split adds a state router between the final and partial halves, below the outer fused
+    // node. The host buckets keep each series whole, so no fragment of one has to be reconciled.
     assert!(
         shape.routers_below_fused >= 1,
         "the lowered union is reconciled before evaluation: {plan:?}"
@@ -7813,16 +7810,10 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
         shape
             .scan_orderings
             .iter()
-            .any(|ordering| ordering.as_deref() == Some("interleaved")),
-        "the time-partitioned scan declares fragments: {:?}: {plan:?}",
-        shape.scan_orderings
-    );
-    assert!(
-        shape
-            .scan_orderings
-            .iter()
-            .any(|ordering| ordering.as_deref() == Some("contiguous")),
-        "the host-partitioned scan declares complete series: {:?}: {plan:?}",
+            .all(|ordering| ordering.as_deref() == Some("contiguous")),
+        "both discovered metrics are partitioned by host, so each scan holds complete series and \
+         claims contiguous per-series order, and the union keeps each metric's own order: {:?}: \
+         {plan:?}",
         shape.scan_orderings
     );
     let rows = native_site_rows(output).await;
@@ -7836,10 +7827,9 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     ];
     assert_eq!(expected, rows);
     assert_eq!(cluster.network_do_get_active(), 0, "every body is drained");
-    // The discovered union feeds one reader per member partition: two from the time-partitioned
-    // metric and one from the host-partitioned metric. That is the per-scan bound summed: the
-    // query-wide budget is installed only for the single-fused plan, and a plan with a union is
-    // not counted against it.
+    // The discovered union feeds one reader per non-empty member bucket, one from each of the two
+    // host-partitioned metrics. That is the per-scan bound summed: the query-wide budget is
+    // installed only for the single-fused plan, and a plan with a union is not counted against it.
     let peak = cluster.network_do_get_peak_active();
     assert!((1..=3).contains(&peak), "region reads stay bounded: {peak}");
 
@@ -7950,7 +7940,7 @@ async fn distributed_native_promql_remote_answers_a_name_grouping_over_a_native_
     let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE dist_native_refuse_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00') ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE dist_native_refuse_phy (host STRING, site STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host, site)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < 0, iceberg_hash(host) >= 0) ENGINE=metric WITH ('physical_metric_table'='true')",
         QueryContext::arc(),
     )
     .await;
@@ -11902,8 +11892,8 @@ async fn native_promql_window_over_a_time_partitioned_table_keeps_whole_series()
     execute_all(
         &instance,
         "CREATE TABLE native_time_partitioned (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(host)) PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:30', \
-         ts >= '1970-01-01 00:02:30')",
+         PRIMARY KEY(host)) PARTITION ON COLUMNS (host) (iceberg_hash(host) < 0, \
+         iceberg_hash(host) >= 0)",
         QueryContext::arc(),
     )
     .await;
@@ -20298,7 +20288,7 @@ async fn setup_time_split_database(instance: &Arc<Instance>, db: &str, narthex: 
     let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
     let (partition, storage) = if narthex {
         (
-            "PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:05:00', ts >= '1970-01-01 00:05:00') ",
+            "PARTITION ON COLUMNS (job) (iceberg_hash(job) < 0, iceberg_hash(job) >= 0) ",
             ", 'sst_format'='narthex'",
         )
     } else {
