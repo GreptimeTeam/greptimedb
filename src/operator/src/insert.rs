@@ -4007,7 +4007,7 @@ fn batch_row_timestamps(
 }
 
 /// Reserves `timestamps` of the pending notification budget and returns the
-/// resulting pending count. The caller must [`release_pending_notification_timestamps`]
+/// resulting pending count. The caller must [`release_notification_pending_timestamps`]
 /// exactly these timestamps once they are no longer buffered, whether it spawns
 /// the notification or drops it.
 fn reserve_notification_pending_timestamps(
