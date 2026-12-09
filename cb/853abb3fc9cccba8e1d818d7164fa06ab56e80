@@ -1,0 +1,23 @@
+tests-integration/tests/grpc.rs
+  s_17057bba187655::t_a7ee23d1889a78 1958-2038
+tests/cases/standalone/common/sketch/alter_sketch.result
+  s_17057bba187655::t_3c7453ab1ec746 1-56
+tests/cases/standalone/common/sketch/alter_sketch.sql
+  s_17057bba187655::t_3c7453ab1ec746 1-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "cb853abb3fc9cccba8e1d818d7164fa06ab56e80",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
