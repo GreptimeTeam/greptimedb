@@ -270,8 +270,8 @@ macro_rules! define_into_tonic_status {
                     GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
                 };
 
-                // Failures that deserve an error line are logged here, once. Client errors
-                // keep a debug line so malformed requests do not fill the error log.
+                // Choose the log level before mapping to tonic. For example, RegionNotReady
+                // and StorageUnavailable both map to Unavailable but log at different levels.
                 if err.status_code().should_log_error() {
                     common_telemetry::error!(err; "Failed to handle request");
                 } else {
