@@ -23,7 +23,7 @@ use common_error::ext::BoxedError;
 use common_telemetry::warn;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::Json2ExtensionType;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::InvertedIndexConfig;
 use crate::read::Batch;
@@ -115,10 +115,23 @@ impl PlannedIndex for InvertedPlan {
         &self.entries
     }
 
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        super::json_path_indexes(IndexKind::Inverted, self.targets.iter())
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|target| !context.should_skip(IndexKind::Inverted, target))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
         // Segments may span row groups; readers split them at row group boundaries.
         Ok(Some(Box::new(InvertedIndexer::new(
             context.output.file_id(),
@@ -126,7 +139,7 @@ impl PlannedIndex for InvertedPlan {
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
             self.segment_row_count,
-            self.targets.clone(),
+            targets,
         ))))
     }
 

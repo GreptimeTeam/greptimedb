@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use common_error::ext::BoxedError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::SkippingIndexOptions;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::BloomFilterConfig;
 use crate::read::Batch;
@@ -92,16 +92,29 @@ impl PlannedIndex for BloomPlan {
         &self.entries
     }
 
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        super::json_path_indexes(
+            IndexKind::Bloom,
+            self.targets.iter().map(|(target, _)| target),
+        )
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets = self
+            .targets
+            .iter()
+            .filter(|(target, _)| !context.should_skip(IndexKind::Bloom, target))
+            .cloned()
+            .collect();
         BloomFilterIndexer::new_with_targets(
             context.output.file_id(),
             context.metadata,
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
         .map_err(BoxedError::new)

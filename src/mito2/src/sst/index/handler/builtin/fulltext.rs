@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use common_error::ext::BoxedError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::FulltextBackend;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::FulltextIndexConfig;
 use crate::read::Batch;
@@ -103,10 +103,23 @@ impl PlannedIndex for FulltextPlan {
         &self.entries
     }
 
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        super::json_path_indexes(
+            IndexKind::Fulltext,
+            self.targets.iter().map(|(_, _, target, _)| target),
+        )
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets = self
+            .targets
+            .iter()
+            .filter(|(_, _, target, _)| !context.should_skip(IndexKind::Fulltext, target))
+            .cloned()
+            .collect();
         FulltextIndexer::new_with_targets(
             &context.metadata.region_id,
             &context.output.file_id(),
@@ -114,7 +127,7 @@ impl PlannedIndex for FulltextPlan {
             context.metadata,
             self.config.compress,
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .await
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))

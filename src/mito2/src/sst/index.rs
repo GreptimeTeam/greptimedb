@@ -83,16 +83,19 @@ use crate::request::{
 };
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{
-    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, RegionFileId, RegionIndexId,
+    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, JsonPathIndexSkip, RegionFileId,
+    RegionIndexId,
 };
 use crate::sst::file_purger::FilePurgerRef;
 #[cfg(feature = "testing")]
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 #[cfg(test)]
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::handler::SkippedJsonPaths;
 use crate::sst::index::intermediate::IntermediateManager;
 #[cfg(feature = "testing")]
 use crate::sst::index::inverted_index::creator::InvertedIndexer;
+use crate::sst::index::kind::IndexKind;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::reader::ParquetReader;
 use crate::worker::WorkerListener;
@@ -203,7 +206,8 @@ impl CompletedEntry {
     }
 }
 
-/// Output published only after the enclosing Puffin file finishes.
+/// Completed indexes and skipped JSON paths published together for one SST.
+/// A rebuild that only records skips produces no Puffin file.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOutput {
     /// Size of the file.
@@ -212,6 +216,8 @@ pub struct IndexOutput {
     pub version: u64,
     /// Successfully written column indexes.
     pub entries: Vec<CompletedEntry>,
+    /// Configured JSON path indexes unsupported by this SST during rebuild.
+    pub json_path_index_skips: Vec<JsonPathIndexSkip>,
 }
 
 impl IndexOutput {
@@ -378,35 +384,6 @@ impl Indexer {
         if metadata.primary_key.iter().all(|id| requested.contains(id)) {
             self.dense_pk_decoder = Some(DensePrimaryKeyCodec::new(metadata));
         }
-    }
-
-    /// A replacement Puffin can only be published if its JSON targets are buildable
-    /// from this SST. Resolve the column by ID first to handle a dropped and re-added name.
-    fn unsupported_json_index(
-        &self,
-        reader: &ParquetReader,
-    ) -> Option<(kind::IndexKind, JsonPathTarget)> {
-        for active in self.creators.iter().filter(|active| active.is_builtin()) {
-            for target in active.creator.indexed_targets() {
-                let IndexTarget::JsonPath(path) = target else {
-                    continue;
-                };
-                let leaf = reader.json_path_type(path.column_id(), path.path());
-                for &kind in &active.kinds {
-                    let supported = leaf.is_some_and(|ty| match kind {
-                        kind::IndexKind::Fulltext => ty.is_string(),
-                        kind::IndexKind::Inverted | kind::IndexKind::Bloom => {
-                            ty.is_string() || ty.is_numeric() || *ty == ArrowDataType::Boolean
-                        }
-                        kind::IndexKind::Extension(_) => false,
-                    });
-                    if !supported {
-                        return Some((kind, path));
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn prepare_primary_key(&self, batch: &mut Batch) -> Result<()> {
@@ -578,6 +555,24 @@ impl IndexerBuilder for IndexerBuilderImpl {
         index_version: u64,
         row_group_size: Option<usize>,
     ) -> Indexer {
+        self.build_selected(
+            region_file_id,
+            index_version,
+            row_group_size,
+            &SkippedJsonPaths::new(),
+        )
+        .await
+    }
+}
+
+impl IndexerBuilderImpl {
+    async fn build_selected(
+        &self,
+        region_file_id: RegionFileId,
+        index_version: u64,
+        row_group_size: Option<usize>,
+        skipped_json_paths: &SkippedJsonPaths,
+    ) -> Indexer {
         let mut indexer = Indexer {
             file_id: region_file_id.file_id(),
             region_id: self.metadata.region_id,
@@ -590,6 +585,7 @@ impl IndexerBuilder for IndexerBuilderImpl {
         let plan = self.plan();
         indexer.failure = plan.check_success().err();
         let mut context = handler::BuildContext {
+            skipped_json_paths,
             metadata: &self.metadata,
             output: RegionIndexId::new(region_file_id, index_version),
             puffin_manager: &self.puffin_manager,
@@ -1136,21 +1132,96 @@ impl IndexBuildTask {
             .access_layer
             .read_sst(self.file.clone())
             .expected_metadata(Some(self.target_region_metadata.clone()));
-        // Creators decide input reuse without opening the Parquet file.
+        let plan = self.indexer_builder.plan();
+        let json_targets: Vec<_> = plan
+            .planned()
+            .iter()
+            .flat_map(|plan| plan.json_path_indexes())
+            .collect();
+
+        // Collect JSON path indexes to skip for this SST. A path is skipped for a given
+        // index kind if it is missing or its physical leaf type does not support that kind.
+        let mut reader = None;
+        let mut skipped = SkippedJsonPaths::new();
+        if !json_targets.is_empty() {
+            let Some(sst_reader) = reader_builder.build().await? else {
+                return Ok(ControlFlow::Break(self.aborted("No SST rows to rebuild")));
+            };
+            for (kind, path) in json_targets {
+                if !supports_json_index(&sst_reader, kind, path) {
+                    skipped.entry(kind).or_default().insert(path.clone());
+                }
+            }
+            reader = Some(sst_reader);
+        }
+
+        // Each built-in index kind has its own create_on_flush and create_on_compaction settings.
+        // For example, disabling inverted_index.create_on_flush omits inverted indexes
+        // from the flush plan even if the source Puffin contains one. If we also skip a JSON
+        // path, abort before publishing to keep the old Puffin. The manifest retains its
+        // previous skip list, so any newly discovered skips are discarded with this build.
+        if !skipped.is_empty()
+            && matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact)
+        {
+            for kind in [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom] {
+                if !plan
+                    .planned()
+                    .iter()
+                    .any(|plan| plan.kinds().contains(&kind))
+                    && self.source_has_index(kind)
+                {
+                    return Ok(ControlFlow::Break(self.aborted(&format!(
+                        "Background plan omits existing {}",
+                        kind.as_str()
+                    ))));
+                }
+            }
+        }
         let mut indexer = self
             .indexer_builder
-            .build(region_file_id, new_index_version, None)
+            .build_selected(region_file_id, new_index_version, None, &skipped)
             .await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
+        let json_path_index_skips = skipped
+            .into_iter()
+            .flat_map(|(kind, paths)| {
+                paths.into_iter().map(move |path| JsonPathIndexSkip {
+                    column_id: path.column_id(),
+                    path: path.path().to_vec(),
+                    index_type: kind.index_type(),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Publishing metadata alone retires any existing Puffin. This is safe when every
+        // planned target has a JSON path skip or the plan calls for removing all indexes.
         if indexer.is_empty() {
-            if self.can_remove_all_indexes() {
-                return Ok(ControlFlow::Continue((indexer, IndexOutput::default())));
+            let all_skipped = !json_path_index_skips.is_empty()
+                && plan.entries().all(|entry| entry.kind.is_builtin());
+            if !all_skipped && !self.can_remove_all_indexes() {
+                return Ok(ControlFlow::Break(self.aborted("No index to build")));
             }
-            return Ok(ControlFlow::Break(self.aborted("No index to build")));
+            let source = &self.source.file_meta;
+            if !source.exists_index() && source.json_path_index_skips == json_path_index_skips {
+                return Ok(ControlFlow::Break(
+                    self.aborted("Index is already up to date"),
+                ));
+            }
+            return Ok(ControlFlow::Continue((
+                indexer,
+                IndexOutput {
+                    json_path_index_skips,
+                    ..Default::default()
+                },
+            )));
         }
 
         if indexer.requires_row_scan() {
-            let mut reader = match reader_builder.build().await {
+            let opened = match reader {
+                Some(reader) => Ok(Some(reader)),
+                None => reader_builder.build().await,
+            };
+            let mut reader = match opened {
                 Ok(Some(reader)) => reader,
                 Ok(None) => {
                     indexer.abort().await;
@@ -1161,15 +1232,6 @@ impl IndexBuildTask {
                     return Err(err);
                 }
             };
-            if let Some((kind, path)) = indexer.unsupported_json_index(&reader) {
-                indexer.abort().await;
-                return Ok(ControlFlow::Break(self.aborted(&format!(
-                    "SST does not support {} on column {} at JSON path {:?}",
-                    kind.as_str(),
-                    path.column_id(),
-                    path.path()
-                ))));
-            }
             while indexer.requires_row_scan() {
                 match reader.next_record_batch().await {
                     Ok(Some(batch)) => {
@@ -1184,7 +1246,7 @@ impl IndexBuildTask {
                 }
             }
         }
-        let output = indexer.finish().await;
+        let mut output = indexer.finish().await;
         self.check_rebuild_indexer_or_abort(&mut indexer).await?;
         if let Err(err) = self.check_rebuild_output(&output) {
             indexer.abort().await;
@@ -1195,6 +1257,9 @@ impl IndexBuildTask {
         if output.file_size == 0 {
             return Ok(ControlFlow::Break(self.aborted("No index was created")));
         }
+        // Creators only report built indexes. Publish this rebuild's skips alongside them
+        // so the manifest replaces both parts of the previous generation together.
+        output.json_path_index_skips = json_path_index_skips;
         Ok(ControlFlow::Continue((indexer, output)))
     }
 
@@ -1212,24 +1277,30 @@ impl IndexBuildTask {
     /// A budget skip may omit a new kind, but must not erase an existing one.
     fn check_rebuild_indexer(&self, indexer: &Indexer) -> Result<(), Arc<Error>> {
         indexer.check_success()?;
-        let source = &self.source.file_meta;
-        if indexer.discarded().iter().any(|kind| {
-            let index_type = kind.index_type();
-            source.available_indexes.contains(&index_type)
-                || source
-                    .indexes
-                    .iter()
-                    .any(|column| column.created_indexes.contains(&index_type))
-        }) {
+        if indexer
+            .discarded()
+            .iter()
+            .any(|&kind| self.source_has_index(kind))
+        {
             warn!(
                 "Preserving previous index generation after budget discard, region_id: {}, file_id: {}, discarded: {:?}",
                 self.region_id,
-                source.file_id,
+                self.source.file_meta.file_id,
                 indexer.discarded()
             );
             return Err(Arc::new(OperateAbortedIndexSnafu.build()));
         }
         Ok(())
+    }
+
+    fn source_has_index(&self, kind: IndexKind) -> bool {
+        let source = &self.source.file_meta;
+        let index_type = kind.index_type();
+        source.available_indexes.contains(&index_type)
+            || source
+                .indexes
+                .iter()
+                .any(|index| index.created_indexes.contains(&index_type))
     }
 
     /// A skipped creator or partial completion must not erase a requested existing extension.
@@ -1272,7 +1343,8 @@ impl IndexBuildTask {
     /// Disabled options may remove old indexes after handler validation.
     /// A failed plan is not an empty removal plan and must retain the old file.
     fn can_remove_all_indexes(&self) -> bool {
-        self.source.file_meta.exists_index()
+        (self.source.file_meta.exists_index()
+            || !self.source.file_meta.json_path_index_skips.is_empty())
             && self
                 .indexer_builder
                 .index_build_inputs
@@ -1290,12 +1362,8 @@ impl IndexBuildTask {
         new_index_version: u64,
     ) -> Result<IndexBuildReport> {
         // Use the same file_id but with new version for index file.
-        self.maybe_upload_index_file(
-            index_output.clone(),
-            region_file_id.file_id(),
-            new_index_version,
-        )
-        .await?;
+        self.maybe_upload_index_file(&index_output, region_file_id.file_id(), new_index_version)
+            .await?;
 
         self.listener
             .on_index_build_before_manifest_commit(region_file_id)
@@ -1303,6 +1371,7 @@ impl IndexBuildTask {
 
         // The commit may have reached storage even on error, so the uploaded
         // index file is left for GC instead of being deleted here.
+        let uploaded_version = (index_output.file_size > 0).then_some(new_index_version);
         match self
             .update_manifest(index_output, new_index_version)
             .await?
@@ -1323,7 +1392,7 @@ impl IndexBuildTask {
                 Ok(IndexBuildReport::Deferred)
             }
             IndexPublication::Stale(stale) => Ok(self
-                .handle_stale_publication(region_file_id, stale, new_index_version)
+                .handle_stale_publication(region_file_id, stale, uploaded_version)
                 .await),
         }
     }
@@ -1332,7 +1401,7 @@ impl IndexBuildTask {
         &self,
         region_file_id: RegionFileId,
         stale: IndexPublicationStale,
-        new_index_version: u64,
+        uploaded_version: Option<u64>,
     ) -> IndexBuildReport {
         INDEX_PUBLICATION_STALE_TOTAL
             .with_label_values(&["manifest_commit"])
@@ -1340,13 +1409,15 @@ impl IndexBuildTask {
         // If no successor publishes the same version, GC collects the
         // remote artifact. Repartition requires GC, while local mode
         // accepts this narrow orphan window when GC is disabled.
-        cleanup_stale_index_caches(
-            RegionIndexId::new(region_file_id, new_index_version),
-            &self.access_layer,
-            self.cache_manager.as_ref(),
-            self.write_cache.as_ref(),
-        )
-        .await;
+        if let Some(version) = uploaded_version {
+            cleanup_stale_index_caches(
+                RegionIndexId::new(region_file_id, version),
+                &self.access_layer,
+                self.cache_manager.as_ref(),
+                self.write_cache.as_ref(),
+            )
+            .await;
+        }
         if stale != IndexPublicationStale::SchemaChanged {
             return self
                 .abort_and_notify(
@@ -1373,7 +1444,7 @@ impl IndexBuildTask {
 
     async fn maybe_upload_index_file(
         &self,
-        output: IndexOutput,
+        output: &IndexOutput,
         index_file_id: FileId,
         index_version: u64,
     ) -> Result<()> {
@@ -1417,7 +1488,7 @@ impl IndexBuildTask {
                     .clean(
                         &[SstInfo {
                             file_id,
-                            index_metadata: output,
+                            index_metadata: output.clone(),
                             ..Default::default()
                         }],
                         &write_cache.file_cache(),
@@ -1440,8 +1511,14 @@ impl IndexBuildTask {
         let mut updated = self.source.file_meta.clone();
         updated.available_indexes = output.build_available_indexes();
         updated.indexes = output.build_indexes()?;
+        updated.json_path_index_skips = output.json_path_index_skips;
         updated.index_file_size = output.file_size;
-        updated.index_version = new_index_version;
+        // A skip-only first build must sort after the original unindexed file (version zero).
+        updated.index_version = if output.file_size == 0 {
+            new_index_version.max(1)
+        } else {
+            new_index_version
+        };
         let publication = self
             .manifest_ctx
             .update_manifest_for_index(&self.source, updated)
@@ -1458,6 +1535,23 @@ impl IndexBuildTask {
             );
         }
         Ok(publication)
+    }
+}
+
+fn supports_json_index(
+    reader: &ParquetReader,
+    kind: kind::IndexKind,
+    path: &JsonPathTarget,
+) -> bool {
+    let Some(ty) = reader.json_path_type(path.column_id(), path.path()) else {
+        return false;
+    };
+    match kind {
+        kind::IndexKind::Fulltext => ty.is_string(),
+        kind::IndexKind::Inverted | kind::IndexKind::Bloom => {
+            ty.is_string() || ty.is_numeric() || *ty == ArrowDataType::Boolean
+        }
+        kind::IndexKind::Extension(_) => false,
     }
 }
 
