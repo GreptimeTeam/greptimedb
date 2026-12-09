@@ -144,6 +144,7 @@ where
                     self.instance.clone(),
                     Some(self.instance.clone()),
                     opts.prom_store.with_metric_engine,
+                    opts.prom_store.store_exemplars,
                     opts.prom_store.prom_validation_mode,
                     pending_rows_batcher,
                 )
@@ -464,6 +465,7 @@ where
                     instance.clone(),
                     Some(instance.clone()),
                     prom_store.with_metric_engine,
+                    prom_store.store_exemplars,
                     prom_store.prom_validation_mode,
                     pending_rows_batcher,
                 )
