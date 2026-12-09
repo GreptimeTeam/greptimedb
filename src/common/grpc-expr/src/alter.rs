@@ -464,6 +464,22 @@ mod tests {
     }
 
     #[test]
+    fn test_json_settings_invalid_decimal_type_hint() {
+        let (_, decimal_extension) = ColumnDataTypeWrapper::decimal128_datatype(65, 30).to_parts();
+        let err = json_settings_from_proto(api::v1::JsonSettings {
+            type_hints: vec![api::v1::JsonTypeHint {
+                path: vec!["latency".into()],
+                data_type: ColumnDataType::Decimal128 as i32,
+                datatype_extension: decimal_extension,
+                ..Default::default()
+            }],
+            max_auto_expanded_paths: Some(0),
+        })
+        .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{err:?}");
+    }
+
+    #[test]
     fn test_json_settings_skipping_options_from_proto() {
         for (granularity, rate, index_type, valid) in [
             (8, 0.05, 0, true),
