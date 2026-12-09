@@ -24,7 +24,7 @@ use datafusion_common::{DFSchemaRef, Result};
 use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 
 /// The data slot of a remote join: the receiving end of the local
-/// [`Materialize`](crate::dist_plan::Materialize) stage.
+/// [`Materialize`](crate::dist_plan::MaterializeLogicalPlan) stage.
 ///
 /// It is a leaf of the remote plan, so it carries the schema of the build side and the
 /// batches the frontend sends along with the plan. Before the frontend binds the data the
@@ -122,7 +122,7 @@ impl MaterializedInput {
     /// Binds `batches` into every data slot of `plan` without changing its shape.
     ///
     /// The remote join template is built by the analyzer with a schema-only slot; the
-    /// physical layer fills it with the batches the local [`Materialize`](Materialize)
+    /// physical layer fills it with the batches the local [`Materialize`](crate::dist_plan::MaterializeLogicalPlan)
     /// stage produced. Only the node payload changes, so no re-planning happens here.
     pub fn bind_batches(plan: LogicalPlan, batches: Vec<RecordBatch>) -> Result<LogicalPlan> {
         let batches = Arc::new(batches);
