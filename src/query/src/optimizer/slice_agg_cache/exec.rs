@@ -48,9 +48,11 @@ use table::table::scan::RegionScanExec;
 
 use crate::metrics::SLICE_AGG_CACHE_SLICES_TOTAL;
 
-use super::find_scan;
-use super::identity::PlanDigest;
-use super::store::{FingerprintDigest, SliceCacheStore, SliceEntry, SliceKey, fingerprint_digest};
+use crate::optimizer::slice_agg_cache::find_scan;
+use crate::optimizer::slice_agg_cache::identity::PlanDigest;
+use crate::optimizer::slice_agg_cache::store::{
+    FingerprintDigest, SliceCacheStore, SliceEntry, SliceKey, fingerprint_digest,
+};
 
 /// The start of the slice a timestamp falls in, in the unit of the timestamp.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -215,13 +217,22 @@ impl ExecState {
         }
         let mut outputs = Vec::with_capacity(rows.len());
         for (start, indices) in rows {
-            let part = if indices.len() == batch.num_rows() {
+            let indices = UInt32Array::from(indices);
+            let whole = indices.len() == batch.num_rows();
+            let part = if whole {
                 batch.clone()
             } else {
-                take_record_batch(&batch, &UInt32Array::from(indices))?
+                take_record_batch(&batch, &indices)?
             };
-            if self.pending.contains_key(&start) {
-                self.collect(part.clone(), collected);
+            if self.pending.contains_key(&start) && !self.gave_up() {
+                // The partial aggregation emits slices of one large batch. Kept as is, a
+                // slice would be sized, and cached, with the buffers of the whole batch.
+                let states = if whole {
+                    take_record_batch(&batch, &indices)?
+                } else {
+                    part.clone()
+                };
+                self.collect(states, collected);
             }
             outputs.push(slice_column.strip(&part, schema)?);
         }
@@ -728,5 +739,49 @@ mod tests {
         finish(&state, second);
         assert!(state.collected.lock().unwrap().is_empty());
         assert!(state.store.oversized.contains_key(&state.identity));
+    }
+
+    /// A batch sliced out of a larger one is collected at the size of its own rows.
+    #[test]
+    fn test_split_collects_sliced_batch_at_its_own_size() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("slice", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let large = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0; 4096])),
+                Arc::new(Int64Array::from(vec![1; 4096])),
+            ],
+        )
+        .unwrap();
+        let sliced = large.slice(0, 8);
+        let mut state = exec_state();
+        state.pending.insert(
+            0,
+            (
+                SliceKey {
+                    plan: [0; 32],
+                    start: 0,
+                    end: 1,
+                },
+                [0; 32],
+            ),
+        );
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let mut collected = collected(&pool);
+        let output_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        state
+            .split(
+                sliced,
+                SliceColumn { index: 0, width: 1 },
+                &output_schema,
+                &mut collected,
+            )
+            .unwrap();
+
+        assert_eq!(1, collected.batches.len());
+        assert!(pool.reserved() < large.get_array_memory_size() / 16);
     }
 }

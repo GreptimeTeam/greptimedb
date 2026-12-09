@@ -25,7 +25,7 @@ use store_api::region_engine::TimeRangeFingerprint;
 use crate::metrics::SLICE_AGG_CACHE_BYTES;
 use crate::options::QueryOptions;
 
-use super::identity::PlanDigest;
+use crate::optimizer::slice_agg_cache::identity::PlanDigest;
 
 /// Distinct plans [SliceCacheStore::seen] remembers within the idle timeout.
 const SEEN_PLANS_CAPACITY: u64 = 10_000;
