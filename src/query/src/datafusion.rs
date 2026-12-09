@@ -512,17 +512,30 @@ impl DatafusionQueryEngine {
 
         /// The two bare columns of a top-level `left <op> right` conjunct, or `None` when the
         /// conjunct is anything else.
-        fn bare_column_pair(
-            conjunct: &datafusion_expr::Expr,
+        fn bare_column_pair<'a>(
+            conjunct: &'a datafusion_expr::Expr,
             op: datafusion_expr::Operator,
-        ) -> Option<(&datafusion_common::Column, &datafusion_common::Column)> {
+        ) -> Option<(&'a datafusion_common::Column, &'a datafusion_common::Column)> {
             let datafusion_expr::Expr::BinaryExpr(binary) = conjunct else {
                 return None;
             };
             if binary.op != op {
                 return None;
             }
-            match (binary.left.as_ref(), binary.right.as_ref()) {
+            // The SQL planner wraps a function called by an alternate name in an alias and
+            // simplifies it to its argument (`POW(p.s, 1)` becomes `p.s AS pow(...)`), and the
+            // Substrait producer strips the alias: the regions see the bare column. Peel it here
+            // so both callers see what the regions see.
+            let strip_alias = |mut expr: &'a datafusion_expr::Expr| {
+                while let datafusion_expr::Expr::Alias(alias) = expr {
+                    expr = alias.expr.as_ref();
+                }
+                expr
+            };
+            match (
+                strip_alias(binary.left.as_ref()),
+                strip_alias(binary.right.as_ref()),
+            ) {
                 (datafusion_expr::Expr::Column(left), datafusion_expr::Expr::Column(right)) => {
                     Some((left, right))
                 }
@@ -5453,6 +5466,11 @@ mod tests {
             ),
             ("same-side null-safe equality", null_safe_same_side, false),
             (
+                "same-side equality behind an alias",
+                col("probe.number").eq(col("probe.number").alias("pow(probe.number, Int64(1))")),
+                false,
+            ),
+            (
                 "cross-side equality",
                 col("probe.number").eq(col("build.number")),
                 true,
@@ -5500,10 +5518,15 @@ mod tests {
         // shape the planner leaves with `filter_null_join_keys = false`, where the key of `on` is
         // an expression and the null-safe pair stays in `filter`. With `bare_key` the key is the
         // bare `p.number` instead.
+        // `aliased` wraps the left operand of the filter pair in an `Expr::Alias`, the shape the
+        // SQL planner leaves for a function called by an alternate name that simplifies to its
+        // argument (`POW(p.host, 1)` becomes `p.host AS pow(...)`); the Substrait producer strips
+        // the alias, so the regions see the bare column.
         let plan_of = |join_type: JoinType,
                        null_equality: NullEquality,
                        filter_op: datafusion_expr::Operator,
-                       bare_key: bool| {
+                       bare_key: bool,
+                       aliased: bool| {
             // An outer join keeps the rows of the probe side, so the swapped `RIGHT` form puts
             // the probe table on the right of the join.
             let (left, left_table, right, right_table) = match join_type {
@@ -5519,8 +5542,14 @@ mod tests {
             } else {
                 col(format!("{left}.number")) + lit(1u32)
             };
+            let left_host = col(format!("{left}.host"));
+            let left_host = if aliased {
+                left_host.alias("pow(left.host, Int64(1))")
+            } else {
+                left_host
+            };
             let filter = datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
-                Box::new(col(format!("{left}.host"))),
+                Box::new(left_host),
                 filter_op,
                 Box::new(col(format!("{right}.host"))),
             ));
@@ -5549,6 +5578,7 @@ mod tests {
                     NullEquality::NullEqualsNothing,
                     null_safe,
                     false,
+                    false,
                 ),
                 false,
             ),
@@ -5559,6 +5589,7 @@ mod tests {
                     NullEquality::NullEqualsNothing,
                     null_safe,
                     false,
+                    false,
                 ),
                 false,
             ),
@@ -5568,6 +5599,7 @@ mod tests {
                     JoinType::Right,
                     NullEquality::NullEqualsNothing,
                     null_safe,
+                    false,
                     false,
                 ),
                 false,
@@ -5581,6 +5613,7 @@ mod tests {
                     NullEquality::NullEqualsNull,
                     equality,
                     false,
+                    false,
                 ),
                 false,
             ),
@@ -5591,8 +5624,22 @@ mod tests {
                     NullEquality::NullEqualsNothing,
                     null_safe,
                     true,
+                    false,
                 ),
                 true,
+            ),
+            // The planner leaves `POW(p.host, 1)` as `p.host AS pow(...)`, and the Substrait
+            // producer strips the alias, so the regions see the same bare pair as above.
+            (
+                "aliased operand",
+                plan_of(
+                    JoinType::Left,
+                    NullEquality::NullEqualsNothing,
+                    null_safe,
+                    false,
+                    true,
+                ),
+                false,
             ),
         ] {
             let ctx = broadcast_ctx(query_engine);
