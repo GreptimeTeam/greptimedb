@@ -53,8 +53,8 @@ use crate::error::{
     CompactionCancelledSnafu, Error, ManualCompactionAlreadyRunningSnafu, RegionClosedSnafu,
     RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnsupportedOperationSnafu,
 };
-use crate::region::ManifestContextRef;
 use crate::region::version::VersionControlRef;
+use crate::region::{ManifestContextRef, WriteGuardRegistry};
 use crate::request::{
     DdlRequest, OptionOutputTx, PauseCompactionResponse, SenderDdlRequest, WorkerRequestWithTime,
 };
@@ -217,6 +217,7 @@ impl CompactionScheduler {
         &mut self,
         version_control: &VersionControlRef,
         access_layer: &AccessLayerRef,
+        write_guard: &WriteGuardRegistry,
         shared_state: &CompactionStateRef,
     ) {
         let region_id = version_control.region_id();
@@ -226,8 +227,12 @@ impl CompactionScheduler {
             }
             status.on_failure(Arc::new(RegionClosedSnafu { region_id }.build()));
         }
-        let mut status =
-            CompactionStatus::new(region_id, version_control.clone(), access_layer.clone());
+        let mut status = CompactionStatus::new(
+            region_id,
+            version_control.clone(),
+            access_layer.clone(),
+            Some(write_guard.clone()),
+        );
         status.shared_state = shared_state.clone();
         self.region_status.insert(region_id, status);
     }
@@ -589,7 +594,14 @@ impl CompactionScheduler {
         }
         let region_id = version_control.region_id();
         let status = self.region_status.entry(region_id).or_insert_with(|| {
-            CompactionStatus::new(region_id, version_control.clone(), access_layer.clone())
+            // Without a registered region there is no registry to protect its artifacts; the
+            // worker registers every loaded region before scheduling compaction.
+            CompactionStatus::new(
+                region_id,
+                version_control.clone(),
+                access_layer.clone(),
+                None,
+            )
         });
         if status.is_paused() {
             waiter.send(CompactionCancelledSnafu.fail());

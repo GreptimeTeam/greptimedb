@@ -39,8 +39,8 @@ use crate::config::MitoConfig;
 use crate::error::{
     CompactRegionSnafu, CompactionCancelledSnafu, Error, ManualCompactionOverrideSnafu, Result,
 };
-use crate::region::ManifestContextRef;
 use crate::region::version::VersionControlRef;
+use crate::region::{ManifestContextRef, WriteGuardRegistry};
 use crate::request::{
     OptionOutputTx, OutputTx, PauseCompactionResponse, SenderDdlRequest, WorkerRequestWithTime,
 };
@@ -389,6 +389,8 @@ pub(super) struct CompactionStatus {
     pub(super) version_control: VersionControlRef,
     /// Access layer of the region.
     pub(super) access_layer: AccessLayerRef,
+    /// Narthex artifacts the region is still writing, or `None` without a region registry.
+    pub(super) write_guard: Option<WriteGuardRegistry>,
     /// Current compaction lifecycle.
     pub(super) active: ActiveCompaction,
     /// A manual compaction waiting for the current automatic compaction to finish.
@@ -515,6 +517,7 @@ impl CompactionStatus {
         region_id: RegionId,
         version_control: VersionControlRef,
         access_layer: AccessLayerRef,
+        write_guard: Option<WriteGuardRegistry>,
     ) -> CompactionStatus {
         CompactionStatus {
             shared_state: Arc::new(RwLock::new(CompactionState::default())),
@@ -524,6 +527,7 @@ impl CompactionStatus {
             region_id,
             version_control,
             access_layer,
+            write_guard,
             active: ActiveCompaction::idle(),
             pending_request: None,
             pending_task_state: None,
@@ -538,7 +542,7 @@ impl CompactionStatus {
         version_control: VersionControlRef,
         access_layer: AccessLayerRef,
     ) -> Self {
-        let mut status = Self::new(region_id, version_control, access_layer);
+        let mut status = Self::new(region_id, version_control, access_layer, None);
         status.active = ActiveCompaction::picking(0, Vec::new(), CompactionTrigger::Automatic);
         status
     }
@@ -749,6 +753,7 @@ impl CompactionStatus {
             engine_config,
             current_version,
             access_layer: self.access_layer.clone(),
+            write_guard: self.write_guard.clone(),
             request_sender: request_sender.clone(),
             start_time,
             cache_manager,

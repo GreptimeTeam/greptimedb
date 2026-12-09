@@ -45,7 +45,7 @@ use crate::config::MitoConfig;
 use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
-use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
+use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState, WriteGuardRegistry};
 use crate::request::{BackgroundNotify, CompactionUnitNotification, OutputTx, WorkerRequest};
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, Scheduler};
@@ -341,7 +341,12 @@ async fn test_resident_region_survives_terminal_cycles_and_truncate() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version = Arc::new(VersionControlBuilder::new().build());
     let id = version.region_id();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     assert!(!scheduler.is_compacting(id));
     assert!(scheduler.region_status.contains_key(&id));
     for cancelled in [false, true] {
@@ -349,7 +354,12 @@ async fn test_resident_region_survives_terminal_cycles_and_truncate() {
         status.start_picking(7);
         let (reply, response) = oneshot::channel();
         status.merge_waiter(reply.into());
-        scheduler.register_region(&version, &env.access_layer, &Default::default());
+        scheduler.register_region(
+            &version,
+            &env.access_layer,
+            &WriteGuardRegistry::new(),
+            &Default::default(),
+        );
         assert!(
             scheduler.is_compacting(id),
             "duplicate registration must retain the active cycle"
@@ -371,13 +381,23 @@ async fn test_resident_region_survives_terminal_cycles_and_truncate() {
     assert!(!scheduler.is_compacting(id));
     scheduler.on_region_closed(id);
     assert!(!scheduler.region_status.contains_key(&id));
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     let (reply, response) = oneshot::channel();
     let status = scheduler.region_status.get_mut(&id).unwrap();
     status.start_picking(8);
     status.merge_waiter(reply.into());
     let replacement = Arc::new(VersionControlBuilder::new().build());
-    scheduler.register_region(&replacement, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &replacement,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     assert!(response.await.unwrap().is_err());
     assert!(Arc::ptr_eq(
         &scheduler.region_status[&id].version_control,
@@ -395,7 +415,12 @@ async fn test_pick_history_survives_cycles_but_not_region_replacement() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version = Arc::new(VersionControlBuilder::new().build());
     let id = version.region_id();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     let key = PickKey {
         window: 0,
         class: PickClass::FileReduction,
@@ -413,7 +438,12 @@ async fn test_pick_history_survives_cycles_but_not_region_replacement() {
         .promoted_since_for_test(key, later);
     assert!(priority.is_some());
     scheduler.region_status.get_mut(&id).unwrap().become_idle();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     assert_eq!(
         priority,
         scheduler.region_status[&id]
@@ -451,7 +481,12 @@ async fn test_pick_history_survives_cycles_but_not_region_replacement() {
             .promoted_since_for_test(key, later)
     );
     let replacement = Arc::new(VersionControlBuilder::new().build());
-    scheduler.register_region(&replacement, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &replacement,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     assert!(
         scheduler.region_status[&id]
             .pick_history
@@ -474,7 +509,12 @@ async fn test_empty_plan_prunes_history_but_failed_plan_preserves_it(#[case] fai
         .mock_manifest_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     let status = scheduler.region_status.get_mut(&id).unwrap();
     let key = PickKey {
         window: 0,
@@ -550,7 +590,12 @@ async fn test_resident_region_ddl_handoff_and_late_replies() {
         .mock_manifest_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     scheduler
         .region_status
         .get_mut(&id)
@@ -607,7 +652,12 @@ async fn test_resident_region_ddl_handoff_and_late_replies() {
     scheduler.on_ddl_complete(id, old_generation, first);
     scheduler.on_ddl_complete(id, old_generation, first);
     scheduler.on_region_truncated(id);
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     assert!(
         scheduler.region_status[&id].has_ddl(),
         "duplicate replies and truncate must not end the batch"
@@ -620,7 +670,12 @@ async fn test_resident_region_ddl_handoff_and_late_replies() {
 
     scheduler.on_region_closed(id);
     let reopened = Arc::new(VersionControlBuilder::new().build());
-    scheduler.register_region(&reopened, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &reopened,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     scheduler
         .region_status
         .get_mut(&id)
@@ -719,7 +774,12 @@ async fn test_schedule_empty() {
 
     // Only one file, picker won't compact it.
     let version_control = Arc::new(builder.push_l0_file(0, 1000).build());
-    scheduler.register_region(&version_control, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version_control,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     let (output_tx, output_rx) = oneshot::channel();
     let waiter = OptionOutputTx::from(output_tx);
     let scheduled = scheduler
@@ -971,7 +1031,12 @@ async fn test_pick_result_mismatched_token_keeps_status_and_waiter_untouched() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version_control = compactable_version();
     let region_id = version_control.current().version.metadata.region_id;
-    scheduler.register_region(&version_control, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version_control,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     // Real discovery prunes this obsolete key only in its private snapshot.
     let key = PickKey {
         window: -999,
@@ -1018,7 +1083,12 @@ async fn test_cancelled_prepared_plan_preserves_resident_history() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version = compactable_version();
     let id = version.region_id();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     // This obsolete key is pruned by real automatic discovery, but that private
     // result must not leak into the resident history before/without acceptance.
     let key = PickKey {
@@ -1073,7 +1143,12 @@ async fn test_pick_result_installs_history_after_unrelated_flush() {
     options.time_window = Some(Duration::from_secs(3600));
     let version_control = Arc::new(crate::region::version::VersionControl::new(version));
     let region_id = version_control.region_id();
-    scheduler.register_region(&version_control, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version_control,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     let selected_key = PickKey {
         window: 0,
         class: PickClass::L0Merge,
@@ -2893,7 +2968,12 @@ async fn test_dropping_pause_waiters_releases_only_their_guards() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version = compactable_version();
     let id = version.region_id();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     scheduler
         .region_status
         .get_mut(&id)
@@ -2937,7 +3017,12 @@ async fn test_failed_compaction_notifies_all_pause_waiters() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let version = compactable_version();
     let id = version.region_id();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     scheduler
         .region_status
         .get_mut(&id)
@@ -2974,7 +3059,12 @@ async fn test_pause_compaction_drains_active_cycle_and_blocks_new_triggers(#[cas
         .mock_manifest_context(version.current().version.metadata.clone())
         .await;
     let (schemas, _) = mock_schema_metadata_manager();
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
 
     let schedule = |scheduler: &mut CompactionScheduler| {
         scheduler
@@ -3184,7 +3274,12 @@ async fn test_try_cancel_and_add_ddl_returns_request_when_not_running() {
     let mut scheduler = env.mock_compaction_scheduler(tx);
     let region_id = RegionId::new(1, 1);
     let version = Arc::new(VersionControlBuilder::new().build());
-    scheduler.register_region(&version, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     assert!(scheduler.region_status.contains_key(&region_id));
     assert!(!scheduler.is_compacting(region_id));
     let (ddl_tx, ddl_rx) = oneshot::channel();
@@ -3771,7 +3866,12 @@ async fn test_disable_compaction_scheduling(#[case] options: Options) {
     scheduler.disable_compaction = true;
     let version_control = compactable_version();
     let region_id = version_control.region_id();
-    scheduler.register_region(&version_control, &env.access_layer, &Default::default());
+    scheduler.register_region(
+        &version_control,
+        &env.access_layer,
+        &WriteGuardRegistry::new(),
+        &Default::default(),
+    );
     let manifest_ctx = env
         .mock_manifest_context(version_control.current().version.metadata.clone())
         .await;

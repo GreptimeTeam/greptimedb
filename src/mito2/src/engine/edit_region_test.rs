@@ -2299,7 +2299,7 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let tracker = UncommittedSsts::new(region_id, region.access_layer.clone(), None);
+    let tracker = UncommittedSsts::new(region_id, region.access_layer.clone(), None, None);
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../tests/compatibility/manifest/narthex/delta.json"
     ))

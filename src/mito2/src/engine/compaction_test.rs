@@ -2191,6 +2191,7 @@ async fn preview_regular_compaction(
         region_metadata: version.metadata.clone(),
         cache_manager: engine.cache_manager(),
         access_layer: region.access_layer.clone(),
+        write_guard: None,
         manifest_ctx: region.manifest_ctx.clone(),
         current_version: version.into(),
         file_purger: None,
