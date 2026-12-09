@@ -639,6 +639,20 @@ impl MetricEngineInner {
             }
         );
 
+        let column_count = rows.schema.len();
+        for (row_index, row) in rows.rows.iter().enumerate() {
+            let value_count = row.values.len();
+            ensure!(
+                value_count == column_count,
+                InvalidRequestSnafu {
+                    region_id: logical_region_id,
+                    reason: format!(
+                        "row {row_index} has {value_count} values but schema has {column_count} columns"
+                    ),
+                }
+            );
+        }
+
         let logical_columns = self
             .load_logical_columns(physical_region_id, logical_region_id)
             .await?;
@@ -673,20 +687,6 @@ impl MetricEngineInner {
                     reason: format!(
                         "{kind} column {} does not belong to logical region {logical_region_id}",
                         col.column_name,
-                    ),
-                }
-            );
-        }
-
-        let column_count = rows.schema.len();
-        for (row_index, row) in rows.rows.iter().enumerate() {
-            let value_count = row.values.len();
-            ensure!(
-                value_count == column_count,
-                InvalidRequestSnafu {
-                    region_id: logical_region_id,
-                    reason: format!(
-                        "row {row_index} has {value_count} values but schema has {column_count} columns"
                     ),
                 }
             );
