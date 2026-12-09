@@ -1,0 +1,34 @@
+src/datanode/src/datanode.rs
+  s_9b843e2b1a64bd::t_e36e64b340c5aa 1624,1628
+src/datanode/src/region_server.rs
+  s_9b843e2b1a64bd::t_e36e64b340c5aa 635
+src/datanode/src/alive_keeper.rs
+  s_9b843e2b1a64bd::t_e36e64b340c5aa 84
+src/mito2/src/region/opener.rs
+  s_9b843e2b1a64bd::t_c3b9fa7de88702 634,643,651
+  s_9b843e2b1a64bd::t_6e50b18e02c75f 747-748
+src/datanode/src/heartbeat.rs
+  s_9b843e2b1a64bd::t_78a419b05c9722 98,103
+  s_9b843e2b1a64bd::t_e36e64b340c5aa 97,100,256,328,338,345,360,368,374,414,453,457,460,510,513-514,530,534,571,573,619,621,627,630,632,645,696,700,704,735,737,741,763,767,785-786,788,834-836,838,840-841,847,851,853,866
+  s_9b843e2b1a64bd::t_be43edd86b901b 86,146,620,622-623,628,636
+src/mito2/src/region/catchup.rs
+  s_9b843e2b1a64bd::t_c3b9fa7de88702 514
+src/mito2/src/region.rs
+  s_9b843e2b1a64bd::t_c3b9fa7de88702 1183,1185,1189,3608
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dec7c64be25720cc67561e42d6a01802f2230f0c",
+  "prompts": {},
+  "sessions": {
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
