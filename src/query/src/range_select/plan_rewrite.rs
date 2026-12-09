@@ -243,7 +243,7 @@ fn evaluate_expr_to_millisecond(
 /// 1. NOW: align to current execute time
 /// 2. Timestamp string: align to specific timestamp
 /// 3. An expr can be evaluated at the logical plan stage (e.g. `now() - INTERVAL '1' day`)
-/// 4. leave empty (as Default Option): align to unix epoch 0 (timezone aware)
+/// 4. leave empty (as Default Option): align to local midnight in the zone's standard time
 fn parse_align_to(
     args: &[Expr],
     i: usize,
@@ -260,7 +260,7 @@ fn parse_align_to(
                 .map(|dt| dt.timestamp_millis())
                 .unwrap_or_else(|| Timestamp::current_millis().value()));
         }
-        // default align to local midnight in the session timezone
+        // default align to local midnight in the zone's standard time
         "" => {
             let Some(timezone) = timezone else {
                 return Ok(0);
@@ -1814,13 +1814,13 @@ mod test {
             )
             .unwrap()
         );
-        // Singapore was +07:30 in 1970
+        // Almaty was +06:00 at the scheduled time and has been +05:00 since 2024-03-01
         assert_eq!(
-            -28800 * 1000,
+            -21600 * 1000,
             parse_align_to(
                 &args,
                 0,
-                Some(&Timezone::from_tz_string("Asia/Singapore").unwrap()),
+                Some(&Timezone::from_tz_string("Asia/Almaty").unwrap()),
                 Some(scheduled_time)
             )
             .unwrap()

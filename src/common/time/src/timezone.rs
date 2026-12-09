@@ -14,7 +14,7 @@
 
 use std::fmt::Display;
 
-use chrono::{DateTime, FixedOffset, TimeZone, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Offset, TimeZone, Utc};
 use chrono_tz::{OffsetComponents, Tz};
 use once_cell::sync::OnceCell;
 use snafu::{OptionExt, ResultExt};
@@ -138,14 +138,32 @@ impl Timezone {
         }
     }
 
-    /// Returns the zone's standard (non-DST) offset in seconds at `at`, as tzdata defines it.
+    /// Returns the zone's standard (non-DST) offset in seconds at `at`.
+    ///
+    /// Within the base period in effect at `at`, takes the smallest offset seen on at least three
+    /// month starts of that year, rather than tzdata's base offset alone: tzdata marks Irish winter
+    /// time as negative DST, and short shifts such as Morocco's Ramadan time must not count as
+    /// standard time. Falls back to the base offset when no offset reaches three month starts.
     pub fn standard_offset_at(&self, at: DateTime<Utc>) -> i64 {
         match self {
             Self::Offset(offset) => offset.local_minus_utc().into(),
-            Self::Named(tz) => tz
-                .offset_from_utc_datetime(&at.naive_utc())
-                .base_utc_offset()
-                .num_seconds(),
+            Self::Named(tz) => {
+                let base_at = tz
+                    .offset_from_utc_datetime(&at.naive_utc())
+                    .base_utc_offset();
+                let offsets: Vec<i64> = (1..=12)
+                    .filter_map(|month| Utc.with_ymd_and_hms(at.year(), month, 1, 0, 0, 0).single())
+                    .map(|moment| tz.offset_from_utc_datetime(&moment.naive_utc()))
+                    .filter(|offset| offset.base_utc_offset() == base_at)
+                    .map(|offset| i64::from(offset.fix().local_minus_utc()))
+                    .collect();
+                offsets
+                    .iter()
+                    .filter(|offset| offsets.iter().filter(|other| other == offset).count() >= 3)
+                    .min()
+                    .copied()
+                    .unwrap_or_else(|| base_at.num_seconds())
+            }
         }
     }
 }
@@ -175,8 +193,7 @@ mod tests {
         let summer = Utc.with_ymd_and_hms(2026, 7, 15, 0, 0, 0).unwrap();
         let cases = [
             ("Europe/London", 0),
-            // tzdata treats Irish summer time as standard and winter time as negative DST
-            ("Europe/Dublin", 3600),
+            ("Europe/Dublin", 0),
             ("Europe/Lisbon", 0),
             ("Asia/Singapore", 8 * 3600),
             ("Asia/Kathmandu", 5 * 3600 + 45 * 60),
