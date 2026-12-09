@@ -14,7 +14,7 @@
 
 //! Tests for regions whose WAL options select the object store WAL.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -574,7 +574,6 @@ pub(crate) async fn count_ssts(store: &ObjectStore, region_dir: &str) -> usize {
         .count()
 }
 
-/// The late commit of a stale writer.
 enum StaleCommit {
     Request(RegionRequest),
     /// Ends staging that staged an edit.
@@ -670,7 +669,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     let ssts = count_ssts(&store, &region_dir).await;
 
     let engine = old_leader.clone();
-    let commit = tokio::spawn(async move {
+    let mut commit = tokio::spawn(async move {
         match commit {
             StaleCommit::Request(request) => {
                 engine.handle_request(region_id, request).await.map(|_| ())
@@ -685,7 +684,10 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
             },
         }
     });
-    blocker.wait_until_blocked().await;
+    tokio::select! {
+        _ = blocker.wait_until_blocked() => {}
+        result = &mut commit => panic!("The commit returned before its write: {result:?}"),
+    }
     let version = region.version_control.current().version;
 
     let new_holder = env
@@ -718,16 +720,20 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
         let mut manager = held.manifest_ctx.manifest_manager.write().await;
         assert_eq!(blocked_version, manager.last_version());
         manager.wait_for_pending_checkpoint().await;
-        while store.exists(&delta).await.unwrap() {
-            manager
-                .update_with_verification(nop_action(), false, true, || false)
-                .await
-                .unwrap();
-            manager.wait_for_pending_checkpoint().await;
-        }
+        assert!(store.exists(&delta).await.unwrap());
+        // The checkpoint of the next version deletes the blocked version's name.
+        manager
+            .update_with_verification(nop_action(), false, true, || false)
+            .await
+            .unwrap();
+        manager.wait_for_pending_checkpoint().await;
+        assert!(!store.exists(&delta).await.unwrap());
     }
-    let files = manifest_file_ids(&held).await;
+    // Rows the new holder acknowledges after its flush stay in the WAL across the late commit.
+    put_rows(&new_holder, region_id, rows(12)).await;
+    let held_manifest = held.manifest_ctx.manifest().await;
     let entry_ids = stored_entry_ids(&log_store, region_id).await;
+    assert!(!entry_ids.is_empty());
 
     if awaiting_leader_lease {
         assert!(region.manifest_ctx.awaits_leader_lease());
@@ -770,20 +776,35 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     // The late delta lies below the new holder's checkpoint, so a reopen ignores it.
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
     let reopened = new_holder.get_region(region_id).unwrap();
-    assert_eq!(files, manifest_file_ids(&reopened).await);
-    assert_eq!(12, count_rows(&new_holder, region_id).await);
+    assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
+    let expected: Vec<_> = (0..15).map(|i| (i, i as f64)).collect();
+    assert_eq!(expected, tags_and_fields(&new_holder, region_id).await);
 }
 
-/// Returns the ids of the files in the manifest of `region`.
-async fn manifest_file_ids(region: &MitoRegionRef) -> HashSet<FileId> {
-    region
-        .manifest_ctx
-        .manifest()
+/// Returns the tag and the field of every row of the region, ordered by tag.
+async fn tags_and_fields(engine: &MitoEngine, region_id: RegionId) -> Vec<(usize, f64)> {
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
         .await
-        .files
-        .keys()
-        .copied()
-        .collect()
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let mut rows: Vec<(usize, f64)> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .iter_column_as_string(0)
+                .zip(batch.iter_column_as_string(1))
+                .map(|(tag, field)| {
+                    (
+                        tag.unwrap().parse().unwrap(),
+                        field.unwrap().parse().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    rows.sort_by_key(|(tag, _)| *tag);
+    rows
 }
 
 #[tokio::test]
