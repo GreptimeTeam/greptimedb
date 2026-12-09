@@ -142,6 +142,15 @@ fn queries(start: i64, end: i64) -> Vec<(String, Plan)> {
             ),
             Plan::Bucket,
         ),
+        // A cast to a time zone shifts the epoch value, so the bucket no longer gives the
+        // slice of the row.
+        (
+            format!(
+                "SELECT date_bin('20 minutes', arrow_cast(ts, 'Timestamp(Nanosecond, Some(\"+08:00\"))')) \
+                 AS b, count(*), sum(v) FROM {TABLE} WHERE {range} GROUP BY b ORDER BY b"
+            ),
+            Plan::Added,
+        ),
         // Buckets that cross slice boundaries.
         (
             format!(
