@@ -17,12 +17,11 @@ use std::sync::Arc;
 use api::v1::region::region_server::Region as RegionServer;
 use api::v1::region::{RegionRequest, RegionResponse, region_request};
 use async_trait::async_trait;
-use common_error::ext::ErrorExt;
 use common_runtime::Runtime;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::tracing::info_span;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
-use common_telemetry::{debug, error, warn};
+use common_telemetry::warn;
 use snafu::{OptionExt, ResultExt};
 use tonic::{Request, Response, Status};
 
@@ -73,20 +72,14 @@ impl RegionServerRequestHandler {
         //   - Obtaining a `JoinHandle` to get the panic message (if there's any).
         //     From its docs, `JoinHandle` is cancel safe. The task keeps running even it's handle been dropped.
         // 2. avoid the handler blocks the gRPC runtime incidentally.
+        //
+        // The error itself is not logged here: the tonic status conversion in
+        // `RegionServer::handle` logs it once.
         let handle = self.runtime.spawn(async move {
             handler
                 .handle_region_request(request)
                 .trace(tracing_context.attach(info_span!("RegionServerRequestHandler::handle")))
                 .await
-                .map_err(|e| {
-                    if e.status_code().should_log_error() {
-                        error!(e; "Failed to handle request");
-                    } else {
-                        // Currently, we still print a debug log.
-                        debug!("Failed to handle request, err: {}", e);
-                    }
-                    e
-                })
         });
 
         handle.await.context(JoinTaskSnafu)?

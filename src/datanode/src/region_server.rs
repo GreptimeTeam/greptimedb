@@ -711,7 +711,6 @@ impl RegionServer {
                     response.extensions.extend(result.extensions);
                 }
                 Err(error) => {
-                    log_batch_write_error(&error, index);
                     response.failures.push((index, error));
                 }
             }
@@ -826,7 +825,6 @@ impl RegionServer {
                     response.affected_rows += result.affected_rows;
                 }
                 Err(error) => {
-                    log_batch_write_error(&error, indices[group.request_indices[0]].0);
                     let error = Arc::new(error);
                     response
                         .failures
@@ -909,7 +907,6 @@ impl RegionServer {
                         response.extensions.extend(result.extensions);
                     }
                     Err(error) => {
-                        log_batch_write_error(&error, request_indices[0]);
                         let error = Arc::new(error);
                         response
                             .failures
@@ -1264,7 +1261,13 @@ impl RegionServer {
             if (!accept_partial_result || entry_count == 1)
                 && let Some((_, error)) = result.failures.drain(..).min_by_key(|(index, _)| *index)
             {
+                // The gRPC boundary logs the converted status, so do not log it here too.
                 return Err(BoxedError::new(error)).context(ExecuteGrpcRequestSnafu);
+            }
+            // Failures carried inside a successful partial response never reach the gRPC
+            // boundary as an error, so log each one here.
+            for (index, error) in &result.failures {
+                log_batch_write_error(error, *index);
             }
         }
         Ok(encode_batch_write_response(result))

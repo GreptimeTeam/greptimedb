@@ -270,7 +270,13 @@ macro_rules! define_into_tonic_status {
                     GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
                 };
 
-                common_telemetry::error!(err; "Failed to handle request");
+                // Failures that deserve an error line are logged here, once. Client errors
+                // keep a debug line so malformed requests do not fill the error log.
+                if err.status_code().should_log_error() {
+                    common_telemetry::error!(err; "Failed to handle request");
+                } else {
+                    common_telemetry::debug!("Failed to handle request, err: {:?}", err);
+                }
 
                 let mut headers = HeaderMap::<HeaderValue>::with_capacity(3);
 
