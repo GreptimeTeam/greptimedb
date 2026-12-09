@@ -2077,6 +2077,65 @@ async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool)
     }
 }
 
+/// A catchup whose caller gives up after the catchup committed, here while the commit's hook runs,
+/// still applies its edit and makes the region writable: the receiver is observed only before the
+/// commit.
+#[rstest]
+#[case::replayed(false)]
+#[case::handed_over(true)]
+#[tokio::test]
+async fn test_catchup_abandoned_after_its_commit_still_promotes(#[case] handover: bool) {
+    let mut env = TestEnv::with_prefix("catchup-abandoned-after-commit")
+        .await
+        .with_node_id(1);
+    let hook = Arc::new(BlockingManifestHook::default());
+    let plugins = Plugins::new();
+    plugins.insert::<RegionHookRef>(hook.clone());
+    let engine = env
+        .create_engine_with_log_store_and_plugins(
+            MitoConfig::default(),
+            new_log_store().await,
+            plugins,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    create_leased_region_on(&engine, region_id).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let version = next_manifest_version(&region).await;
+    hook.armed.store(true, Ordering::Relaxed);
+    let catchup = {
+        let engine = engine.clone();
+        let request = RegionRequest::Catchup(RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            entry_id: handover.then_some(0),
+            ..Default::default()
+        });
+        tokio::spawn(async move { engine.handle_request(region_id, request).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), hook.entered.notified())
+        .await
+        .unwrap();
+    let (held_version, _) = hook.held.lock().unwrap().take().unwrap();
+    assert_eq!(version, held_version);
+
+    // The caller gives up, which drops the catchup's reply receiver.
+    catchup.abort();
+    assert!(catchup.await.unwrap_err().is_cancelled());
+    hook.release.notify_one();
+
+    wait_until(|| {
+        !region.manifest_ctx.is_catching_up() && !engine.is_region_catching_up(region_id)
+    })
+    .await;
+    assert!(Arc::ptr_eq(&region, &engine.get_region(region_id).unwrap()));
+    assert!(region.is_writable());
+    assert_eq!(version + 1, next_manifest_version(&region).await);
+}
+
 /// A catchup again fires the hook of its commit once it holds no manifest lock, so a hook that
 /// reads the manifest is not queued behind a writer that waits for the old instance's lock, and
 /// no Leader lease promotes the replacement while the hook runs.

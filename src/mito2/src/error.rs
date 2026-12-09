@@ -1404,7 +1404,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Region {} catchup is abandoned by its caller", region_id))]
+    #[snafu(display("The catchup of region {} is abandoned by its caller", region_id))]
     CatchupAbandoned {
         region_id: RegionId,
         #[snafu(implicit)]
