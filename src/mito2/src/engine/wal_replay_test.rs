@@ -37,12 +37,13 @@ use crate::test_util::{
     CreateRequestBuilder, TestEnv, reopen_region, sparse_metric_create_request,
 };
 
-/// A sparse put whose decimal column carries an out-of-range precision is refused before its WAL
-/// entry, so the region worker keeps serving and a WAL replay only sees the valid put.
+/// A sparse put whose decimal column carries an out-of-range precision, or whose native JSON
+/// column holds a decimal (NULL value included), is refused before its WAL entry, so the region
+/// worker keeps serving and a WAL replay only sees the valid put.
 #[tokio::test]
-async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
+async fn test_sparse_put_rejects_invalid_decimal_types() -> WhateverResult<()> {
     use api::v1::column_data_type_extension::TypeExt;
-    use api::v1::{ColumnDataTypeExtension, DecimalTypeExtension, Row, Value};
+    use api::v1::{ColumnDataTypeExtension, JsonNativeTypeExtension, Row, Value};
 
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
@@ -65,7 +66,7 @@ async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
         .await?;
     let metadata = engine.get_region(region_id).unwrap().metadata();
     let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
-    let put = |precision: i32, scale: i32, ts: i64| {
+    let put = |field_column: api::v1::ColumnSchema, field_value: Option<ValueData>, ts: i64| {
         let schema = vec![
             api::v1::ColumnSchema {
                 column_name: "__primary_key".into(),
@@ -79,28 +80,15 @@ async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
                 semantic_type: SemanticType::Timestamp as i32,
                 ..Default::default()
             },
-            api::v1::ColumnSchema {
-                column_name: field.clone(),
-                datatype: ColumnDataType::Decimal128 as i32,
-                semantic_type: SemanticType::Field as i32,
-                datatype_extension: Some(ColumnDataTypeExtension {
-                    type_ext: Some(TypeExt::DecimalType(DecimalTypeExtension {
-                        precision,
-                        scale,
-                    })),
-                }),
-                ..Default::default()
-            },
+            field_column,
         ];
         let values = [
-            ValueData::BinaryValue(key.clone()),
-            ValueData::TimestampMillisecondValue(ts),
-            ValueData::Decimal128Value(api::v1::Decimal128 { hi: 0, lo: 12345 }),
+            Some(ValueData::BinaryValue(key.clone())),
+            Some(ValueData::TimestampMillisecondValue(ts)),
+            field_value,
         ]
         .into_iter()
-        .map(|value| Value {
-            value_data: Some(value),
-        })
+        .map(|value_data| Value { value_data })
         .collect();
         RegionRequest::Put(RegionPutRequest {
             rows: Rows {
@@ -114,11 +102,35 @@ async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
             partition_expr_version: None,
         })
     };
-    let Err(error) = engine.handle_request(region_id, put(65, 30, 1000)).await else {
-        panic!("a put with an invalid decimal type must be refused");
+    let valid_decimal = decimal_column(&field, REGION_DECIMAL_PRECISION);
+    let json_of_decimal = api::v1::ColumnSchema {
+        datatype: ColumnDataType::Json as i32,
+        datatype_extension: Some(ColumnDataTypeExtension {
+            type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                datatype: valid_decimal.datatype,
+                datatype_extension: valid_decimal.datatype_extension.clone().map(Box::new),
+            }))),
+        }),
+        ..valid_decimal.clone()
     };
-    assert_eq!(StatusCode::InvalidArguments, error.status_code(), "{error}");
-    engine.handle_request(region_id, put(10, 2, 2000)).await?;
+    for (invalid_column, value) in [
+        (
+            decimal_column(&field, INVALID_DECIMAL_PRECISION),
+            decimal_value(),
+        ),
+        (json_of_decimal, None),
+    ] {
+        let Err(error) = engine
+            .handle_request(region_id, put(invalid_column, value, 1000))
+            .await
+        else {
+            panic!("a put with an invalid decimal type must be refused");
+        };
+        assert_eq!(StatusCode::InvalidArguments, error.status_code(), "{error}");
+    }
+    engine
+        .handle_request(region_id, put(valid_decimal, decimal_value(), 2000))
+        .await?;
 
     reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
     let rows = RecordBatches::try_collect(
@@ -130,6 +142,9 @@ async fn test_sparse_put_rejects_invalid_decimal_type() -> WhateverResult<()> {
     assert_eq!(1, rows.iter().map(|b| b.num_rows()).sum::<usize>());
     Ok(())
 }
+
+/// A decimal precision above the largest one Decimal128 supports (38).
+const INVALID_DECIMAL_PRECISION: i32 = 65;
 
 /// Releases before gRPC types were checked read a decimal precision with `as u8`, so a column of
 /// `Decimal(266, 2)` was taken for the region's `Decimal(10, 2)` and the put reached the WAL.
