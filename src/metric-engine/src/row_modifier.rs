@@ -30,9 +30,6 @@ use store_api::storage::{ColumnId, TableId};
 
 use crate::error::{DecodeRowValueSnafu, EncodePrimaryKeySnafu, Result, TableIdCountMismatchSnafu};
 
-/// Label count kept inline when collecting decoded primary keys of one row.
-const PRIMARY_KEY_INLINE_CAPACITY: usize = 16;
-
 /// A row modifier modifies [`Rows`].
 ///
 /// - For [`PrimaryKeyEncoding::Sparse`] encoding,
@@ -109,12 +106,10 @@ impl RowModifier {
             self.codec
                 .encode_to_vec(internal_columns.into_iter(), &mut buffer)
                 .context(EncodePrimaryKeySnafu)?;
-            let primary_keys = row_iter
-                .primary_keys()
-                .collect::<Result<SmallVec<[_; PRIMARY_KEY_INLINE_CAPACITY]>>>()?;
-            self.codec
-                .encode_to_vec(primary_keys.into_iter(), &mut buffer)
-                .context(EncodePrimaryKeySnafu)?;
+            itertools::process_results(row_iter.primary_keys(), |primary_keys| {
+                self.codec.encode_to_vec(primary_keys, &mut buffer)
+            })?
+            .context(EncodePrimaryKeySnafu)?;
 
             values.push(ValueData::BinaryValue(buffer.clone()).into());
             values.extend(row_iter.remaining());
