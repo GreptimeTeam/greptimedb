@@ -203,8 +203,8 @@ pub(crate) async fn count_rows(engine: &MitoEngine, region_id: RegionId) -> usiz
         .sum()
 }
 
-/// Returns every row of the region as a table, so two scans can be compared
-/// row by row.
+/// Returns every row of the region as a table. The scan order is unspecified, so
+/// compare tables through [`sorted_lines`].
 pub(crate) async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
@@ -215,6 +215,14 @@ pub(crate) async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> Strin
         .unwrap()
         .pretty_print()
         .unwrap()
+}
+
+/// Returns the lines of a table that [scan_rows] printed in sorted order, since the order of a
+/// scan's rows is unspecified.
+pub(crate) fn sorted_lines(table: &str) -> Vec<&str> {
+    let mut lines: Vec<_> = table.lines().collect();
+    lines.sort_unstable();
+    lines
 }
 
 /// Returns the ids of the entries the store still hands out for `region_id`.
@@ -598,10 +606,11 @@ enum StaleCommit {
 
 /// A commit is stale because the Leader deadline of its writer passes while it is written, or,
 /// with `awaiting_leader_lease`, because a catchup made its writer writable and no Leader lease
-/// confirmed it; the cases cover the commits such a writer still makes: a full flush requested
-/// while it is downgrading, and the flush of its close. Meanwhile a new holder of the region commits the same version with
-/// a catchup, acknowledges rows that stay in the WAL, and checkpoint cleanup deletes the version's
-/// name.
+/// confirmed it. The cases cover the commits a stale writer still makes: a flush, a compaction,
+/// a truncate, or the staged edit of a Leader role change while the deadline passes; a flush
+/// while downgrading, or the flush of a close, while it awaits the lease. Meanwhile a new
+/// holder commits the same version with a catchup, acknowledges rows that stay in the WAL, and
+/// checkpoint cleanup deletes the version's name.
 #[rstest]
 #[case::flush(
     StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
@@ -830,14 +839,6 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
     let rows = scan_rows(&new_holder, region_id).await;
     assert_eq!(expected_rows, sorted_lines(&rows));
-}
-
-/// Returns the lines of a table that [scan_rows] printed in sorted order, since the order of a
-/// scan's rows is unspecified.
-pub(crate) fn sorted_lines(table: &str) -> Vec<&str> {
-    let mut lines: Vec<_> = table.lines().collect();
-    lines.sort_unstable();
-    lines
 }
 
 #[tokio::test]
