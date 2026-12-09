@@ -1138,15 +1138,16 @@ fn normalize_field_access_after_subscript(stmt: &mut DfStatement, normalize_iden
 }
 
 /// Folds unquoted identifiers with GreptimeDB's identifier rule
-/// ([sql::ast::normalize_ident], Unicode lowercase) before DataFusion plans the
+/// ([sql::ast::normalize_ident], ASCII lowercase) before DataFusion plans the
 /// statement.
 ///
-/// DataFusion's own normalizer (`datafusion/sql/src/utils.rs`) folds ASCII
+/// DataFusion's own normalizer (`datafusion/sql/src/utils.rs`) also folds ASCII
 /// only, and that fork is a dependency checkout, not part of this workspace.
-/// Folding here first makes its ASCII fold a no-op, so planning resolves the
-/// same name DDL stored and `table_idents_to_full_name` computed. Only names
-/// that take part in resolution are folded - relation names and column
-/// references - so aliases keep the spelling the user wrote.
+/// Folding here first keeps planning on the same name DDL stored and
+/// `table_idents_to_full_name` computed, including when DataFusion is configured
+/// not to normalize. Only names that take part in resolution are folded -
+/// relation names and column references - so aliases keep the spelling the user
+/// wrote.
 fn fold_identifiers_for_planning(stmt: &mut DfStatement) {
     let DfStatement::Statement(stmt) = stmt else {
         return;
@@ -2965,5 +2966,26 @@ mod tests {
         assert_eq!(types.get("$1"), Some(&Some(DataType::Int64)));
         assert_eq!(types.get("$2"), Some(&Some(DataType::Float64)));
         assert_eq!(types.get("$3"), Some(&Some(DataType::Int16)));
+    }
+
+    /// A derived column keeps the name the subquery published, so a reference to
+    /// it must fold the same way: an alias folded on one side only leaves the
+    /// column unresolved.
+    #[tokio::test]
+    async fn test_subquery_alias_and_reference_fold_together() {
+        for (sql, expected) in [
+            ("SELECT KPI FROM (SELECT 1 AS KPI) t", "kpi"),
+            ("SELECT Значение FROM (SELECT 1 AS Значение) t", "Значение"),
+        ] {
+            let plan = parse_sql_to_plan(sql).await;
+
+            assert_eq!(1, plan.schema().fields().len(), "{sql}");
+            assert_eq!(
+                expected,
+                plan.schema().field(0).name(),
+                "{sql}\n{}",
+                plan.display_indent()
+            );
+        }
     }
 }

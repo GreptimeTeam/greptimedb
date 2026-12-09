@@ -59,11 +59,11 @@ pub fn new_query_engine_with_table(table: TableRef) -> QueryEngineRef {
     .query_engine()
 }
 
-/// A table stored under the name the old DDL derived from unquoted `KPI`
-/// (`kpi`) must be reachable by that spelling through real planning and
-/// execution, not just by an AST-level name comparison.
+/// InfluxDB ingestion stores the measurement and field names it receives
+/// verbatim, so a table written as `Датчик.Значение` is only reachable when
+/// planning folds ASCII alone and lets the non-ASCII letters through.
 #[tokio::test]
-async fn test_select_resolves_a_legacy_unicode_folded_table_name() {
+async fn test_select_resolves_an_ingested_non_ascii_table_and_column() {
     use std::sync::Arc;
 
     use arrow::array::{Array, StringArray};
@@ -73,22 +73,22 @@ async fn test_select_resolves_a_legacy_unicode_folded_table_name() {
     use table::test_util::MemTable;
 
     let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        "sentinel",
+        "Значение",
         ConcreteDataType::string_datatype(),
         false,
     )]));
     let columns: Vec<VectorRef> = vec![Arc::new(StringVector::from_slice(&["found"]))];
     let recordbatch = RecordBatch::new(schema, columns).unwrap();
-    let engine = new_query_engine_with_table(MemTable::table("kpi", recordbatch));
+    let engine = new_query_engine_with_table(MemTable::table("Датчик", recordbatch));
 
-    let batches = exec_selection(engine, "SELECT sentinel FROM \u{212A}PI").await;
+    let batches = exec_selection(engine, "SELECT Значение FROM Датчик").await;
 
     assert_eq!(1, batches.len());
-    let sentinel = batches[0]
+    let values = batches[0]
         .column(0)
         .as_any()
         .downcast_ref::<StringArray>()
-        .expect("sentinel column is a string array");
-    assert_eq!(1, sentinel.len());
-    assert_eq!("found", sentinel.value(0));
+        .expect("the field is a string array");
+    assert_eq!(1, values.len());
+    assert_eq!("found", values.value(0));
 }

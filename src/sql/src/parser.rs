@@ -466,8 +466,8 @@ mod tests {
         let crate::ast::ObjectNamePart::Identifier(stored) = &name.0[0] else {
             unreachable!()
         };
-        // Unicode folding: an unquoted Kelvin sign lowercases to `k`.
-        assert_eq!("kpi", stored.value);
+        // ASCII folding only: the Kelvin sign keeps its spelling, `PI` folds.
+        assert_eq!("\u{212A}pi", stored.value);
 
         let stmt = ParserContext::create_with_dialect(
             "SELECT * FROM \u{212A}PI",

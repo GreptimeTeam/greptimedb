@@ -1070,10 +1070,10 @@ mod tests {
     }
 
     /// `DROP TABLE` resolves each name with `table_idents_to_full_name` and
-    /// then looks the table up in the catalog; a legacy table stored as `kpi`
-    /// must be the one an unquoted Kelvin-sign `KPI` refers to.
+    /// then looks the table up in the catalog; a table ingestion stored as
+    /// `Датчик` must be the one an unquoted `Датчик` refers to.
     #[tokio::test]
-    async fn test_drop_table_resolves_a_legacy_unicode_folded_name() {
+    async fn test_drop_table_resolves_a_non_ascii_name() {
         use std::sync::Arc;
 
         use catalog::memory::MemoryCatalogManager;
@@ -1086,7 +1086,7 @@ mod tests {
         use table::dist_table::DummyDataSource;
         use table::metadata::FilterPushDownType;
 
-        let table_info = crate::test_util::new_test_table_info(1, "kpi", [0].into_iter());
+        let table_info = crate::test_util::new_test_table_info(1, "Датчик", [0].into_iter());
         let table = Arc::new(table::Table::new(
             Arc::new(table_info),
             FilterPushDownType::Unsupported,
@@ -1097,14 +1097,14 @@ mod tests {
             .register_table_sync(RegisterTableRequest {
                 catalog: DEFAULT_CATALOG_NAME.to_string(),
                 schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: "kpi".to_string(),
+                table_name: "Датчик".to_string(),
                 table_id: 1,
                 table,
             })
             .unwrap();
 
         let stmt = ParserContext::create_with_dialect(
-            "DROP TABLE \u{212A}PI",
+            "DROP TABLE Датчик",
             &GreptimeDbDialect {},
             ParseOptions::default(),
         )
@@ -1120,14 +1120,14 @@ mod tests {
             let (catalog, schema, table) =
                 super::table_idents_to_full_name(name, &query_ctx).unwrap();
             // The lookup `drop_tables` performs: a miss means the drop is
-            // rejected as "table not found" instead of targeting `kpi`.
+            // rejected as "table not found" instead of targeting `Датчик`.
             let found = catalog_manager
                 .table(&catalog, &schema, &table, Some(&query_ctx))
                 .await
                 .unwrap();
             assert!(
                 found.is_some(),
-                "DROP TABLE must find the legacy table stored as `kpi`"
+                "DROP TABLE must find the table stored as `Датчик`"
             );
             resolved.push((catalog, schema, table));
         }
@@ -1136,7 +1136,7 @@ mod tests {
             vec![(
                 "greptime".to_string(),
                 "public".to_string(),
-                "kpi".to_string()
+                "Датчик".to_string()
             )],
             resolved
         );

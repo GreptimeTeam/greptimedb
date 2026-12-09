@@ -21,7 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use common_error::ext::BoxedError;
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use serde_json::Value;
 use snafu::ResultExt;
 
@@ -41,6 +41,7 @@ use crate::data::export_v2::manifest::{
 use crate::data::export_v2::schema::{DDL_DIR, SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
 use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema, encode_path_segment};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
+use crate::data::resolve_requested_schema;
 use crate::data::schema_export::append_schema_ddl;
 use crate::data::snapshot_storage::{
     OpenDalStorage, SnapshotStorage, validate_snapshot_uri, validate_uri,
@@ -486,74 +487,81 @@ impl ExportCreate {
         // 1. Check if snapshot exists
         let exists = self.storage.exists().await?;
 
-        if exists {
-            if self.config.force {
-                info!("Deleting existing snapshot (--force)");
-                self.storage.delete_snapshot().await?;
-            } else {
-                // Resume mode - read existing manifest
-                let mut manifest = self.storage.read_manifest().await?;
+        if exists && !self.config.force {
+            // Resume mode - read existing manifest
+            let mut manifest = self.storage.read_manifest().await?;
 
-                // Check version compatibility
-                if manifest.validate_layout().is_err() {
-                    return ManifestVersionMismatchSnafu {
-                        expected: MANIFEST_VERSION,
-                        found: manifest.version,
-                    }
-                    .fail();
+            // Check version compatibility
+            if manifest.validate_layout().is_err() {
+                return ManifestVersionMismatchSnafu {
+                    expected: MANIFEST_VERSION,
+                    found: manifest.version,
                 }
+                .fail();
+            }
 
-                validate_resume_config(&manifest, &self.config)?;
-                if manifest.is_packed() {
-                    require_metric_export_format(manifest.format)?;
-                    self.database_client
-                        .require_packed_export()
-                        .await
-                        .context(DatabaseSnafu)?;
-                }
+            validate_resume_config(&manifest, &self.config)?;
+            if manifest.is_packed() {
+                require_metric_export_format(manifest.format)?;
+                self.database_client
+                    .require_packed_export()
+                    .await
+                    .context(DatabaseSnafu)?;
+            }
 
-                info!(
-                    "Resuming existing snapshot: {} (completed: {}/{} chunks)",
-                    manifest.snapshot_id,
-                    manifest.completed_count(),
-                    manifest.chunks.len()
-                );
+            info!(
+                "Resuming existing snapshot: {} (completed: {}/{} chunks)",
+                manifest.snapshot_id,
+                manifest.completed_count(),
+                manifest.chunks.len()
+            );
 
-                if manifest.is_complete() {
-                    info!("Snapshot is already complete");
-                    return Ok(());
-                }
-
-                if manifest.schema_only {
-                    return Ok(());
-                }
-
-                // A snapshot created before this check may already hold colliding
-                // schemas; refuse to keep writing into their shared directories.
-                ensure_distinct_export_paths(&manifest.schemas)?;
-
-                let progress = build_progress_reporter(self.config.progress);
-                export_data(
-                    self.storage.as_ref(),
-                    &self.database_client,
-                    &mut manifest,
-                    ExportDataOptions {
-                        snapshot_uri: &self.config.snapshot_uri,
-                        storage_config: &self.config.storage_config,
-                        parallelism: self.config.parallelism,
-                        chunk_parallelism: self.config.chunk_parallelism,
-                        resume: true,
-                    },
-                    progress.as_ref(),
-                )
-                .await?;
+            if manifest.is_complete() {
+                info!("Snapshot is already complete");
                 return Ok(());
             }
+
+            if manifest.schema_only {
+                return Ok(());
+            }
+
+            // A snapshot created before this check may already hold colliding
+            // schemas; refuse to keep writing into their shared directories.
+            ensure_distinct_export_paths(&manifest.schemas)?;
+
+            let progress = build_progress_reporter(self.config.progress);
+            export_data(
+                self.storage.as_ref(),
+                &self.database_client,
+                &mut manifest,
+                ExportDataOptions {
+                    snapshot_uri: &self.config.snapshot_uri,
+                    storage_config: &self.config.storage_config,
+                    parallelism: self.config.parallelism,
+                    chunk_parallelism: self.config.chunk_parallelism,
+                    resume: true,
+                },
+                progress.as_ref(),
+            )
+            .await?;
+            return Ok(());
         }
 
-        // 2. Get schema list
+        // 2. Resolve the schema selection and reject colliding export paths before
+        // `--force` discards the snapshot that is there now.
         let extractor = SchemaExtractor::new(&self.database_client, &self.config.catalog);
         let schema_snapshot = extractor.extract(self.config.schemas.as_deref()).await?;
+        let schema_names: Vec<String> = schema_snapshot
+            .schemas
+            .iter()
+            .map(|schema| schema.name.clone())
+            .collect();
+        ensure_distinct_export_paths(&schema_names)?;
+
+        if exists {
+            info!("Deleting existing snapshot (--force)");
+            self.storage.delete_snapshot().await?;
+        }
 
         self.create_snapshot(schema_snapshot).await
     }
@@ -805,9 +813,11 @@ fn validate_resume_config(manifest: &Manifest, config: &ExportConfig) -> Result<
     }
 
     // If no schema filter is provided on resume, inherit the existing snapshot
-    // selection instead of reinterpreting the request as "all schemas".
+    // selection instead of reinterpreting the request as "all schemas". A filter
+    // is compared by schema identity, not by the spelling the user typed.
     if let Some(requested_schemas) = &config.schemas
-        && !schema_selection_matches(&manifest.schemas, requested_schemas)
+        && !resolve_schema_selection(&manifest.schemas, requested_schemas)
+            .is_ok_and(|resolved| schema_selection_matches(&manifest.schemas, &resolved))
     {
         return ResumeConfigMismatchSnafu {
             field: "schemas",
@@ -853,6 +863,31 @@ fn validate_resume_config(manifest: &Manifest, config: &ExportConfig) -> Result<
     }
 
     Ok(())
+}
+
+/// Maps requested spellings onto the names the snapshot stores: an exact name
+/// wins, otherwise a unique case-insensitive match is accepted.
+fn resolve_schema_selection(
+    existing: &[String],
+    requested: &[String],
+) -> std::result::Result<Vec<String>, Vec<String>> {
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+
+    for schema in requested {
+        let (name, legacy_warning) =
+            resolve_requested_schema(schema, existing, |stored, typed| {
+                stored.eq_ignore_ascii_case(typed)
+            })?;
+        if let Some(warning) = legacy_warning {
+            warn!("{warning}");
+        }
+        if seen.insert(name.clone()) {
+            resolved.push(name.clone());
+        }
+    }
+
+    Ok(resolved)
 }
 
 fn schema_selection_matches(existing: &[String], requested: &[String]) -> bool {
@@ -1860,7 +1895,11 @@ mod tests {
 
         assert!(validate_resume_config(&manifest, &config).is_ok());
 
+        // Another spelling of a stored schema is the same selection on resume.
         config.schemas = Some(vec!["analytics".to_string(), "PUBLIC".to_string()]);
+        assert!(validate_resume_config(&manifest, &config).is_ok());
+
+        config.schemas = Some(vec!["analytics".to_string(), "missing".to_string()]);
         assert!(
             validate_resume_config(&manifest, &config)
                 .unwrap_err()
@@ -1885,6 +1924,56 @@ mod tests {
         assert!(validate_resume_config(&manifest, &config).is_ok());
         config.packed = false;
         assert!(validate_resume_config(&manifest, &config).is_ok());
+    }
+
+    fn resume_config(schemas: Option<Vec<&str>>) -> ExportConfig {
+        ExportConfig {
+            catalog: "greptime".to_string(),
+            schemas: schemas.map(|schemas| schemas.into_iter().map(str::to_string).collect()),
+            schema_only: false,
+            format: DataFormat::Parquet,
+            packed: false,
+            force: false,
+            time_range: TimeRange::unbounded(),
+            chunk_time_window: None,
+            parallelism: 1,
+            chunk_parallelism: 1,
+            progress: ProgressMode::Auto,
+            snapshot_uri: "file:///tmp/snapshot".to_string(),
+            storage_config: ObjectStoreConfig::default(),
+        }
+    }
+
+    /// The snapshot stores `Prod`; resuming with `--schemas prod` selects that
+    /// schema, so the spelling alone must not reject the resume.
+    #[test]
+    fn test_validate_resume_config_accepts_a_schema_selection_in_another_case() {
+        let manifest = Manifest::new_for_export(
+            "greptime".to_string(),
+            vec!["Prod".to_string()],
+            false,
+            TimeRange::unbounded(),
+            DataFormat::Parquet,
+            None,
+        )
+        .unwrap();
+
+        assert!(validate_resume_config(&manifest, &resume_config(Some(vec!["prod"]))).is_ok());
+
+        // A snapshot holding both spellings cannot tell which one `PROD` means.
+        let ambiguous = Manifest::new_for_export(
+            "greptime".to_string(),
+            vec!["Prod".to_string(), "prod".to_string()],
+            false,
+            TimeRange::unbounded(),
+            DataFormat::Parquet,
+            None,
+        )
+        .unwrap();
+        let error = validate_resume_config(&ambiguous, &resume_config(Some(vec!["PROD"])))
+            .expect_err("an ambiguous spelling is not a schema selection")
+            .to_string();
+        assert!(error.contains("schemas"), "{error}");
     }
 
     #[test]
@@ -3019,6 +3108,34 @@ mod tests {
             std::fs::read_dir(root.path()).unwrap().count(),
             0,
             "a rejected export must leave no files behind"
+        );
+    }
+
+    /// `--force` replaces the snapshot in place, so a selection that cannot be
+    /// exported must be rejected before that snapshot is discarded.
+    #[tokio::test]
+    async fn test_force_keeps_the_existing_snapshot_when_the_selection_collides() {
+        let server = StubSqlServer::start(vec!["Prod", "prod"]).await;
+        let root = tempdir().unwrap();
+        export_create_for_test(&server.addr, root.path(), &["Prod"])
+            .run()
+            .await
+            .expect("the first export is valid");
+        let manifest_before = std::fs::read(root.path().join("manifest.json")).unwrap();
+
+        let mut forced = export_create_for_test(&server.addr, root.path(), &["Prod", "prod"]);
+        forced.config.force = true;
+        let error = forced
+            .run()
+            .await
+            .expect_err("Prod and prod must not share one snapshot")
+            .to_string();
+
+        assert!(error.contains("export these schemas separately"), "{error}");
+        assert_eq!(
+            manifest_before,
+            std::fs::read(root.path().join("manifest.json"))
+                .expect("--force must not delete the snapshot before validating the selection")
         );
     }
 
