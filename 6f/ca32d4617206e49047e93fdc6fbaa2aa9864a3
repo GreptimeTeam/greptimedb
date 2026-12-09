@@ -1,0 +1,21 @@
+src/table/src/requests.rs
+  s_17057bba187655::t_53069bfa1aaf91 45-49,56,328-334,1148-1170
+  s_17057bba187655::t_196e31cc21bff1 339
+  s_17057bba187655::t_4a57ce1f1db6fc 1171-1172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6fca32d4617206e49047e93fdc6fbaa2aa9864a3",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
