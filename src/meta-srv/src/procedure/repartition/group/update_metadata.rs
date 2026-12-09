@@ -69,11 +69,11 @@ impl State for UpdateMetadata {
                         "Failed to broadcast the invalidate table cache message during the exit staging regions"
                     );
                 };
-                // The drop needs no lock after the commit point and may wait for an
-                // unreachable datanode.
                 drop(guard);
+                // The parent persists its progress only after every group returns, so the
+                // group must not wait for a drop that may hang on an unreachable datanode.
                 if !retired_routes.is_empty() {
-                    Self::drop_retired_regions(ctx, &retired_routes).await;
+                    common_runtime::spawn_global(Self::drop_retired_regions(ctx, retired_routes));
                 }
                 ctx.update_update_metadata_elapsed(timer.elapsed());
                 Ok((Box::new(RepartitionEnd), Status::executing(false)))

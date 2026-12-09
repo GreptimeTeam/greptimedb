@@ -142,25 +142,33 @@ impl UpdateMetadata {
             .collect())
     }
 
-    /// Drops the regions retired by the group. A region left behind has no route, so it gets no
-    /// lease and its datanode closes it.
-    pub(crate) async fn drop_retired_regions(ctx: &Context, retired_routes: &[RegionRoute]) {
+    /// Returns the drop of the regions retired by the group. A region the drop misses has no
+    /// route, so it gets no lease and its datanode closes it; GC reclaims its files.
+    pub(crate) fn drop_retired_regions(
+        ctx: &Context,
+        retired_routes: Vec<RegionRoute>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let node_manager = ctx.node_manager.clone();
+        let leader_region_registry = ctx.leader_region_registry.clone();
         let table_id = ctx.persistent_ctx.table_id;
+        let group_id = ctx.persistent_ctx.group_id;
         let table = TableName {
             catalog_name: ctx.persistent_ctx.catalog_name.clone(),
             schema_name: ctx.persistent_ctx.schema_name.clone(),
             table_name: ctx.persistent_ctx.table_name.clone().unwrap_or_default(),
         };
-        if let Err(err) = DeallocateRegion::deallocate_regions(
-            &ctx.node_manager,
-            &ctx.leader_region_registry,
-            table,
-            table_id,
-            retired_routes,
-        )
-        .await
-        {
-            warn!(err; "Failed to drop the regions retired by repartition group {}, table_id: {}", ctx.persistent_ctx.group_id, table_id);
+        async move {
+            if let Err(err) = DeallocateRegion::deallocate_regions(
+                &node_manager,
+                &leader_region_registry,
+                table,
+                table_id,
+                &retired_routes,
+            )
+            .await
+            {
+                warn!(err; "Failed to drop the regions retired by repartition group {}, table_id: {}", group_id, table_id);
+            }
         }
     }
 }
@@ -325,7 +333,7 @@ mod tests {
             .exit_staging_regions(&mut ctx)
             .await
             .unwrap();
-        UpdateMetadata::drop_retired_regions(&ctx, &retired).await;
+        UpdateMetadata::drop_retired_regions(&ctx, retired).await;
 
         let (peer, request) = rx.try_recv().unwrap();
         assert_eq!(peer.id, 1);
