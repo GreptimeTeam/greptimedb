@@ -299,17 +299,18 @@ fn rewrite(
     // A group key that falls in one slice per group gives the slice of each group, so the
     // aggregation stays as planned. An extra key column doubles the cost of grouping
     // even when it adds no groups.
-    let bucket = if Arc::ptr_eq(&input, agg.input()) {
+    let buckets: Vec<_> = if Arc::ptr_eq(&input, agg.input()) {
         agg.group_expr()
             .expr()
             .iter()
             .enumerate()
-            .find_map(|(index, (expr, _))| {
+            .filter_map(|(index, (expr, _))| {
                 bucket_within_slice(expr, input_ts, ts_unit, (start, end))
                     .map(|(scale, stride)| (index, scale, stride))
             })
+            .collect()
     } else {
-        None
+        Vec::new()
     };
     let factor = ts_unit.factor() as i64;
     let Some(span) = end
@@ -318,16 +319,15 @@ fn rewrite(
     else {
         return skip("too_many_slices");
     };
-    let Some((width, fits_bucket)) =
-        slice_width(span, bucket.map(|(_, _, stride)| stride), store.fixed_width)
-    else {
+    let strides: Vec<_> = buckets.iter().map(|(_, _, stride)| *stride).collect();
+    let Some((width, bucket)) = slice_width(span, &strides, store.fixed_width) else {
         return skip(if span < HOUR_NANOS {
             "short_window"
         } else {
             "too_many_slices"
         });
     };
-    let bucket = bucket.filter(|_| fits_bucket);
+    let bucket = bucket.map(|i| buckets[i]);
     // Only a fixed width can be finer than the time index unit.
     if width % factor != 0 {
         return skip("slice_width");
@@ -559,13 +559,13 @@ fn bucket_within_slice(
     Some((scale, stride))
 }
 
-/// Chooses the slice width in nanoseconds for a window of `span` nanoseconds, and whether
-/// it is a multiple of `stride`, the stride of a bucket the aggregation groups by. Returns
-/// `None` for windows too short to gain from caching or too long for any width.
-fn slice_width(span: i64, stride: Option<i64>, fixed: Option<i64>) -> Option<(i64, bool)> {
-    let fits = |width: i64| stride.is_some_and(|stride| width % stride == 0);
+/// Chooses the slice width in nanoseconds for a window of `span` nanoseconds, and the
+/// first of `strides`, the strides of the buckets the aggregation groups by, that divides
+/// it. Returns `None` for windows too short to gain from caching or too long for any width.
+fn slice_width(span: i64, strides: &[i64], fixed: Option<i64>) -> Option<(i64, Option<usize>)> {
+    let fit = |width: i64| strides.iter().position(|stride| width % stride == 0);
     if let Some(width) = fixed {
-        return Some((width, fits(width)));
+        return Some((width, fit(width)));
     }
     let tier = WIDTH_TIERS
         .iter()
@@ -575,15 +575,16 @@ fn slice_width(span: i64, stride: Option<i64>, fixed: Option<i64>) -> Option<(i6
     let width = std::iter::once(tier)
         .chain(WIDER.into_iter().filter(|wider| *wider > tier))
         .find(|width| span / width <= MAX_SLICES)?;
-    if fits(width) {
-        return Some((width, true));
+    if let Some(bucket) = fit(width) {
+        return Some((width, Some(bucket)));
     }
-    // A wider slice still keeps the bucket path while the window holds a few of them.
+    // A wider slice still keeps a bucket path while the window holds a few of them.
     Some(
         WIDER
-            .iter()
-            .find(|wider| **wider > width && **wider <= span / 4 && fits(**wider))
-            .map_or((width, false), |wider| (*wider, true)),
+            .into_iter()
+            .filter(|wider| *wider > width && *wider <= span / 4)
+            .find_map(|wider| fit(wider).map(|bucket| (wider, Some(bucket))))
+            .unwrap_or((width, None)),
     )
 }
 
@@ -602,32 +603,41 @@ mod tests {
     fn test_slice_width() {
         const M: i64 = MINUTE_NANOS;
         const H: i64 = HOUR_NANOS;
-        for (span, stride, fixed, expected) in [
+        type Case = (
+            i64,
+            &'static [i64],
+            Option<i64>,
+            Option<(i64, Option<usize>)>,
+        );
+        let cases: [Case; 15] = [
             // Too short to gain, unless the width is fixed.
-            (30 * M, None, None, None),
-            (30 * M, Some(M), Some(5 * M), Some((5 * M, true))),
+            (30 * M, &[], None, None),
+            (30 * M, &[M], Some(5 * M), Some((5 * M, Some(0)))),
             // Tiers by span, keeping the bucket path for strides that divide them.
-            (H, Some(15_000_000_000), None, Some((5 * M, true))),
-            (6 * H, Some(20_000_000_000), None, Some((15 * M, true))),
-            (24 * H, None, None, Some((15 * M, false))),
-            (7 * 24 * H, Some(10 * M), None, Some((30 * M, true))),
+            (H, &[15_000_000_000], None, Some((5 * M, Some(0)))),
+            (6 * H, &[20_000_000_000], None, Some((15 * M, Some(0)))),
+            (24 * H, &[], None, Some((15 * M, None))),
+            (7 * 24 * H, &[10 * M], None, Some((30 * M, Some(0)))),
             // A window too long for 10,000 slices of its tier gets wider slices.
-            (365 * 24 * H, None, None, Some((H, false))),
-            (365 * 24 * H, Some(24 * H), None, Some((24 * H, true))),
+            (365 * 24 * H, &[], None, Some((H, None))),
+            (365 * 24 * H, &[24 * H], None, Some((24 * H, Some(0)))),
             // A stride that does not divide the tier widens the slice while the window holds
             // at least four of them.
-            (24 * H, Some(10 * M), None, Some((30 * M, true))),
-            (24 * H, Some(20 * M), None, Some((H, true))),
-            (2 * H, Some(20 * M), None, Some((5 * M, false))),
-            (24 * H, Some(25 * M), None, Some((15 * M, false))),
+            (24 * H, &[10 * M], None, Some((30 * M, Some(0)))),
+            (24 * H, &[20 * M], None, Some((H, Some(0)))),
+            (2 * H, &[20 * M], None, Some((5 * M, None))),
+            (24 * H, &[25 * M], None, Some((15 * M, None))),
+            // Any bucket that divides the tier keeps it, whatever the key order.
+            (6 * H, &[25 * M, 5 * M], None, Some((15 * M, Some(1)))),
             // A fixed width is used as given.
-            (24 * H, Some(10 * M), Some(H), Some((H, true))),
-            (24 * H, Some(25 * M), Some(H), Some((H, false))),
-        ] {
+            (24 * H, &[25 * M, 10 * M], Some(H), Some((H, Some(1)))),
+            (24 * H, &[25 * M], Some(H), Some((H, None))),
+        ];
+        for (span, strides, fixed, expected) in cases {
             assert_eq!(
                 expected,
-                slice_width(span, stride, fixed),
-                "span={span} stride={stride:?} fixed={fixed:?}"
+                slice_width(span, strides, fixed),
+                "span={span} strides={strides:?} fixed={fixed:?}"
             );
         }
     }
