@@ -160,6 +160,11 @@ fn set_index_option_from_proto(set_index: api::v1::SetIndex) -> Result<SetIndexO
             )
             .context(InvalidIndexOptionSnafu)?,
         },
+        api::v1::set_index::Options::Hll(_)
+        | api::v1::set_index::Options::Kll(_)
+        | api::v1::set_index::Options::Mg(_) => {
+            return error::UnsupportedSketchIndexAlterSnafu.fail();
+        }
     })
 }
 
@@ -175,6 +180,11 @@ fn unset_index_option_from_proto(unset_index: api::v1::UnsetIndex) -> Result<Uns
         api::v1::unset_index::Options::Skipping(s) => UnsetIndexOption::Skipping {
             column_name: s.column_name,
         },
+        api::v1::unset_index::Options::Hll(_)
+        | api::v1::unset_index::Options::Kll(_)
+        | api::v1::unset_index::Options::Mg(_) => {
+            return error::UnsupportedSketchIndexAlterSnafu.fail();
+        }
     })
 }
 
@@ -438,6 +448,28 @@ mod tests {
     use table::requests::REPARTITION_COLUMN_HINT_KEY;
 
     use super::*;
+
+    #[test]
+    fn test_sketch_index_alter_is_unsupported() {
+        for kind in [
+            Kind::SetIndex(api::v1::SetIndex {
+                options: Some(api::v1::set_index::Options::Hll(Default::default())),
+            }),
+            Kind::UnsetIndex(api::v1::UnsetIndex {
+                options: Some(api::v1::unset_index::Options::Hll(Default::default())),
+            }),
+        ] {
+            let expr = AlterTableExpr {
+                kind: Some(kind),
+                ..Default::default()
+            };
+            let err = alter_expr_to_request(1, expr, None).unwrap_err();
+            assert!(matches!(
+                err,
+                error::Error::UnsupportedSketchIndexAlter { .. }
+            ));
+        }
+    }
 
     #[test]
     fn test_json_settings_preserve_inverted_index() {

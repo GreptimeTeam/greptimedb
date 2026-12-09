@@ -573,7 +573,8 @@ impl CompactionScheduler {
         let Some(local) = self.batch_mut(region_id) else {
             return CompactionTransition::NoAction;
         };
-        if !local.units.is_empty() || local.refill_pick.is_some() {
+        // A refill can only use slots while the batch still has running units.
+        if !local.units.is_empty() {
             return CompactionTransition::NoAction;
         }
         if let Some(err) = local.error.take() {

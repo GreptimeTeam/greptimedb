@@ -964,6 +964,14 @@ impl TryFrom<v1::SetIndex> for SetIndexOption {
                 )
                 .context(InvalidIndexOptionSnafu)?,
             },
+            v1::set_index::Options::Hll(_)
+            | v1::set_index::Options::Kll(_)
+            | v1::set_index::Options::Mg(_) => {
+                return InvalidRawRegionRequestSnafu {
+                    err: "ALTER for HLL, KLL, or MG indexes is unsupported",
+                }
+                .fail();
+            }
         };
 
         Ok(opt)
@@ -1013,6 +1021,14 @@ impl TryFrom<v1::UnsetIndex> for UnsetIndexOption {
             v1::unset_index::Options::Skipping(s) => UnsetIndexOption::Skipping {
                 column_name: s.column_name,
             },
+            v1::unset_index::Options::Hll(_)
+            | v1::unset_index::Options::Kll(_)
+            | v1::unset_index::Options::Mg(_) => {
+                return InvalidRawRegionRequestSnafu {
+                    err: "ALTER for HLL, KLL, or MG indexes is unsupported",
+                }
+                .fail();
+            }
         };
 
         Ok(opt)
@@ -2193,6 +2209,29 @@ mod tests {
 
     use super::*;
     use crate::metadata::RegionMetadataBuilder;
+
+    #[test]
+    fn test_sketch_index_alter_is_unsupported() {
+        for kind in [
+            alter_request::Kind::SetIndex(v1::SetIndex {
+                options: Some(v1::set_index::Options::Hll(Default::default())),
+            }),
+            alter_request::Kind::UnsetIndex(v1::UnsetIndex {
+                options: Some(v1::unset_index::Options::Hll(Default::default())),
+            }),
+        ] {
+            let err = RegionAlterRequest::try_from(AlterRequest {
+                kind: Some(kind),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                MetadataError::InvalidRawRegionRequest { err, .. }
+                    if err == "ALTER for HLL, KLL, or MG indexes is unsupported"
+            ));
+        }
+    }
 
     #[test]
     fn test_cancel_compaction_request_conversion() {

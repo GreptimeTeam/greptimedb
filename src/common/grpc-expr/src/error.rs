@@ -147,6 +147,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("ALTER for HLL, KLL, or MG indexes is unsupported"))]
+    UnsupportedSketchIndexAlter {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid index option"))]
     InvalidIndexOption {
         #[snafu(implicit)]
@@ -207,6 +213,7 @@ impl ErrorExt for Error {
             | Error::InvalidSetFulltextOptionRequest { .. }
             | Error::InvalidSetSkippingIndexOptionRequest { .. }
             | Error::MissingAlterIndexOption { .. }
+            | Error::UnsupportedSketchIndexAlter { .. }
             | Error::InvalidIndexOption { .. } => StatusCode::InvalidArguments,
             Error::ColumnNotFound { .. } => StatusCode::TableColumnNotFound,
             Error::SqlCommon { source, .. } => source.status_code(),

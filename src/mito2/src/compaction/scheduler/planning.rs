@@ -355,12 +355,14 @@ impl CompactionScheduler {
                     .and_then(|value| value.parse().ok())
                     .filter(|limit| *limit > 0)
             });
-            let crate::region::options::CompactionOptions::Twcs(twcs) = &mut dynamic_compaction_opts;
-            (max_picker_outputs, twcs.experimental_max_groups_per_window) = Self::remote_pick_limits(
-                max_picker_outputs,
-                twcs.experimental_max_groups_per_window,
-                *LIMIT,
-            );
+            let crate::region::options::CompactionOptions::Twcs(twcs) =
+                &mut dynamic_compaction_opts;
+            (max_picker_outputs, twcs.experimental_max_groups_per_window) =
+                Self::remote_pick_limits(
+                    max_picker_outputs,
+                    twcs.experimental_max_groups_per_window,
+                    *LIMIT,
+                );
             max_parallelism = max_parallelism.min(max_picker_outputs);
         }
         let region_options = RegionOptions {

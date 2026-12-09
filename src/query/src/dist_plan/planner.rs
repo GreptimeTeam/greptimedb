@@ -403,16 +403,14 @@ impl DistExtensionPlanner {
             {
                 break 'pruning all_regions;
             }
-            let partitions = match create_partitions_from_region_routes(
-                table_info.table_id(),
-                &read_routes,
-            ) {
-                Ok(partitions) => partitions,
-                Err(err) => {
-                    debug!("Failed to load partitions for table {table_name}: {err}");
-                    break 'pruning all_regions;
-                }
-            };
+            let partitions =
+                match create_partitions_from_region_routes(table_info.table_id(), &read_routes) {
+                    Ok(partitions) => partitions,
+                    Err(err) => {
+                        debug!("Failed to load partitions for table {table_name}: {err}");
+                        break 'pruning all_regions;
+                    }
+                };
 
             let (mut regions, partitions) = if partitioned_by_table_id {
                 let Some(candidates) =

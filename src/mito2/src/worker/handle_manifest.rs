@@ -348,8 +348,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     fn is_import_without_staging_binding(request: &RegionEditRequest) -> bool {
-        matches!(request.kind, RegionEditKind::Import { .. } | RegionEditKind::Ingest)
-            && request.staging_partition_expr.is_none()
+        matches!(
+            request.kind,
+            RegionEditKind::Import { .. } | RegionEditKind::Ingest
+        ) && request.staging_partition_expr.is_none()
     }
 
     /// Whether EnterStaging is pending in the worker, flush, or compaction queue.

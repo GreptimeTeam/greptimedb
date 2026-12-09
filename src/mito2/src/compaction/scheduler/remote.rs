@@ -173,9 +173,11 @@ impl RemoteUnitScheduler {
         let job_id = match AssertUnwindSafe(create).catch_unwind().await {
             Ok(Ok(id)) => {
                 self.accepted.fetch_add(1, Ordering::Relaxed);
-                let input_bytes = task.unit.inputs.iter().fold(0u64, |bytes, file| {
-                    bytes.saturating_add(file.size())
-                });
+                let input_bytes = task
+                    .unit
+                    .inputs
+                    .iter()
+                    .fold(0u64, |bytes, file| bytes.saturating_add(file.size()));
                 info!(%region_id, plan_id = self.plan_id, child_id = task.execution.plan_id(), job_id = %id,
                       total = self.total, input_count = task.unit.inputs.len(), input_bytes, "Scheduled remote compaction unit");
                 Some(id)

@@ -185,8 +185,8 @@ use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
-use crate::sst::location::region_dir_from_table_dir;
 use crate::sst::index::sketch_reader::SketchReadHandlerRef;
+use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
 };
@@ -643,8 +643,14 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
-        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true }, true, None)
-            .await
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::Import { external: true },
+            true,
+            None,
+        )
+        .await
     }
 
     /// Publishes newly ingested SSTs and accounts their Parquet bytes as write load.

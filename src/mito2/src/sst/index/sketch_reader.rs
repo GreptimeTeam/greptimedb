@@ -194,7 +194,7 @@ mod tests {
         let mut version = SstVersion::new(metadata_for_test());
         version.add_files(
             new_noop_file_purger(),
-            [0, 1, crate::sst::file::LEVEL_SHARED]
+            [0, 1]
                 .map(|level| {
                     let mut meta = file(millis(0), millis(2));
                     meta.level = level;
@@ -211,15 +211,15 @@ mod tests {
         );
         assert_eq!(
             selected.iter().map(|f| f.level()).collect::<Vec<_>>(),
-            [0, 1, crate::sst::file::LEVEL_SHARED]
+            [0, 1]
         );
         assert_eq!(
             selected
-                .with_max_level(1)
+                .with_max_level(0)
                 .iter()
                 .map(|f| f.level())
                 .collect::<Vec<_>>(),
-            [0, 1]
+            [0]
         );
     }
 

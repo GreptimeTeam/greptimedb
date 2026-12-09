@@ -1867,6 +1867,8 @@ mod remote_units {
         assert!(result.is_ok());
         assert_matches!(next, CompactionTransition::NoAction);
 
+        // Deliver the refill result after the final unit exits.
+        let refill = recv_compaction_pick_finished(&mut worker).await;
         let first_id = first.id;
         first
             .finish(Err(crate::error::RemoteCompactionSnafu {
@@ -1877,9 +1879,15 @@ mod remote_units {
             .build()))
             .await;
         let (_, result, next) =
-            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas.clone()).await;
         assert!(result.is_err());
         assert_matches!(next, CompactionTransition::AutomaticFollowupScheduled);
+        assert_matches!(
+            scheduler
+                .handle_compaction_pick_finished(refill, &manifest, schemas)
+                .await,
+            CompactionTransition::NoAction
+        );
     }
 }
 
