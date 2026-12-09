@@ -110,7 +110,12 @@ async fn test_copy_region_from_drops_the_row_sequence_proof() {
         target_id,
         // The copy relabels the file under the target's own creator id, so the shard the target
         // holds is its own and the dispatch states it as such; the bytes still carry no proof.
-        shard_scan(target_id, vec![CursorShard::whole_domain(0)], 0, 10),
+        shard_scan(
+            target_id,
+            vec![CursorShard::whole_domain(target_id.as_u64(), 0)],
+            0,
+            10,
+        ),
     )
     .await;
     assert!(

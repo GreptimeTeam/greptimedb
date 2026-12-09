@@ -660,7 +660,7 @@ impl ScanRegion {
                 .map(|(creator, domains)| {
                     let shards = shard_domain_identities(&domains)
                         .into_iter()
-                        .map(|domain| CursorShard::new(domain, 0))
+                        .map(|domain| CursorShard::new(creator, domain, 0))
                         .collect();
                     (creator, shards)
                 })
@@ -5075,7 +5075,7 @@ mod tests {
             memtable_max_sequence: Some(20),
             creator_cursor_shards: Some(Arc::new(BTreeMap::from([(
                 metadata.region_id.as_u64(),
-                vec![CursorShard::whole_domain(3)],
+                vec![CursorShard::whole_domain(metadata.region_id.as_u64(), 3)],
             )]))),
             ..Default::default()
         };
