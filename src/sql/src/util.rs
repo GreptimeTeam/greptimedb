@@ -1136,6 +1136,8 @@ SELECT * FROM (
 "#,
                 vec!["nested_source".to_string()],
             ),
+            // Identifiers fold ASCII only: a non-ASCII CTE name never shadows
+            // the ASCII reference, and matches only its own spelling.
             (
                 "WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi;",
                 vec!["kpi".to_string()],
