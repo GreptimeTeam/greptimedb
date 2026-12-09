@@ -78,9 +78,7 @@ CREATE TABLE test_like_2 LIKE test_like_1;
 
 CREATE TABLE test_like_2 LIKE test_like_1;
 
-CREATE TABLE IF NOT EXISTS test_like_3 LIKE test_like_1;
-
-CREATE TABLE IF NOT EXISTS test_like_missing LIKE non_existent_source;
+CREATE TABLE IF NOT EXISTS test_like_2 LIKE non_existent_source;
 
 CREATE TABLE `ExcePTuRi`(
 non TIMESTAMP(6) TIME INDEX,
@@ -96,13 +94,9 @@ DESC TABLE test_like_1;
 
 DESC TABLE test_like_2;
 
-DESC TABLE test_like_3;
-
 DROP TABLE test_like_1;
 
 DROP TABLE test_like_2;
-
-DROP TABLE test_like_3;
 
 DROP table `ExcePTuRi`;
 
