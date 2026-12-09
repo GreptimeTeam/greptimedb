@@ -180,6 +180,26 @@ pub async fn test_simple_kv_range(kvbackend: &impl KvBackend) {
         let full_query = RangeRequest::new().with_range(vec![0], vec![0]);
         let response = kvbackend.range(full_query).await.unwrap();
         assert_eq!(response.kvs.len(), 4);
+
+        let empty_prefix = RangeRequest::new().with_prefix(b"".as_slice());
+        assert_eq!(kvbackend.range(empty_prefix).await.unwrap(), response);
+    }
+    {
+        // A prefix made entirely of 0xff bytes has no finite upper bound.
+        let prefixed_key = b"\xff\xffsuffix";
+        kvbackend
+            .put(
+                PutRequest::new()
+                    .with_key(prefixed_key.as_slice())
+                    .with_value("value"),
+            )
+            .await
+            .unwrap();
+        let prefix_query = RangeRequest::new().with_prefix(b"\xff\xff".as_slice());
+        let response = kvbackend.range(prefix_query).await.unwrap();
+        assert_eq!(response.kvs.len(), 1);
+        assert_eq!(response.kvs[0].key(), prefixed_key);
+        kvbackend.delete(prefixed_key, false).await.unwrap();
     }
     {
         let point_query = RangeRequest::new().with_range(b"key11".to_vec(), vec![]);
