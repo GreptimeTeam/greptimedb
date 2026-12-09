@@ -2126,11 +2126,28 @@ mod tests {
         env: &SchedulerEnv,
         build_mode: IndexBuildMode,
     ) -> SstInfo {
-        let source = new_flat_source_from_record_batches(vec![
-            new_record_batch_by_range(&["a", "d"], 0, 60),
-            new_record_batch_by_range(&["b", "f"], 0, 40),
-            new_record_batch_by_range(&["b", "h"], 100, 200),
-        ]);
+        write_mock_sst(
+            metadata,
+            env,
+            build_mode,
+            Default::default(),
+            vec![
+                new_record_batch_by_range(&["a", "d"], 0, 60),
+                new_record_batch_by_range(&["b", "f"], 0, 40),
+                new_record_batch_by_range(&["b", "h"], 100, 200),
+            ],
+        )
+        .await
+    }
+
+    async fn write_mock_sst(
+        metadata: RegionMetadataRef,
+        env: &SchedulerEnv,
+        build_mode: IndexBuildMode,
+        sst_write_format: crate::sst::FormatType,
+        batches: Vec<RecordBatch>,
+    ) -> SstInfo {
+        let source = new_flat_source_from_record_batches(batches);
         let mut index_config = MitoConfig::default().index;
         index_config.build_mode = build_mode;
         let write_request = SstWriteRequest {
@@ -2139,7 +2156,7 @@ mod tests {
             metadata: metadata.clone(),
             source,
             max_sequence: None,
-            sst_write_format: Default::default(),
+            sst_write_format,
             cache_manager: Default::default(),
             preserve_row_sequence: false,
             index_options: IndexOptions::default(),
@@ -2173,26 +2190,17 @@ mod tests {
         Arc::new(VersionControl::new(version_builder))
     }
 
-    async fn mock_indexer_builder(
+    fn mock_indexer_builder(
         metadata: RegionMetadataRef,
         env: &SchedulerEnv,
     ) -> Arc<IndexerBuilderImpl> {
-        let (dir, factory) = PuffinManagerFactory::new_for_test_async("mock_indexer_builder").await;
-        let intm_manager = mock_intm_mgr(dir.path().to_string_lossy()).await;
-        let puffin_manager = factory.build(
-            env.access_layer.object_store().clone(),
-            RegionFilePathFactory::new(
-                env.access_layer.table_dir().to_string(),
-                env.access_layer.path_type(),
-            ),
-        );
         Arc::new(IndexerBuilderImpl {
             index_build_inputs: None,
             build_type: IndexBuildType::Flush,
             metadata,
-            puffin_manager,
+            puffin_manager: env.access_layer.build_puffin_manager(),
             write_cache_enabled: false,
-            intermediate_manager: intm_manager,
+            intermediate_manager: env.access_layer.intermediate_manager().clone(),
             index_options: IndexOptions::default(),
             registry: Arc::new(crate::sst::index::registry::IndexRegistry::new(
                 InvertedIndexConfig::default(),
@@ -2842,7 +2850,7 @@ mod tests {
     async fn test_extension_finish_failure_discards_completed_builtin_output() {
         for failure in [ProviderFailure::None, ProviderFailure::Finish] {
             let env = SchedulerEnv::new().await;
-            let mut builder = mock_indexer_builder(Arc::new(sst_region_metadata()), &env).await;
+            let mut builder = mock_indexer_builder(Arc::new(sst_region_metadata()), &env);
             let builder = Arc::make_mut(&mut builder);
             builder.build_type = IndexBuildType::Compact;
             Arc::make_mut(&mut builder.registry)
@@ -3488,7 +3496,7 @@ mod tests {
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
         let region_id = metadata.region_id;
-        let indexer_builder = mock_indexer_builder(metadata, &env).await;
+        let indexer_builder = mock_indexer_builder(metadata, &env);
 
         let file_meta = FileMeta {
             region_id,
@@ -3582,7 +3590,7 @@ mod tests {
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(target_metadata.clone(), file_purger.clone(), files).await;
-        let indexer_builder = mock_indexer_builder(target_metadata.clone(), &env).await;
+        let indexer_builder = mock_indexer_builder(target_metadata.clone(), &env);
 
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
@@ -3697,7 +3705,7 @@ mod tests {
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
-        let indexer_builder = mock_indexer_builder(metadata.clone(), &env).await;
+        let indexer_builder = mock_indexer_builder(metadata.clone(), &env);
 
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
 
@@ -3813,7 +3821,7 @@ mod tests {
         )
         .await;
         let original = FileHandle::new(meta.clone(), purger.clone());
-        let builder = mock_indexer_builder(metadata.clone(), &env).await;
+        let builder = mock_indexer_builder(metadata.clone(), &env);
         let (tx, _rx) = mpsc::channel(4);
         let mut task = IndexBuildTask {
             region_id: metadata.region_id,
@@ -3893,7 +3901,7 @@ mod tests {
                 HashMap::from([(file_meta.file_id, file_meta.clone())]),
             )
             .await;
-            let mut builder = mock_indexer_builder(metadata.clone(), &env).await;
+            let mut builder = mock_indexer_builder(metadata.clone(), &env);
             let mutable = Arc::make_mut(&mut builder);
             mutable.build_type = IndexBuildType::Manual;
             Arc::make_mut(&mut mutable.registry)
@@ -3968,6 +3976,369 @@ mod tests {
         }
     }
 
+    fn json_hint(name: &str) -> datatypes::json::JsonTypeHint {
+        datatypes::json::JsonTypeHint {
+            path: vec![name.into()],
+            data_type: ConcreteDataType::string_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: None,
+        }
+    }
+
+    fn fulltext_hint(name: &str) -> datatypes::json::JsonTypeHint {
+        datatypes::json::JsonTypeHint {
+            fulltext_index: Some(FulltextOptions {
+                enable: true,
+                ..Default::default()
+            }),
+            ..json_hint(name)
+        }
+    }
+
+    fn skip(name: &str, kind: IndexType) -> JsonPathIndexSkip {
+        JsonPathIndexSkip {
+            column_id: 0,
+            path: vec![name.into()],
+            index_type: kind,
+        }
+    }
+
+    fn set_json_hints(metadata: &mut RegionMetadataRef, hints: Vec<datatypes::json::JsonTypeHint>) {
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        let settings = datatypes::json::JsonSettings::try_new(hints, Some(0)).unwrap();
+        Arc::make_mut(metadata).column_metadatas[0]
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings,
+            ))));
+    }
+
+    #[test]
+    fn test_json_path_rebuild_selection() {
+        use crate::test_util::sst_util::new_json2_record_batch;
+        use datatypes::schema::FulltextBackend;
+
+        let mut hint = fulltext_hint("message");
+        hint.fulltext_index.as_mut().unwrap().backend = FulltextBackend::Bloom;
+        let (disabled, _) = new_json2_record_batch().unwrap();
+        let mut metadata = disabled.clone();
+        set_json_hints(&mut metadata, vec![hint]);
+        let options = IndexOptions::default();
+        let context = handler::PlanContext {
+            metadata: &metadata,
+            index_options: &options,
+            build_type: IndexBuildType::Manual,
+            existing_indexes: &[],
+        };
+        let registry = registry::IndexRegistry::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let plan = registry.plan(&context);
+        let matching = skip("message", IndexType::FulltextIndex);
+        let mut file = FileMeta::default();
+        for (record, current) in [
+            (None, false),
+            (Some(matching.clone()), true),
+            (
+                Some(JsonPathIndexSkip {
+                    column_id: 1,
+                    ..matching.clone()
+                }),
+                false,
+            ),
+            (Some(skip("other", IndexType::FulltextIndex)), false),
+            (Some(skip("message", IndexType::InvertedIndex)), false),
+        ] {
+            file.json_path_index_skips = record.into_iter().collect();
+            assert_eq!(
+                plan.is_current(&file, &context),
+                current,
+                "{:?}",
+                file.json_path_index_skips
+            );
+        }
+        file.indexes.push(ColumnIndexMetadata {
+            column_id: 0,
+            json_path: Some(vec!["message".into()]),
+            created_indexes: smallvec![IndexType::FulltextIndex],
+            fulltext_bloom_version: fulltext_index::FULLTEXT_BLOOM_VERSION,
+        });
+        file.json_path_index_skips.clear();
+        assert!(plan.is_current(&file, &context));
+        file.json_path_index_skips.push(matching);
+        file.indexes[0].fulltext_bloom_version -= 1;
+        assert!(!plan.is_current(&file, &context));
+
+        let context = handler::PlanContext {
+            metadata: &disabled,
+            ..context
+        };
+        let empty = registry.plan(&context);
+        assert!(empty.planned().is_empty());
+        assert!(!empty.is_current(&file, &context));
+        file.indexes.clear();
+        assert!(empty.is_current(&file, &context));
+    }
+
+    // The source SST stores j.a as an integer. Maintenance sees the new region hints.
+    async fn json_rebuild_task(
+        env: &SchedulerEnv,
+        target_hints: Vec<datatypes::json::JsonTypeHint>,
+        reason: IndexBuildType,
+    ) -> (
+        IndexBuildTask,
+        VersionControlRef,
+        mpsc::Receiver<WorkerRequestWithTime>,
+    ) {
+        use crate::test_util::sst_util::new_json2_record_batch_with_settings;
+        use datatypes::arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+        use datatypes::arrow::datatypes::{DataType, Field};
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+
+        let background = reason == IndexBuildType::Flush;
+        let physical_hint = JsonTypeHint {
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: !background,
+            ..json_hint("a")
+        };
+        let (mut metadata, batch) = new_json2_record_batch_with_settings(
+            JsonSettings::try_new(vec![physical_hint, json_hint("message")], Some(0)).unwrap(),
+            StructArray::from(vec![
+                (
+                    Arc::new(Field::new("a", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("message", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec!["alpha", "beta"])) as ArrayRef,
+                ),
+            ]),
+        )
+        .unwrap();
+        if background {
+            Arc::make_mut(&mut metadata).column_metadatas[1]
+                .column_schema
+                .set_inverted_index(true);
+        }
+        let info = write_mock_sst(
+            metadata.clone(),
+            env,
+            IndexBuildMode::Sync,
+            crate::sst::FormatType::Flat,
+            vec![batch],
+        )
+        .await;
+        let mut file = FileMeta {
+            region_id: metadata.region_id,
+            file_id: info.file_id,
+            file_size: info.file_size,
+            num_rows: info.num_rows as u64,
+            num_row_groups: info.num_row_groups,
+            index_file_size: info.index_metadata.file_size,
+            index_version: info.index_metadata.version,
+            available_indexes: info.index_metadata.build_available_indexes(),
+            indexes: info.index_metadata.build_indexes().unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(file.indexes.len(), 1);
+        assert_eq!(
+            file.indexes[0].created_indexes.as_slice(),
+            &[IndexType::InvertedIndex]
+        );
+        if background {
+            assert_eq!(file.indexes[0].json_path, None);
+            file.json_path_index_skips
+                .push(skip("previous", IndexType::FulltextIndex));
+        } else {
+            assert_eq!(file.indexes[0].json_path.as_deref().unwrap(), ["a"]);
+        }
+
+        set_json_hints(&mut metadata, target_hints);
+        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        seed_manifest_file(&manifest_ctx, &file).await;
+        let purger = Arc::new(NoopFilePurger);
+        let version = mock_version_control(
+            metadata.clone(),
+            purger.clone(),
+            HashMap::from([(file.file_id, file.clone())]),
+        )
+        .await;
+        let mut builder = mock_indexer_builder(metadata.clone(), env);
+        Arc::make_mut(&mut builder).build_type = reason.clone();
+        if background {
+            Arc::make_mut(&mut builder).registry = Arc::new(registry::IndexRegistry::new(
+                InvertedIndexConfig {
+                    create_on_flush: Mode::Disable,
+                    ..Default::default()
+                },
+                Default::default(),
+                Default::default(),
+            ));
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let task = IndexBuildTask {
+            region_id: metadata.region_id,
+            file: FileHandle::new(file.clone(), purger.clone()),
+            source: IndexBuildSource::new(file, metadata.schema_version),
+            target_region_metadata: metadata,
+            reason,
+            access_layer: env.access_layer.clone(),
+            listener: WorkerListener::default(),
+            manifest_ctx,
+            write_cache: None,
+            cache_manager: None,
+            file_purger: purger,
+            indexer_builder: builder,
+            request_sender: tx,
+            index_options: IndexOptions::default(),
+            result_senders: Vec::new(),
+        };
+        (task, version, rx)
+    }
+
+    #[rstest::rstest]
+    #[case::manual_partial(IndexBuildType::Manual, true)]
+    #[case::schema_change_partial(IndexBuildType::SchemaChange, true)]
+    #[case::retire_last_path(IndexBuildType::Manual, false)]
+    #[tokio::test]
+    async fn test_json_path_rebuild_publishes_skips(
+        #[case] reason: IndexBuildType,
+        #[case] keep_inverted: bool,
+    ) {
+        use fulltext_index::applier::FulltextIndexApplier;
+        use fulltext_index::applier::builder::{FulltextQuery, FulltextRequest};
+
+        let env = SchedulerEnv::new().await;
+        let mut hints = vec![fulltext_hint("missing")];
+        if keep_inverted {
+            let mut hint = fulltext_hint("a");
+            hint.inverted_index = true;
+            hints.push(hint);
+            let mut message = fulltext_hint("message");
+            message.fulltext_index.as_mut().unwrap().backend =
+                datatypes::schema::FulltextBackend::Tantivy;
+            hints.push(message);
+        }
+        let (mut task, version, _rx) = json_rebuild_task(&env, hints, reason).await;
+        let original = task.file.meta_ref().clone();
+        task.index_build(version.clone()).await.unwrap();
+        let after = task.manifest_ctx.manifest().await.files[&original.file_id].clone();
+        assert_eq!(after.index_version, original.index_version + 1);
+        assert_eq!(after.exists_index(), keep_inverted);
+        if keep_inverted {
+            let mut expected = original.indexes.clone();
+            expected.push(ColumnIndexMetadata {
+                column_id: 0,
+                json_path: Some(vec!["message".into()]),
+                created_indexes: smallvec![IndexType::FulltextIndex],
+                ..Default::default()
+            });
+            assert_eq!(after.indexes, expected);
+            let requests = std::collections::BTreeMap::from([(
+                IndexTarget::new_json_path(0, vec!["message".into()]).unwrap(),
+                FulltextRequest {
+                    queries: vec![FulltextQuery("beta".into())],
+                    ..Default::default()
+                },
+            )]);
+            let applier = FulltextIndexApplier::new(
+                env.access_layer.table_dir().to_string(),
+                env.access_layer.path_type(),
+                env.access_layer.object_store().clone(),
+                requests.clone(),
+                env.access_layer.puffin_manager_factory().clone(),
+                &task.target_region_metadata,
+            );
+            let rows = applier
+                .apply_fine(
+                    after.index_id(),
+                    Some(after.index_file_size),
+                    &requests,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows, Some([1].into_iter().collect()));
+            assert_eq!(
+                after.json_path_index_skips,
+                [
+                    skip("a", IndexType::FulltextIndex),
+                    skip("missing", IndexType::FulltextIndex)
+                ]
+            );
+            let puffin = env
+                .access_layer
+                .build_puffin_manager()
+                .reader(&after.index_id())
+                .await
+                .unwrap();
+            let blob = puffin.blob(inverted_index::INDEX_BLOB_TYPE).await.unwrap();
+            let reader = index::inverted_index::format::reader::InvertedIndexBlobReader::new(
+                blob.reader().await.unwrap(),
+            );
+            let key = IndexTarget::new_json_path(0, vec!["a".into()])
+                .unwrap()
+                .encode();
+            assert!(
+                reader
+                    .metadata(None)
+                    .await
+                    .unwrap()
+                    .metas
+                    .contains_key(&key)
+            );
+        } else {
+            assert!(after.indexes.is_empty());
+            assert_eq!(after.index_file_size, 0);
+            assert_eq!(
+                after.json_path_index_skips,
+                [skip("missing", IndexType::FulltextIndex)]
+            );
+        }
+        task.reason = IndexBuildType::Manual;
+        Arc::make_mut(&mut task.indexer_builder).build_type = IndexBuildType::Manual;
+        let prepared = task
+            .prepare_source(original.file_id(), &version)
+            .await
+            .unwrap();
+        assert!(
+            matches!(prepared, ControlFlow::Break(IndexBuildReport::Done(
+            IndexBuildOutcome::Aborted(reason)
+        )) if reason.contains("up to date"))
+        );
+        assert_eq!(
+            task.manifest_ctx.manifest().await.files[&original.file_id],
+            after
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::all_skipped(false)]
+    #[case::partially_buildable(true)]
+    #[tokio::test]
+    async fn test_json_path_background_rebuild_preserves_omitted_index(#[case] buildable: bool) {
+        let env = SchedulerEnv::new().await;
+        let mut hints = vec![fulltext_hint("missing")];
+        if buildable {
+            let mut hint = json_hint("a");
+            hint.data_type = ConcreteDataType::int64_datatype();
+            hint.skipping_index = Some(SkippingIndexOptions::default());
+            hints.push(hint);
+        }
+        let (mut task, version, _rx) = json_rebuild_task(&env, hints, IndexBuildType::Flush).await;
+        let original = task.source.file_meta.clone();
+        assert!(
+            matches!(task.index_build(version).await.unwrap(), IndexBuildReport::Done(IndexBuildOutcome::Aborted(reason)) if reason.contains("Background plan omits existing"))
+        );
+        assert_eq!(
+            task.manifest_ctx.manifest().await.files[&original.file_id].as_ref(),
+            &original
+        );
+    }
+
     #[tokio::test]
     async fn test_rebuild_failure_preserves_published_indexes() {
         for (failure, old_hll, legacy, with_builtin) in [
@@ -4016,7 +4387,7 @@ mod tests {
                 HashMap::from([(initial.file_id, initial.clone())]),
             )
             .await;
-            let mut builder = mock_indexer_builder(metadata.clone(), &env).await;
+            let mut builder = mock_indexer_builder(metadata.clone(), &env);
             Arc::make_mut(&mut builder).build_type = IndexBuildType::Manual;
             if old_hll {
                 Arc::make_mut(&mut Arc::make_mut(&mut builder).registry)
@@ -4053,6 +4424,16 @@ mod tests {
             // First publish real built-in blobs and the test provider's HLL blob.
             task.index_build(version).await.unwrap();
             let mut old = manifest_ctx.manifest().await.files[&initial.file_id].clone();
+            if failure == Some(ProviderFailure::Finish) {
+                let mut source = old.as_ref().clone();
+                source.json_path_index_skips.push(JsonPathIndexSkip {
+                    column_id: 0,
+                    path: vec!["missing".into()],
+                    index_type: IndexType::InvertedIndex,
+                });
+                old = source.into();
+                seed_manifest_file(&manifest_ctx, old.as_ref()).await;
+            }
             if legacy {
                 let mut legacy_meta = old.as_ref().clone();
                 for column in &mut legacy_meta.indexes {
@@ -4092,7 +4473,7 @@ mod tests {
                 HashMap::from([(old.file_id, old.as_ref().clone())]),
             )
             .await;
-            let mut builder = mock_indexer_builder(metadata.clone(), &env).await;
+            let mut builder = mock_indexer_builder(metadata.clone(), &env);
             Arc::make_mut(&mut builder).build_type = IndexBuildType::Manual;
             if let Some(failure) = failure {
                 Arc::make_mut(&mut Arc::make_mut(&mut builder).registry)
@@ -4293,7 +4674,7 @@ mod tests {
         let files = HashMap::from([(file_meta.file_id, file_meta.clone())]);
         let version_control =
             mock_version_control(metadata.clone(), file_purger.clone(), files).await;
-        let mut indexer_builder = mock_indexer_builder(metadata.clone(), &env).await;
+        let mut indexer_builder = mock_indexer_builder(metadata.clone(), &env);
         let file = FileHandle::new(file_meta.clone(), file_purger.clone());
         if remove_sketches {
             // A registered owner can remove its index after options are disabled.
@@ -4400,7 +4781,7 @@ mod tests {
             rebuild.file = FileHandle::new(reopened.clone(), rebuild.file_purger.clone());
             rebuild.source.file_meta = reopened;
             rebuild.target_region_metadata = target_metadata.clone();
-            rebuild.indexer_builder = mock_indexer_builder(target_metadata, &env).await;
+            rebuild.indexer_builder = mock_indexer_builder(target_metadata, &env);
             rebuild.request_sender = tx;
             let mut reopened_scheduler = env.mock_index_build_scheduler(4);
             reopened_scheduler
@@ -4554,7 +4935,7 @@ mod tests {
         let schema_version = metadata.schema_version;
         let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
         let file_purger = Arc::new(NoopFilePurger {});
-        let indexer_builder = mock_indexer_builder(metadata.clone(), env).await;
+        let indexer_builder = mock_indexer_builder(metadata.clone(), env);
         let (tx, _rx) = mpsc::channel(4);
         let (result_tx, result_rx) = mpsc::channel::<Result<IndexBuildOutcome>>(4);
 

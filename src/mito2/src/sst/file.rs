@@ -2157,6 +2157,36 @@ mod tests {
     }
 
     #[test]
+    fn test_json_path_index_manifest_compatibility() {
+        let legacy: FileMeta = serde_json::from_str(
+            r#"{"indexes":[{"column_id":7,"created_indexes":["InvertedIndex"]}]}"#,
+        )
+        .unwrap();
+        assert!(legacy.indexes[0].json_path.is_none());
+        assert!(legacy.json_path_index_skips.is_empty());
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/json_path_indexes/file-meta.json"
+        ))
+        .unwrap();
+        let file: FileMeta = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(file.indexes[0].json_path.as_deref().unwrap(), ["a", "b"]);
+        assert_eq!(file.indexes[1].json_path.as_deref().unwrap(), ["a.b"]);
+        assert!(file.indexes[2].json_path.is_none());
+        assert!(
+            file.json_path_index_skips
+                .iter()
+                .any(|skip| skip.column_id == 7
+                    && skip.path == ["a", "b"]
+                    && skip.index_type == IndexType::FulltextIndex)
+        );
+        let encoded = serde_json::to_value(file).unwrap();
+        for key in ["indexes", "json_path_index_skips"] {
+            assert_eq!(encoded[key], fixture[key]);
+        }
+    }
+
+    #[test]
     fn test_file_meta_indexes_backward_compatibility() {
         // Old FileMeta format without the 'indexes' field
         let json_old_file_meta = r#"{

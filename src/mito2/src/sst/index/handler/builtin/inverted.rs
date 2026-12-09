@@ -233,7 +233,7 @@ mod tests {
     use crate::test_util::sst_util;
 
     #[test]
-    fn test_json_inverted_plan_preserves_build_scope() {
+    fn test_json_inverted_plan_includes_path_for_all_build_types() {
         let mut metadata = sst_util::sst_region_metadata();
         let column = &mut metadata.column_metadatas[2].column_schema;
         column.data_type = ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
@@ -254,11 +254,15 @@ mod tests {
         let options = IndexOptions::default();
         let config = InvertedIndexConfig::default();
 
-        for (build_type, expected_columns) in [
-            (IndexBuildType::Flush, vec![0, 2]),
-            (IndexBuildType::Compact, vec![0, 2]),
-            (IndexBuildType::Manual, vec![0]),
-            (IndexBuildType::SchemaChange, vec![0]),
+        let expected = [
+            IndexTarget::ColumnId(0),
+            IndexTarget::new_json_path(2, vec!["value".into()]).unwrap(),
+        ];
+        for build_type in [
+            IndexBuildType::Flush,
+            IndexBuildType::Compact,
+            IndexBuildType::Manual,
+            IndexBuildType::SchemaChange,
         ] {
             let context = PlanContext {
                 metadata: &metadata,
@@ -267,15 +271,7 @@ mod tests {
                 existing_indexes: &[],
             };
             let plan = InvertedPlan::plan(&config, &context).unwrap().unwrap();
-            let columns: Vec<_> = plan
-                .targets
-                .iter()
-                .map(|target| match target {
-                    IndexTarget::ColumnId(id) => *id,
-                    IndexTarget::JsonPath(path) => path.column_id(),
-                })
-                .collect();
-            assert_eq!(columns, expected_columns, "{build_type:?}");
+            assert_eq!(plan.targets, expected, "{build_type:?}");
         }
     }
 }
