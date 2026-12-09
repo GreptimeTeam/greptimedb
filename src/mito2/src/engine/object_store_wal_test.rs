@@ -590,7 +590,7 @@ pub(crate) async fn count_ssts(store: &ObjectStore, region_dir: &str) -> usize {
 
 /// What the old leader commits late.
 enum StaleCommit {
-    /// The edit of a region request.
+    /// The manifest commit of a region request.
     Request(RegionRequest),
     /// The staged edit, committed when a Leader role change ends staging.
     EndStaging,
