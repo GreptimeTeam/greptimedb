@@ -19,10 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use api::helper::vectors_to_rows;
 use api::v1::region::{StrictWindow, compact_request};
-use api::v1::value::ValueData;
-use api::v1::{ColumnSchema, Row, Rows};
+use api::v1::{ColumnSchema, Rows};
 use async_trait::async_trait;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
@@ -34,7 +32,6 @@ use common_time::util::current_time_millis;
 use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::value::Value;
-use datatypes::vectors::Helper;
 use futures::TryStreamExt;
 use log_store::ObjectStoreLogStore;
 use object_store::ObjectStore;
@@ -62,6 +59,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::listener::{EventListener, FlushCancellationListener};
+use crate::engine::object_store_wal_recovery_test::scan_rows;
 use crate::engine::open_test::new_dummy_fetcher;
 use crate::engine::region_hook::{RegionHook, RegionHookRef};
 use crate::error::Error;
@@ -577,17 +575,20 @@ pub(crate) async fn count_ssts(store: &ObjectStore, region_dir: &str) -> usize {
         .count()
 }
 
+/// The commit a stale writer makes late.
 enum StaleCommit {
+    /// The commit of a request, such as a flush.
     Request(RegionRequest),
-    /// Ends staging that staged an edit.
+    /// The commit that ends staging, which staged an edit.
     EndStaging,
 }
 
 /// A commit is stale because the Leader deadline of its writer passes while it is written, or,
 /// with `awaiting_leader_lease`, because a catchup made its writer writable and no Leader lease
 /// confirmed it; the cases cover the commits such a writer still makes: the flushes of its
-/// downgrade and of its close. Meanwhile a new holder of the region acknowledges rows, commits the
-/// same version and checkpoint cleanup deletes its name.
+/// downgrade and of its close. Meanwhile a new holder of the region commits the same version with
+/// a catchup, acknowledges rows that stay in the WAL, and checkpoint cleanup deletes the version's
+/// name.
 #[rstest]
 #[case::flush(
     StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
@@ -682,16 +683,22 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
                 .await
                 .unwrap()
             {
+                SetRegionRoleStateResponse::Success(_) => Ok(()),
                 SetRegionRoleStateResponse::InvalidTransition(error) => Err(error),
-                response => panic!("{response:?}"),
+                SetRegionRoleStateResponse::NotFound => panic!("The region is not found"),
             },
         }
     });
-    tokio::select! {
-        _ = blocker.wait_until_blocked() => {}
-        result = &mut commit => panic!("The commit returned before its write: {result:?}"),
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = blocker.wait_until_blocked() => {}
+            result = &mut commit => panic!("The commit returned before its write: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
     let version = region.version_control.current().version;
+    let last_entry_id = region.version_control.current().last_entry_id;
 
     let new_holder = env
         .create_engine_with_log_store(checkpoint_every_commit_config(), log_store.clone())
@@ -699,8 +706,11 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     new_holder.require_write_lease();
     let open = RegionRequest::Open(open_request(table_dir.clone()));
     new_holder.handle_request(region_id, open).await.unwrap();
-    new_holder.freeze_lease_clock(Instant::now());
-    new_holder
+    // The empty edit of a catchup commits the blocked version, and a Leader lease promotes it.
+    promote_to_await_leader_lease(&new_holder, region_id).await;
+    let held = new_holder.get_region(region_id).unwrap();
+    assert_eq!(blocked_version + 1, next_manifest_version(&held).await);
+    let promoted = new_holder
         .set_region_role_with_lease(
             region_id,
             RegionRole::Leader,
@@ -709,34 +719,36 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
             None,
         )
         .unwrap();
-    let held = new_holder.get_region(region_id).unwrap();
-    assert_eq!(blocked_version, next_manifest_version(&held).await);
-    // The new holder acknowledges rows in durable mode, and its flush commits the blocked version.
+    assert!(promoted);
+    // Acknowledged in the default durable mode, the rows stay in the WAL.
     put_rows(&new_holder, region_id, rows(9)).await;
-    flush_region(&new_holder, region_id, None).await;
     let delta = gen_path(
         &manifest_dir(&region_dir),
         &delta_file(blocked_version),
         CompressionType::Gzip,
     );
+    assert!(store.exists(&delta).await.unwrap());
     {
+        // The catchup's commit starts no checkpoint, and cleanup keeps the deltas above the
+        // previous checkpoint, so the checkpoint of the second no-op commit deletes the blocked
+        // version's name.
         let mut manager = held.manifest_ctx.manifest_manager.write().await;
-        assert_eq!(blocked_version, manager.last_version());
-        manager.wait_for_pending_checkpoint().await;
-        assert!(store.exists(&delta).await.unwrap());
-        // The checkpoint of the next version deletes the blocked version's name.
-        manager
-            .update_with_verification(nop_action(), false, true, || false)
-            .await
-            .unwrap();
-        manager.wait_for_pending_checkpoint().await;
-        assert!(!store.exists(&delta).await.unwrap());
+        for _ in 0..2 {
+            manager
+                .update_with_verification(nop_action(), false, true, || false)
+                .await
+                .unwrap();
+            manager.wait_for_pending_checkpoint().await;
+        }
     }
-    // Rows the new holder acknowledges after its flush stay in the WAL across the late commit.
-    put_rows(&new_holder, region_id, rows(12)).await;
+    assert!(!store.exists(&delta).await.unwrap());
     let held_manifest = held.manifest_ctx.manifest().await;
+    // The old leader's rows 0..9 and the new holder's rows 9..12.
+    assert_eq!(12, count_rows(&new_holder, region_id).await);
+    let held_rows = scan_rows(&new_holder, region_id).await;
     let entry_ids = stored_entry_ids(&log_store, region_id).await;
-    assert!(!entry_ids.is_empty());
+    // The WAL still holds the old leader's last rows.
+    assert!(entry_ids.contains(&last_entry_id), "{entry_ids:?}");
 
     if awaiting_leader_lease {
         assert!(region.manifest_ctx.awaits_leader_lease());
@@ -771,37 +783,16 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
         &version,
         &region.version_control.current().version
     ));
-    // The new holder flushed one SST.
-    assert_eq!(ssts + new_ssts + 1, count_ssts(&store, &region_dir).await);
+    assert_eq!(ssts + new_ssts, count_ssts(&store, &region_dir).await);
     assert!(store.exists(&delta).await.unwrap());
     assert_eq!(entry_ids, stored_entry_ids(&log_store, region_id).await);
 
-    // The late delta lies below the new holder's checkpoint, so a reopen ignores it.
+    // The reopen loads the new holder's checkpoint, which covers the late delta, so these checks
+    // show only that the new holder is unaffected; the conflict above shows the guard.
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
     let reopened = new_holder.get_region(region_id).unwrap();
     assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
-    assert_eq!(build_rows(0, 15), scan_rows(&new_holder, region_id).await);
-}
-
-/// Returns the rows of the region in the order of their timestamps.
-async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> Vec<Row> {
-    let stream = engine
-        .scan_to_stream(region_id, ScanRequest::default())
-        .await
-        .unwrap();
-    let batches = RecordBatches::try_collect(stream).await.unwrap();
-    let mut rows: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            let columns = Helper::try_into_vectors(batch.columns()).unwrap();
-            vectors_to_rows(columns.iter(), batch.num_rows())
-        })
-        .collect();
-    rows.sort_by_key(|row| match row.values[2].value_data {
-        Some(ValueData::TimestampMillisecondValue(ts)) => ts,
-        ref other => panic!("{other:?}"),
-    });
-    rows
+    assert_eq!(held_rows, scan_rows(&new_holder, region_id).await);
 }
 
 #[tokio::test]

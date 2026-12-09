@@ -196,7 +196,7 @@ fn rows(schema: &[api::v1::ColumnSchema], start: usize, end: usize) -> Rows {
 
 /// Returns every row of the region as a table, so two scans can be compared
 /// row by row.
-async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
+pub(crate) async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
         .await
