@@ -53,11 +53,10 @@ fn ensure_source_region_route_expr_match(
 }
 
 impl RepartitionStart {
-    /// Returns whether the group already exited staging, which happens when the parent was
-    /// recovered and dispatched it again: every target carries its new expression outside
-    /// staging, and some source changed its expression. A target allocated for the group carries
-    /// its new expression from allocation on, so the targets alone don't tell.
-    fn is_finished(
+    /// Returns whether the group already exited staging: every target carries its new expression
+    /// outside staging, and some source changed its expression. A target allocated for the group
+    /// carries its new expression from allocation on, so the targets alone don't tell.
+    pub(crate) fn is_finished(
         region_routes: &[RegionRoute],
         sources: &[SourceRegionDescriptor],
         targets: &[TargetRegionDescriptor],
