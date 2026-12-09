@@ -540,6 +540,12 @@ impl RepartitionProcedure {
             || self.state.as_any().is::<collect::Collect>()
     }
 
+    /// Returns whether a group succeeded: Collect rolls back only the failed and unknown ones.
+    fn has_succeeded_groups(&self) -> bool {
+        self.state.as_any().is::<collect::Collect>()
+            && self.rollback_plan_indices().len() < self.context.persistent_ctx.plans.len()
+    }
+
     fn rollback_plan_indices(&self) -> HashSet<usize> {
         self.context
             .persistent_ctx
@@ -657,7 +663,11 @@ impl RepartitionProcedure {
         let table_lock = TableLock::Write(table_id).into();
         let _guard = procedure_ctx.provider.acquire_lock(&table_lock).await;
 
-        self.rollback_partition_metadata().await?;
+        // The routes of a group that succeeded keep its new expressions, which may reference the
+        // new partition columns.
+        if !self.has_succeeded_groups() {
+            self.rollback_partition_metadata().await?;
+        }
         let table_route_value = self.context.get_table_route_value().await?;
         let original_region_routes = region_routes(table_id, table_route_value.get_inner_ref())?;
         let mut current_region_routes = original_region_routes.clone();
@@ -1713,11 +1723,21 @@ mod tests {
             procedure_id: ProcedureId::random(),
         }];
 
-        let context = Context::new(
+        let mut context = Context::new(
             &ddl_ctx,
             env.mailbox_ctx.mailbox().clone(),
             env.server_addr.clone(),
             persistent_ctx,
+        );
+        let current = context.get_raw_table_info_value().await.unwrap();
+        let mut table_info = current.table_info.clone();
+        table_info.meta.partition_key_indices = vec![0, 1];
+        context
+            .update_table_info(&current, current.update(table_info))
+            .await
+            .unwrap();
+        context.persistent_ctx.partition_metadata_update = Some(
+            PartitionMetadataUpdate::from_partitioned(vec![1], vec![0, 1]),
         );
         let mut procedure = RepartitionProcedure {
             state: Box::new(Collect::new(vec![])),
@@ -1755,6 +1775,11 @@ mod tests {
                     ..Default::default()
                 },
             ]
+        );
+        // The succeeded group keeps its expressions, so the partition columns stay.
+        assert_eq!(
+            table_partition_key_indices(&procedure.context).await,
+            vec![0, 1]
         );
     }
 
