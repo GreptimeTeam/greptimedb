@@ -36,7 +36,7 @@ fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
 }
 
 impl<S> RegionWorkerLoop<S> {
-    /// Drives local unit publication and applies successful edits before acknowledging completion.
+    /// Applies each published unit edit before its task releases the input reservations.
     pub(crate) async fn handle_compaction_unit(
         &mut self,
         region_id: RegionId,

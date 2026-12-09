@@ -53,7 +53,8 @@
 //! | Flush (memtable → SST)       | ✅ Yes                 | ✅ Yes                |
 //! | Local compaction             | ✅ Yes                 | ✅ Yes                |
 //! | Pending WAL tail replay      | ✅ Yes                 | ✅ Yes                |
-//! | Remote compaction            | ✅ (compactor node) ¹     | ✅ (compactor node) ¹    |
+//! | Remote compaction, per-unit  | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
+//! | Remote compaction, whole-plan | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
 //! | RegionEdit / bulk ingestion  | ❌ (files pre-written)  | ✅ Yes                |
 //! | Copy region                  | ❌ (object-store copy)  | ✅ Yes                |
 //! | Apply staging (promote)      | ❌ (delegates to edit)  | ✅ Yes ²               |
@@ -62,12 +63,15 @@
 //! | Enter staging                | ❌ (no SST files)       | ❌ (in memory)        |
 //! | Operations during staging    | N/A                    | ❌ (in memory)        |
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
-//! | Writable catchup ³           | ❌ (no SST files)       | ✅ Yes                |
+//! | Writable catchup ³           | ❌ (no SST files) ⁴     | ✅ Yes                |
 //!
-//! ¹ Remote compaction runs on a dedicated compactor node via `CompactionRegionOpener::open()`;
-//!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
-//!   `#[serde(skip)]` over the wire, so each [`SstInfo`] is rebuilt from [`FileMeta`] with
-//!   empty footer/index — see [`SstFileInfo`] for field-level detail.
+//! ¹ Remote compaction never writes the region manifest on the Compactor. The owning
+//!   Datanode fires `on_sst_files_written` immediately before its manifest edit: inside
+//!   the guarded per-unit publication after revalidating the selected inputs, or in the
+//!   whole-plan result callback. `on_manifest_updated` fires on that Datanode when the
+//!   edit commits. `sst_infos` is `#[serde(skip)]` over the wire, so each [`SstInfo`] is
+//!   rebuilt from [`FileMeta`] with an empty footer/index — see [`SstFileInfo`] for
+//!   field-level detail.
 //! ² Apply staging fires `on_manifest_updated` once when `end_staging_locked` commits
 //!   all staged manifest actions (including the SST file additions) into the live manifest.
 //!   The intermediate staging `RegionEdit` is staged in memory and does not
@@ -77,6 +81,9 @@
 //!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
 //!   region's pending tails with the source's new tail appended, and the raised committed
 //!   sequence.
+//! ⁴ Except the handover or takeover of a region at a metadata path (a metric engine's metadata
+//!   region): it replays the source's entries into SSTs, fires `on_sst_files_written` for them,
+//!   and its edit adds them instead of appending a tail.
 //!
 //! The following paths do **not** trigger any hook:
 //! - Follower region sync, and a catchup that does not make the region writable (manifest
@@ -299,8 +306,9 @@ pub struct SstFileInfo<'a> {
 pub trait RegionHook: Send + Sync + Debug {
     /// Called after SST **data files** are physically written, before manifest commit.
     ///
-    /// This fires only when mito2 itself writes SST files (flush, compaction and the replay
-    /// of pending WAL tails).
+    /// This fires only when mito2 itself writes SST files (flush, compaction, the replay
+    /// of pending WAL tails, and the replay of a source's WAL in the catchup of a region at a
+    /// metadata path).
     /// It does **not** fire when SST files are pre-written externally (bulk ingestion,
     /// copy region) or when only index files are written (async index build).
     ///

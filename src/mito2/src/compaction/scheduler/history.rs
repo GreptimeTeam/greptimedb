@@ -102,12 +102,6 @@ impl PickHistory {
         }
     }
 
-    /// Consumes the fairness turn for `key`. Only an accepted plan installs the
-    /// private snapshot, so rejected or stale plans never advance resident ages.
-    fn serve(&mut self, key: PickKey, now: Instant) {
-        self.waiting.insert(key, now);
-    }
-
     /// Observes all eligible work and ranks one alternative per window without
     /// consuming a fairness turn. The caller acknowledges only attempted work
     /// after applying its output budget and semantic closure policy.
@@ -129,15 +123,18 @@ impl PickHistory {
     /// plan installs this private snapshot; execution never updates waiting ages.
     pub(crate) fn acknowledge(&mut self, keys: impl Iterator<Item = PickKey>, now: Instant) {
         for key in keys {
-            let priority = if self.priority(key, now).since.is_some() {
+            let since = self.waiting.entry(key).or_insert(now);
+            // Several groups can serve the same window/class. Count each seed,
+            // but only its first acknowledgement consumes the key's waiting age.
+            let priority = if now.saturating_duration_since(*since) >= PROMOTION_DELAY {
                 "promoted"
             } else {
                 "normal"
             };
+            *since = now;
             self.selected_metrics
                 .with_label_values(&[key.class.as_str(), priority])
                 .inc();
-            self.serve(key, now);
         }
     }
 }
@@ -159,7 +156,7 @@ impl PickHistory {
 
     /// Seeds one waiting age without pruning unrelated keys.
     pub(crate) fn seed_for_test(&mut self, key: PickKey, now: Instant) {
-        self.serve(key, now);
+        self.waiting.insert(key, now);
     }
 
     /// Inspects promoted ages without exposing the private priority representation.
@@ -188,12 +185,35 @@ mod tests {
         for seconds in 1..=60 {
             let now = start + Duration::from_secs(seconds);
             history.observe([l0, old, overlap].into_iter(), now);
-            history.serve(l0, now);
+            history.seed_for_test(l0, now);
         }
         let now = start + PROMOTION_DELAY;
         assert!(history.priority(old, now) < history.priority(l0, now));
-        history.serve(old, now);
+        history.seed_for_test(old, now);
         assert!(history.priority(overlap, now) < history.priority(old, now));
+    }
+
+    #[test]
+    fn test_multiple_groups_consume_one_promoted_turn() {
+        let metrics = IntCounterVec::new(
+            prometheus::Opts::new("test_multi_group_turns", "turns"),
+            &["class", "priority"],
+        )
+        .unwrap();
+        let mut history = PickHistory::with_selected_metrics_for_test(metrics.clone());
+        let start = Instant::now();
+        let now = start + PROMOTION_DELAY;
+        let l0 = key(1, PickClass::L0Merge);
+        let l1 = key(1, PickClass::FileReduction);
+        history.observe([l0, l1].into_iter(), start);
+        history.acknowledge([l0; 3].into_iter(), now);
+        assert_eq!(now, history.waiting[&l0]);
+        assert_eq!(start, history.waiting[&l1]);
+        assert_eq!(
+            1,
+            metrics.with_label_values(&["l0_merge", "promoted"]).get()
+        );
+        assert_eq!(2, metrics.with_label_values(&["l0_merge", "normal"]).get());
     }
 
     #[test]

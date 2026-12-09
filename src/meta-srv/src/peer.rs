@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
-
 use async_trait::async_trait;
 use common_error::ext::BoxedError;
 use common_meta::error::{ExternalSnafu, Result as MetaResult};
@@ -23,7 +21,7 @@ use snafu::{ResultExt, ensure};
 use crate::discovery::utils::accept_ingest_workload;
 use crate::error::{self, Result, TooManyPartitionsSnafu};
 use crate::metasrv::{SelectTarget, SelectorContext, SelectorRef};
-use crate::selector::SelectorOptions;
+use crate::selector::{SelectionAffinity, SelectorOptionsBuilder};
 
 pub struct MetasrvPeerAllocator {
     ctx: SelectorContext,
@@ -67,13 +65,13 @@ impl MetasrvPeerAllocator {
             );
         }
 
-        let options = SelectorOptions {
-            affinity: alloc_context.affinity.as_ref(),
-            min_required_items,
-            allow_duplication: true,
-            exclude_peer_ids: HashSet::new(),
-            workload_filter: Some(accept_ingest_workload),
-        };
+        let options = SelectorOptionsBuilder::new(SelectionAffinity::from_requirements(
+            alloc_context.affinity.as_ref(),
+        ))
+        .min_required_items(min_required_items)
+        .allow_duplication(true)
+        .workload_filter(accept_ingest_workload)
+        .build();
         let peers = self.selector.select(&self.ctx, options).await?;
         ensure!(
             peers.len() >= min_required_items,
@@ -110,8 +108,8 @@ mod tests {
     use common_meta::cluster::NodeInfo;
 
     use super::*;
-    use crate::selector::Selector;
     use crate::selector::round_robin::RoundRobinSelector;
+    use crate::selector::{Selector, SelectorOptions};
     use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
 
     struct OnlySecondNode;
@@ -148,14 +146,14 @@ mod tests {
         ) -> Result<Self::Output> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.requirements_address.store(
-                opts.affinity
+                opts.affinity()
                     .map_or(0, |requirements| ptr::from_ref(requirements) as usize),
                 Ordering::Relaxed,
             );
-            assert!(opts.allow_duplication);
-            assert!(opts.exclude_peer_ids.is_empty());
-            assert!(opts.workload_filter.is_some());
-            assert_eq!(opts.min_required_items, 2);
+            assert!(opts.allow_duplication());
+            assert!(opts.exclude_peer_ids().is_empty());
+            assert!(opts.workload_filter().is_some());
+            assert_eq!(opts.min_required_items(), 2);
             match self.outcome {
                 Outcome::Base => self.base.select(ctx, opts).await,
                 Outcome::BackendError => error::UnexpectedSnafu {
