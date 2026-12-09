@@ -52,8 +52,24 @@ use table::metadata::TableInfo;
 use crate::instance::Instance;
 
 type Labels = BTreeMap<String, String>;
+// Group exemplars by the public series labels plus the stored source IDs. The IDs keep two
+// physical series that share a label set apart, but they never leave this map: they are not
+// part of the label set a client sees in `seriesLabels`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SeriesKey {
+    labels: Labels,
+    table_id: u32,
+    tsid: u64,
+}
+
+impl SeriesKey {
+    /// The series labels as a client sees them, without the internal `__table_id` / `__tsid`.
+    fn public_labels(&self) -> Labels {
+        self.labels.clone()
+    }
+}
 // Retain NaN payloads and signed zero as distinct observations, using their stored bits.
-type Observations = BTreeMap<Labels, BTreeMap<(i64, u64, Labels), Observation>>;
+type Observations = BTreeMap<SeriesKey, BTreeMap<(i64, u64, Labels), Observation>>;
 
 impl Instance {
     pub(super) async fn query_exemplars_inner(
@@ -205,8 +221,8 @@ impl Instance {
             }
             Ok(observations
                 .into_iter()
-                .map(|(series_labels, observations)| Series {
-                    series_labels,
+                .map(|(key, observations)| Series {
+                    series_labels: key.public_labels(),
                     exemplars: observations.into_values().collect(),
                 })
                 .collect())
@@ -497,19 +513,19 @@ fn collect(
             skipped += 1;
             continue;
         };
-        let mut series = BTreeMap::from([
-            (METRIC_NAME.to_string(), metric.into_string()),
-            (
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                table_id.to_string(),
-            ),
-            (DATA_SCHEMA_TSID_COLUMN_NAME.to_string(), tsid.to_string()),
-        ]);
+        let mut series = Labels::from([(METRIC_NAME.to_string(), metric.into_string())]);
         for (name, values) in &tags {
             if let Value::String(value) = values.get(row) {
                 series.insert((*name).to_string(), value.into_string());
             }
         }
+        // The source IDs stay out of the reported labels, but two physical series with the
+        // same labels must not merge: their exemplars belong to different series.
+        let series = SeriesKey {
+            labels: series,
+            table_id,
+            tsid,
+        };
         let labels = JsonArray::from(&labels)
             .try_get_value(row)
             .map_err(BoxedError::new)
@@ -536,6 +552,7 @@ fn collect(
         }
         let bytes = 256
             + series
+                .labels
                 .iter()
                 .chain(&labels)
                 .map(|(name, value)| name.len() + value.len() + 128)
@@ -681,23 +698,32 @@ mod tests {
         assert_eq!(full.len(), 3);
         assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 3);
         assert_eq!(full, narrow);
-        for table_id in ["1", "2"] {
-            assert!(narrow.keys().any(|labels| {
-                labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == table_id
-                    && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == u64::MAX.to_string()
-                    && labels.get("job").is_some_and(String::is_empty)
+        // The stored source IDs still separate physical series that share a label set, but
+        // they are not part of the labels a client sees.
+        for table_id in [1, 2] {
+            assert!(narrow.keys().any(|key| {
+                key.labels
+                    .get(METRIC_NAME)
+                    .is_some_and(|name| name == "metric")
+                    && key.table_id == table_id
+                    && key.tsid == u64::MAX
+                    && key.labels.get("job").is_some_and(String::is_empty)
             }));
         }
-        assert!(narrow.keys().any(|labels| {
-            labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == "2"
-                && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == "2"
-                && !labels.contains_key("job")
-        }));
+        assert!(
+            narrow.keys().any(|key| {
+                key.table_id == 2 && key.tsid == 2 && !key.labels.contains_key("job")
+            })
+        );
         assert!(
             narrow
                 .keys()
-                .all(|labels| !labels.contains_key("unrelated_tag"))
+                .all(|key| !key.labels.contains_key("unrelated_tag"))
         );
+        assert!(narrow.keys().all(|key| {
+            !key.labels.contains_key(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                && !key.labels.contains_key(DATA_SCHEMA_TSID_COLUMN_NAME)
+        }));
     }
 
     #[test]
