@@ -862,8 +862,8 @@ mod tests {
         }
     }
 
-    /// A named column is a stored name, in a projection as in a filter: `Tag` and `tag` are two
-    /// different columns.
+    /// A named column is a stored name, in a projection as in a filter: `Tag`, `tag` and `Tag.X`
+    /// are three different columns, and a dot in the name is part of it, not a qualifier.
     #[tokio::test]
     async fn test_named_column_binds_the_stored_name() {
         let table_provider = build_test_table_provider_with_schema(
@@ -877,48 +877,43 @@ mod tests {
                 .with_time_index(true),
                 ColumnSchema::new("tag".to_string(), ConcreteDataType::string_datatype(), true),
                 ColumnSchema::new("Tag".to_string(), ConcreteDataType::string_datatype(), true),
+                ColumnSchema::new(
+                    "Tag.X".to_string(),
+                    ConcreteDataType::string_datatype(),
+                    true,
+                ),
             ])),
         )
         .await;
         let session_state = SessionStateBuilder::new().with_default_features().build();
         let mut planner = LogQueryPlanner::new(table_provider, session_state);
 
-        let log_query = LogQuery {
-            table: TableName::new(DEFAULT_CATALOG_NAME, "public", "test_table"),
-            time_filter: TimeFilter {
-                start: Some("2021-01-01T00:00:00Z".to_string()),
-                end: None,
-                span: None,
-            },
-            filters: Filters::Single(ColumnFilters {
-                expr: Box::new(LogExpr::NamedIdent("Tag".to_string())),
+        for request in ["Tag", "Tag.X"] {
+            let mut log_query = log_query_selecting("test_table", &[request]);
+            log_query.filters = Filters::Single(ColumnFilters {
+                expr: Box::new(LogExpr::NamedIdent(request.to_string())),
                 filters: vec![ContentFilter::Equal(EqualValue::String("keep".to_string()))],
-            }),
-            limit: Limit {
-                skip: None,
-                fetch: None,
-            },
-            context: Context::None,
-            columns: vec!["Tag".to_string()],
-            exprs: vec![],
-        };
+            });
 
-        let plan = planner.query_to_plan(log_query).await.unwrap();
+            let plan = planner.query_to_plan(log_query).await.unwrap();
 
-        assert_eq!(plan.schema().field(0).name(), "Tag");
-        let plan = plan.to_string();
-        assert!(
-            plan.contains(r#"greptime.public.test_table.Tag = Utf8("keep")"#),
-            "the filter names `Tag`: {plan}"
-        );
-        assert!(
-            plan.contains("Projection: greptime.public.test_table.Tag\n"),
-            "the projection names `Tag`: {plan}"
-        );
-        assert!(
-            !plan.contains("test_table.tag"),
-            "nothing binds the lowercase sibling: {plan}"
-        );
+            assert_eq!(
+                vec![format!("greptime.public.test_table.{request}")],
+                projected_columns(&plan)
+            );
+            assert_eq!(plan.schema().field(0).name(), request);
+            let plan = plan.to_string();
+            assert!(
+                plan.contains(&format!(
+                    r#"greptime.public.test_table.{request} = Utf8("keep")"#
+                )),
+                "the filter names `{request}`: {plan}"
+            );
+            assert!(
+                !plan.contains(&format!("test_table.{} =", request.to_lowercase())),
+                "nothing binds a lowercase spelling of `{request}`: {plan}"
+            );
+        }
     }
 
     /// A table with a stored `Tag.X` column, beside the plain `message` column.
@@ -1025,38 +1020,6 @@ mod tests {
                 other => panic!("the projection binds a column: {other}"),
             })
             .collect()
-    }
-
-    /// A request naming a stored name containing a dot selects that column whole, and a filter on
-    /// the same name reads the same column: `Tag.X` is one column, not the `X` of a `Tag` relation.
-    #[tokio::test]
-    async fn test_dotted_request_binds_the_stored_column() {
-        let table_provider = build_test_table_provider_with_schema(
-            &[("public".to_string(), "test_table".to_string())],
-            mock_schema_with_dotted_column(),
-        )
-        .await;
-        let session_state = SessionStateBuilder::new().with_default_features().build();
-        let mut planner = LogQueryPlanner::new(table_provider, session_state);
-
-        let mut log_query = log_query_selecting("test_table", &["Tag.X"]);
-        log_query.filters = Filters::Single(ColumnFilters {
-            expr: Box::new(LogExpr::NamedIdent("Tag.X".to_string())),
-            filters: vec![ContentFilter::Equal(EqualValue::String("keep".to_string()))],
-        });
-
-        let plan = planner.query_to_plan(log_query).await.unwrap();
-
-        assert_eq!(
-            vec!["greptime.public.test_table.Tag.X"],
-            projected_columns(&plan)
-        );
-        assert_eq!(plan.schema().field(0).name(), "Tag.X");
-        let display = plan.to_string();
-        assert!(
-            display.contains(r#"greptime.public.test_table.Tag.X = Utf8("keep")"#),
-            "the filter names the stored column: {display}"
-        );
     }
 
     /// The quoted spelling of a stored name is the legacy form of the same request and still binds
