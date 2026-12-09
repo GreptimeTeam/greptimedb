@@ -98,6 +98,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid native JSON type"))]
+    InvalidJsonNativeType {
+        #[snafu(implicit)]
+        location: Location,
+        source: datatypes::error::Error,
+    },
+
     #[snafu(display("Missing type extension for {} value", value_type))]
     MissingTypeExtension {
         value_type: &'static str,
@@ -119,7 +126,8 @@ impl ErrorExt for Error {
             }
             Error::ConvertColumnDefaultConstraint { source, .. }
             | Error::InvalidColumnDefaultConstraint { source, .. }
-            | Error::InvalidColumnCompression { source, .. } => source.status_code(),
+            | Error::InvalidColumnCompression { source, .. }
+            | Error::InvalidJsonNativeType { source, .. } => source.status_code(),
         }
     }
 

@@ -154,7 +154,9 @@ impl TryFrom<ColumnDataTypeWrapper> for ConcreteDataType {
                             datatype_ext: type_ext.datatype_extension.clone().map(|d| *d),
                         };
                         let inner_type = ConcreteDataType::try_from(inner_type)?;
-                        ConcreteDataType::json2(JsonNativeType::from(&inner_type))
+                        let native_type = JsonNativeType::try_from(&inner_type)
+                            .context(error::InvalidJsonNativeTypeSnafu)?;
+                        ConcreteDataType::json2(native_type)
                     }
                     None => ConcreteDataType::Json(JsonType::null()),
                     _ => {

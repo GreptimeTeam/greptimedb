@@ -242,7 +242,7 @@ pub fn json2_physical_data_type(settings: &JsonSettings) -> DataType {
 fn explicit_type(settings: &JsonSettings) -> JsonNativeType {
     let mut explicit_type = JsonNativeType::Object(Default::default());
     for hint in settings.type_hints() {
-        insert_dynamic_type(&mut explicit_type, &hint.path, (&hint.data_type).into());
+        insert_dynamic_type(&mut explicit_type, &hint.path, hint.native_type());
     }
     explicit_type
 }
