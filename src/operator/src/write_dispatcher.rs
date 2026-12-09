@@ -42,6 +42,7 @@ use prometheus::Histogram;
 use session::write_progress::WriteProgress;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::storage::{RegionId, RegionNumber};
+use table::metadata::TableInfo;
 use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
@@ -67,10 +68,12 @@ pub(crate) trait EntryNotification: Send + Sync {
     /// Records that storage acknowledged this entry.
     fn acknowledge(&self);
 
-    /// Rebuilds this entry's markers from a rebuilt single-entry `request` after a
-    /// route refresh, so a repartitioned entry never keeps the timestamps of the
-    /// region it came from. `None` skips the follow-up for this entry.
-    fn rebuilt(&self, request: &RegionRequest) -> Option<Arc<dyn EntryNotification>>;
+    /// Rebuilds this entry's markers from the borrowed payload of a rebuilt
+    /// single-entry request, so a repartitioned entry never keeps the timestamps of
+    /// the region it came from. `table_info` is the refreshed metadata the rebuilt
+    /// payload will be stored with, never the metadata of the original request.
+    /// `None` skips the follow-up for this entry.
+    fn rebuilt(&self, body: &Body, table_info: &TableInfo) -> Option<Arc<dyn EntryNotification>>;
 
     /// Observes the decoded batch and exact masks of a changed bulk route. The
     /// partitioner owns the rebuild; this only replaces process-local markers.
@@ -388,7 +391,7 @@ impl WriteDispatcher {
                     record_entry_notifications(&notifications, None, response.affected_rows);
                     vec![WriteAttempt::Success(response)]
                 }
-                Err(Error::PartialRegion { response }) => {
+                Err(Error::PartialRegion { mut response }) => {
                     if let Some(progress) = progress {
                         progress.add_written(response.affected_rows);
                     }
@@ -402,6 +405,10 @@ impl WriteDispatcher {
                         extensions: response.extensions,
                         metadata: Vec::new(),
                     })];
+                    // Without retries the caller receives the first failed entry's
+                    // error, as it does from a legacy server: keep that entry's error
+                    // even when storage reports its failures out of order.
+                    response.failures.sort_unstable_by_key(|(index, _)| *index);
                     attempts.extend(response.failures.into_iter().map(|(_, error)| {
                         WriteAttempt::Failed {
                             error,

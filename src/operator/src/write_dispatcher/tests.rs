@@ -459,6 +459,90 @@ async fn test_direct_partial_progress_with_and_without_retries() {
     }
 }
 
+#[tokio::test]
+async fn test_direct_partial_reports_the_lowest_failed_entry() {
+    /// Reports its failed entries out of entry order, like a metric engine batch.
+    #[derive(Clone)]
+    struct UnsortedPartial;
+
+    #[async_trait::async_trait]
+    impl MockDatanodeHandler for UnsortedPartial {
+        async fn handle(&self, _: &Peer, _: RegionRequest) -> Result<RegionResponse> {
+            Err(common_meta::error::Error::PartialRegion {
+                response: Box::new(api::region::BatchRegionResponse {
+                    affected_rows: 1,
+                    extensions: Default::default(),
+                    failures: vec![
+                        (
+                            1,
+                            UnexpectedSnafu {
+                                err_msg: "entry 1 failed".to_string(),
+                            }
+                            .build(),
+                        ),
+                        (
+                            0,
+                            UnexpectedSnafu {
+                                err_msg: "entry 0 failed".to_string(),
+                            }
+                            .build(),
+                        ),
+                    ],
+                }),
+            })
+        }
+
+        async fn handle_query(
+            &self,
+            _: &Peer,
+            _: QueryRequest,
+        ) -> Result<SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    let manager =
+        test_util::create_partition_rule_manager(test_util::prepare_mocked_backend().await).await;
+    let dispatcher =
+        WriteDispatcher::new(Arc::new(MockDatanodeManager::new(UnsortedPartial)), manager);
+    let mut request = build_insert_request(&[2, 2, 2]);
+    if let Some(Body::Inserts(inserts)) = &mut request.body {
+        for (value, insert) in [20, 40, 60].into_iter().zip(&mut inserts.requests) {
+            insert.rows = Some(Rows {
+                schema: vec![ColumnSchema {
+                    column_name: "a".to_string(),
+                    datatype: ColumnDataType::Int32 as i32,
+                    ..Default::default()
+                }],
+                rows: vec![Row {
+                    values: vec![ValueData::I32Value(value).into()],
+                }],
+            });
+        }
+    }
+    let acknowledged = Arc::new(Mutex::new(Vec::new()));
+    let notifications = split_request(request.clone())
+        .iter()
+        .map(|entry| PayloadNotification::reading(entry, acknowledged.clone()))
+        .collect();
+    let writes = dispatcher
+        .prepare_with(vec![(request, notifications)])
+        .await
+        .unwrap();
+    let error = dispatcher
+        .execute_with_progress(writes, None, None, None)
+        .await
+        .unwrap_err();
+    // The caller sees the lowest failed entry's error, exactly as a legacy server
+    // reports it, whatever order storage listed the failures in.
+    assert!(
+        error.output_msg().contains("entry 0 failed"),
+        "unexpected error: {error}"
+    );
+    // The stored sibling entry still reports its own marker.
+    assert_eq!(*acknowledged.lock().unwrap(), vec![60]);
+}
+
 /// Notification whose marker is the partition-key value(s) of the payload that is
 /// actually dispatched, so a rebuilt entry reports the rows it really carries.
 struct PayloadNotification {
@@ -472,7 +556,14 @@ impl PayloadNotification {
         request: &RegionRequest,
         acknowledged: Arc<Mutex<Vec<i32>>>,
     ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
-        let (expected_rows, marker) = match request.body.as_ref()? {
+        Self::reading_body(request.body.as_ref()?, acknowledged)
+    }
+
+    fn reading_body(
+        body: &Body,
+        acknowledged: Arc<Mutex<Vec<i32>>>,
+    ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
+        let (expected_rows, marker) = match body {
             Body::Inserts(inserts) => {
                 let rows = inserts.requests.first()?.rows.as_ref()?;
                 let index = rows
@@ -527,9 +618,10 @@ impl crate::write_dispatcher::EntryNotification for PayloadNotification {
 
     fn rebuilt(
         &self,
-        request: &RegionRequest,
+        body: &Body,
+        _table_info: &TableInfo,
     ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
-        PayloadNotification::reading(request, self.acknowledged.clone())
+        PayloadNotification::reading_body(body, self.acknowledged.clone())
     }
 
     fn rebuild_bulk(

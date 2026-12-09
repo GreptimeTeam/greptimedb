@@ -348,7 +348,9 @@ impl TablePartitioner {
         self.build_tracked_bulk_insert_requests(batch, masks, owners, None, skip_wal)
     }
 
-    fn build_tracked_bulk_insert_requests(
+    /// Builds tracked bulk requests from the `masks` returned by
+    /// [`Self::bulk_insert_masks`] for this `batch`, so one split serves both.
+    pub(crate) fn build_tracked_bulk_insert_requests(
         &self,
         batch: RecordBatch,
         masks: HashMap<RegionNumber, RegionMask>,
@@ -445,12 +447,8 @@ impl TablePartitioner {
                 .rebuild_insert_requests(inserts)?
                 .into_iter()
                 .map(|body| {
-                    let notification = notification.and_then(|notification| {
-                        notification.rebuilt(&RegionRequest {
-                            header: None,
-                            body: Some(body.clone()),
-                        })
-                    });
+                    let notification = notification
+                        .and_then(|notification| notification.rebuilt(&body, table_info));
                     (body, notification)
                 })
                 .collect::<Vec<_>>(),
@@ -458,12 +456,8 @@ impl TablePartitioner {
                 .rebuild_delete_requests(deletes)?
                 .into_iter()
                 .map(|body| {
-                    let notification = notification.and_then(|notification| {
-                        notification.rebuilt(&RegionRequest {
-                            header: None,
-                            body: Some(body.clone()),
-                        })
-                    });
+                    let notification = notification
+                        .and_then(|notification| notification.rebuilt(&body, table_info));
                     (body, notification)
                 })
                 .collect(),
@@ -561,7 +555,9 @@ impl TablePartitioner {
             .context(SplitInsertSnafu)
     }
 
-    fn build_bulk_insert_requests(
+    /// Builds bulk requests from the `masks` returned by [`Self::bulk_insert_masks`]
+    /// for this `batch`, so one split serves both.
+    pub(crate) fn build_bulk_insert_requests(
         &self,
         batch: RecordBatch,
         masks: HashMap<RegionNumber, RegionMask>,

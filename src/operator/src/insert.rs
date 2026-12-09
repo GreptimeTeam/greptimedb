@@ -1387,11 +1387,7 @@ impl Inserter {
                     .map(|request| RegionId::from_u64(request.region_id).table_id()),
             )
             .await;
-            let notifications = dense_inserts
-                .requests
-                .iter()
-                .map(|request| Some(flow_mirror_task.row_entry(request)))
-                .collect();
+            let notifications = flow_mirror_task.row_notifications(&dense_inserts.requests);
             results.push(
                 self.dispatch_normal_region_requests(
                     dense_inserts,
@@ -1418,53 +1414,64 @@ impl Inserter {
         let partitioner = TablePartitioner::try_new(&self.partition_manager, table_info)
             .await
             .context(crate::error::InvalidPartitionSnafu)?;
-        // Markers follow the same region masks the bulk requests are built from.
         let flow_mirror_task = FlowMirrorTask::new(
             &self.table_flownode_set_cache,
             HashMap::from_iter([(table_info.table_id(), table_info.clone())]),
             std::iter::once(table_info.table_id()),
         )
         .await;
-        let notifications = partitioner
-            .bulk_insert_masks(&batch)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, mask)| !mask.select_none())
-            .map(|(region, mask)| {
-                (
-                    RegionId::new(table_info.table_id(), region),
-                    flow_mirror_task.bulk_entry(table_info.table_id(), &batch, &mask),
-                )
-            })
-            .collect::<HashMap<_, _>>();
         let header = Some(RegionRequestHeader {
             tracing_context: TracingContext::from_current_span().to_w3c(),
             dbname: ctx.get_db_string(),
             ..Default::default()
         });
+        // One split feeds both the payloads and their markers. Each marker is looked
+        // up by the region of the request it was extracted from, so neither the mask
+        // nor the marker order can attach a marker to another region's payload.
+        let masks = partitioner.bulk_insert_masks(&batch)?;
+        let markers = if flow_mirror_task.has_subscribers() {
+            masks
+                .iter()
+                .filter(|(_, mask)| !mask.select_none())
+                .map(|(region, mask)| {
+                    (
+                        RegionId::new(table_info.table_id(), *region),
+                        flow_mirror_task.bulk_entry(table_info.table_id(), &batch, mask),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
+        let marker = |region_id: u64| markers.get(&RegionId::from_u64(region_id)).cloned();
 
         if ctx.confirmed_writes() {
             let num_rows = batch.num_rows();
-            let writes = partitioner
-                .partition_tracked_bulk_insert_requests(batch.clone(), vec![0; num_rows], skip_wal)?
+            let (writes, notifications) = partitioner
+                .build_tracked_bulk_insert_requests(
+                    batch,
+                    masks,
+                    vec![0; num_rows],
+                    None,
+                    skip_wal,
+                )?
                 .into_iter()
-                .map(|(request, owners)| crate::write_dispatcher::TrackedWrite {
-                    request: RegionRequest {
-                        header: header.clone(),
-                        body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
-                    },
-                    owners,
+                .map(|(request, owners)| {
+                    let notification = marker(request.region_id);
+                    (
+                        crate::write_dispatcher::TrackedWrite {
+                            request: RegionRequest {
+                                header: header.clone(),
+                                body: Some(api::v1::region::region_request::Body::BulkInsert(
+                                    request,
+                                )),
+                            },
+                            owners,
+                        },
+                        notification,
+                    )
                 })
-                .collect();
-            let notifications = partitioner
-                .partition_tracked_bulk_insert_requests(batch, vec![0; num_rows], skip_wal)?
-                .into_iter()
-                .map(|(request, _)| {
-                    notifications
-                        .get(&RegionId::from_u64(request.region_id))
-                        .cloned()
-                })
-                .collect();
+                .unzip();
             return self
                 .execute_tracked_writes(
                     writes,
@@ -1478,18 +1485,16 @@ impl Inserter {
         }
 
         let requests = partitioner
-            .partition_bulk_insert_requests(batch, None, skip_wal)?
+            .build_bulk_insert_requests(batch, masks, None, skip_wal)?
             .into_iter()
             .map(|request| {
-                let notification = notifications
-                    .get(&RegionId::from_u64(request.region_id))
-                    .cloned();
+                let notification = marker(request.region_id);
                 (
                     RegionRequest {
                         header: header.clone(),
                         body: Some(api::v1::region::region_request::Body::BulkInsert(request)),
                     },
-                    vec![notification],
+                    notification.into_iter().map(Some).collect(),
                 )
             })
             .collect();
@@ -1744,11 +1749,7 @@ impl Inserter {
                 .map(|request| RegionId::from_u64(request.region_id).table_id()),
         )
         .await;
-        let notifications = normal_requests
-            .requests
-            .iter()
-            .map(|request| Some(flow_mirror_task.row_entry(request)))
-            .collect();
+        let notifications = flow_mirror_task.row_notifications(&normal_requests.requests);
 
         self.dispatch_normal_region_requests(
             normal_requests,
@@ -3503,46 +3504,42 @@ impl FlowAckSink {
     }
 }
 
-/// Context needed to rebuild an entry's markers from its actual payload after a
-/// route refresh, so a repartitioned entry never keeps stale timestamps.
+/// Table metadata of one persisted write group, used to extract bulk markers.
 struct FlowMarkerContext {
     table_infos: HashMap<TableId, Arc<TableInfo>>,
 }
 
-impl FlowMarkerContext {
-    /// Expected rows and, for a subscribed table, the timestamps of a single-entry
-    /// request's actual payload.
-    fn entry(
-        &self,
-        request: &RegionRequest,
-        table_id: TableId,
-        subscribed: bool,
-    ) -> Option<(usize, Option<Vec<i64>>)> {
-        match &request.body {
-            Some(api::v1::region::region_request::Body::Inserts(inserts)) => {
-                let rows = inserts.requests.first()?.rows.as_ref()?;
-                let expected_rows = rows.rows.len();
-                let timestamps = if subscribed {
-                    let Some(table_info) = self.table_infos.get(&table_id) else {
-                        report_mirror_failure(|| format!("no table info for table {table_id}"));
-                        return Some((expected_rows, None));
-                    };
-                    match row_timestamps(rows, &table_info.meta.schema) {
-                        Ok(timestamps) => Some(timestamps),
-                        Err(error) => {
-                            report_mirror_failure(|| {
-                                format!("table {table_id} is not notified: {error}")
-                            });
-                            None
-                        }
+/// Expected rows and, for a subscribed table, the timestamps of a rebuilt
+/// single-entry request's actual payload.
+///
+/// `table_info` must be the refreshed metadata the rebuilt payload is stored
+/// with: the datanode fills omitted columns from its current schema.
+fn rebuilt_entry(
+    body: &api::v1::region::region_request::Body,
+    table_info: &TableInfo,
+    table_id: TableId,
+    subscribed: bool,
+) -> Option<(usize, Option<Vec<i64>>)> {
+    match body {
+        api::v1::region::region_request::Body::Inserts(inserts) => {
+            let rows = inserts.requests.first()?.rows.as_ref()?;
+            let expected_rows = rows.rows.len();
+            let timestamps = if subscribed {
+                match row_timestamps(rows, &table_info.meta.schema) {
+                    Ok(timestamps) => Some(timestamps),
+                    Err(error) => {
+                        report_mirror_failure(|| {
+                            format!("table {table_id} is not notified: {error}")
+                        });
+                        None
                     }
-                } else {
-                    None
-                };
-                Some((expected_rows, timestamps))
-            }
-            _ => None,
+                }
+            } else {
+                None
+            };
+            Some((expected_rows, timestamps))
         }
+        _ => None,
     }
 }
 
@@ -3571,11 +3568,11 @@ impl crate::write_dispatcher::EntryNotification for FlowEntryNotification {
 
     fn rebuilt(
         &self,
-        request: &RegionRequest,
+        body: &api::v1::region::region_request::Body,
+        table_info: &TableInfo,
     ) -> Option<Arc<dyn crate::write_dispatcher::EntryNotification>> {
         let (expected_rows, timestamps) =
-            self.context
-                .entry(request, self.table_id, self.timestamps.is_some())?;
+            rebuilt_entry(body, table_info, self.table_id, self.timestamps.is_some())?;
         Some(Arc::new(Self {
             table_id: self.table_id,
             expected_rows,
@@ -3654,6 +3651,27 @@ impl FlowMirrorTask {
     /// Whether `table_id` has at least one Flow subscriber.
     fn is_subscribed(&self, table_id: TableId) -> bool {
         self.flows.contains_key(&table_id)
+    }
+
+    /// Whether this write group has any Flow subscriber at all.
+    fn has_subscribers(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
+    /// One marker per row-insert entry, or no markers at all when this group has no
+    /// subscriber: the dispatcher then keeps its plain send path instead of opting
+    /// the request into per-entry partial results.
+    fn row_notifications(
+        &self,
+        requests: &[RegionInsertRequest],
+    ) -> crate::write_dispatcher::EntryNotifications {
+        if !self.has_subscribers() {
+            return Vec::new();
+        }
+        requests
+            .iter()
+            .map(|request| Some(self.row_entry(request)))
+            .collect()
     }
 
     /// Builds the marker of one row-insert entry from the rows that are about to
@@ -6136,22 +6154,30 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .pop_front()
                 .unwrap_or_default();
-            if let Some(region) = self.manager.reject_region
-                && let Some(api::v1::region::region_request::Body::Inserts(requests)) =
-                    &_request.body
-                && let Some(index) = requests
-                    .requests
-                    .iter()
-                    .position(|request| request.region_id == region)
-            {
-                return Err(common_meta::error::Error::PartialRegion {
-                    response: Box::new(api::region::BatchRegionResponse {
-                        affected_rows: rows.saturating_sub(
-                            requests.requests[index]
+            let rejected = self.manager.reject_region.and_then(|region| {
+                match &_request.body {
+                    Some(api::v1::region::region_request::Body::Inserts(requests)) => requests
+                        .requests
+                        .iter()
+                        .position(|request| request.region_id == region)
+                        .map(|index| {
+                            let failed = requests.requests[index]
                                 .rows
                                 .as_ref()
-                                .map_or(0, |rows| rows.rows.len()),
-                        ),
+                                .map_or(0, |rows| rows.rows.len());
+                            (index, failed)
+                        }),
+                    // One bulk payload is one entry holding a single region's rows.
+                    Some(api::v1::region::region_request::Body::BulkInsert(bulk)) => {
+                        (bulk.region_id == region).then_some((0, rows))
+                    }
+                    _ => None,
+                }
+            });
+            if let Some((index, failed)) = rejected {
+                return Err(common_meta::error::Error::PartialRegion {
+                    response: Box::new(api::region::BatchRegionResponse {
+                        affected_rows: rows.saturating_sub(failed),
                         extensions: Default::default(),
                         failures: vec![(
                             index,
@@ -8041,5 +8067,313 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Registers a two-region sparse table partitioned by `a`: region 2 holds
+    /// `a < 10` and region 1 holds `a >= 10`.
+    async fn register_two_region_sparse_table(
+        kv_backend: &common_meta::kv_backend::KvBackendRef,
+        table_id: u32,
+    ) -> Arc<TableInfo> {
+        use common_meta::key::TableMetadataManager;
+        use common_meta::key::table_route::TableRouteValue;
+        use common_meta::rpc::router::{Region, RegionRoute};
+        use partition::expr::{Operand, PartitionExpr, RestrictedOp};
+
+        let mut info = new_test_table_info(table_id, "sparse_bulk", [1, 2].into_iter());
+        info.meta.engine = default_engine().to_string();
+        info.meta.options.extra_options.insert(
+            store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.into(),
+            "sparse".into(),
+        );
+        let route = |region: u32, expr: PartitionExpr| RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, region),
+                name: format!("r{region}"),
+                attrs: BTreeMap::new(),
+                partition_expr: expr.as_json_str().unwrap(),
+            },
+            leader_peer: Some(common_meta::peer::Peer::new(u64::from(region), "")),
+            follower_peers: vec![],
+            leader_state: None,
+            leader_down_since: None,
+            write_route_policy: None,
+        };
+        let below = PartitionExpr::new(
+            Operand::Column("a".to_string()),
+            RestrictedOp::Lt,
+            Operand::Value(datatypes::value::Value::Int32(10)),
+        );
+        let above = PartitionExpr::new(
+            Operand::Column("a".to_string()),
+            RestrictedOp::GtEq,
+            Operand::Value(datatypes::value::Value::Int32(10)),
+        );
+        TableMetadataManager::new(kv_backend.clone())
+            .create_table_metadata(
+                info.clone(),
+                TableRouteValue::physical(vec![route(2, below), route(1, above)]),
+                std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
+        Arc::new(info)
+    }
+
+    #[tokio::test]
+    async fn sparse_bulk_markers_follow_the_acknowledged_region() {
+        use arrow::array::{Int32Array, TimestampMillisecondArray};
+        use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+
+        let _guard = lock_mirror_metrics().await;
+        let table_id = 20;
+        let batch = || {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    false,
+                ),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int32Array::from(vec![1, 1, 20, 20])),
+                    Arc::new(TimestampMillisecondArray::from(vec![10, 20, 70, 80])),
+                ],
+            )
+            .unwrap()
+        };
+        // Both regions carry the same row count, so only the marker values can tell
+        // which region storage actually acknowledged. Rejecting either region keeps
+        // the successful sibling's own markers: no ordering can attach the other one.
+        for (rejected, expected) in [(1u32, vec![10, 20]), (2, vec![70, 80])] {
+            // Each attempt needs its own backend: the mocked one owns table metadata.
+            let kv_backend = prepare_mocked_backend().await;
+            let table_info = register_two_region_sparse_table(&kv_backend, table_id).await;
+            let (inserter, mut datanode_rx, mut flownode_rx) = ack_test_inserter(
+                &kv_backend,
+                0,
+                Some(RegionId::new(table_id, rejected).as_u64()),
+                Vec::new(),
+                false,
+            )
+            .await;
+            cache_test_flow(
+                &inserter.table_flownode_set_cache,
+                CreateFlow {
+                    flow_id: 1,
+                    source_table_ids: vec![table_id],
+                    partition_to_peer_mapping: vec![(0, flownode_peer())],
+                },
+            )
+            .await;
+            let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+            ctx.set_write_progress(Arc::new(session::write_progress::WriteProgress::default()));
+            let progress = ctx.write_progress().cloned().unwrap();
+            let ctx = Arc::new(ctx.with_confirmed_writes());
+            let output = inserter
+                .dispatch_sparse_bulk_batch(&table_info, batch(), &ctx, false, 0, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(output.data, OutputData::AffectedRows(2)),
+                "rejected={rejected}"
+            );
+            assert_eq!(2, progress.written(), "rejected={rejected}");
+            let mut dispatched = Vec::new();
+            while let Ok(rows) = datanode_rx.try_recv() {
+                dispatched.push(rows);
+            }
+            assert_eq!(vec![2, 2], dispatched, "rejected={rejected}");
+            let (_, notified) = tokio::time::timeout(Duration::from_secs(5), flownode_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(1, notified.requests.len(), "rejected={rejected}");
+            assert_eq!(table_id, notified.requests[0].table_id);
+            assert_eq!(
+                expected, notified.requests[0].timestamps,
+                "rejected={rejected}"
+            );
+            assert!(flownode_rx.try_recv().is_err(), "rejected={rejected}");
+            settle_flow_budget(&inserter).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuilt_entry_markers_follow_the_rebuilt_payload() {
+        use api::v1::region::{InsertRequests as PayloadInserts, region_request::Body};
+
+        let kv_backend = prepare_mocked_backend().await;
+        let cache = Arc::new(new_table_flownode_set_cache(
+            String::new(),
+            Cache::new(10),
+            kv_backend.clone(),
+        ));
+        cache_test_flow(
+            &cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+        let table_infos = HashMap::from_iter([
+            (
+                1,
+                Arc::new(new_test_table_info(1, "source", [1].into_iter())),
+            ),
+            (
+                2,
+                Arc::new(new_test_table_info(2, "plain", [1].into_iter())),
+            ),
+        ]);
+        let body = |table_id: TableId, timestamps: &[i64]| {
+            Body::Inserts(PayloadInserts {
+                requests: vec![timestamp_insert(table_id, 1, timestamps)],
+            })
+        };
+
+        // The marker follows the payload the rebuilt entry will receive.
+        let task = FlowMirrorTask::new(&cache, table_infos.clone(), std::iter::once(1)).await;
+        let entry = task.row_entry(&timestamp_insert(1, 1, &[10]));
+        let rebuilt = entry
+            .rebuilt(&body(1, &[70, 71]), &table_infos[&1])
+            .expect("a subscribed entry is notified");
+        assert_eq!(2, rebuilt.expected_rows());
+        rebuilt.acknowledge();
+        assert_eq!(vec![(1, vec![70, 71])], task.sink.take());
+
+        // A table without a subscriber only keeps validating its acknowledgement size.
+        let unsubscribed =
+            FlowMirrorTask::new(&cache, table_infos.clone(), std::iter::once(2)).await;
+        let entry = unsubscribed.row_entry(&timestamp_insert(2, 1, &[10]));
+        let rebuilt = entry
+            .rebuilt(&body(2, &[70]), &table_infos[&2])
+            .expect("an unsubscribed entry still groups its acknowledgement");
+        assert_eq!(1, rebuilt.expected_rows());
+        rebuilt.acknowledge();
+        assert!(unsubscribed.sink.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebuilt_entry_markers_use_the_refreshed_table_schema() {
+        use api::v1::region::{InsertRequests as PayloadInserts, region_request::Body};
+        use datatypes::schema::{ColumnDefaultConstraint, SchemaBuilder};
+        use datatypes::value::Value as DataValue;
+
+        let kv_backend = prepare_mocked_backend().await;
+        let cache = Arc::new(new_table_flownode_set_cache(
+            String::new(),
+            Cache::new(10),
+            kv_backend.clone(),
+        ));
+        cache_test_flow(
+            &cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+        // A constant default the datanode fills in for an omitted time index once the
+        // table is altered between the first attempt and the route refresh.
+        let source_info = |default: i64| {
+            let time_index = ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true)
+            .with_default_constraint(Some(ColumnDefaultConstraint::Value(DataValue::Timestamp(
+                Timestamp::new_millisecond(default),
+            ))))
+            .unwrap();
+            let mut info = new_test_table_info(1, "source", [1].into_iter());
+            info.meta.schema = Arc::new(
+                SchemaBuilder::try_from_columns(vec![
+                    ColumnSchema::new("a", ConcreteDataType::int32_datatype(), true),
+                    time_index,
+                ])
+                .unwrap()
+                .build()
+                .unwrap(),
+            );
+            Arc::new(info)
+        };
+        let original = source_info(197_000);
+        let refreshed = source_info(297_000);
+        let omitted = RegionInsertRequest {
+            region_id: RegionId::new(1, 1).as_u64(),
+            rows: Some(Rows {
+                schema: vec![field_column_schema("a", ColumnDataType::Int32)],
+                rows: vec![Row {
+                    values: vec![ValueData::I32Value(1).into()],
+                }],
+            }),
+            ..Default::default()
+        };
+        let task = FlowMirrorTask::new(
+            &cache,
+            HashMap::from_iter([(1, original)]),
+            std::iter::once(1),
+        )
+        .await;
+        let entry = task.row_entry(&omitted);
+        let body = Body::Inserts(PayloadInserts {
+            requests: vec![omitted],
+        });
+        let rebuilt = entry
+            .rebuilt(&body, &refreshed)
+            .expect("the refreshed entry is notified");
+        assert_eq!(1, rebuilt.expected_rows());
+        rebuilt.acknowledge();
+        // The marker takes the refreshed default, not the stale one of the first attempt.
+        assert_eq!(vec![(1, vec![297_000])], task.sink.take());
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_write_group_keeps_plain_dispatch() {
+        let kv_backend = prepare_mocked_backend().await;
+        let cache = Arc::new(new_table_flownode_set_cache(
+            String::new(),
+            Cache::new(10),
+            kv_backend.clone(),
+        ));
+        cache_test_flow(
+            &cache,
+            CreateFlow {
+                flow_id: 1,
+                source_table_ids: vec![1],
+                partition_to_peer_mapping: vec![(0, flownode_peer())],
+            },
+        )
+        .await;
+        let table_infos = HashMap::from_iter([
+            (
+                1,
+                Arc::new(new_test_table_info(1, "source", [1].into_iter())),
+            ),
+            (
+                2,
+                Arc::new(new_test_table_info(2, "plain", [1].into_iter())),
+            ),
+        ]);
+        let requests = vec![timestamp_insert(1, 1, &[10]), timestamp_insert(1, 2, &[70])];
+
+        let subscribed = FlowMirrorTask::new(&cache, table_infos.clone(), std::iter::once(1)).await;
+        assert_eq!(
+            requests.len(),
+            subscribed.row_notifications(&requests).len()
+        );
+
+        // Without a subscriber there is no placeholder entry that would switch the
+        // write to the partial-result send path.
+        let unsubscribed = FlowMirrorTask::new(&cache, table_infos, std::iter::once(2)).await;
+        assert!(unsubscribed.row_notifications(&requests).is_empty());
     }
 }
