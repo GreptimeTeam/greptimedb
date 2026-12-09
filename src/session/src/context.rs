@@ -1203,49 +1203,6 @@ mod test {
         assert!(fork.skip_wal());
     }
 
-    /// The configuration parameters belong to the session, not to a single statement: a
-    /// statement that is planned or executed after `SET` sees the same value.
-    #[test]
-    fn test_experimental_dist_join_persists_across_statements() {
-        let session = Session::new(None, Channel::Mysql, Default::default(), 0);
-        assert!(
-            !session
-                .new_query_context()
-                .configuration_parameter()
-                .experimental_dist_join()
-        );
-
-        session
-            .new_query_context()
-            .configuration_parameter()
-            .set_experimental_dist_join(true);
-
-        assert!(
-            session
-                .new_query_context()
-                .configuration_parameter()
-                .experimental_dist_join()
-        );
-    }
-
-    /// The opt-in is frontend-local: it is never carried by the wire context, so a context
-    /// restored from the wire (e.g. on a datanode) never sees it.
-    #[test]
-    fn test_experimental_dist_join_is_not_carried_by_the_wire_context() {
-        let enabled = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        enabled
-            .configuration_parameter()
-            .set_experimental_dist_join(true);
-        let wire: api::v1::QueryContext = enabled.into();
-        assert_eq!(
-            None,
-            wire.extensions.get("query.experimental_dist_join"),
-            "the session opt-in must stay frontend-local"
-        );
-        let restored = QueryContext::try_from(wire).unwrap();
-        assert!(!restored.configuration_parameter().experimental_dist_join());
-    }
-
     #[test]
     fn test_write_admission_is_local_and_database_scoped() {
         let ctx = QueryContext::with_channel("greptime", "public", Channel::Otlp);

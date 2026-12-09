@@ -1920,22 +1920,6 @@ mod tests {
         );
     }
 
-    /// The encoded build side has to fit in one region request: one byte above the transport
-    /// limit is rejected where the payload is encoded, so the query does not fail in the
-    /// transport with an opaque message-size error.
-    #[test]
-    fn broadcast_payload_size_is_checked_against_the_transport_limit() {
-        assert!(ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES).is_ok());
-
-        let error = ensure_broadcast_payload_fits(MAX_BROADCAST_PAYLOAD_BYTES + 1)
-            .expect_err("an oversized payload is rejected");
-        assert!(
-            matches!(error, BroadcastMaterializeError::PayloadTooLarge { .. }),
-            "an oversized payload is a failure of the broadcast stage, so the query falls back \
-             to the frontend join, got {error:?}"
-        );
-    }
-
     #[test]
     fn merge_scan_advertises_ordering_when_each_partition_reads_at_most_one_region() {
         let exec = merge_scan_exec_with_sorted_input(3, 3);

@@ -4894,24 +4894,21 @@ mod tests {
         query_ctx: QueryContextRef,
         plan: &LogicalPlan,
     ) -> LogicalPlan {
-        let mut ctx = engine.engine_context(query_ctx).unwrap();
-        // A query whose rewrite is switched off has no statistics to insert: the rewrite comes
-        // back with `None` when it runs on such a plan.
-        if let Some(stats) = engine.dist_join_stats(&ctx, plan).await {
-            ctx.state_mut()
-                .config_mut()
-                .options_mut()
-                .extensions
-                .insert(stats);
-        }
+        let ctx = engine.engine_context(query_ctx).unwrap();
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
+            .unwrap();
+        let stats = engine.dist_join_stats(&ctx, &analyzed).await;
 
         let state = ctx.state();
-        let analyzed = state
-            .analyzer()
-            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
+        let optimized = state
+            .optimizer()
+            .optimize(analyzed, state, |_, _| {})
             .unwrap();
         engine
-            .maybe_materialize_volatile_broadcast(&analyzed, &ctx)
+            .maybe_materialize_broadcast(&optimized, &ctx, stats.as_ref())
             .await
             .unwrap()
     }
