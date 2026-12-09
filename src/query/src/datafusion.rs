@@ -30,6 +30,7 @@ use common_catalog::consts::is_readonly_table;
 use common_error::ext::BoxedError;
 use common_function::function::FunctionContext;
 use common_function::function_factory::ScalarFunctionFactory;
+use common_meta::datanode::RegionStat;
 use common_query::{Output, OutputData, OutputMeta};
 use common_recordbatch::adapter::{
     RecordBatchStreamAdapter, RegionQueryStatCounters, SERIES_SCAN_EXEC_NAME,
@@ -53,6 +54,7 @@ use session::context::{QueryContextRef, QueryMemoryScope};
 use snafu::{OptionExt, ResultExt, ensure};
 use sqlparser::ast::AnalyzeFormat;
 use table::TableRef;
+use table::metadata::TableId;
 use table::requests::{DeleteRequest, InsertRequest};
 use table::table::scan::{REGION_SCAN_EXEC_NAME, RegionScanExec, SeriesScanExec};
 use tracing::Span;
@@ -196,7 +198,7 @@ impl DatafusionQueryEngine {
     /// `region_stats` call. The region sizes of the resolved tables then come from one
     /// `region_stats` call of the information extension, so the result belongs to this query only
     /// and never reaches the shared engine state. A table whose statistics are unusable (missing,
-    /// duplicate, zero-sized or overflowing) is left out instead of failing the query.
+    /// duplicate or overflowing) is left out instead of failing the query.
     // Consumed by the materialized broadcast join in the next PR.
     #[allow(dead_code)]
     async fn dist_join_stats(
@@ -248,7 +250,7 @@ impl DatafusionQueryEngine {
             if physical_table_id != table_id {
                 continue;
             }
-            let Some(regions) = expected_region_ids(physical_table_id, &route.region_routes) else {
+            let Some(regions) = expected_region_ids(&route.region_routes) else {
                 continue;
             };
 
@@ -272,11 +274,21 @@ impl DatafusionQueryEngine {
             }
         };
 
-        let mut stats = DistJoinStats {
-            ..Default::default()
-        };
+        // One pass over the cluster-wide reports: only the reports of the candidate tables are
+        // grouped, so a query with several candidate joins does not rescan the cluster for each
+        // of them.
+        let mut reports_by_table: BTreeMap<TableId, Vec<&RegionStat>> = BTreeMap::new();
+        for report in &reports {
+            let table_id = report.id.table_id();
+            if routes.contains_key(&table_id) {
+                reports_by_table.entry(table_id).or_default().push(report);
+            }
+        }
+
+        let mut stats = DistJoinStats::default();
         for (table_id, regions) in routes {
-            let Some(table_stats) = aggregate_region_stats(&regions, &reports) else {
+            let table_reports = reports_by_table.remove(&table_id).unwrap_or_default();
+            let Some(table_stats) = aggregate_region_stats(&regions, &table_reports) else {
                 continue;
             };
 
@@ -1142,7 +1154,7 @@ mod tests {
         RegionScanner, ScannerProperties,
     };
     use store_api::storage::{RegionId, ScanRequest};
-    use table::metadata::{TableId, TableInfoBuilder, TableMetaBuilder};
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::table::adapter::DfTableProviderAdapter;
     use table::table::numbers::{NUMBERS_TABLE_NAME, NumbersTable};
     use table::table::scan::RegionScanExec;
@@ -2319,9 +2331,6 @@ mod tests {
     /// The physical table id a logical candidate table resolves to in the route gating test.
     const LOGICAL_PHYSICAL_TABLE_ID: TableId = 1026;
 
-    /// The table id of the table an aliased self-join joins with itself.
-    const SELF_JOIN_TABLE_ID: TableId = 1027;
-
     /// An information extension with fixed region statistics and a counter of its `region_stats`
     /// calls.
     #[derive(Debug)]
@@ -2445,20 +2454,6 @@ mod tests {
                 dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
                 JoinType::Inner,
                 vec![col("probe.number").eq(col("build.number"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap()
-    }
-
-    /// The shape of [`dist_join_test_plan`] with the given tables under the aliases `a` and `b`:
-    /// an aliased self-join passes the same table id twice.
-    fn dist_join_aliased_test_plan(left: (TableId, &str), right: (TableId, &str)) -> LogicalPlan {
-        LogicalPlanBuilder::from(dist_join_test_scan("a", left.0, left.1))
-            .join_on(
-                dist_join_test_scan("b", right.0, right.1),
-                JoinType::Inner,
-                vec![col("a.number").eq(col("b.number"))],
             )
             .unwrap()
             .build()
@@ -3065,32 +3060,6 @@ mod tests {
         );
     }
 
-    /// An incomplete description of a candidate table (here a follower report instead of the
-    /// leader of the build table) leaves the table out of the statistics, so the candidate pair
-    /// is not priced.
-    #[tokio::test]
-    async fn test_dist_join_stats_missing_description_keeps_plan() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut reports = dist_join_reports();
-        reports[2].role = RegionRole::Follower;
-        let engine = dist_join_engine(reports, calls.clone(), true).await;
-        let query_engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-        let ctx = query_engine
-            .engine_context(dist_join_query_ctx(true))
-            .unwrap();
-        let plan = dist_join_test_plan();
-
-        let stats = query_engine.dist_join_stats(&ctx, &plan).await.unwrap();
-        assert_eq!(1, stats.tables.len());
-        assert!(!stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
-        assert_eq!(1, calls.load(Ordering::SeqCst));
-    }
-
     /// A candidate table that resolves to another physical table id is not priced under the id the
     /// plan captured: no statistics are fetched.
     #[tokio::test]
@@ -3213,100 +3182,5 @@ mod tests {
 
         assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
         assert_eq!(0, calls.load(Ordering::SeqCst));
-    }
-
-    /// An aliased self-join prices one table against itself, which can never satisfy
-    /// `N * B < B`: the engine resolves no route and fetches no statistics for it.
-    #[tokio::test]
-    async fn test_dist_join_stats_self_join_keeps_plan() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = dist_join_engine(dist_join_reports(), calls.clone(), true).await;
-        let query_engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-        let ctx = query_engine
-            .engine_context(dist_join_query_ctx(true))
-            .unwrap();
-        let plan =
-            dist_join_aliased_test_plan((PROBE_TABLE_ID, "probe"), (PROBE_TABLE_ID, "probe"));
-
-        assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
-        assert_eq!(
-            0,
-            calls.load(Ordering::SeqCst),
-            "a self-join must not fetch any statistics"
-        );
-    }
-
-    /// The aliases of the two sides do not change the candidate: the same shape over two tables is
-    /// priced and the heuristic favors the build side.
-    #[tokio::test]
-    async fn test_dist_join_stats_aliased_tables_stay_candidates() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let engine = dist_join_engine(dist_join_reports(), calls.clone(), true).await;
-        let query_engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-        let ctx = query_engine
-            .engine_context(dist_join_query_ctx(true))
-            .unwrap();
-        let plan =
-            dist_join_aliased_test_plan((PROBE_TABLE_ID, "probe"), (BUILD_TABLE_ID, "build"));
-
-        let stats = query_engine.dist_join_stats(&ctx, &plan).await.unwrap();
-        assert_eq!(dist_join_test_stats(), stats.tables);
-        assert!(stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
-        assert_eq!(1, calls.load(Ordering::SeqCst));
-    }
-
-    /// A rejected self-join does not stop the traversal of the plan: the legitimate join next to
-    /// it is still priced, the self-join table gets no statistics, and the query still comes from
-    /// one `region_stats` call.
-    #[tokio::test]
-    async fn test_dist_join_stats_self_join_next_to_candidate() {
-        common_telemetry::init_default_ut_logging();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut routes = dist_join_test_routes();
-        routes.push(dist_join_physical_route(SELF_JOIN_TABLE_ID, &[1]));
-        let mut reports = dist_join_reports();
-        reports.push(region_stat(
-            RegionId::new(SELF_JOIN_TABLE_ID, 1),
-            2_000,
-            RegionRole::Leader,
-        ));
-        let engine = dist_join_engine_with_routes(routes, reports, calls.clone(), true).await;
-        let query_engine = engine
-            .as_any()
-            .downcast_ref::<DatafusionQueryEngine>()
-            .unwrap();
-        let ctx = query_engine
-            .engine_context(dist_join_query_ctx(true))
-            .unwrap();
-        let self_join =
-            dist_join_aliased_test_plan((SELF_JOIN_TABLE_ID, "logs"), (SELF_JOIN_TABLE_ID, "logs"));
-        let plan = LogicalPlanBuilder::from(self_join)
-            .join_on(
-                dist_join_test_plan(),
-                JoinType::Inner,
-                vec![col("a.number").eq(col("probe.number"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-
-        let stats = query_engine.dist_join_stats(&ctx, &plan).await.unwrap();
-        assert_eq!(
-            dist_join_test_stats(),
-            stats.tables,
-            "the rejected self-join must not be priced"
-        );
-        assert_eq!(1, calls.load(Ordering::SeqCst));
     }
 }

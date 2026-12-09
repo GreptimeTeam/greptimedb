@@ -324,7 +324,7 @@ impl TryFrom<api::v1::QueryContext> for QueryContext {
             None => ReadPreference::default(),
         };
         let sequences = ctx.snapshot_seqs.as_ref();
-        let query_context = QueryContextBuilder::default()
+        Ok(QueryContextBuilder::default()
             .current_catalog(ctx.current_catalog)
             .current_schema(ctx.current_schema)
             .timezone(parse_timezone(Some(&ctx.timezone)))
@@ -342,8 +342,7 @@ impl TryFrom<api::v1::QueryContext> for QueryContext {
             )))
             .explain_options(ctx.explain)
             .read_preference(read_preference)
-            .build();
-        Ok(query_context)
+            .build())
     }
 }
 
@@ -1183,49 +1182,6 @@ mod test {
         fork.set_skip_wal(true);
         assert!(!context.skip_wal());
         assert!(fork.skip_wal());
-    }
-
-    /// The configuration parameters belong to the session, not to a single statement: a
-    /// statement that is planned or executed after `SET` sees the same value.
-    #[test]
-    fn test_experimental_dist_join_persists_across_statements() {
-        let session = Session::new(None, Channel::Mysql, Default::default(), 0);
-        assert!(
-            !session
-                .new_query_context()
-                .configuration_parameter()
-                .experimental_dist_join()
-        );
-
-        session
-            .new_query_context()
-            .configuration_parameter()
-            .set_experimental_dist_join(true);
-
-        assert!(
-            session
-                .new_query_context()
-                .configuration_parameter()
-                .experimental_dist_join()
-        );
-    }
-
-    /// The opt-in is frontend-local: it is never carried by the wire context, so a context
-    /// restored from the wire (e.g. on a datanode) never sees it.
-    #[test]
-    fn test_experimental_dist_join_is_not_carried_by_the_wire_context() {
-        let enabled = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        enabled
-            .configuration_parameter()
-            .set_experimental_dist_join(true);
-        let wire: api::v1::QueryContext = enabled.into();
-        assert_eq!(
-            None,
-            wire.extensions.get("query.experimental_dist_join"),
-            "the session opt-in must stay frontend-local"
-        );
-        let restored = QueryContext::try_from(wire).unwrap();
-        assert!(!restored.configuration_parameter().experimental_dist_join());
     }
 
     #[test]

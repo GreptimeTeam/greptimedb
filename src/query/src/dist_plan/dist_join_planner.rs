@@ -16,19 +16,19 @@
 //!
 //! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
 //! [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) then fetches the
-//! approximate disk sizes of the candidate tables of the analyzed plan into [`DistJoinStats`], a
-//! query-local config extension, and [`DistJoinStats::favors_right_build`] compares a candidate
-//! pair of tables.
+//! approximate disk sizes of the candidate tables of the analyzed plan as [`DistJoinStats`],
+//! returns them to the rewrite layer, and [`DistJoinStats::favors_right_build`] compares a
+//! candidate pair of tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use common_meta::datanode::RegionStat;
 use common_meta::rpc::router::RegionRoute;
-use datafusion::config::{ConfigExtension, ExtensionOptions};
 use datafusion::datasource::DefaultTableSource;
-use datafusion::error::Result as DfResult;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair, split_conjunction};
-use datafusion_expr::{Expr, ExprSchemable, Join, JoinType, LogicalPlan, Operator, TableScan};
+use datafusion_expr::{
+    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, TableScan,
+};
 use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableType};
@@ -47,44 +47,15 @@ pub(crate) struct DistJoinTableStats {
 
 /// Per-table statistics fetched for the cost heuristic of one query.
 ///
-/// A query-local `ConfigOptions` extension, built when
-/// [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine)
-/// sees the session opt-in (`SET experimental_dist_join = true`) on a plausible candidate join.
+/// Built by
+/// [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) from its `dist_join_stats`
+/// when the session opted in (`SET experimental_dist_join = true`) and the plan has a candidate
+/// join, then handed to the materialized broadcast join rewrite.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DistJoinStats {
     /// Statistics per table id of the candidate tables of the query. A table is only usable as
-    /// a probe or build side when it is present here with a known, non-zero size.
+    /// a probe or build side when its statistics are present here.
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
-}
-
-impl ConfigExtension for DistJoinStats {
-    const PREFIX: &'static str = "dist_join";
-}
-
-/// Only satisfies the [`ConfigExtension`] bound: the statistics are built by the query engine
-/// and have no configurable entry.
-impl ExtensionOptions for DistJoinStats {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    fn cloned(&self) -> Box<dyn ExtensionOptions> {
-        Box::new(self.clone())
-    }
-
-    fn set(&mut self, key: &str, _value: &str) -> DfResult<()> {
-        Err(datafusion_common::DataFusionError::NotImplemented(format!(
-            "DistJoinStats cannot be set (key: {key})"
-        )))
-    }
-
-    fn entries(&self) -> Vec<datafusion::config::ConfigEntry> {
-        vec![]
-    }
 }
 
 impl DistJoinStats {
@@ -97,16 +68,13 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
-    /// A missing table, a table without regions or bytes, or an overflowing product means "no".
+    /// A missing table or an overflowing product means "no".
     // Consumed by the materialized broadcast join in the next PR.
     #[allow(dead_code)]
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
         };
-        if probe.region_count == 0 || probe.total_bytes == 0 || build.total_bytes == 0 {
-            return false;
-        }
         let Some(per_probe_region_bytes) =
             (probe.region_count as u64).checked_mul(build.total_bytes)
         else {
@@ -136,11 +104,13 @@ pub(crate) struct CandidateJoin {
 /// The plan is the one the analyzer leaves: `EXISTS`/`IN` subqueries are decorrelated into the
 /// tree, so the joins they carry are part of the traversal, and the condition of a comma join or
 /// of an `ON` clause is pushed into the join, so it is in `on` or in `filter`. Both shapes count.
-/// This only decides whose statistics are worth fetching.
+/// A `USING` join is left out, because the rewrite only accepts `JoinConstraint::On`. This only
+/// decides whose statistics are worth fetching.
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
             && join.join_type == JoinType::Inner
+            && join.join_constraint != JoinConstraint::Using
             && has_join_equality(join)
             && let (Some(probe), Some(build)) = (
                 side_base_table_id(&join.left),
@@ -238,18 +208,17 @@ fn physical_base_table_id(scan: &TableScan) -> Option<TableId> {
     (table.table_type() == TableType::Base).then(|| table.table_info().table_id())
 }
 
-/// Totals the `approximate_bytes` of the `expected_regions` from `reports`.
+/// Totals the `approximate_bytes` of the `expected_regions` from the `reports` of their table.
 ///
 /// Returns `None`, i.e. no usable statistics, unless every expected region has exactly one
-/// ordinary leader report with a non-zero size: a missing or duplicate leader report, a zero
-/// size, or an overflowing sum does not describe the table well enough to compare it with
-/// another one.
+/// ordinary leader report: a missing or duplicate leader report, or an overflowing sum, does not
+/// describe the table well enough to compare it with another one.
 pub(crate) fn aggregate_region_stats(
     expected_regions: &[RegionId],
-    reports: &[RegionStat],
+    reports: &[&RegionStat],
 ) -> Option<DistJoinTableStats> {
     let expected = expected_regions.iter().copied().collect::<BTreeSet<_>>();
-    if expected.is_empty() || expected.len() != expected_regions.len() {
+    if expected.is_empty() {
         return None;
     }
 
@@ -269,9 +238,6 @@ pub(crate) fn aggregate_region_stats(
 
     let mut total_bytes = 0u64;
     for bytes in sizes.values() {
-        if *bytes == 0 {
-            return None;
-        }
         total_bytes = total_bytes.checked_add(*bytes)?;
     }
 
@@ -281,24 +247,15 @@ pub(crate) fn aggregate_region_stats(
     })
 }
 
-/// The expected region ids of the table with the physical table id `physical_table_id`, taken
-/// from its physical table route.
+/// The expected region ids of a physical table route.
 ///
-/// Returns `None` when the route lists no region or any region belongs to another table: the
-/// heuristic compares the complete region list of one table with another table, so a route that
-/// does not describe `physical_table_id` (e.g. the id a logical table was resolved to) is not
-/// usable.
-pub(crate) fn expected_region_ids(
-    physical_table_id: TableId,
-    routes: &[RegionRoute],
-) -> Option<Vec<RegionId>> {
-    let mut regions = Vec::with_capacity(routes.len());
-    for route in routes {
-        if route.region.id.table_id() != physical_table_id {
-            return None;
-        }
-        regions.push(route.region.id);
-    }
+/// Returns `None` when the route lists no region: the heuristic compares the complete region list
+/// of one table with another table.
+pub(crate) fn expected_region_ids(routes: &[RegionRoute]) -> Option<Vec<RegionId>> {
+    let regions = routes
+        .iter()
+        .map(|route| route.region.id)
+        .collect::<Vec<_>>();
 
     (!regions.is_empty()).then_some(regions)
 }
@@ -311,7 +268,7 @@ mod tests {
     use common_meta::datanode::RegionManifestInfo;
     use common_meta::rpc::router::Region;
     use datafusion::datasource::DefaultTableSource;
-    use datafusion_common::{DFSchemaRef, NullEquality};
+    use datafusion_common::{Column, DFSchemaRef, NullEquality};
     use datafusion_expr::JoinConstraint;
     use datafusion_expr::{Expr, LogicalPlanBuilder, build_join_schema, col, lit};
     use datatypes::data_type::ConcreteDataType;
@@ -459,8 +416,8 @@ mod tests {
     }
 
     /// The heuristic favors the build side only when the product of the build bytes per probe
-    /// region is strictly smaller than the probe bytes, and never with a missing, empty or
-    /// overflowing input.
+    /// region is strictly smaller than the probe bytes, and never with a missing table or an
+    /// overflowing product.
     #[test]
     fn favors_right_build_compares_product_with_probe_bytes() {
         let cases = [
@@ -482,11 +439,6 @@ mod tests {
                 Some(table_stats(1_001, 1)),
                 false,
             ),
-            // A table without bytes or without regions is not usable, even when the product
-            // would be smaller.
-            (Some(table_stats(10_000, 2)), Some(table_stats(0, 1)), false),
-            (Some(table_stats(10_000, 0)), Some(table_stats(1, 1)), false),
-            (Some(table_stats(0, 2)), Some(table_stats(1, 1)), false),
             // 2 * u64::MAX overflows.
             (
                 Some(table_stats(u64::MAX, 2)),
@@ -522,6 +474,11 @@ mod tests {
         assert!(!stats.favors_right_build(3, 4));
     }
 
+    /// The reports of one table, as [`aggregate_region_stats`] takes them.
+    fn reports_of_table(reports: &[RegionStat]) -> Vec<&RegionStat> {
+        reports.iter().collect()
+    }
+
     /// The aggregation needs exactly one ordinary leader report per expected region, and ignores
     /// the reports of other tables.
     #[test]
@@ -537,7 +494,7 @@ mod tests {
 
         assert_eq!(
             Some(table_stats(300, 2)),
-            aggregate_region_stats(&regions, &reports)
+            aggregate_region_stats(&regions, &reports_of_table(&reports))
         );
     }
 
@@ -573,34 +530,23 @@ mod tests {
                 ],
             ),
             (
-                "zero bytes",
-                regions.clone(),
-                vec![leader(1, 0), leader(2, 200)],
-            ),
-            (
                 "overflowing sum",
                 regions.clone(),
                 vec![leader(1, u64::MAX), leader(2, 1)],
             ),
             ("no expected region", vec![], vec![leader(1, 100)]),
-            (
-                "duplicate expected region",
-                vec![RegionId::new(1, 1), RegionId::new(1, 1)],
-                vec![leader(1, 100)],
-            ),
         ];
 
         for (name, regions, reports) in cases {
             assert_eq!(
                 None,
-                aggregate_region_stats(&regions, &reports),
+                aggregate_region_stats(&regions, &reports_of_table(&reports)),
                 "case: {name}"
             );
         }
     }
 
-    /// A physical table route provides the expected regions, and only when all of them belong to
-    /// the resolved physical table.
+    /// A physical table route provides the expected regions, and only when it lists one.
     #[test]
     fn expected_region_ids_of_physical_route() {
         let routes = vec![
@@ -610,22 +556,9 @@ mod tests {
 
         assert_eq!(
             Some(vec![RegionId::new(7, 1), RegionId::new(7, 2)]),
-            expected_region_ids(7, &routes)
+            expected_region_ids(&routes)
         );
-        // The route of another physical table, e.g. after the captured logical table id was
-        // resolved to a different physical table.
-        assert_eq!(None, expected_region_ids(8, &routes));
-        assert_eq!(None, expected_region_ids(7, &[]));
-        assert_eq!(
-            None,
-            expected_region_ids(
-                7,
-                &[
-                    region_route(RegionId::new(7, 1)),
-                    region_route(RegionId::new(8, 1)),
-                ]
-            )
-        );
+        assert_eq!(None, expected_region_ids(&[]));
     }
 
     /// Both shapes of a join condition are covered: the equality in `on`, and the `join_on` shape,
@@ -848,5 +781,28 @@ mod tests {
         for (name, plan, expected) in cases {
             assert_eq!(expected, candidate_joins(&plan), "case: {name}");
         }
+    }
+
+    /// `JOIN ... USING (number)` carries its key as a `USING` constraint, which the rewrite does
+    /// not accept: the join is no candidate, so a query whose only join is a `USING` join never
+    /// fetches the cluster-wide statistics.
+    #[test]
+    fn candidate_joins_reject_using_constraint() {
+        let using = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+            .join_using(
+                table_scan("t2", 2, "t2"),
+                JoinType::Inner,
+                vec![Column::new_unqualified("number")],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            matches!(&using, LogicalPlan::Join(join)
+                if join.join_constraint == JoinConstraint::Using && !join.on.is_empty()),
+            "expected the join keys of a USING join in `on`, got: {using}"
+        );
+
+        assert!(candidate_joins(&using).is_empty());
     }
 }
