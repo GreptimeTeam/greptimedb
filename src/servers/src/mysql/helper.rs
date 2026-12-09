@@ -18,7 +18,6 @@ use std::time::Duration;
 use chrono::{NaiveDate, NaiveDateTime};
 use common_query::prelude::ScalarValue;
 use common_sql::convert::sql_value_to_value;
-use common_time::timestamp::TimeUnit;
 use common_time::{Date, Timestamp, Timezone};
 use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::schema::ColumnSchema;
@@ -216,18 +215,14 @@ pub fn convert_value(
             Ok(ScalarValue::Date32(Some(date.val())))
         }
         ValueInner::Datetime(_) => match t {
-            ConcreteDataType::Timestamp(_) => {
+            ConcreteDataType::Timestamp(ts_type) => {
                 let datetime = to_naive_datetime(param.value).map_err(|e| {
                     error::MysqlValueConversionSnafu {
                         err_msg: e.to_string(),
                     }
                     .build()
                 })?;
-                let timestamp_millis = datetime_to_timestamp_millis(datetime, timezone)?;
-                Ok(ScalarValue::TimestampMillisecond(
-                    Some(timestamp_millis),
-                    None,
-                ))
+                datetime_to_timestamp(datetime, ts_type, timezone)
             }
             _ => error::PreparedStmtTypeMismatchSnafu {
                 expected: t,
@@ -306,24 +301,20 @@ pub fn convert_expr_to_scalar_value(
     }
 }
 
-/// Interprets a timezone-less datetime in the given timezone and returns the
-/// corresponding epoch timestamp in milliseconds.
-fn datetime_to_timestamp_millis(datetime: NaiveDateTime, timezone: &Timezone) -> Result<i64> {
-    let ts = Timestamp::from_naive_datetime(datetime, timezone)
-        .map_err(|e| {
-            error::MysqlValueConversionSnafu {
-                err_msg: e.to_string(),
-            }
-            .build()
-        })?
-        .convert_to(TimeUnit::Millisecond)
-        .ok_or_else(|| {
-            error::MysqlValueConversionSnafu {
-                err_msg: "Overflow when converting datetime to milliseconds".to_string(),
-            }
-            .build()
-        })?;
-    Ok(ts.value())
+/// Interprets a timezone-less datetime in the given timezone and returns it as a
+/// timestamp in the unit of `ts_type`.
+fn datetime_to_timestamp(
+    datetime: NaiveDateTime,
+    ts_type: &TimestampType,
+    timezone: &Timezone,
+) -> Result<ScalarValue> {
+    let ts = Timestamp::from_naive_datetime(datetime, timezone).map_err(|e| {
+        error::MysqlValueConversionSnafu {
+            err_msg: e.to_string(),
+        }
+        .build()
+    })?;
+    timestamp_to_scalar(ts, ts_type)
 }
 
 fn convert_bytes_to_timestamp(
@@ -331,20 +322,23 @@ fn convert_bytes_to_timestamp(
     ts_type: &TimestampType,
     timezone: &Timezone,
 ) -> Result<ScalarValue> {
-    let ts = Timestamp::from_str(&String::from_utf8_lossy(bytes), Some(timezone))
-        .map_err(|e| {
-            error::MysqlValueConversionSnafu {
-                err_msg: e.to_string(),
-            }
-            .build()
-        })?
-        .convert_to(ts_type.unit())
-        .ok_or_else(|| {
-            error::MysqlValueConversionSnafu {
-                err_msg: "Overflow when converting timestamp to target unit".to_string(),
-            }
-            .build()
-        })?;
+    let ts = Timestamp::from_str(&String::from_utf8_lossy(bytes), Some(timezone)).map_err(|e| {
+        error::MysqlValueConversionSnafu {
+            err_msg: e.to_string(),
+        }
+        .build()
+    })?;
+    timestamp_to_scalar(ts, ts_type)
+}
+
+/// Converts the timestamp to the unit of `ts_type`, failing on overflow.
+fn timestamp_to_scalar(ts: Timestamp, ts_type: &TimestampType) -> Result<ScalarValue> {
+    let ts = ts.convert_to(ts_type.unit()).ok_or_else(|| {
+        error::MysqlValueConversionSnafu {
+            err_msg: "Overflow when converting timestamp to target unit".to_string(),
+        }
+        .build()
+    })?;
     match ts_type {
         TimestampType::Nanosecond(_) => {
             Ok(ScalarValue::TimestampNanosecond(Some(ts.value()), None))
@@ -593,6 +587,48 @@ mod tests {
             .unwrap()
             .and_utc()
             .timestamp_millis()
+    }
+
+    fn datetime_to_timestamp_millis(datetime: NaiveDateTime, timezone: &Timezone) -> Result<i64> {
+        let millis = TimestampType::Millisecond(TimestampMillisecondType);
+        match datetime_to_timestamp(datetime, &millis, timezone)? {
+            ScalarValue::TimestampMillisecond(Some(value), None) => Ok(value),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_datetime_to_timestamp_keeps_unit() {
+        let datetime = NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_nano_opt(3, 4, 5, 123_456_789)
+            .unwrap();
+        let utc = Timezone::from_tz_string("UTC").unwrap();
+        let seconds = utc_millis(2024, 1, 2, 3, 4, 5) / 1000;
+        let cases = [
+            (
+                TimestampType::Second(TimestampSecondType),
+                ScalarValue::TimestampSecond(Some(seconds), None),
+            ),
+            (
+                TimestampType::Millisecond(TimestampMillisecondType),
+                ScalarValue::TimestampMillisecond(Some(seconds * 1_000 + 123), None),
+            ),
+            (
+                TimestampType::Microsecond(TimestampMicrosecondType),
+                ScalarValue::TimestampMicrosecond(Some(seconds * 1_000_000 + 123_456), None),
+            ),
+            (
+                TimestampType::Nanosecond(TimestampNanosecondType),
+                ScalarValue::TimestampNanosecond(Some(seconds * 1_000_000_000 + 123_456_789), None),
+            ),
+        ];
+        for (ts_type, expected) in cases {
+            assert_eq!(
+                datetime_to_timestamp(datetime, &ts_type, &utc).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

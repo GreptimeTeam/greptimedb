@@ -25,7 +25,6 @@ use common_datasource::object_store::{
 use common_telemetry::{debug, error, info, tracing};
 use futures::future::try_join_all;
 use object_store::Entry;
-use regex::Regex;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use table::TableRef;
@@ -278,14 +277,12 @@ async fn list_files_to_copy(
     .await
     .context(error::BuildBackendSnafu)?;
 
-    let pattern = Regex::try_from(format!(".*{}", suffix)).context(error::BuildRegexSnafu)?;
-    let lister = Lister::new(
-        object_store.clone(),
-        Source::Dir,
-        "/".to_string(),
-        Some(pattern),
-    );
-    lister.list().await.context(error::ListObjectsSnafu)
+    let lister = Lister::new(object_store, Source::Dir, "/".to_string(), None);
+    let entries = lister.list().await.context(error::ListObjectsSnafu)?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.metadata().is_file() && entry.name().ends_with(suffix))
+        .collect())
 }
 
 #[cfg(test)]
@@ -314,6 +311,14 @@ mod tests {
         object_store.write("c.csv", "").await.unwrap();
         object_store.write("d", "").await.unwrap();
         object_store.write("e.f.parquet", "").await.unwrap();
+        object_store.write("cpu.parquet.bak", "").await.unwrap();
+        object_store.write("other_parquet", "").await.unwrap();
+        object_store
+            .write("sub.parquet/nested.parquet", "")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.parquet", dir.path().join("link.parquet")).unwrap();
 
         #[cfg(not(windows))]
         let location = normalize_dir(&dir.path().to_slash().unwrap());

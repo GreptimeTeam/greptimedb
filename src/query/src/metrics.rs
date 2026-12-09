@@ -61,12 +61,16 @@ lazy_static! {
         .with_label_values(&["parse_sql"]);
     pub static ref PARSE_PROMQL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["parse_promql"]);
+    pub(crate) static ref ANALYZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["analyze_logicalplan"]);
     pub static ref OPTIMIZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_logicalplan"]);
     pub static ref OPTIMIZE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_physicalplan"]);
     pub static ref CREATE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["create_physicalplan"]);
+    pub(crate) static ref BUILD_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["build_physicalplan"]);
     pub static ref EXEC_PLAN_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["execute_plan"]);
     pub static ref MERGE_SCAN_POLL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
@@ -116,6 +120,30 @@ lazy_static! {
             128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0,
             65536.0, 131072.0, 262144.0, 524288.0,
         ]
+    )
+    .unwrap();
+
+    /// Slices looked up by the slice aggregate cache, labeled with the result.
+    pub static ref SLICE_AGG_CACHE_SLICES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_slices_total",
+        "slices looked up by the slice aggregate cache",
+        &["result"]
+    )
+    .unwrap();
+
+    /// Aggregations over a region scan that the slice aggregate cache did not rewrite,
+    /// labeled with the reason.
+    pub static ref SLICE_AGG_CACHE_SKIPPED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_skipped_total",
+        "aggregations not rewritten by the slice aggregate cache",
+        &["reason"]
+    )
+    .unwrap();
+
+    /// Bytes held by the slice aggregate caches.
+    pub static ref SLICE_AGG_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "greptime_query_slice_agg_cache_bytes",
+        "bytes held by the slice aggregate caches"
     )
     .unwrap();
 

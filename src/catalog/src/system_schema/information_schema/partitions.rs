@@ -397,7 +397,10 @@ impl InformationSchemaPartitionsBuilder {
             self.partition_expressions
                 .push(partition_expr_str.as_deref());
             // PARTITION_DESCRIPTION: partition boundary expression (different for each partition)
-            let description = partition.partition_expr.as_ref().map(|e| e.to_string());
+            let description = partition
+                .partition_expr
+                .as_ref()
+                .map(|e| e.as_ref().to_string());
             self.partition_descriptions.push(description.as_deref());
             self.create_times.push(Some(TimestampSecond::from(
                 table_info.meta.created_on.timestamp(),

@@ -57,9 +57,10 @@ use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
-    EndStagingSnafu, Error, FlushableRegionStateSnafu, InvalidPartitionExprSnafu, RegionBusySnafu,
-    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
-    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
+    InvalidPartitionExprSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
+    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
+    RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -744,6 +745,8 @@ impl MitoRegion {
 
     /// Sets the region role state gracefully. This acquires the manifest write lock, and releases
     /// it while a change to follower or downgrading leader waits for the pending checkpoint.
+    /// Returns false, having changed nothing, for a change to follower or downgrading leader that
+    /// `abandoned` reports under the lock, because nobody waits for its reply any more.
     ///
     /// Ending staging awaits `drain_stalled_writes` (see [Self::end_staging]); other changes
     /// drop it.
@@ -751,20 +754,22 @@ impl MitoRegion {
         &self,
         state: SettableRegionRoleState,
         drain_stalled_writes: impl Future<Output = ()>,
-    ) -> Result<()> {
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut manager: RwLockWriteGuard<'_, RegionManifestManager> =
             self.manifest_ctx.manifest_manager.write().await;
+        let downgrade = state.is_downgrade();
         // Another writer advanced the manifest of a region waiting for a reload, so a migration
         // from its last entry id could skip the rows still in its memtable.
-        if matches!(
-            state,
-            SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-        ) && self.manifest_ctx.is_reload_pending()
-        {
+        if downgrade && self.manifest_ctx.is_reload_pending() {
             return RegionBusySnafu {
                 region_id: self.region_id,
             }
             .fail();
+        }
+        // A rollback may have made the region writable again since its caller gave up.
+        if downgrade && abandoned() {
+            return Ok(false);
         }
         let current_state = self.state();
         let mut wait_for_checkpoint = false;
@@ -924,7 +929,7 @@ impl MitoRegion {
             pending.fire().await;
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Persists the metadata backfilled when the region was opened if the manifest lacks it.
@@ -2248,14 +2253,25 @@ impl ManifestContext {
     /// leaves the region and its manifest manager as they are: the next catchup reopens the
     /// region from the newer manifest. A stopped region commits nothing.
     ///
+    /// Fails if `abandoned` reports that nobody waits for the catchup any more; the caller must
+    /// then not make the region writable. The check runs once, under the manifest lock: right
+    /// before the commit or, without conditional publication, before this returns. In the latter
+    /// case the caller's steps up to the promotion (for a catchup again, registering the
+    /// replacement) follow the check.
+    ///
     /// Returns the receipt of the manifest hook, which the caller fires once it holds no manifest
     /// lock, or None if it committed nothing.
-    pub(crate) async fn commit_catchup(&self) -> Result<Option<PendingManifestHook>> {
+    pub(crate) async fn commit_catchup(
+        &self,
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<Option<PendingManifestHook>> {
         let mut manager = self.manifest_manager.write().await;
         if !manager.is_conditional_publication() {
+            let region_id = manager.manifest().metadata.region_id;
+            ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
             return Ok(None);
         }
-        self.commit_catchup_locked(&mut manager, RegionEdit::default())
+        self.commit_catchup_locked(&mut manager, RegionEdit::default(), abandoned)
             .await
             .map(Some)
     }
@@ -2267,6 +2283,7 @@ impl ManifestContext {
         &self,
         manager: &mut RegionManifestManager,
         edit: RegionEdit,
+        abandoned: impl FnOnce() -> bool,
     ) -> Result<PendingManifestHook> {
         let region_id = manager.manifest().metadata.region_id;
         let state = self.state.load();
@@ -2281,6 +2298,8 @@ impl ManifestContext {
         ensure!(!self.is_reload_pending(), RegionBusySnafu { region_id });
         // A stop marks the region before it waits for this lock to stop the manager.
         ensure!(!self.is_stopped(), RegionStoppedSnafu { region_id });
+        // The migration may have rolled back since the caller of the catchup gave up.
+        ensure!(!abandoned(), CatchupAbandonedSnafu { region_id });
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let action_list_for_hook = self.hook.as_ref().map(|_| action_list.clone());
         let version = manager

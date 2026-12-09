@@ -243,11 +243,24 @@ fn capture_recovery_batch_windows(
     let values = Helper::try_into_vector(batch.column(0).clone())
         .map_err(BoxedError::new)
         .context(ExternalSnafu)?;
-    for index in 0..values.len() {
-        let timestamp = values.get(index).as_timestamp().context(UnexpectedSnafu {
-            reason: "Recovery timestamp projection returned a null or non-timestamp value"
-                .to_string(),
-        })?;
+    let timestamps = (0..values.len())
+        .map(|index| {
+            values.get(index).as_timestamp().context(UnexpectedSnafu {
+                reason: "Recovery timestamp projection returned a null or non-timestamp value"
+                    .to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // `eval` may probe the expression many times, so call it once per window.
+    let mut window_representatives = BTreeMap::new();
+    for (lower, timestamp) in time_window_expr
+        .eval_lower_bounds(&timestamps)?
+        .into_iter()
+        .zip(timestamps)
+    {
+        window_representatives.entry(lower).or_insert(timestamp);
+    }
+    for timestamp in window_representatives.into_values() {
         let (start, end) = time_window_expr.eval(timestamp)?;
         let window = (
             start.context(UnexpectedSnafu {
@@ -2301,7 +2314,7 @@ impl BatchingTask {
                 .unwrap_or(self.config.batch_opts.experimental_max_filter_num_per_query);
             let expr = state.gen_scoped_filter_exprs(
                 &col_name,
-                Some(expire_lower_bound),
+                self.config.expire_after.map(|_| expire_lower_bound),
                 window_size,
                 window_cnt,
                 self.config.flow_id,

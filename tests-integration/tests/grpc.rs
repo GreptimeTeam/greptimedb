@@ -2775,7 +2775,8 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     use servers::query_handler::sql::SqlQueryHandler;
     use session::context::QueryContext;
 
-    let env = MockInstanceImpl::new("exemplar_otel_arrow", distributed).await;
+    let env =
+        MockInstanceImpl::new_with_otlp_exemplars("exemplar_otel_arrow", distributed, true).await;
     let frontend = env.frontend();
     let server = setup_grpc_server_for_frontend_instance(frontend.clone(), None).await;
     let mut client =

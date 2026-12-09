@@ -175,6 +175,16 @@ impl MockInstanceImpl {
     /// Creates a standalone instance or a three-datanode cluster using local
     /// storage, with the event recorder disabled.
     pub async fn new(name: &str, distributed: bool) -> Self {
+        Self::new_with_otlp_exemplars(name, distributed, false).await
+    }
+
+    /// Creates a standalone instance or a three-datanode cluster with explicit
+    /// OTLP exemplar storage configuration.
+    pub async fn new_with_otlp_exemplars(
+        name: &str,
+        distributed: bool,
+        otlp_store_exemplars: bool,
+    ) -> Self {
         let name = format!(
             "{name}_{}",
             if distributed {
@@ -190,6 +200,7 @@ impl MockInstanceImpl {
                 GreptimeDbClusterBuilder::new(&name)
                     .await
                     .with_event_recorder_options(disabled_event_recorder_options())
+                    .with_otlp_store_exemplars(otlp_store_exemplars)
                     .with_datanodes(3)
                     .build(false)
                     .await,
@@ -198,6 +209,7 @@ impl MockInstanceImpl {
             Self::Standalone(
                 GreptimeDbStandaloneBuilder::new(&name)
                     .with_event_recorder_options(disabled_event_recorder_options())
+                    .with_otlp_store_exemplars(otlp_store_exemplars)
                     .build()
                     .await,
             )
@@ -884,6 +896,16 @@ pub fn build_test_prom_server(
     enable_batcher: bool,
     memory_limiter: Option<ServerMemoryLimiter>,
 ) -> HttpServerBuilder {
+    build_test_prom_server_with_exemplars(frontend_ref, enable_batcher, false, memory_limiter)
+}
+
+/// Builds Prometheus HTTP routes with explicit exemplar persistence control.
+pub fn build_test_prom_server_with_exemplars(
+    frontend_ref: Arc<Instance>,
+    enable_batcher: bool,
+    store_exemplars: bool,
+    memory_limiter: Option<ServerMemoryLimiter>,
+) -> HttpServerBuilder {
     let http_opts = HttpOptions {
         addr: format!("127.0.0.1:{}", ports::get_port()),
         ..Default::default()
@@ -921,6 +943,7 @@ pub fn build_test_prom_server(
             frontend_ref.clone(),
             Some(frontend_ref.clone()),
             true,
+            store_exemplars,
             PromValidationMode::Strict,
             pending_rows_batcher,
         )
@@ -1242,6 +1265,7 @@ async fn start_pg_server(
             fe_instance_ref.clone(),
             Some(fe_instance_ref.clone()),
             true,
+            false,
             Default::default(),
             None,
         ),
