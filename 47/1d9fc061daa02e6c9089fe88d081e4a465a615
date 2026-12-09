@@ -1,0 +1,21 @@
+tests/cases/standalone/common/function/admin/build_index_table_restart.sql
+  s_9b843e2b1a64bd::t_abb5c48909e38b 65-66
+tests/cases/standalone/common/function/admin/build_index_table_restart.result
+  s_9b843e2b1a64bd::t_abb5c48909e38b 134-135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "471d9fc061daa02e6c9089fe88d081e4a465a615",
+  "prompts": {},
+  "sessions": {
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
