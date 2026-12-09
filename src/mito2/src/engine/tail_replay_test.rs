@@ -68,7 +68,7 @@ use crate::engine::listener::EventListener;
 use crate::engine::object_store_wal_test::{
     CANDIDATE_LEASE_ID, count_rows, count_ssts, create_leased_region_at, create_leased_region_on,
     create_region, create_region_at, is_replaced, next_manifest_version, open_request, put_range,
-    stored_entry_ids, wait_until, wal_config, wal_options,
+    scan_rows, sorted_lines, stored_entry_ids, wait_until, wal_config, wal_options,
 };
 use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
@@ -3290,12 +3290,6 @@ impl TestRegion {
     /// Asserts that a scan reads this node's rows `[0, 6)` and the remote rows `[6, 9)`, each
     /// with its own value.
     async fn assert_reads_handed_over_rows(&self) {
-        let stream = self
-            .engine
-            .scan_to_stream(self.region_id, ScanRequest::default())
-            .await
-            .unwrap();
-        let batches = RecordBatches::try_collect(stream).await.unwrap();
         let expected = "\
 +-------+---------+---------------------+
 | tag_0 | field_0 | ts                  |
@@ -3310,13 +3304,7 @@ impl TestRegion {
 | 7     | 7.0     | 1970-01-01T00:00:07 |
 | 8     | 8.0     | 1970-01-01T00:00:08 |
 +-------+---------+---------------------+";
-        // A scan does not order its output, so the lines are compared as a multiset.
-        let sorted_lines = |table: &str| {
-            let mut lines = table.lines().map(str::to_string).collect::<Vec<_>>();
-            lines.sort_unstable();
-            lines
-        };
-        let scanned = batches.pretty_print().unwrap();
+        let scanned = scan_rows(&self.engine, self.region_id).await;
         assert_eq!(sorted_lines(expected), sorted_lines(&scanned));
     }
 }
