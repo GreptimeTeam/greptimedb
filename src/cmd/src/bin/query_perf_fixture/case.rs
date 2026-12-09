@@ -38,6 +38,12 @@ pub(super) enum Scenario {
 pub(super) struct DirectReadableSstScenario {
     #[serde(default)]
     pub(super) seed: Option<u64>,
+    /// Makes both targets wait for the case tables' region statistics before they measure.
+    ///
+    /// The runner reads this flag from the normalized plan, so it has to survive the plan
+    /// serialization even though the fixture generator itself only writes the tables.
+    #[serde(default)]
+    pub(super) require_region_statistics: bool,
     #[serde(default)]
     pub(super) queries: Vec<serde_json::Value>,
     pub(super) tables: Vec<TableConfig>,
