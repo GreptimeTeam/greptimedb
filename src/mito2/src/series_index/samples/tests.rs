@@ -2617,18 +2617,23 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
     assert_eq!(4, reads.lock().unwrap().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    // The first pool rejects read-ahead outright. The second admits the first 128-block,
-    // four-column window alongside the key frame, its two offsets, and one decoded exact key.
-    // It leaves no room for decoding a block without releasing the window.
-    let key_len = new_sparse_primary_key(&["a", "b"], &m, 1, 0).len();
-    let keys_bytes = (input.len() + 1) * key_len
-        + 2 * std::mem::size_of::<u64>()
-        + std::mem::size_of::<reader::SelectedKey>()
-        + 64;
-    for capacity in [
-        64 * 1024,
-        2 * first_window_bytes + 128 * 4 * 256 + keys_bytes,
-    ] {
+
+    // Measure the live charge for the first window (including its plans) and the keys it
+    // shares the pool with. Exclude the first decoded block so that the window fits but
+    // decoding the block forces the reader to release it.
+    let pool = Arc::new(keys::WatchingPool::new(1024 * 1024));
+    let mut request = full_request();
+    request.memory_pool = Some(pool.clone());
+    let mut stream = reader.read(request).unwrap();
+    assert!(stream.try_next().await.unwrap().is_some());
+    let block_bytes = pool.consumer("ColumnarSamplesBuffers");
+    let window_and_keys = pool.reserved() - block_bytes;
+    assert!(block_bytes > 0);
+    assert!(pool.consumer("ColumnarSamplesPrefetch") > 64 * 1024);
+    drop(stream);
+    assert_eq!(0, pool.reserved());
+
+    for (capacity, admits_window) in [(64 * 1024, false), (window_and_keys, true)] {
         reads.lock().unwrap().clear();
         let pool = Arc::new(GreedyMemoryPool::new(capacity));
         let mut request = full_request();
@@ -2647,15 +2652,19 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
             // The fallback reads that same first column one block at a time, so only the larger
             // pool's first payload read spans the whole window. Read order depends on the pool,
             // which is why the anchor is the range rather than an index.
-            let initial = reads
+            let mut first_block_reads = reads
                 .iter()
-                .find(|(_, range)| range.offset() == HEADER_SIZE)
+                .filter(|(_, range)| range.offset() == HEADER_SIZE)
                 .map(|(_, range)| range.size().unwrap() as usize);
+            let initial = first_block_reads.next().unwrap();
             assert_eq!(
-                capacity != 64 * 1024,
-                initial == Some(first_window_bytes),
+                admits_window,
+                initial == first_window_bytes,
                 "only the larger pool should admit the initial 128-block prefetch: {initial:?}"
             );
+            if admits_window {
+                assert!(first_block_reads.next().unwrap() < first_window_bytes);
+            }
         }
         let mut stream = reader.read(request).unwrap();
         assert!(stream.try_next().await.unwrap().is_some());
@@ -2695,12 +2704,9 @@ async fn keys_are_kept_out_of_metadata_pages() {
     );
 }
 
-/// One stream builds one decoder and one scratch, however many compressed blocks it reads.
-///
-/// Nothing else observes that reuse: a fresh decoder or scratch per block returns the same
-/// rows, so the codec's context counter and the scratch counter are what pin it.
+/// A stream reuses its scratch across compressed blocks and borrows one thread-local context.
 #[tokio::test]
-async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
+async fn stream_reuses_scratch_across_compressed_blocks() {
     let store = store();
     let meta = metadata();
     // Four blocks of one series, each with a payload large enough to be stored compressed.
@@ -2715,8 +2721,7 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
     assert_eq!(4, manifest.files[0].num_blocks);
-    // Every block must decode a compressed payload, or a decoder rebuilt per block would build
-    // no context and the assertion below could not fail.
+    // Every block must decode a compressed payload to exercise the thread-local context.
     let (_, _, page, _) = root_page(&store, &handle).await;
     let Page::Leaf(blocks) = page else {
         panic!("one leaf page holds every block");
@@ -2746,7 +2751,7 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
         .await
         .unwrap();
 
-    // Every block was read once, and all of them shared the stream's single decoder.
+    // Every block was read once, using the same thread-local context.
     assert_eq!(4, batches.len());
     for batch in &mut batches {
         assert_eq!(
@@ -2765,7 +2770,7 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     assert_eq!(
         contexts + 1,
         columnar_codec::contexts_built(),
-        "all blocks of one stream must share one zstd context"
+        "all blocks on this thread must share one zstd context"
     );
     assert_eq!(
         scratches + 1,
@@ -2774,10 +2779,9 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     );
 }
 
-/// Reuse is per stream, never shared: a second stream over the same artifact builds its own
-/// decoder and scratch and returns the same rows.
+/// Streams on the same thread share a Zstd context and each builds its own read scratch.
 #[tokio::test]
-async fn each_stream_owns_its_decoder_and_scratch() {
+async fn streams_share_thread_context_and_own_their_scratch() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSamplesFormat {
@@ -2797,6 +2801,8 @@ async fn each_stream_owns_its_decoder_and_scratch() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
+    assert_eq!(contexts + 1, columnar_codec::contexts_built());
+    assert_eq!(scratches + 1, reader::scratches_built());
     let second = reader
         .read(full_request())
         .unwrap()
@@ -2806,8 +2812,7 @@ async fn each_stream_owns_its_decoder_and_scratch() {
     assert_eq!(2, first.len());
     assert_eq!(first.len(), second.len());
     assert_eq!(collect_rows(&first), collect_rows(&second));
-    // Two streams build two decoders and two scratches: one each, not one shared.
-    assert_eq!(contexts + 2, columnar_codec::contexts_built());
+    assert_eq!(contexts + 1, columnar_codec::contexts_built());
     assert_eq!(scratches + 2, reader::scratches_built());
 }
 
