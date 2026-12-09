@@ -63,14 +63,14 @@ fn test_misplaced_write_cache_is_rejected_on_start_and_config_check() {
         file,
         r#"
         unknown_root = true
-        "logging.levle" = "warn"
+        "logging.level_override" = "warn"
 
         [storage]
         write_cache_size = "redact-this-value"
 
         [[region_engine]]
         [region_engine.mito]
-        write_cahce_size = "10GiB"
+        write_cache_capacity = "10GiB"
         "#,
     )
     .unwrap();
@@ -96,9 +96,9 @@ fn test_misplaced_write_cache_is_rejected_on_start_and_config_check() {
         let error = String::from_utf8(output.stderr).unwrap();
         for key in [
             "unknown_root",
-            "logging.levle",
+            "logging.level_override",
             "storage.write_cache_size",
-            "region_engine[0].mito.write_cahce_size",
+            "region_engine[0].mito.write_cache_capacity",
         ] {
             assert!(error.contains(key), "{args:?}: {error}");
         }
