@@ -224,15 +224,19 @@ impl ExecState {
             } else {
                 take_record_batch(&batch, &indices)?
             };
-            if self.pending.contains_key(&start) && !self.gave_up() {
-                // The partial aggregation emits slices of one large batch. Kept as is, a
-                // slice would be sized, and cached, with the buffers of the whole batch.
-                let states = if whole {
-                    take_record_batch(&batch, &indices)?
+            if self.pending.contains_key(&start) {
+                if self.gave_up() {
+                    collected.clear();
                 } else {
-                    part.clone()
-                };
-                self.collect(states, collected);
+                    // The partial aggregation emits slices of one large batch. Kept as is, a
+                    // slice would be sized, and cached, with the buffers of the whole batch.
+                    let states = if whole {
+                        take_record_batch(&batch, &indices)?
+                    } else {
+                        part.clone()
+                    };
+                    self.collect(states, collected);
+                }
             }
             outputs.push(slice_column.strip(&part, schema)?);
         }
@@ -243,10 +247,6 @@ impl ExecState {
     /// the states exceed [SliceCacheStore::max_collect_bytes] or the memory pool refuses
     /// them; the query goes on either way.
     fn collect(&self, part: RecordBatch, collected: &mut Collected) {
-        if self.gave_up() {
-            collected.clear();
-            return;
-        }
         let size = part.get_array_memory_size();
         if self.collected_bytes.fetch_add(size, Ordering::Relaxed) + size
             > self.store.max_collect_bytes

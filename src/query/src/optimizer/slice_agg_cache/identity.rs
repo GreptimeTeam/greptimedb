@@ -24,10 +24,9 @@ use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{Expr, Volatility};
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use table::table::scan::RegionScanExec;
@@ -37,6 +36,7 @@ use table::table::scan::RegionScanExec;
 /// collisions; it also keeps keys a fixed size however large the plan is.
 pub(super) type PlanDigest = [u8; 32];
 
+/// Writes into the digest, which cannot fail, so write results are ignored.
 struct DigestWriter(Sha256);
 
 impl fmt::Write for DigestWriter {
@@ -77,8 +77,8 @@ pub(super) fn plan_exprs(agg: &AggregateExec) -> Vec<Arc<dyn PhysicalExpr>> {
 /// Returns true if an expression of the plan can return different values in later
 /// queries for the same input, which a cached state would not reflect. Calls that the
 /// planner folded into literals, such as `now()`, are compared by value in the key.
-/// Scalar subqueries and dynamic filters, which a FilterExec absorbs when its input does
-/// not take them, get their values only at execution, so the key cannot hold them.
+/// Dynamic filters, which a FilterExec absorbs when its input does not take them, get
+/// their values only at execution, so the key cannot hold them.
 pub(super) fn has_non_immutable_expr(agg: &AggregateExec, exprs: &[Arc<dyn PhysicalExpr>]) -> bool {
     if agg
         .aggr_expr()
@@ -89,8 +89,7 @@ pub(super) fn has_non_immutable_expr(agg: &AggregateExec, exprs: &[Arc<dyn Physi
     }
     exprs.iter().any(|expr| {
         expr.exists(|e| {
-            Ok(e.is::<ScalarSubqueryExpr>()
-                || e.is::<DynamicFilterPhysicalExpr>()
+            Ok(e.is::<DynamicFilterPhysicalExpr>()
                 || e.downcast_ref::<ScalarFunctionExpr>()
                     .is_some_and(|f| f.fun().signature().volatility != Volatility::Immutable))
         })
@@ -121,12 +120,8 @@ pub(super) fn plan_identity(
     if !write_expr_literals(&mut s, exprs)? || !write_scan(&mut s, scan, implied)? {
         return Ok(None);
     }
-    write_config(&mut s, config)?;
+    write_config(&mut s, config);
     Ok(Some(s.0.finalize().into()))
-}
-
-fn fmt_err(e: fmt::Error) -> DataFusionError {
-    DataFusionError::External(Box::new(e))
 }
 
 /// Writes the aggregation and the operators between it and the scan.
@@ -137,34 +132,31 @@ fn write_operators(
     ts_name: &str,
     width: i64,
 ) -> Result<()> {
-    writeln!(
+    let _ = writeln!(
         s,
         "region={} ts={ts_name} width={width}",
         scan.scanner_metadata().region_id
-    )
-    .map_err(fmt_err)?;
-    writeln!(
+    );
+    let _ = writeln!(
         s,
         "group={:?}\naggr={:?}\nfilter={:?}",
         agg.group_expr(),
         agg.aggr_expr(),
         agg.filter_expr()
-    )
-    .map_err(fmt_err)?;
+    );
     let mut node = agg.input().clone();
     loop {
         if let Some(filter) = node.downcast_ref::<FilterExec>() {
-            writeln!(
+            let _ = writeln!(
                 s,
                 "filter={:?} {:?}",
                 filter.predicate(),
                 filter.projection()
-            )
-            .map_err(fmt_err)?;
+            );
         } else if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-            writeln!(s, "projection={:?}", projection.expr()).map_err(fmt_err)?;
+            let _ = writeln!(s, "projection={:?}", projection.expr());
         } else if node.is::<CooperativeExec>() {
-            writeln!(s, "coop").map_err(fmt_err)?;
+            let _ = writeln!(s, "coop");
         } else if node.is::<RegionScanExec>() {
             break;
         } else {
@@ -227,26 +219,24 @@ fn write_scan(s: &mut DigestWriter, scan: &RegionScanExec, implied: &[usize]) ->
         .map(|(k, v)| format!("{k}:{v:?}"))
         .collect();
     json_hints.sort_unstable();
-    writeln!(
+    let _ = writeln!(
         s,
         "scan projection={:?} filters={filters:?} json={json_hints:?}",
         request.projection
-    )
-    .map_err(fmt_err)?;
+    );
     for field in scan.schema().fields() {
-        writeln!(
+        let _ = writeln!(
             s,
             "field {}:{}:{}",
             field.name(),
             field.data_type(),
             field.is_nullable()
-        )
-        .map_err(fmt_err)?;
+        );
     }
     Ok(true)
 }
 
-fn write_config(s: &mut DigestWriter, config: &ConfigOptions) -> Result<()> {
+fn write_config(s: &mut DigestWriter, config: &ConfigOptions) {
     let mut entries: Vec<_> = config
         .entries()
         .into_iter()
@@ -254,9 +244,8 @@ fn write_config(s: &mut DigestWriter, config: &ConfigOptions) -> Result<()> {
         .collect();
     entries.sort_unstable();
     for entry in entries {
-        writeln!(s, "{entry}").map_err(fmt_err)?;
+        let _ = writeln!(s, "{entry}");
     }
-    Ok(())
 }
 
 /// Appends the protobuf encoding of each literal, or returns false if one cannot be

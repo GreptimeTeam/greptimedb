@@ -67,7 +67,7 @@ pub(super) struct SliceCacheStore {
     pub(super) max_collect_bytes: usize,
     /// The size of `entries` last added to [SLICE_AGG_CACHE_BYTES], which sums the
     /// caches of all engines in the process.
-    pub(super) reported_bytes: AtomicU64,
+    reported_bytes: AtomicU64,
 }
 
 impl fmt::Debug for SliceCacheStore {
