@@ -42,17 +42,18 @@ use store_api::mito_engine_options::{
     APPEND_MODE_KEY, COMPACTION_TYPE, EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING, FloatFieldEncoding,
     MEMTABLE_BULK_ENCODE_BYTES_THRESHOLD, MEMTABLE_BULK_ENCODE_ROW_THRESHOLD,
     MEMTABLE_BULK_MAX_MERGE_GROUPS, MEMTABLE_BULK_MERGE_THRESHOLD, MEMTABLE_TYPE, MERGE_MODE_KEY,
-    SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
-    TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW, TWCS_FALLBACK_TO_LOCAL,
-    TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
-    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key,
-    normalize_twcs_trigger_options,
+    SKETCH_TIME_WINDOW, SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+    TWCS_FALLBACK_TO_LOCAL, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
+    TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_twcs_trigger_options,
 };
 pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
 use crate::error::{
     ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu, Result,
+    UnsupportedSnafu,
 };
 use crate::metadata::{TableId, TableVersion};
 
@@ -324,12 +325,18 @@ impl TableOptions {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
 
+        if kvs.contains_key(SKETCH_TIME_WINDOW) && !validate_table_option(SKETCH_TIME_WINDOW) {
+            return UnsupportedSnafu {
+                operation: format!("Setting {SKETCH_TIME_WINDOW} requires enterprise support"),
+            }
+            .fail();
+        }
+
         if kvs.contains_key(LOGICAL_TABLE_METADATA_KEY) {
             for key in [
                 PRIMARY_KEY_ENCODING,
                 MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
-                #[cfg(feature = "enterprise")]
-                SketchWindow::KEY,
+                SKETCH_TIME_WINDOW,
             ] {
                 if kvs.contains_key(key) {
                     return PhysicalTableOptionSnafu { key }.fail();
@@ -1136,6 +1143,31 @@ mod tests {
         assert!(validate_database_option(INGEST_ROWS_RATE_LIMIT_KEY));
         assert!(validate_database_option("ingest_rows_rate_limit"));
         assert!(!validate_database_option("foo"));
+    }
+
+    #[test]
+    fn test_sketch_window_create_feature_boundary() {
+        let physical = TableOptions::try_from_iter([
+            (PHYSICAL_TABLE_METADATA_KEY, ""),
+            (SKETCH_TIME_WINDOW, "10m"),
+        ]);
+        let logical = TableOptions::try_from_iter([
+            (LOGICAL_TABLE_METADATA_KEY, "metrics"),
+            (SKETCH_TIME_WINDOW, "10m"),
+        ]);
+
+        if cfg!(feature = "enterprise") {
+            assert_eq!(physical.unwrap().extra_options[SKETCH_TIME_WINDOW], "10m");
+            assert_eq!(
+                logical.unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        } else {
+            for error in [physical.unwrap_err(), logical.unwrap_err()] {
+                assert_eq!(error.status_code(), StatusCode::Unsupported);
+                assert!(error.to_string().contains(SKETCH_TIME_WINDOW));
+            }
+        }
     }
 
     #[test]
