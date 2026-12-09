@@ -24,11 +24,6 @@
 //! `MAX_BROADCAST_BUILD_BYTES`. The plan it runs on already carries the `MergeScan` boundaries
 //! `DistPlannerAnalyzer` assigns; the broadcast stage the rewrite builds publishes no remote
 //! dynamic filter producer id.
-//!
-//! An outer join is only rewritten when the side it keeps is the probe side: the build side is
-//! replicated to every probe region, so the unmatched rows of the build side would be appended
-//! once per region instead of once per query. The heuristic prices both orientations of such a
-//! join and only materializes the side opposite to the one it keeps.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -93,11 +88,9 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
-    /// The cost of a broadcast build side does not depend on the join type: an outer join only
-    /// constrains which of the two orientations the rewrite is allowed to take.
-    ///
-    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
-    /// a table with a zero-sized region has no statistics at all.
+    /// A missing table, a table without regions or bytes, or an overflowing product means "no". A
+    /// zero `total_bytes` never gets here: a table with a zero-sized region has no statistics at
+    /// all.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
@@ -112,26 +105,18 @@ impl DistJoinStats {
     }
 }
 
-/// The base tables of one plausible candidate join of the cost heuristic.
-///
-/// Both orientations of the candidate are priced with the statistics of the two tables, and the
-/// rewrite takes the one whose resulting probe side keeps what the join returns: an outer join
-/// prices the left table as the build side when it keeps its right side.
+/// The two base tables of one plausible candidate join of the cost heuristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CandidateJoin {
-    /// The base table of the left side, used as the candidate region-driving side.
-    pub probe: TableId,
-    /// The base table of the right side, considered as the candidate small build side.
-    pub build: TableId,
+    /// The base table of the left side of the join.
+    pub left: TableId,
+    /// The base table of the right side of the join.
+    pub right: TableId,
 }
 
 /// Returns the candidate joins of the analyzed `plan`, i.e. of its `EXPLAIN`/`EXPLAIN ANALYZE`
 /// input: the `INNER`, `LEFT` and `RIGHT` joins whose condition compares two sides that each
 /// resolve to a single physical base table, with two different tables on the two sides.
-///
-/// Both orientations of a candidate are priced, and the rewrite then only takes the one that
-/// leaves the preserved side of an outer join on the probe side. A candidate therefore lists
-/// both tables of the outer join, whichever side each of them is materialized on.
 ///
 /// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
 /// is left out and its statistics are never fetched.
@@ -151,13 +136,13 @@ pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
             )
             && join.join_constraint != JoinConstraint::Using
             && has_join_equality(join)
-            && let (Some(probe), Some(build)) = (
+            && let (Some(left), Some(right)) = (
                 side_base_table_id(&join.left),
                 side_base_table_id(&join.right),
             )
-            && probe != build
+            && left != right
         {
-            candidates.push(CandidateJoin { probe, build });
+            candidates.push(CandidateJoin { left, right });
         }
 
         for input in plan.inputs() {
@@ -748,7 +733,7 @@ mod tests {
             "expected the equality in `on`, got: {on_shape}"
         );
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&on_shape)
         );
 
@@ -760,7 +745,7 @@ mod tests {
             "expected the join to carry its condition in `filter`, got: {filter_shape}"
         );
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&filter_shape)
         );
 
@@ -797,7 +782,7 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(
-                vec![CandidateJoin { probe: 1, build: 2 }],
+                vec![CandidateJoin { left: 1, right: 2 }],
                 candidate_joins(&outer),
                 "case: {join_type:?}"
             );
@@ -842,8 +827,8 @@ mod tests {
         );
         assert_eq!(
             vec![
-                CandidateJoin { probe: 1, build: 2 },
-                CandidateJoin { probe: 3, build: 4 }
+                CandidateJoin { left: 1, right: 2 },
+                CandidateJoin { left: 3, right: 4 }
             ],
             candidate_joins(&nested)
         );
@@ -868,7 +853,7 @@ mod tests {
         );
 
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&analyzed)
         );
     }
@@ -926,7 +911,7 @@ mod tests {
 
         for (name, on, expected) in cases {
             let expected = if expected {
-                vec![CandidateJoin { probe: 1, build: 2 }]
+                vec![CandidateJoin { left: 1, right: 2 }]
             } else {
                 Vec::new()
             };
@@ -970,12 +955,12 @@ mod tests {
             (
                 "aliased different tables",
                 aliased_tables,
-                vec![CandidateJoin { probe: 7, build: 8 }],
+                vec![CandidateJoin { left: 7, right: 8 }],
             ),
             (
                 "self-join next to a legitimate join",
                 mixed,
-                vec![CandidateJoin { probe: 1, build: 2 }],
+                vec![CandidateJoin { left: 1, right: 2 }],
             ),
         ];
 
