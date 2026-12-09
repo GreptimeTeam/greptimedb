@@ -1180,13 +1180,13 @@ impl MitoRegion {
 
     /// Publishes replayed memtable statistics if the region already has current SST
     /// totals. A cache miss is left to the background scanner.
-    pub(crate) fn refresh_storage_stats_from_cached_ssts(&self) {
+    pub(crate) fn refresh_memtable_stats_after_replay(&self) {
         let version = self.version();
-        let memtables = RegionStorageStats::from_memtables(&version.memtables);
+        let memtable_stats = RegionStorageStats::from_memtables(&version.memtables);
         let mut snapshot = self.storage_stats.lock().unwrap();
         if let Some(sst_stats) = snapshot.cached_sst_stats(&version.ssts) {
             snapshot.generation += 1;
-            snapshot.storage_stats = memtables.with_sst_stats(sst_stats);
+            snapshot.storage_stats = memtable_stats.with_sst_stats(sst_stats);
         }
     }
 
@@ -3605,7 +3605,7 @@ mod tests {
         MitoRegion::refresh_storage_stats_with(&weak, |id, ssts| {
             // A second refresh completes while the first one is scanning.
             MitoRegion::refresh_storage_stats(&weak);
-            region.refresh_storage_stats_from_cached_ssts();
+            region.refresh_memtable_stats_after_replay();
             let mut stale = ssts.statistics(id);
             stale.num_rows += 1;
             stale

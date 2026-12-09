@@ -83,7 +83,7 @@ pub struct HeartbeatTask {
     node_epoch: u64,
     start_time_ms: u64,
     peer_addr: String,
-    run: Mutex<Option<HeartbeatRun>>,
+    guard: Mutex<Option<HeartbeatTaskGuard>>,
     meta_client: MetaClientRef,
     region_server: RegionServer,
     resp_handler_executor: HeartbeatResponseHandlerExecutorRef,
@@ -94,13 +94,13 @@ pub struct HeartbeatTask {
     before_storage_stats_refresh: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Dropping the current run wakes its loops and stops outstanding blocking scans.
-struct HeartbeatRun {
+/// Wakes the heartbeat loops on drop. An in-flight refresh stops between regions.
+struct HeartbeatTaskGuard {
     running: Arc<AtomicBool>,
-    _shutdown: watch::Sender<()>,
+    _shutdown_tx: watch::Sender<()>,
 }
 
-impl Drop for HeartbeatRun {
+impl Drop for HeartbeatTaskGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
     }
@@ -143,7 +143,7 @@ impl HeartbeatTask {
             node_epoch,
             start_time_ms,
             peer_addr: addrs::resolve_addr(&opts.grpc.bind_addr, Some(&opts.grpc.server_addr)),
-            run: Mutex::new(None),
+            guard: Mutex::new(None),
             meta_client,
             region_server,
             resp_handler_executor,
@@ -253,7 +253,7 @@ impl HeartbeatTask {
         event_receiver: RegionServerEventReceiver,
         notify: Option<Arc<Notify>>,
     ) -> Result<()> {
-        let Some((running, mut shutdown)) = self.begin_run() else {
+        let Some((running, mut shutdown)) = self.try_mark_running() else {
             warn!("Heartbeat task started multiple times");
             return Ok(());
         };
@@ -325,25 +325,24 @@ impl HeartbeatTask {
 
         metrics::HEARTBEAT_STORAGE_STATS_SNAPSHOT_TIMESTAMP.set(0);
         let refresh_running = running.clone();
-        let refresh_shutdown = shutdown.clone();
+        let mut refresh_shutdown = shutdown.clone();
         let refresh_keeper = region_alive_keeper.clone();
         #[cfg(test)]
         let before_refresh = self.before_storage_stats_refresh.clone();
         common_runtime::spawn_hb(async move {
-            let mut shutdown = refresh_shutdown;
             while refresh_running.load(Ordering::Acquire) {
                 let engine = mito_engine.clone();
                 let running = refresh_running.clone();
                 #[cfg(test)]
                 let before_refresh = before_refresh.clone();
-                let submitted = Instant::now();
+                let submitted_at = Instant::now();
                 let refresh = common_runtime::spawn_blocking_global(move || {
                     if !running.load(Ordering::Acquire) {
                         return None;
                     }
                     metrics::HEARTBEAT_STAGE_ELAPSED
                         .with_label_values(&["refresh_queue"])
-                        .observe(submitted.elapsed().as_secs_f64());
+                        .observe(submitted_at.elapsed().as_secs_f64());
                     let _timer = metrics::HEARTBEAT_STAGE_ELAPSED
                         .with_label_values(&["refresh_scan"])
                         .start_timer();
@@ -358,7 +357,7 @@ impl HeartbeatTask {
                 });
                 tokio::select! {
                     biased;
-                    _ = shutdown.changed() => return,
+                    _ = refresh_shutdown.changed() => return,
                     result = refresh => match result {
                         Ok(Some(sampled_at)) => metrics::HEARTBEAT_STORAGE_STATS_SNAPSHOT_TIMESTAMP.set(sampled_at),
                         Ok(None) => return,
@@ -366,13 +365,13 @@ impl HeartbeatTask {
                     },
                 }
                 tokio::select! {
-                    _ = shutdown.changed() => return,
+                    _ = refresh_shutdown.changed() => return,
                     _ = tokio::time::sleep(refresh_keeper.heartbeat_interval()) => {}
                 }
             }
         });
         let send_heartbeats = async move {
-            let mut last_region_report = None;
+            let mut last_region_report_at = None;
             let sleep = tokio::time::sleep(Duration::from_millis(0));
             tokio::pin!(sleep);
 
@@ -412,7 +411,7 @@ impl HeartbeatTask {
                     info!("shutdown heartbeat task");
                     break;
                 }
-                let mut region_report = false;
+                let mut is_region_report = false;
                 let req = tokio::select! {
                     // The engine needs the leases of a heartbeat sent from now on.
                     _ = requested_heartbeat.notified() => {
@@ -451,14 +450,14 @@ impl HeartbeatTask {
                     _ = &mut sleep => {
                         metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["timer_lag"])
                             .observe(sleep.deadline().elapsed().as_secs_f64());
-                        let build = metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["build_report"]).start_timer();
+                        let build_timer = metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["build_report"]).start_timer();
                         // Read opening first so a completed open is covered by either snapshot.
                         let opening_regions = region_server_clone.opening_regions();
                         let region_server = region_server_clone.clone();
-                        let submitted = Instant::now();
+                        let submitted_at = Instant::now();
                         let region_stats = match common_runtime::spawn_blocking_hb(move || {
                             metrics::HEARTBEAT_STAGE_ELAPSED.with_label_values(&["report_queue"])
-                                .observe(submitted.elapsed().as_secs_f64());
+                                .observe(submitted_at.elapsed().as_secs_f64());
                             let _timer = metrics::HEARTBEAT_STAGE_ELAPSED
                                 .with_label_values(&["region_stats"]).start_timer();
                             Self::load_region_stats(&region_server)
@@ -508,11 +507,11 @@ impl HeartbeatTask {
                         let next = if std::mem::take(&mut pending_followup) {
                             now + Duration::from_millis(1)
                         } else {
-                            next_periodic_report(sleep.deadline(), now, region_alive_keeper.heartbeat_interval())
+                            next_periodic_report_at(sleep.deadline(), now, region_alive_keeper.heartbeat_interval())
                         };
                         sleep.as_mut().reset(next);
-                        build.observe_duration();
-                        region_report = true;
+                        build_timer.observe_duration();
+                        is_region_report = true;
                         Some(req)
                     }
                     // If the heartbeat stream is broken, send a dummy heartbeat request to re-create the heartbeat stream.
@@ -528,11 +527,11 @@ impl HeartbeatTask {
                     last_sent = Instant::now();
                     let mailbox_message_id = req.mailbox_message.as_ref().map(|msg| msg.id);
                     debug!(?mailbox_message_id, "Sending heartbeat request");
-                    let enqueue = metrics::HEARTBEAT_STAGE_ELAPSED
+                    let enqueue_timer = metrics::HEARTBEAT_STAGE_ELAPSED
                         .with_label_values(&["enqueue"])
                         .start_timer();
                     let result = tx.send(req).await;
-                    enqueue.observe_duration();
+                    enqueue_timer.observe_duration();
                     if let Err(e) = result {
                         error!(e; "Failed to send heartbeat to metasrv");
                         match Self::create_streams(
@@ -569,9 +568,9 @@ impl HeartbeatTask {
                             }
                         }
                     } else {
-                        if region_report {
+                        if is_region_report {
                             let now = Instant::now();
-                            if let Some(previous) = last_region_report.replace(now) {
+                            if let Some(previous) = last_region_report_at.replace(now) {
                                 metrics::HEARTBEAT_REGION_REPORT_INTERVAL
                                     .observe(now.duration_since(previous).as_secs_f64());
                             }
@@ -617,22 +616,24 @@ impl HeartbeatTask {
             .collect()
     }
 
-    pub(crate) fn begin_run(&self) -> Option<(Arc<AtomicBool>, watch::Receiver<()>)> {
-        let mut run = self.run.lock().unwrap();
-        if run.is_some() {
+    /// Marks the task as running and returns its running flag and shutdown receiver.
+    /// Returns `None` if the task is already running.
+    pub(crate) fn try_mark_running(&self) -> Option<(Arc<AtomicBool>, watch::Receiver<()>)> {
+        let mut guard = self.guard.lock().unwrap();
+        if guard.is_some() {
             return None;
         }
         let running = Arc::new(AtomicBool::new(true));
-        let (shutdown, receiver) = watch::channel(());
-        *run = Some(HeartbeatRun {
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        *guard = Some(HeartbeatTaskGuard {
             running: running.clone(),
-            _shutdown: shutdown,
+            _shutdown_tx: shutdown_tx,
         });
-        Some((running, receiver))
+        Some((running, shutdown_rx))
     }
 
     pub fn close(&self) -> Result<()> {
-        if self.run.lock().unwrap().take().is_none() {
+        if self.guard.lock().unwrap().take().is_none() {
             warn!("Call close heartbeat task multiple times");
         }
         Ok(())
@@ -641,7 +642,7 @@ impl HeartbeatTask {
 
 /// Returns the next deadline one interval after `scheduled`, or one interval after `now`
 /// if the next deadline was missed while building the report.
-fn next_periodic_report(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
+fn next_periodic_report_at(scheduled: Instant, now: Instant, interval: Duration) -> Instant {
     let next = scheduled + interval;
     if next > now { next } else { now + interval }
 }
@@ -692,15 +693,15 @@ mod tests {
     }
 
     #[test]
-    fn test_next_periodic_report() {
+    fn test_next_periodic_report_at() {
         let tick = Instant::now();
         let period = Duration::from_secs(3);
         assert_eq!(
-            next_periodic_report(tick, tick + Duration::from_millis(250), period),
+            next_periodic_report_at(tick, tick + Duration::from_millis(250), period),
             tick + period
         );
         let late = tick + Duration::from_secs(10);
-        assert_eq!(next_periodic_report(tick, late, period), late + period);
+        assert_eq!(next_periodic_report_at(tick, late, period), late + period);
     }
 
     const NODE_ID: u64 = 7;
@@ -731,13 +732,13 @@ mod tests {
         use store_api::storage::RegionId;
         use tonic::{Request, Response, Status, Streaming};
 
-        struct RecordingMetasrv {
+        struct RecordingHeartbeatServer {
             addr: String,
-            reports: mpsc::UnboundedSender<HeartbeatRequest>,
+            reports_tx: mpsc::UnboundedSender<HeartbeatRequest>,
         }
 
         #[async_trait::async_trait]
-        impl Heartbeat for RecordingMetasrv {
+        impl Heartbeat for RecordingHeartbeatServer {
             type HeartbeatStream =
                 BoxStream<'static, std::result::Result<HeartbeatResponse, Status>>;
 
@@ -759,11 +760,11 @@ mod tests {
                 request: Request<Streaming<HeartbeatRequest>>,
             ) -> std::result::Result<Response<Self::HeartbeatStream>, Status> {
                 let mut requests = request.into_inner();
-                let reports = self.reports.clone();
+                let reports_tx = self.reports_tx.clone();
                 Ok(Response::new(Box::pin(async_stream::try_stream! {
                     while let Some(request) = requests.message().await? {
                         if !request.region_stats.is_empty() {
-                            let _ = reports.send(request);
+                            let _ = reports_tx.send(request);
                         }
                         yield HeartbeatResponse {
                             header: Some(ResponseHeader::success()),
@@ -781,10 +782,10 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let (reports, mut received) = mpsc::unbounded_channel();
-        let server = RecordingMetasrv {
+        let (reports_tx, mut reports_rx) = mpsc::unbounded_channel();
+        let server = RecordingHeartbeatServer {
             addr: addr.clone(),
-            reports,
+            reports_tx,
         };
         let incoming = unfold(listener, |listener| async move {
             let stream = listener.accept().await.map(|(stream, _)| stream);
@@ -830,26 +831,26 @@ mod tests {
         .await
         .unwrap();
 
-        let entered = Arc::new(Notify::new());
-        let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let blocked = Mutex::new(blocked);
+        let refresh_started = Arc::new(Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
         task.before_storage_stats_refresh = Some(Arc::new({
-            let entered = entered.clone();
+            let refresh_started = refresh_started.clone();
             move || {
-                entered.notify_one();
-                let _ = blocked.lock().unwrap().recv();
+                refresh_started.notify_one();
+                let _ = release_rx.lock().unwrap().recv();
             }
         }));
         let (_events, receiver) = crate::event_listener::new_region_server_event_channel();
         tokio::time::timeout(Duration::from_secs(10), async {
             task.start(receiver, None).await.unwrap();
-            entered.notified().await;
+            refresh_started.notified().await;
             put_rows(&engine, id, rows).await;
             assert_eq!(engine.region_statistic(id).unwrap().num_rows, 1);
             // Ignore any report already received before the refresh started.
-            while received.try_recv().is_ok() {}
+            while reports_rx.try_recv().is_ok() {}
             for _ in 0..2 {
-                let report = received.recv().await.unwrap();
+                let report = reports_rx.recv().await.unwrap();
                 assert_eq!(report.region_stats.len(), 1);
                 let stat = &report.region_stats[0];
                 assert_eq!(stat.region_id, id.as_u64());
@@ -862,7 +863,7 @@ mod tests {
         .await
         .unwrap();
         task.close().unwrap();
-        drop(release);
+        drop(release_tx);
         grpc.abort();
         engine.stop().await.unwrap();
     }

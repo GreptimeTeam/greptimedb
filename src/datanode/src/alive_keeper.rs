@@ -81,6 +81,7 @@ impl RegionAliveKeeper {
         }
     }
 
+    /// Returns the heartbeat interval negotiated with Metasrv.
     pub(crate) fn heartbeat_interval(&self) -> Duration {
         Duration::from_millis(self.heartbeat_interval_millis.load(Ordering::Relaxed))
     }

@@ -631,7 +631,7 @@ impl RegionOpener {
             TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
 
         // Updates region options by manifest before creating version.
-        let mut initial_ssts = SstStatistics::default();
+        let mut sst_stats = SstStatistics::default();
         let version =
             version_builder_from_manifest_fields(&manifest, metadata, mutable, region_options)
                 .add_series_indexes(
@@ -640,7 +640,7 @@ impl RegionOpener {
                         .series_indexes
                         .values()
                         .cloned()
-                        .inspect(|meta| initial_ssts.add_series_index(region_id, meta)),
+                        .inspect(|meta| sst_stats.add_series_index(region_id, meta)),
                 )
                 .add_files(
                     file_purger.clone(),
@@ -648,7 +648,7 @@ impl RegionOpener {
                         .files
                         .values()
                         .cloned()
-                        .inspect(|meta| initial_ssts.add_file(region_id, meta)),
+                        .inspect(|meta| sst_stats.add_file(region_id, meta)),
                 )
                 .build();
         let flushed_entry_id = version.flushed_entry_id;
@@ -744,11 +744,8 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(topic_latest_entry_id),
-            storage_stats: StorageStatsSnapshot::new(
-                &version_control.current().version,
-                initial_ssts,
-            )
-            .into(),
+            storage_stats: StorageStatsSnapshot::new(&version_control.current().version, sst_stats)
+                .into(),
             region_stats: RegionStats::new(),
             stats: self.stats.clone(),
         };
