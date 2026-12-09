@@ -905,20 +905,25 @@ impl ColumnarPreparedSource {
                         end,
                         ..Default::default()
                     };
-                    let allow_scalar_put = time_range_applied && direct_columns.is_some();
-                    let mut batches = reader.read_for_merge(request, allow_scalar_put)?;
+                    let allow_float_put = time_range_applied && direct_columns.is_some();
+                    let mut batches = reader.read_for_merge(request, allow_float_put)?;
                     while let Some(samples) = batches.try_next().await? {
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
-                            MergeSamples::ScalarPut { key, block } => {
+                            MergeSamples::FloatPut { key, block } => {
                                 let ordinal = candidates[range.clone()]
                                     .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
                                     .map_err(|_| invalid("sample contains an unselected series"))?
                                     + range.start;
+                                let sequence_bytes = match &block.sequence {
+                                    format::PutSequence::Constant(_) => 0,
+                                    format::PutSequence::PerRow(values) => values.inner().capacity(),
+                                };
                                 let bytes = block.time.inner().capacity()
-                                    .saturating_add(block.values.inner().capacity());
+                                    .saturating_add(block.values.inner().capacity())
+                                    .saturating_add(sequence_bytes);
                                 reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                yield RawInput::ScalarPut { key: candidates[ordinal].key.buffer(), time: block.time, values: block.values, sequence: block.sequence };
+                                yield RawInput::FloatPut { key: candidates[ordinal].key.buffer(), block };
                                 reservation.shrink(bytes);
                                 continue;
                             }

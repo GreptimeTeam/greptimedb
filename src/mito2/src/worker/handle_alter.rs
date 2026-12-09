@@ -595,6 +595,24 @@ fn set_twcs_options(
             );
             options.inactive_window_l1_merge_trigger = files;
         }
+        mito_engine_options::TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => {
+            let groups = parse_usize_with_default(
+                key,
+                value,
+                default_option.experimental_max_groups_per_window,
+            )?;
+            ensure!(
+                groups > 0,
+                InvalidSetRegionOptionRequestSnafu { key, value }
+            );
+            log_option_update(
+                region_id,
+                key,
+                options.experimental_max_groups_per_window,
+                groups,
+            );
+            options.experimental_max_groups_per_window = groups;
+        }
         mito_engine_options::TWCS_MAX_OUTPUT_FILE_SIZE => {
             let size = if value.is_empty() {
                 default_option.max_output_file_size
@@ -788,6 +806,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(defaults, options);
+    }
+
+    #[test]
+    fn test_set_unset_twcs_max_groups_per_window() {
+        let defaults = TwcsOptions::default();
+        let mut options = defaults.clone();
+        let key = mito_engine_options::TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW;
+        let region_id = RegionId::new(1, 1);
+        set_twcs_options(&mut options, &defaults, key, "4", region_id).unwrap();
+        assert_eq!(4, options.experimental_max_groups_per_window);
+        for invalid in ["0", "-1", "invalid"] {
+            assert!(set_twcs_options(&mut options, &defaults, key, invalid, region_id).is_err());
+            assert_eq!(4, options.experimental_max_groups_per_window);
+        }
+        set_twcs_options(&mut options, &defaults, key, "", region_id).unwrap();
+        assert_eq!(1, options.experimental_max_groups_per_window);
     }
 
     #[test]
