@@ -198,7 +198,7 @@ impl DatafusionQueryEngine {
     /// `region_stats` call. The region sizes of the resolved tables then come from one
     /// `region_stats` call of the information extension, so the result belongs to this query only
     /// and never reaches the shared engine state. A table whose statistics are unusable (missing,
-    /// duplicate or overflowing) is left out instead of failing the query.
+    /// duplicate, zero-sized or overflowing) is left out instead of failing the query.
     // Consumed by the materialized broadcast join in the next PR.
     #[allow(dead_code)]
     async fn dist_join_stats(

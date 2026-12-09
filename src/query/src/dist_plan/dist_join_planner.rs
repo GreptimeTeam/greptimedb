@@ -68,7 +68,8 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
-    /// A missing table or an overflowing product means "no".
+    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
+    /// a table with a zero-sized region has no statistics at all.
     // Consumed by the materialized broadcast join in the next PR.
     #[allow(dead_code)]
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
@@ -211,8 +212,13 @@ fn physical_base_table_id(scan: &TableScan) -> Option<TableId> {
 /// Totals the `approximate_bytes` of the `expected_regions` from the `reports` of their table.
 ///
 /// Returns `None`, i.e. no usable statistics, unless every expected region has exactly one
-/// ordinary leader report: a missing or duplicate leader report, or an overflowing sum, does not
-/// describe the table well enough to compare it with another one.
+/// ordinary leader report with a known, non-zero size: a missing or duplicate leader report, a
+/// zero size, or an overflowing sum does not describe the table well enough to compare it with
+/// another one.
+///
+/// A zero size means "unknown", not "empty": an external `file` table's engine reports no
+/// statistic and the datanode heartbeat substitutes `0`, and a `metric` table whose sub-region
+/// statistics are missing does the same. Such a table must not pass as a free build side.
 pub(crate) fn aggregate_region_stats(
     expected_regions: &[RegionId],
     reports: &[&RegionStat],
@@ -229,6 +235,9 @@ pub(crate) fn aggregate_region_stats(
         }
         // A second leader report leaves the size of the region unknown.
         if sizes.insert(report.id, report.approximate_bytes).is_some() {
+            return None;
+        }
+        if report.approximate_bytes == 0 {
             return None;
         }
     }
@@ -528,6 +537,11 @@ mod tests {
                     region_stat(RegionId::new(1, 1), 100, RegionRole::StagingLeader),
                     leader(2, 200),
                 ],
+            ),
+            (
+                "zero bytes",
+                regions.clone(),
+                vec![leader(1, 0), leader(2, 200)],
             ),
             (
                 "overflowing sum",
