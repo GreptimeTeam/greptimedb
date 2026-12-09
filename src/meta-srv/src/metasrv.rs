@@ -257,6 +257,48 @@ impl Default for MysqlPoolOptions {
     }
 }
 
+/// Connection pool options for the PostgreSQL metadata backend.
+///
+/// Metasrv opens one pool for metadata and one for leader election, and both
+/// apply these options. The defaults are the deadpool-postgres pool defaults.
+#[cfg(feature = "pg_kvbackend")]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct PostgresPoolOptions {
+    /// The maximum number of connections a pool maintains.
+    ///
+    /// Defaults to the number of physical CPU cores × 4.
+    pub max_size: usize,
+    /// The maximum time to wait for a connection from the pool.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub wait_timeout: Duration,
+    /// The maximum time to create a new connection.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub create_timeout: Duration,
+    /// The maximum time to check a connection before the pool hands it out.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub recycle_timeout: Duration,
+}
+
+#[cfg(feature = "pg_kvbackend")]
+impl Default for PostgresPoolOptions {
+    fn default() -> Self {
+        Self {
+            // Follows deadpool's default so that existing deployments keep the same pool size.
+            max_size: deadpool_postgres::PoolConfig::default().max_size,
+            wait_timeout: Duration::ZERO,
+            create_timeout: Duration::ZERO,
+            recycle_timeout: Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetasrvOptions {
@@ -283,6 +325,12 @@ pub struct MetasrvOptions {
     /// rejected by [`MetasrvOptions::validate`].
     #[cfg(feature = "mysql_kvbackend")]
     pub mysql_pool: Option<MysqlPoolOptions>,
+    /// The connection pool options for the PostgreSQL metadata backend.
+    ///
+    /// `None` uses the defaults. Configuring it with another `backend` is
+    /// rejected by [`MetasrvOptions::validate`].
+    #[cfg(feature = "pg_kvbackend")]
+    pub postgres_pool: Option<PostgresPoolOptions>,
     /// The type of selector.
     pub selector: SelectorType,
     /// Whether to enable region failover.
@@ -403,6 +451,8 @@ impl fmt::Debug for MetasrvOptions {
 
         #[cfg(feature = "mysql_kvbackend")]
         debug_struct.field("mysql_pool", &self.mysql_pool);
+        #[cfg(feature = "pg_kvbackend")]
+        debug_struct.field("postgres_pool", &self.postgres_pool);
 
         #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
         debug_struct.field("meta_table_name", &self.meta_table_name);
@@ -475,6 +525,8 @@ impl Default for MetasrvOptions {
             backend_client: BackendClientOptions::default(),
             #[cfg(feature = "mysql_kvbackend")]
             mysql_pool: None,
+            #[cfg(feature = "pg_kvbackend")]
+            postgres_pool: None,
         }
     }
 }
@@ -488,6 +540,13 @@ impl MetasrvOptions {
             self.mysql_pool.is_none() || matches!(self.backend, BackendImpl::MysqlStore),
             InvalidArgumentsSnafu {
                 err_msg: "`mysql_pool` is only applicable when `backend` is `mysql_store`",
+            }
+        );
+        #[cfg(feature = "pg_kvbackend")]
+        ensure!(
+            self.postgres_pool.is_none() || matches!(self.backend, BackendImpl::PostgresStore),
+            InvalidArgumentsSnafu {
+                err_msg: "`postgres_pool` is only applicable when `backend` is `postgres_store`",
             }
         );
 
@@ -1168,24 +1227,86 @@ mod tests {
         assert_eq!(options.mysql_pool, None);
     }
 
-    #[cfg(feature = "mysql_kvbackend")]
+    #[cfg(feature = "pg_kvbackend")]
     #[test]
-    fn test_validate_rejects_mysql_pool_for_other_backends() {
-        let mut opts = MetasrvOptions {
-            backend: BackendImpl::EtcdStore,
-            mysql_pool: Some(MysqlPoolOptions::default()),
-            ..Default::default()
+    fn test_deserialize_postgres_pool_options() {
+        let options: MetasrvOptions = toml::from_str(
+            r#"
+            [postgres_pool]
+            max_size = 32
+            wait_timeout = "5s"
+            create_timeout = "0s"
+            recycle_timeout = "1s"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.postgres_pool,
+            Some(PostgresPoolOptions {
+                max_size: 32,
+                wait_timeout: Duration::from_secs(5),
+                create_timeout: Duration::ZERO,
+                recycle_timeout: Duration::from_secs(1),
+            })
+        );
+
+        // Omitted fields fall back to the defaults.
+        let options: MetasrvOptions = toml::from_str("[postgres_pool]\nmax_size = 32\n").unwrap();
+        assert_eq!(
+            options.postgres_pool,
+            Some(PostgresPoolOptions {
+                max_size: 32,
+                ..Default::default()
+            })
+        );
+
+        // The section is optional.
+        let options: MetasrvOptions = toml::from_str("").unwrap();
+        assert_eq!(options.postgres_pool, None);
+    }
+
+    #[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+    #[test]
+    fn test_validate_rejects_pool_options_for_other_backends() {
+        let rejects = |opts: &MetasrvOptions| {
+            let err = opts.validate().unwrap_err();
+            assert!(matches!(err, error::Error::InvalidArguments { .. }));
+            err.to_string()
         };
-        let err = opts.validate().unwrap_err();
-        assert!(matches!(err, error::Error::InvalidArguments { .. }));
-        assert!(err.to_string().contains("mysql_pool"));
 
-        opts.backend = BackendImpl::MysqlStore;
-        opts.validate().unwrap();
+        #[cfg(feature = "mysql_kvbackend")]
+        {
+            let mut opts = MetasrvOptions {
+                backend: BackendImpl::EtcdStore,
+                mysql_pool: Some(MysqlPoolOptions::default()),
+                ..Default::default()
+            };
+            assert!(rejects(&opts).contains("mysql_pool"));
 
-        opts.backend = BackendImpl::EtcdStore;
-        opts.mysql_pool = None;
-        opts.validate().unwrap();
+            opts.backend = BackendImpl::MysqlStore;
+            opts.validate().unwrap();
+
+            opts.backend = BackendImpl::EtcdStore;
+            opts.mysql_pool = None;
+            opts.validate().unwrap();
+        }
+
+        #[cfg(feature = "pg_kvbackend")]
+        {
+            let mut opts = MetasrvOptions {
+                backend: BackendImpl::EtcdStore,
+                postgres_pool: Some(PostgresPoolOptions::default()),
+                ..Default::default()
+            };
+            assert!(rejects(&opts).contains("postgres_pool"));
+
+            opts.backend = BackendImpl::PostgresStore;
+            opts.validate().unwrap();
+
+            opts.backend = BackendImpl::EtcdStore;
+            opts.postgres_pool = None;
+            opts.validate().unwrap();
+        }
     }
 
     #[test]

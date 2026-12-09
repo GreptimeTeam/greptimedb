@@ -170,6 +170,7 @@ impl StoreConfig {
                     Ok(meta_srv::utils::postgres::build_postgres_kv_backend(
                         store_addrs,
                         None,
+                        &meta_srv::metasrv::PostgresPoolOptions::default(),
                         tls_config,
                         self.meta_schema_name.as_deref(),
                         table_name,

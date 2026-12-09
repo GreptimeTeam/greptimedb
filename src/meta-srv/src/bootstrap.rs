@@ -338,9 +338,11 @@ pub async fn metasrv_builder(
                 recycling_method: RecyclingMethod::Verified,
             });
 
+            let pool_options = opts.postgres_pool.clone().unwrap_or_default();
             let election = build_postgres_election(
                 &opts.store_addrs,
                 Some(cfg.clone()),
+                &pool_options,
                 opts.backend_tls.clone(),
                 opts.grpc.server_addr.clone(),
                 opts.store_key_prefix.clone(),
@@ -355,6 +357,7 @@ pub async fn metasrv_builder(
             let kv_backend: KvBackendRef = build_postgres_kv_backend(
                 &opts.store_addrs,
                 Some(cfg),
+                &pool_options,
                 opts.backend_tls.clone(),
                 opts.meta_schema_name.as_deref(),
                 &opts.meta_table_name,
