@@ -2709,6 +2709,9 @@ mod tests {
     /// The physical table id a logical candidate table resolves to in the route gating test.
     const LOGICAL_PHYSICAL_TABLE_ID: TableId = 1026;
 
+    /// The table id of the table an aliased self-join joins with itself.
+    const SELF_JOIN_TABLE_ID: TableId = 1027;
+
     /// An information extension with fixed region statistics and a counter of its `region_stats`
     /// calls.
     #[derive(Debug)]
@@ -2833,6 +2836,20 @@ mod tests {
                 dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
                 JoinType::Inner,
                 vec![col("probe.number").eq(col("build.number"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// The shape of [`dist_join_test_plan`] with the given tables under the aliases `a` and `b`:
+    /// an aliased self-join passes the same table id twice.
+    fn dist_join_aliased_test_plan(left: (TableId, &str), right: (TableId, &str)) -> LogicalPlan {
+        LogicalPlanBuilder::from(dist_join_test_scan("a", left.0, left.1))
+            .join_on(
+                dist_join_test_scan("b", right.0, right.1),
+                JoinType::Inner,
+                vec![col("a.number").eq(col("b.number"))],
             )
             .unwrap()
             .build()
