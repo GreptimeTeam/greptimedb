@@ -32,12 +32,10 @@ pub struct PhysicalPartitionInfo {
     ///
     /// Regions marked as `IgnoreAllWrites` are intentionally excluded.
     pub partitions: Vec<PartitionInfoWithVersion>,
-    /// All parsed partitions, including regions marked as `IgnoreAllWrites`.
+    /// Read-side view used by distributed pruning.
     ///
-    /// This is the read-side view used by distributed pruning. `None` means
-    /// at least one region route had an unparsable partition expression; the
-    /// reader must conservatively fall back to all regions instead of failing
-    /// writes that never needed that route.
+    /// Includes regions marked as `IgnoreAllWrites`. `None` means the view is
+    /// unavailable and readers must fall back to scanning all regions.
     pub read_partitions: Option<Vec<PartitionInfo>>,
     /// Version of the table route snapshot these partitions were parsed from.
     ///
@@ -67,19 +65,11 @@ pub type PartitionInfoCache = CacheContainer<TableId, CachedPartitionInfo, Cache
 
 pub type PartitionInfoCacheRef = Arc<PartitionInfoCache>;
 
-pub fn create_partitions_with_version_from_region_routes(
-    table_id: TableId,
-    region_routes: &[RegionRoute],
-) -> common_meta::error::Result<Vec<PartitionInfoWithVersion>> {
-    create_partition_info_from_region_routes(table_id, region_routes).map(|(writable, _)| writable)
-}
-
-/// Parses partition expressions once and returns both the writable and the
-/// read-side partition views.
+/// Parses partition expressions once and returns the writable and read-side views.
 ///
 /// Read-side pruning must see `IgnoreAllWrites` regions because they can still
 /// contain historical rows. A malformed expression on such a region must not
-/// fail the write cache, so the read view becomes unavailable and callers
+/// fail the write cache, so only the read view becomes unavailable and callers
 /// conservatively fall back to all regions.
 pub(crate) fn create_partition_info_from_region_routes(
     table_id: TableId,
@@ -91,11 +81,9 @@ pub(crate) fn create_partition_info_from_region_routes(
     for r in region_routes {
         let expr_json = r.region.partition_expr();
         let partition_expr = match PartitionExpr::from_json_str(expr_json.as_str()) {
-            Ok(expr) => expr,
+            Ok(expr) => expr.map(Arc::new),
             Err(err) => {
                 if r.is_ignore_all_writes() {
-                    // Writes deliberately ignore this route. Do not turn a
-                    // malformed read-only route into a write-path failure.
                     read = None;
                     continue;
                 }
@@ -107,7 +95,7 @@ pub(crate) fn create_partition_info_from_region_routes(
         if let Some(read) = &mut read {
             read.push(PartitionInfo {
                 id,
-                partition_expr: partition_expr.clone(),
+                partition_expr: partition_expr.as_ref().map(Arc::clone),
             });
         }
 
@@ -181,16 +169,16 @@ pub fn new_partition_info_cache(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use common_base::hash::partition_expr_version;
     use common_meta::rpc::router::{Region, RegionRoute, WriteRoutePolicy};
     use store_api::storage::RegionId;
 
-    use super::{
-        create_partition_info_from_region_routes, create_partitions_with_version_from_region_routes,
-    };
+    use super::create_partition_info_from_region_routes;
 
     #[test]
-    fn test_create_partitions_with_version_excludes_reject_all_writes() {
+    fn test_writable_partitions_exclude_reject_all_writes() {
         let table_id = 1024;
         let expr_json =
             r#"{"Expr":{"lhs":{"Column":"a"},"op":"GtEq","rhs":{"Value":{"UInt32":10}}}}"#;
@@ -217,8 +205,8 @@ mod tests {
             },
         ];
 
-        let partitions =
-            create_partitions_with_version_from_region_routes(table_id, &region_routes).unwrap();
+        let (partitions, _) =
+            create_partition_info_from_region_routes(table_id, &region_routes).unwrap();
         assert_eq!(1, partitions.len());
         assert_eq!(RegionId::new(table_id, 2), partitions[0].id);
         assert_eq!(
@@ -267,6 +255,20 @@ mod tests {
             read.iter()
                 .any(|part| part.id == RegionId::new(table_id, 2))
         );
+        let read_region = read
+            .iter()
+            .find(|part| part.id == writable[0].id)
+            .expect("writable region should also be in the read view");
+        assert!(Arc::ptr_eq(
+            writable[0]
+                .partition_expr
+                .as_ref()
+                .expect("writable region should have an expression"),
+            read_region
+                .partition_expr
+                .as_ref()
+                .expect("read region should have an expression"),
+        ));
     }
 
     #[test]

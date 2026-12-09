@@ -423,7 +423,7 @@ pub(crate) fn create_partitions_stmt(
             partition
                 .partition_expr
                 .as_ref()
-                .map(|expr| expr.to_parser_expr())
+                .map(|expr| expr.as_ref().to_parser_expr())
         })
         .collect();
 

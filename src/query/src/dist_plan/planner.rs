@@ -357,9 +357,8 @@ impl DistExtensionPlanner {
                 break 'pruning all_regions;
             }
 
-            // Reuse the partition info cache. It parses each route's partition
-            // expression once when the cache entry is built; the query path
-            // must not re-parse JSON for every region.
+            // Reuse the partition info cache. Region pruning reads already-parsed
+            // expressions from it instead of re-parsing every route on each plan.
             let partition_info = match self
                 .partition_rule_manager
                 .find_physical_partition_info(table_info.table_id())
@@ -609,13 +608,13 @@ fn simplify_metric_partitions(
     let mut unconditional = Vec::new();
     let mut residual = Vec::new();
     for partition in partitions {
-        let partition_expr = partition.partition_expr.clone()?;
+        let partition_expr = partition.partition_expr.as_deref().cloned()?;
         match simplify_metric_partition_expr(partition_expr, &table_id, &hash)? {
             SimplifiedPartitionExpr::Constant(false) => {}
             SimplifiedPartitionExpr::Constant(true) => unconditional.push(partition.id),
             SimplifiedPartitionExpr::Residual(expr) => residual.push(PartitionInfo {
                 id: partition.id,
-                partition_expr: Some(expr),
+                partition_expr: Some(Arc::new(expr)),
             }),
         }
     }
@@ -967,34 +966,18 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         routes: Vec<RegionRoute>,
     ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
-        planner_and_plan_for_routes_with_partition_cache(physical_partition_keys, routes, false)
-            .await
-    }
-
-    /// Builds a planner for `logical`, optionally seeding the partition cache
-    /// with a value parsed from a different route snapshot.
-    async fn planner_and_plan_with_partition_cache(
-        physical_partition_keys: Vec<usize>,
-        expressions: Vec<Option<PartitionExpr>>,
-        seed_stale_partition_cache: bool,
-    ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
-        let routes = expressions
-            .into_iter()
-            .enumerate()
-            .map(|(index, expression)| region_route(index as u32 + 1, expression))
-            .collect();
         planner_and_plan_for_routes_with_partition_cache(
             physical_partition_keys,
-            routes,
-            seed_stale_partition_cache,
+            TableRouteValue::physical(routes),
+            None,
         )
         .await
     }
 
     async fn planner_and_plan_for_routes_with_partition_cache(
         physical_partition_keys: Vec<usize>,
-        routes: Vec<RegionRoute>,
-        seed_stale_partition_cache: bool,
+        table_route: TableRouteValue,
+        stale_partition_cache: Option<PhysicalPartitionInfo>,
     ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
         let logical_info = table_info(LOGICAL_TABLE_ID, "logical", &["host"], vec![0]);
         let physical_info = table_info(
@@ -1038,11 +1021,7 @@ mod tests {
         let backend = Arc::new(MemoryKvBackend::default());
         let metadata_manager = TableMetadataManager::new(backend.clone());
         metadata_manager
-            .create_table_metadata(
-                physical_info,
-                TableRouteValue::physical(routes),
-                HashMap::new(),
-            )
+            .create_table_metadata(physical_info, table_route, HashMap::new())
             .await
             .unwrap();
         metadata_manager
@@ -1082,17 +1061,7 @@ mod tests {
         assert_eq!(PHYSICAL_TABLE_ID, resolved_logical_id);
         assert_eq!(physical_route.region_routes, logical_route.region_routes);
 
-        if seed_stale_partition_cache {
-            // Parse the expressions from an older route version. The region set
-            // looks plausible, but the version guard must reject it.
-            let stale = PhysicalPartitionInfo {
-                partitions: Vec::new(),
-                read_partitions: Some(vec![PartitionInfo {
-                    id: RegionId::new(PHYSICAL_TABLE_ID, 1),
-                    partition_expr: Some(partition_col("host").lt(Value::String("m".into()))),
-                }]),
-                route_version: physical_route.version().wrapping_add(1),
-            };
+        if let Some(stale) = stale_partition_cache {
             // The test container has epoch 0 and has not been invalidated.
             raw_partition_info_cache
                 .insert(
@@ -1237,17 +1206,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_cached_partition_info_falls_back_to_all_logical_regions() {
-        let (planner, plan, table_name) = planner_and_plan_with_partition_cache(
+    async fn stale_cached_partition_info_ahead_falls_back_to_all_logical_regions() {
+        let routes = physical_partition_expressions()
+            .into_iter()
+            .enumerate()
+            .map(|(index, expression)| region_route(index as u32 + 1, expression))
+            .collect();
+        let stale = PhysicalPartitionInfo {
+            partitions: Vec::new(),
+            read_partitions: Some(vec![PartitionInfo {
+                id: RegionId::new(PHYSICAL_TABLE_ID, 1),
+                partition_expr: Some(Arc::new(
+                    partition_col("host").lt(Value::String("m".into())),
+                )),
+            }]),
+            // The fresh route has version 0, so the cache describes the future.
+            route_version: 1,
+        };
+        let (planner, plan, table_name) = planner_and_plan_for_routes_with_partition_cache(
             vec![0, 1],
-            physical_partition_expressions(),
-            true,
+            TableRouteValue::physical(routes),
+            Some(stale),
         )
         .await;
 
         // The stale entry would prune to region 1 if its version were trusted.
         let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
         assert_all_logical_regions(regions);
+    }
+
+    #[tokio::test]
+    async fn stale_cached_partition_info_behind_keeps_new_region() {
+        let old_routes = vec![region_route(
+            1,
+            Some(partition_col("host").lt(Value::String("a".into()))),
+        )];
+        let new_routes = vec![
+            region_route(1, Some(partition_col("host").lt(Value::String("a".into())))),
+            region_route(
+                2,
+                Some(partition_col("host").gt_eq(Value::String("a".into()))),
+            ),
+        ];
+        let stale = PhysicalPartitionInfo {
+            partitions: Vec::new(),
+            read_partitions: Some(vec![PartitionInfo {
+                id: RegionId::new(PHYSICAL_TABLE_ID, 1),
+                partition_expr: Some(Arc::new(
+                    partition_col("host").lt(Value::String("a".into())),
+                )),
+            }]),
+            route_version: 0,
+        };
+        // Advancing the live route to version 1 adds the second region, while
+        // the cached view still describes the old one-region route.
+        let table_route = TableRouteValue::physical(old_routes)
+            .update(new_routes)
+            .unwrap();
+        let (planner, plan, table_name) =
+            planner_and_plan_for_routes_with_partition_cache(vec![0], table_route, Some(stale))
+                .await;
+
+        // `host = "a"` only matches the newly added region. The version guard
+        // must scan it instead of trusting the stale cache.
+        let (mut regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        regions.sort_unstable();
+        assert_eq!(
+            regions,
+            vec![
+                RegionId::new(LOGICAL_TABLE_ID, 1),
+                RegionId::new(LOGICAL_TABLE_ID, 2)
+            ]
+        );
     }
 
     #[tokio::test]
