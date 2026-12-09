@@ -112,8 +112,9 @@ impl ConfigFile {
         &self.path
     }
 
-    /// Returns the sorted paths of file keys missing from the recognized shape. Scalars in
-    /// the shape (including `null`) are opaque; arrays of tables are checked entry by entry.
+    /// After deserialization succeeds, checks the file against the recognized shape and
+    /// returns the sorted unknown key paths. Scalars in the shape (including `null`) are
+    /// opaque; arrays of tables are checked entry by entry.
     pub fn unknown_keys(&self, shape: &JsonValue) -> Vec<String> {
         let mut keys = Vec::new();
         collect_unknown_keys(&self.source.cache, shape, "", &mut keys);
@@ -192,7 +193,7 @@ fn collect_unknown_keys(input: &Value, shape: &JsonValue, path: &str, keys: &mut
                 let field_shape = known.get(key).or_else(|| {
                     // config-rs parses root source keys as paths but keeps nested keys literal.
                     if path.is_empty() && key.contains(['.', '[']) {
-                        shape_at_source_path(shape, key)
+                        shape_at_source_path(shape, key, input)
                     } else {
                         None
                     }
@@ -214,7 +215,11 @@ fn collect_unknown_keys(input: &Value, shape: &JsonValue, path: &str, keys: &mut
     }
 }
 
-fn shape_at_source_path<'a>(mut shape: &'a JsonValue, mut path: &str) -> Option<&'a JsonValue> {
+fn shape_at_source_path<'a>(
+    mut shape: &'a JsonValue,
+    mut path: &str,
+    input: &Value,
+) -> Option<&'a JsonValue> {
     // A lookup on empty config distinguishes a parsed path from a literal root key.
     // Resolve it against the shape with bounds checks for relative array indices.
     if !matches!(
@@ -227,6 +232,14 @@ fn shape_at_source_path<'a>(mut shape: &'a JsonValue, mut path: &str) -> Option<
     while !path.is_empty() && !shape.is_null() {
         if let Some(indexed) = path.strip_prefix('[') {
             let (index, tail) = indexed.split_once(']')?;
+            // A scalar assignment at an index introduces no field names. Serde can
+            // read a struct from a sequence, and sets can serialize fewer entries.
+            if tail.is_empty()
+                && (shape.is_array() || shape.is_object())
+                && !matches!(input.kind, ValueKind::Table(_) | ValueKind::Array(_))
+            {
+                return Some(&JsonValue::Null);
+            }
             let entries = shape.as_array()?;
             let index = index.trim().parse::<isize>().ok()?;
             let index = if index.is_negative() {

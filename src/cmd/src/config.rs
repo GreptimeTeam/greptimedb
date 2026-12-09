@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use common_config::{ConfigFile, Configurable};
+use common_wal::config::kafka::common::{KafkaClientSasl, KafkaClientSaslConfig, KafkaClientTls};
 use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::object_store::ObjectStoreWalConfig;
 use common_wal::config::raft_engine::RaftEngineConfig;
@@ -86,15 +87,26 @@ pub(crate) trait ServerConfig: Configurable {
 }
 
 impl ServerConfig for FlownodeOptions {}
-impl ServerConfig for FrontendOptions {}
+
+impl ServerConfig for FrontendOptions {
+    fn include_additional_file_keys(shape: &mut Value) -> serde_json::Result<()> {
+        include_retired_histogram_keys(shape);
+        Ok(())
+    }
+}
 
 impl ServerConfig for MetasrvOptions {
     fn include_additional_file_keys(shape: &mut Value) -> serde_json::Result<()> {
+        // The backend's unit variants also deserialize from single-key tables.
+        if let Some(variant) = shape["backend"].as_str() {
+            shape["backend"] = serde_json::json!({ variant: {} });
+        }
+
         // The example places Kafka settings under the default `raft_engine` provider.
         let wal = &mut shape["wal"];
         include_fields(wal, serde_json::to_value(MetasrvKafkaConfig::default())?);
         include_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
-        Ok(())
+        include_kafka_security_keys(wal)
     }
 }
 
@@ -106,8 +118,15 @@ impl ServerConfig for DatanodeOptions {
 
 impl ServerConfig for StandaloneOptions {
     fn include_additional_file_keys(shape: &mut Value) -> serde_json::Result<()> {
+        include_retired_histogram_keys(shape);
         include_storage_node_keys(shape)
     }
+}
+
+fn include_retired_histogram_keys(shape: &mut Value) {
+    // The retired histogram flags are accepted only for compatibility with existing files.
+    shape["otlp"]["experimental_enable_exponential_histogram"] = Value::Null;
+    shape["prom_store"]["experimental_enable_prometheus_native_histogram"] = Value::Null;
 }
 
 fn include_storage_node_keys(shape: &mut Value) -> serde_json::Result<()> {
@@ -115,6 +134,7 @@ fn include_storage_node_keys(shape: &mut Value) -> serde_json::Result<()> {
     include_fields(wal, serde_json::to_value(RaftEngineConfig::default())?);
     include_fields(wal, serde_json::to_value(DatanodeKafkaConfig::default())?);
     include_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
+    include_kafka_security_keys(wal)?;
     wal["max_batch_size"] = Value::Null; // Legacy Kafka alias for `max_batch_bytes`.
 
     for entry in shape["region_engine"].as_array_mut().into_iter().flatten() {
@@ -126,8 +146,34 @@ fn include_storage_node_keys(shape: &mut Value) -> serde_json::Result<()> {
             index["intermediate_path"] = Value::Null;
             index["write_buffer_size"] = Value::Null;
         }
+        if let Some(metric) = entry.get_mut("metric") {
+            // The metric engine always uses sparse primary key encoding.
+            metric["sparse_primary_key_encoding"] = Value::Null;
+        }
     }
     include_storage_provider_keys(&mut shape["storage"])
+}
+
+fn include_kafka_security_keys(wal: &mut Value) -> serde_json::Result<()> {
+    // Kafka defaults to `None` for both sections, but even inactive sections need
+    // a shape to check nested keys.
+    if wal["tls"].is_null() {
+        wal["tls"] = serde_json::to_value(KafkaClientTls {
+            server_ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+        })?;
+    }
+    if wal["sasl"].is_null() {
+        // All supported mechanisms have the same fields.
+        wal["sasl"] = serde_json::to_value(KafkaClientSasl {
+            config: KafkaClientSaslConfig::Plain {
+                username: String::new(),
+                password: String::new(),
+            },
+        })?;
+    }
+    Ok(())
 }
 
 fn include_storage_provider_keys(storage: &mut Value) -> serde_json::Result<()> {
