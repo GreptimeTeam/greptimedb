@@ -1085,7 +1085,7 @@ mod tests {
         use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
         use crate::promql_query_cache::{
-            CachedAnnotations, Insert, PlanSchema, QueryIdentity, QueryRoute, SpanKey, TimeChunk,
+            Fill, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, phase_of,
         };
 
         let options = FrontendOptions {
@@ -1124,31 +1124,24 @@ mod tests {
             .expect("enabling the cache installs one")
             .clone();
         let span = TimeChunk::new(0, 300_000);
-        let key = SpanKey::new(
-            QueryIdentity {
-                tenant: "greptime".to_string(),
-                catalog: "greptime".to_string(),
-                schema: "public".to_string(),
-                query: "rate(cpu[5m])".to_string(),
-                source_table: "cpu".to_string(),
-                table_id: 1024,
-                step_ms: 60_000,
-                lookback_ms: 300_000,
-                route: QueryRoute::Legacy,
-                output_schema: PlanSchema::of(&ArrowSchema::empty()),
-                alias: None,
-                read_preference: None,
-            },
-            span,
-        );
-        assert_eq!(
-            Insert::Stored,
-            cache.insert(
-                &key,
-                span,
-                Arc::new(RecordBatches::empty()),
-                Arc::new(CachedAnnotations::default())
-            )
+        let identity = Arc::new(QueryIdentity {
+            tenant: "greptime".to_string(),
+            catalog: "greptime".to_string(),
+            schema: "public".to_string(),
+            query: "rate(cpu[5m])".to_string(),
+            source_table: "cpu".to_string(),
+            table_id: 1024,
+            step_ms: 60_000,
+            lookback_ms: 300_000,
+            route: QueryRoute::Legacy,
+            output_schema: PlanSchema::of(&ArrowSchema::empty()),
+            alias: None,
+            read_preference: None,
+        });
+        cache.publish(
+            &identity,
+            phase_of(&identity, span.start_ms()),
+            Fill::new(span, RecordBatches::empty()),
         );
         assert_eq!(1, cache.entry_count());
 

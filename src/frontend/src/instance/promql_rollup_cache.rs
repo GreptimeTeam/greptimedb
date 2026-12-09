@@ -16,46 +16,39 @@
 //!
 //! [`PromqlRollupCache::plan`] splits the statement into the points that may be stored and
 //! the tail, which never is. The request is answered as one contiguous prefix plus one read:
-//! a coverage cursor cuts the prefix out of the resident spans, and everything past it — the
-//! rest of the cacheable region and the tail — is one subwindow ([`windowed_eval_stmt`]),
-//! read to the end and published under the part of it before the cutoff. A request no
-//! resident span reaches back to has no prefix, so that read is the whole request, and it is
-//! what fills the span the next request of the same shape is served from. A gap between two
-//! resident spans ends the prefix there: the read covers the gap and everything past it —
-//! the spans still resident beyond it included — so a hole costs a read, never the cache.
-//! There is no single-flight: concurrent requests for one span each execute it.
+//! [`PromqlRollupCache::cover`] serves the resident span when it reaches the request's first
+//! cacheable point, and everything past it — the rest of the cacheable region and the tail —
+//! is one subwindow ([`windowed_eval_stmt`]), read to the end and published under the part of
+//! it before the cutoff. A request the resident span does not reach at its first point has no
+//! prefix, so that read is the whole request, and it is what fills the span the next request
+//! of the same shape is served from. Publishing appends, prepends or replaces, so a sliding
+//! window costs one read per edge, a pan back reads once more, and no request is ever served
+//! from two spans that are not contiguous. There is no single-flight: concurrent requests for
+//! one span each execute it.
 //!
 //! Annotations are recorded per window read, not per span: the executed window is one read,
-//! so its messages ([`CachedAnnotations`]) are reported by the request that ran it and replayed
-//! by a hit of the entry they were recorded on. A read that recorded any is not published,
-//! because a message belongs to the window that produced it rather than to the points it
-//! stored, and a hit of another sub-span would report a warning `nocache=1` does not.
+//! so its messages ([`CachedAnnotations`]) are reported by the request that ran it. A read
+//! that recorded any is not published, because a message belongs to the window that produced
+//! it rather than to the points it stored, and a hit of another sub-span would report a
+//! warning `nocache=1` does not. A published fill therefore holds rows only.
 //!
 //! [`windowed_eval_stmt`]: query::promql::window::windowed_eval_stmt
 
-use std::collections::BinaryHeap;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use async_trait::async_trait;
 use client::OutputData;
 use common_base::cancellation::{CancellableFuture, CancellationHandle};
 use common_error::ext::BoxedError;
 use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotation_collector};
-use common_recordbatch::recordbatch::merge_record_batches;
 use common_recordbatch::{RecordBatch, RecordBatches};
-use common_time::timestamp::TimeUnit;
 use datafusion::logical_expr::LogicalPlan;
-use datatypes::arrow::array::{BooleanArray, BooleanBuilder, TimestampMillisecondArray};
-use datatypes::arrow::buffer::BooleanBuffer;
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
 use query::promql::planner::plan_is_native;
-use query::promql::window::{
-    WindowGrid, max_input_range_ms, windowed_eval_stmt, windowed_source_table,
-};
+use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_table};
 use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
@@ -63,8 +56,8 @@ use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
-    CachedAnnotations, Lookup, PlanOutcome, PlanSchema, PromqlRollupCache, QueryIdentity,
-    QueryRoute, SpanKey, TimeChunk,
+    CachedAnnotations, Fill, PlanOutcome, PlanSchema, PromqlRollupCache, QueryIdentity, QueryRoute,
+    TimeChunk, clone_rows, one_batch, phase_of, slice_span, timestamp_column, timestamp_ms,
 };
 
 impl Instance {
@@ -405,13 +398,15 @@ pub(crate) enum RangeOutcome {
     Bypassed,
 }
 
-/// Executes `stmt`, serving the contiguous prefix of its cacheable region from `cache` and
+/// Executes `stmt`, serving the contiguous part of its cacheable region the cache holds and
 /// executing the rest as one read. `now` places the tail.
 ///
-/// Nothing here is bypassed because of what the cache holds: the prefix is what the resident
-/// spans cover from the first cacheable point to the first one they do not, and the read
-/// covers everything from that first gap to the end of the request, tail included. A request
-/// no resident span reaches back to has an empty prefix, so its one read is the whole region.
+/// Nothing here is bypassed because of what the cache holds: the cover is what the resident
+/// span answers from the request's first cacheable point, and the read covers everything
+/// from the first point it does not to the end of the request, tail included. A request the
+/// resident span does not reach at its first point has no cover at all, so its one read is
+/// the whole region — and that read is what the next request of the same shape is served
+/// from.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -422,15 +417,6 @@ pub(crate) async fn execute_range<E>(
 where
     E: WindowExecutor + ?Sized,
 {
-    // The history a span folds is recorded on its entry, so a plan that cannot bound it
-    // cannot say what a fill of it depends on: the whole request keeps its own plan.
-    let (Ok(input_range_ms), Ok(lookback_ms)) = (
-        max_input_range_ms(&stmt.expr),
-        i64::try_from(stmt.lookback_delta.as_millis()),
-    ) else {
-        return Ok(RangeOutcome::Bypassed);
-    };
-    let dependency_history_ms = input_range_ms.max(lookback_ms);
     let planned = match cache.plan(stmt, now) {
         PlanOutcome::Bypass(_) => return Ok(RangeOutcome::Bypassed),
         PlanOutcome::Planned(planned) => planned,
@@ -448,74 +434,37 @@ where
         .build()
     })?;
     let identity = Arc::new(identity);
+    let phase = phase_of(&identity, cacheable.start_ms());
 
-    // The index is a snapshot, and every candidate's span is cut to the cacheable region so
-    // that a hit can never answer a point the tail owns.
-    let mut hits = Vec::new();
-    for key in cache.candidates(&identity, cacheable) {
-        let Lookup::Hit {
-            payload,
-            annotations,
-        } = cache.lookup(&key)
-        else {
-            continue;
-        };
-        let span = TimeChunk::new(
-            key.start_ms().max(cacheable.start_ms()),
-            key.end_ms().min(cacheable.end_ms()),
-        );
-        if span.is_empty() {
-            continue;
-        }
-        hits.push(Hit {
-            span,
-            stored: key.span(),
-            payload,
-            annotations,
-        });
-    }
-    hits.sort_by_key(|hit| (hit.span.start_ms(), hit.span.end_ms()));
-
-    // The prefix is what the resident spans cover from the request's first cacheable point,
-    // and the rest of the request is one read whether or not more spans are resident beyond
-    // the first gap. A request with no prefix at all reads its whole cacheable region, and
-    // that read is what the next request of the same shape is served from.
-    let prefix = covering_prefix(&hits, cacheable);
-    let cover_end = prefix
-        .last()
-        .map_or(cacheable.start_ms(), |(_, slice)| slice.end_ms());
-
+    // One read of the cache: the entry is the whole resident span of this request shape, so
+    // what it answers is the contiguous part of the cacheable region that starts where the
+    // request does.
+    let cover = cache.cover(&identity, phase, cacheable, Instant::now());
     let mut merged = MergedRows::default();
-    let mut warnings = Vec::new();
-    let mut infos = Vec::new();
-    for (index, slice) in prefix {
-        let hit = &hits[index];
+    for (fill, slice) in cover.slices() {
         // A hit is a read that already happened: its rows are cut to the part of it this
-        // request serves — unless the request serves the whole span, where the payload's own
-        // batches are handed out — and its messages replayed whole, because they describe the
-        // read, not the points.
-        let rows = if slice == hit.stored {
-            clone_rows(&hit.payload)?
+        // request serves — unless the request serves the fill whole, where the stored
+        // batches are handed out as they are.
+        let rows = if slice == &fill.span {
+            clone_rows(&fill.rows)?
         } else {
-            slice_span(&hit.payload, slice)?
+            slice_span(&fill.rows, *slice)?
         };
         cache.note_hit();
         if !merged.push(rows) {
             return Ok(RangeOutcome::Bypassed);
         }
-        warnings.extend(hit.annotations.warnings().iter().cloned());
-        infos.extend(hit.annotations.infos().iter().cloned());
     }
-    // Everything past the prefix is one read. The points at or after the cutoff are in it on
+    // Everything past the cover is one read. The points at or after the cutoff are in it on
     // every request and are never stored: they may still be receiving data.
     let rest = TimeChunk::new(
-        cover_end,
+        cover.cursor(),
         planned
             .tail()
             .map_or(cacheable.end_ms(), |tail| tail.end_ms()),
     );
     if rest.is_empty() {
-        return merged.finish(CachedAnnotations::new(warnings, infos));
+        return merged.finish(CachedAnnotations::default());
     }
     let window = execute_span(executor, stmt, &grid, rest).await?;
     if rows_outside(&window.rows, rest)? {
@@ -525,16 +474,12 @@ where
         return Ok(RangeOutcome::Bypassed);
     }
     let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
-    // The key is the span this read would publish, and the payload is built before the rows
-    // join the merge, which consumes them. The batches are reference counted, so the snapshot
-    // shares their buffers instead of copying them where it can.
-    let key = SpanKey::from_shared(Arc::clone(&identity), stored);
-    let annotations = Arc::new(window.annotations);
+    let annotations = window.annotations;
     // Only a read that will be kept is packed into one batch. Two of them are not: a span
     // with no storable part, and one whose read recorded a message — a message belongs to the
     // window that produced it rather than to the points it stored, so a hit of another
     // sub-span would replay a warning `nocache=1` never reports. The rest are packed only if
-    // the rows the entry would actually hold fit the budget: the uncached tail a read carries
+    // the rows the fill would actually hold fit the budget: the uncached tail a read carries
     // past its last storable point is not part of the payload.
     let payload = if stored.is_empty() || !annotations.is_empty() {
         None
@@ -544,83 +489,27 @@ where
         } else {
             slice_span(&window.rows, stored)?
         };
+        let fill = Fill::new(stored, rows);
         // The read is done and its answer is the request's: a payload the budget cannot hold,
         // or a pack that fails, costs the entry rather than the query.
-        if cache.payload_fits(&key, &rows, &annotations) {
-            one_batch(rows).ok()
+        if cache.payload_fits(&identity, &fill) {
+            one_batch(&fill.rows)
+                .ok()
+                .map(|packed| Fill::new(stored, packed))
         } else {
             None
         }
     };
-    warnings.extend(annotations.warnings().iter().cloned());
-    infos.extend(annotations.infos().iter().cloned());
     if !merged.push(window.rows) {
         return Ok(RangeOutcome::Bypassed);
     }
     // Nothing is published before the whole request joined the merge: a schema that changed
-    // under the plan must leave the cache untouched rather than half filled. The prefix is
+    // under the plan must leave the cache untouched rather than half filled. The cover is
     // never published again; only what this read covered is new.
-    if let Some(payload) = payload {
-        // The entry keeps the span of source data the read folded: the points it stored,
-        // extended back by the history their first point reaches.
-        let dependency = TimeChunk::new(
-            stored.start_ms().saturating_sub(dependency_history_ms),
-            stored.end_ms(),
-        );
-        cache.insert(&key, dependency, Arc::new(payload), annotations);
+    if let Some(fill) = payload {
+        cache.publish(&identity, phase, fill);
     }
-    merged.finish(CachedAnnotations::new(warnings, infos))
-}
-
-/// The resident spans that answer one contiguous prefix of `cacheable`, with the slice each
-/// of them serves, in the order those slices concatenate.
-///
-/// One forward sweep over the start-sorted `hits`: every span the cursor has reached is
-/// offered, and the furthest end among them is the next slice, so a span the prefix has
-/// already answered only ever contributes its uncovered remainder. The sweep stops at the
-/// first point no reached span covers, and it never returns to a span past it — the caller
-/// reads from that gap onward.
-///
-/// An empty answer is a request the cache holds no prefix for: nothing is resident at its
-/// first cacheable point, so the whole region is the one read, and that read is what fills
-/// the span the next request of the same shape is served from.
-fn covering_prefix(hits: &[Hit], cacheable: TimeChunk) -> Vec<(usize, TimeChunk)> {
-    let mut slices = Vec::new();
-    let mut cursor = cacheable.start_ms();
-    // The spans the cursor has reached, ordered by the end each one reaches: the largest is
-    // the slice that keeps the prefix one read shorter. A tie on the end is broken by the
-    // largest stored start, which is the span whose stored bounds begin at the cursor — the
-    // exact hit, served by handing out its payload instead of cutting it.
-    let mut reached: BinaryHeap<(i64, i64, usize)> = BinaryHeap::new();
-    let mut next = 0;
-    loop {
-        while next < hits.len() && hits[next].span.start_ms() <= cursor {
-            reached.push((hits[next].span.end_ms(), hits[next].stored.start_ms(), next));
-            next += 1;
-        }
-        // A span that ends at or before the cursor has nothing left the prefix may serve.
-        while reached.peek().is_some_and(|(end, _, _)| *end <= cursor) {
-            reached.pop();
-        }
-        // Every other reached span ends at or before this one, so the next round discards it:
-        // this slice answers its whole remainder.
-        let Some((end, _, index)) = reached.pop() else {
-            break;
-        };
-        slices.push((index, TimeChunk::new(cursor, end)));
-        cursor = end;
-    }
-    slices
-}
-
-/// One resident span that answers part of the request.
-struct Hit {
-    /// The part of the span the request may serve, cut to the cacheable region.
-    span: TimeChunk,
-    /// The span the entry is stored under, which `span` is cut to.
-    stored: TimeChunk,
-    payload: Arc<RecordBatches>,
-    annotations: Arc<CachedAnnotations>,
+    merged.finish(annotations)
 }
 
 /// Whether any row of `rows` falls outside `span`.
@@ -641,135 +530,6 @@ fn rows_outside(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<b
         }
     }
     Ok(false)
-}
-
-/// The rows of `rows` whose timestamp falls inside `span`.
-///
-/// A hit answers a sub-span of the span it was stored under, and the points a read stored are
-/// a sub-span of the window it read; either way the rows outside `span` belong to another
-/// span of the request.
-fn slice_span(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<RecordBatches> {
-    let schema = rows.schema();
-    let mut kept = Vec::new();
-    for batch in rows.iter() {
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        let column = timestamp_column(batch)?;
-        let mask = span_mask(batch, column, span)?;
-        let filtered =
-            datatypes::arrow::compute::filter_record_batch(batch.df_record_batch(), &mask)
-                .map_err(|error| {
-                    UnexpectedResultSnafu {
-                        reason: format!("a hit's rows cannot be sliced to {span:?}: {error}"),
-                    }
-                    .build()
-                })?;
-        kept.push(RecordBatch::from_df_record_batch(schema.clone(), filtered));
-    }
-    RecordBatches::try_new(schema, kept)
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)
-}
-
-/// The mask [`slice_span`] keeps the rows of `batch` inside `span` with.
-///
-/// A timezone-free millisecond column is already the unit of the span bounds and holds no
-/// null, so its values are the instants to compare directly; every other column is decoded
-/// and converted per row, which is what a table of another unit or with nulls needs.
-fn span_mask(
-    batch: &RecordBatch,
-    column: usize,
-    span: TimeChunk,
-) -> server_error::Result<BooleanArray> {
-    let inside = |ms: i64| ms >= span.start_ms() && ms < span.end_ms();
-    let array = batch.column(column);
-    if let ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None) = array.data_type()
-        && array.null_count() == 0
-        && let Some(timestamps) = array.as_any().downcast_ref::<TimestampMillisecondArray>()
-    {
-        let values =
-            BooleanBuffer::collect_bool(timestamps.len(), |row| inside(timestamps.value(row)));
-        return Ok(BooleanArray::new(values, None));
-    }
-    let mut mask = BooleanBuilder::with_capacity(batch.num_rows());
-    for row in 0..batch.num_rows() {
-        mask.append_value(inside(timestamp_ms(batch, column, row)?));
-    }
-    Ok(mask.finish())
-}
-
-/// The index of the column a window's rows are timestamped by.
-///
-/// The timestamp is the first timestamp-typed column, which is how a PromQL result
-/// carries its evaluation grid whatever the column prefix is configured to.
-fn timestamp_column(batch: &RecordBatch) -> server_error::Result<usize> {
-    (0..batch.num_columns())
-        .find(|index| {
-            matches!(
-                batch.column(*index).data_type(),
-                ArrowDataType::Timestamp(_, _)
-            )
-        })
-        .ok_or_else(|| {
-            UnexpectedResultSnafu {
-                reason: "a PromQL range result holds no timestamp column".to_string(),
-            }
-            .build()
-        })
-}
-
-/// The millisecond instant of row `row` in the timestamp `column` of `batch`.
-fn timestamp_ms(batch: &RecordBatch, column: usize, row: usize) -> server_error::Result<i64> {
-    let array = batch.column(column);
-    if array.is_null(row) {
-        return Err(UnexpectedResultSnafu {
-            reason: "a PromQL range result holds a row without a timestamp".to_string(),
-        }
-        .build());
-    }
-    datatypes::arrow_array::timestamp_array_value(array, row)
-        .convert_to(TimeUnit::Millisecond)
-        .map(|timestamp| timestamp.value())
-        .ok_or_else(|| {
-            UnexpectedResultSnafu {
-                reason: "a row's timestamp does not fit milliseconds".to_string(),
-            }
-            .build()
-        })
-}
-
-/// A copy of `rows`, which the cache hands out by shared reference.
-///
-/// The batches themselves are reference counted, so a copy shares their buffers; only
-/// the list of batches is new, which is what keeps a cached payload immutable while a
-/// result of its own is merged with the spans around it.
-fn clone_rows(rows: &RecordBatches) -> server_error::Result<RecordBatches> {
-    RecordBatches::try_new(rows.schema(), rows.iter().cloned().collect())
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)
-}
-
-/// `rows` as one batch, which is what a published span holds.
-///
-/// A span cut out of a read holds one batch per batch of that read, and a hit assembles such
-/// a payload batch by batch, which measured ~30% more expensive per chunk than assembling a
-/// single-batch payload. The copy is paid once, when the span is published, against a read
-/// that dominates it; a payload that is already one batch keeps its buffers.
-fn one_batch(rows: RecordBatches) -> server_error::Result<RecordBatches> {
-    let schema = rows.schema();
-    let batches = rows.take();
-    if batches.len() <= 1 {
-        return RecordBatches::try_new(schema, batches)
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu);
-    }
-    let merged = merge_record_batches(schema.clone(), &batches)
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)?;
-    RecordBatches::try_new(schema, vec![merged])
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)
 }
 
 /// Executes the subwindow covering `span`, which the plan cut from `stmt`'s grid.
@@ -857,17 +617,18 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{
-        Int64Vector, StringVector, TimestampMicrosecondVector, TimestampMillisecondVector,
-        VectorRef,
-    };
+    use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector, VectorRef};
     use promql_parser::parser::parse;
 
-    use datatypes::arrow::array::{Int64Array, TimestampMillisecondArray};
+    use datatypes::arrow::array::{
+        BooleanArray, Int64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+    };
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
-    use crate::promql_query_cache::{Insert, PromqlRollupCacheConfig, QueryRoute};
+    use crate::promql_query_cache::{
+        PromqlRollupCacheConfig, QueryRoute, millisecond_values, span_mask,
+    };
 
     /// One minute, the step every test statement evaluates on.
     const STEP_MS: i64 = 60_000;
@@ -934,11 +695,6 @@ mod tests {
             PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::from_secs(3_600))
                 .expect("the test configuration is valid");
         PromqlRollupCache::new(config)
-    }
-
-    /// Rows the descriptor tests do not read: they only assert what the index remembers.
-    fn payload() -> Arc<RecordBatches> {
-        Arc::new(RecordBatches::empty())
     }
 
     /// An executor that answers one point past the end of every window it is asked for.
@@ -1010,49 +766,71 @@ mod tests {
         rows_at(&points_in(span))
     }
 
-    /// Stores the rows a completed read of `span` answered, which is what a warm request
-    /// publishes for the part of its read before the cutoff.
+    /// Publishes the rows a completed read of `span` answered, which is what a warm request
+    /// fills for the part of its read before the cutoff.
     fn fill(cache: &PromqlRollupCache, span: TimeChunk) {
-        fill_with(
-            cache,
-            span,
-            Arc::new(rows_in(span)),
-            CachedAnnotations::default(),
+        fill_with(cache, span, rows_in(span));
+    }
+
+    /// Publishes `rows` as the rows a completed read of `span` answered.
+    fn fill_with(cache: &PromqlRollupCache, span: TimeChunk, rows: RecordBatches) {
+        let identity = Arc::new(identity("cpu"));
+        cache.publish(
+            &identity,
+            phase_of(&identity, span.start_ms()),
+            Fill::new(span, rows),
         );
     }
 
-    /// Stores `rows` as the entry of `span`, with what the read behind them recorded.
-    fn fill_with(
+    /// The fills the cache serves a request for `span` of `identity` from, in time order.
+    fn resident(
         cache: &PromqlRollupCache,
+        identity: &QueryIdentity,
         span: TimeChunk,
-        rows: Arc<RecordBatches>,
-        annotations: CachedAnnotations,
-    ) {
-        let key = SpanKey::new(identity("cpu"), span);
-        let inserted = cache.insert(&key, span, rows, Arc::new(annotations));
-        assert_eq!(
-            Insert::Stored,
-            inserted,
-            "the test entry of {span:?} is stored"
-        );
+    ) -> Vec<Arc<Fill>> {
+        let identity = Arc::new(identity.clone());
+        cache
+            .cover(
+                &identity,
+                phase_of(&identity, span.start_ms()),
+                span,
+                Instant::now(),
+            )
+            .slices()
+            .iter()
+            .map(|(fill, _)| Arc::clone(fill))
+            .collect()
     }
 
-    /// The points the resident entry of `span` holds, or [`None`] when nothing is stored
-    /// under it.
+    /// The one fill the cache serves a request for `span` from.
+    fn resident_fill(
+        cache: &PromqlRollupCache,
+        identity: &QueryIdentity,
+        span: TimeChunk,
+    ) -> Arc<Fill> {
+        let fills = resident(cache, identity, span);
+        assert_eq!(1, fills.len(), "the span is one resident fill");
+        Arc::clone(&fills[0])
+    }
+
+    /// The points the resident span of `span` holds, or [`None`] when nothing answers it.
     ///
-    /// Every published payload is one batch, so no hit assembles a span batch by batch.
+    /// Every published fill is one batch, so no hit assembles a span batch by batch.
     fn stored(cache: &PromqlRollupCache, span: TimeChunk) -> Option<Vec<i64>> {
-        match cache.lookup(&SpanKey::new(identity("cpu"), span)) {
-            Lookup::Hit { payload, .. } => {
-                assert!(
-                    payload.iter().count() <= 1,
-                    "the entry of {span:?} holds {} batches",
-                    payload.iter().count()
-                );
-                Some(points(&payload))
-            }
-            Lookup::Miss(_) => None,
+        let fills = resident(cache, &identity("cpu"), span);
+        if fills.is_empty() {
+            return None;
         }
+        let mut held = Vec::new();
+        for fill in fills {
+            assert!(
+                fill.rows.iter().count() <= 1,
+                "the fill of {span:?} holds {} batches",
+                fill.rows.iter().count()
+            );
+            held.extend(points(&fill.rows));
+        }
+        Some(held)
     }
 
     /// One row per grid point of `stmt`, under the schema another table version produces:
@@ -1313,13 +1091,6 @@ mod tests {
             stored(&cache, span(HEAD_MS, 60)),
             "the entry holds every point the read answered"
         );
-        // The entry records the span of source data the read folded: its output span, back to
-        // the history its first point reaches.
-        let key = SpanKey::new(identity("cpu"), span(HEAD_MS, 60));
-        assert_eq!(
-            Some(TimeChunk::new(HEAD_MS - 300_000, HEAD_MS + 60 * STEP_MS)),
-            cache.entry_dependency(&key)
-        );
     }
 
     #[tokio::test]
@@ -1382,29 +1153,16 @@ mod tests {
             "the request answers every point it asked for, in time order"
         );
         assert_eq!(1, cache.hit_count(), "one resident span was served");
-        assert_eq!(2, cache.entry_count(), "the read past it was published");
-    }
-
-    /// One row per element of `micros`, its point column repeating the value it holds, so a
-    /// kept row is identifiable after a slice.
-    fn rows_at_microseconds(micros: &[i64]) -> RecordBatches {
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                "greptime_timestamp",
-                ConcreteDataType::timestamp_microsecond_datatype(),
-                false,
-            ),
-            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
-        ]));
-        let columns: Vec<VectorRef> = vec![
-            Arc::new(TimestampMicrosecondVector::from_vec(micros.to_vec())),
-            Arc::new(Int64Vector::from_vec(micros.to_vec())),
-        ];
-        RecordBatches::try_new(
-            schema.clone(),
-            vec![RecordBatch::new(schema, columns).unwrap()],
-        )
-        .unwrap()
+        assert_eq!(
+            1,
+            cache.entry_count(),
+            "the read past the span was appended to it"
+        );
+        assert_eq!(
+            Some(points_in(span(HEAD_MS, 60))),
+            stored(&cache, span(HEAD_MS, 60)),
+            "the one entry holds the resident span and the read that extended it"
+        );
     }
 
     #[test]
@@ -1456,79 +1214,28 @@ mod tests {
     }
 
     #[test]
-    fn a_millisecond_timestamp_is_its_own_instant() {
-        // The bounds are milliseconds, so a millisecond row needs no conversion at all: its
-        // value is the instant compared, at the extremes of i64 included.
-        let instants = [i64::MIN, -1, 0, STEP_MS, i64::MAX];
-        let rows = rows_at(&instants);
-        let batch = rows.iter().next().expect("the rows are one batch");
-        for (row, instant) in instants.iter().enumerate() {
-            assert_eq!(*instant, timestamp_ms(batch, 0, row).unwrap());
-        }
+    fn a_millisecond_column_of_any_timezone_takes_the_fast_path() {
+        // The span bounds are milliseconds, so a null-free millisecond column is compared as
+        // it is: decoding it row by row would only convert a value into itself. A timezone
+        // names the instants rather than changing them, so it takes the fast path too.
+        let plain = TimestampMillisecondArray::from(vec![HEAD_MS, HEAD_MS + STEP_MS]);
+        assert!(millisecond_values(&plain).is_some());
+        let zoned = TimestampMillisecondArray::from(vec![HEAD_MS, HEAD_MS + STEP_MS])
+            .with_timezone("Asia/Shanghai");
+        assert!(millisecond_values(&zoned).is_some());
 
-        let sliced = slice_span(&rows, TimeChunk::new(i64::MIN, i64::MAX)).unwrap();
-
-        assert_eq!(
-            vec![i64::MIN, -1, 0, STEP_MS],
-            points(&sliced),
-            "the extremes are kept and the end stays exclusive"
-        );
-    }
-
-    #[test]
-    fn a_microsecond_column_is_converted_row_by_row() {
-        // Another unit is decoded and converted per row: a microsecond inside a millisecond
-        // of the start is kept, the one just before it is not.
-        let span = TimeChunk::new(HEAD_MS, HEAD_MS + 2 * STEP_MS);
-        let rows = rows_at_microseconds(&[
-            (HEAD_MS + 2 * STEP_MS) * 1_000,
-            HEAD_MS * 1_000 - 1,
-            HEAD_MS * 1_000,
-            HEAD_MS * 1_000 + 999,
-            (HEAD_MS + 2 * STEP_MS) * 1_000 - 1,
-            (HEAD_MS + 3 * STEP_MS) * 1_000,
-        ]);
-
-        let sliced = slice_span(&rows, span).unwrap();
-
-        assert_eq!(
-            vec![
-                HEAD_MS * 1_000,
-                HEAD_MS * 1_000 + 999,
-                (HEAD_MS + 2 * STEP_MS) * 1_000 - 1,
-            ],
-            points(&sliced),
-            "the end stays exclusive and a microsecond before the start is dropped"
-        );
-    }
-
-    #[test]
-    fn a_row_without_a_timestamp_is_still_an_error() {
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                "greptime_timestamp",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                true,
-            ),
-            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
-        ]));
-        let timestamps = TimestampMillisecondArray::from_iter([Some(HEAD_MS), None]);
-        let columns: Vec<VectorRef> = vec![
-            Arc::new(TimestampMillisecondVector::new(timestamps)),
-            Arc::new(Int64Vector::from_vec(vec![0, STEP_MS])),
-        ];
-        let rows = RecordBatches::try_new(
-            schema.clone(),
-            vec![RecordBatch::new(schema, columns).unwrap()],
+        let sliced = slice_span(
+            &rows_at(&[HEAD_MS, HEAD_MS + 2 * STEP_MS]),
+            TimeChunk::new(HEAD_MS, HEAD_MS + STEP_MS),
         )
         .unwrap();
+        assert_eq!(vec![HEAD_MS], points(&sliced), "the end stays exclusive");
 
-        let error = slice_span(&rows, TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_MS)).unwrap_err();
-
-        assert!(
-            error.to_string().contains("without a timestamp"),
-            "a row without a timestamp is an error, not a dropped row: {error}"
-        );
+        // Another unit and a column with nulls need the values decoded, so they do not.
+        let micros = TimestampMicrosecondArray::from(vec![HEAD_MS * 1_000]);
+        assert!(millisecond_values(&micros).is_none());
+        let nullable = TimestampMillisecondArray::from_iter([Some(HEAD_MS), None]);
+        assert!(millisecond_values(&nullable).is_none());
     }
 
     #[tokio::test]
@@ -1536,11 +1243,8 @@ mod tests {
         let cache = test_cache();
         let resident = span(HEAD_MS, SPAN_STEPS as i64);
         fill(&cache, resident);
-        let Lookup::Hit { payload, .. } = cache.lookup(&SpanKey::new(identity("cpu"), resident))
-        else {
-            panic!("the filled span is resident");
-        };
-        let resident_rows: &RecordBatches = &payload;
+        let fill = resident_fill(&cache, &identity("cpu"), resident);
+        let resident_rows: &RecordBatches = &fill.rows;
         // Whether the result holds the payload's own batches rather than copies of their
         // buffers.
         let shares = |served: &RecordBatches, stored: &RecordBatches| {
@@ -1593,13 +1297,7 @@ mod tests {
         fill_with(
             &cache,
             span(HEAD_MS, SPAN_STEPS as i64),
-            Arc::new(wide_rows(&range_stmt(
-                "cpu",
-                HEAD_MS,
-                SPAN_STEPS as u64,
-                STEP_MS,
-            ))),
-            CachedAnnotations::default(),
+            wide_rows(&range_stmt("cpu", HEAD_MS, SPAN_STEPS as u64, STEP_MS)),
         );
         // The read past the prefix is published as the read's own batch: it is charged what
         // it holds, and nothing is cut out of a larger buffer.
@@ -1619,7 +1317,7 @@ mod tests {
 
         merged(run(&WideBatchExecutor, &cache, &stmt, "cpu").await.unwrap());
 
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count(), "the read extended the one entry");
         assert!(
             cache.byte_count() >= window_bytes,
             "the entry is charged the rows it holds: {} bytes charged for one \
@@ -1671,7 +1369,7 @@ mod tests {
             stored(&cache, span(HEAD_MS + SPAN_MS, 22)),
             "the edge that was read is the entry, unaligned end included"
         );
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
         // The merged rows are in time order and hold every point once.
         assert_eq!(
             (0..42)
@@ -1742,7 +1440,7 @@ mod tests {
             stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
             "the points past the cutoff are not stored"
         );
-        assert_eq!(2, cache.entry_count(), "and nothing else is new");
+        assert_eq!(1, cache.entry_count(), "and nothing else is new");
     }
 
     #[tokio::test]
@@ -1851,9 +1549,9 @@ mod tests {
             "the point that was read is the entry"
         );
         assert_eq!(
-            2,
+            1,
             cache.entry_count(),
-            "and the prefix is not published again"
+            "and the cover is not published again"
         );
     }
 
@@ -1880,61 +1578,53 @@ mod tests {
             points(&rows)
         );
         assert_eq!(1, cache.hit_count());
-        // The read is published under the span it covered, and the entry records the source
-        // data it folded: back to the history its first point reaches.
-        let tail = span(HEAD_MS + 60 * STEP_MS, 20);
-        let key = SpanKey::new(identity("cpu"), tail);
+        // The read is published under the span it covered, appended to the resident one.
         assert_eq!(
-            Some(TimeChunk::new(tail.start_ms() - 300_000, tail.end_ms())),
-            cache.entry_dependency(&key)
+            Some(points_in(span(HEAD_MS + 60 * STEP_MS, 20))),
+            stored(&cache, span(HEAD_MS + 60 * STEP_MS, 20)),
         );
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
     }
 
     #[tokio::test]
-    async fn a_hole_after_the_prefix_is_read_once_with_the_rest_of_the_request() {
+    async fn a_request_before_the_resident_span_reads_once_and_prepends() {
         let cache = test_cache();
-        fill(&cache, span(HEAD_MS, 20));
-        fill(&cache, span(HEAD_MS + 40 * STEP_MS, 20));
-        // Both ends of the request are resident, but the twenty points between them are not:
-        // the prefix ends at the gap, and everything from it onward — the gap, the resident
-        // span past it and the tail — is one read.
-        let stmt = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
+        fill(&cache, span(HEAD_MS + 20 * STEP_MS, 40));
+        // The resident span starts after the request's last point, so the cache answers
+        // nothing of it: the whole region is one read, and what it stores abuts the resident
+        // span, which makes it a prepend rather than a replacement.
+        let stmt = range_stmt("cpu", HEAD_MS, 20, STEP_MS);
         let executor = RecordingExecutor::default();
 
         let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
 
         assert_eq!(
-            vec![(HEAD_MS + 20 * STEP_MS, HEAD_MS + 59 * STEP_MS)],
+            vec![(HEAD_MS, HEAD_MS + 19 * STEP_MS)],
             executor.windows(),
-            "the gap and everything past it are one read"
+            "the whole region is one read"
         );
+        assert_eq!(points_in(span(HEAD_MS, 20)), points(&rows));
+        assert_eq!(0, cache.hit_count(), "nothing of it was resident");
         assert_eq!(
-            points_in(span(HEAD_MS, 60)),
-            points(&rows),
-            "the answer holds every point of the request"
-        );
-        assert_eq!(1, cache.hit_count(), "the prefix before the gap was served");
-        assert_eq!(
-            Some(points_in(span(HEAD_MS + 20 * STEP_MS, 40))),
-            stored(&cache, span(HEAD_MS + 20 * STEP_MS, 40)),
-            "the read is published under the span it covered"
-        );
-        assert_eq!(
-            3,
+            1,
             cache.entry_count(),
-            "the two resident spans and the read"
+            "the read prepended to the resident span instead of publishing beside it"
         );
-
-        // The gap is filled now, so the repeat is answered by the resident spans alone.
-        let rows = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
-
-        assert_eq!(points_in(span(HEAD_MS, 60)), points(&rows));
         assert_eq!(
-            3,
-            cache.hit_count(),
-            "the repeat serves the gap without a read"
+            Some(points_in(span(HEAD_MS, 60))),
+            stored(&cache, span(HEAD_MS, 60)),
+            "one entry holds the read and the span it abuts"
         );
+
+        // The wider span answers the request that needed two spans before.
+        let wider = range_stmt("cpu", HEAD_MS, 60, STEP_MS);
+        let rows = merged(
+            run(&ForbiddenExecutor, &cache, &wider, "cpu")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(points_in(span(HEAD_MS, 60)), points(&rows));
+        assert_eq!(2, cache.hit_count(), "both fills of the entry were served");
     }
 
     #[tokio::test]
@@ -1957,7 +1647,11 @@ mod tests {
         );
         assert_eq!(points_in(span(HEAD_MS, 60)), points(&rows));
         assert_eq!(0, cache.hit_count(), "no span of it was served");
-        assert_eq!(2, cache.entry_count(), "the read published the wider span");
+        assert_eq!(
+            1,
+            cache.entry_count(),
+            "the read covers the resident span, so it replaced it"
+        );
         assert_eq!(
             Some(points_in(span(HEAD_MS, 60))),
             stored(&cache, span(HEAD_MS, 60))
@@ -2139,13 +1833,14 @@ mod tests {
             PromqlRollupCacheConfig::new(per_span - 1, Duration::ZERO, Duration::from_secs(3_600))
                 .expect("the test configuration is valid");
         let budgeted = PromqlRollupCache::new(tiny);
-        let key = SpanKey::new(identity("cpu"), span(HEAD_MS, SPAN_STEPS as i64));
-        let rows = rows_in(key.span());
+        let identity = Arc::new(identity("cpu"));
+        let resident = span(HEAD_MS, SPAN_STEPS as i64);
+        let fill = Fill::new(resident, rows_in(resident));
         assert!(
-            !budgeted.payload_fits(&key, &rows, &CachedAnnotations::default()),
+            !budgeted.payload_fits(&identity, &fill),
             "a span charged more than the budget does not fit it"
         );
-        assert!(measured.payload_fits(&key, &rows, &CachedAnnotations::default()));
+        assert!(measured.payload_fits(&identity, &fill));
 
         // The request answers every point anyway, and the read the budget could not hold
         // publishes nothing: the request after it reads the region again instead of being
@@ -2172,33 +1867,6 @@ mod tests {
             "the whole region is read again"
         );
         assert_eq!(0, budgeted.hit_count(), "nothing was served");
-    }
-
-    #[tokio::test]
-    async fn a_span_hit_replays_the_annotations_of_the_read_that_filled_it() {
-        let cache = test_cache();
-        // One read filled forty points and recorded its warning once.
-        let warning = "encountered a mix of float and native histogram samples";
-        fill_with(
-            &cache,
-            span(HEAD_MS, 40),
-            Arc::new(rows_in(span(HEAD_MS, 40))),
-            CachedAnnotations::new(vec![warning.to_string()], vec![]),
-        );
-
-        // A request for the second half alone is served a slice of that span, and with it
-        // the messages of the read that filled it: annotations belong to the read, which
-        // covered points outside the slice.
-        let second = range_stmt("cpu", HEAD_MS + SPAN_MS, SPAN_STEPS as u64, STEP_MS);
-        let warm = run(&ForbiddenExecutor, &cache, &second, "cpu")
-            .await
-            .unwrap();
-        assert_eq!(
-            vec![warning.to_string()],
-            recorded(&warm).warnings(),
-            "the slice replays the read that filled it, not its own attribution"
-        );
-        assert_eq!(1, cache.hit_count());
     }
 
     #[tokio::test]
@@ -2255,9 +1923,9 @@ mod tests {
         );
         assert_eq!(expected, points(&cold));
         assert_eq!(
-            2,
+            1,
             cache.entry_count(),
-            "the span that read no rows for its middle is an entry anyway"
+            "the read that answered no rows for its middle extended the entry anyway"
         );
 
         // The warm request executes nothing at all, the points without rows included.
@@ -2334,7 +2002,7 @@ mod tests {
         // span key needs a minimum width, and the two are contiguous.
         fill(&cache, span(HEAD_MS, SPAN_STEPS as i64));
         fill(&cache, span(HEAD_MS + SPAN_MS, 1));
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count(), "the two fills are one entry");
 
         // The request starts one point into the first span and ends one point past the
         // second: one point is left over, and it is the only read.
@@ -2348,9 +2016,9 @@ mod tests {
             "only the two points both resident spans leave out reach the executor"
         );
         assert_eq!(
-            3,
+            1,
             cache.entry_count(),
-            "the only new span is the read, not the merged answer"
+            "the read joined the entry, and the merged answer is not a fill"
         );
         assert_eq!(
             2,
@@ -2372,7 +2040,7 @@ mod tests {
         // for the whole range is answered by the two of them and reads nothing.
         fill(&cache, span(HEAD_MS, 50));
         fill(&cache, span(HEAD_MS + 40 * STEP_MS, 60));
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
 
         let stmt = range_stmt("cpu", HEAD_MS, 100, STEP_MS);
         let rows = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
@@ -2390,7 +2058,7 @@ mod tests {
             cache.hit_count(),
             "two slices, not three: the overlap is answered once"
         );
-        assert_eq!(2, cache.entry_count());
+        assert_eq!(1, cache.entry_count());
     }
 
     #[tokio::test]
@@ -2425,83 +2093,30 @@ mod tests {
             "a window whose rows leave it bypasses the cache"
         );
         assert_eq!(1, cache.entry_count(), "nothing of it is published");
-        assert_eq!(
-            1,
-            cache.partition_count(),
-            "and no descriptor is left behind"
-        );
     }
 
     #[test]
-    fn a_descriptor_lives_and_dies_with_its_entry() {
-        let cache = test_cache();
-        let span = TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_STEPS as i64 * STEP_MS);
-        let key = SpanKey::new(identity("cpu"), span);
-        let request = TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_STEPS as i64 * STEP_MS);
-        let identity = Arc::new(identity("cpu"));
-
-        assert_eq!(
-            cache.insert(&key, span, payload(), Arc::default()),
-            Insert::Stored
-        );
-        assert_eq!(1, cache.candidates(&identity, request).len());
-        assert_eq!(
-            cache.descriptor_generation(&key),
-            cache.entry_generation(&key)
-        );
-
-        // Replacing the same key keeps exactly one descriptor, and it names the newer entry.
-        assert_eq!(
-            cache.insert(&key, span, payload(), Arc::default()),
-            Insert::Stored
-        );
-        assert_eq!(
-            1,
-            cache.candidates(&identity, request).len(),
-            "a replacement leaves one descriptor"
-        );
-        assert_eq!(
-            cache.descriptor_generation(&key),
-            cache.entry_generation(&key)
-        );
-
-        // Clearing the cache drops every descriptor with its entry.
-        cache.clear();
-        assert_eq!(0, cache.partition_count());
-        assert!(cache.candidates(&identity, request).is_empty());
-    }
-
-    #[test]
-    fn concurrent_inserts_of_one_key_leave_one_descriptor() {
+    fn concurrent_publishes_of_one_span_leave_one_entry() {
         let cache = Arc::new(test_cache());
-        let span = TimeChunk::new(HEAD_MS, HEAD_MS + SPAN_STEPS as i64 * STEP_MS);
-        let key = SpanKey::new(identity("cpu"), span);
+        let span = span(HEAD_MS, SPAN_STEPS as i64);
 
-        // The hook sleeps inside publication, so a writer that reaches the cache while another
-        // one describes it waits for it: the two writes serialize and still have to leave one
-        // entry and the descriptor of that entry.
-        cache.set_describe_hook(Some(Arc::new(|| {
-            std::thread::sleep(Duration::from_millis(50));
-        })));
+        // Two writers of one span reach the cache at the same time. The merge runs under
+        // moka's per-key lock, so the two serialize: the first fills the entry and the second
+        // finds the same span resident and publishes nothing new.
         let mut handles = Vec::new();
         for _ in 0..2 {
             let cache = Arc::clone(&cache);
-            let key = key.clone();
-            handles.push(std::thread::spawn(move || {
-                cache.insert(&key, span, payload(), Arc::default());
-            }));
+            handles.push(std::thread::spawn(move || fill(&cache, span)));
         }
         for handle in handles {
             handle.join().expect("the writer thread finished");
         }
 
-        // Whatever order the two writes reach moka in, the index describes exactly the entry
-        // that is resident, at the generation that entry was written with.
         assert_eq!(1, cache.entry_count(), "the two writes are one entry");
         assert_eq!(
-            cache.descriptor_generation(&key),
-            cache.entry_generation(&key),
-            "the descriptor names the entry that is resident"
+            Some(points_in(span)),
+            stored(&cache, span),
+            "and the entry holds the span both of them published"
         );
     }
 }
