@@ -283,7 +283,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit (a
   handover's edit through `commit_catchup_locked`) as a Follower; fire its hook only after
   every manifest guard is dropped, including the old instance's read guard held by
-  `handle_caught_up_again`. No flush or compaction trigger starts work for a
+  `handle_caught_up_again`. Both observe the catchup's reply receiver once, under the manifest
+  write lock (`commit_catchup` also without conditional publication), and fail if it is already
+  closed; a receiver dropped after that observation does not stop the commit or the promotion.
+  A path that makes a region writable after a catchup calls one of them first. No flush or compaction trigger starts work for a
   waiting region except a downgrade's flush. The lease that ends the wait wakes the worker
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
   region is then a writable leader, start a compaction. The missing indexes, the refused index

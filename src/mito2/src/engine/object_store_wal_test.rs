@@ -1381,7 +1381,12 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     publish_delta(&store, &region_dir, version, encode_delta(other).await).await;
 
-    let error = region.manifest_ctx.commit_catchup().await.err().unwrap();
+    let error = region
+        .manifest_ctx
+        .commit_catchup(|| false)
+        .await
+        .err()
+        .unwrap();
     assert!(error.retry_hint().is_retryable(), "{error:?}");
     assert!(region.is_follower());
     assert!(!region.manifest_ctx.is_reload_pending());
@@ -1427,7 +1432,12 @@ async fn test_catchup_commit_covered_by_a_checkpoint_conflicts() {
     );
     store.write(&checkpoint, Vec::<u8>::new()).await.unwrap();
 
-    let error = region.manifest_ctx.commit_catchup().await.err().unwrap();
+    let error = region
+        .manifest_ctx
+        .commit_catchup(|| false)
+        .await
+        .err()
+        .unwrap();
     assert!(
         matches!(error, Error::ManifestVersionConflict { .. }),
         "{error:?}"
@@ -1450,7 +1460,12 @@ async fn test_catchup_commit_of_a_stopping_region_commits_nothing() {
     let version = next_manifest_version(&region).await;
     region.manifest_ctx.mark_stopped_for_test();
 
-    let error = region.manifest_ctx.commit_catchup().await.err().unwrap();
+    let error = region
+        .manifest_ctx
+        .commit_catchup(|| false)
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(error, Error::RegionStopped { .. }), "{error:?}");
     assert_eq!(version, next_manifest_version(&region).await);
 }
