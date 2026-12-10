@@ -1770,8 +1770,11 @@ mod remote_units {
         }
     }
 
+    #[rstest::rstest]
+    #[case::refill_before_last_release(true)]
+    #[case::last_release_before_refill(false)]
     #[tokio::test]
-    async fn test_automatic_remote_pick_submits_each_independent_group() {
+    async fn test_automatic_remote_pick_submits_each_independent_group(#[case] refill_first: bool) {
         let env = SchedulerEnv::new().await;
         let (tx, mut worker) = mpsc::channel(8);
         let config = MitoConfig {
@@ -1861,11 +1864,35 @@ mod remote_units {
                 .unwrap()
         );
 
-        second.finish(Ok(RegionEdit::default())).await;
+        // Publish the successful unit's edit before releasing its inputs to the picker.
+        let completed = &second.picker.outputs[0].inputs;
+        let removed = completed
+            .iter()
+            .map(|file| file.meta_ref().clone())
+            .collect::<Vec<_>>();
+        apply_edit(&version, &[], &removed, completed[0].file_purger());
+        second
+            .finish(Ok(RegionEdit {
+                files_to_remove: removed,
+                ..Default::default()
+            }))
+            .await;
         let (_, result, next) =
             acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas.clone()).await;
         assert!(result.is_ok());
         assert_matches!(next, CompactionTransition::NoAction);
+
+        let refill = recv_compaction_pick_finished(&mut worker).await;
+        assert_matches!(&refill.result, CompactionPlanningResult::NoPlan(_));
+        let deferred_refill = if refill_first {
+            let next = scheduler
+                .handle_compaction_pick_finished(refill, &manifest, schemas.clone())
+                .await;
+            assert_matches!(next, CompactionTransition::NoAction);
+            None
+        } else {
+            Some(refill)
+        };
 
         let first_id = first.id;
         first
@@ -1877,8 +1904,16 @@ mod remote_units {
             .build()))
             .await;
         let (_, result, next) =
-            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas.clone()).await;
         assert!(result.is_err());
+        let next = if let Some(refill) = deferred_refill {
+            assert_matches!(next, CompactionTransition::NoAction);
+            scheduler
+                .handle_compaction_pick_finished(refill, &manifest, schemas)
+                .await
+        } else {
+            next
+        };
         assert_matches!(next, CompactionTransition::AutomaticFollowupScheduled);
     }
 }
