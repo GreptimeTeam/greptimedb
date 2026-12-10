@@ -15,6 +15,7 @@
 //! Scans a region according to the scan request.
 
 mod aggr;
+pub(crate) mod bounds;
 pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
