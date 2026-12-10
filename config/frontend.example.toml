@@ -104,8 +104,6 @@ cert_path = ""
 ## Private key file path.
 ## @toml2docs:none-default
 key_path = ""
-## Certificate watching is not supported for HTTP, as with gRPC.
-watch = false
 
 ## The gRPC server options.
 [grpc]
@@ -410,8 +408,6 @@ metadata_cache_tti = "5m"
 ## query.experimental_native_promql option overrides it, in that order.
 ## Default: false
 #+ experimental_native_promql = false
-## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
-experimental_enable_factorized_join_agg = false
 
 ## Parallelism of the query engine.
 ## Default to 0, which means the number of CPU cores.
