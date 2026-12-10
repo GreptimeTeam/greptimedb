@@ -514,21 +514,22 @@ async fn test_bulk_progress_survives_route_refresh() {
             .find_table_partition_rule(&table_info)
             .await
             .unwrap();
-        let invalidator = Arc::new(RecordingCacheInvalidator {
-            inner: Some(registry),
-            ..Default::default()
-        });
         let clients = Arc::new(NodeClients::new(ChannelConfig::default()));
         let dispatcher = WriteDispatcher::new(clients, partition_manager).with_retry(
             build_retry_options(1),
             catalog_manager,
-            invalidator,
+            registry,
         );
-        let version = if stale { Some(0) } else { versions[&2] };
+        // The stale payload splits across regions 3 and 2 when rebuilt.
+        let (version, values): (_, &[i32]) = if stale {
+            (Some(0), &[5, 11, 12])
+        } else {
+            (versions[&2], &[11, 12, 13])
+        };
         let writes = dispatcher
             .prepare(vec![
                 build_partitioned_request(WriteKind::BulkInsert, 1, versions[&1], &[101, 102]),
-                build_partitioned_request(WriteKind::BulkInsert, 2, version, &[11, 12, 13]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, version, values),
             ])
             .await
             .unwrap();
@@ -540,6 +541,13 @@ async fn test_bulk_progress_survives_route_refresh() {
                 .is_err()
         );
         assert_eq!(progress.written(), 3, "stale={stale}");
+        assert_eq!(
+            server
+                .attempt_counts()
+                .get(&RegionId::new(1, 3).as_u64())
+                .copied(),
+            stale.then_some(1),
+        );
     }
 }
 
