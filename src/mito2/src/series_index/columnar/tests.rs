@@ -937,7 +937,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .collect();
     for drop_writer in [false, true] {
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let mut writer = format
             .writer(meta.clone(), store.clone(), &entry)
             .await
@@ -973,7 +973,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .unwrap();
     }
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
     writer.write(&batch(&keys, false, 0)).await.unwrap();
     assert!(writer.write(&batch(&keys, false, 0)).await.is_err());
@@ -1166,7 +1166,7 @@ async fn opendal_write_and_close_failures() {
             .build()
             .unwrap();
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let format = ColumnarSeriesFormat {
             block_rows: 1,
             part_bytes: 1,
@@ -1385,7 +1385,7 @@ async fn cancelled_finish_aborts_live_writer() {
     let store = store();
     let meta = metadata();
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let closing = Arc::new(tokio::sync::Notify::new());
     let observed = closing.clone();
     let layer = MockLayerBuilder::default()

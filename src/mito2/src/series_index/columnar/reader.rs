@@ -87,7 +87,7 @@ impl ColumnarReader {
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
-        let prefix = location::narthex_file_dir(region_dir, handle.meta_ref().file_id);
+        let prefix = location::narthex_series_index_dir(region_dir, handle.meta_ref().file_id);
         let loader_store = store.clone();
         let loader_handle = handle.clone();
         let loader_cache = cache.clone();
@@ -175,7 +175,7 @@ impl ColumnarReader {
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
             return Err(invalid("expected Narthex series file"));
         };
-        let prefix = location::narthex_file_dir(region_dir, file.file_id);
+        let prefix = location::narthex_series_index_dir(region_dir, file.file_id);
         let (ordinal, part) = index
             .parts
             .iter()
