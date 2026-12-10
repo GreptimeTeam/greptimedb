@@ -1727,6 +1727,16 @@ pub fn sparse_metric_put(key: Vec<u8>, ts: i64, value: Option<f64>) -> RegionReq
     })
 }
 
+/// Returns the partition expression version a frontend sends for a region it routes to.
+pub(crate) fn routed_partition_expr_version(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) -> Option<u64> {
+    engine
+        .find_region(region_id)
+        .map(|region| region.expected_partition_expr_version())
+}
+
 /// Put rows into the engine.
 pub async fn put_rows(engine: &MitoEngine, region_id: RegionId, rows: Rows) {
     let num_rows = rows.rows.len();
@@ -1737,7 +1747,7 @@ pub async fn put_rows(engine: &MitoEngine, region_id: RegionId, rows: Rows) {
                 skip_wal: false,
                 rows,
                 hint: None,
-                partition_expr_version: None,
+                partition_expr_version: routed_partition_expr_version(engine, region_id),
             }),
         )
         .await
@@ -1780,7 +1790,7 @@ pub async fn delete_rows(engine: &MitoEngine, region_id: RegionId, rows: Rows) {
             RegionRequest::Delete(RegionDeleteRequest {
                 rows,
                 hint: None,
-                partition_expr_version: None,
+                partition_expr_version: routed_partition_expr_version(engine, region_id),
             }),
         )
         .await

@@ -68,7 +68,7 @@ use crate::sst::file::FileMeta;
 use crate::test_util::{
     CheckpointTaskBlocker, CreateRequestBuilder, MockWriteBufferManager, TestEnv,
     build_delete_rows, build_rows, delete_rows, delete_rows_schema, flush_region, put_rows,
-    reopen_region, rows_schema,
+    reopen_region, routed_partition_expr_version, rows_schema,
 };
 use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::DROPPING_MARKER_FILE;
@@ -409,23 +409,29 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         Error::PartitionExprVersionMismatch { .. }
     );
 
-    let compat_rows = Rows {
+    // A staging region carries the expression of its directive, so a write that omits the
+    // version cannot be checked against it and is rejected like a stale version.
+    let absent_version_rows = Rows {
         schema: column_schemas.clone(),
         rows: build_rows(3, 6),
     };
-    let result = engine
+    let err = engine
         .handle_request(
             region_id,
             RegionRequest::Put(RegionPutRequest {
                 skip_wal: false,
-                rows: compat_rows,
+                rows: absent_version_rows,
                 hint: None,
                 partition_expr_version: None,
             }),
         )
         .await
-        .unwrap();
-    assert_eq!(result.affected_rows, 3);
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::PartitionExprVersionMismatch { .. }
+    );
 
     let ok_rows = Rows {
         schema: column_schemas.clone(),
@@ -487,23 +493,27 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         .unwrap_err();
     assert_eq!(err.status_code(), StatusCode::InvalidArguments);
 
-    let compat_rows = Rows {
+    let absent_version_rows = Rows {
         schema: column_schemas.clone(),
         rows: build_rows(12, 15),
     };
-    let result = engine
+    let err = engine
         .handle_request(
             region_id,
             RegionRequest::Put(RegionPutRequest {
                 skip_wal: false,
-                rows: compat_rows,
+                rows: absent_version_rows,
                 hint: None,
                 partition_expr_version: None,
             }),
         )
         .await
-        .unwrap();
-    assert_eq!(result.affected_rows, 3);
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::PartitionExprVersionMismatch { .. }
+    );
 
     let committed_version = engine
         .get_region(region_id)
@@ -1136,6 +1146,7 @@ async fn test_write_stall_on_enter_staging() {
 async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
     let mut env = TestEnv::new().await;
     let partition_expr = default_partition_expr();
+    let staged_version = partition_expr_version(Some(partition_expr.as_str()));
     let listener = Arc::new(NotifyEnterStagingResultListener::default());
     let engine = env
         .create_engine_with(
@@ -1193,7 +1204,19 @@ async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
             schema: column_schemas_cloned,
             rows: build_rows(0, 3),
         };
-        put_rows(&engine_cloned, region_id, rows).await;
+        let response = engine_cloned
+            .handle_request(
+                region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows,
+                    hint: None,
+                    partition_expr_version: Some(staged_version),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(3, response.affected_rows);
     });
     // Make sure the loop is handling the put request.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1583,7 +1606,7 @@ async fn assert_put_rejected(engine: &MitoEngine, region_id: RegionId, schema: &
                     rows: build_rows(50, 51),
                 },
                 hint: None,
-                partition_expr_version: None,
+                partition_expr_version: routed_partition_expr_version(engine, region_id),
                 skip_wal: false,
             }),
         )
@@ -1607,7 +1630,7 @@ async fn put_range_skip_wal(
                     rows: build_rows(range.0, range.1),
                 },
                 hint: None,
-                partition_expr_version: None,
+                partition_expr_version: routed_partition_expr_version(engine, region_id),
                 skip_wal: true,
             }),
         )

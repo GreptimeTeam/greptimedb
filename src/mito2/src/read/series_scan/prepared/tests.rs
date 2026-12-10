@@ -171,7 +171,7 @@ async fn write_primary_key(
     timestamp: i64,
     value: Option<f64>,
 ) {
-    let request = if let Some(value) = value {
+    let mut request = if let Some(value) = value {
         crate::test_util::sparse_metric_put(primary_key, timestamp, Some(value))
     } else {
         let schema = vec![
@@ -203,6 +203,12 @@ async fn write_primary_key(
             partition_expr_version: None,
         })
     };
+    let partition_expr_version = Some(region.expected_partition_expr_version());
+    match &mut request {
+        RegionRequest::Put(request) => request.partition_expr_version = partition_expr_version,
+        RegionRequest::Delete(request) => request.partition_expr_version = partition_expr_version,
+        _ => {}
+    }
     engine
         .handle_request(region.region_id, request)
         .await
