@@ -67,6 +67,7 @@ pub enum MetadataObject<'a> {
 #[derive(Clone, Copy)]
 pub enum MetadataResource {
     Dashboard,
+    Pipeline,
     Flow,
     Trigger,
 }
@@ -74,7 +75,7 @@ pub enum MetadataResource {
 impl MetadataResource {
     fn name_column(self) -> &'static str {
         match self {
-            Self::Dashboard => DASHBOARD_NAME_COLUMN,
+            Self::Dashboard | Self::Pipeline => DASHBOARD_NAME_COLUMN,
             Self::Flow => "flow_name",
             Self::Trigger => "trigger_name",
         }

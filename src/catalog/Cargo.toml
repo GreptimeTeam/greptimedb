@@ -63,4 +63,5 @@ cache.workspace = true
 chrono.workspace = true
 common-meta = { workspace = true, features = ["testing"] }
 common-query = { workspace = true, features = ["testing"] }
+table = { workspace = true, features = ["testing"] }
 tokio.workspace = true

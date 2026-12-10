@@ -23,6 +23,7 @@ pub const DEFAULT_SCHEMA_NAME: &str = "public";
 pub const DEFAULT_PRIVATE_SCHEMA_NAME: &str = concatcp!(DEFAULT_CATALOG_NAME, "_private");
 pub const DASHBOARD_TABLE_NAME: &str = "dashboard";
 pub const DASHBOARD_NAME_COLUMN: &str = "name";
+pub const PIPELINE_TABLE_NAME: &str = "pipelines";
 
 /// Reserves [0,MIN_USER_FLOW_ID) for internal usage.
 /// User defined table id starts from this value.

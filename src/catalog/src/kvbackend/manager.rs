@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use async_stream::try_stream;
 use common_catalog::consts::{
     DASHBOARD_TABLE_NAME, DEFAULT_CATALOG_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, DEFAULT_SCHEMA_NAME,
-    INFORMATION_SCHEMA_NAME, PG_CATALOG_NAME,
+    INFORMATION_SCHEMA_NAME, PG_CATALOG_NAME, PIPELINE_TABLE_NAME,
 };
 use common_error::ext::BoxedError;
 use common_meta::cache::{
@@ -60,10 +60,11 @@ use crate::information_schema::{
 use crate::kvbackend::TableCacheRef;
 use crate::process_manager::ProcessManagerRef;
 use crate::system_schema::SystemSchemaProvider;
-use crate::system_schema::dashboard::{DashboardStorageReader, restrict_dashboard_table};
 use crate::system_schema::numbers_table_provider::NumbersTableProvider;
 use crate::system_schema::pg_catalog::PGCatalogProvider;
 use crate::system_schema::semantic_graph::{EntityGraphProviderRef, SemanticGraphTableProvider};
+use crate::system_schema::stored_table::{StoredTableReader, restrict_stored_table};
+use crate::system_schema::visibility::MetadataResource;
 use crate::system_schema::visibility::MetadataVisibilityProviderRef;
 
 /// Access all existing catalog, schema and tables.
@@ -85,7 +86,7 @@ pub struct KvBackendCatalogManager {
     /// may read. Injected by the frontend once the permission checker exists;
     /// `None` keeps the unfiltered enumeration (OSS default checker).
     pub(super) metadata_visibility_provider: Arc<OnceLock<MetadataVisibilityProviderRef>>,
-    pub(super) dashboard_storage_reader: Arc<OnceLock<Arc<dyn DashboardStorageReader>>>,
+    pub(super) stored_table_reader: Arc<OnceLock<Arc<dyn StoredTableReader>>>,
     /// Manages partition rules.
     pub(super) partition_manager: PartitionRuleManagerRef,
     /// Manages table metadata.
@@ -162,8 +163,8 @@ impl KvBackendCatalogManager {
         let _ = self.metadata_visibility_provider.set(provider);
     }
 
-    pub fn set_dashboard_storage_reader(&self, reader: Arc<dyn DashboardStorageReader>) {
-        let _ = self.dashboard_storage_reader.set(reader);
+    pub fn set_stored_table_reader(&self, reader: Arc<dyn StoredTableReader>) {
+        let _ = self.stored_table_reader.set(reader);
     }
 
     /// The management delete path already authorized the dashboard by name and needs
@@ -188,19 +189,23 @@ impl KvBackendCatalogManager {
             .context(GetTableCacheSnafu)
     }
 
+    /// A physical table under `greptime_private` that stores catalog-scoped
+    /// resources is narrowed to the rows the caller may read, keyed by the
+    /// resource name in each row.
     fn apply_row_visibility(&self, table: TableRef) -> TableRef {
         let info = table.table_info();
-        if info.schema_name == DEFAULT_PRIVATE_SCHEMA_NAME
-            && info.name == DASHBOARD_TABLE_NAME
-            && let Some(policy) = self.metadata_visibility_provider()
-        {
-            return restrict_dashboard_table(
-                table,
-                policy,
-                self.dashboard_storage_reader.get().cloned(),
-            );
+        if info.schema_name != DEFAULT_PRIVATE_SCHEMA_NAME {
+            return table;
         }
-        table
+        let kind = match info.name.as_str() {
+            DASHBOARD_TABLE_NAME => MetadataResource::Dashboard,
+            PIPELINE_TABLE_NAME => MetadataResource::Pipeline,
+            _ => return table,
+        };
+        let Some(policy) = self.metadata_visibility_provider() else {
+            return table;
+        };
+        restrict_stored_table(table, kind, policy, self.stored_table_reader.get().cloned())
     }
 
     pub fn partition_manager(&self) -> PartitionRuleManagerRef {

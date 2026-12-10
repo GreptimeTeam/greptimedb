@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use auth::{DASHBOARD_QUERY, PermissionCheckerRef, PermissionReq, PermissionResp};
+use auth::{DASHBOARD_QUERY, PIPELINE_QUERY, PermissionCheckerRef, PermissionReq, PermissionResp};
 use catalog::system_schema::visibility::{
     MetadataObject, MetadataResource, MetadataVisibilityProvider,
 };
@@ -51,6 +51,11 @@ impl MetadataVisibilityProvider for PermissionBasedVisibility {
                 MetadataResource::Dashboard => PermissionReq::Dashboard {
                     catalog,
                     action: DASHBOARD_QUERY,
+                    name: Some(name),
+                },
+                MetadataResource::Pipeline => PermissionReq::Pipeline {
+                    catalog,
+                    action: PIPELINE_QUERY,
                     name: Some(name),
                 },
                 MetadataResource::Flow => PermissionReq::FlowRead { catalog, name },

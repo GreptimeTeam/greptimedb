@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod dashboard;
 pub mod information_schema;
 mod memory_table;
 pub mod numbers_table_provider;
 pub mod pg_catalog;
 pub mod predicate;
 pub mod semantic_graph;
+pub mod stored_table;
 mod utils;
 pub mod visibility;
 

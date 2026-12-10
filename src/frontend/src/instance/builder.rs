@@ -64,7 +64,7 @@ use crate::error::{
 use crate::events::EventHandlerImpl;
 use crate::frontend::FrontendOptions;
 use crate::instance::Instance;
-use crate::instance::dashboard::DashboardStorageReaderImpl;
+use crate::instance::dashboard::StoredTableReaderImpl;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
 use crate::instance::metadata_visibility::PermissionBasedVisibility;
 use crate::instance::otlp::TraceAuxCache;
@@ -372,7 +372,7 @@ impl FrontendBuilder {
             kv_catalog.set_entity_graph_provider(provider);
 
             if let Some(checker) = plugins.get::<PermissionCheckerRef>() {
-                kv_catalog.set_dashboard_storage_reader(Arc::new(DashboardStorageReaderImpl(
+                kv_catalog.set_stored_table_reader(Arc::new(StoredTableReaderImpl(
                     Arc::downgrade(&query_engine),
                 )));
                 kv_catalog

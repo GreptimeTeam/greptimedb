@@ -103,7 +103,7 @@ impl KvBackendCatalogManagerBuilder {
             information_extension,
             entity_graph_provider: Arc::new(std::sync::OnceLock::new()),
             metadata_visibility_provider: Arc::new(std::sync::OnceLock::new()),
-            dashboard_storage_reader: Arc::new(std::sync::OnceLock::new()),
+            stored_table_reader: Arc::new(std::sync::OnceLock::new()),
             partition_manager: Arc::new(PartitionRuleManager::new(
                 backend.clone(),
                 cache_registry

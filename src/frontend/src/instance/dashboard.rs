@@ -23,7 +23,7 @@ use api::v1::{
 use async_trait::async_trait;
 use auth::{DASHBOARD_DELETE, DASHBOARD_QUERY, DASHBOARD_SAVE, PermissionReq};
 use catalog::kvbackend::KvBackendCatalogManager;
-use catalog::system_schema::dashboard::DashboardStorageReader;
+use catalog::system_schema::stored_table::StoredTableReader;
 use common_catalog::consts::{
     DASHBOARD_NAME_COLUMN, DASHBOARD_TABLE_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, default_engine,
 };
@@ -59,10 +59,10 @@ use crate::instance::Instance;
 const DASHBOARD_TABLE_DEFINITION_COLUMN_NAME: &str = "definition";
 const DASHBOARD_TABLE_CREATED_AT_COLUMN_NAME: &str = "created_at";
 
-pub(crate) struct DashboardStorageReaderImpl(pub(crate) Weak<dyn QueryEngine>);
+pub(crate) struct StoredTableReaderImpl(pub(crate) Weak<dyn QueryEngine>);
 
 #[async_trait]
-impl DashboardStorageReader for DashboardStorageReaderImpl {
+impl StoredTableReader for StoredTableReaderImpl {
     async fn read_storage(
         &self,
         storage: TableRef,
