@@ -59,6 +59,7 @@ use promql_parser::parser::{
 use query::parser::{
     DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
 };
+use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -82,6 +83,7 @@ use crate::error::{
 };
 use crate::http::authorize::select_database;
 use crate::http::header::collect_plan_metrics;
+use crate::http::prom_store::experimental_narthex_enabled;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
@@ -434,6 +436,7 @@ pub struct InstantQuery {
     time: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
+    experimental_narthex: Option<String>,
 }
 
 /// Helper macro which try to evaluate the expression and return its results.
@@ -492,6 +495,12 @@ pub async fn instant_query(
         lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
         alias: None,
     };
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -582,6 +591,14 @@ pub async fn instant_query(
     }
 }
 
+/// Routes the query through native PromQL, the engine that reads Narthex
+/// storage, when the request sets `experimental_narthex`.
+fn request_native_promql(query_ctx: &mut QueryContext, experimental_narthex: Option<String>) {
+    if experimental_narthex_enabled(experimental_narthex.as_deref()) {
+        query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true");
+    }
+}
+
 /// Executes a single instant query and returns response
 async fn do_instant_query(
     handler: &PrometheusHandlerRef,
@@ -606,6 +623,7 @@ pub struct RangeQuery {
     timeout: Option<String>,
     db: Option<String>,
     nocache: Option<String>,
+    experimental_narthex: Option<String>,
 }
 
 #[axum_macros::debug_handler]
@@ -637,6 +655,12 @@ pub async fn range_query(
     {
         query_ctx.set_extension(PROMQL_ROLLUP_CACHE_NOCACHE, "true");
     }
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(

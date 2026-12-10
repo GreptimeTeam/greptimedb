@@ -31,6 +31,7 @@ use common_memory_manager::OnExhaustedPolicy;
 use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_telemetry::tracing;
 use mime_guess::mime;
+use operator::insert::EXPERIMENTAL_NARTHEX_KEY;
 use pipeline::util::to_pipeline_version;
 use pipeline::{ContextReq, PipelineDefinition};
 use prometheus::HistogramTimer;
@@ -96,6 +97,14 @@ pub struct RemoteWriteQuery {
     pub physical_table: Option<String>,
     /// For VictoriaMetrics modified remote write protocol
     pub get_vm_proto_version: Option<String>,
+    /// Writes to Narthex storage. Auto-created physical tables use Narthex, and
+    /// rows that would land in an existing non-Narthex table are rejected.
+    pub experimental_narthex: Option<String>,
+}
+
+/// Parses the `experimental_narthex` URL parameter of the Prometheus endpoints.
+pub(crate) fn experimental_narthex_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 impl Default for RemoteWriteQuery {
@@ -104,6 +113,7 @@ impl Default for RemoteWriteQuery {
             db: Some(DEFAULT_SCHEMA_NAME.to_string()),
             physical_table: Some(GREPTIME_PHYSICAL_TABLE.to_string()),
             get_vm_proto_version: None,
+            experimental_narthex: None,
         }
     }
 }
@@ -122,6 +132,15 @@ pub async fn remote_write(
     content_encoding: TypedHeader<headers::ContentEncoding>,
     body: Bytes,
 ) -> Result<axum::response::Response> {
+    // Without the metric engine, rows go to ordinary tables in the default format.
+    if experimental_narthex_enabled(params.experimental_narthex.as_deref())
+        && !state.prom_store_with_metric_engine
+    {
+        return error::InvalidParameterSnafu {
+            reason: "experimental_narthex requires prom_store.with_metric_engine",
+        }
+        .fail();
+    }
     let is_zstd = content_encoding.contains(VM_ENCODING);
     // Read after Bytes has collected every frame, including chunked-body reservations.
     let body_reserved_bytes = extensions
@@ -612,6 +631,9 @@ fn prepare_remote_write_context(
         params.physical_table.as_deref(),
         remote_write_version,
     );
+    if experimental_narthex_enabled(params.experimental_narthex.as_deref()) {
+        query_ctx.set_extension(EXPERIMENTAL_NARTHEX_KEY, "true");
+    }
     let timer = crate::metrics::METRIC_HTTP_PROM_STORE_WRITE_ELAPSED
         .with_label_values(&[db.as_str(), remote_write_version])
         .start_timer();
