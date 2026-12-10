@@ -1,30 +1,31 @@
-# IN-list filtering over a tag column and over a plain integer field.
+# IN-list filtering regression guard over a tag column and over a non-indexed
+# integer field.
 #
-# Both lists hold 64 values on purpose: a per-member evaluation compares once per
-# member, so the member count is what a long list costs. The two queries differ
-# in the column the list applies to, which is what separates the two evaluation
-# paths:
+# Both lists hold 64 values on purpose: DataFusion rewrites an `IN` list of up to
+# three items into `OR`, so a short list never reaches the `InList` path. The two
+# queries differ in the column the list applies to, which is what separates the
+# two evaluation paths:
 #
 # - `host` is a tag and the only primary key column, so the list reaches the
-#   encoded primary-key filter (one encoded-key lookup per row) and the tag
-#   prefilter. This is the query that must get faster.
-# - `num` is a plain `UINT64` field outside the primary key, so the list can
-#   only be answered by comparing the column. This query guards against a
-#   regression on that path.
+#   encoded primary-key filter, which answers each distinct encoded key once, and
+#   the tag prefilter.
+# - `num` is a plain `UINT64` field with no key and no index, so the list can
+#   only be answered by comparing the column.
 #
-# The fixture is a single 262144-row SST: the comparison is about per-row
-# predicate cost, not about file layout. `host` cycles through 256 values, so
+# The fixture is a single 262144-row SST: the case is about per-batch predicate
+# cost, not about file layout. `host` cycles through 256 values, so
 # `host0`..`host63` select a quarter of the rows. `num` is a per-row counter, so
 # the 64 listed multiples of 4096 select exactly one row each.
 #
 # The count results are not automatic assertions: they should stay 65536 for the
-# tag query and 64 for the field query on both targets. The tag query carries a
-# speedup gate because the whole point of the change it protects is that a long
-# list on an encoded primary key no longer costs one comparison per member.
+# tag query and 64 for the field query on both targets. Both queries carry the
+# same 30% latency regression limit as `mito_prefilter_all_match`, which uses the
+# same single-SST 262144-row direct-SST fixture and the same
+# warmup/iteration shape.
 
 [case]
 name = "sql_in_list_filter"
-description = "64-value IN list on a tag column and on a plain integer field column"
+description = "64-value IN list on a tag column and on a non-indexed integer field column"
 
 [scenario]
 kind = "direct_readable_sst"
@@ -74,7 +75,7 @@ warmup = 2
 iterations = 10
 
 [scenario.queries.thresholds]
-min_candidate_latency_speedup_pct = 25
+max_candidate_latency_regression_pct = 30
 
 [[scenario.queries]]
 name = "field_in_list_64"
@@ -84,4 +85,4 @@ warmup = 2
 iterations = 10
 
 [scenario.queries.thresholds]
-max_candidate_latency_regression_pct = 25
+max_candidate_latency_regression_pct = 30

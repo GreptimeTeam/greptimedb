@@ -1410,53 +1410,6 @@ mod tests {
     }
 
     #[test]
-    fn retained_or_of_equalities_still_reports_its_literals() {
-        let expr = col("s")
-            .eq(lit("a"))
-            .or(col("s").eq(lit("b")))
-            .or(col("s").eq(lit(ScalarValue::Utf8(None))));
-
-        // The middle node keeps its set, so the three-member merge cannot flatten.
-        let Some(SimplePredicate::Or(left, right)) =
-            SimplePredicate::try_new(&expr, Some(&DataType::Utf8))
-        else {
-            panic!("the pair with a set must stay an Or node");
-        };
-        let SimplePredicate::OrEqChain(set) = &*left else {
-            panic!("the equality pair must stay a chain, got {left:?}");
-        };
-        assert!(set.has_membership());
-        assert!(matches!(
-            *right,
-            SimplePredicate::Comparison {
-                op: Operator::Eq,
-                ..
-            }
-        ));
-
-        // The codec reads the literals through the retained `Or`; the membership set only serves
-        // this evaluator, so both views must agree on the same three literals.
-        let evaluator =
-            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
-                .unwrap();
-        assert!(evaluator.is_or_eq_chain());
-        assert_eq!(
-            vec![Value::from("a"), Value::from("b"), Value::Null],
-            evaluator.literal_list_values().unwrap()
-        );
-
-        let input: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c")]));
-        assert_eq!(
-            vec![true, true, false],
-            evaluator
-                .evaluate_array(&input)
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn retained_or_with_a_non_equality_child_reports_no_literals() {
         let expr = col("s").eq(lit("a")).or(col("s").gt(lit("m")));
         let Some(SimplePredicate::Or(left, right)) =

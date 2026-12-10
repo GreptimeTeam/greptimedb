@@ -85,7 +85,6 @@ impl SimplePredicate {
                 if converted.is_empty() {
                     return Some(Self::Constant(Some(false)));
                 }
-                // The converted literals are rebuilt into a chain, which builds their set here.
                 Some(Self::OrEqChain(EqChain::new(converted)))
             }
             Self::Comparison { literal, op, .. } => {
