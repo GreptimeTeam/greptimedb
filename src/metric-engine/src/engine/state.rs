@@ -187,16 +187,13 @@ impl MetricEngineState {
     ) {
         let physical_region_id = to_data_region_id(physical_region_id);
         let state = self.physical_regions.get_mut(&physical_region_id).unwrap();
+        let previous_len = self.logical_regions.len();
         for logical_region_id in logical_region_ids {
             state.logical_regions.insert(logical_region_id);
-            if self
-                .logical_regions
-                .insert(logical_region_id, physical_region_id)
-                .is_none()
-            {
-                LOGICAL_REGION_COUNT.inc();
-            }
+            self.logical_regions
+                .insert(logical_region_id, physical_region_id);
         }
+        LOGICAL_REGION_COUNT.add((self.logical_regions.len() - previous_len) as i64);
     }
 
     pub fn invalid_logical_regions_cache(
@@ -205,28 +202,6 @@ impl MetricEngineState {
     ) {
         for logical_region_id in logical_region_ids {
             self.logical_columns.remove(&logical_region_id);
-        }
-    }
-
-    /// # Panic
-    /// if the physical region does not exist
-    pub fn add_logical_region(
-        &mut self,
-        physical_region_id: RegionId,
-        logical_region_id: RegionId,
-    ) {
-        let physical_region_id = to_data_region_id(physical_region_id);
-        self.physical_regions
-            .get_mut(&physical_region_id)
-            .unwrap()
-            .logical_regions
-            .insert(logical_region_id);
-        if self
-            .logical_regions
-            .insert(logical_region_id, physical_region_id)
-            .is_none()
-        {
-            LOGICAL_REGION_COUNT.inc();
         }
     }
 
@@ -285,12 +260,12 @@ impl MetricEngineState {
             })?
             .logical_regions;
 
+        let previous_len = self.logical_regions.len();
         for logical_region in logical_regions {
-            if self.logical_regions.remove(logical_region).is_some() {
-                LOGICAL_REGION_COUNT.dec();
-            }
+            self.logical_regions.remove(logical_region);
             self.logical_columns.remove(logical_region);
         }
+        LOGICAL_REGION_COUNT.sub((previous_len - self.logical_regions.len()) as i64);
         self.physical_regions.remove(&physical_region_id);
         PHYSICAL_REGION_COUNT.dec();
         Ok(())

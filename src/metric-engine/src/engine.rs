@@ -1448,19 +1448,7 @@ mod test {
         env.init_metric_region().await;
         let engine = env.metric();
         let physical_region_id = env.default_physical_region_id();
-        let open = || {
-            RegionRequest::Open(RegionOpenRequest {
-                engine: METRIC_ENGINE_NAME.to_string(),
-                table_dir: TestEnv::default_table_dir(),
-                path_type: PathType::Bare,
-                options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-                    .into_iter()
-                    .collect(),
-                skip_wal_replay: false,
-                checkpoint: None,
-                requirements: Default::default(),
-            })
-        };
+        let open = || RegionRequest::Open(open_default_physical_region_request());
         let close = || RegionRequest::Close(RegionCloseRequest::default());
         // Fills the metadata cache, which outlives the close.
         engine
@@ -1884,16 +1872,22 @@ mod test {
         }
     }
 
-    // The region count gauges are process-global. Nextest runs each test in its own process, so
-    // no other test moves them while these tests run.
+    /// Returns the physical and logical region counts.
+    ///
+    /// The gauges are process-global. Nextest runs each test in its own process, so no other test
+    /// moves them while a test runs.
+    fn region_counts() -> (i64, i64) {
+        (PHYSICAL_REGION_COUNT.get(), LOGICAL_REGION_COUNT.get())
+    }
+
     #[tokio::test]
     async fn test_region_count_gauges_after_batch_open_and_drop() {
         let env = TestEnv::new().await;
         let engine = env.metric();
         let physical_region_id = env.default_physical_region_id();
-        let physical_base = PHYSICAL_REGION_COUNT.get();
-        let logical_base = LOGICAL_REGION_COUNT.get();
+        let (physical, logical) = region_counts();
         env.init_metric_region().await;
+        assert_eq!(region_counts(), (physical + 1, logical + 1));
         engine
             .handle_request(
                 physical_region_id,
@@ -1901,6 +1895,7 @@ mod test {
             )
             .await
             .unwrap();
+        assert_eq!(region_counts(), (physical, logical));
 
         // Opening an opened region again must not count it twice.
         for _ in 0..2 {
@@ -1914,9 +1909,8 @@ mod test {
             for (_, response) in responses {
                 response.unwrap();
             }
+            assert_eq!(region_counts(), (physical + 1, logical + 1));
         }
-        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical_base + 1);
-        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 1);
 
         engine
             .set_region_role(physical_region_id, RegionRole::Leader)
@@ -1932,8 +1926,7 @@ mod test {
             )
             .await
             .unwrap();
-        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical_base);
-        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base);
+        assert_eq!(region_counts(), (physical, logical));
     }
 
     #[tokio::test]
@@ -1941,12 +1934,12 @@ mod test {
         let env = TestEnv::new().await;
         let engine = env.metric();
         let physical_region_id = env.default_physical_region_id();
-        let logical_base = LOGICAL_REGION_COUNT.get();
+        let (physical, logical) = region_counts();
         env.init_metric_region().await;
         let dropped_logical_region_id = RegionId::new(4, 2);
         env.create_logical_region(physical_region_id, dropped_logical_region_id)
             .await;
-        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 2);
+        assert_eq!(region_counts(), (physical + 1, logical + 2));
 
         engine
             .handle_request(
@@ -1959,7 +1952,7 @@ mod test {
             )
             .await
             .unwrap();
-        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 1);
+        assert_eq!(region_counts(), (physical + 1, logical + 1));
 
         engine
             .handle_request(
@@ -1968,7 +1961,7 @@ mod test {
             )
             .await
             .unwrap();
-        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base);
+        assert_eq!(region_counts(), (physical, logical));
 
         engine
             .handle_request(
@@ -1977,6 +1970,6 @@ mod test {
             )
             .await
             .unwrap();
-        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 1);
+        assert_eq!(region_counts(), (physical + 1, logical + 1));
     }
 }

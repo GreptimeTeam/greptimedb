@@ -436,9 +436,7 @@ impl MetricEngineInner {
                 time_index_unit,
             );
             // recover logical regions
-            for logical_region_id in &logical_regions {
-                state.add_logical_region(physical_region_id, *logical_region_id);
-            }
+            state.add_logical_regions(physical_region_id, logical_regions.iter().copied());
         }
 
         // Covers every registered logical region, not only those with cached columns: a fill for
