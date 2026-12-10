@@ -4202,10 +4202,10 @@ WITH ('repartition.column.hint' = ' host ')",
         };
 
         let err = verify_alter(1, table_info, rename).unwrap_err();
-        assert_eq!(
-            common_error::ext::ErrorExt::status_code(&err),
-            common_error::status_code::StatusCode::InvalidArguments
-        );
+        assert!(matches!(
+            err,
+            error::Error::InvalidTableName { table_name, .. } if table_name == "Hi👋"
+        ));
     }
 
     #[test]
