@@ -242,18 +242,16 @@ fn shape_at_source_path<'a>(
     while !path.is_empty() && !shape.is_null() {
         if let Some(indexed) = path.strip_prefix('[') {
             let (index, tail) = indexed.split_once(']')?;
-            // A struct read from a sequence has no checkable field names: the loader
-            // validates them and the serialized table cannot be matched by index. An
-            // index into a sequence shape is likewise opaque for a scalar, since sets
-            // can serialize fewer entries than they consume.
-            if shape.is_object()
-                || (tail.is_empty()
-                    && shape.is_array()
-                    && !matches!(input.kind, ValueKind::Table(_) | ValueKind::Array(_)))
-            {
+            // A struct also deserializes from a sequence by position, but a serialized
+            // table does not record the declaration order an index would map to, so the
+            // contents cannot be checked. Reject the positional spelling instead of
+            // accepting its fields unchecked. Returning `None` reports the key.
+            let entries = shape.as_array()?;
+            // An index into a real sequence introduces no field name, and a set can
+            // serialize fewer entries than the input has.
+            if tail.is_empty() && !matches!(input.kind, ValueKind::Table(_) | ValueKind::Array(_)) {
                 return Some(&JsonValue::Null);
             }
-            let entries = shape.as_array()?;
             let index = index.trim().parse::<isize>().ok()?;
             let index = if index.is_negative() {
                 entries.len().checked_sub(index.unsigned_abs())?

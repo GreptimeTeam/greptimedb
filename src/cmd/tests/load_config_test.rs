@@ -192,12 +192,6 @@ fn test_datanode_startup_loads_quoted_source_paths() {
         br#"
         node_id = 1
         "logging.level" = "warn"
-        "runtime[0]" = 4
-        "runtime[1]" = 2
-        "runtime[2]" = 16
-        "runtime[3]" = 4
-        "runtime[4]" = 4
-        "runtime[5]" = { enable = true, query_weight = 9 }
         "region_engine[0].mito.write_cache_size" = "20GiB"
         "region_engine[-2].mito.write_cache_ttl" = "8h"
         "#,
@@ -207,12 +201,6 @@ fn test_datanode_startup_loads_quoted_source_paths() {
         .load_options(&GlobalOptions::default())
         .unwrap();
     assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
-    assert_eq!(opts.runtime.global_rt_size, 4);
-    assert!(opts.runtime.experimental_workload_scheduler.enable);
-    assert_eq!(
-        opts.runtime.experimental_workload_scheduler.query_weight,
-        NonZeroU32::new(9).unwrap()
-    );
     let mito = find_mito(&opts.component.region_engine);
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
@@ -278,20 +266,30 @@ fn test_startup_rejects_unknown_keys_only_in_strict_mode() {
 
 #[test]
 fn test_startup_rejects_positional_struct_sequences() {
-    let mut file = create_named_temp_file();
-    file.write_all(
-        br#"
-        node_id = 1
-        runtime = [4, 2, 16, 4, 4, { enable = true, scheduler_weight = 9 }]
-        "#,
-    )
-    .unwrap();
-
-    let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
-        .load_options(&strict_options())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("runtime (as a sequence"), "{error}");
+    // `runtime` is a struct. A named table is the supported spelling; a positional
+    // sequence cannot be checked, so neither syntax is accepted.
+    for (input, path) in [
+        (
+            "node_id = 1\nruntime = [4, 2, 16, 4, 4, { enable = true, query_weight = 9 }]",
+            "runtime (as a sequence",
+        ),
+        ("node_id = 1\n\"runtime[0]\" = 4", "\"runtime[0]\""),
+        (
+            // The earlier positions have to be filled for the loader to accept the table.
+            "node_id = 1\n\"runtime[0]\" = 4\n\"runtime[1]\" = 2\n\"runtime[2]\" = 16\n\
+             \"runtime[3]\" = 4\n\"runtime[4]\" = 4\n\
+             \"runtime[5].query_weight\" = 9",
+            "\"runtime[5].query_weight\"",
+        ),
+    ] {
+        let mut file = create_named_temp_file();
+        file.write_all(input.as_bytes()).unwrap();
+        let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
+            .load_options(&strict_options())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(path), "{input}: {error}");
+    }
 }
 
 #[test]
