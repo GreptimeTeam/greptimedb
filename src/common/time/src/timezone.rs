@@ -121,23 +121,6 @@ impl Timezone {
         }
     }
 
-    /// Returns the number of seconds to add to convert from UTC to the local time.
-    pub fn local_minus_utc(&self) -> i64 {
-        match self {
-            Self::Offset(offset) => offset.local_minus_utc().into(),
-            Self::Named(tz) => {
-                let datetime = chrono::DateTime::from_timestamp(0, 0)
-                    .map(|x| x.naive_utc())
-                    .expect("invalid timestamp");
-                let datetime = tz.from_utc_datetime(&datetime);
-                let utc_offset = datetime.offset().base_utc_offset();
-                let dst_offset = datetime.offset().dst_offset();
-                let total_offset = utc_offset + dst_offset;
-                total_offset.num_seconds()
-            }
-        }
-    }
-
     /// Returns the zone's standard (non-DST) offset in seconds at `at`.
     ///
     /// Within the base period in effect at `at`, takes the smallest offset seen on at least three
@@ -244,28 +227,21 @@ mod tests {
     }
 
     #[test]
-    fn test_local_minus_utc() {
-        assert_eq!(
-            28800,
-            Timezone::from_tz_string("+8:00").unwrap().local_minus_utc()
-        );
-        assert_eq!(
-            28800,
-            Timezone::from_tz_string("Asia/Shanghai")
-                .unwrap()
-                .local_minus_utc()
-        );
-        assert_eq!(
-            -14400,
-            Timezone::from_tz_string("America/Aruba")
-                .unwrap()
-                .local_minus_utc()
-        );
-
-        assert_eq!(
-            -36000,
-            Timezone::from_tz_string("HST").unwrap().local_minus_utc()
-        );
+    fn test_standard_offset_without_dst() {
+        let at = Utc.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        for (zone, expected) in [
+            ("Asia/Shanghai", 8 * 3600),
+            ("America/Aruba", -4 * 3600),
+            ("HST", -10 * 3600),
+        ] {
+            assert_eq!(
+                expected,
+                Timezone::from_tz_string(zone)
+                    .unwrap()
+                    .standard_offset_at(at),
+                "{zone}"
+            );
+        }
     }
 
     #[test]
@@ -319,32 +295,16 @@ mod tests {
 
     #[test]
     fn test_zero_hour_offsets_and_invalid_values() {
+        let offset = |seconds| Timezone::Offset(FixedOffset::east_opt(seconds).unwrap());
         for input in ["+00:30", "00:30", "+0:30", "0:30"] {
-            assert_eq!(
-                1800,
-                Timezone::from_tz_string(input).unwrap().local_minus_utc()
-            );
+            assert_eq!(offset(1800), Timezone::from_tz_string(input).unwrap());
         }
         for input in ["-00:30", "-0:30"] {
-            assert_eq!(
-                -1800,
-                Timezone::from_tz_string(input).unwrap().local_minus_utc()
-            );
+            assert_eq!(offset(-1800), Timezone::from_tz_string(input).unwrap());
         }
-        assert_eq!(
-            1800,
-            Timezone::hours_mins_opt(0, 30).unwrap().local_minus_utc()
-        );
-        assert_eq!(
-            86340,
-            Timezone::from_tz_string("23:59").unwrap().local_minus_utc()
-        );
-        assert_eq!(
-            -86340,
-            Timezone::from_tz_string("-23:59")
-                .unwrap()
-                .local_minus_utc()
-        );
+        assert_eq!(offset(1800), Timezone::hours_mins_opt(0, 30).unwrap());
+        assert_eq!(offset(86340), Timezone::from_tz_string("23:59").unwrap());
+        assert_eq!(offset(-86340), Timezone::from_tz_string("-23:59").unwrap());
         for input in [
             "1:60",
             "-0:60",
