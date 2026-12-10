@@ -1,14 +1,14 @@
-# IN-list filtering over a tag column and over a non-indexed integer field.
+# IN-list filtering over a tag column and over a plain integer field.
 #
-# Both lists hold 64 values on purpose: DataFusion rewrites an `IN` list of up to
-# three items into `OR`, so a short list never reaches the `InList` path. The two
-# queries differ in the column the list applies to, which is what separates the
-# two evaluation paths:
+# Both lists hold 64 values on purpose: a per-member evaluation compares once per
+# member, so the member count is what a long list costs. The two queries differ
+# in the column the list applies to, which is what separates the two evaluation
+# paths:
 #
 # - `host` is a tag and the only primary key column, so the list reaches the
 #   encoded primary-key filter (one encoded-key lookup per row) and the tag
 #   prefilter. This is the query that must get faster.
-# - `num` is a plain `UINT64` field with no key and no index, so the list can
+# - `num` is a plain `UINT64` field outside the primary key, so the list can
 #   only be answered by comparing the column. This query guards against a
 #   regression on that path.
 #
@@ -24,7 +24,7 @@
 
 [case]
 name = "sql_in_list_filter"
-description = "64-value IN list on a tag column and on a non-indexed integer field column"
+description = "64-value IN list on a tag column and on a plain integer field column"
 
 [scenario]
 kind = "direct_readable_sst"
