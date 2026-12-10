@@ -25,7 +25,8 @@ use arrow_schema::{
 use async_stream::stream;
 use bytes::Bytes;
 use common_catalog::parse_catalog_and_schema_from_db_string;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, ErrorExt};
+use common_error::status_code::StatusCode;
 use common_plugins::GREPTIME_EXEC_READ_COST;
 use common_query::request::QueryRequest;
 use common_recordbatch::adapter::{RecordBatchMetrics, region_scan_output_bytes};
@@ -979,11 +980,18 @@ impl MergeScanExec {
                     MERGE_SCAN_ERRORS_TOTAL.inc();
                     let source = BoxedError::new(e);
                     // Only a broadcast stage can be replaced by the plan without it, and the
-                    // region fails here before it produced a batch: a datanode that cannot decode
-                    // the payload of the build side (a rolling upgrade) or that runs out of memory
-                    // for its own copy of it fails at this point, and every probe region runs the
-                    // join against a full copy.
-                    if broadcast_stage {
+                    // region fails here before it produced a batch, so nothing of the stage
+                    // reached the client: a datanode that cannot decode the payload of the build
+                    // side (a rolling upgrade) fails at this point, and every probe region decodes
+                    // a full copy.
+                    //
+                    // The status code says whether the payload is what the region could not take,
+                    // and `Unexpected` is the only one it reports for that here: decoding a plan
+                    // fails that way both for a node the datanode does not know and for payload
+                    // bytes that fail Arrow IPC decoding. Every other code belongs to the region
+                    // itself - busy, not ready, or short of memory while the stream is polled -
+                    // and replaying the whole query would add load without removing the cause.
+                    if broadcast_stage && source.status_code() == StatusCode::Unexpected {
                         return DataFusionError::External(Box::new(
                             BroadcastMaterializeError::RemoteRegion { source },
                         ));
@@ -2713,12 +2721,11 @@ mod tests {
         );
     }
 
-    /// A region that fails before its first batch fails the query with the marker error when the
-    /// stage is a broadcast stage: the frontend then runs the plan without the materialized build
-    /// side, instead of failing on a region that cannot decode or hold its copy of the payload.
-    #[tokio::test]
-    async fn failed_do_get_of_a_broadcast_stage_carries_the_marker_error() {
-        let handler = Arc::new(FailingRegionQueryHandler::default());
+    /// The first error of a merge scan whose only region fails `do_get` with `status_code`.
+    async fn first_error_of_a_failed_do_get(
+        handler: Arc<FailingRegionQueryHandler>,
+        broadcast: bool,
+    ) -> common_recordbatch::error::Error {
         let query_ctx = QueryContext::arc();
         let state = Arc::new(QueryEngineState::new(
             catalog::memory::new_memory_catalog_manager().unwrap(),
@@ -2739,18 +2746,7 @@ mod tests {
             Vec::new(),
         );
         let remote_plan = slot.into_logical_plan();
-        let build_batch = record_batch(
-            slot_schema.clone(),
-            vec![
-                Arc::new(Int64Vector::from_slice([1, 2])) as _,
-                Arc::new(Int64Vector::from_slice([3, 4])) as _,
-            ],
-        );
-        let (build, _) = CountingBuild::new(
-            vec![build_batch.into_df_record_batch()],
-            slot_schema.arrow_schema().clone(),
-        );
-        let exec = MergeScanExec::new(
+        let mut exec = MergeScanExec::new(
             &SessionStateBuilder::new().build(),
             TableName::new("catalog", "schema", "table"),
             vec![RegionId::new(1024, 1)],
@@ -2762,20 +2758,74 @@ mod tests {
             None,
             false,
         )
-        .unwrap()
-        .with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
-            build,
-        ))));
+        .unwrap();
+        if broadcast {
+            let build_batch = record_batch(
+                slot_schema.clone(),
+                vec![
+                    Arc::new(Int64Vector::from_slice([1, 2])) as _,
+                    Arc::new(Int64Vector::from_slice([3, 4])) as _,
+                ],
+            );
+            let (build, _) = CountingBuild::new(
+                vec![build_batch.into_df_record_batch()],
+                slot_schema.arrow_schema().clone(),
+            );
+            exec = exec.with_broadcast(MergeScanBroadcast::new(Arc::new(MaterializeExec::new(
+                build,
+            ))));
+        }
 
         let mut stream = common_recordbatch::adapter::RecordBatchStreamAdapter::try_new(
             exec.to_stream(task_ctx, 0).unwrap(),
         )
         .unwrap();
-        let error = stream.next().await.unwrap().unwrap_err();
+        stream.next().await.unwrap().unwrap_err()
+    }
+
+    /// A broadcast stage falls back to the plan without the build side only when the region could
+    /// not decode the payload, which is the only failure decoding reports here (`Unexpected`). A
+    /// region that fails for a reason of its own is not replayed: the plan without the build side
+    /// would reach the same region and replay the whole query against a failing datanode.
+    #[tokio::test]
+    async fn failed_do_get_carries_the_marker_only_for_a_payload_it_cannot_decode() {
+        let error = first_error_of_a_failed_do_get(
+            Arc::new(FailingRegionQueryHandler::with_status_code(
+                StatusCode::Unexpected,
+            )),
+            true,
+        )
+        .await;
         assert!(
             BroadcastMaterializeError::is_in_chain(&error),
-            "the failure of a region of the build side must carry the marker, got: {error}"
+            "a region that cannot decode the payload must fall back, got: {error}"
         );
+
+        for status_code in [StatusCode::RequestOutdated, StatusCode::RegionBusy] {
+            let error = first_error_of_a_failed_do_get(
+                Arc::new(FailingRegionQueryHandler::with_status_code(status_code)),
+                true,
+            )
+            .await;
+            assert!(
+                !BroadcastMaterializeError::is_in_chain(&error),
+                "a {status_code:?} failure of a region must not replay the query, got: {error}"
+            );
+            assert_eq!(error.status_code(), status_code);
+        }
+
+        let error = first_error_of_a_failed_do_get(
+            Arc::new(FailingRegionQueryHandler::with_status_code(
+                StatusCode::Unexpected,
+            )),
+            false,
+        )
+        .await;
+        assert!(
+            !BroadcastMaterializeError::is_in_chain(&error),
+            "a stage without a build side has nothing to fall back to, got: {error}"
+        );
+        assert_eq!(error.status_code(), StatusCode::Unexpected);
     }
 
     #[tokio::test]
@@ -3168,14 +3218,29 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct FailingRegionQueryHandler {
         do_get_calls: AtomicUsize,
         saw_subscriber: std::sync::atomic::AtomicBool,
         registry: std::sync::Mutex<Option<Arc<crate::dist_plan::QueryDynFilterRegistry>>>,
+        do_get_status_code: StatusCode,
+    }
+
+    impl Default for FailingRegionQueryHandler {
+        fn default() -> Self {
+            Self::with_status_code(StatusCode::RequestOutdated)
+        }
     }
 
     impl FailingRegionQueryHandler {
+        fn with_status_code(do_get_status_code: StatusCode) -> Self {
+            Self {
+                do_get_calls: AtomicUsize::new(0),
+                saw_subscriber: std::sync::atomic::AtomicBool::new(false),
+                registry: std::sync::Mutex::new(None),
+                do_get_status_code,
+            }
+        }
+
         fn set_registry(&self, registry: Arc<crate::dist_plan::QueryDynFilterRegistry>) {
             *self.registry.lock().unwrap() = Some(registry);
         }
@@ -3213,7 +3278,7 @@ mod tests {
             Err(crate::error::Error::QueryExecution {
                 source: BoxedError::new(PlainError::new(
                     "neutral do_get error".to_string(),
-                    StatusCode::RequestOutdated,
+                    self.do_get_status_code,
                 )),
                 location: snafu::Location::default(),
             })
