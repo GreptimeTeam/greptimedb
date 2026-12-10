@@ -39,7 +39,7 @@ use crate::request::{
 };
 use crate::series_index::is_sparse_metric_metadata;
 
-use crate::sst::file::{FileHandle, overlaps};
+use crate::sst::file::{FileFormat, FileHandle, overlaps};
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 
@@ -181,6 +181,15 @@ struct SeriesIndexTask {
 }
 
 const MERGE_FAN_IN: usize = 4;
+const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
+
+/// Returns the bucket containing the whole inclusive file range.
+fn index_bucket(file: &FileHandle) -> Option<i64> {
+    let (first, last) = file.time_range();
+    let first = first.split().0.div_euclid(INDEX_BUCKET_SECONDS);
+    let last = last.split().0.div_euclid(INDEX_BUCKET_SECONDS);
+    (first == last).then_some(first)
+}
 
 /// Reason an index can be removed without a replacement.
 #[derive(Clone, Copy)]
@@ -199,23 +208,29 @@ fn pick_index_merge<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     after: Option<MergeRank>,
 ) -> Option<(MergeRank, [FileHandle; MERGE_FAN_IN])> {
-    let mut files = files.collect::<Vec<_>>();
-    files.sort_unstable_by_key(|file| (file.size(), file.meta_ref().file_id));
+    let mut files = files
+        .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
+        .collect::<Vec<_>>();
+    files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
     files
         .windows(MERGE_FAN_IN)
         .filter_map(|inputs| {
-            let total_bytes = inputs.iter().map(|file| u128::from(file.size())).sum();
-            if !crate::compaction::bytes_balanced(u128::from(inputs.last()?.size()), total_bytes) {
+            let (bucket, largest) = inputs.last()?;
+            if inputs[0].0 != *bucket {
+                return None;
+            }
+            let total_bytes = inputs.iter().map(|(_, file)| u128::from(file.size())).sum();
+            if !crate::compaction::bytes_balanced(u128::from(largest.size()), total_bytes) {
                 return None;
             }
             let rank = MergeRank {
                 total_bytes,
-                file_ids: std::array::from_fn(|i| inputs[i].meta_ref().file_id),
+                file_ids: std::array::from_fn(|i| inputs[i].1.meta_ref().file_id),
             };
             Some((rank, inputs))
         })
         .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
-        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].clone())))
+        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1.clone())))
 }
 
 impl SeriesIndexTask {
@@ -291,8 +306,20 @@ impl SeriesIndexTask {
 
     async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<()> {
         self.validate_manual_region(&region)?;
-        region.version().ensure_no_pending_tails()?;
-        self.check_index(&region).await?;
+        let version = region.version();
+        version.ensure_no_pending_tails()?;
+        let mut indexes = version
+            .ssts
+            .series_indexes()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        indexes.sort_unstable_by_key(|index| index.meta_ref().file_id);
+        drop(version);
+        for index in indexes {
+            self.validate_manual_region(&region)?;
+            self.check_index(&region, index).await?;
+        }
         let uncovered = region
             .version()
             .ssts
@@ -300,9 +327,10 @@ impl SeriesIndexTask {
             .iter()
             .flat_map(|level| level.files.values())
             .filter(|file| !file.meta_ref().series_index_covered())
-            .count();
-        for _ in 0..uncovered.div_ceil(MERGE_FAN_IN) {
-            self.backfill(&region, true).await?;
+            .map(|file| file.meta_ref().file_id)
+            .collect::<HashSet<_>>();
+        while self.backfill(&region, Some(&uncovered)).await? {
+            self.validate_manual_region(&region)?;
         }
         self.merge_indexes(&region).await?;
         self.validate_manual_region(&region)
@@ -344,10 +372,10 @@ impl SeriesIndexTask {
     }
 
     /// Checks at most one index, rotating through the current inventory.
-    async fn check_index(&mut self, region: &MitoRegionRef) -> Result<()> {
-        let version = region.version();
+    async fn check_next_index(&mut self, region: &MitoRegionRef) -> Result<()> {
         let after = cursor(&self.last_checked, region);
-        let Some(index) = version
+        let Some(index) = region
+            .version()
             .ssts
             .series_indexes()
             .values()
@@ -360,6 +388,19 @@ impl SeriesIndexTask {
             region.region_id,
             (Arc::downgrade(region), index.meta_ref().file_id),
         );
+        self.check_index(region, index).await
+    }
+
+    async fn check_index(&self, region: &MitoRegionRef, index: FileHandle) -> Result<()> {
+        let version = region.version();
+        if version
+            .ssts
+            .series_indexes()
+            .get(&index.meta_ref().file_id)
+            .is_none_or(|current| current.meta_ref() != index.meta_ref())
+        {
+            return Ok(());
+        }
         let referenced = version
             .ssts
             .levels()
@@ -406,7 +447,11 @@ impl SeriesIndexTask {
     }
 
     /// Builds coverage for one bounded batch of live samples.
-    async fn backfill(&mut self, region: &MitoRegionRef, manual: bool) -> Result<()> {
+    async fn backfill(
+        &mut self,
+        region: &MitoRegionRef,
+        manual_inputs: Option<&HashSet<FileId>>,
+    ) -> Result<bool> {
         let version = region.version();
         let after = cursor(&self.last_backfill, region);
         let now = Instant::now();
@@ -416,23 +461,31 @@ impl SeriesIndexTask {
             .iter()
             .flat_map(|level| level.files.values())
             .filter(|file| {
-                matches!(
-                    file.meta_ref().format,
-                    crate::sst::file::FileFormat::NarthexSamples(_)
-                ) && !file.meta_ref().series_index_covered()
-                    && (manual
-                        || (!file.compacting()
-                            && file.samples_opened_at().is_none_or(|opened| {
-                                now.saturating_duration_since(opened) >= self.grace_period
-                            })))
+                matches!(file.meta_ref().format, FileFormat::NarthexSamples(_))
+                    && !file.meta_ref().series_index_covered()
+                    && match manual_inputs {
+                        Some(ids) => ids.contains(&file.meta_ref().file_id),
+                        None => {
+                            !file.compacting()
+                                && file.samples_opened_at().is_none_or(|opened| {
+                                    now.saturating_duration_since(opened) >= self.grace_period
+                                })
+                        }
+                    }
             })
             .cloned()
             .collect::<Vec<_>>();
         inputs.sort_unstable_by_key(|file| rotate(file.meta_ref().file_id, after));
-        inputs.truncate(MERGE_FAN_IN);
-        let Some(last) = inputs.last() else {
-            return Ok(());
+        let Some(first) = inputs.first() else {
+            return Ok(false);
         };
+        if let Some(bucket) = index_bucket(first) {
+            inputs.retain(|file| index_bucket(file) == Some(bucket));
+            inputs.truncate(MERGE_FAN_IN);
+        } else {
+            inputs.truncate(1);
+        }
+        let last = inputs.last().unwrap();
         self.last_backfill.insert(
             region.region_id,
             (Arc::downgrade(region), last.meta_ref().file_id),
@@ -462,7 +515,8 @@ impl SeriesIndexTask {
             meta
         }));
         self.publish(region, truncated, &metadata, edit, &inputs, None)
-            .await
+            .await?;
+        Ok(true)
     }
 
     async fn publish(
@@ -557,10 +611,10 @@ impl SeriesIndexTask {
             warn!(error; "Failed to compact series indexes in region {region_id}");
         }
         if periodic {
-            if let Err(error) = self.check_index(&region).await {
+            if let Err(error) = self.check_next_index(&region).await {
                 warn!(error; "Failed to check a series index in region {region_id}");
             }
-            if let Err(error) = self.backfill(&region, false).await {
+            if let Err(error) = self.backfill(&region, None).await {
                 warn!(error; "Failed to backfill a series index in region {region_id}");
             }
         }
@@ -737,6 +791,136 @@ mod tests {
             region.version().ssts.levels()[0].files[&uncovered_id]
                 .meta_ref()
                 .series_index_covered()
+        );
+        engine.stop().await.unwrap();
+    }
+
+    #[test]
+    fn test_pick_index_merge_rotates_between_buckets() {
+        use common_time::Timestamp;
+
+        let file = |id, first, last| {
+            let meta = crate::sst::file::FileMeta {
+                file_id: FileId::from_bytes([id; 16]),
+                file_size: 1024,
+                time_range: (Timestamp::new_second(first), Timestamp::new_second(last)),
+                ..Default::default()
+            };
+            FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+        };
+        let bucket = INDEX_BUCKET_SECONDS;
+        let mixed = [
+            file(1, -1, -1),
+            file(2, -2, -2),
+            file(3, 0, 0),
+            file(4, -1, 0),
+        ];
+        assert!(pick_index_merge(mixed.iter(), None).is_none());
+        let mut files = (1..=4).map(|id| file(id, -1, -1)).collect::<Vec<_>>();
+        files.extend((5..=8).map(|id| file(id, bucket, bucket + 1)));
+        files.push(file(0, -1, bucket));
+        let (first, inputs) = pick_index_merge(files.iter(), None).unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [1, 2, 3, 4]
+        );
+        let (second, inputs) = pick_index_merge(files.iter(), Some(first)).unwrap();
+        assert_eq!(
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
+            [5, 6, 7, 8]
+        );
+        assert!(pick_index_merge(files.iter(), Some(second)).unwrap().0 == first);
+    }
+
+    #[tokio::test]
+    async fn test_manual_build_checks_both_indexes_and_retires_unreferenced() {
+        use store_api::region_request::RegionTruncateRequest;
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let id = RegionId::new(1024, 0);
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(id).unwrap();
+        flush_sample(&engine, &region, "first", 1000).await;
+        flush_sample(
+            &engine,
+            &region,
+            "second",
+            INDEX_BUCKET_SECONDS * 1000 + 1000,
+        )
+        .await;
+        let version = region.version();
+        let mut indexes = version.ssts.series_indexes().values().collect::<Vec<_>>();
+        indexes.sort_unstable_by_key(|index| index.meta_ref().file_id);
+        let [healthy, damaged] = indexes.as_slice() else {
+            panic!("expected two series indexes")
+        };
+        let healthy_id = healthy.meta_ref().file_id;
+        let damaged_id = damaged.meta_ref().file_id;
+        let damaged_range = damaged.time_range();
+        let object = damaged
+            .meta_ref()
+            .narthex_objects(&region.access_layer.build_region_dir(id))
+            .unwrap()
+            .pop()
+            .unwrap();
+        region
+            .access_layer
+            .object_store()
+            .delete(&object.path)
+            .await
+            .unwrap();
+        engine
+            .handle_request(id, build_series_index_request())
+            .await
+            .unwrap();
+        let repaired = region.version();
+        assert_eq!(repaired.ssts.series_indexes().len(), 2);
+        assert!(repaired.ssts.series_indexes().contains_key(&healthy_id));
+        assert!(!repaired.ssts.series_indexes().contains_key(&damaged_id));
+        assert!(
+            repaired
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files.values())
+                .all(|file| file.meta_ref().series_index_covered())
+        );
+
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Truncate(RegionTruncateRequest::ByTimeRanges {
+                    time_ranges: vec![damaged_range],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(region.version().ssts.series_indexes().len(), 2);
+        engine
+            .handle_request(id, build_series_index_request())
+            .await
+            .unwrap();
+        let current = region.version();
+        assert_eq!(current.ssts.series_indexes().len(), 1);
+        assert!(current.ssts.series_indexes().contains_key(&healthy_id));
+        assert!(
+            current.ssts.levels()[0]
+                .files
+                .values()
+                .all(|file| file.meta_ref().series_index_covered())
         );
         engine.stop().await.unwrap();
     }

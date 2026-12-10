@@ -503,6 +503,7 @@ fn encode_block(
         });
         chunks.push(bytes);
     }
+    let mut tag_bounds = Vec::new();
     for (index, (_, name)) in tags.iter().enumerate() {
         let values: Vec<_> = rows.iter().map(|row| row.tags[index].as_deref()).collect();
         let null_count = values.iter().filter(|v| v.is_none()).count() as u32;
@@ -534,9 +535,20 @@ fn encode_block(
             ordinal: Some(u32::try_from(index).map_err(|_| invalid("series ordinal overflow"))?),
             payload,
             null_count,
-            bounds: Some((min.to_owned(), max.to_owned())),
+            bounds: None,
         });
+        tag_bounds.push((min, max));
         chunks.push(bytes);
+    }
+    // Keep label statistics within the normal page budget, including descriptor overhead.
+    // A large value still lives in the dictionary and has its full identity.
+    let mut budget = metadata::PAGE_TARGET.saturating_sub(12 + block.encoded_size_without_bounds());
+    for (column, (min, max)) in block.columns.iter_mut().skip(2).zip(tag_bounds) {
+        let bytes = 2 * size_of::<u64>() + min.len() + max.len();
+        if let Some(remaining) = budget.checked_sub(bytes) {
+            column.bounds = Some((min.to_owned(), max.to_owned()));
+            budget = remaining;
+        }
     }
     Ok((block, chunks))
 }

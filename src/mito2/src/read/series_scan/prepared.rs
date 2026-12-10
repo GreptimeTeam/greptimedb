@@ -453,7 +453,10 @@ impl ColumnarPreparedSource {
                 None => (
                     prepare_reader(
                         reader.as_ref(),
-                        discovered_keys.as_ref().filter(|_| index_range.is_none()).cloned(),
+                        discovered_keys
+                            .as_ref()
+                            .filter(|_| index_range.is_none())
+                            .cloned(),
                     )
                     .map(|(tags, filters, stream, elapsed)| (tags, filters, Some(stream), elapsed)),
                     None,

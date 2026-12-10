@@ -22,7 +22,7 @@ use store_api::storage::{FileRef, FileRefsManifest, RegionId};
 use crate::error::Result;
 use crate::metrics::GC_REF_FILE_CNT;
 use crate::region::MitoRegionRef;
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileFormat, FileMeta, RegionFileId};
 use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
 
 /// File references grouped by their physical source region.
@@ -46,6 +46,18 @@ pub struct FileReferenceManager {
 }
 
 pub type FileReferenceManagerRef = Arc<FileReferenceManager>;
+
+/// Keeps a series index visible to COPY across reader release and queued local purge.
+pub(crate) struct SeriesIndexReference {
+    manager: FileReferenceManagerRef,
+    file: FileRef,
+}
+
+impl Drop for SeriesIndexReference {
+    fn drop(&mut self) {
+        self.manager.remove_reference(&self.file);
+    }
+}
 
 impl FileReferenceManager {
     pub fn new(node_id: Option<u64>) -> Self {
@@ -157,17 +169,43 @@ impl FileReferenceManager {
         })
     }
 
+    /// Pins a series index until its lifetime or its local purge task ends.
+    pub(crate) fn pin_series_index(
+        self: &Arc<Self>,
+        file: &FileMeta,
+    ) -> Option<SeriesIndexReference> {
+        if !matches!(file.format, FileFormat::NarthexSeriesIndex(_)) {
+            return None;
+        }
+        let file_ref = FileRef::new(file.region_id, file.file_id, None);
+        self.register_reference(file_ref.clone());
+        Some(SeriesIndexReference {
+            manager: self.clone(),
+            file: file_ref,
+        })
+    }
+
+    pub(crate) fn has_series_index_reference(&self, file: RegionFileId) -> bool {
+        self.files_per_region
+            .get(&file.region_id())
+            .is_some_and(|region| {
+                region
+                    .files
+                    .contains_key(&FileRef::new(file.region_id(), file.file_id(), None))
+            })
+    }
+
     /// Registers a metadata view, paired with `remove_file` when its last reader leaves.
     pub(crate) fn register_file(&self, file_meta: &FileMeta) {
-        let mut region = self
-            .files_per_region
-            .entry(file_meta.region_id)
-            .or_default();
-        let file_ref = FileRef::new(
+        self.register_reference(FileRef::new(
             file_meta.region_id,
             file_meta.file_id,
             file_meta.index_version(),
-        );
+        ));
+    }
+
+    fn register_reference(&self, file_ref: FileRef) {
+        let mut region = self.files_per_region.entry(file_ref.region_id).or_default();
         let count = region.files.entry(file_ref).or_insert_with(|| {
             GC_REF_FILE_CNT.inc();
             0
@@ -177,14 +215,17 @@ impl FileReferenceManager {
 
     /// Releases a metadata view's reference, regardless of whether the SST was retired.
     pub(crate) fn remove_file(&self, file_meta: &FileMeta) {
-        let file_ref = FileRef::new(
+        self.remove_reference(&FileRef::new(
             file_meta.region_id,
             file_meta.file_id,
             file_meta.index_version(),
-        );
-        if let Entry::Occupied(mut region) = self.files_per_region.entry(file_meta.region_id) {
+        ));
+    }
+
+    fn remove_reference(&self, file_ref: &FileRef) {
+        if let Entry::Occupied(mut region) = self.files_per_region.entry(file_ref.region_id) {
             if let std::collections::hash_map::Entry::Occupied(mut file) =
-                region.get_mut().files.entry(file_ref)
+                region.get_mut().files.entry(file_ref.clone())
             {
                 *file.get_mut() -= 1;
                 if *file.get() == 0 {

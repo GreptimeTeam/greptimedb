@@ -44,7 +44,7 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
-use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
+use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef, SeriesIndexReference};
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
@@ -1235,6 +1235,9 @@ impl FileHandleInner {
         // Normalize expressions while metadata is still exclusively owned.
         let meta = Self::register_metadata(meta, file_ref_manager.as_deref());
         let lifetime = Arc::new(SstLifetime {
+            _series_index_reference: file_ref_manager
+                .as_ref()
+                .and_then(|manager| manager.pin_series_index(&meta)),
             samples_opened_at: matches!(meta.format, FileFormat::NarthexSamples(_))
                 .then(Instant::now),
             meta: Mutex::new(meta.clone()),
@@ -1287,6 +1290,8 @@ impl FileHandleInner {
 /// Physical deletion must wait for readers of every index metadata version.
 /// Independent logical references (for example, copied regions) do not share this guard.
 struct SstLifetime {
+    // The last metadata view releases its reference before this lifetime schedules purge.
+    _series_index_reference: Option<SeriesIndexReference>,
     /// Runtime age of this reference, preserved across index metadata updates.
     samples_opened_at: Option<Instant>,
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.

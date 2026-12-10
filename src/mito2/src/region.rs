@@ -65,6 +65,7 @@ use crate::error::{
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
+    RemovedFile,
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::memtable::MemtableId;
@@ -505,6 +506,22 @@ impl MitoRegion {
     pub(crate) fn version(&self) -> VersionRef {
         let version_data = self.version_control.current();
         version_data.version
+    }
+
+    /// Whether an absent destination index still belongs to a retiring copy.
+    pub(crate) fn is_series_index_retiring(
+        &self,
+        manifest: &RegionManifest,
+        file: &FileMeta,
+    ) -> bool {
+        self.file_purger
+            .file_ref_manager()
+            .is_some_and(|manager| manager.has_series_index_reference(file.file_id()))
+            || manifest
+                .removed_files
+                .removed_files
+                .iter()
+                .any(|removed| removed.files.contains(&RemovedFile::Narthex(file.file_id)))
     }
 
     /// Installs an edit reported by a completed manifest publication. Callers
@@ -2383,32 +2400,54 @@ impl ManifestContext {
         Ok(self.unlock_and_fire(manager, pending).await)
     }
 
-    /// Commits copied samples with their series indexes and verifies reused indexes under the lock.
+    /// Publishes copied samples, leaving any whose source index could not be reused uncovered.
     pub(crate) async fn publish_narthex_copy(
         &self,
-        edit: &RegionEdit,
+        region: &MitoRegion,
+        edit: &mut RegionEdit,
         reused: &[FileMeta],
+        mut unavailable: Vec<FileTimeRange>,
     ) -> Result<ManifestVersion> {
         let mut manager = self.manifest_manager.write().await;
         let manifest = manager.manifest();
         let region_id = manifest.metadata.region_id;
         ensure!(
             self.state.load() == RegionRoleState::Leader(RegionLeaderState::Writable)
-                && reused.iter().all(|index| manifest
-                    .series_indexes
-                    .get(&index.file_id)
-                    .map(AsRef::as_ref)
-                    == Some(index))
-                && edit
-                    .files_to_add
-                    .iter()
-                    .chain(&edit.series_indexes_to_add)
-                    .all(|file| {
-                        !manifest.files.contains_key(&file.file_id)
-                            && !manifest.series_indexes.contains_key(&file.file_id)
-                    }),
+                && edit.files_to_add.iter().all(|file| {
+                    !manifest.files.contains_key(&file.file_id)
+                        && !manifest.series_indexes.contains_key(&file.file_id)
+                }),
             RegionBusySnafu { region_id }
         );
+        for index in reused {
+            if manifest
+                .series_indexes
+                .get(&index.file_id)
+                .map(AsRef::as_ref)
+                != Some(index)
+            {
+                unavailable.push(index.time_range);
+            }
+        }
+        edit.series_indexes_to_add.retain(|index| {
+            if manifest.files.contains_key(&index.file_id)
+                || manifest.series_indexes.contains_key(&index.file_id)
+                || region.is_series_index_retiring(&manifest, index)
+            {
+                unavailable.push(index.time_range);
+                return false;
+            }
+            true
+        });
+        for sample in &mut edit.files_to_add {
+            if sample.series_index_covered()
+                && unavailable
+                    .iter()
+                    .any(|range| crate::sst::file::overlaps(range, &sample.time_range))
+            {
+                sample.set_series_index_covered(false);
+            }
+        }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let pending = self.update_locked(&mut manager, actions, false).await?;
         Ok(self.unlock_and_fire(manager, pending).await)
@@ -2664,23 +2703,16 @@ impl ManifestContext {
         let allow_checkpoint = !is_staging
             && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
             && !awaited_leader_lease;
-        let indexed_flush = action_list.actions.iter().any(|action| {
-            matches!(action, RegionMetaAction::Edit(edit) if edit.flushed_entry_id.is_some()
-                && edit.wal_recovery.pending_tails.is_none()
-                && !edit.series_indexes_to_add.is_empty())
-        });
-        let conditional = manager.is_conditional_publication();
-        let retry = || !self.stopped.is_cancelled() && (!conditional || !self.must_verify_commit());
+        let indexed_flush = action_list
+            .actions
+            .iter()
+            .any(RegionMetaAction::is_indexed_flush);
         let result = self
             .commit_locked(manager, async |manager| {
                 manager
-                    .update_with_retry(
-                        action_list,
-                        is_staging,
-                        allow_checkpoint,
-                        || awaited_leader_lease || self.must_verify_commit(),
-                        indexed_flush.then_some(&retry as &(dyn Fn() -> bool + Sync)),
-                    )
+                    .update_with_verification(action_list, is_staging, allow_checkpoint, || {
+                        awaited_leader_lease || self.must_verify_commit()
+                    })
                     .await
             })
             .await;

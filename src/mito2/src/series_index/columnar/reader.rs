@@ -726,20 +726,22 @@ fn decode_column_bytes(
                 == column.null_count as usize,
             "series dictionary null count mismatch",
         )?;
-        let min = dictionary
-            .codes
-            .iter()
-            .filter_map(|&code| dictionary.values[code as usize].as_ref())
-            .min();
-        let max = dictionary
-            .codes
-            .iter()
-            .filter_map(|&code| dictionary.values[code as usize].as_ref())
-            .max();
-        require(
-            column.bounds.as_ref().map(|(a, b)| (a, b)) == min.zip(max),
-            "series dictionary bounds mismatch",
-        )?;
+        if let Some((lower, upper)) = &column.bounds {
+            let min = dictionary
+                .codes
+                .iter()
+                .filter_map(|&code| dictionary.values[code as usize].as_ref())
+                .min();
+            let max = dictionary
+                .codes
+                .iter()
+                .filter_map(|&code| dictionary.values[code as usize].as_ref())
+                .max();
+            require(
+                Some((lower, upper)) == min.zip(max),
+                "series dictionary bounds mismatch",
+            )?;
+        }
         Ok(Decoded::Strings(dictionary))
     }
 }

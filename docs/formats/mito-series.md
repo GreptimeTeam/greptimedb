@@ -359,8 +359,9 @@ tags. Label ordinals increase within each block.
 TSID and row count are non-null columns. An all-null tag column can
 be omitted; its logical values are all null
 and its inferred null count equals the number of series. A present tag chunk
-has string bounds if it contains any non-null values. Null and the empty string
-are distinct. Dictionary names and physical IDs must be unique.
+may omit its string bounds to fit the metadata page. Readers skip
+bounds-based pruning for that tag. Null and the empty string are distinct.
+Dictionary names and physical IDs must be unique.
 
 ### Trailer
 

@@ -587,8 +587,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         handle_tail_replay::raise_last_entry_id(&region, &edit);
-        // Unlike a tail replay's edit, the SSTs a handover replayed are left to the index pass and
-        // the compaction that follow its Leader lease.
+        // Narthex handover replay already committed the samples and their series indexes together.
         region
             .version_control
             .apply_edit(Some(edit), &[], region.file_purger.clone());

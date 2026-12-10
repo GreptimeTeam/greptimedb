@@ -66,6 +66,13 @@ impl RegionMetaAction {
         matches!(self, RegionMetaAction::Edit(_))
     }
 
+    /// Whether a flush publishes Narthex samples and their indexes together.
+    pub(crate) fn is_indexed_flush(&self) -> bool {
+        matches!(self, Self::Edit(edit) if edit.flushed_entry_id.is_some()
+            && edit.wal_recovery.pending_tails.is_none()
+            && !edit.series_indexes_to_add.is_empty())
+    }
+
     /// Returns true if the action is a partition expr change action.
     pub fn is_partition_expr_change(&self) -> bool {
         matches!(self, RegionMetaAction::PartitionExprChange(_))

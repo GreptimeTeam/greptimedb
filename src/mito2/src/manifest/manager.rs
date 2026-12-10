@@ -698,19 +698,6 @@ impl RegionManifestManager {
         allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
-        self.update_with_retry(action_list, is_staging, allow_checkpoint, must_verify, None)
-            .await
-    }
-
-    /// Optionally resolves uncertain storage writes while the caller holds the manifest lock.
-    pub(crate) async fn update_with_retry(
-        &mut self,
-        action_list: RegionMetaActionList,
-        is_staging: bool,
-        allow_checkpoint: bool,
-        must_verify: impl FnOnce() -> bool,
-        retry_save: Option<&(dyn Fn() -> bool + Sync)>,
-    ) -> Result<ManifestVersion> {
         let _t = MANIFEST_OP_ELAPSED
             .with_label_values(&["update"])
             .start_timer();
@@ -741,14 +728,8 @@ impl RegionManifestManager {
         }
 
         let bytes = action_list.encode()?;
-        self.commit(
-            action_list.actions,
-            &bytes,
-            allow_checkpoint,
-            must_verify,
-            retry_save,
-        )
-        .await
+        self.commit(action_list.actions, &bytes, allow_checkpoint, must_verify)
+            .await
     }
 
     /// Saves `bytes`, the encoded `actions`, as the next version and applies the actions.
@@ -758,7 +739,6 @@ impl RegionManifestManager {
         bytes: &[u8],
         mut allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
-        retry_save: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ManifestVersion> {
         let conditional = self.store.is_conditional_publication();
         let version = if conditional {
@@ -766,35 +746,12 @@ impl RegionManifestManager {
         } else {
             self.increase_version()
         };
-        let mut delay = std::time::Duration::from_millis(50);
-        let mut uncertain = None;
-        loop {
-            match self.store.save(version, bytes).await {
-                Ok(()) => break,
-                Err(error @ crate::error::Error::ManifestVersionConflict { .. }) => {
-                    return Err(error);
-                }
-                Err(error) if error.may_have_persisted_manifest_update() => {
-                    if retry_save.is_none() {
-                        return Err(error);
-                    }
-                    uncertain = Some(error);
-                }
-                Err(error) => {
-                    if uncertain.is_none() {
-                        return Err(error);
-                    }
-                }
-            }
-            // Once an attempt may have landed, later errors cannot prove the edit absent.
-            // Resolve the same bytes at the same version before accepting another edit.
-            tokio::time::sleep(delay).await;
-            if !retry_save.is_some_and(|retry| retry())
-                && let Some(error) = uncertain
-            {
-                return Err(error);
-            }
-            delay = (delay * 2).min(std::time::Duration::from_secs(1));
+        let save = self.store.save(version, bytes);
+        if !conditional && actions.iter().any(RegionMetaAction::is_indexed_flush) {
+            // An unconditional retry could overwrite the next leader's edit at this path.
+            object_store::util::without_write_retries(save).await?;
+        } else {
+            save.await?;
         }
         if conditional {
             if must_verify() {
@@ -853,7 +810,7 @@ impl RegionManifestManager {
         };
         // A copy builds the new manifest; the staged list itself goes back for the region version.
         let actions = self.staged.actions.actions.clone();
-        let result = self.commit(actions, &bytes, true, must_verify, None).await;
+        let result = self.commit(actions, &bytes, true, must_verify).await;
         if let Err(e) = &result
             && e.may_have_persisted_manifest_update()
         {

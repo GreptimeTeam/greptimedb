@@ -158,7 +158,12 @@ impl LocalFilePurger {
     fn delete_file(&self, file_meta: FileMeta) {
         let sst_layer = self.sst_layer.clone();
         let cache_manager = self.cache_manager.clone();
+        let series_index_reference = self
+            .file_ref_manager
+            .as_ref()
+            .and_then(|manager| manager.pin_series_index(&file_meta));
         if let Err(e) = self.scheduler.schedule(Box::pin(async move {
+            let _series_index_reference = series_index_reference;
             if !matches!(file_meta.format, file::FileFormat::Parquet) {
                 if let Some(write_cache) = cache_manager.as_ref().and_then(|c| c.write_cache()) {
                     let dir = sst_layer.build_region_dir(file_meta.region_id);

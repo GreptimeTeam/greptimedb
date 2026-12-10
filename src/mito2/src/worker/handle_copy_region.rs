@@ -267,6 +267,7 @@ impl<S> RegionWorkerLoop<S> {
 
         let mut copied_indexes = Vec::new();
         let mut reused_indexes = Vec::new();
+        let mut unavailable_index_ranges = Vec::new();
         if narthex_format {
             for index in source_region_manifest
                 .series_indexes
@@ -287,6 +288,8 @@ impl<S> RegionWorkerLoop<S> {
                         }
                     );
                     reused_indexes.push(copied);
+                } else if region.is_series_index_retiring(&target_region_manifest, &copied) {
+                    unavailable_index_ranges.push(copied.time_range);
                 } else {
                     copied_indexes.push(copied);
                     file_descriptors.extend(objects);
@@ -305,7 +308,7 @@ impl<S> RegionWorkerLoop<S> {
                 parallelism,
             )
             .await?;
-        let edit = RegionEdit {
+        let mut edit = RegionEdit {
             files_to_add: new_file_metas,
             series_indexes_to_add: copied_indexes,
             files_to_remove: vec![],
@@ -323,7 +326,7 @@ impl<S> RegionWorkerLoop<S> {
         let version = if narthex_format {
             region
                 .manifest_ctx
-                .publish_narthex_copy(&edit, &reused_indexes)
+                .publish_narthex_copy(region, &mut edit, &reused_indexes, unavailable_index_ranges)
                 .await?
         } else {
             let action_list =

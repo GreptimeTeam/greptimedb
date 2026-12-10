@@ -212,17 +212,13 @@ async fn direct_narthex_flush_manifest_failure(
         .await;
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
-    assert_eq!(result.is_ok(), landed);
+    assert!(result.is_err());
     let after = region.manifest_ctx.manifest().await;
-    assert_eq!(
-        after.manifest_version,
-        before.manifest_version + u64::from(landed)
-    );
-    assert_eq!(after.series_indexes.len(), usize::from(landed));
-    if !landed {
-        assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
-        assert!(!region.version().memtables.is_empty());
-    }
+    assert_eq!(after.manifest_version, before.manifest_version);
+    assert!(after.series_indexes.is_empty());
+    assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
+    assert!(!region.version().memtables.is_empty());
+    assert_eq!(region.manifest_ctx.is_reload_pending(), landed);
     let store = region.access_layer.object_store();
     assert_eq!(
         landed,
@@ -245,15 +241,24 @@ async fn direct_narthex_flush_manifest_failure(
             .unwrap(),
         landed
     );
-    if !landed {
+    let region = if landed {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(reloaded) = engine.get_region(id)
+                    && !Arc::ptr_eq(&reloaded, &region)
+                {
+                    break reloaded;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    } else {
         flush_region(&engine, id, None).await;
-        assert!(
-            region.version().ssts.levels()[0]
-                .files
-                .contains_key(&file_id)
-        );
         assert!(disk.get(key).await.is_some());
-    }
+        region
+    };
     let snapshot = region.version();
     assert!(
         snapshot.ssts.levels()[0].files[&file_id]
@@ -274,6 +279,158 @@ async fn direct_narthex_flush_manifest_failure(
         .unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_flush_and_reopen_with_large_label() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let label = "x".repeat(5 * 1024 * 1024);
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&[&label], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key.clone(), 1000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    reopen_region(&engine, id, dir, true, HashMap::new()).await;
+
+    let region = engine.get_region(id).unwrap();
+    let version = region.version();
+    let index = version.ssts.series_indexes().values().next().unwrap();
+    let reader =
+        crate::sst::narthex::open_series(&region.access_layer, None, index, &version.metadata)
+            .await
+            .unwrap();
+    let keys = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        keys[0].0.bytes() == key.as_slice(),
+        "large key changed on reopen"
+    );
+    assert_eq!(keys[0].1, 1);
+    engine.stop().await.unwrap();
+}
+
+/// Pauses an unconditional manifest write before storage applies it and returns a timeout.
+struct ManifestTimeout {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    inner: object_store::layers::mock::Writer,
+}
+
+impl object_store::layers::mock::Write for ManifestTimeout {
+    async fn write(&mut self, _: object_store::layers::mock::Buffer) -> object_store::Result<()> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err(
+            object_store::Error::new(object_store::ErrorKind::Unexpected, "manifest timeout")
+                .set_temporary(),
+        )
+    }
+
+    async fn close(&mut self) -> object_store::Result<object_store::layers::mock::Metadata> {
+        unreachable!("a rejected manifest write cannot be closed")
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.inner.abort().await
+    }
+}
+
+#[tokio::test]
+async fn test_ambiguous_narthex_flush_preserves_next_leaders_edit() {
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let layer = {
+        let (armed, entered, release) = (armed.clone(), entered.clone(), release.clone());
+        object_store::layers::mock::MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if path.contains("/manifest/")
+                    && path.contains(".json")
+                    && armed.swap(false, Ordering::SeqCst)
+                {
+                    Box::new(ManifestTimeout {
+                        entered: entered.clone(),
+                        release: release.clone(),
+                        inner,
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap()
+    };
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key, 1000, Some(1.0)))
+        .await
+        .unwrap();
+    let (mut store, next_version) = {
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        assert!(!manager.is_conditional_publication());
+        (manager.store(), manager.last_version() + 1)
+    };
+    armed.store(true, Ordering::SeqCst);
+    let flush = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    engine.set_region_role(id, RegionRole::Follower).unwrap();
+    let successor_edit = RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+        compaction_time_window: Some(Duration::from_secs(3600)),
+        ..Default::default()
+    }));
+    let bytes = successor_edit.encode().unwrap();
+    store.save(next_version, &bytes).await.unwrap();
+    release.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), flush)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(region.manifest_ctx.is_reload_pending());
+    let saved = store
+        .fetch_manifests(next_version, next_version + 1)
+        .await
+        .unwrap();
+    assert_eq!(saved, vec![(next_version, bytes)]);
     engine.stop().await.unwrap();
 }
 
