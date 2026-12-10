@@ -3363,6 +3363,84 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rows_bloom_filtered, 100);
     }
 
+    /// An anchored-prefix regex prunes row groups through the min/max statistics of the column it
+    /// matches: `tag_0 =~ '^mmm.*'` only matches values starting with `mmm`, so the row groups
+    /// holding `aaa` and `zzz` cannot contain a matching row.
+    #[tokio::test]
+    async fn test_write_flat_read_with_regex_prefix_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(sst_region_metadata());
+
+        // One row group per tag value.
+        let flat_source = new_flat_source_from_record_batches(vec![
+            new_record_batch_by_range(&["aaa", "d"], 0, 50),
+            new_record_batch_by_range(&["mmm", "d"], 50, 100),
+            new_record_batch_by_range(&["zzz", "d"], 100, 150),
+        ]);
+        let write_opts = WriteOptions {
+            row_group_size: 50,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path,
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        assert_eq!(150, info.num_rows);
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+
+        // The answer without pruning, one batch per row group.
+        let mut all_reader = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .build()
+        .await
+        .unwrap()
+        .unwrap();
+        let mut all_batches = Vec::new();
+        while let Some(batch) = all_reader.next_record_batch().await.unwrap() {
+            all_batches.push(batch);
+        }
+        assert_eq!(3, all_batches.len());
+
+        let preds = vec![Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(col("tag_0")),
+            op: Operator::RegexMatch,
+            right: Box::new(lit("^mmm.*")),
+        })];
+        let builder =
+            ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
+                .predicate(Some(Predicate::new(preds)));
+        let mut metrics = ReaderMetrics::default();
+        let (context, selection) = builder
+            .build_reader_input(&mut metrics)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = ParquetReader::new(Arc::new(context), selection)
+            .await
+            .unwrap();
+        check_record_batch_reader_result(&mut reader, &all_batches[1..2]).await;
+
+        assert_eq!(metrics.filter_metrics.rg_total, 3);
+        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 2);
+    }
+
     #[tokio::test]
     async fn test_reader_prefilter_with_outer_selection_and_trailing_filtered_rows() {
         let mut env = TestEnv::new().await;

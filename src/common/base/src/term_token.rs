@@ -22,6 +22,7 @@ use std::ops::Range;
 
 use icu_properties::props::Script;
 use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
+use regex_syntax::hir::{Hir, HirKind, Look, LookSet};
 
 /// Classes of characters that decide where `matches_term` sees a word boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +178,49 @@ pub fn extract_like_probes(pattern: &str) -> Vec<String> {
     probes
 }
 
+/// Returns a string every text matching `pattern` starts with, if the pattern proves one.
+///
+/// Only a `^`-anchored pattern whose first element is literal yields a prefix, so `^abc.*` gives
+/// `abc` and `^a[0-9]` gives `a`. A pattern without that anchor, or one starting with an
+/// alternation, a repetition or a class, gives nothing: the texts it matches need not share a
+/// prefix. So does a pattern with a multiline or CRLF `^`, which also matches right after a
+/// newline, and a case-insensitive literal, which case folding rewrites as a character class. An
+/// unparsable pattern gives nothing.
+pub fn extract_anchored_prefix(pattern: &str) -> Option<String> {
+    let hir = regex_syntax::Parser::new().parse(pattern).ok()?;
+    // `^` translates to `Look::Start` unless `(?m)` or `(?R)` widen it to an anchor that also
+    // matches after a newline.
+    let looks = hir.properties().look_set();
+    if looks.contains(Look::StartLF) || looks.contains(Look::StartCRLF) {
+        return None;
+    }
+    // Every match must pass exactly this one anchor before consuming any text.
+    if hir.properties().look_set_prefix() != LookSet::singleton(Look::Start) {
+        return None;
+    }
+    let literal = leading_literal(&hir)?;
+    let prefix = std::str::from_utf8(literal).ok()?;
+    (!prefix.is_empty()).then(|| prefix.to_owned())
+}
+
+/// Returns the bytes of the element `hir` matches first, looking through capture groups, or `None`
+/// if that element is not a literal.
+fn leading_literal(hir: &Hir) -> Option<&[u8]> {
+    match hir.kind() {
+        HirKind::Literal(literal) => Some(&literal.0),
+        HirKind::Capture(capture) => leading_literal(&capture.sub),
+        HirKind::Concat(nodes) => {
+            let nodes = match nodes.split_first() {
+                // The start-of-text anchor `extract_anchored_prefix` already required.
+                Some((first, rest)) if matches!(first.kind(), HirKind::Look(Look::Start)) => rest,
+                _ => nodes.as_slice(),
+            };
+            leading_literal(nodes.first()?)
+        }
+        _ => None,
+    }
+}
+
 /// Pushes the tokens of `literal` that stay whole tokens wherever `literal`
 /// occurs. A side is bounded when the character beyond it can't extend the
 /// adjacent run.
@@ -255,6 +299,47 @@ mod tests {
         ];
         for (term, expected) in cases {
             assert_eq!(extract_term_probes(term), expected, "term: {term}");
+        }
+    }
+
+    #[test]
+    fn test_anchored_prefix() {
+        let cases: [(&str, Option<&str>); 13] = [
+            ("^abc.*", Some("abc")),
+            ("^abc$", Some("abc")),
+            ("^a[0-9]", Some("a")),
+            ("^(abc)x", Some("abc")),
+            // A flag after the literal cannot reach it.
+            ("^abc(?i)def", Some("abc")),
+            // `^` alone requires nothing of the text.
+            ("^", None),
+            ("", None),
+            // Unanchored, or anchored only at the end.
+            ("abc", None),
+            ("(abc)", None),
+            ("abc$", None),
+            // A multiline `^` matches after a newline inside the text.
+            ("(?m)^abc", None),
+            ("^(?m)^abc", None),
+            // A case-insensitive literal matches text that does not start with `abc`.
+            ("(?i)^abc", None),
+        ];
+        for (pattern, expected) in cases {
+            assert_eq!(
+                expected.map(str::to_string),
+                extract_anchored_prefix(pattern),
+                "pattern: {pattern}"
+            );
+        }
+
+        // The prefix is returned as is, including a scalar the successor has to carry into.
+        assert_eq!(
+            Some("ab\u{ff}".to_string()),
+            extract_anchored_prefix("^ab\u{ff}")
+        );
+
+        for pattern in ["^a|^b", "^(abc)?", "^[abc]", "^\\d+abc", "abc(", "*"] {
+            assert_eq!(None, extract_anchored_prefix(pattern), "pattern: {pattern}");
         }
     }
 

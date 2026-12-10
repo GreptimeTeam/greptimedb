@@ -244,6 +244,7 @@ rcgen = "0.13.2"
 ref-cast = "1"
 regex = "1.12"
 regex-automata = "0.4"
+regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = [
     "form",
     "json",
