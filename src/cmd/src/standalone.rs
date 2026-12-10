@@ -1413,7 +1413,10 @@ mod tests {
         };
 
         let options = cmd
-            .load_options(&GlobalOptions::default())
+            .load_options(&GlobalOptions {
+                strict_config: true,
+                ..Default::default()
+            })
             .unwrap()
             .component;
         let fe_opts = options.frontend_options();

@@ -173,7 +173,7 @@ fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
         "-c",
         file.path().to_str().unwrap(),
     ])
-    .load_options(&GlobalOptions::default())
+    .load_options(&strict_options())
     .unwrap();
     let mito = find_mito(&opts.component.region_engine);
     assert!(mito.enable_write_cache);
@@ -198,7 +198,7 @@ fn test_datanode_startup_loads_quoted_source_paths() {
     )
     .unwrap();
     let opts = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
-        .load_options(&GlobalOptions::default())
+        .load_options(&strict_options())
         .unwrap();
     assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
     let mito = find_mito(&opts.component.region_engine);
@@ -296,9 +296,10 @@ fn test_startup_rejects_positional_struct_sequences() {
 fn test_standalone_startup_loads_enum_tables_and_rejects_unknown_variants() {
     let mut file = create_named_temp_file();
     file.write_all(br#""mysql.tls.mode.require" = {}"#).unwrap();
-    cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
-        .load_options(&GlobalOptions::default())
+    let opts = cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&strict_options())
         .unwrap();
+    assert_eq!(opts.component.mysql.tls.mode, TlsMode::Require);
 
     // The variant name is checked while loading, before the key check runs.
     let mut file = create_named_temp_file();
@@ -334,7 +335,7 @@ fn test_startup_accepts_removed_kafka_index_options() {
     )
     .unwrap();
 
-    let global = GlobalOptions::default();
+    let global = strict_options();
     let datanode = cmd::datanode::Command::parse_from(
         start_args("datanode", file.path())
             .into_iter()
@@ -352,18 +353,19 @@ fn test_metasrv_startup_loads_quoted_unit_variant_and_event_types() {
         br#"
         "backend.memory_store" = {}
         "event_recorder.event_types[0]" = "create_database"
-        "event_recorder.event_types[1]" = "create_database"
+        "event_recorder.event_types[1]" = "drop_database"
         "#,
     )
     .unwrap();
 
     let opts = cmd::metasrv::Command::parse_from(start_args("metasrv", file.path()))
-        .load_options(&GlobalOptions::default())
+        .load_options(&strict_options())
         .unwrap();
     assert_eq!(opts.component.backend, BackendImpl::MemoryStore);
     let event_types = &opts.component.event_recorder.event_types;
     assert!(event_types.allows("create_database"));
-    assert!(!event_types.allows("drop_database"));
+    assert!(event_types.allows("drop_database"));
+    assert!(!event_types.allows("create_table"));
 }
 
 #[test]
@@ -1180,7 +1182,7 @@ fn test_load_removed_histogram_options() {
         )
         .unwrap();
 
-        let global = GlobalOptions::default();
+        let global = strict_options();
         let frontend = cmd::frontend::Command::parse_from(start_args("frontend", config.path()))
             .load_options(&global)
             .unwrap();
@@ -1363,11 +1365,11 @@ fn test_load_metric_config_with_removed_sparse_primary_key_encoding() {
         [[region_engine]]
         [region_engine.metric]
         sparse_primary_key_encoding = false
-        flush_metadata_region_interval = "30s"
+        flush_metadata_region_interval = "45s"
     "#;
     write!(file, "{}", toml_str).unwrap();
 
-    let global = GlobalOptions::default();
+    let global = strict_options();
     let datanode = cmd::datanode::Command::parse_from(
         start_args("datanode", file.path())
             .into_iter()
@@ -1391,7 +1393,7 @@ fn test_load_metric_config_with_removed_sparse_primary_key_encoding() {
             .expect("metric engine config should be present");
         assert_eq!(
             metric.flush_metadata_region_interval,
-            Duration::from_secs(30)
+            Duration::from_secs(45)
         );
     }
 }
