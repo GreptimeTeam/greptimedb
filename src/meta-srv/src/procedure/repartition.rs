@@ -74,6 +74,8 @@ use crate::procedure::repartition::utils::{is_group_committed, rollback_group_me
 use crate::service::mailbox::MailboxRef;
 
 #[cfg(test)]
+mod rollback_keeps_route_test;
+#[cfg(test)]
 pub mod test_util;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -676,6 +678,7 @@ impl RepartitionProcedure {
             &current_region_routes,
             &allocated_region_ids,
         );
+        let mut removable_region_ids = allocated_region_ids.clone();
         if !allocated_region_routes.is_empty() {
             let table = TableName {
                 catalog_name: self.context.persistent_ctx.catalog_name.clone(),
@@ -684,21 +687,32 @@ impl RepartitionProcedure {
             };
             // Memory guards are not required here,
             // because the table metadata still contains routes for the deallocating regions.
-            if let Err(err) = DeallocateRegion::deallocate_regions(
-                &self.context.node_manager,
-                &self.context.leader_region_registry,
-                table,
-                table_id,
-                &allocated_region_routes,
-            )
-            .await
-            {
-                warn!(err; "Failed to drop allocated regions during repartition rollback, table_id: {}, regions: {:?}", table_id, allocated_region_ids);
+            // Drop one region at a time: a region whose physical drop fails keeps its route, so
+            // the route set only loses the regions that are really gone.
+            for region_route in &allocated_region_routes {
+                let region_id = region_route.region.id;
+                if let Err(err) = DeallocateRegion::deallocate_regions(
+                    &self.context.node_manager,
+                    &self.context.leader_region_registry,
+                    table.clone(),
+                    table_id,
+                    std::slice::from_ref(region_route),
+                )
+                .await
+                {
+                    error!(
+                        err;
+                        "Failed to drop the allocated region during repartition rollback, keeping its route, table_id: {}, region_id: {}",
+                        table_id,
+                        region_id
+                    );
+                    removable_region_ids.remove(&region_id);
+                }
             }
         }
 
         let new_region_routes =
-            DeallocateRegion::generate_region_routes(&current_region_routes, &allocated_region_ids);
+            DeallocateRegion::generate_region_routes(&current_region_routes, &removable_region_ids);
 
         if new_region_routes != *original_region_routes {
             self.context
@@ -1437,7 +1451,7 @@ mod tests {
     async fn test_repartition_rollback_removes_allocated_routes_from_dispatch() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
@@ -1505,7 +1519,7 @@ mod tests {
     async fn assert_rollback_keeps_the_committed_group(state: Box<dyn State>) {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let route = |region_number, expr: &str| {
             test_region_route(RegionId::new(table_id, region_number), expr)
@@ -1641,7 +1655,7 @@ mod tests {
     async fn test_repartition_rollback_removes_allocated_routes_from_allocate() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
@@ -1693,7 +1707,7 @@ mod tests {
     async fn test_repartition_rollback_from_collect_only_removes_failed_allocated_routes() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
@@ -1791,7 +1805,7 @@ mod tests {
     async fn test_repartition_rollback_from_collect_restores_failed_group_metadata_only() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
@@ -1922,7 +1936,7 @@ mod tests {
     async fn test_repartition_rollback_from_collect_restores_unknown_group_metadata() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
@@ -2011,7 +2025,7 @@ mod tests {
     async fn test_repartition_rollback_is_idempotent() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
@@ -2084,7 +2098,7 @@ mod tests {
     async fn test_repartition_rollback_from_collect_restores_failed_merge_group_metadata_only() {
         let env = TestingEnv::new();
         let table_id = 1024;
-        let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
+        let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
         let ddl_ctx = env.ddl_context(node_manager);
         let original_region_routes = vec![
             test_region_route(
