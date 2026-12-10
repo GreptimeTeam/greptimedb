@@ -408,42 +408,9 @@ mod tests {
         env.procedure_manager().stop().await.unwrap();
     }
 
-    struct RecoveryGate {
-        store: common_meta::state_store::KvStateStore,
-        entered: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-    }
-
-    #[async_trait::async_trait]
-    impl common_procedure::store::state_store::StateStore for RecoveryGate {
-        async fn put(&self, key: &str, value: Vec<u8>) -> common_procedure::Result<()> {
-            self.store.put(key, value).await
-        }
-
-        async fn walk_top_down(
-            &self,
-            path: &str,
-        ) -> common_procedure::Result<common_procedure::store::state_store::KeyValueStream>
-        {
-            if path == "procedure/" {
-                self.entered.notify_one();
-                self.release.notified().await;
-            }
-            self.store.walk_top_down(path).await
-        }
-
-        async fn batch_delete(&self, keys: &[String]) -> common_procedure::Result<()> {
-            self.store.batch_delete(keys).await
-        }
-
-        async fn delete(&self, key: &str) -> common_procedure::Result<()> {
-            self.store.delete(key).await
-        }
-    }
-
     #[tokio::test]
     async fn test_drain_admission_waits_for_recovery_and_rejects_running_task() {
-        use crate::procedure::region_migration::test_util::TestingEnv;
+        use crate::procedure::region_migration::test_util::{RecoveryGate, TestingEnv};
         use common_procedure::local::{LocalManager, ManagerConfig};
         use common_procedure::store::ProcedureMessage;
         use common_procedure::test_util::InMemoryPoisonStore;
@@ -474,11 +441,7 @@ mod tests {
             context: Default::default(),
         };
         drop(original);
-        let store = Arc::new(RecoveryGate {
-            store: common_meta::state_store::KvStateStore::new(env.env.kv_backend()),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        });
+        let store = Arc::new(RecoveryGate::new(env.env.kv_backend()));
         store
             .put(
                 &format!("procedure/{id}/0000000000.step"),
