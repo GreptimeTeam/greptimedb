@@ -5222,7 +5222,6 @@ ttl = "2months 29days 2h 52m 48s"
 
 [promql_rollup_cache]
 enable = false
-chunk = "5m"
 tail = "5m"
 ttl = "30m"
 "#,
