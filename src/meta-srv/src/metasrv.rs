@@ -211,6 +211,15 @@ impl Default for BackendClientOptions {
     }
 }
 
+/// Largest accepted value for [`MysqlPoolOptions::max_connections`] and
+/// [`PostgresPoolOptions::max_size`].
+///
+/// sqlx and deadpool allocate the storage for the maximum number of pool slots when the
+/// pool is created, so a larger value fails inside the library at startup instead of as a
+/// configuration error.
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+pub const MAX_POOL_CONNECTIONS: u32 = 65_535;
+
 /// Connection pool options for the MySQL metadata backend.
 ///
 /// Metasrv opens one pool for metadata and one for leader election, and both
@@ -220,12 +229,17 @@ impl Default for BackendClientOptions {
 #[serde(default)]
 pub struct MysqlPoolOptions {
     /// The maximum number of connections a pool maintains.
+    ///
+    /// It must not exceed [`MAX_POOL_CONNECTIONS`].
     pub max_connections: u32,
     /// The minimum number of connections a pool keeps open.
     ///
     /// It must not exceed `max_connections`.
     pub min_connections: u32,
     /// The maximum time to wait for a connection from the pool.
+    ///
+    /// `0s` is rejected: sqlx has no unlimited acquire, and a zero budget fails the first
+    /// connection at startup.
     #[serde(with = "humantime_serde")]
     pub acquire_timeout: Duration,
     /// The maximum time an idle connection stays in the pool before it is closed.
@@ -267,11 +281,13 @@ impl Default for MysqlPoolOptions {
 pub struct PostgresPoolOptions {
     /// The maximum number of connections a pool maintains.
     ///
-    /// Defaults to the number of physical CPU cores × 4.
+    /// Defaults to the number of physical CPU cores × 4. It must not exceed
+    /// [`MAX_POOL_CONNECTIONS`].
     pub max_size: usize,
-    /// The maximum time to wait for a connection from the pool.
+    /// The maximum time to wait for a free slot in the pool.
     ///
-    /// Set to `0s` for no timeout.
+    /// Checking or creating the connection afterwards is bounded by `recycle_timeout` and
+    /// `create_timeout`. Set to `0s` for no timeout.
     #[serde(with = "humantime_serde")]
     pub wait_timeout: Duration,
     /// The maximum time to create a new connection.

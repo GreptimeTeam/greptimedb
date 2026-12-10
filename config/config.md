@@ -516,15 +516,15 @@
 | `backend_client.keep_alive_interval` | String | `10s` | The keep alive interval for backend client. |
 | `backend_client.connect_timeout` | String | `3s` | The connect timeout for backend client. |
 | `mysql_pool` | -- | -- | Connection pool options for the MySQL metadata backend.<br/>Metasrv opens one pool for metadata and one for leader election, and both use these options,<br/>so a metasrv holds up to twice `max_connections`.<br/>Configuring this section with any other `backend` is rejected at startup. |
-| `mysql_pool.max_connections` | Integer | `10` | The maximum number of connections in each pool. |
+| `mysql_pool.max_connections` | Integer | `10` | The maximum number of connections in each pool. At most 65535. |
 | `mysql_pool.min_connections` | Integer | `0` | The minimum number of connections each pool keeps open.<br/>It must not exceed `max_connections`. |
-| `mysql_pool.acquire_timeout` | String | `30s` | The maximum time to wait for a connection from the pool. |
+| `mysql_pool.acquire_timeout` | String | `30s` | The maximum time to wait for a connection from the pool.<br/>`0s` is rejected: sqlx has no unlimited acquire, and a zero budget fails the first connection. |
 | `mysql_pool.idle_timeout` | String | `10m` | The maximum time an idle connection stays in the pool before it is closed.<br/>Set to `0s` to keep idle connections until `max_lifetime` retires them. |
 | `mysql_pool.max_lifetime` | String | `30m` | The maximum lifetime of a connection. An expired connection is closed when it returns to the pool.<br/>Set to `0s` to keep connections until `idle_timeout` closes them. |
 | `mysql_pool.test_before_acquire` | Bool | `true` | Whether to ping a connection before the pool hands it out. |
 | `postgres_pool` | -- | -- | Connection pool options for the PostgreSQL metadata backend.<br/>Metasrv opens one pool for metadata and one for leader election, and both use these options,<br/>so a metasrv holds up to twice `max_size`.<br/>Configuring this section with any other `backend` is rejected at startup. |
-| `postgres_pool.max_size` | Integer | Auto | The maximum number of connections in each pool.<br/>Defaults to the number of physical CPU cores × 4. |
-| `postgres_pool.wait_timeout` | String | `0s` | The maximum time to wait for a connection from the pool.<br/>Set to `0s` for no timeout. |
+| `postgres_pool.max_size` | Integer | Auto | The maximum number of connections in each pool. At most 65535.<br/>Defaults to the number of physical CPU cores × 4. |
+| `postgres_pool.wait_timeout` | String | `0s` | The maximum time to wait for a free slot in the pool.<br/>Checking or creating the connection afterwards is bounded by `recycle_timeout` and `create_timeout`.<br/>Set to `0s` for no timeout. |
 | `postgres_pool.create_timeout` | String | `0s` | The maximum time to create a new connection.<br/>Set to `0s` for no timeout. |
 | `postgres_pool.recycle_timeout` | String | `0s` | The maximum time to check a connection before the pool hands it out.<br/>Set to `0s` for no timeout. |
 | `grpc` | -- | -- | The gRPC server options. |

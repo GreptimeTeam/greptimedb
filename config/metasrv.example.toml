@@ -158,12 +158,13 @@ ca_cert_path = ""
 ## so a metasrv holds up to twice `max_connections`.
 ## Configuring this section with any other `backend` is rejected at startup.
 #+ [mysql_pool]
-## The maximum number of connections in each pool.
+## The maximum number of connections in each pool. At most 65535.
 #+ max_connections = 10
 ## The minimum number of connections each pool keeps open.
 ## It must not exceed `max_connections`.
 #+ min_connections = 0
 ## The maximum time to wait for a connection from the pool.
+## `0s` is rejected: sqlx has no unlimited acquire, and a zero budget fails the first connection.
 #+ acquire_timeout = "30s"
 ## The maximum time an idle connection stays in the pool before it is closed.
 ## Set to `0s` to keep idle connections until `max_lifetime` retires them.
@@ -179,11 +180,12 @@ ca_cert_path = ""
 ## so a metasrv holds up to twice `max_size`.
 ## Configuring this section with any other `backend` is rejected at startup.
 #+ [postgres_pool]
-## The maximum number of connections in each pool.
+## The maximum number of connections in each pool. At most 65535.
 ## Defaults to the number of physical CPU cores × 4.
 ## @toml2docs:none-default="Auto"
 #+ max_size = 16
-## The maximum time to wait for a connection from the pool.
+## The maximum time to wait for a free slot in the pool.
+## Checking or creating the connection afterwards is bounded by `recycle_timeout` and `create_timeout`.
 ## Set to `0s` for no timeout.
 #+ wait_timeout = "0s"
 ## The maximum time to create a new connection.

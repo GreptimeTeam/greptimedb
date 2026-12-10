@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common_meta::election::ElectionRef;
 use common_meta::election::rds::mysql::{ElectionMysqlClient, MySqlElection};
@@ -24,7 +24,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlSslMode};
 
 use crate::error::{self, Result};
-use crate::metasrv::MysqlPoolOptions;
+use crate::metasrv::{MAX_POOL_CONNECTIONS, MysqlPoolOptions};
 
 async fn setup_mysql_options(
     store_addrs: &[String],
@@ -110,9 +110,30 @@ pub async fn create_mysql_pool(
         }
     );
     ensure!(
+        pool_options.max_connections <= MAX_POOL_CONNECTIONS,
+        error::InvalidArgumentsSnafu {
+            err_msg: format!("mysql_pool.max_connections must not exceed {MAX_POOL_CONNECTIONS}"),
+        }
+    );
+    ensure!(
         pool_options.min_connections <= pool_options.max_connections,
         error::InvalidArgumentsSnafu {
             err_msg: "mysql_pool.min_connections must not exceed mysql_pool.max_connections",
+        }
+    );
+    ensure!(
+        !pool_options.acquire_timeout.is_zero(),
+        error::InvalidArgumentsSnafu {
+            err_msg: "mysql_pool.acquire_timeout must be greater than 0",
+        }
+    );
+    // sqlx adds the timeout to `Instant::now()` and panics when the result is not representable.
+    ensure!(
+        Instant::now()
+            .checked_add(pool_options.acquire_timeout)
+            .is_some(),
+        error::InvalidArgumentsSnafu {
+            err_msg: "mysql_pool.acquire_timeout is too large for the clock",
         }
     );
     let pool = sqlx::mysql::MySqlPoolOptions::from(pool_options)
@@ -225,25 +246,55 @@ mod tests {
         assert_eq!(opts.get_max_lifetime(), None);
     }
 
+    /// Builds the pool from invalid options and returns the error message.
+    async fn rejection_message(cfg: &MysqlPoolOptions) -> String {
+        let addrs = ["mysql://127.0.0.1:1/unused".to_string()];
+        let err = create_mysql_pool(&addrs, None, cfg)
+            .await
+            .expect_err("invalid pool options must be rejected");
+        assert!(matches!(err, error::Error::InvalidArguments { .. }));
+        err.to_string()
+    }
+
     #[tokio::test]
     async fn test_invalid_pool_options_are_rejected_before_connecting() {
-        let addrs = ["mysql://127.0.0.1:1/unused".to_string()];
         let cfg = MysqlPoolOptions {
             max_connections: 0,
             ..Default::default()
         };
-        let err = create_mysql_pool(&addrs, None, &cfg).await.unwrap_err();
-        assert!(matches!(err, error::Error::InvalidArguments { .. }));
-        assert!(err.to_string().contains("max_connections"));
+        assert!(rejection_message(&cfg).await.contains("greater than 0"));
+
+        // sqlx allocates the idle queue for `max_connections` when the pool is created.
+        let cfg = MysqlPoolOptions {
+            max_connections: MAX_POOL_CONNECTIONS + 1,
+            ..Default::default()
+        };
+        assert!(rejection_message(&cfg).await.contains("must not exceed"));
 
         let cfg = MysqlPoolOptions {
             max_connections: 20,
             min_connections: 21,
             ..pool_options()
         };
-        let err = create_mysql_pool(&addrs, None, &cfg).await.unwrap_err();
-        assert!(matches!(err, error::Error::InvalidArguments { .. }));
-        assert!(err.to_string().contains("min_connections"));
+        assert!(rejection_message(&cfg).await.contains("min_connections"));
+
+        // sqlx has no unlimited acquire: a zero budget fails the first connection.
+        let cfg = MysqlPoolOptions {
+            acquire_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(
+            rejection_message(&cfg)
+                .await
+                .contains("acquire_timeout must be greater")
+        );
+
+        // sqlx adds the timeout to `Instant::now()` without checking for overflow.
+        let cfg = MysqlPoolOptions {
+            acquire_timeout: Duration::from_secs(u64::MAX),
+            ..Default::default()
+        };
+        assert!(rejection_message(&cfg).await.contains("too large"));
     }
 
     #[tokio::test]

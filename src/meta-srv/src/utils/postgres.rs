@@ -34,7 +34,7 @@ use tokio_postgres::NoTls;
 use tokio_postgres::config::Host;
 
 use crate::error::{self, Result};
-use crate::metasrv::PostgresPoolOptions;
+use crate::metasrv::{MAX_POOL_CONNECTIONS, PostgresPoolOptions};
 
 /// Converts [`TlsOption`] to [`PgTlsOption`] to avoid circular dependencies
 fn convert_tls_option(tls_option: &TlsOption) -> PgTlsOption {
@@ -93,6 +93,12 @@ pub async fn create_postgres_pool(
         pool_options.max_size > 0,
         error::InvalidArgumentsSnafu {
             err_msg: "postgres_pool.max_size must be greater than 0",
+        }
+    );
+    ensure!(
+        pool_options.max_size <= MAX_POOL_CONNECTIONS as usize,
+        error::InvalidArgumentsSnafu {
+            err_msg: format!("postgres_pool.max_size must not exceed {MAX_POOL_CONNECTIONS}"),
         }
     );
     cfg.pool = Some(pool_options.into());
@@ -267,18 +273,30 @@ mod tests {
         assert_eq!(opts.timeouts.recycle, defaults.timeouts.recycle);
     }
 
+    /// Builds the pool from invalid options and returns the error message.
+    async fn rejection_message(cfg: &PostgresPoolOptions) -> String {
+        let addrs = ["host=127.0.0.1 port=1 dbname=unused".to_string()];
+        let err = create_postgres_pool(&addrs, None, cfg, None)
+            .await
+            .expect_err("invalid pool options must be rejected");
+        assert!(matches!(err, error::Error::InvalidArguments { .. }));
+        err.to_string()
+    }
+
     #[tokio::test]
     async fn test_invalid_pool_options_are_rejected_before_creating_pool() {
-        let addrs = ["host=127.0.0.1 port=1 dbname=unused".to_string()];
         let cfg = PostgresPoolOptions {
             max_size: 0,
             ..Default::default()
         };
-        let err = create_postgres_pool(&addrs, None, &cfg, None)
-            .await
-            .expect_err("postgres_pool.max_size must be greater than 0");
-        assert!(matches!(err, error::Error::InvalidArguments { .. }));
-        assert!(err.to_string().contains("max_size"));
+        assert!(rejection_message(&cfg).await.contains("greater than 0"));
+
+        // deadpool allocates the slot storage for `max_size` when the pool is created.
+        let cfg = PostgresPoolOptions {
+            max_size: MAX_POOL_CONNECTIONS as usize + 1,
+            ..Default::default()
+        };
+        assert!(rejection_message(&cfg).await.contains("must not exceed"));
     }
 
     #[tokio::test]
