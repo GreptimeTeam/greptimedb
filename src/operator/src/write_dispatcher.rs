@@ -1019,6 +1019,9 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
             .filter_map(|request| request.rows.as_ref())
             .map(|rows| rows.rows.len())
             .sum(),
+        // The record-batch header length is the payload's row count, so the payload is not
+        // decoded. Headers come from `record_batch_to_ipc`; storage cannot write a batch whose
+        // header does not parse, so the 0 fallback never meets a successful acknowledgement.
         Some(Body::BulkInsert(BulkInsertRequest {
             body: Some(bulk_insert_request::Body::ArrowIpc(data)),
             ..

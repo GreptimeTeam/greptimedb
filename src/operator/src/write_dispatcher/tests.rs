@@ -497,6 +497,53 @@ async fn test_bulk_progress_records_acknowledged_rows() {
 }
 
 #[tokio::test]
+async fn test_bulk_progress_survives_route_refresh() {
+    // A stale partition expr version makes the refreshed partitioner rebuild the payload
+    // and filter its attribution by the partition mask; the current version keeps both.
+    for stale in [false, true] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+        let backend = test_util::prepare_mocked_backend().await;
+        test_util::create_partition_rule_manager(backend.clone()).await;
+        update_table_leader(&backend, &server.peer).await;
+        let (partition_manager, table_info_cache, registry, catalog_manager) =
+            create_routing_caches(backend);
+        let table_info = table_info_cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = partition_manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let invalidator = Arc::new(RecordingCacheInvalidator {
+            inner: Some(registry),
+            ..Default::default()
+        });
+        let clients = Arc::new(NodeClients::new(ChannelConfig::default()));
+        let dispatcher = WriteDispatcher::new(clients, partition_manager).with_retry(
+            build_retry_options(1),
+            catalog_manager,
+            invalidator,
+        );
+        let version = if stale { Some(0) } else { versions[&2] };
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, versions[&1], &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, version, &[11, 12, 13]),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(progress.written(), 3, "stale={stale}");
+    }
+}
+
+#[tokio::test]
 async fn test_direct_partial_reports_the_lowest_failed_entry() {
     /// Reports its failed entries out of entry order, like a metric engine batch.
     #[derive(Clone)]
