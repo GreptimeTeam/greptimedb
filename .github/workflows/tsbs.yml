@@ -94,7 +94,7 @@ on:
         default: 6
         required: true
       validation_timeout_seconds:
-        description: Timeout per SQL correctness probe in seconds (1..3600)
+        description: Socket timeout for SQL correctness probes in seconds (1..3600)
         type: number
         default: 300
         required: true
@@ -144,6 +144,7 @@ jobs:
       influxdb3: ${{ steps.inputs.outputs.influxdb3 }}
       system_disk_gib: ${{ steps.runtime.outputs.system_disk_gib }}
       o11ybench_ref: ${{ steps.tools.outputs.revision }}
+      tsbs_ref: ${{ steps.tools.outputs.tsbs_ref }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -239,8 +240,9 @@ jobs:
       run: |
         test -f o11ybench/docker/tsbs-runtime/Dockerfile
         bash -n o11ybench/scripts/tsbs/ci.sh
-        python3 o11ybench/scripts/tsbs/check_report.py
-        python3 o11ybench/scripts/run_tsbs.py --profile "$DATASET" --tsbs tsbs --output plan
+        python3 o11ybench/scripts/check_tsbs_report.py
+        tsbs_ref=$(python3 o11ybench/scripts/run_tsbs.py --profile "$DATASET" --tsbs tsbs --output plan | jq -er '.revision | select(test("^[a-f0-9]{40}$"))')
+        echo "tsbs_ref=$tsbs_ref" >> "$GITHUB_OUTPUT"
         echo "revision=$(git -C o11ybench rev-parse HEAD)" >> "$GITHUB_OUTPUT"
     - name: Configure AWS credentials for ECR Public
       if: startsWith(env.REQUESTED_RUNTIME_IMAGE, 'public.ecr.aws/')
@@ -353,7 +355,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         repository: GreptimeTeam/tsbs
-        ref: f5ab8c5f6dab88a7105f499234e33ffc27c737a8
+        ref: ${{ needs.validate.outputs.tsbs_ref }}
         path: tsbs
         persist-credentials: false
     - name: Configure AWS credentials for ECR Public
@@ -407,6 +409,24 @@ jobs:
         if [[ "$RUN_GREPTIMEDB" == true ]]; then resolve GREPTIMEDB_IMAGE "greptime/greptimedb:$GREPTIMEDB_TAG"; fi
         if [[ "$COMPARE_GREPTIMEDB" == true ]]; then resolve BASELINE_IMAGE "greptime/greptimedb:$BASELINE_GREPTIMEDB_TAG"; fi
         if [[ "$RUN_CORE" == true ]]; then resolve INFLUXDB3_IMAGE influxdb:3.11.1-core@sha256:12d4537ff34a7906641be428010550d584a8660f5ab1017aad87a34b499981c2; fi
+    - name: Probe selected S3 prefixes before generating data
+      if: inputs.greptimedb_storage != 'file'
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      run: |
+        bash o11ybench/scripts/tsbs/ci.sh probe greptimedb-s3
+        if [[ "$COMPARE_GREPTIMEDB" == true ]]; then
+          bash o11ybench/scripts/tsbs/ci.sh probe baseline-s3
+        fi
+    - name: Preserve verified prefix ownership for independent teardown
+      if: inputs.greptimedb_storage != 'file'
+      uses: actions/upload-artifact@v4
+      with:
+        name: tsbs-s3-probes-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ env.RUN_ROOT }}/metadata/*-s3-storage/s3-probe.json
+        if-no-files-found: error
+        retention-days: 1
     - name: Generate selected dataset once
       id: generate
       run: bash o11ybench/scripts/tsbs/ci.sh generate
@@ -503,3 +523,29 @@ jobs:
         AWS_EC2_RUNNER_NAME: ${{ needs.provision.outputs.runner_name }}
         AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
       run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
+
+    - name: Download successful S3 probes
+      if: always() && inputs.provider == 'AWS' && inputs.greptimedb_storage != 'file'
+      uses: actions/download-artifact@v4
+      with:
+        pattern: tsbs-s3-probes-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/tsbs-s3-probes
+        merge-multiple: true
+    - name: Recover current objects from verified TSBS prefixes
+      if: always() && inputs.provider == 'AWS' && inputs.greptimedb_storage != 'file'
+      env:
+        OWNER: o11ybench-tsbs-${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        for arm in greptimedb-s3 baseline-s3; do
+          proof="$RUNNER_TEMP/tsbs-s3-probes/$arm-storage/s3-probe.json"
+          [[ -f "$proof" ]] || continue
+          prefix="o11ybench/$OWNER/$arm/"
+          jq -e --arg bucket "$S3_BUCKET" --arg region "$S3_REGION" --arg root "$prefix" '
+            .action == "probe" and .passed == true and .storage.type == "s3"
+            and .storage.bucket == $bucket and .storage.region == $region
+            and .storage.root == $root and .storage.endpoint == ""' "$proof" >/dev/null
+          aws s3 rm "s3://$S3_BUCKET/$prefix" --recursive --region "$S3_REGION" --only-show-errors
+          count=$(aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$prefix" --region "$S3_REGION" --max-keys 1 --no-paginate --query KeyCount --output text)
+          [[ "$count" == 0 ]]
+        done
