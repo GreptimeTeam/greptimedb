@@ -378,17 +378,18 @@ impl WriteDispatcher {
                     },
                 }
             };
-            match &mut attempt {
-                WriteAttempt::Success(response) => {
-                    if let Some(progress) = progress {
-                        progress.add_written(response.affected_rows);
+            if let Some(progress) = progress {
+                match &mut attempt {
+                    WriteAttempt::Success(response) => progress.add_written(response.affected_rows),
+                    WriteAttempt::Failed {
+                        request: Some(write),
+                        ..
+                    } => {
+                        write.attribution =
+                            direct_attribution(&write.request, Some(progress.clone()))
                     }
+                    WriteAttempt::Failed { request: None, .. } => {}
                 }
-                WriteAttempt::Failed {
-                    request: Some(write),
-                    ..
-                } => write.attribution = direct_attribution(&write.request, progress.cloned()),
-                WriteAttempt::Failed { request: None, .. } => {}
             }
             return vec![(owners.into_iter().flatten().collect(), attempt)];
         }

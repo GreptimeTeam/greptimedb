@@ -469,7 +469,6 @@ async fn test_direct_partial_progress_with_and_without_retries() {
 
 #[tokio::test]
 async fn test_bulk_progress_records_acknowledged_rows() {
-    // (max retries, retryable failures before region 2 succeeds)
     for (max_retries, region_2_failures) in [(0, 0), (1, 0), (1, 1)] {
         let server = RegionTestServer::start().await;
         server.fail_region(1, [RetryHint::Retryable; 2]);
