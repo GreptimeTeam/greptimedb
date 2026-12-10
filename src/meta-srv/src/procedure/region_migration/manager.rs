@@ -812,14 +812,14 @@ mod test {
     use common_procedure::store::ProcedureMessage;
     use common_procedure::store::state_store::StateStore;
     use common_procedure::test_util::InMemoryPoisonStore;
-    use common_procedure::{LockKey, Procedure, ProcedureManager, Status};
+    use common_procedure::{LockKey, Procedure, ProcedureManager};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::procedure::region_migration::test_util::{
         TestRegionFollowerMigrationProcedureFactory, TestingEnv, new_persistent_context,
     };
-    use crate::procedure::test_util::RecoveryGate;
+    use crate::procedure::test_util::{RecoveryGate, hold_lock};
 
     #[tokio::test]
     async fn test_build_mixed_role_batches() {
@@ -1194,37 +1194,6 @@ mod test {
         procedure_manager.stop().await.unwrap();
     }
 
-    /// Holds a region's write lock until `release` is notified.
-    struct HoldRegionLock {
-        region_id: RegionId,
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl Procedure for HoldRegionLock {
-        fn type_name(&self) -> &str {
-            "test-hold-region-lock"
-        }
-
-        async fn execute(
-            &mut self,
-            _: &common_procedure::Context,
-        ) -> common_procedure::Result<Status> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(Status::done())
-        }
-
-        fn dump(&self) -> common_procedure::Result<String> {
-            Ok(String::new())
-        }
-
-        fn lock_key(&self) -> LockKey {
-            LockKey::new([RegionLock::Write(self.region_id).into()])
-        }
-    }
-
     #[tokio::test]
     async fn test_submission_rejected_until_recovery() {
         let env = TestingEnv::new();
@@ -1269,9 +1238,9 @@ mod test {
         assert!(!procedure_manager.is_ready());
 
         // Recovered procedures reclaim their regions in the tracker, so no new
-        // submission may take a region before recovery completes. Equal peers fail
-        // validation only after the region is taken, so `RetryLater` shows the
-        // submission is rejected before that.
+        // submission may take a region before recovery completes. `RetryLater` for
+        // an occupied region shows readiness is checked before the tracker, and for
+        // equal peers that it is checked before validation.
         let task = RegionMigrationProcedureTask::new(
             region_id,
             Peer::empty(1),
@@ -1282,6 +1251,14 @@ mod test {
         let mut invalid = task.clone();
         invalid.to_peer = invalid.from_peer.clone();
         tokio::time::timeout(Duration::from_secs(5), async {
+            let occupied = manager.tracker.insert_running_procedure(&task).unwrap();
+            assert_matches!(
+                manager
+                    .submit_procedure(ProcedureContext::default(), task.clone())
+                    .await,
+                Err(error::Error::RetryLater { .. })
+            );
+            drop(occupied);
             assert_matches!(
                 manager
                     .submit_procedure(ProcedureContext::default(), invalid.clone())
@@ -1298,19 +1275,11 @@ mod test {
         assert!(!manager.tracker.contains(region_id));
 
         // Hold execution so the recovered procedure keeps the guard its loader reclaimed.
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        procedure_manager
-            .submit(ProcedureWithId::with_random_id(Box::new(HoldRegionLock {
-                region_id,
-                entered: entered.clone(),
-                release: release.clone(),
-            })))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
+        let release = hold_lock(
+            &procedure_manager,
+            LockKey::new([RegionLock::Write(region_id).into()]),
+        )
+        .await;
         gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), start)
             .await

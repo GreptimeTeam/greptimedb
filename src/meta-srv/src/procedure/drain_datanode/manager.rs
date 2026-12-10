@@ -274,7 +274,7 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use common_procedure::store::state_store::StateStore;
-    use common_procedure::{Procedure, ProcedureId, ProcedureManagerRef, Status};
+    use common_procedure::{Procedure, ProcedureId, ProcedureManagerRef};
     use tokio::sync::Notify;
 
     use crate::error;
@@ -287,32 +287,7 @@ mod tests {
         DEFAULT_PARALLELISM, DrainDatanodeProcedure, DrainDatanodeProcedureTask,
         DrainDatanodeStrategy,
     };
-
-    struct HoldDrainLock {
-        entered: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl Procedure for HoldDrainLock {
-        fn type_name(&self) -> &str {
-            "test-hold-drain-lock"
-        }
-        async fn execute(
-            &mut self,
-            _: &common_procedure::Context,
-        ) -> common_procedure::Result<Status> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(Status::done())
-        }
-        fn dump(&self) -> common_procedure::Result<String> {
-            Ok(String::new())
-        }
-        fn lock_key(&self) -> common_procedure::LockKey {
-            common_procedure::LockKey::single_exclusive("__drain_datanode/1")
-        }
-    }
+    use crate::procedure::test_util::hold_lock;
 
     fn task() -> DrainDatanodeProcedureTask {
         DrainDatanodeProcedureTask {
@@ -325,21 +300,11 @@ mod tests {
     }
 
     async fn hold_drain_lock(procedure_manager: &ProcedureManagerRef) -> Arc<Notify> {
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        procedure_manager
-            .submit(common_procedure::ProcedureWithId::with_random_id(Box::new(
-                HoldDrainLock {
-                    entered: entered.clone(),
-                    release: release.clone(),
-                },
-            )))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
-        release
+        hold_lock(
+            procedure_manager,
+            common_procedure::LockKey::single_exclusive("__drain_datanode/1"),
+        )
+        .await
     }
 
     #[tokio::test]
