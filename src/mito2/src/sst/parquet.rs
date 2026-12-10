@@ -1666,6 +1666,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_ahead_loads_the_pages_the_reader_fetches() {
+        use crate::read::range::FileRangeBuilder;
+        use crate::read::read_ahead::ReadAhead;
+        use crate::sst::parquet::row_group::ParquetFetchMetrics;
+
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        // Incompressible 2 KiB values put each 64-row row group in its own cache blocks.
+        let mut seed = 1u64;
+        let values = (0..256)
+            .map(|_| {
+                (0..2048)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let batch = new_record_batch_with_binary_values("a", &values);
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            build_test_binary_test_region_metadata(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions {
+                    row_group_size: 64,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .page_cache_size(64 * 1024 * 1024)
+                .build(),
+        ));
+        let (context, selection) = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store,
+        )
+        .cache(cache)
+        .build_reader_input(&mut ReaderMetrics::default())
+        .await
+        .unwrap()
+        .unwrap();
+        let mut ranges = smallvec::SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
+        assert_eq!(ranges.len(), 4);
+
+        let mut read_ahead = ReadAhead::default();
+        for (key, range) in ranges.iter().enumerate().skip(2) {
+            assert!(read_ahead.try_load(key as u64, range));
+        }
+        read_ahead.wait().await;
+
+        // Row groups read ahead are served from the page cache; the first one is not.
+        for (i, range) in ranges.iter().enumerate() {
+            let fetch_metrics = ParquetFetchMetrics::default();
+            let mut reader = range
+                .flat_reader(None, Some(&fetch_metrics))
+                .await
+                .unwrap()
+                .unwrap();
+            while reader.next_batch().await.unwrap().is_some() {}
+            let data = fetch_metrics.data.lock().unwrap();
+            assert_eq!(data.pages_to_fetch_store == 0, i >= 2, "row group {i}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_dictionary_encoded_values_keep_file_meta_size_and_record_decoded_size() {
         let mut env = TestEnv::new().await;
         let object_store = env.init_object_store_manager();

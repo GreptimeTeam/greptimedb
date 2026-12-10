@@ -46,6 +46,7 @@ use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
 use crate::read::last_row::FlatLastTimestampSelector;
 use crate::read::pruner::PartitionPruner;
 use crate::read::range::{RangeMeta, RowGroupIndex};
+use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead};
 use crate::read::scan_region::StreamContext;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::sst::file::{FileTimeRange, RegionFileId};
@@ -1612,7 +1613,18 @@ pub fn build_flat_file_range_scan_stream(
             fetch_metrics: fetch_metrics.clone(),
             ..Default::default()
         };
-        for range in ranges {
+        let mut read_ahead = (ranges.len() > 1
+            && stream_ctx.input.cache_strategy.parquet_page_cache().is_some())
+        .then(ReadAhead::default);
+        for (i, range) in ranges.iter().enumerate() {
+            if let Some(read_ahead) = read_ahead.as_mut() {
+                read_ahead.advance(i as u64);
+                for (j, next) in ranges.iter().enumerate().skip(i + 1).take(MAX_ROW_GROUPS) {
+                    if !read_ahead.try_load(j as u64, next) {
+                        break;
+                    }
+                }
+            }
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
                 .flat_reader(
@@ -1638,7 +1650,7 @@ pub fn build_flat_file_range_scan_stream(
                 .is_effective_target_sequence_trusted(stream_ctx.input.region_metadata().region_id);
 
             while let Some(batch) = next_aligned_file_batch(
-                &range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
+                range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
             ).await? {
                 yield batch;
             }

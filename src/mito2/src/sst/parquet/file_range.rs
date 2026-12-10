@@ -48,6 +48,7 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
+use crate::sst::parquet::push_decoder::SstParquetRangeFetcher;
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
     SimpleFilterContext,
@@ -151,6 +152,19 @@ impl FileRange {
             .first()
             .cloned()
             .unwrap_or(true) // unexpected, not skip just in case
+    }
+
+    /// Returns a fetcher and the byte ranges reading this range fetches first, or
+    /// `None` if the latest dynamic filters prune it or there is nothing to load.
+    pub(crate) fn read_ahead_request(
+        &self,
+    ) -> Option<(SstParquetRangeFetcher, Vec<std::ops::Range<u64>>)> {
+        if !self.in_dynamic_filter_range() {
+            return None;
+        }
+        self.context
+            .reader_builder
+            .read_ahead_request(self.row_group_idx, self.row_selection.clone())
     }
 
     /// Creates a flat reader that returns RecordBatch.

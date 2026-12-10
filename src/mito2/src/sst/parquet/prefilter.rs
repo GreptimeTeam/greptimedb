@@ -850,6 +850,26 @@ pub(crate) struct PrefilterResult {
 ///
 /// Reads only the prefilter columns (currently the PK dictionary column),
 /// applies filters, and returns a refined [RowSelection].
+/// Returns the columns the prefilter pass of `row_group_idx` reads on a prefilter
+/// result cache miss, or `None` if the pass reads no columns.
+pub(crate) fn prefilter_read_projection(
+    builder: &PrefilterContextBuilder,
+    parquet_schema: &SchemaDescriptor,
+    row_group_idx: usize,
+) -> Option<ProjectionMask> {
+    let prefilter_ctx = builder.build(row_group_idx);
+    let entries = all_prefilter_entries(&prefilter_ctx);
+    if entries.is_empty() {
+        return None;
+    }
+    let column_names = prefilter_column_names_for_entries(&prefilter_ctx, &entries);
+    Some(compute_projection_mask(
+        &column_names,
+        &prefilter_ctx.arrow_schema,
+        parquet_schema,
+    ))
+}
+
 fn compute_projection_mask(
     column_names: &HashSet<String>,
     arrow_schema: &datatypes::arrow::datatypes::SchemaRef,

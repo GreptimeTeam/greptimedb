@@ -204,6 +204,38 @@ impl SstParquetRangeFetcher {
     }
 }
 
+impl SstParquetRangeFetcher {
+    /// Loads `ranges` into the page cache and discards the bytes. Does nothing
+    /// without a page cache.
+    pub(crate) async fn warm_page_cache(&self, ranges: &[Range<u64>]) -> Result<()> {
+        if self.cache_strategy.parquet_page_cache().is_some() {
+            self.fetch_bytes_with_cache(ranges).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Returns the byte ranges a decoder of `row_group_idx` requests first: the
+/// projected column chunks, or only their selected pages under a row selection
+/// when the file has an offset index. `None` if the decoder needs no data.
+pub(crate) fn first_fetch_ranges(
+    arrow_metadata: ArrowReaderMetadata,
+    row_group_idx: usize,
+    row_selection: Option<RowSelection>,
+    projection: ProjectionMask,
+) -> Option<Vec<Range<u64>>> {
+    let mut builder = ParquetPushDecoderBuilder::new_with_metadata(arrow_metadata)
+        .with_row_groups(vec![row_group_idx])
+        .with_projection(projection);
+    if let Some(selection) = row_selection {
+        builder = builder.with_row_selection(selection);
+    }
+    match builder.build().ok()?.try_decode().ok()? {
+        DecodeResult::NeedsData(ranges) => Some(ranges),
+        DecodeResult::Data(_) | DecodeResult::Finished => None,
+    }
+}
+
 /// Aggregates one fetch's physical reads without turning request hit counters
 /// into per-I/O counters. Elapsed time spans concurrent reads rather than summing them.
 #[derive(Default)]

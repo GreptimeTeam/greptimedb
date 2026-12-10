@@ -271,7 +271,16 @@ impl UnorderedScan {
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&part_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &part_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &part_ranges);
+        if stream_ctx
+            .input
+            .cache_strategy
+            .parquet_page_cache()
+            .is_some()
+        {
+            partition_pruner = partition_pruner.with_read_ahead();
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();

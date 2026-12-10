@@ -15,6 +15,7 @@
 //! Parquet reader.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -82,10 +83,10 @@ use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::metadata::MetadataLoader;
 use crate::sst::parquet::prefilter::{
-    PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
+    PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter, prefilter_read_projection,
 };
 use crate::sst::parquet::push_decoder::{
-    SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
+    SstParquetRangeFetcher, build_sst_parquet_record_batch_stream, first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
@@ -1915,6 +1916,43 @@ impl RowGroupReaderBuilder {
             mode,
         )?
         .boxed())
+    }
+
+    /// Returns a fetcher and the ranges the first read of `row_group_idx` requests:
+    /// the prefilter columns if a prefilter applies, the projection otherwise.
+    /// `None` without a page cache, since loading pages into it is the only effect.
+    pub(crate) fn read_ahead_request(
+        &self,
+        row_group_idx: usize,
+        row_selection: Option<RowSelection>,
+    ) -> Option<(SstParquetRangeFetcher, Vec<Range<u64>>)> {
+        self.cache_strategy.parquet_page_cache()?;
+        let projection = self
+            .prefilter_builder
+            .as_ref()
+            .and_then(|builder| {
+                prefilter_read_projection(
+                    builder,
+                    self.parquet_meta.file_metadata().schema_descr(),
+                    row_group_idx,
+                )
+            })
+            .unwrap_or_else(|| self.projection.mask.clone());
+        let ranges = first_fetch_ranges(
+            self.arrow_metadata.clone(),
+            row_group_idx,
+            row_selection,
+            projection,
+        )?;
+        let fetcher = SstParquetRangeFetcher::new(
+            self.file_handle.file_id(),
+            self.file_path.clone(),
+            self.object_store.clone(),
+            self.cache_strategy.clone(),
+            None,
+        )
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        Some((fetcher, ranges))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
