@@ -312,7 +312,7 @@ impl ScannerPartitioning {
 }
 
 /// Represents one data range within a partition
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionRange {
     /// Start time of time index column. Inclusive.
     pub start: Timestamp,
@@ -322,6 +322,15 @@ pub struct PartitionRange {
     pub num_rows: usize,
     /// Identifier to this range. Assigned by storage engine.
     pub identifier: usize,
+    /// Whether `num_rows` originates from a source whose physical row count is unknown.
+    pub num_rows_unknown: bool,
+}
+
+impl PartitionRange {
+    /// Returns whether this range contains any source with an unknown physical row count.
+    pub const fn has_unknown_rows(&self) -> bool {
+        self.num_rows_unknown
+    }
 }
 
 /// Properties of the [RegionScanner].
@@ -501,7 +510,15 @@ fn same_partition_ranges(left: &[Vec<PartitionRange>], right: &[Vec<PartitionRan
     if left.len() != right.len() {
         return false;
     }
-    let key = |range: &&PartitionRange| (range.identifier, range.start, range.end, range.num_rows);
+    let key = |range: &&PartitionRange| {
+        (
+            range.identifier,
+            range.start,
+            range.end,
+            range.num_rows,
+            range.num_rows_unknown,
+        )
+    };
     left.sort_unstable_by_key(key);
     right.sort_unstable_by_key(key);
     left == right
@@ -1142,6 +1159,7 @@ mod tests {
             end: Timestamp::new_millisecond(1),
             num_rows: 5,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let later = PartitionRange {
             start: range.end,

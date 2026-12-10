@@ -566,6 +566,7 @@ mod tests {
                 row_group_index: 0,
             }],
             num_rows: 10,
+            num_rows_unknown: false,
         };
         let partition_range = range_meta.new_partition_range(0);
         let stream_ctx = StreamContext {

@@ -825,6 +825,7 @@ mod tests {
             end: Timestamp::new_millisecond(1001),
             num_rows: 1024,
             identifier: file_index,
+            num_rows_unknown: false,
         }
     }
 

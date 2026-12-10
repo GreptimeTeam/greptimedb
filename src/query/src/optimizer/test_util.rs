@@ -262,7 +262,7 @@ fn mock_region_metadata_with_tsid(region_id: RegionId) -> RegionMetadata {
     builder.build().unwrap()
 }
 
-fn log_region_metadata() -> RegionMetadataRef {
+pub(crate) fn log_region_metadata() -> RegionMetadataRef {
     let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
     builder
         .push_column_metadata(ColumnMetadata {
@@ -305,6 +305,7 @@ pub(crate) fn log_region_scan(
                         end: Timestamp::new_millisecond(id as i64 * 10 + 10),
                         num_rows: 1,
                         identifier: id,
+                        num_rows_unknown: false,
                     }
                 })
                 .collect()
@@ -357,6 +358,7 @@ pub(crate) fn metadata_aggr_scanner(
             end: Timestamp::new_millisecond(identifier as i64 * 10 + 10),
             num_rows,
             identifier,
+            num_rows_unknown: false,
         })
         .collect();
     let scanner = |ranges: Vec<PartitionRange>, exact, statistics_split| {

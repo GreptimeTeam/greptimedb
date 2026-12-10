@@ -1428,6 +1428,7 @@ mod split_tests {
                 row_group_index: 0,
             }],
             num_rows: 1024,
+            num_rows_unknown: false,
         }
     }
 
@@ -1947,6 +1948,7 @@ mod tests {
             indices,
             row_group_indices,
             num_rows: 0,
+            num_rows_unknown: false,
         }
     }
 

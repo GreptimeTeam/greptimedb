@@ -525,7 +525,7 @@ impl SeqScan {
         }
 
         let stream_ctx = self.stream_ctx.clone();
-        let semaphore = self.new_semaphore();
+        let semaphore = self.new_semaphore(partition);
         let partition_ranges = self.properties.partitions[partition].clone();
         let compaction = self.stream_ctx.input.compaction;
         let file_scan_semaphore = if compaction { None } else { semaphore.clone() };
@@ -594,19 +594,15 @@ impl SeqScan {
         Ok(Box::pin(stream))
     }
 
-    fn new_semaphore(&self) -> Option<Arc<Semaphore>> {
-        if self.properties.target_partitions() > self.properties.num_partitions() {
-            // We can use additional tasks to read the data if we have more target partitions than actual partitions.
-            // This semaphore is partition level.
-            // We don't use a global semaphore to avoid a partition waiting for others. The final concurrency
-            // of tasks usually won't exceed the target partitions a lot as compaction can reduce the number of
-            // files in a part range.
-            Some(Arc::new(Semaphore::new(
-                self.properties.target_partitions() - self.properties.num_partitions() + 1,
-            )))
-        } else {
-            None
-        }
+    fn new_semaphore(&self, partition: usize) -> Option<Arc<Semaphore>> {
+        // Each partition owns an independent semaphore (never shared across partitions) whose
+        // permits sum exactly to `target_partitions` across `0..num_partitions`.
+        partition_semaphore_permits(
+            self.properties.target_partitions(),
+            self.properties.num_partitions(),
+            partition,
+        )
+        .map(|permits| Arc::new(Semaphore::new(permits)))
     }
 
     /// Creates a new partition metrics instance.
@@ -963,11 +959,71 @@ impl SeqScan {
     }
 }
 
+/// Computes the per-partition concurrency permit budget for `SeqScan`.
+///
+/// Distributes the scanner's total concurrency budget `scanner_target_partitions` (`C`)
+/// across `num_partitions` (`P`) via remainder-fair division so the effective permits
+/// across `0..P` sum strictly to `C`. Returns `None` when a partition needs at most one
+/// serial task (`permits <= 1`).
+pub(crate) fn partition_semaphore_permits(
+    scanner_target_partitions: usize,
+    num_partitions: usize,
+    partition: usize,
+) -> Option<usize> {
+    let p = num_partitions.max(1);
+    if scanner_target_partitions <= p || partition >= p {
+        return None;
+    }
+    let base = scanner_target_partitions / p;
+    let extra = usize::from(partition < (scanner_target_partitions % p));
+    let permits = base + extra;
+    (permits > 1).then_some(permits)
+}
+
 /// Returns the scanner type.
 fn get_scanner_type(compaction: bool) -> &'static str {
     if compaction {
         "SeqScan(compaction)"
     } else {
         "SeqScan"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_partition_semaphore_permits_exact_budget_division() {
+        let quotas = |p: usize, c: usize| -> Vec<Option<usize>> {
+            (0..p)
+                .map(|idx| partition_semaphore_permits(c, p, idx))
+                .collect()
+        };
+        let effective_sum = |p: usize, c: usize| -> usize {
+            (0..p)
+                .map(|idx| partition_semaphore_permits(c, p, idx).unwrap_or(1))
+                .sum()
+        };
+
+        // P = 1, C = 8 -> [Some(8)], sum = 8
+        assert_eq!(quotas(1, 8), vec![Some(8)]);
+        assert_eq!(effective_sum(1, 8), 8);
+
+        // P = 3, C = 8 -> [Some(3), Some(3), Some(2)], sum = 8 (never overshoots to 9)
+        assert_eq!(quotas(3, 8), vec![Some(3), Some(3), Some(2)]);
+        assert_eq!(effective_sum(3, 8), 8);
+
+        // P = 4, C = 8 -> [Some(2), Some(2), Some(2), Some(2)], sum = 8
+        assert_eq!(quotas(4, 8), vec![Some(2), Some(2), Some(2), Some(2)]);
+        assert_eq!(effective_sum(4, 8), 8);
+
+        // P = 3, C = 4 -> [Some(2), None, None], effective sum = 2 + 1 + 1 = 4
+        assert_eq!(quotas(3, 4), vec![Some(2), None, None]);
+        assert_eq!(effective_sum(3, 4), 4);
+
+        // P = C -> all None, effective sum = P
+        assert_eq!(quotas(4, 4), vec![None, None, None, None]);
+        assert_eq!(effective_sum(4, 4), 4);
     }
 }
