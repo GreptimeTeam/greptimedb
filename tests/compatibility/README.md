@@ -68,15 +68,16 @@ cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire
 
 ### Schema mismatch status metadata
 
-The status encoder test checks that a schema mismatch sends legacy code 1004
-and optional code 1011. The decoder test checks that a forwarded status with
-only the legacy field retains code 1004 and the column diagnostic. It also
-checks that the specific code is used when its legacy fallback matches.
+The status encoder test checks that a schema mismatch sends code 1011 in
+`x-greptime-err-code`. The Flight test checks that the client receives code
+1011 and the column diagnostic after reading the first result batch.
 
 ```shell
-cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status)'
-cargo nextest run -p client -E 'test(test_schema_type_mismatch_status_metadata)'
+cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
 ```
+
+During a rolling upgrade, an older metasrv that does not recognize code 1011
+can forward the error as Internal (1003) and mask the column diagnostic.
 
 ## Region option fixtures
 

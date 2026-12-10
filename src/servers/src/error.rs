@@ -964,18 +964,15 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
 mod tests {
     use common_error::ext::PlainError;
     use common_error::mock::MockError;
-    use common_error::{
-        GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
-        GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE,
-    };
+    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
     use super::*;
 
     #[test]
     fn collect_recordbatch_preserves_poll_stream_status_in_tonic_status() {
-        for (code, legacy, specific) in [
-            (StatusCode::RequestOutdated, "5001", None),
-            (StatusCode::SchemaTypeMismatch, "1004", Some("1011")),
+        for (code, expected) in [
+            (StatusCode::RequestOutdated, "5001"),
+            (StatusCode::SchemaTypeMismatch, "1011"),
         ] {
             let error = Error::CollectRecordbatch {
                 source: common_recordbatch::error::Error::PollStream {
@@ -990,16 +987,14 @@ mod tests {
 
             let status: tonic::Status = error.into();
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            let metadata_value = |key: &str| {
+            assert_eq!(
                 status
                     .metadata()
-                    .get(key)
-                    .map(|value| value.to_str().unwrap())
-            };
-            assert_eq!(metadata_value(GREPTIME_DB_HEADER_ERROR_CODE), Some(legacy));
-            assert_eq!(
-                metadata_value(GREPTIME_DB_HEADER_ERROR_SPECIFIC_CODE),
-                specific,
+                    .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected,
             );
         }
     }
