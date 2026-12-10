@@ -4043,4 +4043,170 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
     }
+
+    /// Builds the fulltext bloom applier for `preds` and returns the row groups the reader
+    /// keeps, or `None` if every row group is pruned.
+    #[allow(clippy::too_many_arguments)]
+    async fn fulltext_row_group_selection(
+        env: &TestEnv,
+        object_store: &ObjectStore,
+        metadata: &Arc<RegionMetadata>,
+        handle: &FileHandle,
+        cache: &Arc<CacheManager>,
+        preds: Vec<Expr>,
+        metrics: &mut ReaderMetrics,
+    ) -> Option<RowGroupSelection> {
+        let fulltext_applier = FulltextIndexApplierBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            object_store.clone(),
+            env.get_puffin_manager(),
+            metadata,
+        )
+        .with_puffin_metadata_cache(cache.puffin_metadata_cache().cloned())
+        .with_bloom_filter_cache(cache.bloom_filter_index_cache().cloned())
+        .build(&preds)
+        .unwrap()
+        .map(Arc::new);
+        let builder = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .predicate(Some(Predicate::new(preds)))
+        .fulltext_index_appliers([None, fulltext_applier])
+        .cache(CacheStrategy::EnableAll(cache.clone()));
+
+        builder
+            .build_reader_input(metrics)
+            .await
+            .unwrap()
+            .map(|(_, selection)| selection)
+    }
+
+    #[tokio::test]
+    async fn test_write_flat_read_with_fulltext_or_index() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(fulltext_region_metadata());
+        let row_group_size = 50;
+
+        // Each row group repeats one text: only rg0 has "alpha", only rg2 has "beta",
+        // only rg4 has "connection", and only rg5 has "timeout".
+        let flat_batches = vec![
+            new_fulltext_record_batch_by_range("a", "alpha zero", "quick brown fox", 0, 50),
+            new_fulltext_record_batch_by_range("b", "gamma zero", "quick brown fox", 50, 100),
+            new_fulltext_record_batch_by_range("c", "beta zero", "lazy dog", 100, 150),
+            new_fulltext_record_batch_by_range("d", "delta zero", "lazy dog", 150, 200),
+            new_fulltext_record_batch_by_range("e", "connection reset", "lazy dog", 200, 250),
+            new_fulltext_record_batch_by_range(
+                "f",
+                "timeout while connecting",
+                "lazy dog",
+                250,
+                300,
+            ),
+        ];
+        let flat_source = new_flat_source_from_record_batches(flat_batches);
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path.clone(),
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+        let cache = create_test_cache();
+
+        let matches_term_func = || {
+            Arc::new(
+                ScalarFunctionFactory::from(
+                    Arc::new(MatchesTermFunction::default()) as FunctionRef,
+                )
+                .provide(Default::default()),
+            )
+        };
+        let term = |name: &str| {
+            Expr::ScalarFunction(ScalarFunction {
+                args: vec![col("text_bloom"), name.lit()],
+                func: matches_term_func(),
+            })
+        };
+        // `matches_term(text_bloom, 'alpha') OR matches_term(text_bloom, 'beta')` keeps
+        // the row groups of both branches.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("alpha").or(term("beta"))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(0).unwrap().row_count());
+        assert_eq!(50, selection.get(2).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 4);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 200);
+
+        // Under `AND` no row group holds both terms, so every row group is pruned.
+        let mut metrics = ReaderMetrics::default();
+        assert!(
+            fulltext_row_group_selection(
+                &env,
+                &object_store,
+                &metadata,
+                &handle,
+                &cache,
+                vec![term("alpha"), term("beta")],
+                &mut metrics,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 6);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 300);
+
+        // A branch of two probes needs both of them, so
+        // `matches_term(text_bloom, 'connection refused') OR
+        // matches_term(text_bloom, 'timeout')` prunes rg4, which holds only
+        // "connection", while rg5 holds "timeout".
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("connection refused").or(term("timeout"))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 1);
+        assert_eq!(50, selection.get(5).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 5);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 250);
+    }
 }

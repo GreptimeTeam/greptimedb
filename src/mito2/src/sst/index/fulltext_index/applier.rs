@@ -47,7 +47,7 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::column::fulltext_target_options;
-use crate::sst::index::fulltext_index::applier::builder::FulltextRequest;
+use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranch};
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinDir, SstPuffinManager, SstPuffinReader,
@@ -293,8 +293,8 @@ impl FulltextIndexApplier {
         let mut row_ids: Option<BTreeSet<RowId>> = None;
         for (target, request) in requests.iter() {
             // Tantivy tokens don't follow `matches_term` boundaries, e.g. `SimpleTokenizer`
-            // keeps "错误error日志" as one token, so terms and patterns are left to the
-            // bloom backend.
+            // keeps "错误error日志" as one token, so terms, patterns and `OR` groups are
+            // left to the bloom backend.
             if request.queries.is_empty() {
                 continue;
             }
@@ -432,7 +432,8 @@ impl FulltextIndexApplier {
         let mut applied = false;
 
         for (target, request) in requests.iter() {
-            if request.terms.is_empty() && request.likes.is_empty() {
+            if request.terms.is_empty() && request.likes.is_empty() && request.or_groups.is_empty()
+            {
                 continue;
             }
 
@@ -576,8 +577,13 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Converts terms and `LIKE` patterns to predicates, one per token that a matching
-    /// row must contain. Multiple predicates are combined with AND semantics.
+    /// Converts terms, `LIKE` patterns and `OR` groups to predicates.
+    ///
+    /// Each term token or `LIKE` token becomes its own predicate, so those are conjoined.
+    ///
+    /// An `OR` group is distributed into CNF. A branch of several probes needs all of
+    /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
+    /// probe of every branch, which the bloom filter applier reads as a disjunction.
     fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
@@ -600,16 +606,85 @@ impl FulltextIndexApplier {
             .iter()
             .flat_map(|like| probes(like.col_lowered, extract_like_probes(&like.pattern)));
 
-        term_probes
-            .chain(like_probes)
-            .collect::<HashSet<_>>()
+        // Predicates are conjoined, so a probe set repeated across them is redundant.
+        let mut lists = HashSet::new();
+        for probe in term_probes.chain(like_probes) {
+            lists.insert(iter::once(probe).collect::<BTreeSet<_>>());
+        }
+        'groups: for group in &request.or_groups {
+            if group.is_empty() {
+                continue;
+            }
+            let mut branches = Vec::with_capacity(group.len());
+            for branch in group {
+                let mut branch_probes = match branch {
+                    OrBranch::Term(term) => {
+                        probes(term.col_lowered, extract_term_probes(&term.term))
+                    }
+                    OrBranch::Like(like) => {
+                        probes(like.col_lowered, extract_like_probes(&like.pattern))
+                    }
+                };
+                branch_probes.sort();
+                branch_probes.dedup();
+                // A branch without a probe could still match a row group this
+                // disjunction must keep, so the group prunes nothing instead.
+                if branch_probes.is_empty() {
+                    continue 'groups;
+                }
+                branches.push(branch_probes);
+            }
+
+            let exact_clauses = branches
+                .iter()
+                .try_fold(1usize, |clauses, branch| clauses.checked_mul(branch.len()));
+            if !matches!(exact_clauses, Some(clauses) if clauses <= MAX_OR_GROUP_CLAUSES) {
+                // One clause holding each branch's longest probe is one of the clauses
+                // the exact product holds, so keeping only it prunes a subset of the
+                // row groups the exact form prunes, never more.
+                let mut clause = BTreeSet::new();
+                for branch in &branches {
+                    // Safety: branches hold no empty probe list.
+                    let longest = branch.iter().max_by_key(|probe| probe.len()).unwrap();
+                    clause.insert(longest.clone());
+                }
+                lists.insert(clause);
+                continue;
+            }
+
+            let mut clauses = vec![BTreeSet::new()];
+            for branch in &branches {
+                if let [probe] = branch.as_slice() {
+                    for clause in &mut clauses {
+                        clause.insert(probe.clone());
+                    }
+                    continue;
+                }
+                let mut expanded = Vec::with_capacity(clauses.len() * branch.len());
+                for clause in clauses {
+                    for probe in branch {
+                        let mut next = clause.clone();
+                        next.insert(probe.clone());
+                        expanded.push(next);
+                    }
+                }
+                clauses = expanded;
+            }
+            lists.extend(clauses);
+        }
+
+        lists
             .into_iter()
-            .map(|p| InListPredicate {
-                list: iter::once(p).collect(),
-            })
-            .collect::<Vec<_>>()
+            .map(|list| InListPredicate { list })
+            .collect()
     }
 }
+
+/// Upper bound on the clauses one `OR` group may contribute to the CNF form.
+///
+/// A group with more combinations falls back to a single clause, which weakens
+/// pruning but stays sound.
+const MAX_OR_GROUP_CLAUSES: usize = 64;
 
 /// The source of the index.
 #[derive(Clone)]
@@ -1227,6 +1302,188 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn test_config(case_sensitive: bool) -> Config {
+        Config {
+            analyzer: Analyzer::English,
+            case_sensitive,
+        }
+    }
+
+    fn term_branch(term: &str, col_lowered: bool) -> OrBranch {
+        OrBranch::Term(FulltextTerm {
+            col_lowered,
+            term: term.into(),
+        })
+    }
+
+    /// Returns the probe lists of the predicates for `request`, sorted.
+    fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
+        let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
+            .into_iter()
+            .map(|predicate| predicate.list)
+            .collect::<Vec<_>>();
+        lists.sort();
+        lists
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_distributes_branches() {
+        // `matches_term(col, 'connection refused') OR matches_term(col, 'timeout')`
+        // needs both tokens of the phrase, so it keeps the row groups of exactly
+        // `(connection OR timeout) AND (refused OR timeout)`.
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("connection refused", false),
+                term_branch("timeout", false),
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&request, &test_config(false)),
+            vec![
+                BTreeSet::from([b"connection".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"refused".to_vec(), b"timeout".to_vec()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_clause_cap() {
+        // Nine probes times eight probes exceeds the cap, so the group contributes one
+        // clause holding each branch's longest probe.
+        let long = "a1 a2 a3 a4 a5 a6 a7 a8 alongside";
+        let other = "b1 b2 b3 b4 b5 b6 b7 blongest";
+        let combinations = extract_term_probes(long).len() * extract_term_probes(other).len();
+        assert!(combinations > MAX_OR_GROUP_CLAUSES, "{combinations}");
+        let request = FulltextRequest {
+            or_groups: vec![vec![term_branch(long, false), term_branch(other, false)]],
+            ..Default::default()
+        };
+        let lists = predicate_lists(&request, &test_config(false));
+        assert_eq!(
+            lists,
+            vec![BTreeSet::from([
+                b"alongside".to_vec(),
+                b"blongest".to_vec()
+            ])],
+            "the exact path would keep 72 clauses"
+        );
+
+        let eight = "c1 c2 c3 c4 c5 c6 c7 c8";
+        let eight_other = "d1 d2 d3 d4 d5 d6 d7 d8";
+        let combinations =
+            extract_term_probes(eight).len() * extract_term_probes(eight_other).len();
+        assert_eq!(combinations, MAX_OR_GROUP_CLAUSES);
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch(eight, false),
+                term_branch(eight_other, false),
+            ]],
+            ..Default::default()
+        };
+        let lists = predicate_lists(&request, &test_config(false));
+        assert_eq!(lists.len(), MAX_OR_GROUP_CLAUSES);
+        assert!(lists.iter().all(|list| list.len() == 2));
+        assert!(lists.contains(&BTreeSet::from([b"c3".to_vec(), b"d7".to_vec()])));
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group() {
+        // `matches_term(col, 'gamma') AND (matches_term(col, 'alpha') OR matches_term(col, 'beta'))`
+        let request = FulltextRequest {
+            terms: vec![FulltextTerm {
+                col_lowered: false,
+                term: "gamma".into(),
+            }],
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                term_branch("beta", false),
+            ]],
+            ..Default::default()
+        };
+        // The group is one predicate holding one probe per branch, which the bloom
+        // filter applier reads as a disjunction; terms stay as separate conjuncts.
+        assert_eq!(
+            predicate_lists(&request, &test_config(false)),
+            vec![
+                BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()]),
+                BTreeSet::from([b"gamma".to_vec()]),
+            ]
+        );
+
+        // The same probes under `AND` must stay two conjuncts instead of one disjunction.
+        let and_request = FulltextRequest {
+            terms: vec![
+                FulltextTerm {
+                    col_lowered: false,
+                    term: "alpha".into(),
+                },
+                FulltextTerm {
+                    col_lowered: false,
+                    term: "beta".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let and_predicates =
+            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false));
+        let mut and_lists = and_predicates
+            .iter()
+            .map(|p| p.list.clone())
+            .collect::<Vec<_>>();
+        and_lists.sort();
+        assert_eq!(
+            and_lists,
+            vec![
+                BTreeSet::from([b"alpha".to_vec()]),
+                BTreeSet::from([b"beta".to_vec()])
+            ]
+        );
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_fails_open() {
+        // A `lower(col)` branch has no probes against a case-sensitive index, so the
+        // whole group is dropped instead of shrinking to its other branches.
+        let lowered_chain = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                term_branch("beta", true),
+                term_branch("gamma", false),
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true))
+                .is_empty()
+        );
+        let case_insensitive =
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false));
+        assert_eq!(case_insensitive.len(), 1);
+        assert_eq!(
+            case_insensitive[0].list,
+            BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()])
+        );
+
+        // A group whose branches all have probes keeps one probe per branch.
+        let usable = FulltextRequest {
+            or_groups: vec![vec![
+                OrBranch::Like(FulltextLike {
+                    col_lowered: false,
+                    pattern: "flow %error".into(),
+                }),
+                term_branch("disk", false),
+            ]],
+            ..Default::default()
+        };
+        let predicates = FulltextIndexApplier::request_to_predicates(&usable, &test_config(false));
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(
+            predicates[0].list,
+            BTreeSet::from([b"flow".to_vec(), b"disk".to_vec()])
+        );
     }
     pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
         let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(
