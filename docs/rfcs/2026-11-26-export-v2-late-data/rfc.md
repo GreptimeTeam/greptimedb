@@ -761,12 +761,14 @@ differences:
   is rejected instead of silently running DDL only.
 - The importer reads the manifest again when data import finishes — before
   deleting the import state file, while still holding its lock — and fails if
-  the set of chunk ids or any chunk's `files` changed during the import;
-  `incremental` and `updated_at` are ignored. Without this, a chunk directory
-  deleted by a concurrent export run lists as empty on object stores and the
-  task completes with no rows. The check only reports the problem. The target
-  then holds a mixture of two snapshot states and must be discarded together
-  with the import state file.
+  any chunk id the import read is no longer listed in `chunks`; `incremental`,
+  `updated_at`, and newly appended chunks are ignored. Because a chunk directory
+  is deleted only after the manifest removes its id, and committed chunk ids are
+  immutable and never reused, this catches a chunk deleted by a concurrent
+  export run (which would otherwise list as empty on object stores and complete
+  with no rows) without failing when a run only appends new chunks. The check
+  only reports the problem. The target then holds a mixture of two snapshot
+  states and must be discarded together with the import state file.
 - An import that was interrupted before the snapshot was updated cannot be
   resumed against the updated snapshot, because the set of chunk ids differs.
 
@@ -949,8 +951,8 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
 - A fresh import of an updated snapshot equals the source for the exported
   range, when all rows were flushed before the run, the source did not change
   during it, and nothing was removed.
-- An import fails when the set of chunk ids or the files of a chunk change
-  while it runs.
+- An import fails when any chunk id it read is removed from the manifest while
+  it runs, and succeeds when a concurrent run only appends new chunks.
 - Version-1 and version-2 snapshots behave as before. A released importer and a
   released `export-v2 create` without `--force` reject a version-3 snapshot
   before any side effect.
@@ -960,3 +962,12 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
 - A server interface that reports changed time ranges together with removals.
 - An idempotent import for append-mode tables, which would also allow applying
   an updated snapshot to a target that holds its earlier state.
+- Target-side preflight checks in `import-v2 --dry-run` reporting whether
+  existing target tables already contain data and how their schemas differ from
+  the snapshot ([#11117](https://github.com/GreptimeTeam/greptimedb/issues/11117)),
+  helping verify the append-mode restore precondition across all manifest
+  versions.
+- Deferred deletion of replaced chunks — either through manifest-tracked retired
+  chunks with an explicit CLI prune command (under a later manifest version), or
+  by delegating file lifecycle to a downstream table format such as Iceberg when
+  that integration is designed.
