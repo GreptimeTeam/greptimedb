@@ -1506,6 +1506,20 @@ mod tests {
             BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()])
         );
 
+        // A branch left without a leaf has no probe either, so the group is dropped
+        // rather than pruned on the branches that do have one.
+        let empty_branch = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                OrBranch { leaves: vec![] },
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false))
+                .is_empty()
+        );
+
         // A group whose branches all have probes keeps one probe per branch.
         let usable = FulltextRequest {
             or_groups: vec![vec![
