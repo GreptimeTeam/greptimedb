@@ -64,10 +64,12 @@ async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> Compaction
     let region = test_compaction_region_in(env).await;
     region
         .manifest_ctx
-        .update_manifest_for_compaction(RegionEdit {
-            files_to_add: files.to_vec(),
-            ..Default::default()
-        })
+        .update_manifest_for_compaction(RegionMetaActionList::with_action(RegionMetaAction::Edit(
+            RegionEdit {
+                files_to_add: files.to_vec(),
+                ..Default::default()
+            },
+        )))
         .await
         .unwrap();
     region

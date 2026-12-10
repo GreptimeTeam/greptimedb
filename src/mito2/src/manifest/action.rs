@@ -1637,10 +1637,12 @@ mod tests {
         assert_eq!(edit.series_indexes_to_add.len(), 1);
         let index = edit.series_indexes_to_add[0].clone();
         assert!(index.valid_inventory());
+        // Old writers could include a per-file coverage flag. New readers accept
+        // those manifests and omit the obsolete field when serializing them.
         assert!(
-            edit.files_to_add
-                .iter()
-                .all(|file| file.series_index_covered())
+            encoded["files_to_add"][0]["format"]["narthex_samples"]
+                .get("series_index_covered")
+                .is_none()
         );
 
         let first = edit.files_to_add[0].clone();

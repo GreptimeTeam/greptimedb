@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common_meta::key::SchemaMetadataManagerRef;
@@ -41,7 +41,7 @@ use crate::request::{
 };
 use crate::series_index::is_sparse_metric_metadata;
 
-use crate::sst::file::{FileFormat, FileHandle};
+use crate::sst::file::FileHandle;
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 
@@ -144,7 +144,6 @@ pub(crate) fn spawn_series_index_tasks(
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
-    grace_period: Duration,
     interval: Duration,
     time_provider: TimeProviderRef,
 ) -> JoinHandle<()> {
@@ -155,10 +154,8 @@ pub(crate) fn spawn_series_index_tasks(
             regions,
             schema_metadata_manager,
             failed_merge: HashMap::new(),
-            last_backfill: HashMap::new(),
             state,
             receiver,
-            grace_period,
             interval,
             time_provider,
         }
@@ -174,11 +171,9 @@ struct SeriesIndexTask {
     schema_metadata_manager: SchemaMetadataManagerRef,
     /// Resume after a failed merge write on the next pass. Holds no reader pins.
     failed_merge: HashMap<RegionId, MergeRank>,
-    last_backfill: HashMap<RegionId, (Weak<MitoRegion>, FileId)>,
     worker_id: u32,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
-    grace_period: Duration,
     interval: Duration,
     time_provider: TimeProviderRef,
 }
@@ -303,19 +298,6 @@ impl SeriesIndexTask {
     async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<()> {
         self.validate_manual_region(&region)?;
         region.version().ensure_no_pending_tails()?;
-        let ttl = self.region_ttl(&region).await;
-        let uncovered = region
-            .version()
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|level| level.files.values())
-            .filter(|file| !file.meta_ref().series_index_covered())
-            .map(|file| file.meta_ref().file_id)
-            .collect::<HashSet<_>>();
-        while self.backfill(&region, ttl, Some(&uncovered)).await? {
-            self.validate_manual_region(&region)?;
-        }
         self.merge_indexes(&region).await?;
         self.validate_manual_region(&region)
     }
@@ -395,88 +377,12 @@ impl SeriesIndexTask {
             .await
     }
 
-    /// Builds coverage for one bounded batch of live samples.
-    async fn backfill(
-        &mut self,
-        region: &MitoRegionRef,
-        ttl: TimeToLive,
-        manual_inputs: Option<&HashSet<FileId>>,
-    ) -> Result<bool> {
-        let version = region.version();
-        let after = cursor(&self.last_backfill, region);
-        let now = Instant::now();
-        let ttl_now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
-        let mut inputs = version
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|level| level.files.values())
-            .filter(|file| {
-                matches!(file.meta_ref().format, FileFormat::NarthexSamples(_))
-                    && !file.meta_ref().series_index_covered()
-                    && !file.is_expired(&ttl_now, &ttl)
-                    && match manual_inputs {
-                        Some(ids) => ids.contains(&file.meta_ref().file_id),
-                        None => {
-                            !file.compacting()
-                                && file.samples_opened_at().is_none_or(|opened| {
-                                    now.saturating_duration_since(opened) >= self.grace_period
-                                })
-                        }
-                    }
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        inputs.sort_unstable_by_key(|file| rotate(file.meta_ref().file_id, after));
-        let Some(first) = inputs.first() else {
-            return Ok(false);
-        };
-        if let Some(bucket) = index_bucket(first) {
-            inputs.retain(|file| index_bucket(file) == Some(bucket));
-            inputs.truncate(MERGE_FAN_IN);
-        } else {
-            inputs.truncate(1);
-        }
-        let last = inputs.last().unwrap();
-        self.last_backfill.insert(
-            region.region_id,
-            (Arc::downgrade(region), last.meta_ref().file_id),
-        );
-        let metadata = version.metadata.clone();
-        let truncated = version.truncated_entry_id;
-        drop(version);
-        let output = narthex::write_series(
-            &region.access_layer,
-            self.write_cache.as_ref(),
-            metadata.clone(),
-            &inputs,
-        )
-        .await
-        .inspect_err(|_| {
-            SERIES_INDEX_FAILURES_TOTAL
-                .with_label_values(&["build", "write"])
-                .inc();
-        })?;
-        let mut edit = RegionEdit {
-            series_indexes_to_add: vec![output],
-            ..Default::default()
-        };
-        edit.files_to_add.extend(inputs.iter().map(|input| {
-            let mut meta = input.meta_ref().clone();
-            meta.set_series_index_covered(true);
-            meta
-        }));
-        self.publish(region, truncated, &metadata, edit, &inputs)
-            .await?;
-        Ok(true)
-    }
-
     async fn publish(
         &self,
         region: &MitoRegionRef,
         truncated: Option<crate::wal::EntryId>,
         metadata: &RegionMetadataRef,
-        mut edit: RegionEdit,
+        edit: RegionEdit,
         inputs: &[FileHandle],
     ) -> Result<()> {
         let handles: Vec<_> = edit
@@ -498,7 +404,7 @@ impl SeriesIndexTask {
         let (tx, rx) = oneshot::channel();
         let result = region
             .manifest_ctx
-            .publish_series_indexes(&mut edit, truncated, metadata, inputs)
+            .publish_series_indexes(&edit, truncated, metadata, inputs)
             .await;
         if let Err(error) = &result
             && (matches!(error, Error::RegionBusy { .. })
@@ -535,8 +441,6 @@ impl SeriesIndexTask {
     async fn maintain_all(&mut self) {
         self.failed_merge
             .retain(|id, _| self.regions.get_region(*id).is_some());
-        self.last_backfill
-            .retain(|_, (region, _)| region.strong_count() > 0);
         for region in self.regions.list_regions() {
             if !self.state.is_running() {
                 break;
@@ -561,9 +465,6 @@ impl SeriesIndexTask {
             if let Err(error) = self.expire_indexes(&region, ttl).await {
                 warn!(error; "Failed to expire series indexes in region {region_id}");
             }
-            if let Err(error) = self.backfill(&region, ttl, None).await {
-                warn!(error; "Failed to backfill a series index in region {region_id}");
-            }
         }
         if let Err(error) = self.merge_indexes(&region).await {
             warn!(error; "Failed to compact series indexes in region {region_id}");
@@ -571,22 +472,8 @@ impl SeriesIndexTask {
     }
 }
 
-fn cursor(
-    cursors: &HashMap<RegionId, (Weak<MitoRegion>, FileId)>,
-    region: &MitoRegionRef,
-) -> Option<FileId> {
-    let (previous, file) = cursors.get(&region.region_id)?;
-    std::ptr::eq(previous.as_ptr(), Arc::as_ptr(region)).then_some(*file)
-}
-
-fn rotate(file: FileId, after: Option<FileId>) -> (bool, FileId) {
-    (after.is_some_and(|last| file <= last), file)
-}
-
 #[cfg(test)]
 mod tests {
-    use futures::TryStreamExt;
-
     use super::*;
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
@@ -608,145 +495,6 @@ mod tests {
             .await
             .unwrap();
         flush_region(engine, region.region_id, None).await;
-    }
-
-    #[tokio::test]
-    async fn test_publication_merges_indexes_while_uncovered_samples_wait_for_backfill() {
-        let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            })
-            .await;
-        let region_id = RegionId::new(1024, 0);
-        let mut create = sparse_metric_create_request("narthex");
-        create
-            .options
-            .insert("compaction.type".to_owned(), "twcs".to_owned());
-        for option in [
-            "compaction.twcs.active_window.trigger_file_num",
-            "compaction.twcs.inactive_window.trigger_file_num",
-        ] {
-            create.options.insert(option.to_owned(), "100".to_owned());
-        }
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
-        flush_sample(&engine, &region, "uncovered", 1).await;
-        let version = region.version();
-        let discarded = version.ssts.series_indexes().values().next().unwrap();
-        let mut uncovered = version.ssts.levels()[0]
-            .files
-            .values()
-            .next()
-            .unwrap()
-            .meta_ref()
-            .clone();
-        let uncovered_id = uncovered.file_id;
-        uncovered.set_series_index_covered(false);
-        engine
-            .edit_region(
-                region_id,
-                RegionEdit {
-                    files_to_add: vec![uncovered],
-                    series_indexes_to_remove: vec![discarded.file_id()],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        for tag in ["one", "two", "three"] {
-            flush_sample(&engine, &region, tag, 1000).await;
-        }
-        let pinned = region.version();
-        let pinned_inputs: Vec<_> = pinned.ssts.series_indexes().values().cloned().collect();
-        assert_eq!(pinned_inputs.len(), 3);
-        flush_sample(&engine, &region, "four", 1000).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let current = region.version();
-                if current.ssts.series_indexes().len() == 1
-                    && pinned_inputs.iter().all(|input| {
-                        !current
-                            .ssts
-                            .series_indexes()
-                            .contains_key(&input.meta_ref().file_id)
-                    })
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        let current = region.version();
-        assert!(
-            !current.ssts.levels()[0].files[&uncovered_id]
-                .meta_ref()
-                .series_index_covered()
-        );
-        let merged = current.ssts.series_indexes().values().next().unwrap();
-        let reader = narthex::open_series(&region.access_layer, None, merged, &current.metadata)
-            .await
-            .unwrap();
-        assert_eq!(
-            reader
-                .read_full_keys()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .len(),
-            4
-        );
-        let old = narthex::open_series(
-            &region.access_layer,
-            None,
-            &pinned_inputs[0],
-            &current.metadata,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            old.read_full_keys()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let mut stale = RegionEdit {
-            series_indexes_to_remove: vec![pinned_inputs[0].file_id()],
-            ..Default::default()
-        };
-        let error = region
-            .manifest_ctx
-            .publish_series_indexes(
-                &mut stale,
-                current.truncated_entry_id,
-                &current.metadata,
-                &pinned_inputs[..1],
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::RegionBusy { .. }));
-
-        engine
-            .handle_request(region_id, build_series_index_request())
-            .await
-            .unwrap();
-        assert!(
-            region.version().ssts.levels()[0].files[&uncovered_id]
-                .meta_ref()
-                .series_index_covered()
-        );
-        engine.stop().await.unwrap();
     }
 
     #[test]

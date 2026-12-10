@@ -111,10 +111,10 @@ pub(crate) async fn open_sources(
     let mut failed_ranges = Vec::new();
     for file in &context.input.narthex_series_indexes {
         let index_range = file.time_range();
-        if !indices.iter().any(|i| {
-            let sample = &context.input.files[*i];
-            sample.meta_ref().series_index_covered() && overlaps(&index_range, &sample.time_range())
-        }) {
+        if !indices
+            .iter()
+            .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
+        {
             continue;
         }
         let opened = async {
@@ -172,8 +172,7 @@ pub(crate) async fn open_sources(
         let reader: Arc<dyn SamplesFormatReader> =
             Arc::new(NarthexSamplesReader { reader, sequence });
         let range = file.time_range();
-        if !file.meta_ref().series_index_covered()
-            || !opened_ranges.iter().any(|index| overlaps(index, &range))
+        if !opened_ranges.iter().any(|index| overlaps(index, &range))
             || failed_ranges.iter().any(|index| overlaps(index, &range))
         {
             series.readers.push_back((

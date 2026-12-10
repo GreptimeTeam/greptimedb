@@ -917,7 +917,6 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         assert_eq!(file.is_effective_target_sequence_trusted(target), remap);
     }
 
-    assert!(after.files.values().all(|file| file.series_index_covered()));
     assert_eq!(
         before
             .series_indexes
@@ -1046,7 +1045,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         exact_sequence_range: true,
         ..Default::default()
     };
-    let exact = engine.scan_to_stream(target, exact_request.clone()).await;
+    let exact = engine.scan_to_stream(target, exact_request).await;
     let stream = if remap {
         exact.unwrap()
     } else {
@@ -1073,34 +1072,6 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 .iter()
                 .any(|path| { path.trim_start_matches('/').starts_with(&source_index_dir) })
         );
-    }
-    if remap {
-        let mut sample = after.files.values().next().unwrap().as_ref().clone();
-        let sample_id = sample.file_id;
-        let sequence = sample.sequence;
-        sample.set_series_index_covered(false);
-        engine
-            .edit_region(
-                target,
-                RegionEdit {
-                    files_to_add: vec![sample],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let manifest = engine
-            .get_region(target)
-            .unwrap()
-            .manifest_ctx
-            .manifest()
-            .await;
-        assert_eq!(manifest.files[&sample_id].sequence, sequence);
-        assert!(!manifest.files[&sample_id].series_index_covered());
-        assert_eq!(manifest.committed_sequence, after.committed_sequence);
-        let stream = engine.scan_to_stream(target, exact_request).await.unwrap();
-        let rows = RecordBatches::try_collect(stream).await.unwrap();
-        assert_eq!(rows.pretty_print().unwrap(), text);
     }
     if !remap {
         use futures::TryStreamExt;
@@ -1175,16 +1146,16 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .handle_request(next, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
-        engine
-            .copy_region_from(
+        let copy = || {
+            engine.copy_region_from(
                 next,
                 MitoCopyRegionFromRequest {
                     source_region_id: target,
                     parallelism: 2,
                 },
             )
-            .await
-            .unwrap();
+        };
+        copy().await.unwrap();
         let stream = engine
             .scan_to_stream(next, ScanRequest::default())
             .await
@@ -1197,6 +1168,44 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 .unwrap(),
             text
         );
+
+        // An index published after COPY can be picked up by itself on the next COPY.
+        let version = compacted.version();
+        let sample = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .next()
+            .unwrap();
+        let index = crate::sst::narthex::write_series(
+            &compacted.access_layer,
+            None,
+            version.metadata.clone(),
+            std::slice::from_ref(sample),
+        )
+        .await
+        .unwrap();
+        let index_id = index.file_id;
+        engine
+            .edit_region(
+                target,
+                RegionEdit {
+                    series_indexes_to_add: vec![index],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = copy().await.unwrap();
+        assert!(result.copied_file_ids.contains(&sample.file_id().file_id()));
+        let copied = engine
+            .get_region(next)
+            .unwrap()
+            .manifest_ctx
+            .manifest()
+            .await;
+        assert_eq!(copied.series_indexes[&index_id].region_id, next);
     }
     if remap {
         // Repartition admission remains target-local: a subsequent write wins
@@ -1228,7 +1237,6 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                     .values()
                     .find(|file| !first_before.files.contains_key(&file.file_id))
                     .unwrap();
-                assert!(new_sample.series_index_covered());
 
                 engine
                     .copy_region_from(
@@ -1242,7 +1250,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                     .unwrap();
                 let other = engine.get_region(peer).unwrap();
                 let copied = other.manifest_ctx.manifest().await;
-                assert!(copied.files[&new_sample.file_id].series_index_covered());
+                assert!(copied.files.contains_key(&new_sample.file_id));
                 for (id, index) in &before.series_indexes {
                     assert_eq!(copied.series_indexes[id], *index);
                 }
@@ -1388,7 +1396,6 @@ async fn test_region_storage_format_admission(
 
     let foreign_format = if source_format == "narthex" {
         FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            series_index_covered: false,
             parts: Default::default(),
         }))
     } else {

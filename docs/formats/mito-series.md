@@ -19,12 +19,11 @@ bytes and file UUIDs and publishes copied samples and indexes together.
 The caller must wait for deletion to finish before copying a retired UUID back
 into the destination region.
 
-A sample SST marked `series_index_covered` certifies that the region's live
-indexes contain each of its exact keys in an index whose inclusive time bounds
-contain that key's sample timestamps. Indexes can have overlapping bounds.
-Discovery reads the union of the applicable indexes from the pinned manifest
-version. It falls back to the samples when coverage is absent or an applicable
-index cannot supply candidates. Sample reads determine row visibility.
+Flush publishes samples and their series files together. Sample compaction and
+series-file merging rewrite their own files independently. Prepared scans use
+the union of series files whose time bounds overlap the assigned sample SSTs.
+They discover keys from samples when no applicable series file is available or
+an applicable file fails to read. Sample reads determine row visibility.
 
 The reader supplies null for newly added nullable labels absent from the
 build-time dictionary.

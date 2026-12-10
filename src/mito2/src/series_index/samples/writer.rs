@@ -881,7 +881,6 @@ impl SamplesWriter {
         Ok((
             file_size,
             NarthexSamplesMeta {
-                series_index_covered: false,
                 parts: std::mem::take(parts),
             },
         ))

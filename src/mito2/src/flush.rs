@@ -67,7 +67,7 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileFormat, FileMeta, RowSequenceProvenance, UncommittedSsts};
+use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
 use crate::sst::parquet::writer::SstWriteContext;
 use crate::sst::parquet::{
@@ -1042,9 +1042,6 @@ impl MemtableSstWriter {
                         )
                         .await?;
                         uncommitted.track_series_index(&index);
-                        if let FileFormat::NarthexSamples(samples) = &mut encoded.sst_info.format {
-                            samples.series_index_covered = true;
-                        }
                         Some(index)
                     }
                     EncodedData::Parquet(data) => {

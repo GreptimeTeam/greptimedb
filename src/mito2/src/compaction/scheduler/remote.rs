@@ -306,7 +306,7 @@ mod tests {
     use crate::compaction::scheduler::state::{CompactingFiles, CompactionExecution};
     use crate::engine::region_hook::{RegionHook, RegionHookRef, SstFileInfo};
     use crate::error::Error;
-    use crate::manifest::action::RegionEdit;
+    use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::request::{
         BackgroundNotify, CompactionUnitNotification, WorkerRequest, WorkerRequestWithTime,
     };
@@ -393,10 +393,12 @@ mod tests {
         // The proposed removal is otherwise valid: only revocation can reject it.
         region
             .manifest_ctx
-            .update_manifest_for_compaction(RegionEdit {
-                files_to_add: vec![meta.clone()],
-                ..Default::default()
-            })
+            .update_manifest_for_compaction(RegionMetaActionList::with_action(
+                RegionMetaAction::Edit(RegionEdit {
+                    files_to_add: vec![meta.clone()],
+                    ..Default::default()
+                }),
+            ))
             .await
             .unwrap();
         let file = FileHandle::new(meta.clone(), new_noop_file_purger());
@@ -558,10 +560,12 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest_for_compaction(RegionEdit {
-                files_to_add: vec![a.clone(), b.clone()],
-                ..Default::default()
-            })
+            .update_manifest_for_compaction(RegionMetaActionList::with_action(
+                RegionMetaAction::Edit(RegionEdit {
+                    files_to_add: vec![a.clone(), b.clone()],
+                    ..Default::default()
+                }),
+            ))
             .await
             .unwrap();
         let hook = Arc::new(BlockingHook::default());

@@ -28,7 +28,7 @@ use crate::region::{
 use crate::request::{
     BackgroundNotify, CopyRegionFromFinished, CopyRegionFromRequest, WorkerRequest,
 };
-use crate::sst::file::{FileMeta, overlaps};
+use crate::sst::file::FileMeta;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::{RegionWorkerLoop, WorkerRequestWithTime};
 
@@ -163,7 +163,12 @@ impl<S> RegionWorkerLoop<S> {
                     }
                     // Keep ownership until the worker installs the published version.
                     let result = match rx.await {
-                        Ok(result) => result,
+                        Ok(result) => result.map(|mut response| {
+                            if response.copied_file_ids.is_empty() {
+                                response.copied_file_ids = source_file_ids;
+                            }
+                            response
+                        }),
                         Err(error) => Err(error).context(crate::error::RecvSnafu),
                     };
                     let _ = sender.send(result);
@@ -261,37 +266,29 @@ impl<S> RegionWorkerLoop<S> {
                 new_file_metas.push(copied);
             }
         }
-        if new_file_metas.is_empty() {
-            return Ok((None, source_file_ids));
-        }
-
         let mut copied_indexes = Vec::new();
-        let mut reused_indexes = Vec::new();
         if narthex_format {
-            for index in source_region_manifest
-                .series_indexes
-                .values()
-                .filter(|index| {
-                    new_file_metas.iter().any(|file| {
-                        file.series_index_covered() && overlaps(&file.time_range, &index.time_range)
-                    })
-                })
-            {
-                let (copied, objects) = prepare_narthex_copy(region, index)?;
-                if let Some(existing) = target_region_manifest.series_indexes.get(&copied.file_id) {
+            for index in source_region_manifest.series_indexes.values() {
+                if let Some(existing) = target_region_manifest.series_indexes.get(&index.file_id) {
                     ensure!(
-                        existing.as_ref() == index.as_ref() || existing.as_ref() == &copied,
+                        existing.as_ref() == index.as_ref()
+                            || existing.as_ref()
+                                == &remap_copied_file_meta(index, target_region_id),
                         InvalidRequestSnafu {
                             region_id: target_region_id,
                             reason: "Copied series index disagrees with destination inventory",
                         }
                     );
-                    reused_indexes.push(existing.as_ref().clone());
-                } else {
-                    copied_indexes.push(copied);
-                    file_descriptors.extend(objects);
+                    continue;
                 }
+                let (copied, objects) = prepare_narthex_copy(region, index)?;
+                copied_indexes.push(copied);
+                file_descriptors.extend(objects);
             }
+        }
+
+        if new_file_metas.is_empty() && copied_indexes.is_empty() {
+            return Ok((None, source_file_ids));
         }
 
         debug!("File descriptors to copy: {:?}", file_descriptors);
@@ -305,7 +302,7 @@ impl<S> RegionWorkerLoop<S> {
                 parallelism,
             )
             .await?;
-        let mut edit = RegionEdit {
+        let edit = RegionEdit {
             files_to_add: new_file_metas,
             series_indexes_to_add: copied_indexes,
             files_to_remove: vec![],
@@ -320,19 +317,11 @@ impl<S> RegionWorkerLoop<S> {
             "Applying {:?} to region {target_region_id}, reason: CopyRegionFrom",
             edit
         );
-        let version = if narthex_format {
-            region
-                .manifest_ctx
-                .publish_narthex_copy(&mut edit, &reused_indexes)
-                .await?
-        } else {
-            let action_list =
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-            region
-                .manifest_ctx
-                .update_manifest(RegionLeaderState::Writable, action_list, false)
-                .await?
-        };
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        let version = region
+            .manifest_ctx
+            .update_manifest(RegionLeaderState::Writable, action_list, false)
+            .await?;
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"
         );

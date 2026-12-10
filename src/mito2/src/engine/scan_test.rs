@@ -605,12 +605,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
             .contains_key(&encoded.file_id())
     );
     assert_eq!(version.ssts.series_indexes().len(), 2);
-    assert!(
-        version.ssts.levels()[0]
-            .files
-            .values()
-            .all(|file| file.meta_ref().series_index_covered())
-    );
+    assert_eq!(version.ssts.levels()[0].files.len(), 2);
     let file = version
         .ssts
         .series_indexes()
@@ -707,7 +702,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
 }
 
 #[tokio::test]
-async fn test_narthex_coverage_survives_sample_compaction() -> WhateverResult<()> {
+async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let id = RegionId::new(1024, 0);
@@ -732,44 +727,14 @@ async fn test_narthex_coverage_survives_sample_compaction() -> WhateverResult<()
     crate::engine::compaction_test::compact(&engine, id).await;
     let current = region.version();
     assert!(current.ssts.levels()[0].files.is_empty());
-    assert!(
-        current.ssts.levels()[1]
-            .files
-            .values()
-            .next()
-            .unwrap()
-            .meta_ref()
-            .series_index_covered()
-    );
+    assert_eq!(current.ssts.levels()[1].files.len(), 1);
     assert_eq!(current.ssts.series_indexes().len(), 2);
-
-    let index = snapshot.ssts.series_indexes().values().next().unwrap();
-    let mut sample = current.ssts.levels()[1]
-        .files
-        .values()
-        .next()
-        .unwrap()
-        .meta_ref()
-        .clone();
-    sample.set_series_index_covered(false);
-    engine
-        .edit_region(
-            id,
-            RegionEdit {
-                files_to_add: vec![sample],
-                series_indexes_to_remove: vec![index.file_id()],
-                ..Default::default()
-            },
-        )
-        .await?;
     assert!(
-        !region.version().ssts.levels()[1]
-            .files
-            .values()
-            .next()
-            .unwrap()
-            .meta_ref()
-            .series_index_covered()
+        snapshot
+            .ssts
+            .series_indexes()
+            .keys()
+            .all(|id| { current.ssts.series_indexes().contains_key(id) })
     );
     reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
     let batches =

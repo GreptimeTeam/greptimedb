@@ -283,7 +283,6 @@ async fn direct_narthex_flush_manifest_failure(
     let region = engine.get_region(id).unwrap();
     let snapshot = region.version();
     let samples = snapshot.ssts.levels()[0].files[&file_id].meta_ref();
-    assert!(samples.series_index_covered());
     assert!(!samples.preserve_row_sequence);
     assert_eq!(snapshot.ssts.series_indexes().len(), 1);
     let stream = engine

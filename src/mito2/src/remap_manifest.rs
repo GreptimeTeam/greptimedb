@@ -259,15 +259,10 @@ impl RemapManifest {
                 Entry::Vacant(e) => {
                     e.insert(file_meta.clone());
                 }
-                Entry::Occupied(mut e) => {
-                    #[cfg(debug_assertions)]
-                    Self::verify_file_consistency(e.get(), file_meta)?;
-                    if e.get().series_index_covered() && !file_meta.series_index_covered() {
-                        let mut file = e.get().as_ref().clone();
-                        file.set_series_index_covered(false);
-                        e.insert(file.into());
-                    }
-                }
+                #[cfg(debug_assertions)]
+                Entry::Occupied(e) => Self::verify_file_consistency(e.get(), file_meta)?,
+                #[cfg(not(debug_assertions))]
+                Entry::Occupied(_) => (),
             }
         }
 

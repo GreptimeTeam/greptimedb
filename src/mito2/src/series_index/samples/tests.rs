@@ -270,10 +270,7 @@ fn samples_handle(
             region_id: id.region_id(),
             file_id: id.file_id(),
             file_size: parts.iter().map(|p| p.file_size).sum(),
-            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                series_index_covered: false,
-                parts,
-            })),
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
             ..Default::default()
         },
         new_noop_file_purger(),

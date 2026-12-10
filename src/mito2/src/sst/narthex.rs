@@ -263,7 +263,7 @@ pub(crate) async fn write_samples(
         writer.abort().await?;
         return Ok(Default::default());
     }
-    let (file_size, mut meta) = match writer.finish().await {
+    let (file_size, meta) = match writer.finish().await {
         Ok(result) => result,
         Err(error) => {
             if let Some(index) = index {
@@ -277,7 +277,6 @@ pub(crate) async fn write_samples(
         common_time::Timestamp::new(lower, unit),
         common_time::Timestamp::new(upper, unit),
     );
-    meta.series_index_covered = build_series;
     let info = SstInfo {
         file_id: id,
         time_range,

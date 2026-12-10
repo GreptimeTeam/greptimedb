@@ -607,12 +607,8 @@ experimental_manifest_keep_removed_file_ttl = "1h"
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Interval for series-index backfill and TTL expiration. Zero uses the default of 30 minutes.
+## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
 #+ experimental_series_index_maintenance_interval = "30m"
-
-## Minimum age of a sample SST before an automatic series-index build considers it.
-## Zero disables the age check.
-#+ experimental_series_index_grace_period = "5s"
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"

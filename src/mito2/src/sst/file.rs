@@ -36,7 +36,6 @@ use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
-use tokio::time::Instant;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
@@ -268,12 +267,9 @@ pub struct NarthexSamplePartMeta {
 pub struct NarthexSamplesMeta {
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexSamplePartMeta; 1]>,
-    /// Every sample key is covered by the region's indexes at its sample timestamps.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub series_index_covered: bool,
 }
 
-/// Immutable narthex series index. Coverage identifies samples; it does not own them.
+/// Immutable Narthex series file, stored independently of sample SSTs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSeriesIndexMeta {
     /// Bytes from the start of the final part catalog to EOF.
@@ -583,20 +579,8 @@ fn is_zero(version: &u8) -> bool {
 }
 
 impl FileMeta {
-    /// Whether the region's series indexes cover this samples file.
-    pub(crate) fn series_index_covered(&self) -> bool {
-        matches!(&self.format, FileFormat::NarthexSamples(meta) if meta.series_index_covered)
-    }
-
-    /// Updates the manifest's coverage of this samples file.
-    pub(crate) fn set_series_index_covered(&mut self, covered: bool) {
-        if let FileFormat::NarthexSamples(meta) = &mut self.format {
-            meta.series_index_covered = covered;
-        }
-    }
-
     /// Checks whether two manifest entries describe the same compaction input.
-    /// Index generations and series coverage may change after a unit picks its samples.
+    /// Index generations may change after a unit picks its samples.
     pub(crate) fn same_compaction_data(&self, other: &Self) -> bool {
         let mut picked = self.clone();
         let mut current = other.clone();
@@ -606,7 +590,6 @@ impl FileMeta {
             meta.json_path_index_skips.clear();
             meta.index_file_size = 0;
             meta.index_version = 0;
-            meta.set_series_index_covered(false);
         }
         picked == current
     }
@@ -1046,11 +1029,6 @@ impl FileHandle {
         self.inner.compacting.load(Ordering::Relaxed)
     }
 
-    /// Returns when this logical reference to a sample SST became visible.
-    pub(crate) fn samples_opened_at(&self) -> Option<Instant> {
-        self.inner.lifetime.samples_opened_at
-    }
-
     pub fn set_compacting(&self, compacting: bool) {
         self.inner.compacting.store(compacting, Ordering::Relaxed);
     }
@@ -1242,8 +1220,6 @@ impl FileHandleInner {
         // Normalize expressions while metadata is still exclusively owned.
         let meta = Self::register_metadata(meta, file_ref_manager.as_deref());
         let lifetime = Arc::new(SstLifetime {
-            samples_opened_at: matches!(meta.format, FileFormat::NarthexSamples(_))
-                .then(Instant::now),
             meta: Mutex::new(meta.clone()),
             deleted: AtomicBool::new(false),
             file_purger,
@@ -1294,8 +1270,6 @@ impl FileHandleInner {
 /// Physical deletion must wait for readers of every index metadata version.
 /// Independent logical references (for example, copied regions) do not share this guard.
 struct SstLifetime {
-    /// Runtime age of this reference, preserved across index metadata updates.
-    samples_opened_at: Option<Instant>,
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.
     meta: Mutex<FileMetaRef>,
     deleted: AtomicBool,
@@ -1706,7 +1680,6 @@ mod tests {
     #[test]
     fn test_narthex_part_paths_follow_inventory_order() {
         let samples = FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            series_index_covered: false,
             parts: smallvec::smallvec![
                 NarthexSamplePartMeta {
                     file_size: 11,
@@ -2229,7 +2202,6 @@ mod tests {
         // A non-Parquet encoding has no sequence column this statement could describe.
         let non_parquet = FileMeta {
             format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-                series_index_covered: false,
                 parts: Default::default(),
             })),
             ..file_meta.clone()

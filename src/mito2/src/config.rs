@@ -100,13 +100,9 @@ pub struct MitoConfig {
     // Background job configs:
     /// Max number of running background index build jobs (default: 1/8 of cpu cores).
     pub max_background_index_builds: usize,
-    /// Interval for series-index backfill and TTL expiration. Zero uses the default of 30 minutes.
+    /// Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
-    /// Minimum age of a sample SST before an automatic series-index build considers it.
-    /// Zero disables the age check.
-    #[serde(with = "humantime_serde")]
-    pub experimental_series_index_grace_period: Duration,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
     /// Max number of running background compaction jobs (default: 1/4 of cpu cores).
@@ -247,7 +243,6 @@ impl Default for MitoConfig {
 
             experimental_series_index_maintenance_interval:
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL,
-            experimental_series_index_grace_period: Duration::from_secs(5),
 
             max_background_flushes: divide_num_cpus(2),
             max_background_compactions: divide_num_cpus(4),
@@ -506,19 +501,12 @@ mod tests {
             MitoConfig::default().experimental_series_index_maintenance_interval,
             Duration::from_secs(30 * 60)
         );
-        let mut config: MitoConfig = toml::from_str(
-            "experimental_series_index_maintenance_interval = '30s'
-             experimental_series_index_grace_period = '0s'",
-        )
-        .unwrap();
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_maintenance_interval = '30s'").unwrap();
         config.sanitize("/data").unwrap();
         assert_eq!(
             config.experimental_series_index_maintenance_interval,
             Duration::from_secs(30)
-        );
-        assert_eq!(
-            config.experimental_series_index_grace_period,
-            Duration::ZERO
         );
         let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(config, restored);
