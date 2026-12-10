@@ -1,0 +1,29 @@
+grafana/dashboards/metrics/cluster/dashboard.md
+  s_17057bba187655::t_349b9c189f473e 132-135,140
+grafana/dashboards/metrics/standalone/dashboard.yaml
+  s_17057bba187655::t_349b9c189f473e 1535,1537,1545,1547,1557,1567,1622
+grafana/dashboards/metrics/standalone/dashboard.md
+  s_17057bba187655::t_349b9c189f473e 132-135,140
+grafana/dashboards/metrics/cluster/dashboard.json
+  s_17057bba187655::t_349b9c189f473e 11239,11332,11340,11433,11441,11542,12059
+grafana/dashboards/metrics/standalone/dashboard.json
+  s_17057bba187655::t_349b9c189f473e 11239,11332,11340,11433,11441,11542,12059
+grafana/dashboards/metrics/cluster/dashboard.yaml
+  s_17057bba187655::t_349b9c189f473e 1535,1537,1545,1547,1557,1567,1622
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a1ed4b149be3735f0b669f1aa4c1b67b4c3d56b6",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
