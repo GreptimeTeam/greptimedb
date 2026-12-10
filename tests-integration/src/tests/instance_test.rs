@@ -49,9 +49,6 @@ use crate::tests::test_util::{
 };
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
-///
-/// The window starts on a whole minute because it stands for a range query, and a span key is
-/// whatever span an execution covered, so no bound has to be aligned to anything.
 fn cache_ts_ms() -> Vec<i64> {
     (20..=65).map(|minute| minute * 60_000).collect()
 }

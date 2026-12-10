@@ -56,7 +56,7 @@ const MAX_DEFAULT_BYTES: ReadableSize = ReadableSize::gb(8);
 pub struct PromqlRollupCacheOptions {
     /// Whether range queries may be served from the cache.
     pub enable: bool,
-    /// The total memory budget for cached spans and their annotations.
+    /// The total memory budget for the cached spans.
     ///
     /// It defaults to 1/128 of the host or pod memory limit, at least 32MiB and at
     /// most 8GiB, and to 32MiB when memory detection is unavailable. An explicit size

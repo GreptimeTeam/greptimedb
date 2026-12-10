@@ -598,7 +598,7 @@ ttl = "90d"
 [promql_rollup_cache]
 ## Whether range queries may be served from the cache.
 enable = false
-## The total memory budget for cached spans and their annotations.
+## The total memory budget for the cached spans.
 ## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
 ## Uses 32MiB if memory detection is unavailable.
 ## @toml2docs:none-default="Auto"

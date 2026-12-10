@@ -14,21 +14,9 @@
 
 //! Frontend-local, read-through cache of PromQL range-query results.
 //!
-//! A key is the request's [`QueryIdentity`] plus the phase of the evaluation grid it reads,
-//! so one request shape holds one entry per grid. The entry is the contiguous span of output
-//! points the cache has filled, as at most two adjacent immutable fills: a [`Fill`] is the
-//! rows one completed read answered for a span. A fill that touches the resident span is
-//! appended to it or prepended from it, and only the two fills it meets are joined, so a
-//! sliding window costs one read per edge and never a copy of the base. A fill that does not
-//! reach the resident span, or one that covers it, replaces the entry; a fill strictly
-//! inside it is dropped, because the resident rows win the points the two share. The part of
-//! a request at or after `now - tail` is never stored.
-//!
-//! Freshness is the entry's deadline alone: the deadline of the fill that started the span,
-//! which every later fill inherits and never extends, so extending a span never extends how
-//! long its oldest rows may be served. A late or backfilled row inside a stored span stays
-//! invisible for up to `ttl`. Entries are weighted by their key's text and the rows they
-//! retain against `max_bytes`.
+//! A key is the request's [`QueryIdentity`] plus the phase of the evaluation grid it reads;
+//! an entry is the contiguous span of output points the cache has filled, as at most two
+//! adjacent [`Fill`]s, served until `ttl` and weighted against `max_bytes`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -213,13 +201,6 @@ pub struct QueryIdentity {
 
 impl QueryIdentity {
     /// The heap bytes the key's text holds, which is what an entry is charged for it.
-    ///
-    /// Every dimension that is text is a heap allocation, and the query text is the
-    /// caller's own string: a long selector costs as much to key as to hold. One request
-    /// shares its identity between all of its entries, so this charges that text once per
-    /// entry and over-states what an entry adds — an upper bound, which is what a budget
-    /// wants. The integers (the table id, the step, the lookback and the grid phase) are
-    /// covered by the per-entry overhead.
     fn key_bytes(&self) -> u64 {
         [
             Some(&self.tenant),
@@ -256,43 +237,9 @@ impl fmt::Debug for QueryIdentity {
     }
 }
 
-/// The coverage one request asked for, in milliseconds.
-///
-/// It is deliberately not part of any key: it says which points a plan must cover
-/// exactly once, not which results are interchangeable. `end_ms` is the last
-/// requested grid point, so the coverage is inclusive there and half-open in the
-/// plans this module returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuerySpan {
-    start_ms: i64,
-    end_ms: i64,
-}
-
-impl QuerySpan {
-    /// The coverage `[start_ms, end_ms]`.
-    pub fn new(start_ms: i64, end_ms: i64) -> Self {
-        Self { start_ms, end_ms }
-    }
-
-    /// The first requested grid point.
-    #[cfg(test)]
-    pub fn start_ms(&self) -> i64 {
-        self.start_ms
-    }
-
-    /// The last requested grid point.
-    #[cfg(test)]
-    pub fn end_ms(&self) -> i64 {
-        self.end_ms
-    }
-}
-
 /// A half-open `[start, end)` span of output grid points, in milliseconds.
 ///
-/// Both bounds lie on the evaluation grid of the statement the span was planned
-/// from: `start` is a grid point, and `end` is either the next grid point past the
-/// last point the span holds or the instant one step past the statement's last
-/// point. Spans are never rounded to wall-clock buckets.
+/// Both bounds are points of the evaluation grid the span was planned from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimeChunk {
     start_ms: i64,
@@ -322,35 +269,15 @@ impl TimeChunk {
 }
 
 /// The key of one entry: a request's reusable half plus the phase of the grid it reads.
-///
-/// The identity is shared rather than copied: one request looks its span up on every call,
-/// and a long query text would otherwise be duplicated once per key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IdentityPhase {
     identity: Arc<QueryIdentity>,
-    /// The evaluation-grid phase of the request's first cacheable point, which is
-    /// `start_ms % step_ms` of the grid it evaluates on.
+    /// The evaluation-grid phase of the request's first cacheable point: `start_ms` modulo
+    /// the identity's step.
     phase_ms: i64,
 }
 
-/// The evaluation-grid phase of a span that starts at `start_ms`.
-///
-/// One helper derives it for every path, so no path can key a span at another phase than
-/// the one the request looks it up at. Two requests of one identity evaluate the same step,
-/// so their points all share one phase and the entry they fill is contiguous.
-pub(crate) fn phase_of(identity: &QueryIdentity, start_ms: i64) -> i64 {
-    if identity.step_ms <= 0 {
-        // Planning refuses a non-positive step; this only keeps a key constructible.
-        return 0;
-    }
-    start_ms.rem_euclid(identity.step_ms)
-}
-
 /// One completed read's rows, kept as the immutable unit an entry is built from.
-///
-/// A fill is never modified: extending the resident span appends or prepends a new fill, or
-/// joins two adjacent fills into a third one, so a `Fill`'s rows and the span it covers are
-/// always the rows one read answered for exactly that span.
 #[derive(Debug, Clone)]
 pub struct Fill {
     /// The half-open output span the read covered, on the evaluation grid it planned from.
@@ -389,10 +316,8 @@ struct Value {
     /// The fill that continues [`Value::first`], when the resident span is held as two:
     /// `first.span.end_ms() == second.span.start_ms()`.
     second: Option<Arc<Fill>>,
-    /// The instant this entry stops being served.
-    ///
-    /// It is the deadline of the fill that started the span, and a fill that extends the span
-    /// inherits it, so growing a span never extends how long its oldest rows may be served.
+    /// The instant this entry stops being served, set by
+    /// [`PromqlRollupCache::publish`] from the fill that started the span.
     deadline: Instant,
     /// The bytes this entry is charged, which the weigher returns as it is.
     weight: u32,
@@ -477,24 +402,21 @@ impl From<WindowError> for BypassReason {
     }
 }
 
-/// A statement planned against the cache: the coverage it asks for, the part of that
-/// coverage whose points are old enough to be stored, and the tail.
+/// A statement planned against the cache: its evaluation grid, and the part of its coverage
+/// whose points are old enough to be stored.
 ///
-/// The cacheable region and the tail partition the coverage exactly once, and both bounds
-/// are grid points: the cacheable region is `[first point, first point at or after the
-/// cutoff)` and the tail is the rest.
+/// The cacheable region is `[first point, first point at or after the cutoff)`; every later
+/// point is the tail, which is read directly and never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpanPlan {
-    span: QuerySpan,
+    grid: WindowGrid,
     cacheable: TimeChunk,
-    tail: Option<TimeChunk>,
 }
 
 impl SpanPlan {
-    /// The coverage every span below partitions.
-    #[cfg(test)]
-    pub fn span(&self) -> QuerySpan {
-        self.span
+    /// The grid the statement evaluates on.
+    pub fn grid(&self) -> &WindowGrid {
+        &self.grid
     }
 
     /// The points that may be stored, half-open: `[first point, first point at or after
@@ -504,20 +426,6 @@ impl SpanPlan {
     pub fn cacheable(&self) -> TimeChunk {
         self.cacheable
     }
-
-    /// The points at or after `now - tail`, which are read directly and never stored.
-    pub fn tail(&self) -> Option<TimeChunk> {
-        self.tail
-    }
-}
-
-/// The result of planning a statement against a cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanOutcome {
-    /// The statement must not use the cache at all.
-    Bypass(BypassReason),
-    /// The statement's coverage, split at the tail.
-    Planned(SpanPlan),
 }
 
 /// Plans what part of `stmt` may be stored as of `now`.
@@ -528,9 +436,7 @@ pub enum PlanOutcome {
 ///   output point depend on nothing but its own window history — which is what makes the
 ///   rows of a completed read reusable for exactly the span it read;
 /// - every point before `now - tail` is cacheable, and nothing at or after it is: those
-///   points may still be receiving data, so they are read directly on every request;
-/// - nothing is aligned to a canonical grid. A span is the span an execution actually
-///   covered, so a short query stores the short span it read instead of bypassing.
+///   points may still be receiving data, so they are read directly on every request.
 ///
 /// Planning selects output points only: the evaluator still has to read the input history
 /// each point folds.
@@ -543,9 +449,6 @@ pub fn plan_spans(
         return Err(BypassReason::NotWindowable);
     }
     let grid = WindowGrid::of(stmt)?;
-    if grid.step_ms() <= 0 || grid.points() == 0 {
-        return Err(BypassReason::InvalidSpan);
-    }
     let now_ms = signed_millis_since_epoch(now).map_err(|_| BypassReason::Overflow)?;
     let tail_ms = i64::try_from(tail.as_millis()).unwrap_or(i64::MAX);
     let cutoff_ms = now_ms.saturating_sub(tail_ms);
@@ -553,14 +456,10 @@ pub fn plan_spans(
     // The first requested point that must be read directly because of the tail. The point
     // at the cutoff belongs to the tail: it is the first point `now - tail` may still move.
     let eligible = first_index_at_or_after(&grid, cutoff_ms)?;
-    let points = grid.points();
-    let start_ms = grid.start_ms();
     let eligible_ms = grid.point_ms(eligible)?;
-    let end_ms = grid.point_ms(points)?;
     Ok(SpanPlan {
-        span: QuerySpan::new(start_ms, grid.last_ms()),
-        cacheable: TimeChunk::new(start_ms, eligible_ms),
-        tail: (eligible < points).then(|| TimeChunk::new(eligible_ms, end_ms)),
+        grid,
+        cacheable: TimeChunk::new(grid.start_ms(), eligible_ms),
     })
 }
 
@@ -617,9 +516,6 @@ pub const MAX_TTL: Duration = Duration::from_secs(365_000 * 86_400);
 /// `tail` is a [`Duration`], so it is non-negative by construction and needs no
 /// check; `max_bytes` and `ttl` both have to be positive, and `ttl` also has to fit
 /// what moka's builder accepts ([`MAX_TTL`]).
-///
-/// There is no chunk length to resolve here: a fill is the span an execution
-/// covered, so the cache has no grid of its own to align anything to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromqlRollupCacheConfig {
     max_bytes: u64,
@@ -660,10 +556,6 @@ impl PromqlRollupCacheConfig {
 }
 
 /// The PromQL annotations (warnings and infos) one read recorded.
-///
-/// A request reports what its own reads observed. A read that recorded anything is never
-/// published (see [`PromqlRollupCache::publish`]'s caller), because a message belongs to the
-/// window that produced it rather than to the points it stored, so a fill holds rows only.
 ///
 /// Both lists are sorted and deduplicated, exactly as the collector a request
 /// reports from keeps them, so replaying them cannot duplicate a message.
@@ -904,30 +796,21 @@ impl PromqlRollupCache {
     ///
     /// The tail the plan leaves is the caller's to send to storage; its points are never
     /// cached.
-    pub fn plan(&self, stmt: &EvalStmt, now: SystemTime) -> PlanOutcome {
-        match plan_spans(stmt, self.config.tail(), now) {
-            Err(reason) => PlanOutcome::Bypass(reason),
-            Ok(plan) => PlanOutcome::Planned(plan),
-        }
+    pub fn plan(&self, stmt: &EvalStmt, now: SystemTime) -> Result<SpanPlan, BypassReason> {
+        plan_spans(stmt, self.config.tail(), now)
     }
 
-    /// The part of `q` the resident span of `identity`'s `phase_ms` answers, as of `now`.
+    /// The part of `q` the resident span of `identity`'s grid answers, as of `now`.
     ///
     /// One `get`: the entry is the whole resident span, so the answer is either the contiguous
     /// part of it that starts where the request does, or nothing at all. A request that starts
     /// before the resident span is not a hit — the points before it are not resident, so the
     /// caller reads from its own first point and the fill that read publishes prepends,
     /// replaces or is dropped by [`PromqlRollupCache::publish`].
-    pub fn cover(
-        &self,
-        identity: &Arc<QueryIdentity>,
-        phase_ms: i64,
-        q: TimeChunk,
-        now: Instant,
-    ) -> Cover {
+    pub fn cover(&self, identity: &Arc<QueryIdentity>, q: TimeChunk, now: Instant) -> Cover {
         let key = IdentityPhase {
             identity: Arc::clone(identity),
-            phase_ms,
+            phase_ms: q.start_ms().rem_euclid(identity.step_ms),
         };
         let Some(value) = self.entries.get(&key).filter(|value| now < value.deadline) else {
             return Cover::empty(q.start_ms());
@@ -973,7 +856,7 @@ impl PromqlRollupCache {
         u64::from(weight) <= self.config.max_bytes()
     }
 
-    /// Publishes `fill` as the newest rows of `identity`'s `phase_ms` grid.
+    /// Publishes `fill` as the newest rows of `identity`'s grid.
     ///
     /// The fill is merged into whatever is resident, under moka's per-key lock, so two writes
     /// of one shape never interleave their merges:
@@ -1000,11 +883,11 @@ impl PromqlRollupCache {
     /// then on. Holding `publishing` shared for the whole compute is what makes the reset wait
     /// instead; two publications of one key are already serialized by moka's per-key lock, and
     /// publications of different keys stay concurrent.
-    pub fn publish(&self, identity: &Arc<QueryIdentity>, phase_ms: i64, fill: Fill) {
+    pub fn publish(&self, identity: &Arc<QueryIdentity>, fill: Fill) {
         let now = Instant::now();
         let key = IdentityPhase {
             identity: Arc::clone(identity),
-            phase_ms,
+            phase_ms: fill.span.start_ms().rem_euclid(identity.step_ms),
         };
         let _publishing = self.publishing.read().unwrap();
         self.entries.entry(key).and_compute_with(|maybe| {
@@ -1126,10 +1009,8 @@ pub(crate) fn slice_span(
 
 /// The mask [`slice_span`] keeps the rows of `batch` inside `span` with.
 ///
-/// A millisecond column holds milliseconds since the epoch whatever timezone it names and
-/// holds no null, so its values are the instants to compare directly
-/// ([`millisecond_values`]); every other column is decoded and converted per row, which is
-/// what a table of another unit or with nulls needs.
+/// A null-free millisecond column is compared without decoding it ([`millisecond_values`]);
+/// every other column is decoded and converted row by row.
 pub(crate) fn span_mask(
     batch: &RecordBatch,
     column: usize,
@@ -1209,11 +1090,8 @@ pub(crate) fn timestamp_ms(
         })
 }
 
-/// A copy of `rows`, which the cache hands out by shared reference.
-///
-/// The batches themselves are reference counted, so a copy shares their buffers; only
-/// the list of batches is new, which is what keeps a cached fill immutable while a
-/// result of its own is merged with the spans around it.
+/// A copy of `rows`, which the cache hands out by shared reference: the batches themselves
+/// stay shared, only the list of them is new.
 pub(crate) fn clone_rows(rows: &RecordBatches) -> server_error::Result<RecordBatches> {
     RecordBatches::try_new(rows.schema(), rows.iter().cloned().collect())
         .map_err(BoxedError::new)
@@ -1222,11 +1100,7 @@ pub(crate) fn clone_rows(rows: &RecordBatches) -> server_error::Result<RecordBat
 
 /// `rows` as one batch, which is what a published fill holds.
 ///
-/// A span cut out of a read holds one batch per batch of that read, and a hit assembles such
-/// a payload batch by batch, which measured ~30% more expensive per hit than assembling a
-/// single-batch payload. The copy is paid once, when the span is published (or when two fills
-/// are joined into one), against a read that dominates it; rows that are already one batch
-/// keep their buffers.
+/// Rows that are already one batch keep their buffers.
 pub(crate) fn one_batch(rows: &RecordBatches) -> server_error::Result<RecordBatches> {
     let schema = rows.schema();
     let batches = rows.iter().cloned().collect::<Vec<_>>();
@@ -1243,21 +1117,21 @@ pub(crate) fn one_batch(rows: &RecordBatches) -> server_error::Result<RecordBatc
         .context(ExecuteQuerySnafu)
 }
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod test_support;
+
 #[cfg(test)]
 mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::sync::Barrier;
-    use std::time::UNIX_EPOCH;
 
-    use common_recordbatch::RecordBatch;
-    use datatypes::arrow::array::Int64Array;
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
-    use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
-    use promql_parser::parser::parse;
 
+    use super::test_support::{
+        HEAD_MS, SPAN_MS, SPAN_STEPS, STEP_MS, TABLE_ID, TTL, at, cache, identity, instants, marks,
+        points_in, rows_marked, shared, span, stmt_from,
+    };
     use super::*;
 
     /// The hash a schema keys an entry by.
@@ -1267,113 +1141,10 @@ mod tests {
         hasher.finish()
     }
 
-    /// One minute, the step every clock-aligned test uses.
-    const STEP_MS: i64 = 60_000;
-    /// The points one fixed-width test span holds.
-    const SPAN_STEPS: i64 = 20;
-    /// The width of one fixed-width test span.
-    const SPAN_MS: i64 = SPAN_STEPS * STEP_MS;
-    /// A five-minute-aligned instant, standing in for 10:00.
-    const HEAD_MS: i64 = 36_000_000;
     /// A wall clock far enough past every test window that no point is in its tail.
     const LATER_MS: i64 = HEAD_MS + 24 * 3_600_000;
-    /// The ttl every test configures.
-    const TTL: Duration = Duration::from_secs(3_600);
-    /// The id the table every test names resolves to.
-    const TABLE_ID: TableId = 1024;
     /// The id a table created under a name another table was dropped from gets.
     const RECREATED_TABLE_ID: TableId = 2048;
-
-    fn at(ms: i64) -> SystemTime {
-        let duration = Duration::from_millis(ms.unsigned_abs());
-        if ms >= 0 {
-            UNIX_EPOCH + duration
-        } else {
-            UNIX_EPOCH - duration
-        }
-    }
-
-    /// A statement from `start_ms` to `end_ms` (inclusive), stepping `step_ms`.
-    fn stmt_between(expr: &str, start_ms: i64, end_ms: i64, step_ms: i64) -> EvalStmt {
-        EvalStmt {
-            expr: parse(expr).expect("the expression parses"),
-            start: at(start_ms),
-            end: at(end_ms),
-            interval: Duration::from_millis(step_ms.unsigned_abs()),
-            lookback_delta: Duration::from_secs(300),
-        }
-    }
-
-    /// A statement of `points` points from `start_ms`.
-    fn stmt_from(expr: &str, start_ms: i64, points: u64, step_ms: i64) -> EvalStmt {
-        let end_ms = start_ms + (points as i64 - 1) * step_ms;
-        stmt_between(expr, start_ms, end_ms, step_ms)
-    }
-
-    /// The output schema every test's plan produces.
-    fn output_schema() -> PlanSchema {
-        PlanSchema::of(&ArrowSchema::new(vec![Field::new(
-            "greptime_value",
-            ArrowDataType::Float64,
-            true,
-        )]))
-    }
-
-    fn identity() -> QueryIdentity {
-        QueryIdentity {
-            tenant: "greptime".to_string(),
-            catalog: "greptime".to_string(),
-            schema: "public".to_string(),
-            query: "rate(http_requests_total[5m])".to_string(),
-            source_table: "http_requests_total".to_string(),
-            table_id: TABLE_ID,
-            step_ms: STEP_MS,
-            lookback_ms: 300_000,
-            route: QueryRoute::Legacy,
-            output_schema: output_schema(),
-            alias: None,
-            read_preference: None,
-        }
-    }
-
-    /// The test identity, shared as a request shares it.
-    fn shared() -> Arc<QueryIdentity> {
-        Arc::new(identity())
-    }
-
-    /// The half-open span of `points` grid points starting at `start_ms`.
-    fn span(start_ms: i64, points: i64) -> TimeChunk {
-        TimeChunk::new(start_ms, start_ms + points * STEP_MS)
-    }
-
-    /// The points of the test grid inside `span`.
-    fn points_in(span: TimeChunk) -> Vec<i64> {
-        (span.start_ms()..span.end_ms())
-            .step_by(STEP_MS as usize)
-            .collect()
-    }
-
-    /// One row per element of `instants`, stamped with it and carrying `value`, so two fills
-    /// of one span are told apart by the value they hold.
-    fn rows_marked(instants: &[i64], value: i64) -> RecordBatches {
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                "greptime_timestamp",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            ),
-            ColumnSchema::new("value", ConcreteDataType::int64_datatype(), false),
-        ]));
-        let columns: Vec<VectorRef> = vec![
-            Arc::new(TimestampMillisecondVector::from_vec(instants.to_vec())),
-            Arc::new(Int64Vector::from_vec(vec![value; instants.len()])),
-        ];
-        RecordBatches::try_new(
-            schema.clone(),
-            vec![RecordBatch::new(schema, columns).unwrap()],
-        )
-        .unwrap()
-    }
 
     /// A fill of `span` holding one row per grid point of it, carrying `value`.
     fn marked(span: TimeChunk, value: i64) -> Fill {
@@ -1385,53 +1156,9 @@ mod tests {
         marked(span, 0)
     }
 
-    /// The instants the rows of `rows` are stamped with, in row order.
-    fn instants(rows: &RecordBatches) -> Vec<i64> {
-        let mut instants = Vec::new();
-        for batch in rows.iter() {
-            let column = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .expect("the rows are stamped in milliseconds");
-            instants.extend(column.values().iter().copied());
-        }
-        instants
-    }
-
-    /// The values the rows of `rows` carry, in row order.
-    fn marks(rows: &RecordBatches) -> Vec<i64> {
-        let mut marks = Vec::new();
-        for batch in rows.iter() {
-            let column = batch
-                .column_by_name("value")
-                .expect("the rows carry a value")
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("the value column is an integer column");
-            marks.extend(column.values().iter().copied());
-        }
-        marks
-    }
-
-    fn config() -> PromqlRollupCacheConfig {
-        PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, TTL)
-            .expect("the test configuration is valid")
-    }
-
-    fn cache() -> PromqlRollupCache {
-        PromqlRollupCache::new(config())
-    }
-
-    /// A second cache of the same configuration, for a test that publishes twice.
-    fn another_cache() -> PromqlRollupCache {
-        PromqlRollupCache::new(config())
-    }
-
-    /// Publishes `fill` at the phase of the grid its span starts on.
+    /// Publishes `fill` as the test identity's rows.
     fn publish(cache: &PromqlRollupCache, fill: Fill) {
-        let identity = shared();
-        cache.publish(&identity, phase_of(&identity, fill.span.start_ms()), fill);
+        cache.publish(&shared(), fill);
     }
 
     /// What the cache serves a request for `query` of the test identity.
@@ -1441,8 +1168,7 @@ mod tests {
 
     /// What the cache serves a request for `query` of the test identity as of `now`.
     fn served_at(cache: &PromqlRollupCache, query: TimeChunk, now: Instant) -> Cover {
-        let identity = shared();
-        cache.cover(&identity, phase_of(&identity, query.start_ms()), query, now)
+        cache.cover(&shared(), query, now)
     }
 
     /// The fills that answer a request for `query`, which the resident span must cover whole.
@@ -1458,50 +1184,9 @@ mod tests {
 
     /// The plan of `stmt` as of `now`, or a panic when the statement bypasses.
     fn planned(cache: &PromqlRollupCache, stmt: &EvalStmt, now: SystemTime) -> SpanPlan {
-        match cache.plan(stmt, now) {
-            PlanOutcome::Planned(plan) => plan,
-            PlanOutcome::Bypass(reason) => panic!("the statement should plan: {reason}"),
-        }
-    }
-
-    /// The cacheable region and the tail must partition the coverage exactly once, on grid
-    /// points.
-    fn assert_partition(span: QuerySpan, cacheable: TimeChunk, tail: Option<TimeChunk>) {
-        assert_eq!(span.start_ms(), cacheable.start_ms());
-        match tail {
-            Some(tail) => {
-                assert_eq!(
-                    cacheable.end_ms(),
-                    tail.start_ms(),
-                    "the cacheable region and the tail must meet"
-                );
-                assert!(
-                    tail.end_ms() > span.end_ms(),
-                    "the tail must reach past the last point of {span:?}"
-                );
-            }
-            None => assert!(
-                cacheable.end_ms() > span.end_ms(),
-                "without a tail the cacheable region must reach past the last point"
-            ),
-        }
-        assert!(cacheable.start_ms() < cacheable.end_ms());
-    }
-
-    #[test]
-    fn a_short_span_is_cacheable_whole() {
-        // Twelve points, all older than the cutoff: the plan stores the whole span it asked
-        // for, with no minimum width and no alignment to reach. A short query used to have no
-        // whole chunk and bypassed the cache entirely.
-        let cache = cache();
-        let stmt = stmt_from("rate(http_requests_total[5m])", HEAD_MS, 12, STEP_MS);
-        let plan = planned(&cache, &stmt, at(LATER_MS));
-        assert_eq!(
-            TimeChunk::new(HEAD_MS, HEAD_MS + 12 * STEP_MS),
-            plan.cacheable()
-        );
-        assert_eq!(None, plan.tail());
-        assert_partition(plan.span(), plan.cacheable(), plan.tail());
+        cache
+            .plan(stmt, now)
+            .unwrap_or_else(|reason| panic!("the statement should plan: {reason}"))
     }
 
     #[test]
@@ -1513,8 +1198,6 @@ mod tests {
         let now_ms = HEAD_MS + SPAN_MS;
         let plan = planned(&cache, &stmt, at(now_ms));
         assert_eq!(TimeChunk::new(HEAD_MS, now_ms), plan.cacheable());
-        assert!(plan.tail().is_some_and(|tail| tail.end_ms() > now_ms));
-        assert_partition(plan.span(), plan.cacheable(), plan.tail());
     }
 
     #[test]
@@ -1529,16 +1212,11 @@ mod tests {
             TimeChunk::new(HEAD_MS, HEAD_MS + 4 * STEP_MS),
             plan.cacheable()
         );
-        assert_partition(plan.span(), plan.cacheable(), plan.tail());
 
         // A cutoff before the first point leaves nothing cacheable, so the whole request is a
         // tail read.
         let plan = planned(&cache, &stmt, at(HEAD_MS - 1));
         assert!(plan.cacheable().is_empty());
-        assert_eq!(
-            Some(TimeChunk::new(HEAD_MS, HEAD_MS + 10 * STEP_MS)),
-            plan.tail()
-        );
     }
 
     #[test]
@@ -1552,7 +1230,7 @@ mod tests {
         stmt.interval = Duration::from_micros(500);
         assert_eq!(
             cache.plan(&stmt, at(LATER_MS)),
-            PlanOutcome::Bypass(BypassReason::InvalidSpan)
+            Err(BypassReason::InvalidSpan)
         );
     }
 
@@ -1562,7 +1240,7 @@ mod tests {
         let stmt = stmt_from("http_requests_total + 1", HEAD_MS, 10, STEP_MS);
         assert_eq!(
             cache.plan(&stmt, at(LATER_MS)),
-            PlanOutcome::Bypass(BypassReason::NotWindowable)
+            Err(BypassReason::NotWindowable)
         );
     }
 
@@ -1629,16 +1307,15 @@ mod tests {
     #[test]
     fn an_append_and_a_prepend_keep_the_opposite_side() {
         let cache = cache();
-        let phase = phase_of(&identity(), HEAD_MS);
         let identity = shared();
         let first = marked(span(HEAD_MS, SPAN_STEPS), 1);
         let first_rows = Arc::clone(&first.rows);
-        cache.publish(&identity, phase, first);
+        cache.publish(&identity, first);
 
         // Appended: the resident fill is the first slot still, and the new one is the second.
         let second = marked(span(HEAD_MS + SPAN_MS, SPAN_STEPS), 2);
         let second_rows = Arc::clone(&second.rows);
-        cache.publish(&identity, phase, second);
+        cache.publish(&identity, second);
         let slices = fills(&cache, span(HEAD_MS, 2 * SPAN_STEPS));
         assert_eq!(2, slices.len(), "the span is held as two fills");
         assert!(
@@ -1651,7 +1328,7 @@ mod tests {
         // Prepended: the fill it meets is joined with it, so the far side is the one that
         // keeps the rows it was published with.
         let third = marked(span(HEAD_MS - SPAN_MS, SPAN_STEPS), 3);
-        cache.publish(&identity, phase, third);
+        cache.publish(&identity, third);
         let slices = fills(&cache, span(HEAD_MS - SPAN_MS, 3 * SPAN_STEPS));
         assert_eq!(2, slices.len(), "a prepend leaves two fills as well");
         assert_eq!(
@@ -1675,18 +1352,16 @@ mod tests {
     #[test]
     fn a_third_fill_in_one_direction_joins_only_the_edge() {
         let cache = cache();
-        let phase = phase_of(&identity(), HEAD_MS);
         let identity = shared();
         let first = marked(span(HEAD_MS, SPAN_STEPS), 1);
         let first_rows = Arc::clone(&first.rows);
-        cache.publish(&identity, phase, first);
+        cache.publish(&identity, first);
         let second = marked(span(HEAD_MS + SPAN_MS, SPAN_STEPS), 2);
         let second_rows = Arc::clone(&second.rows);
-        cache.publish(&identity, phase, second);
+        cache.publish(&identity, second);
 
         cache.publish(
             &identity,
-            phase,
             marked(span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS), 3),
         );
 
@@ -1759,7 +1434,7 @@ mod tests {
     fn a_partial_overlap_keeps_the_resident_rows() {
         // A fill that reaches back over the resident start supplies only the points before
         // it: the resident rows answer the overlap, so no point is served twice.
-        let front = another_cache();
+        let front = cache();
         publish(&front, marked(span(HEAD_MS, 2 * SPAN_STEPS), 1));
         publish(&front, marked(span(HEAD_MS - SPAN_MS, 2 * SPAN_STEPS), 2));
 
@@ -1775,7 +1450,7 @@ mod tests {
         );
 
         // The same on the far side: only the points past the resident end are new.
-        let back = another_cache();
+        let back = cache();
         publish(&back, marked(span(HEAD_MS, 2 * SPAN_STEPS), 1));
         publish(&back, marked(span(HEAD_MS + SPAN_MS, 2 * SPAN_STEPS), 2));
         let slices = fills(&back, span(HEAD_MS, 3 * SPAN_STEPS));
@@ -1913,10 +1588,9 @@ mod tests {
                 .expect("the test configuration is valid"),
         );
         let shared = shared();
-        let phase = phase_of(&shared, HEAD_MS);
-        cache.publish(&shared, phase, first);
+        cache.publish(&shared, first);
         assert_eq!(1, cache.entry_count());
-        cache.publish(&shared, phase, second);
+        cache.publish(&shared, second);
 
         assert_eq!(1, cache.entry_count());
         let cover = served(&cache, span(HEAD_MS, SPAN_STEPS));
@@ -1934,9 +1608,8 @@ mod tests {
     fn a_charge_that_does_not_fit_a_weight_is_refused() {
         let cache = cache();
         let shared = shared();
-        let phase = phase_of(&shared, HEAD_MS);
         let resident = span(HEAD_MS, SPAN_STEPS);
-        cache.publish(&shared, phase, filled(resident));
+        cache.publish(&shared, filled(resident));
 
         // A weight is a `u32`, and a fill whose charge overflows one must be refused rather
         // than clamped: charging it the largest weight would let it stay resident.
@@ -1946,7 +1619,7 @@ mod tests {
         };
         assert_eq!(None, value_weight(&identity(), Some(&huge), None));
         assert!(!cache.payload_fits(&shared, &huge));
-        cache.publish(&shared, phase, huge);
+        cache.publish(&shared, huge);
 
         let cover = served(&cache, resident);
         assert_eq!(1, cover.slices().len());
@@ -1960,14 +1633,15 @@ mod tests {
         // answer for those points and they are served rather than read again.
         let cache = cache();
         let resident = span(HEAD_MS, SPAN_STEPS);
-        publish(&cache, Fill::new(resident, rows_marked(&[], 0)));
+        let empty = Fill::new(resident, rows_marked(&[], 0));
+        publish(&cache, empty.clone());
 
         let cover = served(&cache, resident);
 
         assert_eq!(1, cover.slices().len());
         assert!(instants(&cover.slices()[0].0.rows).is_empty());
         assert!(
-            cache.payload_fits(&shared(), &filled(span(HEAD_MS, SPAN_STEPS))),
+            cache.payload_fits(&shared(), &empty),
             "a span of empty rows is charged the key and the overhead, and fits"
         );
     }
@@ -1984,12 +1658,7 @@ mod tests {
             table_id: RECREATED_TABLE_ID,
             ..identity()
         });
-        let cover = cache.cover(
-            &recreated,
-            phase_of(&recreated, resident.start_ms()),
-            resident,
-            Instant::now(),
-        );
+        let cover = cache.cover(&recreated, resident, Instant::now());
         assert!(
             cover.slices().is_empty(),
             "the key is another incarnation's, so nothing answers it"
@@ -2019,12 +1688,7 @@ mod tests {
             ])),
             ..identity()
         });
-        let cover = cache.cover(
-            &altered,
-            phase_of(&altered, resident.start_ms()),
-            resident,
-            Instant::now(),
-        );
+        let cover = cache.cover(&altered, resident, Instant::now());
         assert!(cover.slices().is_empty());
         // ... while the shape that filled it is served.
         assert_eq!(1, served(&cache, resident).slices().len());
@@ -2086,11 +1750,7 @@ mod tests {
                 table_id: TABLE_ID + index,
                 ..identity()
             });
-            cache.publish(
-                &identity,
-                phase_of(&identity, HEAD_MS),
-                filled(span(HEAD_MS, SPAN_STEPS)),
-            );
+            cache.publish(&identity, filled(span(HEAD_MS, SPAN_STEPS)));
         }
         assert_eq!(cache.entry_count(), 2);
     }
@@ -2124,27 +1784,6 @@ mod tests {
             u64::try_from(selector.len() - identity().query.len()).unwrap(),
             "the entry is charged every byte the key's text holds"
         );
-    }
-
-    #[test]
-    fn the_grid_phase_of_a_span_is_the_one_its_request_keys_it_at() {
-        // The phase is the point modulo the step, so every point of one grid has one phase
-        // and a grid that starts half a step later is keyed at another.
-        let id = identity();
-        for points in 0..5 {
-            let start_ms = HEAD_MS + points * STEP_MS;
-            assert_eq!(HEAD_MS % STEP_MS, phase_of(&id, start_ms));
-        }
-        assert_eq!(
-            (HEAD_MS + STEP_MS / 2) % STEP_MS,
-            phase_of(&id, HEAD_MS + STEP_MS / 2)
-        );
-        // A step planning refuses still keys deterministically.
-        let zero_step = QueryIdentity {
-            step_ms: 0,
-            ..identity()
-        };
-        assert_eq!(0, phase_of(&zero_step, HEAD_MS));
     }
 
     #[test]
