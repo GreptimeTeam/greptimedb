@@ -350,8 +350,8 @@ fn expired_float_samples(timestamps: &[i64], lower: i128) -> usize {
     }
 }
 
-/// Add a batch of points for a complete, single-float series with no modifier.
-fn accumulate_complete_float_points(
+/// Adds ready points for one float field with no range modifier.
+fn accumulate_float_points(
     pending: &mut PendingBatch,
     cursor: &mut usize,
     field: &mut FieldSamples,
@@ -425,12 +425,16 @@ fn flush_batch(
         };
         kernel(&batch, &mut pending.columns[index]);
     }
-    for (offset, &grid_index) in pending.indices.iter().enumerate() {
-        row.clear();
-        for column in &pending.columns {
-            row.push(column[offset].map(GridSample::Float));
+    if let [column] = pending.columns.as_slice() {
+        output.push_float_column(&pending.indices, column)?;
+    } else {
+        for (offset, &grid_index) in pending.indices.iter().enumerate() {
+            row.clear();
+            for column in &pending.columns {
+                row.push(column[offset].map(GridSample::Float));
+            }
+            output.push_samples(grid_index, row)?;
         }
-        output.push_samples(grid_index, row)?;
     }
     pending.clear_points();
     Ok(())
@@ -1427,19 +1431,21 @@ impl RangeEvaluator {
             (ready, _) => ready,
         };
         let range = i128::from(self.window.range_ms) + before;
-        if ready.is_none()
-            && !state.delta
+        if !state.delta
             && self.window_error.is_none()
             && let Some(kernel) = self.batch.as_mut()
             && let [field] = self.fields.as_mut_slice()
             && field.histograms.is_empty()
         {
-            while state.cursor < points_read {
-                accumulate_complete_float_points(
+            let ready_grid = &grid[..ready.map_or(points_read, |ready| {
+                grid[..points_read].partition_point(|&timestamp| i128::from(timestamp) <= ready)
+            })];
+            while state.cursor < ready_grid.len() {
+                accumulate_float_points(
                     &mut self.pending,
                     &mut state.cursor,
                     field,
-                    grid,
+                    ready_grid,
                     spec,
                     range,
                 );
