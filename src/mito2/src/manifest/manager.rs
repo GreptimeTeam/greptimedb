@@ -746,13 +746,7 @@ impl RegionManifestManager {
         } else {
             self.increase_version()
         };
-        let save = self.store.save(version, bytes);
-        if !conditional && actions.iter().any(RegionMetaAction::is_indexed_flush) {
-            // An unconditional retry could overwrite the next leader's edit at this path.
-            object_store::util::without_write_retries(save).await?;
-        } else {
-            save.await?;
-        }
+        self.store.save(version, bytes).await?;
         if conditional {
             if must_verify() {
                 self.store.ensure_version_not_checkpointed(version).await?;

@@ -2177,10 +2177,16 @@ impl ManifestContext {
     /// control until staging exits successfully.
     pub(crate) async fn update_manifest_for_compaction(
         &self,
-        action_list: RegionMetaActionList,
-    ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, false, Self::check_compaction_state)
-            .await
+        mut edit: RegionEdit,
+    ) -> Result<(RegionEdit, ManifestVersion)> {
+        let manager = self.manifest_manager.write().await;
+        let manifest = manager.manifest();
+        Self::check_compaction_state(self.state.load(), manifest.metadata.region_id)?;
+        Self::update_compaction_series_index_coverage(&manifest, &mut edit)?;
+        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        Self::validate_edit_actions(&manifest, &action_list)?;
+        let version = self.update_and_fire(manager, action_list, false).await?;
+        Ok((edit, version))
     }
 
     /// Checks the proposal against the current manifest under the same write lock as
@@ -2197,23 +2203,7 @@ impl ManifestContext {
         let mut manager = self.manifest_manager.write().await;
         let manifest = self.remote_compaction_manifest(&manager)?;
         check(&manifest, &mut edit)?;
-        if manifest.sst_format == crate::sst::FormatType::Narthex {
-            let mut covered = !edit.files_to_remove.is_empty();
-            for input in &mut edit.files_to_remove {
-                let current = manifest
-                    .files
-                    .get(&input.file_id)
-                    .filter(|current| input.same_compaction_data(current))
-                    .with_context(|| crate::error::StaleCompactionExecutionSnafu {
-                        region_id: manifest.metadata.region_id,
-                    })?;
-                covered &= current.series_index_covered();
-                *input = current.as_ref().clone();
-            }
-            for file in &mut edit.files_to_add {
-                file.set_series_index_covered(covered);
-            }
-        }
+        Self::update_compaction_series_index_coverage(&manifest, &mut edit)?;
 
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
@@ -2232,6 +2222,32 @@ impl ManifestContext {
         };
         let version = self.unlock_and_fire(manager, pending).await;
         Ok((edit, version))
+    }
+
+    /// Revalidates the Narthex inputs and derives output coverage from the current manifest.
+    fn update_compaction_series_index_coverage(
+        manifest: &RegionManifest,
+        edit: &mut RegionEdit,
+    ) -> Result<()> {
+        if manifest.sst_format != crate::sst::FormatType::Narthex {
+            return Ok(());
+        }
+        let mut covered = !edit.files_to_remove.is_empty();
+        for input in &mut edit.files_to_remove {
+            let current = manifest
+                .files
+                .get(&input.file_id)
+                .filter(|current| input.same_compaction_data(current))
+                .with_context(|| crate::error::StaleCompactionExecutionSnafu {
+                    region_id: manifest.metadata.region_id,
+                })?;
+            covered &= current.series_index_covered();
+            *input = current.as_ref().clone();
+        }
+        for file in &mut edit.files_to_add {
+            file.set_series_index_covered(covered);
+        }
+        Ok(())
     }
 
     /// Returns the manifest for a guarded remote publication. Also used to preflight
@@ -2324,8 +2340,8 @@ impl ManifestContext {
                 self.unlock_and_fire(manager, pending).await;
             }
             Err(error) => {
-                if !manager.is_stopped() && error.may_have_persisted_manifest_update() {
-                    self.fence_for_reload(&mut manager, region_id).await;
+                if error.may_have_persisted_manifest_update() {
+                    manager.stop().await;
                 }
                 return Err(error);
             }
@@ -2703,11 +2719,7 @@ impl ManifestContext {
         let allow_checkpoint = !is_staging
             && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
             && !awaited_leader_lease;
-        let indexed_flush = action_list
-            .actions
-            .iter()
-            .any(RegionMetaAction::is_indexed_flush);
-        let result = self
+        let version = self
             .commit_locked(manager, async |manager| {
                 manager
                     .update_with_verification(action_list, is_staging, allow_checkpoint, || {
@@ -2715,15 +2727,7 @@ impl ManifestContext {
                     })
                     .await
             })
-            .await;
-        if let Err(error) = &result
-            && indexed_flush
-            && !manager.is_stopped()
-            && error.may_have_persisted_manifest_update()
-        {
-            self.fence_for_reload(manager, region_id).await;
-        }
-        let version = result?;
+            .await?;
 
         Ok(PendingManifestHook::new(
             region_id,
@@ -4343,7 +4347,7 @@ mod tests {
         region.set_editing(RegionLeaderState::Writable).unwrap();
 
         let file_id = FileId::random();
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+        let edit = RegionEdit {
             files_to_add: vec![crate::sst::file::FileMeta {
                 region_id: region.region_id,
                 file_id,
@@ -4357,11 +4361,11 @@ mod tests {
             flushed_sequence: None,
             committed_sequence: None,
             ..Default::default()
-        }));
+        };
 
         region
             .manifest_ctx
-            .update_manifest_for_compaction(action_list)
+            .update_manifest_for_compaction(edit)
             .await
             .unwrap();
 

@@ -51,7 +51,7 @@ use crate::error;
 use crate::error::{
     EmptyRegionDirSnafu, InvalidPartitionExprSnafu, ObjectStoreNotFoundSnafu, Result,
 };
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::RegionEdit;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
@@ -564,20 +564,9 @@ impl CompactionContext {
         &self,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let edit = merge_output.into_region_edit();
-        if self.region_options.sst_format == Some(FormatType::Narthex) {
-            return self
-                .manifest_ctx
-                .update_manifest_for_remote_compaction(edit, |_, _| Ok(()))
-                .await;
-        }
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        let manifest_version = self
-            .manifest_ctx
-            .update_manifest_for_compaction(action_list)
-            .await?;
-
-        Ok((edit, manifest_version))
+        self.manifest_ctx
+            .update_manifest_for_compaction(merge_output.into_region_edit())
+            .await
     }
 }
 
@@ -1286,6 +1275,7 @@ mod tests {
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::compaction::picker::PickerOutput;
     use crate::error::Result;
+    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
     use crate::sst::file::{FileHandle, NarthexSamplesMeta};
     use crate::sst::file_purger::NoopFilePurger;
     use crate::sst::index::handler::{
