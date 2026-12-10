@@ -27,7 +27,8 @@ use api::v1::{
 use async_stream::try_stream;
 use async_trait::async_trait;
 use auth::{
-    PermissionChecker, PermissionCheckerRef, PermissionReq, PermissionResp, PermissionTableTargets,
+    PermissionChecker, PermissionCheckerRef, PermissionReq, PermissionResp, PermissionTableTarget,
+    PermissionTableTargets,
 };
 use common_error::ext::BoxedError;
 use common_grpc::flight::do_put::DoPutResponse;
@@ -50,8 +51,8 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::error::{
-    CatalogSnafu, DataFusionSnafu, Error, ExternalSnafu, IncompleteGrpcRequestSnafu,
-    NotSupportedSnafu, PermissionSnafu, PlanStatementSnafu, Result,
+    CatalogSnafu, DataFusionSnafu, Error, ExecLogicalPlanSnafu, ExternalSnafu,
+    IncompleteGrpcRequestSnafu, NotSupportedSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SubstraitDecodeLogicalPlanSnafu, TableNotFoundSnafu, TableOperationSnafu,
 };
 use crate::instance::{Instance, attach_timer};
@@ -67,6 +68,25 @@ impl GrpcQueryHandler for Instance {
         ctx: QueryContextRef,
     ) -> server_error::Result<Output> {
         let result: Result<Output> = async {
+            // Resolve a Flow's declared memory budget once, here, before anything
+            // captures the context: table lookup captures it (the computed
+            // semantic-graph tables keep it while resolving and re-enter the engine
+            // with it later), and so does every nested execution this request fans
+            // out into. A scope attached only in `engine_context` never reaches a
+            // context captured before `engine_context` runs, so each of those
+            // executions would derive an independent full budget instead of sharing
+            // one. The context is copied, never mutated in place, and comes back
+            // unchanged when the request declares no budget.
+            //
+            // Resolution is fallible and runs before the statement is dispatched:
+            // a budget this build does not support must fail the request here,
+            // because not every statement reaches `engine_context` (a literal
+            // `INSERT ... VALUES` is written through the statement executor's fast
+            // path). A limit that is not enforced must not look like one that is.
+            let ctx = self
+                .query_engine()
+                .with_flow_memory_scope_fallible(ctx)
+                .context(ExecLogicalPlanSnafu)?;
             let interceptor_ref = self.plugins.get::<GrpcQueryInterceptorRef<Error>>();
             let interceptor = interceptor_ref.as_ref();
             interceptor.pre_execute(&request, ctx.clone())?;
@@ -85,6 +105,22 @@ impl GrpcQueryHandler for Instance {
                         Some(&ctx.current_schema()),
                     )
                     .context(PermissionSnafu)?;
+
+                if let Some(checker) = self.plugins.get::<PermissionCheckerRef>()
+                    && checker.uses_table_targets()
+                {
+                    let targets = checker.grpc_table_targets(
+                        &request,
+                        ctx.current_catalog(),
+                        &ctx.current_schema(),
+                    );
+                    self.check_resolved_table_permission(
+                        &ctx,
+                        PermissionReq::GrpcRequest(&request),
+                        targets,
+                    )
+                    .await?;
+                }
             }
 
             let output = match request {
@@ -127,9 +163,12 @@ impl GrpcQueryHandler for Instance {
                             let timer = GRPC_HANDLE_PLAN_ELAPSED.start_timer();
 
                             // use dummy catalog to provide table
-                            let plan_decoder = self
+                            let engine_ctx = self
                                 .query_engine()
                                 .engine_context(ctx.clone())
+                                .context(PlanStatementSnafu)?;
+                            let ctx = engine_ctx.query_ctx();
+                            let plan_decoder = engine_ctx
                                 .new_plan_decoder()
                                 .context(PlanStatementSnafu)?;
 
@@ -237,8 +276,28 @@ impl GrpcQueryHandler for Instance {
                                 .await?
                         }
                         DdlExpr::CreateFlow(expr) => {
+                            let allow_sink_create = if let Some(sink) = expr.sink_table_name.as_ref()
+                            {
+                                self.can_create_flow_sinks(
+                                    &ctx,
+                                    sink.catalog_name.clone(),
+                                    sink.schema_name.clone(),
+                                    sink.table_name.clone(),
+                                    expr.flow_options.get("incremental").map(String::as_str),
+                                    expr.flow_options
+                                        .get("incremental_result_view")
+                                        .map(String::as_str),
+                                )
+                                .await?
+                            } else {
+                                true
+                            };
                             self.statement_executor
-                                .create_flow_inner(expr, ctx.clone())
+                                .create_flow_inner_with_sink_create_permission(
+                                    expr,
+                                    allow_sink_create,
+                                    ctx.clone(),
+                                )
                                 .await?
                         }
                         DdlExpr::DropFlow(DropFlowExpr {
@@ -315,7 +374,7 @@ fn fill_catalog_and_schema_from_context(ddl_expr: &mut DdlExpr, ctx: &QueryConte
                 $expr.catalog_name = catalog.to_string();
             }
             if $expr.schema_name.is_empty() {
-                $expr.schema_name = schema.to_string();
+                $expr.schema_name = schema.clone();
             }
         };
     }
@@ -337,6 +396,9 @@ fn fill_catalog_and_schema_from_context(ddl_expr: &mut DdlExpr, ctx: &QueryConte
         Expr::CreateFlow(expr) => {
             if expr.catalog_name.is_empty() {
                 expr.catalog_name = catalog.to_string();
+            }
+            if let Some(sink) = expr.sink_table_name.as_mut() {
+                check_and_fill!(sink);
             }
         }
         Expr::DropFlow(expr) => {
@@ -366,7 +428,12 @@ impl Instance {
         self.plugins
             .get::<PermissionCheckerRef>()
             .as_ref()
-            .check_permission_with_table_targets(ctx.current_user(), req, targets)
+            .check_permission_with_table_targets(
+                ctx.current_user(),
+                req,
+                targets,
+                Some(&ctx.current_schema()),
+            )
     }
 
     /// Checks every logical table targeted by normalized row inserts.
@@ -436,6 +503,24 @@ impl Instance {
                             table_name: table_name.to_string(),
                         })?;
 
+                    let target = PermissionTableTarget::new(
+                        &table_name.catalog_name,
+                        &table_name.schema_name,
+                        &table_name.table_name,
+                    )
+                    .with_physical_metric_table(table.table_info().is_physical_table());
+                    plugins.get::<PermissionCheckerRef>().as_ref()
+                        .check_permission_with_table_targets(
+                            ctx.current_user(),
+                            PermissionReq::BulkInsert {
+                                catalog: &table_name.catalog_name,
+                                schema: &table_name.schema_name,
+                                table: &table_name.table_name,
+                            },
+                            PermissionTableTargets::resolved(vec![target]),
+                            Some(&ctx.current_schema()),
+                        ).context(PermissionSnafu)?;
+
                     // Check permissions for the table
                     let interceptor_ref = plugins.get::<GrpcQueryInterceptorRef<Error>>();
                     let interceptor = interceptor_ref.as_ref();
@@ -488,11 +573,12 @@ impl Instance {
         })?;
 
         // use dummy catalog to provide table
-        let plan_decoder = self
+        let engine_ctx = self
             .query_engine()
             .engine_context(ctx.clone())
-            .new_plan_decoder()
             .context(PlanStatementSnafu)?;
+        let ctx = engine_ctx.query_ctx();
+        let plan_decoder = engine_ctx.new_plan_decoder().context(PlanStatementSnafu)?;
 
         let dummy_catalog_list = Arc::new(
             catalog::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
@@ -535,7 +621,11 @@ impl Instance {
         let insert_into = add_insert_to_logical_plan(table_name, table_source, logical_plan)
             .context(SubstraitDecodeLogicalPlanSnafu)?;
 
-        let engine_ctx = self.query_engine().engine_context(ctx.clone());
+        let engine_ctx = self
+            .query_engine()
+            .engine_context(ctx.clone())
+            .context(PlanStatementSnafu)?;
+        let ctx = engine_ctx.query_ctx();
         let state = engine_ctx.state();
         // Analyze the plan
         let analyzed_plan = state

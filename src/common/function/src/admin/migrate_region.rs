@@ -30,7 +30,7 @@ use crate::helper::cast_u64;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
 /// A function to migrate a region from source peer to target peer.
-/// Returns the submitted procedure id if success. Only available in cluster mode.
+/// Returns the procedure ID, or NULL for a follower without a migration factory. Only available in cluster mode.
 ///
 /// - `migrate_region(region_id, from_peer, to_peer)`, with timeout(300 seconds).
 /// - `migrate_region(region_id, from_peer, to_peer, timeout(secs))`.
@@ -94,7 +94,10 @@ pub(crate) async fn migrate_region(
                 .await?;
 
             match pid {
-                Some(pid) => Ok(Value::from(pid)),
+                Some(pid) => {
+                    query_ctx.set_last_procedure_id(pid.clone());
+                    Ok(Value::from(pid))
+                }
                 None => Ok(Value::Null),
             }
         }
@@ -182,9 +185,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_migrate_region_without_procedure_id() {
+        let state =
+            crate::state::FunctionState::mock_with_procedure_results(Default::default(), None);
+        let ctx = FunctionContext::mock().query_ctx;
+        ctx.set_last_procedure_id("previous-id".into());
+        let value = migrate_region(
+            &state.procedure_service_handler.unwrap(),
+            &ctx,
+            &[
+                ValueRef::UInt64(1),
+                ValueRef::UInt64(2),
+                ValueRef::UInt64(3),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(Value::Null, value);
+        assert_eq!(Some("previous-id"), ctx.last_procedure_id().as_deref());
+    }
+
+    #[tokio::test]
     async fn test_migrate_region() {
         let factory: ScalarFunctionFactory = MigrateRegionFunction::factory().into();
-        let provider = factory.provide(FunctionContext::mock());
+        let context = FunctionContext::mock();
+        let query_ctx = context.query_ctx.clone();
+        query_ctx.set_last_procedure_id("previous-id".to_string());
+        let provider = factory.provide(context);
         let f = provider.as_async().unwrap();
 
         let func_args = datafusion::logical_expr::ScalarFunctionArgs {
@@ -203,6 +230,7 @@ mod tests {
             config_options: Arc::new(datafusion_common::config::ConfigOptions::default()),
         };
         let result = f.invoke_async_with_args(func_args).await.unwrap();
+        assert_eq!(query_ctx.last_procedure_id().as_deref(), Some("test_pid"));
 
         match result {
             ColumnarValue::Array(array) => {

@@ -39,10 +39,14 @@ use headers::HeaderValue;
 use log_query::LogQuery;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use operator::insert::PreparedMetricInserts;
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
-use pipeline::{GreptimePipelineParams, Pipeline, PipelineInfo, PipelineVersion, PipelineWay};
+use pipeline::{
+    GreptimePipelineParams, Pipeline, PipelineInfo, PipelineOptions, PipelineVersion, PipelineWay,
+};
 use serde_json::Value;
 use session::context::{QueryContext, QueryContextRef};
+use table::metadata::TableInfoRef;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DashboardDefinition {
@@ -54,6 +58,7 @@ use crate::error::Result;
 use crate::http::jaeger::QueryTraceParams;
 use crate::influxdb::InfluxdbRequest;
 use crate::opentsdb::codec::DataPoint;
+use crate::request_memory_limiter::ServerMemoryLimiter;
 pub type OpentsdbProtocolHandlerRef = Arc<dyn OpentsdbProtocolHandler + Send + Sync>;
 pub type InfluxdbLineProtocolHandlerRef = Arc<dyn InfluxdbLineProtocolHandler + Send + Sync>;
 pub type PromStoreProtocolHandlerRef = Arc<dyn PromStoreProtocolHandler + Send + Sync>;
@@ -108,6 +113,65 @@ pub struct PromStoreResponse {
 
 #[async_trait]
 pub trait PromStoreProtocolHandler {
+    /// Resolves metric destinations before source identities are attached to exemplars.
+    /// Requires pre-write checks and admission to have succeeded for the entire request.
+    async fn prepare_metric_write(
+        &self,
+        _request: RowInsertRequests,
+        _ctx: QueryContextRef,
+    ) -> Result<PreparedMetricInserts> {
+        crate::error::NotSupportedSnafu {
+            feat: "metric write preparation",
+        }
+        .fail()
+    }
+
+    /// Executes the same routed metric writes used to resolve exemplar source identities.
+    async fn write_prepared_metric(
+        &self,
+        _request: PreparedMetricInserts,
+        _ctx: QueryContextRef,
+    ) -> Result<Output> {
+        crate::error::NotSupportedSnafu {
+            feat: "prepared metric ingestion",
+        }
+        .fail()
+    }
+
+    /// Writes exemplars using table identities captured while preparing the source metrics.
+    async fn write_exemplars_with_sources(
+        &self,
+        exemplars: operator::insert::ExemplarBatch,
+        ctx: QueryContextRef,
+        _sources: &[TableInfoRef],
+    ) -> Result<Output> {
+        self.write_exemplars_prepared(exemplars, ctx).await
+    }
+
+    async fn write_exemplars_prepared(
+        &self,
+        _exemplars: operator::insert::ExemplarBatch,
+        _ctx: QueryContextRef,
+    ) -> Result<Output> {
+        crate::error::NotSupportedSnafu {
+            feat: "exemplar ingestion",
+        }
+        .fail()
+    }
+
+    /// Runs routing hooks and authorizes both the exemplar destination and source metric tables.
+    /// Handlers that accept exemplars must override this; [`Self::pre_write`] only sees metric rows.
+    async fn pre_write_exemplars(
+        &self,
+        _exemplars: &operator::insert::ExemplarBatch,
+        _ctx: QueryContextRef,
+    ) -> Result<()> {
+        crate::error::NotSupportedSnafu {
+            feat: "exemplar destination preflight",
+        }
+        .fail()
+    }
+
     /// Runs pre-write checks/hooks for prometheus remote write requests.
     async fn pre_write(&self, request: &RowInsertRequests, ctx: QueryContextRef) -> Result<()>;
 
@@ -140,11 +204,13 @@ pub trait PromStoreProtocolHandler {
 
 #[async_trait]
 pub trait OpenTelemetryProtocolHandler: PipelineHandler {
-    /// Handling opentelemetry metrics request
+    /// Handles metrics, reserving row expansion against the transport's limiter.
+    /// The accompanying byte count includes permits already held by this request.
     async fn metrics(
         &self,
         request: ExportMetricsServiceRequest,
         ctx: QueryContextRef,
+        memory_limiter: Option<(ServerMemoryLimiter, u64)>,
     ) -> Result<MetricsIngestOutcome>;
 
     /// Handling opentelemetry traces request
@@ -186,7 +252,11 @@ pub trait PipelineHandler {
         inputs: Vec<(QueryContextRef, RowInsertRequests)>,
     ) -> Result<Vec<Result<Output>>>;
 
-    fn check_pipeline_query_permission(&self, query_ctx: &QueryContextRef) -> Result<()>;
+    fn check_pipeline_query_permission(
+        &self,
+        query_ctx: &QueryContextRef,
+        name: Option<&str>,
+    ) -> Result<()>;
 
     /// Loads a compiled pipeline for execution.
     ///
@@ -221,6 +291,9 @@ pub trait PipelineHandler {
         table: &str,
         query_ctx: &QueryContext,
     ) -> std::result::Result<Option<Arc<table::Table>>, catalog::error::Error>;
+
+    /// Returns the server's pipeline options.
+    fn pipeline_options(&self) -> &PipelineOptions;
 
     //// Build a pipeline from a string.
     fn build_pipeline(&self, pipeline: &str) -> Result<Pipeline>;
@@ -290,3 +363,62 @@ pub trait JaegerQueryHandler {
         query_params: QueryTraceParams,
     ) -> Result<Output>;
 }
+
+/// Handler for the PostgreSQL `COPY ... FROM STDIN` (copy-in) sub-protocol.
+///
+/// The servers layer owns the wire protocol and data parsing; this trait is
+/// the boundary to catalog lookup and ingestion, implemented by the
+/// frontend instance.
+#[async_trait]
+pub trait CopyInHandler: Send + Sync {
+    /// Resolves the target table of a COPY and returns its metadata, or
+    /// `None` when the table does not exist. Implementations should also
+    /// enforce the write permission for the table here so unauthorized
+    /// copies fail before any data is transferred.
+    async fn copy_in_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        query_ctx: QueryContextRef,
+    ) -> Result<Option<TableInfoRef>>;
+
+    /// Validates that a COPY target's resolved catalog/schema is within
+    /// the session's allowed scope, before any data is transferred.
+    /// Enforces the `disallow_cross_catalog_query` restriction for
+    /// targets that leave the session's catalog — the same restriction
+    /// SQL INSERT and `copy_in_table` enforce. A no-op when the
+    /// restriction is disabled.
+    async fn copy_in_validate_scope(
+        &self,
+        catalog: &str,
+        schema: &str,
+        query_ctx: QueryContextRef,
+    ) -> Result<()>;
+
+    /// Ingests Arrow batches through the same bulk path as Flight DoPut.
+    /// The COPY transport owns framing and memory admission; implementations
+    /// retain stream-level authorization and schema reconciliation.
+    fn copy_in_arrow(
+        &self,
+        _stream: crate::grpc::flight::PutRecordBatchRequestStream,
+        _query_ctx: QueryContextRef,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<common_grpc::flight::do_put::DoPutResponse>>,
+    > {
+        crate::error::NotSupportedSnafu {
+            feat: "Arrow COPY ingestion",
+        }
+        .fail()
+    }
+
+    /// Inserts a parsed batch produced by a COPY stream. Returns the
+    /// number of affected rows.
+    async fn copy_in_insert(
+        &self,
+        requests: RowInsertRequests,
+        query_ctx: QueryContextRef,
+    ) -> Result<Output>;
+}
+
+pub type CopyInHandlerRef = Arc<dyn CopyInHandler + Send + Sync>;

@@ -15,7 +15,7 @@
 //! Engine event listener for tests.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,11 +23,74 @@ use common_telemetry::info;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::{Notify, Semaphore};
 
+use crate::error::Error;
 use crate::sst::file::RegionFileId;
 
 /// Mito engine background event listener.
 #[async_trait]
 pub trait EventListener: Send + Sync {
+    /// Notifies the background opener after the worker acknowledges region registration.
+    async fn on_region_open_registered(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener before the worker replaces a fenced region with its reload.
+    async fn on_region_reload_swap(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener before a catchup reopens the region.
+    async fn on_catchup_reopen_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener after the worker handled the end of the region's wait for its
+    /// Leader lease.
+    fn on_leader_lease_wait_ended(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when the worker spawns the persisting of the region's backfilled
+    /// metadata.
+    fn on_persist_backfilled_metadata_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener in the spawned save of the region's backfilled metadata, before it
+    /// takes the manifest lock.
+    async fn on_persist_backfilled_metadata_lock_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener after the worker handled a notification that the region became
+    /// writable, before it runs the region's deferred work.
+    fn on_region_became_writable(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when the worker starts the work due once the region is a writable
+    /// leader with its Leader lease.
+    async fn on_deferred_lease_work_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when an index build request passed the worker's checks of the
+    /// region's state, before it reads the manifest.
+    async fn on_rebuild_index_admitted(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener when the worker receives a notification that a save of the region's
+    /// backfilled metadata was deferred.
+    fn on_backfill_deferred(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener before a tail replay commits its result.
+    async fn on_tail_commit_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener after a tail replay committed its result, before the worker is told.
+    async fn on_tail_commit_end(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener after a discard of pending tails released the region's WAL.
+    fn on_discarded_tails_wal_released(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener each time a tail replay checks for a Leader lease while it waits.
+    fn on_tail_lease_check(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener that a replay waits for a permit.
+    fn on_replay_permit_wait(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener before a tail replay that found a newer manifest waits to fence
+    /// the region.
+    fn on_tail_fence_begin(&self, _region_id: RegionId) {}
+
+    /// Notifies the listener that a round of tail replay failed.
+    fn on_tail_replay_failed(&self, _region_id: RegionId, _error: &Error) {}
+
+    /// Notifies the listener after the worker learns that a tail replay ended.
+    fn on_tail_replay_ended(&self, _region_id: RegionId) {}
+
     /// Notifies the listener that a region is flushed successfully.
     fn on_flush_success(&self, region_id: RegionId) {
         let _ = region_id;
@@ -36,10 +99,16 @@ pub trait EventListener: Send + Sync {
     /// Notifies the listener that the engine is stalled.
     fn on_write_stall(&self) {}
 
+    /// Notifies the listener after a batch of writes is appended to the WAL.
+    async fn on_write_wal_end(&self) {}
+
     /// Notifies the listener that the region starts to do flush.
     async fn on_flush_begin(&self, region_id: RegionId) {
         let _ = region_id;
     }
+
+    /// Observes scheduler admission after a worker handles a WAL pressure snapshot.
+    fn on_wal_pressure_checked(&self, _region_id: RegionId, _flush_requested: bool) {}
 
     /// Notifies the listener after a flush becomes non-cancellable and before commit.
     async fn on_flush_commit_begin(&self, _region_id: RegionId) {}
@@ -83,6 +152,15 @@ pub trait EventListener: Send + Sync {
     /// Notifies the listener after local compaction becomes non-cancellable and before commit.
     async fn on_compaction_commit_begin(&self, _region_id: RegionId) {}
 
+    /// Gates a particular unit before it reads or writes SSTs.
+    async fn on_compaction_unit_merge_begin(&self, _region_id: RegionId, _plan_id: u64) {}
+
+    /// Gates a persisted unit before its notification reaches the region worker.
+    async fn on_compaction_unit_committed(&self, _region_id: RegionId, _plan_id: u64) {}
+
+    /// Observes independent query visibility, before request-level completion.
+    fn on_compaction_unit_applied(&self, _region_id: RegionId, _plan_id: u64) {}
+
     /// Notifies the listener after compaction results are sent and before pending DDL dispatch.
     async fn on_compaction_result_notified(&self, _region_id: RegionId) {}
 
@@ -103,6 +181,10 @@ pub trait EventListener: Send + Sync {
 
     /// Notifies the listener that the index build task is aborted.
     async fn on_index_build_abort(&self, _region_file_id: RegionFileId) {}
+
+    /// Notifies the listener that the worker learned an index build task stopped, after it
+    /// handled any completion the task reported before.
+    async fn on_index_build_stopped(&self, _region_file_id: RegionFileId) {}
 
     /// Notifies the listener after the final source check and before manifest publication.
     async fn on_index_build_before_manifest_commit(&self, _region_file_id: RegionFileId) {}
@@ -163,6 +245,34 @@ impl EventListener for StallListener {
         info!("Engine is stalled");
 
         self.notify.notify_one();
+    }
+}
+
+/// Counts write stalls, for tests that wait for more than one.
+#[derive(Default)]
+pub struct CountingStallListener {
+    count: AtomicUsize,
+    notify: Notify,
+}
+
+impl CountingStallListener {
+    /// Waits until the engine has stalled writes at least `expected` times.
+    pub async fn wait_for_count(&self, expected: usize) {
+        loop {
+            let notified = self.notify.notified();
+            if self.count.load(Ordering::Relaxed) >= expected {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[async_trait]
+impl EventListener for CountingStallListener {
+    fn on_write_stall(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.notify.notify_waiters();
     }
 }
 
@@ -351,10 +461,16 @@ impl EventListener for NotifyRegionChangeResultListener {
 
 #[derive(Default)]
 pub struct NotifyEnterStagingResultListener {
+    begin: Notify,
     notify: Notify,
 }
 
 impl NotifyEnterStagingResultListener {
+    /// Waits until an enter staging result is held back.
+    pub async fn wait_begin(&self) {
+        self.begin.notified().await;
+    }
+
     /// Continue to sending enter staging result.
     pub fn wake_notify(&self) {
         self.notify.notify_one();
@@ -368,6 +484,7 @@ impl EventListener for NotifyEnterStagingResultListener {
             "Wait on notify to start notify enter staging result for region {}",
             region_id
         );
+        self.begin.notify_one();
         self.notify.notified().await;
         info!(
             "Continue to sending enter staging result for region {}",
@@ -603,5 +720,40 @@ impl EventListener for GateIndexBuildListener {
         self.abort_count.fetch_add(1, Ordering::Relaxed);
         self.abort_notify.notify_one();
         self.stop_notify.notify_one();
+    }
+}
+
+/// Listener to pause a batch of writes after it is appended to the WAL.
+#[derive(Default)]
+pub struct WriteWalListener {
+    pause: AtomicBool,
+    appended_notify: Notify,
+    resume_notify: Notify,
+}
+
+impl WriteWalListener {
+    /// Pauses the next batch of writes after it is appended to the WAL.
+    pub fn pause_next(&self) {
+        self.pause.store(true, Ordering::Relaxed);
+    }
+
+    /// Waits until the paused batch is appended to the WAL.
+    pub async fn wait_appended(&self) {
+        self.appended_notify.notified().await;
+    }
+
+    /// Resumes the paused batch.
+    pub fn resume(&self) {
+        self.resume_notify.notify_one();
+    }
+}
+
+#[async_trait]
+impl EventListener for WriteWalListener {
+    async fn on_write_wal_end(&self) {
+        if self.pause.swap(false, Ordering::Relaxed) {
+            self.appended_notify.notify_one();
+            self.resume_notify.notified().await;
+        }
     }
 }

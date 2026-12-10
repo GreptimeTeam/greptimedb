@@ -20,21 +20,27 @@ pub mod prelude;
 pub mod prometheus;
 pub mod promql_annotations;
 pub mod request;
+pub mod series_frame;
 pub mod stream;
 #[cfg(any(test, feature = "testing"))]
 pub mod test_util;
 
 use std::fmt::{Debug, Display, Formatter};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use api::greptime_proto::v1::AddColumnLocation as Location;
 use api::greptime_proto::v1::add_column_location::LocationType;
+use common_error::ext::BoxedError;
 use common_recordbatch::{
     RecordBatches, SendableRecordBatchMapper, SendableRecordBatchStream, map_dictionary_to_values,
     map_dictionary_to_values_schema,
 };
 use datafusion::physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
+use snafu::IntoError;
+use sqlparser::ast::Ident;
 use sqlparser_derive::{Visit, VisitMut};
 
 /// new Output struct with output data(previously Output) and output meta
@@ -74,9 +80,92 @@ pub struct OutputMeta {
     /// May exist for query output. One can retrieve execution metrics from this plan.
     pub plan: Option<Arc<dyn ExecutionPlan>>,
     pub cost: OutputCost,
+    /// Process-local storage results retained for asynchronous batching or confirmed writes.
+    /// Callers needing confirmed writes must await these. Dropping them does not cancel writes.
+    pub write_completions: Vec<WriteCompletion>,
+}
+
+/// Storage outcome of an already accepted write, whether synchronous or asynchronous.
+pub struct WriteCompletion(Pin<Box<dyn Future<Output = WriteProgress> + Send>>);
+
+/// Acknowledged rows for one original input, even when another part failed.
+/// Failed or lost acknowledgements do not establish how many rows were persisted.
+#[derive(Debug, Default, Clone)]
+pub struct WriteProgress {
+    pub affected_rows: usize,
+    pub error: Option<Arc<BoxedError>>,
+}
+
+impl WriteProgress {
+    pub fn failed(error: BoxedError) -> Self {
+        Self {
+            affected_rows: 0,
+            error: Some(Arc::new(error)),
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.affected_rows += other.affected_rows;
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+
+    pub fn into_result(self) -> Result<usize, BoxedError> {
+        match self.error {
+            Some(error) => Err(BoxedError::new(error::StorageWriteSnafu.into_error(error))),
+            None => Ok(self.affected_rows),
+        }
+    }
+}
+
+impl WriteCompletion {
+    /// Wraps the storage result without changing how the write is scheduled.
+    /// Success reports zero affected rows; use [`Self::with_progress`] for counted writes.
+    pub fn new(completion: impl Future<Output = Result<(), BoxedError>> + Send + 'static) -> Self {
+        Self::with_progress(async move {
+            match completion.await {
+                Ok(()) => WriteProgress::default(),
+                Err(error) => WriteProgress::failed(error),
+            }
+        })
+    }
+
+    pub fn with_progress(completion: impl Future<Output = WriteProgress> + Send + 'static) -> Self {
+        Self(Box::pin(completion))
+    }
+
+    pub async fn progress(self) -> WriteProgress {
+        self.0.await
+    }
+
+    /// Waits for storage success or failure, independently of queue admission.
+    pub async fn wait(self) -> Result<(), BoxedError> {
+        self.0.await.into_result().map(|_| ())
+    }
+}
+
+impl Debug for WriteCompletion {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteCompletion").finish_non_exhaustive()
+    }
 }
 
 impl Output {
+    /// Observes every dispatched completion before returning any failure.
+    pub async fn write_progress(self) -> WriteProgress {
+        if self.meta.write_completions.is_empty() {
+            return WriteProgress {
+                affected_rows: self.extract_rows_and_cost().0,
+                error: None,
+            };
+        }
+        let mut progress = WriteProgress::default();
+        for completion in self.meta.write_completions {
+            progress.merge(completion.progress().await);
+        }
+        progress
+    }
     pub fn new_with_affected_rows(affected_rows: OutputRows) -> Self {
         Self {
             data: OutputData::AffectedRows(affected_rows),
@@ -163,18 +252,26 @@ impl Debug for OutputData {
 
 impl OutputMeta {
     pub fn new(plan: Option<Arc<dyn ExecutionPlan>>, cost: usize) -> Self {
-        Self { plan, cost }
+        Self {
+            plan,
+            cost,
+            ..Default::default()
+        }
     }
 
     pub fn new_with_plan(plan: Arc<dyn ExecutionPlan>) -> Self {
         Self {
             plan: Some(plan),
             cost: 0,
+            ..Default::default()
         }
     }
 
     pub fn new_with_cost(cost: usize) -> Self {
-        Self { plan: None, cost }
+        Self {
+            cost,
+            ..Default::default()
+        }
     }
 }
 
@@ -184,12 +281,34 @@ pub enum AddColumnLocation {
     After { column_name: String },
 }
 
+/// Renders a stored name so that re-parsing it yields the same name: plain
+/// lowercase identifiers stay bare, anything else is delimited.
+///
+/// The returned `Ident` carries the delimiters in its `value` with no
+/// `quote_style`, so it is display text only: build an `ObjectName` from it, do
+/// not read `value` back as a name.
+pub fn rendered_ident_for_name(quote: char, name: &str) -> Ident {
+    let mut chars = name.chars();
+    let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+
+    if plain {
+        return Ident::new(name);
+    }
+
+    // `Ident`'s Display escapes via `escape_quoted_string`, which treats an
+    // already-doubled delimiter as escaped and leaves it alone. So double every
+    // delimiter here and hand back the finished text as an unquoted name.
+    let escaped = name.replace(quote, &format!("{quote}{quote}"));
+    Ident::new(format!("{quote}{escaped}{quote}"))
+}
+
 impl Display for AddColumnLocation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             AddColumnLocation::First => write!(f, r#"FIRST"#),
             AddColumnLocation::After { column_name } => {
-                write!(f, r#"AFTER {column_name}"#)
+                write!(f, r#"AFTER {}"#, rendered_ident_for_name('"', column_name))
             }
         }
     }
@@ -212,3 +331,37 @@ impl From<&AddColumnLocation> for Location {
 
 pub type OutputRows = usize;
 pub type OutputCost = usize;
+
+#[cfg(test)]
+mod tests {
+    use super::rendered_ident_for_name;
+
+    #[test]
+    fn test_rendered_ident_for_name_delimits_only_what_must_be_delimited() {
+        for (name, expected) in [
+            ("", r#""""#),
+            ("_", "_"),
+            ("_1", "_1"),
+            ("a_b", "a_b"),
+            ("A", r#""A""#),
+            ("a.b", r#""a.b""#),
+            (r#"a"b"#, r#""a""b""#),
+            (r#"a""b"#, r#""a""""b""#),
+            (r#"a"""b"#, r#""a""""""b""#),
+            ("0a", r#""0a""#),
+            ("数据库", r#""数据库""#),
+            // Keywords are read as identifiers where a name is expected.
+            ("null", "null"),
+            ("select", "select"),
+            ("interval", "interval"),
+            ("true", "true"),
+            ("time", "time"),
+        ] {
+            assert_eq!(
+                rendered_ident_for_name('"', name).to_string(),
+                expected,
+                "name: {name}"
+            );
+        }
+    }
+}

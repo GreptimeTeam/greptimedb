@@ -26,7 +26,7 @@ use common_procedure::{ProcedureInfo, ProcedureManagerRef};
 use common_query::request::QueryRequest;
 use common_stat::{ResourceStatImpl, ResourceStatRef};
 use datanode::region_server::RegionServer;
-use flow::FlowDualEngineRef;
+use flow::FlownodeEngineRef;
 use snafu::ResultExt;
 use store_api::storage::RegionId;
 use tokio::sync::RwLock;
@@ -35,7 +35,7 @@ pub struct StandaloneInformationExtension {
     region_server: RegionServer,
     procedure_manager: ProcedureManagerRef,
     start_time_ms: u64,
-    flow_engine: RwLock<Option<FlowDualEngineRef>>,
+    flow_engine: RwLock<Option<FlownodeEngineRef>>,
     resource_stat: ResourceStatRef,
 }
 
@@ -53,7 +53,7 @@ impl StandaloneInformationExtension {
     }
 
     /// Set the flow engine for the standalone instance.
-    pub async fn set_flow_engine(&self, flow_engine: FlowDualEngineRef) {
+    pub async fn set_flow_engine(&self, flow_engine: FlownodeEngineRef) {
         let mut guard = self.flow_engine.write().await;
         *guard = Some(flow_engine);
     }
@@ -89,6 +89,7 @@ impl InformationExtension for StandaloneInformationExtension {
                 .to_string_lossy()
                 .to_string(),
             env_vars: Default::default(),
+            schedulable: None,
         };
         Ok(vec![node_info])
     }
@@ -137,10 +138,12 @@ impl InformationExtension for StandaloneInformationExtension {
                     data_topic_latest_entry_id: region_stat.data_topic_latest_entry_id,
                     metadata_topic_latest_entry_id: region_stat.metadata_topic_latest_entry_id,
                     written_bytes: region_stat.written_bytes,
+                    ingested_parquet_bytes: region_stat.ingested_parquet_bytes,
                     query_cpu_time: region_stat.query_cpu_time,
                     query_scanned_bytes: region_stat.query_scanned_bytes,
                     min_timestamp: region_stat.min_timestamp,
                     max_timestamp: region_stat.max_timestamp,
+                    has_pending_tails: region_stat.has_pending_tails,
                 }
             })
             .collect::<Vec<_>>();
@@ -169,6 +172,7 @@ impl InformationExtension for StandaloneInformationExtension {
                 .context(catalog::error::DatafusionSnafu)?,
             region_id: RegionId::default(),
             header: None,
+            prepared_plan: None,
         };
 
         self.region_server

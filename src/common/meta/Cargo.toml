@@ -16,7 +16,7 @@ pg_kvbackend = [
     "dep:rustls",
 ]
 mysql_kvbackend = ["dep:sqlx", "dep:rustls"]
-enterprise = ["prost-types"]
+enterprise = ["common-wal/enterprise", "prost-types"]
 
 [lints]
 workspace = true
@@ -32,6 +32,7 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 common-base.workspace = true
+common-cache.workspace = true
 common-catalog.workspace = true
 common-error.workspace = true
 common-event-recorder.workspace = true
@@ -46,6 +47,7 @@ common-time.workspace = true
 common-wal.workspace = true
 common-workload.workspace = true
 datafusion-common.workspace = true
+datafusion-expr.workspace = true
 datatypes.workspace = true
 deadpool = { workspace = true, optional = true }
 deadpool-postgres = { workspace = true, optional = true }
@@ -80,6 +82,7 @@ serde_with.workspace = true
 snafu.workspace = true
 sqlx = { workspace = true, features = [
     "mysql",
+    "mysql-rsa",
     "chrono",
 ], optional = true }
 store-api.workspace = true
@@ -102,3 +105,5 @@ common-procedure-test.workspace = true
 common-test-util.workspace = true
 common-wal = { workspace = true, features = ["testing"] }
 datatypes.workspace = true
+object-store = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }

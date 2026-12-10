@@ -30,26 +30,37 @@ pub use crate::logstore::entry::Id as EntryId;
 use crate::logstore::provider::Provider;
 use crate::storage::RegionId;
 
-// The information used to locate WAL index for the specified region.
-#[derive(Debug, Clone, Copy)]
-pub struct WalIndex {
-    pub region_id: RegionId,
-    pub location_id: u64,
-}
-
-impl WalIndex {
-    pub fn new(region_id: RegionId, location_id: u64) -> Self {
-        Self {
-            region_id,
-            location_id,
-        }
-    }
+/// Allows a log store to initiate object-store I/O.
+///
+/// A metasrv-controlled datanode supplies this from its node lease. The log
+/// store deliberately does not know how the permission is renewed.
+pub trait ObjectStoreWalIoPermit: Send + Sync + 'static {
+    /// Returns whether a new object-store create or delete may start now.
+    fn allows_object_store_io(&self) -> bool;
 }
 
 /// `LogStore` serves as a Write-Ahead-Log for storage engine.
 #[async_trait::async_trait]
 pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     type Error: ErrorExt + Send + Sync + 'static;
+
+    /// Returns regions whose retained WAL is under storage pressure and may be
+    /// released by flushing. This is an advisory snapshot, not permission to
+    /// flush or delete entries. The caller checks the current region state and
+    /// uses [`Self::obsolete`] only after persisting its data.
+    ///
+    /// Implementations inspect local metadata without I/O. Backends without
+    /// pressure-driven flushing return no candidates.
+    fn flush_candidates(&self) -> Vec<RegionId> {
+        Vec::new()
+    }
+
+    /// Resolves a metadata provider into the namespace used by this store.
+    /// Backends with node-local namespaces validate the configured root here.
+    /// Providers already naming a concrete namespace remain compatible.
+    fn resolve_provider(&self, provider: Provider) -> Result<Provider, Self::Error> {
+        Ok(provider)
+    }
 
     /// Stops components of the logstore.
     async fn stop(&self) -> Result<(), Self::Error>;
@@ -64,7 +75,6 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         &self,
         provider: &Provider,
         id: EntryId,
-        index: Option<WalIndex>,
     ) -> Result<SendableEntryStream<'static, Entry, Self::Error>, Self::Error>;
 
     /// Creates a new `Namespace` from the given ref.
@@ -122,6 +132,137 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         _entry_id: EntryId,
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+
+    /// Releases every entry of a region the caller dropped, after `obsolete`
+    /// marked them obsolete, so that the log store keeps none of them even
+    /// across a restart, which never opens the region again to mark its
+    /// entries obsolete.
+    ///
+    /// The default does nothing and keeps each log store's existing handling
+    /// of a dropped region. A log store that keeps obsolete marks only in
+    /// memory overrides this method and returns once the release is durable.
+    async fn release_region(
+        &self,
+        _provider: &Provider,
+        _region_id: RegionId,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Queues a persistent release of a region's entries through `entry_id`.
+    ///
+    /// The caller must ensure these entries are no longer needed for recovery.
+    /// Success means the store accepted the release, not that it is durable.
+    /// A stopped store may ignore the hint successfully, retaining extra history.
+    /// Implementations may batch records and retry failed writes; a crash before
+    /// persistence may retain extra history. Later entries remain readable.
+    /// The default does nothing, preserving other stores' reclamation policies.
+    async fn release_entries(
+        &self,
+        _provider: &Provider,
+        _region_id: RegionId,
+        _entry_id: EntryId,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Checks, before an existing region is replayed from its persisted
+    /// state, that the log store holds the region's WAL history through
+    /// `entry_id`, the largest replay watermark the region persisted, so that
+    /// an open against a WAL that lost that history fails instead of
+    /// silently replaying nothing.
+    ///
+    /// The default accepts, which keeps the behaviour of every log store that
+    /// does not override it.
+    async fn check_region_history(
+        &self,
+        _provider: &Provider,
+        _entry_id: EntryId,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Records that the WAL history of the provider's region starts in this
+    /// log store, as it does for a region created on it, so that
+    /// [`check_region_history`](Self::check_region_history) accepts a later
+    /// open of the region by the same log store.
+    ///
+    /// The default does nothing.
+    fn start_region_history(&self, _provider: &Provider) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Hands the provider's region over to this log store before the region
+    /// becomes writable on it, and returns the bound: an id at or above
+    /// `entry_id` and every id of the region the log store still holds or
+    /// assigned since it opened. Ids it assigned before and no longer holds
+    /// need not be covered; they stay below every id it assigns later.
+    ///
+    /// Once it returns:
+    /// - every id the log store assigns to the region is above the bound,
+    ///   also after a restart;
+    /// - no entry of the region is obsolete that was not before;
+    /// - [`check_region_history`](Self::check_region_history) accepts the
+    ///   region, as [`start_region_history`](Self::start_region_history)
+    ///   makes it.
+    ///
+    /// The default does nothing and returns `entry_id`. It suits a log store
+    /// that never assigns a region an id at or below one already used for the
+    /// region, wherever it was used, and that accepts every history.
+    async fn handoff(
+        &self,
+        _provider: &Provider,
+        entry_id: EntryId,
+    ) -> Result<EntryId, Self::Error> {
+        Ok(entry_id)
+    }
+
+    /// Lists the WAL of node `node_id`, which shares this log store's storage, without reading
+    /// any object, and returns a bound at or above every entry, of any region, in the listed
+    /// objects; entries in objects written later may not be covered. A WAL that holds no object
+    /// is an error. `region_id` only names the request in errors.
+    ///
+    /// The default returns `None`: the log store cannot list the WAL of another node.
+    async fn list_upper_bound(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+    ) -> Result<Option<EntryId>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Streams the entries of `region_id` in `(after, upper]` from the WAL of node `node_id`,
+    /// which shares this log store's storage, without writing to that WAL.
+    ///
+    /// The default returns `None`: the log store cannot read the WAL of another node.
+    async fn read_node(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+        _after: EntryId,
+        _upper: WalReadUpperBound,
+    ) -> Result<Option<SendableEntryStream<'static, Entry, Self::Error>>, Self::Error> {
+        Ok(None)
+    }
+}
+
+/// Upper bound of a WAL range read through [`LogStore::read_node`]. A reported final entry
+/// must be present, whereas a LIST boundary need not contain entries of the region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalReadUpperBound {
+    /// The durable last entry reported by the source on downgrade.
+    LastEntry(EntryId),
+    /// A conservative bound obtained by listing the source prefix.
+    Listed(EntryId),
+}
+
+impl WalReadUpperBound {
+    /// Returns the bound.
+    pub fn entry_id(self) -> EntryId {
+        match self {
+            Self::LastEntry(id) | Self::Listed(id) => id,
+        }
     }
 }
 

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod v3;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
@@ -289,9 +291,9 @@ fn update_query_context(query_ctx: &mut QueryContext, table_name: Option<String>
 impl QueryTraceParams {
     fn from_jaeger_query_params(query_params: JaegerQueryParams) -> Result<Self> {
         let mut internal_query_params: QueryTraceParams = QueryTraceParams {
-            service_name: query_params.service_name.context(InvalidJaegerQuerySnafu {
+            service_name: Some(query_params.service_name.context(InvalidJaegerQuerySnafu {
                 reason: "service_name is required".to_string(),
-            })?,
+            })?),
             operation_name: query_params.operation_name,
             // Convert start time from microseconds to nanoseconds.
             start_time: query_params.start.map(|start| start * 1000),
@@ -347,7 +349,7 @@ impl QueryTraceParams {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct QueryTraceParams {
-    pub service_name: String,
+    pub service_name: Option<String>,
     pub operation_name: Option<String>,
 
     // The limit of the number of traces to return.
@@ -361,6 +363,9 @@ pub struct QueryTraceParams {
     pub end_time: Option<i64>,
     pub min_duration: Option<u64>,
     pub max_duration: Option<u64>,
+
+    /// Fetch all spans of matching traces, including spans outside the search window.
+    pub fetch_full_trace: bool,
 
     // The user agent of the trace query, mainly find traces
     pub user_agent: TraceUserAgent,
@@ -767,8 +772,9 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
     // maintain the mapping: trace_id -> spans.
     // use BTreeMap to retain order
     let mut trace_id_to_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
-    // maintain the mapping: service.name -> resource.attributes.
-    let mut service_to_resource_attributes: HashMap<String, Vec<KeyValue>> = HashMap::new();
+    // maintain the mapping: (trace_id, service.name) -> resource.attributes.
+    let mut service_to_resource_attributes: HashMap<(String, String), Vec<KeyValue>> =
+        HashMap::new();
 
     let is_span_attributes_flatten = !records
         .schema
@@ -1019,9 +1025,9 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
         }
 
         if let Some(service_name) = service_name {
-            if !service_to_resource_attributes.contains_key(&service_name) {
-                service_to_resource_attributes.insert(service_name.clone(), resource_tags);
-            }
+            service_to_resource_attributes
+                .entry((span.trace_id.clone(), service_name.clone()))
+                .or_insert(resource_tags);
 
             if let Some(process) = trace_id_to_processes.get_mut(&span.trace_id) {
                 if let Some(process_id) = process.get(&service_name) {
@@ -1057,7 +1063,7 @@ fn traces_from_records(records: HttpRecordsOutput) -> Result<Vec<Trace>> {
             let mut process_id_to_process = HashMap::new();
             for (service_name, process_id) in processes.into_iter() {
                 let tags = service_to_resource_attributes
-                    .remove(&service_name)
+                    .remove(&(trace.trace_id.clone(), service_name.clone()))
                     .unwrap_or_default();
                 process_id_to_process.insert(process_id, Process { service_name, tags });
             }
@@ -1638,6 +1644,46 @@ mod tests {
     }
 
     #[test]
+    fn test_each_trace_gets_its_own_process_tags() {
+        let column = |name: &str| ColumnSchema {
+            name: name.to_string(),
+            data_type: "String".to_string(),
+        };
+        let row = |trace_id: &str, host: &str| {
+            vec![
+                JsonValue::String(trace_id.to_string()),
+                JsonValue::String("test-service".to_string()),
+                JsonValue::String(host.to_string()),
+            ]
+        };
+        let records = HttpRecordsOutput {
+            schema: OutputSchema {
+                column_schemas: vec![
+                    column("trace_id"),
+                    column("service_name"),
+                    column("resource_attributes.host.name"),
+                ],
+            },
+            rows: vec![row("trace-1", "host-1"), row("trace-2", "host-2")],
+            total_rows: 2,
+            metrics: HashMap::new(),
+        };
+
+        let traces = traces_from_records(records).unwrap();
+        assert_eq!(traces.len(), 2);
+        for (trace, host) in traces.iter().zip(["host-1", "host-2"]) {
+            assert_eq!(
+                trace.processes["p1"].tags,
+                vec![KeyValue {
+                    key: "host.name".to_string(),
+                    value_type: ValueType::String,
+                    value: Value::String(host.to_string()),
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn test_from_jaeger_query_params() {
         // The tests is the tuple of `(test_query_params, expected)`.
         let tests = vec![
@@ -1647,7 +1693,7 @@ mod tests {
                     ..Default::default()
                 },
                 QueryTraceParams {
-                    service_name: "test-service-0".to_string(),
+                    service_name: Some("test-service-0".to_string()),
                     ..Default::default()
                 },
             ),
@@ -1664,7 +1710,7 @@ mod tests {
                     ..Default::default()
                 },
                 QueryTraceParams {
-                    service_name: "test-service-0".to_string(),
+                    service_name: Some("test-service-0".to_string()),
                     operation_name: Some("access-mysql".to_string()),
                     start_time: Some(1738726754492422000),
                     end_time: Some(1738726754642422000),
@@ -1679,6 +1725,7 @@ mod tests {
                         ("http.path".to_string(), JsonValue::String("/api/v1/users".to_string())),
                     ])),
                     user_agent: TraceUserAgent::Jaeger,
+                    fetch_full_trace: false,
                 },
             ),
         ];

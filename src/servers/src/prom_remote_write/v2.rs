@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 #[cfg(test)]
@@ -27,9 +28,9 @@ use api::greptime_proto::io::prometheus::write::v2::{Request, TimeSeries};
 #[cfg(test)]
 use api::v1::ColumnSchema;
 use api::v1::value::ValueData;
-use api::v1::{ColumnDataType, RowInsertRequest, Rows, SemanticType, Value};
+use api::v1::{ColumnDataType, RowInsertRequest, SemanticType, Value};
 use bytes::{Buf, Bytes};
-use common_grpc::precision::Precision;
+use common_memory_manager::{MemoryGuard, OnExhaustedPolicy};
 #[cfg(test)]
 use common_query::native_histogram::*;
 use common_query::native_histogram::{
@@ -41,7 +42,7 @@ use prost::encoding::{
     DecodeContext, WireType, decode_key, decode_varint, message, skip_field, uint32,
 };
 use prost::{DecodeError, Message};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::requests::{
     METADATA_QUALITY_DECLARED, SEMANTIC_METRIC_METADATA_QUALITY, SEMANTIC_METRIC_TYPE,
     SEMANTIC_METRIC_UNIT,
@@ -49,14 +50,14 @@ use table::requests::{
 
 use crate::error::{self, Result};
 use crate::prom_remote_write::row_builder::PromCtx;
-use crate::prom_remote_write::validation::validate_label_name;
-use crate::prom_remote_write::{REMOTE_WRITE_V2_VERSION, decompress_remote_write_body};
+use crate::prom_remote_write::{self, REMOTE_WRITE_V2_VERSION, decompress_remote_write_body};
 #[allow(deprecated)]
 use crate::prom_store::{
     DATABASE_LABEL, DATABASE_LABEL_ALT, METRIC_NAME_LABEL, PHYSICAL_TABLE_LABEL,
     PHYSICAL_TABLE_LABEL_ALT, SCHEMA_LABEL,
 };
 use crate::request_memory_limiter::ServerMemoryLimiter;
+use crate::request_memory_metrics::RequestMemoryMetrics;
 use crate::row_writer::{self, TableData};
 use crate::semantic::{
     METRIC_TYPE_COUNTER, METRIC_TYPE_GAUGE, METRIC_TYPE_GAUGE_HISTOGRAM, METRIC_TYPE_HISTOGRAM,
@@ -123,15 +124,138 @@ pub(crate) struct RemoteWriteV2WriteRequests {
     pub histograms: ContextReq,
     pub sample_count: u64,
     pub histogram_count: u64,
+    pub exemplars: crate::exemplar::ExemplarRequests,
+    pub exemplar_count: u64,
     /// Per-table semantic metadata from the series' inline `Metadata`, folded
     /// into table options at auto-create time.
     pub semantic_index: SemanticIndexes,
+    pub memory_guard: Arc<MemoryGuard<RequestMemoryMetrics>>,
+}
+
+struct ConversionBudget<'a> {
+    limiter: &'a ServerMemoryLimiter,
+    guard: MemoryGuard<RequestMemoryMetrics>,
+    used_bytes: u64,
+    held_bytes: u64,
+}
+
+impl<'a> ConversionBudget<'a> {
+    fn new(limiter: &'a ServerMemoryLimiter, held_bytes: u64) -> Result<Self> {
+        Ok(Self {
+            limiter,
+            used_bytes: 0,
+            held_bytes,
+            guard: limiter.try_acquire(0).context(error::InternalSnafu {
+                err_msg: "cannot create an empty memory reservation",
+            })?,
+        })
+    }
+
+    fn reserve(&mut self, bytes: Option<usize>) -> Result<()> {
+        let required = bytes
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .and_then(|bytes| self.used_bytes.checked_add(bytes));
+        if let Some(required) = required {
+            let granted = self.guard.granted_bytes();
+            let additional = required.saturating_sub(granted);
+            if additional == 0 {
+                self.used_bytes = required;
+                return Ok(());
+            }
+            // Amortize quota updates; cap the chunk size at 1/64 of a finite limit.
+            let limit = self.limiter.limit_bytes();
+            let (chunk, available) = if limit == 0 {
+                (64 * 1024, u64::MAX - granted)
+            } else {
+                (
+                    (64 * 1024).min(limit / 64),
+                    limit.saturating_sub(self.limiter.used_bytes()),
+                )
+            };
+            let reservation = additional.max(chunk).min(available).max(additional);
+            if self.guard.try_acquire_additional(reservation)
+                || (reservation > additional && self.guard.try_acquire_additional(additional))
+            {
+                self.used_bytes = required;
+                return Ok(());
+            }
+        }
+        // The caller drops this attempt before waiting for its entire required quota.
+        Err(error::MemoryLimitExceededSnafu.into_error(
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes: required
+                    .and_then(|bytes| self.held_bytes.checked_add(bytes))
+                    .unwrap_or(u64::MAX),
+                limit_bytes: self.limiter.limit_bytes(),
+            },
+        ))
+    }
 }
 
 pub(crate) async fn decode_remote_write_v2(
     is_zstd: bool,
     body: Bytes,
+    store_exemplars: bool,
     limiter: &ServerMemoryLimiter,
+    body_reserved_bytes: u64,
+) -> Result<RemoteWriteV2WriteRequests> {
+    let mut requested_bytes = 0;
+    let decode = async {
+        loop {
+            match decode_remote_write_v2_once(
+                is_zstd,
+                &body,
+                store_exemplars,
+                limiter,
+                body_reserved_bytes,
+            )
+            .await
+            {
+                Err(error::Error::MemoryLimitExceeded {
+                    source:
+                        common_memory_manager::Error::MemoryLimitExceeded {
+                            requested_bytes: required,
+                            limit_bytes,
+                        },
+                    ..
+                }) if matches!(limiter.policy(), OnExhaustedPolicy::Wait { .. })
+                    && required <= limit_bytes =>
+                {
+                    limiter.check_request_fits(required, body_reserved_bytes)?;
+                    requested_bytes = required;
+                    // The attempt is gone; HTTP body permits remain held until the handler returns.
+                    tokio::task::yield_now().await;
+                    drop(limiter.acquire(required).await?);
+                }
+                result => return result,
+            }
+        }
+    };
+    let result = match limiter.policy() {
+        OnExhaustedPolicy::Wait { timeout } => {
+            // Another request can take the released permits before our next attempt.
+            tokio::time::timeout(timeout, decode)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(error::MemoryLimitExceededSnafu.into_error(
+                        common_memory_manager::Error::MemoryAcquireTimeout {
+                            requested_bytes,
+                            waited: timeout,
+                        },
+                    ))
+                })
+        }
+        OnExhaustedPolicy::Fail => decode.await,
+    };
+    result.map_err(prom_remote_write::map_memory_acquire_timeout)
+}
+
+async fn decode_remote_write_v2_once(
+    is_zstd: bool,
+    body: &[u8],
+    store_exemplars: bool,
+    limiter: &ServerMemoryLimiter,
+    body_reserved_bytes: u64,
 ) -> Result<RemoteWriteV2WriteRequests> {
     let decode_timer = crate::metrics::METRIC_HTTP_PROM_STORE_CODEC_ELAPSED
         .with_label_values(&["decode", REMOTE_WRITE_V2_VERSION])
@@ -139,19 +263,83 @@ pub(crate) async fn decode_remote_write_v2(
 
     // Holds the memory permits for the decompressed bytes until the protobuf
     // decoding and conversion below are finished.
-    let buf = decompress_remote_write_body(is_zstd, &body[..], limiter).await?;
-    // Decompression copied the payload out, so the compressed body is no longer needed.
-    drop(body);
+    let buf = decompress_remote_write_body(is_zstd, body, limiter, body_reserved_bytes).await?;
+    let mut scratch = ConversionBudget::new(limiter, buf.reserved_bytes())?;
+    scratch.reserve(Some(
+        conversion_scratch_bytes(&buf, store_exemplars)
+            .context(error::DecodePromRemoteRequestSnafu)?,
+    ))?;
+    let budget = ConversionBudget::new(
+        limiter,
+        buf.reserved_bytes() + scratch.guard.granted_bytes(),
+    )?;
     let request = BorrowedRequest::decode(&buf).context(error::DecodePromRemoteRequestSnafu)?;
     drop(decode_timer);
 
     let _convert_timer = crate::metrics::METRIC_HTTP_PROM_STORE_CODEC_ELAPSED
         .with_label_values(&["convert", REMOTE_WRITE_V2_VERSION])
         .start_timer();
-    convert_remote_write_v2(request)
+    convert_remote_write_v2(request, store_exemplars, budget)
 }
 
-fn convert_remote_write_v2(request: BorrowedRequest<'_>) -> Result<RemoteWriteV2WriteRequests> {
+/// Bounds borrowed-vector capacity and protobuf scratch without charging symbol contents or samples.
+fn conversion_scratch_bytes(
+    mut buf: &[u8],
+    store_exemplars: bool,
+) -> std::result::Result<usize, DecodeError> {
+    // A one-byte varint can become an i64; Vec growth can double its capacity.
+    const PROTOBUF_SCRATCH_EXPANSION: usize = 2 * std::mem::size_of::<i64>();
+    // Cover the minimum capacities of the two borrowed vectors.
+    let mut bytes = Some(8 * std::mem::size_of::<&[u8]>());
+    let mut max_exemplar_scratch = Some(0usize);
+    while buf.has_remaining() {
+        let (tag, wire_type) = decode_key(&mut buf)?;
+        match tag {
+            4 | 5 => {
+                let value = take_length_delimited(wire_type, &mut buf)?;
+                bytes = bytes.and_then(|n| n.checked_add(2 * std::mem::size_of::<&[u8]>()));
+                if tag == 5 {
+                    let mut series = value;
+                    while series.has_remaining() {
+                        let before = series.len();
+                        let (tag, wire_type) = decode_key(&mut series)?;
+                        skip_field(wire_type, tag, &mut series, DecodeContext::default())?;
+                        if matches!(
+                            tag,
+                            TIME_SERIES_LABELS_REFS_TAG
+                                | TIME_SERIES_HISTOGRAMS_TAG
+                                | TIME_SERIES_EXEMPLARS_TAG
+                        ) {
+                            let expansion =
+                                (before - series.len()).checked_mul(PROTOBUF_SCRATCH_EXPANSION);
+                            if tag == TIME_SERIES_EXEMPLARS_TAG && !store_exemplars {
+                                // Discarded exemplars reuse a single scratch buffer for wire validation.
+                                max_exemplar_scratch = match (max_exemplar_scratch, expansion) {
+                                    (Some(current), Some(expansion)) => {
+                                        Some(current.max(expansion))
+                                    }
+                                    _ => None,
+                                };
+                            } else {
+                                bytes = bytes.and_then(|n| n.checked_add(expansion?));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => skip_field(wire_type, tag, &mut buf, DecodeContext::default())?,
+        }
+    }
+    bytes
+        .and_then(|n| n.checked_add(max_exemplar_scratch?))
+        .ok_or_else(|| DecodeError::new("remote write v2 scratch size overflows usize"))
+}
+
+fn convert_remote_write_v2(
+    request: BorrowedRequest<'_>,
+    store_exemplars: bool,
+    mut budget: ConversionBudget<'_>,
+) -> Result<RemoteWriteV2WriteRequests> {
     ensure!(
         request.symbols.first().copied() == Some(""),
         error::InvalidPromRemoteRequestSnafu {
@@ -164,6 +352,9 @@ fn convert_remote_write_v2(request: BorrowedRequest<'_>) -> Result<RemoteWriteV2
     let mut label_names = HashSet::new();
     let mut sample_count_total = 0;
     let mut histogram_count_total = 0;
+    let mut exemplar_count_total = 0;
+    let mut dropped_exemplars = 0;
+    let mut exemplars = crate::exemplar::ExemplarRequests::new();
     let mut labels_refs = Vec::new();
     let mut metadata = Metadata::default();
     let mut scratch = LeafScratch::default();
@@ -172,75 +363,245 @@ fn convert_remote_write_v2(request: BorrowedRequest<'_>) -> Result<RemoteWriteV2
     for series in request.timeseries {
         let counts = scan_series(series, &mut labels_refs, &mut metadata)
             .context(error::DecodePromRemoteRequestSnafu)?;
+        let retained_exemplars = if store_exemplars {
+            counts.exemplars
+        } else {
+            dropped_exemplars = checked_total(dropped_exemplars, counts.exemplars, "exemplar")?;
+            0
+        };
+        budget.reserve(retained_exemplars.checked_mul(2 * std::mem::size_of::<Exemplar>()))?;
 
-        if counts.samples == 0 && counts.histograms == 0 {
-            decode_series_leaves(series, None, Vec::new(), 0, &mut scratch)?;
+        if counts.samples == 0 && counts.histograms == 0 && retained_exemplars == 0 {
+            decode_series_leaves(series, None, Vec::new(), 0, store_exemplars, &mut scratch)?;
             continue;
         }
 
+        let label_bytes = labels_refs.iter().try_fold(0usize, |bytes, index| {
+            bytes.checked_add(request.symbols.get(*index as usize).map_or(0, |s| s.len()))
+        });
+        budget.reserve(label_bytes.and_then(|bytes| {
+            bytes
+                .checked_mul(4)?
+                .checked_add(labels_refs.len().checked_mul(128)?)
+        }))?;
         let (prom_ctx, table_name, tags) =
             resolve_series_labels(&request.symbols, &labels_refs, &mut label_names)?;
-        ensure_no_internal_histogram_labels(&tags)?;
-        record_series_metadata(
-            &mut semantic_index,
-            &request.symbols,
-            &metadata,
-            &prom_ctx,
-            &table_name,
-        )?;
-        let has_other_value_type = if counts.samples > 0 {
-            counts.histograms > 0
-                || histogram_tables
+        let inherited = if retained_exemplars > 0 {
+            crate::exemplar::labels(
+                tags.iter()
+                    .map(|(key, value)| ((*key).to_string(), value.clone())),
+                false,
+                |name| !name.is_empty(),
+            )?
+        } else {
+            Default::default()
+        };
+        let exemplar_metric = table_name.clone();
+        let exemplar_schema = prom_ctx.schema.clone();
+        if counts.samples > 0 || counts.histograms > 0 {
+            ensure_no_internal_histogram_labels(&tags)?;
+            budget.reserve(
+                request
+                    .symbols
+                    .get(metadata.unit_ref as usize)
+                    .map_or(Some(0), |unit| unit.len().checked_mul(4)),
+            )?;
+            record_series_metadata(
+                &mut semantic_index,
+                &request.symbols,
+                &metadata,
+                &prom_ctx,
+                &table_name,
+            )?;
+            let has_other_value_type = if counts.samples > 0 {
+                counts.histograms > 0
+                    || histogram_tables
+                        .get(&prom_ctx)
+                        .is_some_and(|tables| tables.contains_key(&table_name))
+            } else {
+                sample_tables
                     .get(&prom_ctx)
                     .is_some_and(|tables| tables.contains_key(&table_name))
-        } else {
-            sample_tables
-                .get(&prom_ctx)
-                .is_some_and(|tables| tables.contains_key(&table_name))
-        };
-        ensure!(
-            !has_other_value_type,
-            error::InvalidPromRemoteRequestSnafu {
-                msg: format!(
-                    "remote write v2 metric `{table_name}` contains both samples and native histograms"
-                ),
-            }
-        );
-
+            };
+            ensure!(
+                !has_other_value_type,
+                error::InvalidPromRemoteRequestSnafu {
+                    msg: format!(
+                        "remote write v2 metric `{table_name}` contains both samples and native histograms"
+                    ),
+                }
+            );
+        }
         let column_count =
             tags.len()
                 .checked_add(2)
                 .with_context(|| error::InvalidPromRemoteRequestSnafu {
                     msg: "remote write v2 series has too many labels".to_string(),
                 })?;
+        let existing = if counts.samples > 0 {
+            &sample_tables
+        } else {
+            &histogram_tables
+        }
+        .get(&prom_ctx)
+        .and_then(|tables| tables.get(&table_name));
+        let old_columns = existing.map_or(2, TableData::num_columns);
+        let old_rows = existing.map_or(0, TableData::num_rows);
+        let new_columns = tags
+            .iter()
+            .filter(|(name, _)| existing.is_none_or(|table| table.column_index(name).is_none()))
+            .count();
+        let row_count = counts.samples.checked_add(counts.histograms);
+        let tag_bytes = tags
+            .iter()
+            .try_fold(0usize, |bytes, (_, value)| bytes.checked_add(value.len()));
+        budget.reserve((|| {
+            let rows = row_count?;
+            let width = old_columns.checked_add(new_columns)?;
+            // Include row capacity, the tag template, and NULL padding of older rows.
+            let cells = rows
+                .checked_add(1)?
+                .checked_mul(width)?
+                .checked_add(old_rows.checked_mul(new_columns)?)?;
+            let values = cells.checked_mul(2 * std::mem::size_of::<Value>())?;
+            let strings = tag_bytes?.checked_mul(rows.checked_add(1)?)?;
+            let row_slots = rows.checked_mul(2 * std::mem::size_of::<api::v1::Row>())?;
+            let schema = new_columns
+                .checked_mul(512)?
+                .checked_add(if existing.is_none() { 8192 } else { 0 })?;
+            let histograms = if counts.histograms > 0 {
+                // A one-byte bucket delta expands into a Value plus decoding scratch.
+                counts
+                    .histogram_bytes
+                    .checked_mul(2 * std::mem::size_of::<Value>() + 32)?
+                    .checked_add(
+                        counts
+                            .histograms
+                            .checked_mul(18 * std::mem::size_of::<Value>())?,
+                    )?
+            } else {
+                0
+            };
+            values
+                .checked_add(strings)?
+                .checked_add(row_slots)?
+                .checked_add(schema)?
+                .checked_add(histograms)
+        })())?;
         let (writer, row_count) = if counts.samples > 0 {
             (
-                SeriesWriter::Samples(get_or_create_table_data(
+                Some(SeriesWriter::Samples(get_or_create_table_data(
                     &mut sample_tables,
                     prom_ctx,
                     table_name,
                     column_count,
                     counts.samples,
-                )),
+                ))),
                 counts.samples,
             )
-        } else {
+        } else if counts.histograms > 0 {
             (
-                SeriesWriter::Histograms(get_or_create_table_data(
+                Some(SeriesWriter::Histograms(get_or_create_table_data(
                     &mut histogram_tables,
                     prom_ctx,
                     table_name,
                     column_count,
                     counts.histograms,
-                )),
+                ))),
                 counts.histograms,
             )
+        } else {
+            (None, 0)
         };
 
-        decode_series_leaves(series, Some(writer), tags, row_count, &mut scratch)?;
+        decode_series_leaves(
+            series,
+            writer,
+            tags,
+            row_count,
+            store_exemplars,
+            &mut scratch,
+        )?;
+        if !scratch.exemplars.is_empty() {
+            let inherited = Arc::new(inherited);
+            let exemplar_metric: Arc<str> = exemplar_metric.into();
+            for exemplar in scratch.exemplars.drain(..) {
+                ensure!(
+                    exemplar.labels_refs.len() % 2 == 0,
+                    error::InvalidPromRemoteRequestSnafu {
+                        msg: "exemplar label references must contain name/value pairs",
+                    }
+                );
+                let exemplar_label_bytes =
+                    exemplar
+                        .labels_refs
+                        .iter()
+                        .try_fold(0usize, |bytes, index| {
+                            bytes.checked_add(
+                                request.symbols.get(*index as usize).map_or(0, |s| s.len()),
+                            )
+                        });
+                // Symbol references can expand into repeated owned labels for every exemplar.
+                budget.reserve((|| {
+                    label_bytes?
+                        .checked_add(exemplar_label_bytes?)?
+                        .checked_mul(4)?
+                        .checked_add(
+                            labels_refs
+                                .len()
+                                .checked_add(exemplar.labels_refs.len())?
+                                .checked_mul(128)?,
+                        )?
+                        .checked_add(2 * std::mem::size_of::<crate::exemplar::Exemplar>())
+                })())?;
+                let labels = exemplar
+                    .labels_refs
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| {
+                        Ok((
+                            symbol_ref(&request.symbols, pair[0], "exemplar label")?.to_string(),
+                            symbol_ref(&request.symbols, pair[1], "exemplar value")?.to_string(),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let observation: Result<_> = (|| {
+                    Ok(crate::exemplar::Exemplar {
+                        metric: exemplar_metric.clone(),
+                        series_labels: inherited.clone(),
+                        timestamp: crate::exemplar::timestamp_from_millis(exemplar.timestamp)?,
+                        value: exemplar.value,
+                        labels: crate::exemplar::labels(labels, true, |name| !name.is_empty())?,
+                    })
+                })();
+                let observation = match observation {
+                    Ok(observation) => observation,
+                    Err(_) => {
+                        dropped_exemplars = checked_total(dropped_exemplars, 1, "exemplar")?;
+                        continue;
+                    }
+                };
+                exemplars
+                    .entry(exemplar_schema.clone())
+                    .or_default()
+                    .push(observation);
+                exemplar_count_total = checked_total(exemplar_count_total, 1, "exemplar")?;
+            }
+        }
         sample_count_total = checked_total(sample_count_total, counts.samples, "sample")?;
         histogram_count_total =
             checked_total(histogram_count_total, counts.histograms, "histogram")?;
+    }
+
+    budget.reserve(crate::exemplar::estimated_row_bytes(
+        exemplars.values().map(Vec::as_slice),
+    ))?;
+
+    if dropped_exemplars > 0 {
+        crate::metrics::EXEMPLARS_DROPPED_TOTAL
+            .with_label_values(&["prometheus_v2"])
+            .inc_by(dropped_exemplars);
     }
 
     Ok(RemoteWriteV2WriteRequests {
@@ -248,7 +609,10 @@ fn convert_remote_write_v2(request: BorrowedRequest<'_>) -> Result<RemoteWriteV2
         histograms: into_context_req(histogram_tables),
         sample_count: sample_count_total,
         histogram_count: histogram_count_total,
+        exemplar_count: exemplar_count_total,
+        exemplars,
         semantic_index,
+        memory_guard: Arc::new(budget.guard),
     })
 }
 
@@ -319,8 +683,10 @@ fn metric_type_value(wire_type: i32) -> Option<&'static str> {
 
 #[derive(Default)]
 struct SeriesCounts {
+    exemplars: usize,
     samples: usize,
     histograms: usize,
+    histogram_bytes: usize,
 }
 
 fn scan_series(
@@ -352,16 +718,27 @@ fn scan_series(
                 })?;
             }
             TIME_SERIES_HISTOGRAMS_TAG => {
-                take_length_delimited(wire_type, &mut buf).map_err(|mut error| {
-                    error.push("TimeSeries", "histograms");
-                    error
-                })?;
+                let histogram =
+                    take_length_delimited(wire_type, &mut buf).map_err(|mut error| {
+                        error.push("TimeSeries", "histograms");
+                        error
+                    })?;
                 counts.histograms = counts.histograms.checked_add(1).ok_or_else(|| {
                     DecodeError::new("remote write v2 histogram count overflows usize")
                 })?;
+                counts.histogram_bytes = counts
+                    .histogram_bytes
+                    .checked_add(histogram.len())
+                    .ok_or_else(|| {
+                        DecodeError::new("remote write v2 histogram byte count overflows usize")
+                    })?;
             }
             TIME_SERIES_EXEMPLARS_TAG => {
                 take_length_delimited(wire_type, &mut buf)?;
+                counts.exemplars = counts
+                    .exemplars
+                    .checked_add(1)
+                    .ok_or_else(|| DecodeError::new("exemplar count overflow"))?;
             }
             TIME_SERIES_METADATA_TAG => {
                 message::merge(wire_type, metadata, &mut buf, DecodeContext::default()).map_err(
@@ -383,6 +760,7 @@ struct LeafScratch {
     sample: Sample,
     histogram: Histogram,
     exemplar: Exemplar,
+    exemplars: Vec<Exemplar>,
 }
 
 enum SeriesWriter<'a> {
@@ -395,9 +773,12 @@ fn decode_series_leaves(
     mut writer: Option<SeriesWriter<'_>>,
     mut tags: PromTags<'_>,
     mut rows_remaining: usize,
+    store_exemplars: bool,
     scratch: &mut LeafScratch,
 ) -> Result<()> {
     let mut sample_row_template = None;
+    let mut histogram_row_template = None;
+    scratch.exemplars.clear();
 
     while buf.has_remaining() {
         let (tag, wire_type) = decode_key(&mut buf).context(error::DecodePromRemoteRequestSnafu)?;
@@ -480,18 +861,54 @@ fn decode_series_leaves(
                     }
                 })?;
                 if let Some(SeriesWriter::Histograms(table_data)) = &mut writer {
-                    if rows_remaining == 0 {
-                        write_native_histogram(
+                    // Validate every payload, including subsequent histograms in a series.
+                    let value = encode_native_histogram(&scratch.histogram).map_err(|error| {
+                        error::InvalidPromRemoteRequestSnafu {
+                            msg: format!("remote write v2 {error}"),
+                        }
+                        .build()
+                    })?;
+                    if histogram_row_template.is_none() {
+                        let timestamp_index = table_data.ensure_column_by_name(
+                            greptime_timestamp(),
+                            ColumnDataType::TimestampMillisecond,
+                            SemanticType::Timestamp,
+                        )?;
+                        let value_index = match table_data.column_index(greptime_native_histogram())
+                        {
+                            Some(index) => index,
+                            None => {
+                                let schema = native_histogram_column_schema().map_err(|error| {
+                                    error::InvalidPromRemoteRequestSnafu {
+                                        msg: format!("remote write v2 {error}"),
+                                    }
+                                    .build()
+                                })?;
+                                table_data.ensure_column(schema)?
+                            }
+                        };
+                        let mut row = table_data.alloc_one_row();
+                        row_writer::write_tags(
                             table_data,
-                            &scratch.histogram,
                             std::mem::take(&mut tags).into_iter(),
+                            &mut row,
                         )?;
-                    } else {
-                        write_native_histogram(
-                            table_data,
-                            &scratch.histogram,
-                            tags.iter().cloned(),
-                        )?;
+                        histogram_row_template = Some((row, timestamp_index, value_index));
+                    }
+                    if let Some((template, timestamp_index, value_index)) =
+                        histogram_row_template.as_mut()
+                    {
+                        // Clone only tags, never the previous histogram's bucket lists.
+                        let mut row = if rows_remaining == 0 {
+                            std::mem::take(template)
+                        } else {
+                            template.clone()
+                        };
+                        row[*timestamp_index].value_data = Some(
+                            ValueData::TimestampMillisecondValue(scratch.histogram.timestamp),
+                        );
+                        row[*value_index].value_data = Some(value);
+                        table_data.add_row(row);
                     }
                 }
             }
@@ -508,6 +925,11 @@ fn decode_series_leaves(
                     error
                 })
                 .context(error::DecodePromRemoteRequestSnafu)?;
+                if store_exemplars {
+                    scratch
+                        .exemplars
+                        .push(std::mem::take(&mut scratch.exemplar));
+                }
             }
             TIME_SERIES_METADATA_TAG => {
                 take_length_delimited(wire_type, &mut buf)
@@ -584,47 +1006,6 @@ fn get_or_create_table_data(
     }
 }
 
-fn write_native_histogram<'a>(
-    table_data: &mut TableData,
-    histogram: &Histogram,
-    tags: impl Iterator<Item = (&'a str, String)>,
-) -> Result<()> {
-    let value = encode_native_histogram(histogram).map_err(|error| {
-        error::InvalidPromRemoteRequestSnafu {
-            msg: format!("remote write v2 {error}"),
-        }
-        .build()
-    })?;
-    let column_schema = native_histogram_column_schema().map_err(|error| {
-        error::InvalidPromRemoteRequestSnafu {
-            msg: format!("remote write v2 {error}"),
-        }
-        .build()
-    })?;
-
-    // Persist both int and float families into the logical table schema. Only one
-    // family is populated per row; the other is written as NULL so PromQL can
-    // infer the original histogram flavor without a separate type column.
-    let mut row = table_data.alloc_one_row();
-    row_writer::write_ts_to_millis(
-        table_data,
-        greptime_timestamp(),
-        Some(histogram.timestamp),
-        Precision::Millisecond,
-        &mut row,
-    )?;
-    row_writer::write_by_schema(
-        table_data,
-        std::iter::once((column_schema, Some(value))),
-        &mut row,
-    )?;
-
-    row_writer::write_tags(table_data, tags, &mut row)?;
-    table_data.add_row(row);
-
-    Ok(())
-}
-
 fn ensure_no_internal_histogram_labels(tags: &PromTags<'_>) -> Result<()> {
     // The histogram field column is generated from the protobuf payload.
     for (name, _) in tags {
@@ -695,7 +1076,7 @@ fn resolve_series_labels<'a>(
 
 fn validate_label(name: &str) -> Result<()> {
     ensure!(
-        validate_label_name(name.as_bytes()),
+        !name.is_empty(),
         error::InvalidPromRemoteRequestSnafu {
             msg: format!("remote write v2 invalid label name `{name}`"),
         }
@@ -745,16 +1126,8 @@ fn apply_remote_write_special_label(name: &str, value: &str, prom_ctx: &mut Prom
 fn into_context_req(tables: HashMap<PromCtx, HashMap<String, TableData>>) -> ContextReq {
     let mut ctx_req = ContextReq::default();
     for (prom_ctx, tables) in tables {
-        let mut opt = ContextOpt::default();
-        if let Some(schema) = prom_ctx.schema {
-            opt.set_schema(schema);
-        }
-        if let Some(physical_table) = prom_ctx.physical_table {
-            opt.set_physical_table(physical_table);
-        }
-
         ctx_req.add_rows(
-            opt,
+            ContextOpt::from(prom_ctx),
             tables.into_iter().map(|(table_name, table_data)| {
                 table_data_to_row_insert_request(table_name, table_data)
             }),
@@ -764,17 +1137,9 @@ fn into_context_req(tables: HashMap<PromCtx, HashMap<String, TableData>>) -> Con
 }
 
 fn table_data_to_row_insert_request(table_name: String, table_data: TableData) -> RowInsertRequest {
-    let num_columns = table_data.num_columns();
-    let (schema, mut rows) = table_data.into_schema_and_rows();
-    for row in &mut rows {
-        if num_columns > row.values.len() {
-            row.values.resize(num_columns, Value { value_data: None });
-        }
-    }
-
     RowInsertRequest {
         table_name,
-        rows: Some(Rows { schema, rows }),
+        rows: Some(table_data.into_rows()),
     }
 }
 
@@ -818,7 +1183,7 @@ pub mod test_util {
             .build()
             .unwrap()
             .block_on(async move {
-                decompress_remote_write_body(is_zstd, &body[..], &ServerMemoryLimiter::default())
+                decompress_remote_write_body(is_zstd, &body[..], &ServerMemoryLimiter::default(), 0)
                     .await
                     .map(|buf| buf.to_vec())
             })
@@ -842,7 +1207,9 @@ pub mod test_util {
             .block_on(super::decode_remote_write_v2(
                 is_zstd,
                 body,
+                false,
                 &ServerMemoryLimiter::default(),
+                0,
             ))?;
         Ok((
             requests.samples.all_req().collect(),
@@ -855,9 +1222,16 @@ pub mod test_util {
     pub fn decode_uncompressed_write_requests(
         body: &[u8],
     ) -> Result<(Vec<RowInsertRequest>, Vec<RowInsertRequest>, u64, u64)> {
+        let limiter = ServerMemoryLimiter::default();
+        let mut scratch = super::ConversionBudget::new(&limiter, 0)?;
+        scratch.reserve(Some(
+            super::conversion_scratch_bytes(body, false)
+                .context(error::DecodePromRemoteRequestSnafu)?,
+        ))?;
+        let budget = super::ConversionBudget::new(&limiter, scratch.guard.granted_bytes())?;
         let request =
             super::BorrowedRequest::decode(body).context(error::DecodePromRemoteRequestSnafu)?;
-        let requests = super::convert_remote_write_v2(request)?;
+        let requests = super::convert_remote_write_v2(request, false, budget)?;
         Ok((
             requests.samples.all_req().collect(),
             requests.histograms.all_req().collect(),
@@ -912,6 +1286,7 @@ pub mod test_util {
 mod tests {
     use std::sync::Arc;
 
+    use api::v1::Rows;
     use api::v1::value::ValueData;
     use common_query::prelude::{greptime_timestamp, greptime_value, set_default_prefix};
     use session::context::QueryContext;
@@ -1104,21 +1479,43 @@ mod tests {
 
     #[test]
     fn test_fused_decoder_rejects_malformed_ignored_messages() {
-        for tag in [4, 5] {
-            let mut series = series_wire(&[1, 2], 2, &Sample::default().encode_to_vec());
-            series.extend(encoded_message_field(tag, &[0x08]));
-            let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
+        for store_exemplars in [false, true] {
+            for tag in [4, 5] {
+                let mut series = series_wire(&[1, 2], 2, &Sample::default().encode_to_vec());
+                series.extend(encoded_message_field(tag, &[0x08]));
+                let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
 
-            let error = decode_wire_error(&wire, "malformed ignored message");
-            assert!(matches!(
-                error,
-                error::Error::DecodePromRemoteRequest { .. }
-            ));
+                let error = decode_wire_error_with_exemplars(
+                    &wire,
+                    store_exemplars,
+                    "malformed ignored message",
+                );
+                assert!(matches!(
+                    error,
+                    error::Error::DecodePromRemoteRequest { .. }
+                ));
+            }
         }
+
+        // Exemplar-only series must also reject malformed exemplar protobuf when storage is off.
+        let exemplar_only = series_wire(&[1, 2], 4, &[0x08]);
+        let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[exemplar_only]);
+        let error =
+            decode_wire_error_with_exemplars(&wire, false, "malformed exemplar-only series");
+        assert!(matches!(
+            error,
+            error::Error::DecodePromRemoteRequest { .. }
+        ));
     }
 
     #[test]
-    fn test_fused_decoder_ignores_exemplar_symbol_refs() {
+    fn test_fused_decoder_rejects_invalid_exemplar_symbol_refs() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_fused_decoder_rejects_invalid_exemplar_symbol_refs",
+        ) {
+            return;
+        }
         let request = Request {
             symbols: vec![
                 String::new(),
@@ -1136,7 +1533,94 @@ mod tests {
             }],
         };
 
-        assert_eq!(decode_test_request(request).unwrap().sample_count, 1);
+        assert!(decode_test_request(request).is_err());
+
+        // Even-length out-of-range exemplar label references exercise symbol lookup:
+        // rejected when storage is enabled, skipped and counted when storage is disabled.
+        let out_of_range_pair = Request {
+            symbols: vec![
+                String::new(),
+                METRIC_NAME_LABEL.to_string(),
+                "metric".to_string(),
+            ],
+            timeseries: vec![TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![Sample::default()],
+                exemplars: vec![Exemplar {
+                    labels_refs: vec![1, 99],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(decode_test_request_with_exemplars(out_of_range_pair.clone(), true).is_err());
+
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let before = dropped.get();
+        let decoded = decode_test_request_with_exemplars(out_of_range_pair, false).unwrap();
+        assert_eq!(decoded.sample_count, 1);
+        assert_eq!(decoded.exemplar_count, 0);
+        assert!(decoded.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, 1);
+    }
+
+    #[test]
+    fn test_invalid_exemplars_preserve_samples_and_counts() {
+        let valid = Exemplar {
+            labels_refs: vec![3, 4],
+            timestamp: 1,
+            value: 0.5,
+        };
+        for invalid in [
+            Exemplar {
+                labels_refs: vec![3, 4, 3, 4],
+                ..valid.clone()
+            },
+            Exemplar {
+                labels_refs: vec![3, 5],
+                ..valid.clone()
+            },
+            Exemplar {
+                timestamp: i64::MAX,
+                ..valid.clone()
+            },
+            Exemplar {
+                labels_refs: vec![6, 4],
+                ..valid.clone()
+            },
+        ] {
+            for retain_valid in [false, true] {
+                let mut observations = vec![invalid.clone()];
+                if retain_valid {
+                    observations.extend([valid.clone(), invalid.clone(), valid.clone()]);
+                }
+                let request = Request {
+                    symbols: vec![
+                        "".into(),
+                        METRIC_NAME_LABEL.into(),
+                        "metric".into(),
+                        "trace_id".into(),
+                        "abc".into(),
+                        "x".repeat(128),
+                        datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
+                    ],
+                    timeseries: vec![TimeSeries {
+                        labels_refs: vec![1, 2],
+                        samples: vec![Sample::default()],
+                        exemplars: observations,
+                        ..Default::default()
+                    }],
+                };
+                let converted = decode_test_request(request).unwrap();
+                assert_eq!(converted.sample_count, 1);
+                let expected = if retain_valid { 2 } else { 0 };
+                assert_eq!(converted.exemplar_count, expected);
+                assert_eq!(
+                    converted.exemplars.values().map(Vec::len).sum::<usize>(),
+                    expected as usize
+                );
+            }
+        }
     }
 
     #[test]
@@ -1362,6 +1846,340 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_expanded_rows_are_charged_before_allocation_and_released() {
+        use common_memory_manager::OnExhaustedPolicy;
+        let label = "x".repeat(64 * 1024);
+        let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("tag", &label)]);
+        request.timeseries[0].samples = vec![Sample::default(); 10_000];
+        let limiter = ServerMemoryLimiter::new(8 * 1024 * 1024, OnExhaustedPolicy::Fail);
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let error = match decode_remote_write_v2(false, body, false, &limiter, 0).await {
+            Ok(_) => panic!("interned labels must not expand past the quota"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, error::Error::MemoryLimitExceeded { .. }));
+        assert_eq!(limiter.used_bytes(), 0);
+
+        request.timeseries[0].samples.truncate(1);
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let decoded = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .unwrap();
+        assert!(limiter.used_bytes() >= label.len() as u64);
+        let progress = session::write_progress::WriteProgress::with_reservation(
+            decoded.memory_guard.granted_bytes(),
+            decoded.memory_guard.clone(),
+        );
+        drop(decoded);
+        assert!(limiter.used_bytes() >= label.len() as u64);
+        drop(progress);
+        assert_eq!(limiter.used_bytes(), 0);
+        let mut budget = ConversionBudget::new(&limiter, 0).unwrap();
+        assert!(budget.reserve(usize::MAX.checked_mul(2)).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_exemplar_conversion_reserves_repeated_labels() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_conversion_reserves_repeated_labels",
+        ) {
+            return;
+        }
+        let limiter = ServerMemoryLimiter::new(128 * 1024, OnExhaustedPolicy::Fail);
+        let label = "x".repeat(4096);
+        let mut request =
+            request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("host", &label)]);
+        request.timeseries[0].samples.clear();
+        request.timeseries[0].exemplars = vec![Exemplar::default(); 128];
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        assert!(matches!(
+            decode_remote_write_v2(false, body.clone(), true, &limiter, 0).await,
+            Err(error::Error::MemoryLimitExceeded { .. })
+        ));
+        assert_eq!(limiter.used_bytes(), 0);
+
+        // With exemplar storage disabled, the same payload fits within quota and counts dropped exemplars.
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let before = dropped.get();
+        let skipped = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .unwrap();
+        assert_eq!(skipped.exemplar_count, 0);
+        assert!(skipped.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, 128);
+        drop(skipped);
+        assert_eq!(limiter.used_bytes(), 0);
+
+        request.timeseries[0].exemplars.truncate(1);
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let decoded = decode_remote_write_v2(false, body, true, &limiter, 0)
+            .await
+            .unwrap();
+        assert_eq!(decoded.exemplar_count, 1);
+        assert!(limiter.used_bytes() >= label.len() as u64);
+        let progress = session::write_progress::WriteProgress::with_reservation(
+            decoded.memory_guard.granted_bytes(),
+            decoded.memory_guard.clone(),
+        );
+        drop(decoded);
+        assert!(limiter.used_bytes() >= label.len() as u64);
+        drop(progress);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_histogram_with_many_discarded_exemplars_excludes_exemplar_wire_bytes_from_quota()
+    {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_histogram_with_many_discarded_exemplars_excludes_exemplar_wire_bytes_from_quota",
+        ) {
+            return;
+        }
+        let label = "x".repeat(512);
+        let exemplar_count = 256usize;
+        let mut request =
+            request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("host", &label)]);
+        let trace_key = push_test_symbol(&mut request.symbols, "trace_id");
+        let trace_val = push_test_symbol(&mut request.symbols, &"a".repeat(32));
+        request.timeseries[0].samples.clear();
+        request.timeseries[0].histograms = vec![Histogram {
+            count: Some(Count::CountInt(1)),
+            zero_count: Some(ZeroCount::ZeroCountInt(1)),
+            sum: 1.0,
+            timestamp: 1000,
+            ..Default::default()
+        }];
+        request.timeseries[0].exemplars = (0..exemplar_count)
+            .map(|i| Exemplar {
+                labels_refs: vec![trace_key, trace_val],
+                value: i as f64,
+                timestamp: 1000 + i as i64,
+            })
+            .collect();
+
+        let wire = request.encode_to_vec();
+        let borrowed = BorrowedRequest::decode(&wire).unwrap();
+        let series_len = borrowed.timeseries[0].len();
+        let old_whole_series_estimate = series_len * (2 * std::mem::size_of::<Value>() + 32);
+        let scratch = conversion_scratch_bytes(&wire, false).unwrap();
+        // High enough for decompressed body, decoder scratch, and histogram row,
+        // but strictly below the legacy whole-series histogram estimate.
+        let quota = (wire.len() + scratch + 16 * 1024) as u64;
+        assert!(
+            quota < old_whole_series_estimate as u64,
+            "quota ({quota}) must be below whole-series estimate ({old_whole_series_estimate})"
+        );
+
+        let limiter = ServerMemoryLimiter::new(quota, OnExhaustedPolicy::Fail);
+        let body = Bytes::from(crate::prom_store::snappy_compress(&wire).unwrap());
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let before = dropped.get();
+        let decoded = decode_remote_write_v2(false, body.clone(), false, &limiter, 0)
+            .await
+            .unwrap();
+        assert_eq!(decoded.histogram_count, 1);
+        assert_eq!(decoded.exemplar_count, 0);
+        assert!(decoded.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, exemplar_count as u64);
+        drop(decoded);
+        assert_eq!(limiter.used_bytes(), 0);
+
+        // Retaining exemplars on the same payload and quota exceeds the memory limit.
+        assert!(matches!(
+            decode_remote_write_v2(false, body, true, &limiter, 0).await,
+            Err(error::Error::MemoryLimitExceeded { .. })
+        ));
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_large_symbols_do_not_reserve_body_multiples_or_retain_scratch() {
+        let limiter = ServerMemoryLimiter::new(64 * 1024 * 1024, OnExhaustedPolicy::Fail);
+        let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric")]);
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let decoded = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .unwrap();
+        let row_bytes = limiter.used_bytes();
+        drop(decoded);
+
+        request
+            .symbols
+            .extend((0..4096).map(|i| format!("unused_{i}")));
+        let help_ref = request.symbols.len() as u32;
+        request.symbols.push("x".repeat(4 * 1024 * 1024));
+        request.timeseries[0].metadata = Some(Metadata {
+            help_ref,
+            ..Default::default()
+        });
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let decoded = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .unwrap();
+        assert_eq!(decoded.sample_count, 1);
+        assert_eq!(limiter.used_bytes(), row_bytes);
+        drop(decoded);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_conversion_wait_timeout_is_retryable_but_oversized_requests_do_not_wait() {
+        use common_error::ext::{ErrorExt, RetryHint};
+
+        let limiter = ServerMemoryLimiter::new(64 * 1024, OnExhaustedPolicy::default());
+        let occupied = limiter.try_acquire(60 * 1024).unwrap();
+        let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric")]);
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let error = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        assert!(crate::error::status_code_to_http_status(&error.status_code()).is_server_error());
+        assert_eq!(limiter.used_bytes(), occupied.granted_bytes());
+        drop(occupied);
+
+        request.timeseries[0].samples = vec![Sample::default(); 10_000];
+        let body =
+            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
+        let started = tokio::time::Instant::now();
+        let error = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, error::Error::MemoryLimitExceeded { .. }));
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[test]
+    fn test_chunked_reservations_respect_small_and_shared_quotas() {
+        let limiter =
+            ServerMemoryLimiter::new(8192, common_memory_manager::OnExhaustedPolicy::Fail);
+        let mut first = ConversionBudget::new(&limiter, 0).unwrap();
+        let mut second = ConversionBudget::new(&limiter, 0).unwrap();
+        first.reserve(Some(3000)).unwrap();
+        second.reserve(Some(3000)).unwrap();
+        assert!(limiter.used_bytes() <= 8192);
+        assert!(first.reserve(Some(8192)).is_err());
+        assert!(first.guard.granted_bytes() >= first.used_bytes);
+        drop(second);
+        first.reserve(Some(3000)).unwrap();
+        assert!(first.guard.granted_bytes() >= first.used_bytes);
+        first.used_bytes = u64::MAX;
+        assert!(first.reserve(Some(1)).is_err());
+        drop(first);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[test]
+    fn test_schema_widening_reserves_null_padding() {
+        let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric")]);
+        let series = request.timeseries.pop().unwrap();
+        for index in 0..200 {
+            let mut series = series.clone();
+            series.labels_refs.extend([request.symbols.len() as u32, 0]);
+            request.symbols.push(format!("label_{index}"));
+            request.timeseries.push(series);
+        }
+        let body = request.encode_to_vec();
+        let limiter = ServerMemoryLimiter::default();
+        let budget = ConversionBudget::new(&limiter, 0).unwrap();
+        let decoded =
+            convert_remote_write_v2(BorrowedRequest::decode(&body).unwrap(), false, budget)
+                .unwrap();
+        let minimum = 200 * 202 * std::mem::size_of::<Value>();
+        assert!(limiter.used_bytes() >= minimum as u64);
+        let rows = decoded.samples.all_req().next().unwrap().rows.unwrap();
+        assert_eq!(rows.schema.len(), 202);
+        assert!(rows.rows.iter().all(|row| row.values.len() == 202));
+        drop(decoded.memory_guard);
+        assert_eq!(limiter.used_bytes(), 0);
+
+        let limiter = ServerMemoryLimiter::new(
+            minimum as u64 / 2,
+            common_memory_manager::OnExhaustedPolicy::Fail,
+        );
+        let budget = ConversionBudget::new(&limiter, 0).unwrap();
+        assert!(
+            convert_remote_write_v2(BorrowedRequest::decode(&body).unwrap(), false, budget)
+                .is_err()
+        );
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[test]
+    fn test_utf8_labels_and_histogram_row_templates() {
+        let labels = vec![
+            (METRIC_NAME_LABEL, "metric"),
+            ("service.name", "api"),
+            ("区域", "西"),
+            ("has-dash", "value"),
+        ];
+        let mut sample = request_with_sample(labels.clone());
+        let name = push_test_symbol(&mut sample.symbols, "trace.id");
+        let value = push_test_symbol(&mut sample.symbols, "abc");
+        sample.timeseries[0].exemplars = vec![Exemplar {
+            labels_refs: vec![name, value],
+            ..Default::default()
+        }];
+        let decoded = decode_test_request(sample.clone()).unwrap();
+        assert_eq!(decoded.exemplar_count, 1);
+        assert_eq!(decoded.exemplars[&None][0].series_labels["区域"], "西");
+        assert_eq!(decoded.exemplars[&None][0].labels["trace.id"], "abc");
+        let (requests, _, _, _) = test_util::write_requests(sample).unwrap();
+        let sample_rows = requests[0].rows.as_ref().unwrap();
+        assert_eq!(sample_rows.schema[3].column_name, "区域");
+        assert_eq!(
+            sample_rows.rows[0].values[3].value_data,
+            Some(ValueData::StringValue("西".into()))
+        );
+
+        let mut request = request_with_sample(labels);
+        request.timeseries[0].samples.clear();
+        request.timeseries[0].histograms = vec![
+            Histogram {
+                timestamp: i64::MIN,
+                sum: 1.0,
+                ..Default::default()
+            },
+            Histogram {
+                timestamp: i64::MAX,
+                sum: 2.0,
+                ..Default::default()
+            },
+        ];
+        let (_, requests, _, count) = test_util::write_requests(request.clone()).unwrap();
+        assert_eq!(count, 2);
+        let rows = requests[0].rows.as_ref().unwrap();
+        for (index, timestamp) in [i64::MIN, i64::MAX].into_iter().enumerate() {
+            assert_eq!(
+                rows.rows[index].values[0].value_data,
+                Some(ValueData::TimestampMillisecondValue(timestamp))
+            );
+            assert_eq!(
+                rows.rows[index].values[1].value_data,
+                Some(encode_native_histogram(&request.timeseries[0].histograms[index]).unwrap())
+            );
+            assert_eq!(
+                rows.rows[index].values[3].value_data,
+                Some(ValueData::StringValue("西".into()))
+            );
+        }
+        request.timeseries[0].histograms[1].schema = 99;
+        assert!(test_util::write_requests(request).is_err());
+    }
+
     #[test]
     fn test_into_context_req_rejects_invalid_requests() {
         let mut cases = Vec::new();
@@ -1409,24 +2227,6 @@ mod tests {
         cases.push((
             "empty label name",
             request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("", "api")]),
-            "invalid label name",
-        ));
-
-        cases.push((
-            "invalid label name",
-            request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("has-dash", "api")]),
-            "invalid label name",
-        ));
-
-        cases.push((
-            "dotted label name",
-            request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("service.name", "api")]),
-            "invalid label name",
-        ));
-
-        cases.push((
-            "non-ascii label name",
-            request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("区域", "api")]),
             "invalid label name",
         ));
 
@@ -1804,7 +2604,7 @@ mod tests {
     }
 
     #[test]
-    fn test_into_context_req_converts_histograms_and_ignores_exemplars() {
+    fn test_into_context_req_preserves_histogram_exemplars() {
         let request = Request {
             symbols: vec![
                 "".to_string(),
@@ -1835,6 +2635,11 @@ mod tests {
 
         assert_eq!(ctx_req.sample_count, 1);
         assert_eq!(ctx_req.histogram_count, 1);
+        assert_eq!(ctx_req.exemplar_count, 1);
+        assert_eq!(
+            ctx_req.exemplars[&None][0].metric.as_ref(),
+            "histogram_metric"
+        );
         assert_eq!(ctx_req.samples.all_req().count(), 1);
         assert_eq!(ctx_req.histograms.all_req().count(), 1);
     }
@@ -2040,13 +2845,28 @@ mod tests {
     }
 
     fn decode_wire(wire: &[u8]) -> Result<RemoteWriteV2WriteRequests> {
+        decode_wire_with_exemplars(wire, true)
+    }
+
+    fn decode_wire_with_exemplars(
+        wire: &[u8],
+        store_exemplars: bool,
+    ) -> Result<RemoteWriteV2WriteRequests> {
         let body = Bytes::from(crate::prom_store::snappy_compress(wire).unwrap());
-        decode_v2_on_test_runtime(false, body)
+        decode_v2_on_test_runtime_with_exemplars(false, body, store_exemplars)
     }
 
     /// Runs the async (charged) v2 decoder on a throwaway runtime so plain
     /// `#[test]` callers can stay synchronous.
     fn decode_v2_on_test_runtime(is_zstd: bool, body: Bytes) -> Result<RemoteWriteV2WriteRequests> {
+        decode_v2_on_test_runtime_with_exemplars(is_zstd, body, true)
+    }
+
+    fn decode_v2_on_test_runtime_with_exemplars(
+        is_zstd: bool,
+        body: Bytes,
+        store_exemplars: bool,
+    ) -> Result<RemoteWriteV2WriteRequests> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2054,12 +2874,22 @@ mod tests {
             .block_on(decode_remote_write_v2(
                 is_zstd,
                 body,
+                store_exemplars,
                 &ServerMemoryLimiter::default(),
+                0,
             ))
     }
 
     fn decode_wire_error(wire: &[u8], name: &str) -> error::Error {
-        match decode_wire(wire) {
+        decode_wire_error_with_exemplars(wire, true, name)
+    }
+
+    fn decode_wire_error_with_exemplars(
+        wire: &[u8],
+        store_exemplars: bool,
+        name: &str,
+    ) -> error::Error {
+        match decode_wire_with_exemplars(wire, store_exemplars) {
             Ok(_) => panic!("{name}: expected decoder error"),
             Err(error) => error,
         }
@@ -2128,9 +2958,16 @@ mod tests {
     }
 
     fn decode_test_request(request: Request) -> Result<RemoteWriteV2WriteRequests> {
+        decode_test_request_with_exemplars(request, true)
+    }
+
+    fn decode_test_request_with_exemplars(
+        request: Request,
+        store_exemplars: bool,
+    ) -> Result<RemoteWriteV2WriteRequests> {
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        decode_v2_on_test_runtime(false, body)
+        decode_v2_on_test_runtime_with_exemplars(false, body, store_exemplars)
     }
 
     fn assert_invalid(name: &str, request: Request, expected: &str) {

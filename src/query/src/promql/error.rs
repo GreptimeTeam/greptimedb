@@ -130,6 +130,20 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Subquery step must be positive"))]
+    ZeroSubqueryStep {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "invalid expression type \"range vector\" for range query, must be Scalar or instant Vector"
+    ))]
+    RangeVectorInRangeQuery {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "The end time must be greater than start time, start: {:?}, end: {:?}",
         start,
@@ -228,6 +242,20 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("invalid label name {:?}", label_name))]
+    InvalidLabelName {
+        label_name: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Native PromQL route declined this expression: {}", reason))]
+    NativeDeclined {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for Error {
@@ -241,6 +269,8 @@ impl ErrorExt for Error {
             | MultipleVector { .. }
             | ExpectRangeSelector { .. }
             | ZeroRangeSelector { .. }
+            | RangeVectorInRangeQuery { .. }
+            | ZeroSubqueryStep { .. }
             | InvalidTimeRange { .. }
             | SubqueryTimestampOutOfRange { .. }
             | ColumnNotFound { .. }
@@ -252,7 +282,8 @@ impl ErrorExt for Error {
             | SystemTimeOutOfRange { .. }
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
-            | InvalidDestinationLabelName { .. } => StatusCode::InvalidArguments,
+            | InvalidDestinationLabelName { .. }
+            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 
@@ -265,6 +296,7 @@ impl ErrorExt for Error {
             MultipleMetricMatchers { .. } | NoMetricMatcher { .. } => StatusCode::InvalidSyntax,
 
             MultiFieldsNotSupported { .. } => StatusCode::Unsupported,
+            NativeDeclined { .. } => StatusCode::Unsupported,
             Catalog { source, .. } => source.status_code(),
         }
     }

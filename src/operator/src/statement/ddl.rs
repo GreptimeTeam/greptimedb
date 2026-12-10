@@ -42,7 +42,7 @@ use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::cache_invalidator::Context;
 use common_meta::ddl::create_flow::{
     DEFER_ON_MISSING_SOURCE_KEY, FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY, FlowType,
-    INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY,
+    INTERNAL_ALLOW_SINK_CREATE_KEY, INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY,
 };
 use common_meta::instruction::CacheIdent;
 #[cfg(feature = "enterprise")]
@@ -55,14 +55,14 @@ use common_meta::rpc::ddl::trigger::CreateTriggerTask;
 #[cfg(feature = "enterprise")]
 use common_meta::rpc::ddl::trigger::DropTriggerTask;
 use common_meta::rpc::ddl::{
-    CreateFlowTask, CreatorGrantIntent, DdlTask, DropFlowTask, DropViewTask, SubmitDdlTaskRequest,
-    SubmitDdlTaskResponse, TriggerReason,
+    ALTER_LOGICAL_TABLE_IDS_EXTENSION_KEY, CreateFlowTask, CreatorGrantIntent, DdlTask,
+    DropFlowTask, DropViewTask, SubmitDdlTaskRequest, SubmitDdlTaskResponse, TriggerReason,
 };
 use common_query::Output;
 use common_recordbatch::{RecordBatch, RecordBatches};
 use common_sql::convert::sql_value_to_value;
 use common_telemetry::{debug, info, tracing, warn};
-use common_time::{Timestamp, Timezone};
+use common_time::{TimeToLive, Timestamp, Timezone};
 use datafusion_common::tree_node::TreeNodeVisitor;
 use datafusion_expr::LogicalPlan;
 use datafusion_expr::logical_plan::Distinct;
@@ -72,9 +72,11 @@ use datatypes::value::Value;
 use datatypes::vectors::{StringVector, VectorRef};
 use humantime::parse_duration;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
+use partition::function::IcebergHash;
 use partition::multi_dim::MultiDimPartitionRule;
 use query::parser::QueryStatement;
 use query::plan::extract_and_rewrite_full_table_names;
+use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use query::query_engine::DefaultSerializer;
 use query::sql::create_table_stmt;
 use session::context::QueryContextRef;
@@ -92,11 +94,14 @@ use sql::statements::create::{
     CreateExternalTable, CreateFlow, CreateTable, CreateTableLike, CreateView, Partitions,
 };
 use sql::statements::statement::Statement;
-use sqlparser::ast::{Expr, Ident, UnaryOperator, Value as ParserValue};
+use sqlparser::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, UnaryOperator,
+    Value as ParserValue,
+};
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::APPEND_MODE_KEY;
+use store_api::mito_engine_options::TTL_KEY;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -114,30 +119,46 @@ use crate::error::{
     DeserializePartitionExprSnafu, EmptyDdlExprSnafu, ExternalSnafu, ExtractTableNamesSnafu,
     FlowNotFoundSnafu, InvalidPartitionRuleSnafu, InvalidPartitionSnafu, InvalidSqlSnafu,
     InvalidTableNameSnafu, InvalidViewNameSnafu, InvalidViewStmtSnafu, NotSupportedSnafu,
-    PartitionExprToPbSnafu, Result, SchemaInUseSnafu, SchemaNotFoundSnafu, SchemaReadOnlySnafu,
-    SerializePartitionExprSnafu, SubstraitCodecSnafu, TableAlreadyExistsSnafu,
-    TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu, TableReadOnlySnafu,
-    UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
+    PartitionExprToPbSnafu, Result, RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu,
+    SchemaNotFoundSnafu, SchemaReadOnlySnafu, SerializePartitionExprSnafu, SubstraitCodecSnafu,
+    TableAlreadyExistsSnafu, TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu,
+    TableReadOnlySnafu, UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
 use crate::statement::show::create_partitions_stmt;
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
 
+/// Options shared by SQL DDL submission paths.
 #[derive(Debug, Clone, Copy)]
-struct DdlSubmitOptions {
+pub(crate) struct DdlSubmitOptions {
     wait: bool,
     timeout: Duration,
 }
 
+impl Default for DdlSubmitOptions {
+    fn default() -> Self {
+        Self {
+            wait: SubmitDdlTaskRequest::default_wait(),
+            timeout: SubmitDdlTaskRequest::default_timeout(),
+        }
+    }
+}
+
+/// Flow option keys the operator accepts, in the order the unknown-option error
+/// lists them.
+///
+/// Only the default build needs this list: it is what the unknown-option error
+/// advertises, while the enterprise build passes every unknown option through to
+/// meta. `max_memory` is an enterprise flow option, so it is deliberately absent
+/// here - the default build rejects it as unknown and must not advertise it.
 #[cfg(not(feature = "enterprise"))]
 const ALLOWED_FLOW_OPTIONS: [&str; 2] = [
     DEFER_ON_MISSING_SOURCE_KEY,
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
 ];
 
-fn build_procedure_id_output(procedure_id: Vec<u8>) -> Result<Output> {
-    let procedure_id = String::from_utf8_lossy(&procedure_id).to_string();
+fn build_procedure_id_output(procedure_id: &str) -> Result<Output> {
     let vector: VectorRef = Arc::new(StringVector::from(vec![procedure_id]));
     let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
         "Procedure ID",
@@ -151,7 +172,9 @@ fn build_procedure_id_output(procedure_id: Vec<u8>) -> Result<Output> {
     Ok(Output::new_with_record_batches(batches))
 }
 
-fn parse_ddl_options(options: &OptionMap) -> Result<DdlSubmitOptions> {
+/// Parses DDL submission options using the existing request defaults.
+pub(crate) fn parse_ddl_options(options: &OptionMap) -> Result<DdlSubmitOptions> {
+    let defaults = DdlSubmitOptions::default();
     let wait = match options.get(DDL_WAIT) {
         Some(value) => value.parse::<bool>().map_err(|_| {
             InvalidSqlSnafu {
@@ -159,7 +182,7 @@ fn parse_ddl_options(options: &OptionMap) -> Result<DdlSubmitOptions> {
             }
             .build()
         })?,
-        None => SubmitDdlTaskRequest::default_wait(),
+        None => defaults.wait,
     };
 
     let timeout = match options.get(DDL_TIMEOUT) {
@@ -169,7 +192,7 @@ fn parse_ddl_options(options: &OptionMap) -> Result<DdlSubmitOptions> {
             }
             .build()
         })?,
-        None => SubmitDdlTaskRequest::default_timeout(),
+        None => defaults.timeout,
     };
 
     Ok(DdlSubmitOptions { wait, timeout })
@@ -213,7 +236,10 @@ fn validate_and_normalize_flow_options(
         .map(|(key, value)| {
             if matches!(
                 key.as_str(),
-                FlowType::FLOW_TYPE_KEY | INTERNAL_EVAL_OFFSET_KEY | INTERNAL_EVAL_SCHEDULE_KEY
+                FlowType::FLOW_TYPE_KEY
+                    | INTERNAL_EVAL_OFFSET_KEY
+                    | INTERNAL_EVAL_SCHEDULE_KEY
+                    | INTERNAL_ALLOW_SINK_CREATE_KEY
             ) {
                 return InvalidSqlSnafu {
                     err_msg: format!("flow option '{key}' is reserved for internal use"),
@@ -225,6 +251,8 @@ fn validate_and_normalize_flow_options(
                 DEFER_ON_MISSING_SOURCE_KEY | FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY => {
                     normalize_flow_bool_option(&key, &value)?
                 }
+                // A `ReadableSize` string such as `512MB`; validated by meta.
+                // Enterprise-only: the default build rejects it as unknown below.
                 #[cfg(feature = "enterprise")]
                 _ => value,
                 #[cfg(not(feature = "enterprise"))]
@@ -275,16 +303,12 @@ fn determine_flow_type_for_source_state(
     flow_options: &HashMap<String, String>,
     has_missing_source_table: bool,
     has_instant_ttl_source_table: bool,
-    force_batching: bool,
 ) -> Result<Option<FlowType>> {
-    if has_instant_ttl_source_table && force_batching {
-        // The batching scheduler cannot read instant-TTL source tables, so
-        // reject this combination even when another source table is missing.
+    if has_instant_ttl_source_table {
+        // The batching scheduler cannot read instant-TTL source tables, and it is the
+        // only scheduler left, so reject the flow even when another source is missing.
         return InvalidSqlSnafu {
-            err_msg: format!(
-                "flow '{}' with EVAL INTERVAL requires the batching scheduler, but source tables with ttl=instant are not supported under batching mode; use a TTL longer than the flush interval",
-                flow_name
-            ),
+            err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
         }
         .fail();
     }
@@ -312,29 +336,9 @@ fn determine_flow_type_for_source_state(
     Ok(None)
 }
 
-/// The stateless streaming runtime accepts only a single source scan wrapped by
-/// projections and filters. Keep this check local to the operator: the flow
-/// validator is intentionally private to the flow crate.
-fn is_stateless_flow_plan(plan: &LogicalPlan) -> bool {
-    let mut scans = 0;
-    let mut supported_nodes = true;
-    let result = plan.apply_with_subqueries(|node| {
-        match node {
-            LogicalPlan::TableScan(_) => scans += 1,
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {}
-            LogicalPlan::Distinct(Distinct::All(_)) => {}
-            _ => supported_nodes = false,
-        }
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
-    });
+const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL source tables are no longer supported as flow sources; create the flow over a persisted source table with a TTL longer than the flush interval";
 
-    result.is_ok() && supported_nodes && scans == 1
-}
-
-const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL flow sources support only stateless projection/filter queries over one source; non-stateless queries require a persisted source";
-
-const STATELESS_FLOW_QUERY_ERROR: &str =
-    "flow streaming supports only stateless projection/filter queries over one source";
+const DISTINCT_ON_FLOW_QUERY_ERROR: &str = "DISTINCT ON is not supported in flow queries";
 
 impl StatementExecutor {
     pub fn catalog_manager(&self) -> CatalogManagerRef {
@@ -493,7 +497,7 @@ impl StatementExecutor {
             create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
                 .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = false;
+        create_stmt.if_not_exists = stmt.if_not_exists;
 
         let table_info = table_ref.table_info();
         let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(
@@ -518,9 +522,28 @@ impl StatementExecutor {
         create_expr: CreateExternalTable,
         ctx: QueryContextRef,
     ) -> Result<TableRef> {
-        let create_expr =
-            &mut expr_helper::create_external_expr(create_expr, &ctx, &self.local_file_access)
-                .await?;
+        if create_expr.if_not_exists {
+            let (catalog_name, schema_name, table_name) =
+                table_idents_to_full_name(&create_expr.name, &ctx)
+                    .map_err(BoxedError::new)
+                    .context(ExternalSnafu)?;
+            if let Some(table) = self
+                .catalog_manager
+                .table(&catalog_name, &schema_name, &table_name, Some(&ctx))
+                .await
+                .context(CatalogSnafu)?
+            {
+                return Ok(table);
+            }
+        }
+
+        let create_expr = &mut expr_helper::create_external_expr(
+            create_expr,
+            &ctx,
+            &self.local_file_access,
+            &self.remote_storage_access,
+        )
+        .await?;
         self.create_table_inner(create_expr, None, ctx, TriggerReason::Manual)
             .await
     }
@@ -687,8 +710,27 @@ impl StatementExecutor {
             }
         );
 
+        // Retention is enforced on the physical table only. Drop it from logical
+        // creates (ingest hints, DDL exported by older versions), but keep
+        // `ttl=instant`: the inserter reads it from the logical table so an
+        // instant write is discarded instead of persisted.
+        let create_table_exprs = create_table_exprs
+            .iter()
+            .cloned()
+            .map(|mut create| {
+                if create
+                    .table_options
+                    .get(TTL_KEY)
+                    .is_some_and(|ttl| is_retention_ttl(ttl))
+                {
+                    create.table_options.remove(TTL_KEY);
+                }
+                create
+            })
+            .collect::<Vec<_>>();
+
         // Check table names
-        for create_table in create_table_exprs {
+        for create_table in &create_table_exprs {
             ensure!(
                 NAME_PATTERN_REG.is_match(&create_table.table_name),
                 InvalidTableNameSnafu {
@@ -885,13 +927,25 @@ impl StatementExecutor {
         stmt: CreateFlow,
         query_context: QueryContextRef,
     ) -> Result<Output> {
+        self.create_flow_with_sink_create_permission(stmt, true, query_context)
+            .await
+    }
+
+    /// SQL entry point for `CREATE FLOW` with pre-evaluated sink-table create permission.
+    #[tracing::instrument(skip_all)]
+    pub async fn create_flow_with_sink_create_permission(
+        &self,
+        stmt: CreateFlow,
+        allow_sink_create: bool,
+        query_context: QueryContextRef,
+    ) -> Result<Output> {
         // TODO(ruihang): do some verification
         let eval_offset_secs = stmt.eval_offset;
         let expr = expr_helper::to_create_flow_task_expr(stmt, &query_context)?;
 
         // The typed `EVAL OFFSET` comes straight from the parsed SQL AST; it is
         // the only trusted source of the offset at this boundary.
-        self.create_flow_procedure(expr, eval_offset_secs, query_context)
+        self.create_flow_procedure(expr, eval_offset_secs, allow_sink_create, query_context)
             .await?;
         Ok(Output::new_with_affected_rows(0))
     }
@@ -902,7 +956,18 @@ impl StatementExecutor {
         expr: CreateFlowExpr,
         query_context: QueryContextRef,
     ) -> Result<Output> {
-        self.create_flow_procedure(expr, None, query_context)
+        self.create_flow_inner_with_sink_create_permission(expr, true, query_context)
+            .await
+    }
+
+    /// Direct gRPC entry point for `CREATE FLOW` with pre-evaluated sink-table create permission.
+    pub async fn create_flow_inner_with_sink_create_permission(
+        &self,
+        expr: CreateFlowExpr,
+        allow_sink_create: bool,
+        query_context: QueryContextRef,
+    ) -> Result<Output> {
+        self.create_flow_procedure(expr, None, allow_sink_create, query_context)
             .await?;
         Ok(Output::new_with_affected_rows(0))
     }
@@ -911,6 +976,7 @@ impl StatementExecutor {
         &self,
         mut expr: CreateFlowExpr,
         eval_offset_secs: Option<i64>,
+        allow_sink_create: bool,
         query_context: QueryContextRef,
     ) -> Result<SubmitDdlTaskResponse> {
         let eval_interval_secs = expr.eval_interval.as_ref().map(|e| e.seconds);
@@ -949,6 +1015,7 @@ impl StatementExecutor {
         })
         .context(error::InvalidExprSnafu)?;
         task.eval_offset_secs = eval_offset_secs;
+        task.allow_sink_create = allow_sink_create;
         let executor_context = to_executor_context(query_context, TriggerReason::Manual);
         let request = SubmitDdlTaskRequest::new(DdlTask::new_create_flow(task));
 
@@ -958,18 +1025,17 @@ impl StatementExecutor {
             .context(error::ExecuteDdlSnafu)
     }
 
-    /// Determines the flow type from source-table state, schedule requirements,
-    /// and SQL shape.
+    /// Validates a flow definition against its source tables.
     ///
-    /// Aggregates and persisted-source DISTINCT use batching. Plain DISTINCT is request-local only
-    /// for instant-TTL sources, where it retains the legacy streaming compatibility behavior.
+    /// The batching scheduler is the only execution profile, so this no longer selects a mode.
+    /// It keeps the source-table checks that must happen before the DDL procedure runs
+    /// (missing source opt-in, instant-TTL rejection, `DISTINCT ON` rejection) and always
+    /// reports [`FlowType::Batching`].
     async fn determine_flow_type(
         &self,
         expr: &CreateFlowExpr,
         query_ctx: QueryContextRef,
     ) -> Result<FlowType> {
-        let has_eval_interval = expr.eval_interval.is_some();
-
         let mut has_missing_source_table = false;
         let mut has_instant_ttl_source_table = false;
 
@@ -993,18 +1059,13 @@ impl StatementExecutor {
 
             if table.table_info().meta.options.ttl == Some(common_time::TimeToLive::Instant) {
                 warn!(
-                    "Source table `{}` for flow `{}`'s ttl=instant, {}",
+                    "Source table `{}` for flow `{}`'s ttl=instant, rejecting flow because instant-TTL sources are not supported as flow sources",
                     format_full_table_name(
                         &src_table_name.catalog_name,
                         &src_table_name.schema_name,
                         &src_table_name.table_name
                     ),
                     expr.flow_name,
-                    if has_eval_interval {
-                        "rejecting flow because EVAL INTERVAL requires the batching scheduler which does not support instant TTL"
-                    } else {
-                        "fallback to streaming mode"
-                    }
                 );
                 has_instant_ttl_source_table = true;
             }
@@ -1015,17 +1076,14 @@ impl StatementExecutor {
             &expr.flow_options,
             has_missing_source_table,
             has_instant_ttl_source_table,
-            has_eval_interval,
         )? {
             return Ok(flow_type);
         }
 
-        // A flow with `EVAL INTERVAL` (and therefore possibly `EVAL OFFSET`)
-        // always uses the batching scheduler: the fixed epoch-phase schedule is
-        // only honored by the batching scheduler, regardless of the SQL shape.
-        // Non-aggregate SQL is supported as an explicit full-query flow (the
-        // batching engine requires a time-window expression or EVAL INTERVAL).
-        if has_eval_interval {
+        // A flow with `EVAL INTERVAL` (and therefore possibly `EVAL OFFSET`) already runs as an
+        // explicit full-query batching flow, whatever its SQL shape, so there is no schedule-less
+        // request-local shape left to reject here.
+        if expr.eval_interval.is_some() {
             return Ok(FlowType::Batching);
         }
 
@@ -1050,27 +1108,11 @@ impl StatementExecutor {
             .map_err(BoxedError::new)
             .context(ExternalSnafu)?;
         if is_tql_query {
-            if has_instant_ttl_source_table {
-                return InvalidSqlSnafu {
-                    err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
-                }
-                .fail();
-            }
             return Ok(FlowType::Batching);
         }
 
-        // Plan before selecting a mode. In particular, instant-TTL sources
-        // must not bypass validation of the stateless streaming subset.
         let plan = match stmt {
-            Statement::Tql(_) => {
-                if has_instant_ttl_source_table {
-                    return InvalidSqlSnafu {
-                        err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
-                    }
-                    .fail();
-                }
-                return Ok(FlowType::Batching);
-            }
+            Statement::Tql(_) => return Ok(FlowType::Batching),
             _ => engine
                 .planner()
                 .plan(&QueryStatement::Sql(stmt.clone()), query_ctx)
@@ -1079,74 +1121,39 @@ impl StatementExecutor {
                 .context(ExternalSnafu)?,
         };
 
-        /// Visitor to classify aggregation and DISTINCT separately. Plain DISTINCT is request
-        /// local only for instant-TTL sources; persisted-source DISTINCT keeps batching semantics.
-        struct FindQueryShape {
-            is_aggr: bool,
-            is_distinct: bool,
+        /// Visitor that only detects `DISTINCT ON`, which has no batching implementation.
+        struct FindDistinctOn {
             has_distinct_on: bool,
         }
 
-        impl TreeNodeVisitor<'_> for FindQueryShape {
+        impl TreeNodeVisitor<'_> for FindDistinctOn {
             type Node = LogicalPlan;
             fn f_down(
                 &mut self,
                 node: &Self::Node,
             ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion>
             {
-                match node {
-                    LogicalPlan::Aggregate(_) => self.is_aggr = true,
-                    LogicalPlan::Distinct(Distinct::All(_)) => self.is_distinct = true,
-                    LogicalPlan::Distinct(Distinct::On(_)) => self.has_distinct_on = true,
-                    _ => (),
+                if matches!(node, LogicalPlan::Distinct(Distinct::On(_))) {
+                    self.has_distinct_on = true;
                 }
                 Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
             }
         }
 
-        let mut query_shape = FindQueryShape {
-            is_aggr: false,
-            is_distinct: false,
+        let mut query_shape = FindDistinctOn {
             has_distinct_on: false,
         };
 
         plan.visit_with_subqueries(&mut query_shape)
             .context(BuildDfLogicalPlanSnafu)?;
-        if query_shape.has_distinct_on {
-            return InvalidSqlSnafu {
-                err_msg: if has_instant_ttl_source_table {
-                    INSTANT_TTL_FLOW_QUERY_ERROR.to_string()
-                } else {
-                    STATELESS_FLOW_QUERY_ERROR.to_string()
-                },
-            }
-            .fail();
-        }
-        if query_shape.is_aggr {
-            return if has_instant_ttl_source_table {
-                InvalidSqlSnafu {
-                    err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
-                }
-                .fail()
-            } else {
-                Ok(FlowType::Batching)
-            };
-        }
-        if query_shape.is_distinct && !has_instant_ttl_source_table {
-            return Ok(FlowType::Batching);
-        }
-
         ensure!(
-            is_stateless_flow_plan(&plan),
+            !query_shape.has_distinct_on,
             InvalidSqlSnafu {
-                err_msg: if has_instant_ttl_source_table {
-                    INSTANT_TTL_FLOW_QUERY_ERROR.to_string()
-                } else {
-                    STATELESS_FLOW_QUERY_ERROR.to_string()
-                },
+                err_msg: DISTINCT_ON_FLOW_QUERY_ERROR.to_string(),
             }
         );
-        Ok(FlowType::Streaming)
+
+        Ok(FlowType::Batching)
     }
 
     #[tracing::instrument(skip_all)]
@@ -1164,7 +1171,12 @@ impl StatementExecutor {
                 )
                 .await?
             }
-            Statement::Tql(query) => self.plan_tql(query.clone(), &ctx).await?,
+            Statement::Tql(query) => {
+                // The serialized view plan must not depend on the native execution extension.
+                let mut view_ctx = ctx.as_ref().clone();
+                view_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "false");
+                self.plan_tql(query.clone(), &Arc::new(view_ctx)).await?
+            }
             _ => {
                 return InvalidViewStmtSnafu {}.fail();
             }
@@ -1544,16 +1556,7 @@ impl StatementExecutor {
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<Output> {
-        let _timer = crate::metrics::DIST_ALTER_TABLES.start_timer();
-        ensure!(
-            !alter_table_exprs.is_empty(),
-            EmptyDdlExprSnafu {
-                name: "alter logical tables"
-            }
-        );
-
-        // group by physical table id
-        let mut groups: HashMap<TableId, Vec<AlterTableExpr>> = HashMap::new();
+        let mut tables = Vec::with_capacity(alter_table_exprs.len());
         for expr in alter_table_exprs {
             // Get table_id from catalog_manager
             let catalog = if expr.catalog_name.is_empty() {
@@ -1576,20 +1579,49 @@ impl StatementExecutor {
                     table_name: format_full_table_name(catalog, &schema, table_name),
                 })?;
             let table_id = table.table_info().ident.table_id;
+            tables.push((table_id, expr));
+        }
+        self.alter_logical_tables_with_ids(tables, query_context, trigger_reason)
+            .await
+    }
+
+    /// Alters the captured table generations, rejecting concurrent drop/recreate under DDL locks.
+    pub(crate) async fn alter_logical_tables_with_ids(
+        &self,
+        tables: Vec<(TableId, AlterTableExpr)>,
+        query_context: QueryContextRef,
+        trigger_reason: TriggerReason,
+    ) -> Result<Output> {
+        let _timer = crate::metrics::DIST_ALTER_TABLES.start_timer();
+        ensure!(
+            !tables.is_empty(),
+            EmptyDdlExprSnafu {
+                name: "alter logical tables"
+            }
+        );
+        let mut groups: HashMap<TableId, Vec<(TableId, AlterTableExpr)>> = HashMap::new();
+        for (table_id, expr) in tables {
             let physical_table_id = self
                 .table_metadata_manager
                 .table_route_manager()
                 .get_physical_table_id(table_id)
                 .await
                 .context(TableMetadataManagerSnafu)?;
-            groups.entry(physical_table_id).or_default().push(expr);
+            groups
+                .entry(physical_table_id)
+                .or_default()
+                .push((table_id, expr));
         }
 
         // Submit procedure for each physical table
         let mut handles = Vec::with_capacity(groups.len());
-        for (_physical_table_id, exprs) in groups {
-            let fut =
-                self.alter_logical_tables_procedure(exprs, query_context.clone(), trigger_reason);
+        for (physical_table_id, exprs) in groups {
+            let fut = self.alter_logical_tables_procedure(
+                physical_table_id,
+                exprs,
+                query_context.clone(),
+                trigger_reason,
+            );
             handles.push(fut);
         }
         let _results = futures::future::try_join_all(handles).await?;
@@ -1631,7 +1663,7 @@ impl StatementExecutor {
                 .await
                 .context(CatalogSnafu)?
             {
-                tables.push(table.table_info().table_id());
+                tables.push((table_name, table.table_info().table_id()));
             } else if drop_if_exists {
                 // DROP TABLE IF EXISTS meets table not found - ignored
                 continue;
@@ -1643,7 +1675,7 @@ impl StatementExecutor {
             }
         }
 
-        for (table_name, table_id) in table_names.iter().zip(tables.into_iter()) {
+        for (table_name, table_id) in tables {
             self.drop_table_procedure(table_name, table_id, drop_if_exists, query_context.clone())
                 .await?;
 
@@ -1717,11 +1749,28 @@ impl StatementExecutor {
         }
     }
 
-    #[tracing::instrument(skip_all)]
     pub async fn truncate_table(
         &self,
         table_name: TableName,
         time_ranges: Vec<(Timestamp, Timestamp)>,
+        query_context: QueryContextRef,
+    ) -> Result<Output> {
+        self.truncate_table_with_options(
+            table_name,
+            time_ranges,
+            DdlSubmitOptions::default(),
+            query_context,
+        )
+        .await
+    }
+
+    /// Truncates a table, optionally waiting for the submitted procedure to finish.
+    #[tracing::instrument(name = "truncate_table", skip_all)]
+    pub(crate) async fn truncate_table_with_options(
+        &self,
+        table_name: TableName,
+        time_ranges: Vec<(Timestamp, Timestamp)>,
+        ddl_options: DdlSubmitOptions,
         query_context: QueryContextRef,
     ) -> Result<Output> {
         ensure_table_writable(&table_name.schema_name, &table_name.table_name)?;
@@ -1740,8 +1789,22 @@ impl StatementExecutor {
                 table_name: table_name.to_string(),
             })?;
         let table_id = table.table_info().table_id();
-        self.truncate_table_procedure(&table_name, table_id, time_ranges, query_context)
+        let response = self
+            .truncate_table_procedure(
+                &table_name,
+                table_id,
+                time_ranges,
+                ddl_options,
+                query_context.clone(),
+            )
             .await?;
+
+        if !ddl_options.wait {
+            let procedure_id = String::from_utf8_lossy(&response.key).into_owned();
+            let output = build_procedure_id_output(&procedure_id)?;
+            query_context.set_last_procedure_id(procedure_id);
+            return Ok(output);
+        }
 
         Ok(Output::new_with_affected_rows(0))
     }
@@ -2022,7 +2085,10 @@ impl StatementExecutor {
             .context(error::ExecuteDdlSnafu)?;
 
         if !ddl_options.wait {
-            return build_procedure_id_output(response.key);
+            let procedure_id = String::from_utf8_lossy(&response.key).into_owned();
+            let output = build_procedure_id_output(&procedure_id)?;
+            query_context.set_last_procedure_id(procedure_id);
+            return Ok(output);
         }
 
         // Only invalidate cache if wait is true.
@@ -2112,8 +2178,20 @@ impl StatementExecutor {
 
             (req, invalidate_keys)
         } else {
-            // This is logical table. Annotation alters only rewrite its own
-            // metadata; `AlterLogicalTablesProcedure` only handles column adds.
+            // This is logical table. Retention lives on the physical table;
+            // reject it here with an error that says so, instead of the
+            // procedure's generic "only add columns" error.
+            if let Some(Kind::SetTableOptions(options)) = &expr.kind {
+                ensure!(
+                    !options
+                        .table_options
+                        .iter()
+                        .any(|option| option.key == TTL_KEY && is_retention_ttl(&option.value)),
+                    RetentionTtlOnLogicalTableSnafu
+                );
+            }
+            // Annotation alters only rewrite the logical table's own metadata;
+            // `AlterLogicalTablesProcedure` only handles column adds.
             let annotation_alter = match expr.kind.as_ref() {
                 Some(kind) => common_grpc_expr::annotation_alter_family(kind)
                     .context(AlterExprToRequestSnafu)?
@@ -2282,17 +2360,54 @@ impl StatementExecutor {
 
     async fn alter_logical_tables_procedure(
         &self,
-        tables_data: Vec<AlterTableExpr>,
+        physical_table_id: TableId,
+        tables_data: Vec<(TableId, AlterTableExpr)>,
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<SubmitDdlTaskResponse> {
-        let executor_context = to_executor_context(query_context, trigger_reason);
-        let request = SubmitDdlTaskRequest::new(DdlTask::new_alter_logical_tables(tables_data));
+        let mut invalidate_keys = vec![CacheIdent::TableId(physical_table_id)];
+        if let Some(physical) = self
+            .table_metadata_manager
+            .table_info_manager()
+            .get(physical_table_id)
+            .await
+            .context(TableMetadataManagerSnafu)?
+        {
+            invalidate_keys.push(CacheIdent::TableName(physical.table_name()));
+        }
+        for (id, expr) in &tables_data {
+            invalidate_keys.push(CacheIdent::TableId(*id));
+            invalidate_keys.push(CacheIdent::TableName(TableName::new(
+                &expr.catalog_name,
+                &expr.schema_name,
+                &expr.table_name,
+            )));
+        }
+        let mut executor_context = to_executor_context(query_context, trigger_reason);
+        let (table_ids, exprs): (Vec<_>, Vec<_>) = tables_data.into_iter().unzip();
+        if let Some(context) = &mut executor_context.query_context {
+            context.extensions.insert(
+                ALTER_LOGICAL_TABLE_IDS_EXTENSION_KEY.to_string(),
+                table_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        let request = SubmitDdlTaskRequest::new(DdlTask::new_alter_logical_tables(exprs));
 
-        self.procedure_executor
+        let response = self
+            .procedure_executor
             .submit_ddl_task(executor_context, request)
             .await
-            .context(error::ExecuteDdlSnafu)
+            .context(error::ExecuteDdlSnafu)?;
+        // Metasrv notifications are asynchronous; callers need the updated local schema now.
+        self.cache_invalidator
+            .invalidate(&Context::default(), &invalidate_keys)
+            .await
+            .context(error::InvalidateTableCacheSnafu)?;
+        Ok(response)
     }
 
     async fn drop_table_procedure(
@@ -2353,16 +2468,19 @@ impl StatementExecutor {
         table_name: &TableName,
         table_id: TableId,
         time_ranges: Vec<(Timestamp, Timestamp)>,
+        ddl_options: DdlSubmitOptions,
         query_context: QueryContextRef,
     ) -> Result<SubmitDdlTaskResponse> {
         let executor_context = to_executor_context(query_context, TriggerReason::Manual);
-        let request = SubmitDdlTaskRequest::new(DdlTask::new_truncate_table(
+        let mut request = SubmitDdlTaskRequest::new(DdlTask::new_truncate_table(
             table_name.catalog_name.clone(),
             table_name.schema_name.clone(),
             table_name.table_name.clone(),
             table_id,
             time_ranges,
         ));
+        request.wait = ddl_options.wait;
+        request.timeout = ddl_options.timeout;
 
         self.procedure_executor
             .submit_ddl_task(executor_context, request)
@@ -2580,9 +2698,15 @@ pub fn verify_alter(
         .build()
         .context(error::BuildTableMetaSnafu { table_name })?;
 
-    validate_json2_columns_append_mode(&new_meta.schema, &new_meta.options)?;
+    validate_json2_primary_keys(&new_meta.schema, &new_meta.primary_key_indices)?;
 
     Ok(true)
+}
+
+/// Returns whether `ttl` is a retention period, i.e. a valid TTL other than
+/// `instant`. Invalid values return false so they fail normal option validation.
+pub(crate) fn is_retention_ttl(ttl: &str) -> bool {
+    TimeToLive::from_humantime_or_str(ttl).is_ok_and(|ttl| !ttl.is_instant())
 }
 
 pub fn create_table_info(
@@ -2630,7 +2754,7 @@ pub fn create_table_info(
     let mut table_options = TableOptions::try_from_iter(&create_table.table_options)
         .context(UnrecognizedTableOptionSnafu)?;
 
-    validate_json2_columns_append_mode(&schema, &table_options)?;
+    validate_json2_primary_keys(&schema, &primary_key_indices)?;
 
     validate_and_normalize_annotations(&mut table_options, &schema, &partition_key_indices)?;
 
@@ -2669,26 +2793,16 @@ pub fn create_table_info(
     Ok(table_info)
 }
 
-fn validate_json2_columns_append_mode(schema: &Schema, table_options: &TableOptions) -> Result<()> {
-    let append_mode = table_options
-        .extra_options
-        .get(APPEND_MODE_KEY)
-        .is_some_and(|value| value == "true");
-
-    for column in schema.column_schemas() {
-        if column.data_type.is_json2() {
-            ensure!(
-                append_mode,
-                InvalidSqlSnafu {
-                    err_msg: format!(
-                        "JSON2 column `{}` requires {}='true'",
-                        column.name, APPEND_MODE_KEY
-                    ),
-                }
-            );
-        }
+fn validate_json2_primary_keys(schema: &Schema, primary_key_indices: &[usize]) -> Result<()> {
+    for &index in primary_key_indices {
+        let column = &schema.column_schemas()[index];
+        ensure!(
+            !column.data_type.is_json2(),
+            InvalidSqlSnafu {
+                err_msg: format!("JSON2 column `{}` cannot be a primary key", column.name),
+            }
+        );
     }
-
     Ok(())
 }
 
@@ -2871,6 +2985,15 @@ fn ensure_partition_operand_columns_in_target(
             ensure_partition_operand_columns_in_target(&expr.lhs, target_partition_columns)?;
             ensure_partition_operand_columns_in_target(&expr.rhs, target_partition_columns)?;
         }
+        Operand::IcebergHash(hash) => ensure!(
+            target_partition_columns.contains(&hash.column().to_string()),
+            InvalidPartitionRuleSnafu {
+                reason: format!(
+                    "partition expression references column '{}' that is not in target partition columns",
+                    hash.column()
+                )
+            }
+        ),
         Operand::Value(_) => {}
     }
 
@@ -2922,6 +3045,22 @@ fn convert_one_expr(
             let value = convert_value(&v.value, data_type, timezone, Some(*unary_op))?;
             (Operand::Value(value), op, Operand::Column(column_name))
         }
+        // func, val
+        (Expr::Function(function), literal)
+            if !matches!(op, RestrictedOp::And | RestrictedOp::Or) =>
+        {
+            let hash = convert_iceberg_hash(function, column_name_and_type)?;
+            let value = convert_literal(literal, IcebergHash::output_type(), timezone)?;
+            (Operand::IcebergHash(hash), op, Operand::Value(value))
+        }
+        // val, func
+        (literal, Expr::Function(function))
+            if !matches!(op, RestrictedOp::And | RestrictedOp::Or) =>
+        {
+            let hash = convert_iceberg_hash(function, column_name_and_type)?;
+            let value = convert_literal(literal, IcebergHash::output_type(), timezone)?;
+            (Operand::Value(value), op, Operand::IcebergHash(hash))
+        }
         (Expr::BinaryOp { .. }, Expr::BinaryOp { .. }) => {
             // sub-expr must against another sub-expr
             let lhs = convert_one_expr(left, column_name_and_type, timezone)?;
@@ -2937,6 +3076,70 @@ fn convert_one_expr(
     };
 
     Ok(PartitionExpr::new(lhs, op, rhs))
+}
+
+/// Converts an `iceberg_hash` call, which takes exactly one partition column.
+fn convert_iceberg_hash(
+    function: &Function,
+    column_name_and_type: &HashMap<&String, ConcreteDataType>,
+) -> Result<IcebergHash> {
+    let invalid = || {
+        InvalidPartitionRuleSnafu {
+            reason: format!("unsupported partition function call {function}"),
+        }
+        .build()
+    };
+    let FunctionArguments::List(args) = &function.args else {
+        return Err(invalid());
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident)))] =
+        args.args.as_slice()
+    else {
+        return Err(invalid());
+    };
+    if function.filter.is_some()
+        || function.over.is_some()
+        || function.null_treatment.is_some()
+        || !function.within_group.is_empty()
+        || !matches!(function.parameters, FunctionArguments::None)
+        || args.duplicate_treatment.is_some()
+        || !args.clauses.is_empty()
+    {
+        return Err(invalid());
+    }
+    ensure!(
+        function
+            .name
+            .to_string()
+            .eq_ignore_ascii_case(IcebergHash::NAME),
+        InvalidPartitionRuleSnafu {
+            reason: format!("unsupported partition function {}", function.name),
+        }
+    );
+    let (column_name, data_type) = convert_identifier(ident, column_name_and_type)?;
+    ensure!(
+        IcebergHash::accepts(&data_type),
+        InvalidPartitionRuleSnafu {
+            reason: format!(
+                "partition function {} does not support column type {data_type}",
+                IcebergHash::NAME
+            ),
+        }
+    );
+    Ok(IcebergHash::new(column_name))
+}
+
+fn convert_literal(expr: &Expr, data_type: ConcreteDataType, timezone: &Timezone) -> Result<Value> {
+    match expr {
+        Expr::Value(value) => convert_value(&value.value, data_type, timezone, None),
+        Expr::UnaryOp { op, expr } if let Expr::Value(value) = &**expr => {
+            convert_value(&value.value, data_type, timezone, Some(*op))
+        }
+        _ => InvalidPartitionRuleSnafu {
+            reason: format!("expect a literal in partition expr, got {expr}"),
+        }
+        .fail(),
+    }
 }
 
 fn convert_identifier(
@@ -3021,7 +3224,6 @@ mod test {
 
     #[cfg(feature = "enterprise")]
     use api::v1::meta::{ProcedureDetailResponse, ReconcileRequest, ReconcileResponse};
-    use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField};
     #[cfg(feature = "enterprise")]
     use common_meta::cache_invalidator::{CacheInvalidator, CacheInvalidatorRef};
     #[cfg(feature = "enterprise")]
@@ -3044,9 +3246,6 @@ mod test {
     use common_meta::rpc::procedure::{
         MigrateRegionRequest, MigrateRegionResponse, ProcedureStateResponse,
     };
-    use datafusion::functions_aggregate::expr_fn::count;
-    use datafusion::logical_expr::builder::LogicalTableSource;
-    use datafusion::logical_expr::{LogicalPlanBuilder, col};
     use session::context::QueryContext;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
@@ -3272,6 +3471,10 @@ mod test {
 
     #[test]
     fn test_parse_ddl_options() {
+        let defaults = parse_ddl_options(&OptionMap::default()).unwrap();
+        assert!(defaults.wait);
+        assert_eq!(defaults.timeout, SubmitDdlTaskRequest::default_timeout());
+
         let options = OptionMap::from([
             ("timeout".to_string(), "5m".to_string()),
             ("wait".to_string(), "false".to_string()),
@@ -3279,6 +3482,23 @@ mod test {
         let ddl_options = parse_ddl_options(&options).unwrap();
         assert!(!ddl_options.wait);
         assert_eq!(Duration::from_secs(300), ddl_options.timeout);
+
+        let options = OptionMap::from([("timeout".to_string(), "1500ms".to_string())]);
+        assert_eq!(
+            parse_ddl_options(&options).unwrap().timeout,
+            Duration::from_millis(1500)
+        );
+        for (key, value) in [
+            ("wait", "yes"),
+            ("timeout", "not-a-duration"),
+            ("timeout", "-1s"),
+        ] {
+            let options = OptionMap::from([(key.to_string(), value.to_string())]);
+            assert!(matches!(
+                parse_ddl_options(&options),
+                Err(error::Error::InvalidSql { .. })
+            ));
+        }
     }
 
     #[test]
@@ -3360,6 +3580,38 @@ mod test {
                     "false".to_string(),
                 )
             ])
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_validate_and_normalize_flow_options_accepts_max_memory() {
+        // Spelled out: the operator layer only has to let the key through.
+        let options = HashMap::from([("max_memory".to_string(), "512MB".to_string())]);
+
+        // The size string is passed through unchanged; meta validates it.
+        assert_eq!(
+            validate_and_normalize_flow_options(options.clone(), None).unwrap(),
+            options
+        );
+    }
+
+    /// `max_memory` is an enterprise flow option: a default build rejects it as
+    /// unknown, and the error must not list it among the supported options.
+    #[cfg(not(feature = "enterprise"))]
+    #[test]
+    fn test_validate_and_normalize_flow_options_rejects_max_memory() {
+        let err = validate_and_normalize_flow_options(
+            // Spelled out on purpose: the default build does not expose the key.
+            HashMap::from([("max_memory".to_string(), "512MB".to_string())]),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            "Invalid SQL, error: unknown flow option 'max_memory', supported options: \
+             defer_on_missing_source, experimental_enable_incremental_read",
+            err.to_string()
         );
     }
 
@@ -3445,77 +3697,6 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             validate_and_normalize_flow_options(expr.flow_options, None).unwrap(),
             HashMap::from([("access_key_id".to_string(), "['true']".to_string())])
         );
-    }
-
-    fn stateless_test_scan(name: &str) -> LogicalPlan {
-        let schema = arrow::datatypes::Schema::new(vec![ArrowField::new(
-            "value",
-            ArrowDataType::Int32,
-            true,
-        )]);
-        LogicalPlanBuilder::scan(
-            name,
-            Arc::new(LogicalTableSource::new(Arc::new(schema))),
-            None,
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-    }
-
-    #[test]
-    fn test_is_stateless_flow_plan_accepts_scan_projection_and_filter() {
-        let scan = stateless_test_scan("source");
-        assert!(is_stateless_flow_plan(&scan));
-
-        let projection = LogicalPlanBuilder::from(scan.clone())
-            .project(vec![col("value")])
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(is_stateless_flow_plan(&projection));
-
-        let filter = LogicalPlanBuilder::from(projection)
-            .filter(col("value").gt(datafusion_expr::lit(0)))
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(is_stateless_flow_plan(&filter));
-    }
-
-    #[test]
-    fn test_is_stateless_flow_plan_rejects_aggregate_and_multiple_scans() {
-        let scan = stateless_test_scan("source");
-        let aggregate = LogicalPlanBuilder::from(scan.clone())
-            .aggregate(
-                Vec::<datafusion_expr::Expr>::new(),
-                vec![count(col("value"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(!is_stateless_flow_plan(&aggregate));
-
-        let distinct = LogicalPlanBuilder::from(scan.clone())
-            .distinct()
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(is_stateless_flow_plan(&distinct));
-
-        let distinct_on_aggregate = LogicalPlanBuilder::from(aggregate)
-            .distinct()
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(!is_stateless_flow_plan(&distinct_on_aggregate));
-
-        let multiple_scans = LogicalPlanBuilder::from(stateless_test_scan("left"))
-            .cross_join(stateless_test_scan("right"))
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(!is_stateless_flow_plan(&multiple_scans));
     }
 
     // --- Schedule option tests ---
@@ -3614,9 +3795,8 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
 
     #[test]
     fn test_determine_flow_type_for_source_state_missing_sources_require_opt_in() {
-        let err =
-            determine_flow_type_for_source_state("my_flow", &HashMap::new(), true, false, false)
-                .unwrap_err();
+        let err = determine_flow_type_for_source_state("my_flow", &HashMap::new(), true, false)
+            .unwrap_err();
 
         assert!(err.to_string().contains(
             "missing source tables for flow 'my_flow'; use WITH (defer_on_missing_source = true) to create a pending flow"
@@ -3629,39 +3809,32 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             HashMap::from([(DEFER_ON_MISSING_SOURCE_KEY.to_string(), "true".to_string())]);
 
         assert_eq!(
-            determine_flow_type_for_source_state("my_flow", &flow_options, true, true, false)
-                .unwrap(),
+            determine_flow_type_for_source_state("my_flow", &flow_options, true, false).unwrap(),
             Some(FlowType::Batching)
         );
-        let err = determine_flow_type_for_source_state("my_flow", &flow_options, true, true, true)
-            .unwrap_err();
-        assert!(err.to_string().contains(
-            "flow 'my_flow' with EVAL INTERVAL requires the batching scheduler, but source tables with ttl=instant are not supported under batching mode"
-        ));
+        // An instant-TTL source is rejected even when another source is missing.
+        let err =
+            determine_flow_type_for_source_state("my_flow", &flow_options, true, true).unwrap_err();
+        assert!(err.to_string().contains(INSTANT_TTL_FLOW_QUERY_ERROR));
     }
 
     #[test]
     fn test_determine_flow_type_for_source_state_existing_sources_require_plan() {
         assert_eq!(
-            determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, true, false)
-                .unwrap(),
+            determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, false).unwrap(),
             None
         );
     }
 
     #[test]
-    fn test_determine_flow_type_for_source_state_instant_ttl_with_eval_interval_is_rejected() {
-        // A flow with `EVAL INTERVAL` is forced onto the batching scheduler,
-        // which cannot read instant-TTL source tables: reject instead of
-        // silently falling back to streaming (where the schedule/offset would
-        // be ignored).
-        let err =
-            determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, true, true)
-                .unwrap_err();
+    fn test_determine_flow_type_for_source_state_instant_ttl_is_rejected() {
+        // The batching scheduler is the only execution profile left and it
+        // cannot read instant-TTL source tables, so reject them for every flow
+        // instead of silently degrading.
+        let err = determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, true)
+            .unwrap_err();
         assert!(
-            err.to_string().contains(
-                "flow 'my_flow' with EVAL INTERVAL requires the batching scheduler, but source tables with ttl=instant are not supported under batching mode"
-            ),
+            err.to_string().contains(INSTANT_TTL_FLOW_QUERY_ERROR),
             "unexpected error: {err}"
         );
     }
@@ -3677,6 +3850,66 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert!(!NAME_PATTERN_REG.is_match("#test"));
         assert!(!NAME_PATTERN_REG.is_match("@"));
         assert!(!NAME_PATTERN_REG.is_match("#"));
+    }
+
+    #[test]
+    fn test_convert_iceberg_hash() {
+        let names = ["host", "count", "device", "measure", "host-name"].map(String::from);
+        let column_name_and_type = HashMap::from([
+            (&names[0], ConcreteDataType::string_datatype()),
+            (&names[1], ConcreteDataType::int16_datatype()),
+            (&names[2], ConcreteDataType::uint64_datatype()),
+            (&names[3], ConcreteDataType::float64_datatype()),
+            (&names[4], ConcreteDataType::string_datatype()),
+        ]);
+        let timezone = Timezone::from_tz_string("UTC").unwrap();
+        let dialect = GreptimeDbDialect {};
+        let parse = |sql: &str| {
+            Parser::new(&dialect)
+                .try_with_sql(sql)
+                .unwrap()
+                .parse_expr()
+                .unwrap()
+        };
+
+        for sql in [
+            "iceberg_hash(host) < 0",
+            "ICEBERG_HASH(device) >= -1073741824",
+            "0 > iceberg_hash(count)",
+            "iceberg_hash(host) < 100 AND host < 'm'",
+            r#"iceberg_hash("host-name") < 0 AND "host-name" < 'm'"#,
+        ] {
+            let expr = convert_one_expr(&parse(sql), &column_name_and_type, &timezone).unwrap();
+            // SHOW CREATE TABLE prints the rule back as SQL, quoting identifiers.
+            let mut partitions = Partitions {
+                column_list: vec![],
+                exprs: vec![expr.to_parser_expr()],
+            };
+            partitions.set_quote('"');
+            let restored = parse(&partitions.exprs[0].to_string());
+            assert_eq!(
+                convert_one_expr(&restored, &column_name_and_type, &timezone).unwrap(),
+                expr,
+                "{sql}"
+            );
+        }
+
+        for sql in [
+            "iceberg_hash(measure) < 0",
+            "iceberg_hash(host, count) < 0",
+            "iceberg_hash('a') < 0",
+            "iceberg_hash(missing) < 0",
+            "iceberg_hash(DISTINCT host) < 0",
+            "md5(host) < 0",
+            "iceberg_hash(host) < host",
+            "iceberg_hash(host) < 'abc'",
+            "iceberg_hash(host) < 2147483648",
+        ] {
+            assert!(
+                convert_one_expr(&parse(sql), &column_name_and_type, &timezone).is_err(),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -3749,25 +3982,28 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             (&area, ConcreteDataType::string_datatype()),
         ]);
         let dialect = GreptimeDbDialect {};
-        let mut parser = Parser::new(&dialect)
-            .try_with_sql("device_id >= 100")
-            .unwrap();
-        let remaining_old_expr = convert_one_expr(
-            &parser.parse_expr().unwrap(),
-            &column_name_and_type,
-            &timezone,
-        )
-        .unwrap();
         let target_partition_columns = HashSet::from([&area]);
+        for sql in ["device_id >= 100", "iceberg_hash(device_id) >= 0"] {
+            let mut parser = Parser::new(&dialect).try_with_sql(sql).unwrap();
+            let remaining_old_expr = convert_one_expr(
+                &parser.parse_expr().unwrap(),
+                &column_name_and_type,
+                &timezone,
+            )
+            .unwrap();
 
-        let err = ensure_partition_expr_columns_in_target(
-            &[remaining_old_expr],
-            &target_partition_columns,
-        )
-        .unwrap_err();
+            let err = ensure_partition_expr_columns_in_target(
+                &[remaining_old_expr],
+                &target_partition_columns,
+            )
+            .unwrap_err();
 
-        assert!(err.to_string().contains("device_id"));
-        assert!(err.to_string().contains("target partition columns"));
+            assert!(err.to_string().contains("device_id"), "{sql}");
+            assert!(
+                err.to_string().contains("target partition columns"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -3851,6 +4087,37 @@ WITH ('repartition.column.hint' = ' host ')",
         );
     }
 
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_create_table_info_rejects_sketch_window_on_logical_table() {
+        let key = table::requests::SketchWindow::KEY;
+        let mut expr = create_expr_from_sql(
+            "CREATE TABLE metrics (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric",
+        );
+        expr.table_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        create_table_info(&expr, vec![]).unwrap();
+
+        expr.table_options.insert(key.into(), "10m".into());
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::UnrecognizedTableOption {
+                source: table::error::Error::PhysicalTableOption { key: rejected, .. },
+                ..
+            } if rejected == key
+        ));
+
+        expr.table_options.remove(LOGICAL_TABLE_METADATA_KEY);
+        expr.table_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options.get(key).map(String::as_str),
+            Some("10m")
+        );
+    }
+
     #[test]
     fn test_create_table_info_rejects_non_timestamp_time_index() {
         let expr = CreateTableExpr {
@@ -3922,26 +4189,36 @@ WITH ('repartition.column.hint' = ' host ')",
     }
 
     #[test]
-    fn test_json2_requires_append_mode() {
-        let cases = [
-            "CREATE TABLE monitor (payload JSON2, ts TIMESTAMP TIME INDEX);",
-            "CREATE TABLE monitor (payload JSON2, ts TIMESTAMP TIME INDEX) WITH (append_mode='false');",
-        ];
-
-        for sql in cases {
-            let expr = create_expr_from_sql(sql);
-            let err = create_table_info(&expr, vec![]).unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("JSON2 column `payload` requires append_mode='true'"),
-                "{err}"
-            );
+    fn test_json2_supports_non_append_mode() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        for options in [
+            "",
+            "WITH (append_mode='false')",
+            "WITH (append_mode='true')",
+            "WITH (merge_mode='last_non_null')",
+        ] {
+            let expr = create_expr_from_sql(&format!(
+                "CREATE TABLE monitor (payload JSON2, ts TIMESTAMP TIME INDEX) {options};"
+            ));
+            create_table_info(&expr, vec![])?;
         }
+        Ok(())
+    }
 
+    #[test]
+    fn test_json2_cannot_be_primary_key() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let expr = create_expr_from_sql(
-            "CREATE TABLE monitor (payload JSON2, ts TIMESTAMP TIME INDEX) WITH (append_mode='true');",
+            "CREATE TABLE monitor (payload JSON2, ts TIMESTAMP TIME INDEX, PRIMARY KEY(payload));",
         );
-        create_table_info(&expr, vec![]).unwrap();
+        let err = create_table_info(&expr, vec![])
+            .err()
+            .ok_or("expected JSON2 primary key rejection")?;
+        assert!(
+            err.to_string()
+                .contains("JSON2 column `payload` cannot be a primary key"),
+            "{err}"
+        );
+        Ok(())
     }
 
     #[test]

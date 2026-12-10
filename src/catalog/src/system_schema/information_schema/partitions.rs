@@ -32,7 +32,7 @@ use datatypes::vectors::{
     Int64Vector, Int64VectorBuilder, MutableVector, StringVector, StringVectorBuilder,
     TimestampSecondVector, TimestampSecondVectorBuilder, UInt64VectorBuilder,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use partition::manager::PartitionInfo;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
@@ -44,7 +44,10 @@ use crate::error::{
     Result, UpgradeWeakCatalogManagerRefSnafu,
 };
 use crate::kvbackend::KvBackendCatalogManager;
-use crate::system_schema::information_schema::{InformationTable, PARTITIONS, Predicates};
+use crate::system_schema::SystemTable;
+use crate::system_schema::information_schema::{
+    InformationSchemaTableScope, InformationTable, PARTITIONS, Predicates,
+};
 
 const TABLE_CATALOG: &str = "table_catalog";
 const TABLE_SCHEMA: &str = "table_schema";
@@ -167,6 +170,12 @@ impl InformationSchemaPartitions {
 }
 
 impl InformationTable for InformationSchemaPartitions {
+    fn scope(&self) -> InformationSchemaTableScope {
+        InformationSchemaTableScope::Catalog
+    }
+}
+
+impl SystemTable for InformationSchemaPartitions {
     fn table_id(&self) -> TableId {
         INFORMATION_SCHEMA_PARTITIONS_TABLE_ID
     }
@@ -246,33 +255,72 @@ impl InformationSchemaPartitionsBuilder {
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
 
-        let partition_manager = catalog_manager
+        let catalog_manager = catalog_manager
             .as_any()
             .downcast_ref::<KvBackendCatalogManager>()
-            .map(|catalog_manager| catalog_manager.partition_manager())
             .context(PartitionManagerNotFoundSnafu)?;
+        let partition_manager = catalog_manager.partition_manager();
 
         let predicates = Predicates::from_scan_request(&request);
 
+        // Fast path: when the predicates pin both the schema and the table name
+        // with equality, resolve the table directly instead of enumerating all
+        // tables in all schemas and fetching partition metadata for each of them.
+        if let (Some(schema_name), Some(table_name)) = (
+            predicates
+                .find_eq_value(TABLE_SCHEMA)
+                .and_then(Value::as_string),
+            predicates
+                .find_eq_value(TABLE_NAME)
+                .and_then(Value::as_string),
+        ) {
+            if let Some(table) = catalog_manager
+                .table(&catalog_name, &schema_name, &table_name, None)
+                .await?
+            {
+                let table_info = table.table_info();
+
+                // The enumeration path below skips temporary tables, keep the
+                // behavior identical.
+                if table_info.table_type != TableType::Temporary {
+                    let mut table_partitions = partition_manager
+                        .batch_find_table_partitions(&[table_info.table_id()])
+                        .await
+                        .context(FindPartitionsSnafu)?;
+
+                    let partitions = table_partitions
+                        .remove(&table_info.table_id())
+                        .unwrap_or_default();
+
+                    self.add_partitions(
+                        &predicates,
+                        &table_info,
+                        &catalog_name,
+                        &schema_name,
+                        &table_info.name,
+                        &partitions,
+                    );
+                }
+            }
+
+            // The pinned table fully determines the result: the table above was
+            // found (or not) unambiguously, so no other table can contribute rows.
+            return self.finish();
+        }
+
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
-            let table_info_stream = catalog_manager
-                .tables(&catalog_name, &schema_name, None)
-                .try_filter_map(|t| async move {
-                    let table_info = t.table_info();
-                    if table_info.table_type == TableType::Temporary {
-                        Ok(None)
-                    } else {
-                        Ok(Some(table_info))
-                    }
-                });
-
-            const BATCH_SIZE: usize = 128;
-
-            // Split table infos into chunks
-            let mut table_info_chunks = pin!(table_info_stream.ready_chunks(BATCH_SIZE));
-
-            while let Some(table_infos) = table_info_chunks.next().await {
-                let table_infos = table_infos.into_iter().collect::<Result<Vec<_>>>()?;
+            // A prefetched table batch can own a physical route needed to resolve the
+            // current batch. Finish its partition lookups before polling the next batch.
+            let batches = catalog_manager.sequential_table_batches(&catalog_name, &schema_name);
+            let mut batches = pin!(batches);
+            while let Some(tables) = batches.try_next().await? {
+                let table_infos: Vec<_> = tables
+                    .map(|table| table.table_info())
+                    .filter(|info| info.table_type != TableType::Temporary)
+                    .collect();
+                if table_infos.is_empty() {
+                    continue;
+                }
                 let table_ids: Vec<TableId> =
                     table_infos.iter().map(|info| info.ident.table_id).collect();
 
@@ -349,7 +397,10 @@ impl InformationSchemaPartitionsBuilder {
             self.partition_expressions
                 .push(partition_expr_str.as_deref());
             // PARTITION_DESCRIPTION: partition boundary expression (different for each partition)
-            let description = partition.partition_expr.as_ref().map(|e| e.to_string());
+            let description = partition
+                .partition_expr
+                .as_ref()
+                .map(|e| e.as_ref().to_string());
             self.partition_descriptions.push(description.as_deref());
             self.create_times.push(Some(TimestampSecond::from(
                 table_info.meta.created_on.timestamp(),
@@ -419,5 +470,342 @@ impl DfPartitionStream for InformationSchemaPartitions {
                     .map_err(Into::into)
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::v1::meta::Peer;
+    use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
+    use common_catalog::consts::{DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME};
+    use common_meta::cache::{CacheRegistry, CacheRegistryBuilder, LayeredCacheRegistryBuilder};
+    use common_meta::key::schema_name::SchemaNameKey;
+    use common_meta::key::table_route::TableRouteValue;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::wal_provider::RegionWalOptions;
+    use datafusion::logical_expr::{BinaryExpr, Expr, Operator, col, lit};
+    use futures::TryStreamExt;
+    use store_api::storage::RegionId;
+
+    use super::*;
+    use crate::information_schema::NoopInformationExtension;
+    use crate::kvbackend::KvBackendCatalogManagerBuilder;
+
+    const SCHEMA_1: &str = "partitions_schema_1";
+    const SCHEMA_2: &str = "partitions_schema_2";
+    const PARTITIONED_TABLE: &str = "partitioned_table";
+    const MISSING_TABLE: &str = "missing_table";
+    const TABLE_ID_1: TableId = 1;
+    const TABLE_ID_2: TableId = 2;
+    const REGION_NUMBER_1: u32 = 1;
+    const REGION_NUMBER_2: u32 = 2;
+    const REGION_NUMBER_7: u32 = 7;
+
+    fn kv_catalog_manager(overrides: CacheRegistry) -> Arc<KvBackendCatalogManager> {
+        let backend = Arc::new(MemoryKvBackend::default());
+        let layered_cache_builder =
+            LayeredCacheRegistryBuilder::default().add_cache_registry(overrides);
+        let fundamental_cache_registry = build_fundamental_cache_registry(backend.clone());
+        let layered_cache_registry = Arc::new(
+            with_default_composite_cache_registry(
+                layered_cache_builder.add_cache_registry(fundamental_cache_registry),
+            )
+            .unwrap()
+            .build(),
+        );
+
+        KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            backend,
+            layered_cache_registry,
+        )
+        .build()
+    }
+
+    fn region_route(table_id: TableId, region_number: u32) -> RegionRoute {
+        RegionRoute {
+            region: Region {
+                id: RegionId::new(table_id, region_number),
+                ..Default::default()
+            },
+            leader_peer: Some(Peer {
+                id: 1,
+                addr: "127.0.0.1:3001".to_string(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn table_info(schema: &str, table: &str, table_id: TableId) -> TableInfo {
+        // The catalog defaults to the default catalog name.
+        let mut table_info =
+            common_meta::key::test_utils::new_test_table_info_with_name(table_id, table);
+        table_info.schema_name = schema.to_string();
+        table_info
+    }
+
+    /// Creates a catalog with two partitioned tables named `PARTITIONED_TABLE`
+    /// in two different schemas:
+    ///
+    /// - `SCHEMA_1.PARTITIONED_TABLE` has two regions.
+    /// - `SCHEMA_2.PARTITIONED_TABLE` has one region.
+    async fn setup_catalog() -> Arc<KvBackendCatalogManager> {
+        let manager = kv_catalog_manager(CacheRegistryBuilder::default().build());
+        let metadata = manager.table_metadata_manager_ref().clone();
+
+        for schema in [SCHEMA_1, SCHEMA_2] {
+            metadata
+                .schema_manager()
+                .create(SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema), None, true)
+                .await
+                .unwrap();
+        }
+
+        for (table_id, schema, region_numbers) in [
+            (TABLE_ID_1, SCHEMA_1, vec![REGION_NUMBER_1, REGION_NUMBER_2]),
+            (TABLE_ID_2, SCHEMA_2, vec![REGION_NUMBER_7]),
+        ] {
+            let routes = region_numbers
+                .into_iter()
+                .map(|region_number| region_route(table_id, region_number))
+                .collect();
+            metadata
+                .create_table_metadata(
+                    table_info(schema, PARTITIONED_TABLE, table_id),
+                    TableRouteValue::physical(routes),
+                    RegionWalOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        manager
+    }
+
+    /// Scans `information_schema.partitions` and returns the total row count
+    /// and the pretty printed batches.
+    async fn scan_partitions(
+        manager: &Arc<dyn CatalogManager>,
+        filters: Vec<Expr>,
+    ) -> (usize, String) {
+        let table = manager
+            .table(
+                DEFAULT_CATALOG_NAME,
+                INFORMATION_SCHEMA_NAME,
+                PARTITIONS,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let stream = table
+            .scan_to_stream(ScanRequest {
+                filters,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        let rows = batches.iter().map(|batch| batch.num_rows()).sum();
+        let output = batches
+            .iter()
+            .map(|batch| batch.pretty_print())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (rows, output)
+    }
+
+    fn eq_filter(column: &str, value: &str) -> Expr {
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(col(column)),
+            Operator::Eq,
+            Box::new(lit(value)),
+        ))
+    }
+
+    fn not_eq_filter(column: &str, value: &str) -> Expr {
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(col(column)),
+            Operator::NotEq,
+            Box::new(lit(value)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_full_scan_finishes_route_load_for_next_batch() {
+        use std::time::Duration;
+
+        use common_meta::cache::{TableRoute, TableRouteCache};
+        use common_meta::instruction::CacheIdent;
+        use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+        use tokio::sync::Notify;
+
+        const LOGICAL: TableId = 10_000;
+        const ORDINARY: TableId = LOGICAL + 1;
+        const PHYSICAL: TableId = LOGICAL + 128;
+
+        // Only the partition lookup reads the ordinary table's route. Hold the physical
+        // read until then, so an enumerator that prefetched it must be polled to finish.
+        let gate = Arc::new(Notify::new());
+        let routes = TableRouteCache::new(
+            "test_routes".into(),
+            moka::future::Cache::new(256),
+            Arc::new(move |&id| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    let value = match id {
+                        LOGICAL => TableRouteValue::logical(PHYSICAL),
+                        ORDINARY => {
+                            gate.notify_one();
+                            TableRouteValue::physical(vec![])
+                        }
+                        PHYSICAL => {
+                            gate.notified().await;
+                            TableRouteValue::physical(vec![region_route(id, REGION_NUMBER_1)])
+                        }
+                        _ => return Ok(None),
+                    };
+                    Ok(Some(Arc::new(TableRoute::from(value))))
+                })
+            }),
+            CacheIdent::table_id_key,
+        );
+        let manager = kv_catalog_manager(
+            CacheRegistryBuilder::default()
+                .add_cache(Arc::new(routes))
+                .build(),
+        );
+        let metadata = manager.table_metadata_manager_ref();
+        metadata
+            .schema_manager()
+            .create(
+                SchemaNameKey::new(DEFAULT_CATALOG_NAME, SCHEMA_1),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        // Sorted names place the physical table in batch two. Filtering temporary
+        // tables leaves batch one short, even though its catalog read was full.
+        for id in LOGICAL..=PHYSICAL {
+            let mut info = table_info(SCHEMA_1, &format!("table_{id}"), id);
+            if matches!(id, LOGICAL | PHYSICAL) {
+                info.meta.engine = METRIC_ENGINE_NAME.into();
+            } else if id != ORDINARY {
+                info.table_type = TableType::Temporary;
+            }
+            let route = if id == LOGICAL {
+                TableRouteValue::logical(PHYSICAL)
+            } else {
+                TableRouteValue::physical(vec![])
+            };
+            metadata
+                .create_table_metadata(info, route, Default::default())
+                .await
+                .unwrap();
+        }
+
+        let catalog: Arc<dyn CatalogManager> = manager;
+        let (rows, output) =
+            tokio::time::timeout(Duration::from_secs(5), scan_partitions(&catalog, vec![]))
+                .await
+                .expect(
+                    "partition scan must finish while reading a logical table's physical route",
+                );
+        assert_eq!(rows, 2, "{output}");
+        for id in [LOGICAL, PHYSICAL] {
+            assert!(output.contains(&format!("table_{id}")), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_pinned_table_skips_catalog_enumeration() {
+        let manager: Arc<dyn CatalogManager> = setup_catalog().await;
+
+        // No predicates: every partitioned table is listed.
+        let (rows, output) = scan_partitions(&manager, vec![]).await;
+        assert_eq!(3, rows, "{output}");
+
+        // Pins both the schema and the table name, so the scan resolves the
+        // table directly instead of enumerating all catalog entries.
+        let (rows, output) = scan_partitions(
+            &manager,
+            vec![
+                eq_filter(TABLE_SCHEMA, SCHEMA_1),
+                eq_filter(TABLE_NAME, PARTITIONED_TABLE),
+            ],
+        )
+        .await;
+        assert_eq!(2, rows, "{output}");
+        assert!(output.contains(SCHEMA_1), "{output}");
+        assert!(!output.contains(SCHEMA_2), "{output}");
+        assert!(
+            output.contains(
+                &RegionId::new(TABLE_ID_1, REGION_NUMBER_1)
+                    .as_u64()
+                    .to_string()
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                &RegionId::new(TABLE_ID_1, REGION_NUMBER_2)
+                    .as_u64()
+                    .to_string()
+            ),
+            "{output}"
+        );
+
+        // The fallback enumeration path must return the identical result. The
+        // inequality on `table_name` doesn't pin a single name, so no direct
+        // lookup happens here.
+        let (fallback_rows, fallback_output) = scan_partitions(
+            &manager,
+            vec![
+                eq_filter(TABLE_SCHEMA, SCHEMA_1),
+                not_eq_filter(TABLE_NAME, MISSING_TABLE),
+            ],
+        )
+        .await;
+        assert_eq!(rows, fallback_rows, "{fallback_output}");
+        assert_eq!(output, fallback_output);
+
+        // Only the table name is pinned: the schema can't be resolved and both
+        // tables of that name are kept.
+        let (rows, output) =
+            scan_partitions(&manager, vec![eq_filter(TABLE_NAME, PARTITIONED_TABLE)]).await;
+        assert_eq!(3, rows, "{output}");
+        assert!(output.contains(SCHEMA_1), "{output}");
+        assert!(output.contains(SCHEMA_2), "{output}");
+
+        // An unknown table in a pinned schema yields no rows.
+        let (rows, output) = scan_partitions(
+            &manager,
+            vec![
+                eq_filter(TABLE_SCHEMA, SCHEMA_1),
+                eq_filter(TABLE_NAME, MISSING_TABLE),
+            ],
+        )
+        .await;
+        assert_eq!(0, rows, "{output}");
+    }
+
+    #[tokio::test]
+    async fn test_scan_equality_under_disjunction_falls_back_to_enumeration() {
+        let manager: Arc<dyn CatalogManager> = setup_catalog().await;
+
+        // `table_schema = SCHEMA_1 OR table_name = PARTITIONED_TABLE` matches
+        // the tables in both schemas: equality nested under a disjunction must
+        // not pin a single table.
+        let filter = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(eq_filter(TABLE_SCHEMA, SCHEMA_1)),
+            Operator::Or,
+            Box::new(eq_filter(TABLE_NAME, PARTITIONED_TABLE)),
+        ));
+        let (rows, output) = scan_partitions(&manager, vec![filter]).await;
+        assert_eq!(3, rows, "{output}");
+        assert!(output.contains(SCHEMA_1), "{output}");
+        assert!(output.contains(SCHEMA_2), "{output}");
     }
 }

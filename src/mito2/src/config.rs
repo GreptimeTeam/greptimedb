@@ -32,6 +32,7 @@ use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
+const DEFAULT_SERIES_INDEX_MIN_FILES: usize = 1;
 const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Default maximum number of SST files to scan concurrently.
 pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
@@ -51,11 +52,22 @@ const PAGE_CACHE_SIZE_FACTOR: u64 = 8;
 /// Use `1/INDEX_CREATE_MEM_THRESHOLD_FACTOR` of OS memory size as mem threshold for creating index
 const INDEX_CREATE_MEM_THRESHOLD_FACTOR: u64 = 16;
 
+/// Memory accounted against the shared scan limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMemoryMode {
+    /// Count projected Parquet columns' uncompressed row-group sizes.
+    #[default]
+    Basic,
+    /// Also count cumulative streamed batches.
+    Extended,
+}
+
 /// Fetch option timeout
 pub(crate) const FETCH_OPTION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Configuration for [MitoEngine](crate::engine::MitoEngine).
-/// Before using the config, make sure to call `MitoConfig::validate()` to check if the config is valid.
+/// Before using the config, call [`MitoConfig::sanitize()`] to validate and normalize it.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct MitoConfig {
@@ -89,26 +101,32 @@ pub struct MitoConfig {
     // Background job configs:
     /// Max number of running background index build jobs (default: 1/8 of cpu cores).
     pub max_background_index_builds: usize,
-    /// Under development; do not enable. Whether to enable series indexes (default false).
-    /// Indexes are stored on the local filesystem under `{data_home}/series_index`.
+    /// Build certified series indexes for authoritative Narthex regions.
     pub experimental_enable_series_index: bool,
-    /// Approximate series and range index size limit in open regions (default: 5 GiB).
-    /// Workers share a periodically refreshed estimate and skip maintenance when full.
-    /// In-flight reconciliation can exceed the limit; closed-region files are not counted.
-    pub experimental_series_index_max_size: ReadableSize,
-    /// Whether to build and query range indexes when series indexes are enabled (default false).
-    /// Obsolete range-index metadata and files are still cleaned up when disabled.
-    pub experimental_enable_range_index: bool,
-    /// Interval between series-index maintenance runs (default 5 min). Zero uses the default.
+    /// Fallback interval for series-index maintenance. Zero uses the default of five minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
-    /// Under development; do not enable. Requested minimum bucket width for series indexes.
-    /// It is rounded up to an exact multiple of each region's compaction time window.
+    /// Minimum age of a sample SST before an automatic series-index build considers it.
+    /// Zero disables the age check.
+    #[serde(with = "humantime_serde")]
+    pub experimental_series_index_grace_period: Duration,
+    /// Under development. Native series indexes persist this window width on first build.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_bucket_width: Duration,
+    /// Minimum uncovered live sample SSTs per native series index window.
+    /// Zero uses the default of 1.
+    pub experimental_series_index_min_files: usize,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
     /// Max number of running background compaction jobs (default: 1/4 of cpu cores).
+    ///
+    /// The limit applies to the whole engine, not to each region worker. SST compaction
+    /// and background bulk memtable compaction each have their own budget of this size.
+    /// For SST compaction, the same limit bounds engine-wide admission of local compaction
+    /// units and the merge-output budget of each automatic per-region pick. Outputs sharing
+    /// inputs form one unit. Expired SSTs may add one expiration-only unit outside
+    /// the merge-output budget; it still consumes a slot in the same admission limit.
+    /// Manual compaction keeps using the request's `parallelism`.
     pub max_background_compactions: usize,
     /// Max number of running background purge jobs (default: number of cpu cores).
     pub max_background_purges: usize,
@@ -118,6 +136,10 @@ pub struct MitoConfig {
     pub experimental_compaction_memory_limit: MemoryLimit,
     /// Behavior when compaction cannot acquire memory from the budget.
     pub experimental_compaction_on_exhausted: OnExhaustedPolicy,
+    /// Default per-output parallelism for input decoding and SST column encoding,
+    /// bounded independently per stage. Values below 2 disable both.
+    /// Tables can override it with `compaction.experimental_output_parallelism`.
+    pub experimental_compaction_output_parallelism: usize,
 
     // Flush configs:
     /// Interval to auto flush a region if it has not flushed yet (default 10 min).
@@ -170,18 +192,22 @@ pub struct MitoConfig {
     /// Buffer size for SST writing.
     // TODO(#9240): Support per-object-store write buffer sizes for backend-specific tuning.
     pub sst_write_buffer_size: ReadableSize,
-    /// Maximum number of SST files to scan concurrently (default 384).
+    /// Maximum number of SST files to scan concurrently when memory accounting
+    /// does not cover the scan or the limit is disabled (default 384).
     pub max_concurrent_scan_files: usize,
     /// Whether to allow stale entries read during replay.
     pub allow_stale_entries: bool,
-    /// Memory limit for table scans across all queries.
+    /// Memory limit for table scans across all queries (default: 25% of system memory).
     /// Setting it to 0 or "unlimited" disables the limit.
     /// Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "50%").
     pub scan_memory_limit: MemoryLimit,
-    /// Behavior when scan memory tracking cannot acquire memory from the budget.
-    /// `wait` means `wait(10s)`, not unlimited waiting.
-    /// Defaults to [`OnExhaustedPolicy::Fail`], which intentionally differs from
-    /// [`OnExhaustedPolicy::default()`].
+    /// Scan memory accounting: basic counts projected Parquet row groups;
+    /// extended also counts cumulative streamed batches. Limited reservations round up to KB.
+    /// Internal series merges use the query runtime pool in both modes.
+    pub scan_memory_mode: ScanMemoryMode,
+    /// Scan memory exhaustion always fails immediately (default: `fail`).
+    /// Legacy `wait` and `wait(<duration>)` values are accepted but deprecated:
+    /// sanitization warns and replaces them with [`OnExhaustedPolicy::Fail`].
     pub scan_memory_on_exhausted: OnExhaustedPolicy,
 
     /// Index configs.
@@ -204,8 +230,14 @@ pub struct MitoConfig {
     /// When enabled, forces using BulkMemtable and BulkMemtableBuilder.
     pub default_flat_format: bool,
 
-    /// Whether to enable the experimental two-phase mode for eligible metric series scans.
-    pub experimental_series_scan_v2: bool,
+    /// Answers eligible scalar COUNT queries from SST metadata by default.
+    /// May read Parquet footers to verify row counts. Non-append files also require
+    /// proof of uniqueness and the absence of deletes. The SST metadata cache
+    /// (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
+    /// `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
+    /// Partial counts use captured source containers without a single-instant
+    /// snapshot across partitions. Append-mode scans only use full metadata counts.
+    pub experimental_metadata_aggr: bool,
 
     pub gc: GcConfig,
 }
@@ -222,16 +254,17 @@ impl Default for MitoConfig {
             compress_manifest: false,
             max_background_index_builds: divide_num_cpus(8),
             experimental_enable_series_index: false,
-            experimental_series_index_max_size: ReadableSize::gb(5),
-            experimental_enable_range_index: false,
+            experimental_series_index_min_files: DEFAULT_SERIES_INDEX_MIN_FILES,
             experimental_series_index_maintenance_interval:
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL,
+            experimental_series_index_grace_period: Duration::from_secs(5),
             experimental_series_index_bucket_width: Duration::from_secs(5 * 24 * 60 * 60),
             max_background_flushes: divide_num_cpus(2),
             max_background_compactions: divide_num_cpus(4),
             max_background_purges: get_total_cpu_cores(),
             experimental_compaction_memory_limit: MemoryLimit::Unlimited,
             experimental_compaction_on_exhausted: OnExhaustedPolicy::default(),
+            experimental_compaction_output_parallelism: 1,
             auto_flush_interval: Duration::from_secs(10 * 60),
             global_write_buffer_size: ReadableSize::gb(1),
             global_write_buffer_reject_size: ReadableSize::gb(2),
@@ -253,7 +286,8 @@ impl Default for MitoConfig {
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
             allow_stale_entries: false,
-            scan_memory_limit: MemoryLimit::default(),
+            scan_memory_limit: MemoryLimit::Percentage(25),
+            scan_memory_mode: ScanMemoryMode::Basic,
             scan_memory_on_exhausted: OnExhaustedPolicy::Fail,
             index: IndexConfig::default(),
             inverted_index: InvertedIndexConfig::default(),
@@ -262,8 +296,7 @@ impl Default for MitoConfig {
             min_compaction_interval: Duration::from_secs(0),
             schedule_compaction_after_edit: true,
             default_flat_format: true,
-            // FIXME(#9435): Keep v2 opt-in while long-range scan memory usage is investigated.
-            experimental_series_scan_v2: false,
+            experimental_metadata_aggr: true,
             gc: GcConfig::default(),
         };
 
@@ -281,14 +314,18 @@ impl MitoConfig {
     ///
     /// Returns an error if there is a configuration that unable to sanitize.
     pub fn sanitize(&mut self, data_home: &str) -> Result<()> {
-        if self.experimental_enable_series_index {
-            snafu::ensure!(
-                self.experimental_series_index_max_size.as_bytes() >= 1024,
-                crate::error::InvalidConfigSnafu {
-                    reason: "experimental_series_index_max_size must be at least 1KiB"
-                }
+        if matches!(
+            self.scan_memory_on_exhausted,
+            OnExhaustedPolicy::Wait { .. }
+        ) {
+            warn!(
+                "scan_memory_on_exhausted = {:?} is deprecated and is treated as fail; \
+                 scan memory exhaustion now fails immediately. Set scan_memory_on_exhausted = \"fail\"",
+                self.scan_memory_on_exhausted
             );
+            self.scan_memory_on_exhausted = OnExhaustedPolicy::Fail;
         }
+
         // Use default value if `num_workers` is 0.
         if self.num_workers == 0 {
             self.num_workers = divide_num_cpus(2);
@@ -320,11 +357,15 @@ impl MitoConfig {
             self.max_background_purges = cpu_cores;
         }
 
+        if self.experimental_series_index_min_files == 0 {
+            self.experimental_series_index_min_files = DEFAULT_SERIES_INDEX_MIN_FILES;
+        }
+
         if self
             .experimental_series_index_maintenance_interval
             .is_zero()
         {
-            warn!("Sanitize series-index maintenance interval 0 to 5 minutes");
+            warn!("Sanitize series-index maintenance interval 0 to five minutes");
             self.experimental_series_index_maintenance_interval =
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL;
         }
@@ -420,6 +461,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_scan_memory_policy_upgrade() {
+        for policy in [
+            None,
+            Some("fail"),
+            Some("skip"),
+            Some("wait"),
+            Some("wait(30s)"),
+        ] {
+            let input = policy
+                .map(|policy| format!("scan_memory_on_exhausted = {policy:?}"))
+                .unwrap_or_default();
+            let mut config: MitoConfig = toml::from_str(&input).unwrap();
+            let compaction_policy = config.experimental_compaction_on_exhausted;
+            config.sanitize("/data").unwrap();
+            assert_eq!(OnExhaustedPolicy::Fail, config.scan_memory_on_exhausted);
+            assert_eq!(
+                compaction_policy,
+                config.experimental_compaction_on_exhausted
+            );
+            let serialized = toml::to_string(&config).unwrap();
+            assert!(serialized.contains("scan_memory_on_exhausted = \"fail\""));
+            config.sanitize("/data").unwrap();
+            assert_eq!(serialized, toml::to_string(&config).unwrap());
+        }
+        for policy in ["unknown", "wait(invalid)", "wait()"] {
+            assert!(
+                toml::from_str::<MitoConfig>(&format!("scan_memory_on_exhausted = {policy:?}"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn test_default_auto_flush_interval() {
         assert_eq!(
             Duration::from_secs(10 * 60),
@@ -442,27 +516,24 @@ mod tests {
 
     #[test]
     fn test_series_index_config() {
+        let defaults: MitoConfig = toml::from_str("").unwrap();
+        assert_eq!(1, defaults.experimental_series_index_min_files);
         assert!(!MitoConfig::default().experimental_enable_series_index);
-        assert!(!MitoConfig::default().experimental_enable_range_index);
         assert_eq!(
             MitoConfig::default().experimental_series_index_bucket_width,
             Duration::from_secs(5 * 24 * 60 * 60)
         );
         let mut config: MitoConfig = toml::from_str(
             "experimental_enable_series_index = true
-             experimental_enable_range_index = false
-             experimental_series_index_max_size = '64MiB'
              experimental_series_index_maintenance_interval = '30s'
+             experimental_series_index_grace_period = '0s'
+             experimental_series_index_min_files = 2
              experimental_series_index_bucket_width = '2days'",
         )
         .unwrap();
         config.sanitize("/data").unwrap();
+        assert_eq!(2, config.experimental_series_index_min_files);
         assert!(config.experimental_enable_series_index);
-        assert_eq!(
-            ReadableSize::mb(64),
-            config.experimental_series_index_max_size
-        );
-        assert!(!config.experimental_enable_range_index);
         assert_eq!(
             config.experimental_series_index_maintenance_interval,
             Duration::from_secs(30)
@@ -471,12 +542,15 @@ mod tests {
             config.experimental_series_index_bucket_width,
             Duration::from_secs(2 * 24 * 60 * 60)
         );
+        assert_eq!(
+            Duration::ZERO,
+            config.experimental_series_index_grace_period
+        );
         let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(config, restored);
-        config.experimental_series_index_max_size = ReadableSize(1023);
-        assert!(config.sanitize("/data").is_err());
-        config.experimental_series_index_max_size = ReadableSize(1024);
+        config.experimental_series_index_min_files = 0;
         config.sanitize("/data").unwrap();
+        assert_eq!(1, config.experimental_series_index_min_files);
 
         let mut config: MitoConfig =
             toml::from_str("experimental_series_index_maintenance_interval = '0s'").unwrap();
@@ -485,19 +559,6 @@ mod tests {
             config.experimental_series_index_maintenance_interval,
             MitoConfig::default().experimental_series_index_maintenance_interval
         );
-    }
-
-    #[test]
-    fn test_range_index_config() {
-        let config: MitoConfig = toml::from_str("experimental_enable_series_index = true").unwrap();
-        assert!(!config.experimental_enable_range_index);
-        for enabled in [false, true] {
-            let config: MitoConfig =
-                toml::from_str(&format!("experimental_enable_range_index = {enabled}")).unwrap();
-            assert_eq!(enabled, config.experimental_enable_range_index);
-            let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-            assert_eq!(config, restored);
-        }
     }
 }
 
@@ -794,7 +855,7 @@ impl BloomFilterConfig {
 }
 
 /// Divide cpu num by a non-zero `divisor` and returns at least 1.
-fn divide_num_cpus(divisor: usize) -> usize {
+pub(crate) fn divide_num_cpus(divisor: usize) -> usize {
     debug_assert!(divisor > 0);
     let cores = get_total_cpu_cores();
     debug_assert!(cores > 0);

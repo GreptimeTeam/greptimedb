@@ -15,6 +15,7 @@
 //! Bulk part encoder/decoder.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,13 +45,14 @@ use datatypes::prelude::{MutableVector, Vector};
 use datatypes::value::ValueRef;
 use datatypes::vectors::Helper;
 use mito_codec::key_values::{KeyValue, KeyValues};
+use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_codec_with_fields};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use smallvec::SmallVec;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::mito_engine_options::FloatFieldEncoding;
@@ -64,15 +66,21 @@ use crate::error::{
     NewRecordBatchSnafu, Result,
 };
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
-use crate::memtable::bulk::part_reader::EncodedBulkPartIter;
+use crate::memtable::bulk::part_reader::ParquetBulkPartIter;
 use crate::memtable::time_series::{ValueBuilder, Values};
-use crate::memtable::{BoxedRecordBatchIterator, MemScanMetrics, MemtableStats};
+use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
+use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
+use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
+use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
-    COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, SstInfo, apply_float_field_encoding,
+    COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
+    apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
+    large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
+    skip_statistics, var_len_value_bytes,
 };
 
 const INIT_DICT_VALUE_CAPACITY: usize = 8;
@@ -190,6 +198,7 @@ impl BulkPart {
 
         MemtableStats {
             estimated_bytes: self.estimated_size(),
+            decoded_bytes: None,
             time_range: Some((min_ts, max_ts)),
             num_rows: self.num_rows(),
             num_ranges: 1,
@@ -221,7 +230,7 @@ impl BulkPart {
         let mut columns_to_fill = Vec::new();
         for column_meta in &region_metadata.column_metadatas {
             // Sparse bulk batches already carry tags in the encoded primary key.
-            if region_metadata.primary_key_encoding == PrimaryKeyEncoding::Sparse
+            if batch_columns.contains(PRIMARY_KEY_COLUMN_NAME)
                 && column_meta.semantic_type == SemanticType::Tag
             {
                 continue;
@@ -264,13 +273,14 @@ impl BulkPart {
                     ),
                 })?;
             let arrow_array = default_vector.to_arrow_array();
-            column_meta.column_schema.data_type.as_arrow_type();
-
-            new_fields.push(Arc::new(Field::new(
-                column_meta.column_schema.name.clone(),
-                column_meta.column_schema.data_type.as_arrow_type(),
-                column_meta.column_schema.is_nullable(),
-            )));
+            new_fields.push(Arc::new(
+                Field::new(
+                    column_meta.column_schema.name.clone(),
+                    arrow_array.data_type().clone(),
+                    column_meta.column_schema.is_nullable(),
+                )
+                .with_metadata(column_meta.column_schema.metadata().clone()),
+            ));
             new_columns.push(arrow_array);
         }
 
@@ -356,11 +366,21 @@ impl BulkPart {
     }
 }
 
+/// Number of pushed parts [`UnorderedPart::coalesce_pending`] merges into one.
+///
+/// Every query concatenates all buffered parts across all columns, so its cost grows
+/// with the part count. Small writes to a table with many regions leave each region
+/// with thousands of tiny fragments before `compact_threshold` rows seal them; merging
+/// every this many keeps the count near `compact_threshold / 64 + 64` or below.
+const UNORDERED_COALESCE_PARTS: usize = 64;
+
 /// A collection of small unordered bulk parts.
 /// Used to batch small parts together before merging them into a sorted part.
 pub struct UnorderedPart {
-    /// Small bulk parts that haven't been sorted yet.
+    /// Small bulk parts, each sorted, in no order relative to each other. The first
+    /// `num_coalesced` parts are merges of pushed parts.
     parts: Vec<BulkPart>,
+    num_coalesced: usize,
     /// Total number of rows across all parts.
     total_rows: usize,
     /// Total estimated uncompressed bytes across all parts.
@@ -390,6 +410,7 @@ impl UnorderedPart {
     pub fn new() -> Self {
         Self {
             parts: Vec::new(),
+            num_coalesced: 0,
             total_rows: 0,
             total_bytes: 0,
             min_timestamp: i64::MAX,
@@ -432,8 +453,13 @@ impl UnorderedPart {
     }
 
     /// Returns the total estimated uncompressed bytes across all parts.
-    pub(super) fn estimated_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    /// Returns the sequence interval occupied by pending small writes.
+    pub(crate) fn sequence_bounds(&self) -> Option<(SequenceNumber, SequenceNumber)> {
+        (!self.is_empty()).then_some((self.min_sequence, self.max_sequence))
     }
 
     /// Adds a BulkPart to this unordered collection.
@@ -462,45 +488,48 @@ impl UnorderedPart {
         self.parts.len()
     }
 
+    /// Returns true if enough parts were pushed since the last merge to merge them.
+    pub(crate) fn should_coalesce(&self) -> bool {
+        self.parts.len() - self.num_coalesced >= UNORDERED_COALESCE_PARTS
+    }
+
+    /// Merges the parts pushed since the last merge into one sorted part.
+    ///
+    /// Returns the number of parts replaced and the estimated size of the new part.
+    pub(crate) fn coalesce_pending(
+        &mut self,
+        metadata: &RegionMetadataRef,
+    ) -> Result<(usize, usize)> {
+        debug_assert!(self.should_coalesce());
+        let pending = &self.parts[self.num_coalesced..];
+        let batch = concat_and_sort_parts(pending, metadata)?;
+        let part = BulkPart {
+            batch,
+            max_timestamp: pending.iter().map(|x| x.max_timestamp).max().unwrap(),
+            min_timestamp: pending.iter().map(|x| x.min_timestamp).min().unwrap(),
+            sequence: pending.iter().map(|x| x.sequence).max().unwrap(),
+            min_sequence: pending.iter().map(|x| x.min_sequence).min().unwrap(),
+            timestamp_index: pending[0].timestamp_index,
+            raw_data: None,
+        };
+        let replaced = pending.len();
+        let replaced_bytes = pending.iter().map(|x| x.estimated_size()).sum::<usize>();
+        let size = part.estimated_size();
+
+        self.parts.truncate(self.num_coalesced);
+        self.parts.push(part);
+        self.num_coalesced += 1;
+        self.total_bytes = self.total_bytes.saturating_sub(replaced_bytes) + size;
+        Ok((replaced, size))
+    }
+
     /// Concatenates and sorts all parts into a single RecordBatch.
     /// Returns None if the collection is empty.
     pub fn concat_and_sort(&self, metadata: &RegionMetadataRef) -> Result<Option<RecordBatch>> {
         if self.parts.is_empty() {
             return Ok(None);
         }
-
-        if self.parts.len() == 1 {
-            // If there's only one part, return its batch directly
-            return Ok(Some(self.parts[0].batch.clone()));
-        }
-
-        let schemas = self
-            .parts
-            .iter()
-            .map(|x| (x.batch.schema(), x.num_rows() as u64))
-            .collect::<Vec<_>>();
-        let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
-
-        debug_assert!(self.parts.windows(2).all(|w| rewrite_json2_schema(
-            &w[0].batch.schema(),
-            &plans
-        ) == rewrite_json2_schema(
-            &w[1].batch.schema(),
-            &plans
-        )));
-        let schema = rewrite_json2_schema(&self.parts[0].batch.schema(), &plans);
-
-        let batches = self
-            .parts
-            .iter()
-            .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
-            .collect::<Result<Vec<_>>>()?;
-        let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
-
-        // Sort the concatenated batch
-        let sorted_batch = sort_primary_key_record_batch(&concatenated)?;
-
-        Ok(Some(sorted_batch))
+        concat_and_sort_parts(&self.parts, metadata).map(Some)
     }
 
     /// Converts all parts into a single sorted BulkPart.
@@ -526,6 +555,7 @@ impl UnorderedPart {
     /// Clears all parts from this collection.
     pub fn clear(&mut self) {
         self.parts.clear();
+        self.num_coalesced = 0;
         self.total_rows = 0;
         self.total_bytes = 0;
         self.min_timestamp = i64::MAX;
@@ -533,6 +563,37 @@ impl UnorderedPart {
         self.max_sequence = 0;
         self.min_sequence = SequenceNumber::MAX;
     }
+}
+
+/// Concatenates non-empty sorted `parts` and sorts the result.
+fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Result<RecordBatch> {
+    if parts.len() == 1 {
+        // If there's only one part, return its batch directly
+        return Ok(parts[0].batch.clone());
+    }
+
+    let schemas = parts
+        .iter()
+        .map(|x| (x.batch.schema(), x.num_rows() as u64))
+        .collect::<Vec<_>>();
+    let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
+
+    debug_assert!(
+        parts
+            .windows(2)
+            .all(|w| rewrite_json2_schema(&w[0].batch.schema(), &plans)
+                == rewrite_json2_schema(&w[1].batch.schema(), &plans))
+    );
+    let schema = rewrite_json2_schema(&parts[0].batch.schema(), &plans);
+
+    let batches = parts
+        .iter()
+        .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
+        .collect::<Result<Vec<_>>>()?;
+    let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
+
+    // Sort the concatenated batch
+    sort_primary_key_record_batch(&concatenated)
 }
 
 /// More accurate estimation of the size of a record batch.
@@ -591,6 +652,8 @@ pub struct BulkPartConverter {
     key_buf: Vec<u8>,
     /// Primary key array builder.
     key_array_builder: PrimaryKeyArrayBuilder,
+    /// Whether any input key was supplied pre-encoded and still needs validation.
+    has_pre_encoded_keys: bool,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
     /// Builders for individual primary key columns.
@@ -637,6 +700,7 @@ impl BulkPartConverter {
             primary_key_codec,
             key_buf: Vec::new(),
             key_array_builder: PrimaryKeyArrayBuilder::new(),
+            has_pre_encoded_keys: false,
             value_builder: ValueBuilder::new(region_metadata, capacity),
             primary_key_column_builders,
             min_ts: i64::MAX,
@@ -657,10 +721,16 @@ impl BulkPartConverter {
 
     /// Appends a [KeyValue] to builders.
     ///
-    /// If the primary key uses sparse encoding, callers must encoded the primary key in the [KeyValue].
+    /// Metric-sparse hints carry encoded keys; raw tags use the destination codec.
     fn append_key_value(&mut self, kv: &KeyValue) -> Result<()> {
         // Handles primary key based on encoding type
-        if self.primary_key_codec.encoding() == PrimaryKeyEncoding::Sparse {
+        if kv.primary_key_encoding() == PrimaryKeyEncoding::Sparse {
+            ensure!(
+                self.primary_key_codec.encoding() == PrimaryKeyEncoding::Sparse,
+                error::InvalidRecordBatchSnafu {
+                    reason: "pre-encoded primary keys require a sparse destination layout",
+                }
+            );
             // For sparse encoding, the primary key is already encoded in the KeyValue
             // Gets the first (and only) primary key value which contains the encoded key
             let mut primary_keys = kv.primary_keys();
@@ -675,13 +745,15 @@ impl BulkPartConverter {
                 self.key_array_builder
                     .append(encoded)
                     .context(ComputeArrowSnafu)?;
+                self.has_pre_encoded_keys = true;
             } else {
-                self.key_array_builder
-                    .append("")
-                    .context(ComputeArrowSnafu)?;
+                return error::InvalidRecordBatchSnafu {
+                    reason: "encoded metric primary key must not be null",
+                }
+                .fail();
             }
         } else {
-            // For dense encoding, we need to encode the primary key columns
+            // Encode raw primary key columns with the destination codec.
             self.key_buf.clear();
             self.primary_key_codec
                 .encode_key_value(kv, &mut self.key_buf)
@@ -745,6 +817,9 @@ impl BulkPartConverter {
         columns.push(values.timestamp.to_arrow_array());
         // Primary key.
         let pk_array = self.key_array_builder.finish();
+        if self.has_pre_encoded_keys {
+            validate_sparse_dictionary(&pk_array)?;
+        }
         columns.push(Arc::new(pk_array));
         // Sequence and op type.
         columns.push(values.sequence.to_arrow_array());
@@ -767,6 +842,35 @@ impl BulkPartConverter {
             raw_data: None,
         })
     }
+}
+
+/// Validates each referenced key once; sliced dictionaries may retain unused invalid values.
+fn validate_sparse_dictionary(keys: &PrimaryKeyArray) -> Result<()> {
+    let values = keys
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .context(error::InvalidRecordBatchSnafu {
+            reason: "encoded primary keys must be binary",
+        })?;
+    ensure!(
+        keys.logical_null_count() == 0,
+        error::InvalidRecordBatchSnafu {
+            reason: "encoded primary key must not be null",
+        }
+    );
+    let mut validated = vec![false; values.len()];
+    let mut validator = SparsePrimaryKeyValidator::default();
+    for &index in keys.keys().values() {
+        let index = index as usize;
+        if !validated[index] {
+            validator
+                .validate(values.value(index))
+                .context(EncodeSnafu)?;
+            validated[index] = true;
+        }
+    }
+    Ok(())
 }
 
 fn new_primary_key_column_builders(
@@ -965,12 +1069,12 @@ fn lexsort_primary_key_indices(batch: &RecordBatch) -> Result<UInt32Array> {
     datatypes::arrow::compute::lexsort_to_indices(&sort_columns, None).context(ComputeArrowSnafu)
 }
 
-/// Converts a `BulkPart` that is unordered and without encoded primary keys into a `BulkPart`
+/// Converts an unordered `BulkPart` with raw tags or encoded primary keys into a `BulkPart`
 /// with the same format as produced by [BulkPartConverter].
 ///
 /// This function takes a `BulkPart` where:
-/// - For dense encoding: Primary key columns may be stored as individual columns
-/// - For sparse encoding: The `__primary_key` column should already be present with encoded keys
+/// - Raw primary key columns are stored individually and encoded with the destination codec
+/// - Sparse destinations also accept encoded keys in a `__primary_key` column
 /// - The batch may not be sorted
 ///
 /// And produces a `BulkPart` where:
@@ -1016,13 +1120,36 @@ pub fn convert_bulk_part(
     // Determines the structure of the input batch by looking up columns by name
     let mut output_columns = Vec::new();
 
-    // Extracts primary key columns if we need to encode them (dense encoding)
-    let pk_array = if is_sparse {
-        // For sparse encoding, the input should already have the __primary_key column
-        // We need to find it in the input batch
-        None
+    // Encoded input is explicit; otherwise encode raw tags with the destination codec.
+    let pk_dictionary: ArrayRef = if column_indices.contains_key(PRIMARY_KEY_COLUMN_NAME) {
+        ensure!(
+            is_sparse,
+            error::InvalidRecordBatchSnafu {
+                reason: "pre-encoded bulk keys require a sparse destination layout"
+            }
+        );
+        let column = part.batch.column(column_indices[PRIMARY_KEY_COLUMN_NAME]);
+        ensure!(
+            column.data_type() == &ArrowDataType::Binary
+                || matches!(column.data_type(), ArrowDataType::Dictionary(_, value) if value.as_ref() == &ArrowDataType::Binary),
+            error::InvalidRecordBatchSnafu {
+                reason: "encoded primary keys must be binary"
+            }
+        );
+        let target_type = ArrowDataType::Dictionary(
+            Box::new(ArrowDataType::UInt32),
+            Box::new(ArrowDataType::Binary),
+        );
+        let column = arrow::compute::cast(column, &target_type).context(ComputeArrowSnafu)?;
+        let keys = column.as_any().downcast_ref::<PrimaryKeyArray>().context(
+            error::InvalidRecordBatchSnafu {
+                reason: "encoded primary keys must be a UInt32 binary dictionary",
+            },
+        )?;
+        validate_sparse_dictionary(keys)?;
+        column
     } else {
-        // For dense encoding, extract and encode primary key columns by name
+        // Extract and encode primary key columns by name.
         let pk_vectors: Result<Vec<_>> = region_metadata
             .primary_key_columns()
             .map(|col_meta| {
@@ -1061,7 +1188,7 @@ pub fn convert_bulk_part(
                 .context(ComputeArrowSnafu)?;
         }
 
-        Some(key_array_builder.finish())
+        Arc::new(key_array_builder.finish())
     };
 
     // Adds primary key columns if storing them (only for dense encoding)
@@ -1114,24 +1241,6 @@ pub fn convert_bulk_part(
     output_columns.push(part.batch.column(*ts_col_idx).clone());
 
     // Adds encoded primary key dictionary column
-    let pk_dictionary = if let Some(pk_dict_array) = pk_array {
-        Arc::new(pk_dict_array) as ArrayRef
-    } else {
-        let pk_col_idx =
-            column_indices
-                .get(PRIMARY_KEY_COLUMN_NAME)
-                .context(ColumnNotFoundSnafu {
-                    column: PRIMARY_KEY_COLUMN_NAME,
-                })?;
-        let col = part.batch.column(*pk_col_idx);
-
-        // Casts to dictionary type if needed
-        let target_type = ArrowDataType::Dictionary(
-            Box::new(ArrowDataType::UInt32),
-            Box::new(ArrowDataType::Binary),
-        );
-        arrow::compute::cast(col, &target_type).context(ComputeArrowSnafu)?
-    };
     output_columns.push(pk_dictionary);
 
     let sequence_array = UInt64Array::from(vec![part.sequence; num_rows]);
@@ -1140,6 +1249,46 @@ pub fn convert_bulk_part(
     let op_type_array = UInt8Array::from(vec![OpType::Put as u8; num_rows]);
     output_columns.push(Arc::new(op_type_array) as ArrayRef);
 
+    // JSON2 arrays carry a data-dependent shape and their own physical layout version.
+    // Keep that layout metadata while retaining the destination's column IDs.
+    let schema = if region_metadata
+        .field_columns()
+        .any(|c| c.column_schema.data_type.is_json2())
+    {
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if !datatypes::extension::json::is_json2_extension_type(field) {
+                    return field.clone();
+                }
+                let source = input_schema.field(column_indices[field.name().as_str()]);
+                let mut metadata = field.metadata().clone();
+                if datatypes::extension::json::is_json2_extension_type(source) {
+                    for key in [
+                        arrow_schema::extension::EXTENSION_TYPE_NAME_KEY,
+                        arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY,
+                    ] {
+                        if let Some(value) = source.metadata().get(key) {
+                            metadata.insert(key.to_string(), value.clone());
+                        } else {
+                            metadata.remove(key);
+                        }
+                    }
+                }
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(source.data_type().clone())
+                        .with_metadata(metadata),
+                )
+            })
+            .collect::<Vec<_>>();
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    } else {
+        schema
+    };
     let batch = RecordBatch::try_new(schema, output_columns).context(NewRecordBatchSnafu)?;
 
     // Sorts the batch by (primary_key, timestamp, sequence desc)
@@ -1158,18 +1307,38 @@ pub fn convert_bulk_part(
 
 #[derive(Debug, Clone)]
 pub struct EncodedBulkPart {
-    data: Bytes,
+    payload: EncodedBulkPayload,
     metadata: BulkPartMeta,
     /// Cached Arrow schema to avoid rebuilding it from parquet metadata.
     schema: SchemaRef,
 }
 
+#[derive(Debug, Clone)]
+enum EncodedBulkPayload {
+    Parquet(ParquetBulkPart),
+    Narthex(crate::series_index::samples::bulk::NarthexBulkPart),
+}
+
+/// Encoded Parquet bytes and their corresponding file metadata.
+#[derive(Debug, Clone)]
+pub struct ParquetBulkPart {
+    pub(crate) data: Bytes,
+    pub(crate) metadata: Arc<ParquetMetaData>,
+}
+
 impl EncodedBulkPart {
-    pub fn new(data: Bytes, metadata: BulkPartMeta, schema: SchemaRef) -> Self {
-        Self {
-            data,
-            metadata,
-            schema,
+    /// Returns the Parquet payload, if this part uses Parquet encoding.
+    pub fn parquet_part(&self) -> Option<&ParquetBulkPart> {
+        match &self.payload {
+            EncodedBulkPayload::Parquet(part) => Some(part),
+            EncodedBulkPayload::Narthex(_) => None,
+        }
+    }
+
+    pub fn parquet_metadata(&self) -> Option<&Arc<ParquetMetaData>> {
+        match &self.payload {
+            EncodedBulkPayload::Parquet(part) => Some(&part.metadata),
+            EncodedBulkPayload::Narthex(_) => None,
         }
     }
 
@@ -1181,14 +1350,36 @@ impl EncodedBulkPart {
         self.schema.clone()
     }
 
-    /// Returns the size of the encoded data in bytes
-    pub(crate) fn size_bytes(&self) -> usize {
-        self.data.len()
+    /// Returns the estimated decoded size of all rows: the uncompressed column chunks, or the
+    /// variable-length values when dictionary encoding hides them from that size.
+    pub(crate) fn decoded_size(&self) -> u64 {
+        let encoded: u64 = self
+            .parquet_metadata()
+            .map_or(self.size_bytes() as u64, |metadata| {
+                metadata
+                    .row_groups()
+                    .iter()
+                    .flat_map(|row_group| row_group.columns())
+                    .map(|column| column.uncompressed_size() as u64)
+                    .sum()
+            });
+        encoded.max(self.metadata.var_len_bytes)
     }
 
-    /// Returns the encoded data.
-    pub fn data(&self) -> &Bytes {
-        &self.data
+    /// Returns the size of the encoded data in bytes
+    pub(crate) fn size_bytes(&self) -> usize {
+        match &self.payload {
+            EncodedBulkPayload::Parquet(part) => part.data.len(),
+            EncodedBulkPayload::Narthex(part) => part.size_bytes(),
+        }
+    }
+
+    /// Returns the single encoded object for a Parquet part.
+    pub fn data(&self) -> Option<&Bytes> {
+        match &self.payload {
+            EncodedBulkPayload::Parquet(part) => Some(&part.data),
+            EncodedBulkPayload::Narthex(_) => None,
+        }
     }
 
     /// Creates MemtableStats from this EncodedBulkPart.
@@ -1200,50 +1391,71 @@ impl EncodedBulkPart {
 
         MemtableStats {
             estimated_bytes: self.size_bytes(),
+            decoded_bytes: Some(self.decoded_size() as usize),
             time_range: Some((min_ts, max_ts)),
             num_rows: meta.num_rows,
             num_ranges: 1,
             max_sequence: meta.max_sequence,
-            min_sequence: 0,
+            min_sequence: meta.min_sequence,
             series_count: meta.num_series as usize,
         }
     }
 
-    /// Converts this `EncodedBulkPart` to `SstInfo`.
-    ///
-    /// # Arguments
-    /// * `file_id` - The SST file ID to assign to this part
-    ///
-    /// # Returns
-    /// Returns a `SstInfo` instance with information derived from this bulk part's metadata
-    pub(crate) fn to_sst_info(&self, file_id: FileId) -> SstInfo {
+    pub(crate) fn encoded_data(&self) -> EncodedData {
+        match &self.payload {
+            EncodedBulkPayload::Parquet(part) => EncodedData::Parquet(part.data.clone()),
+            EncodedBulkPayload::Narthex(part) => EncodedData::Narthex(part.clone()),
+        }
+    }
+
+    pub(crate) fn to_sst_info(&self, file_id: FileId) -> Option<SstInfo> {
+        if let EncodedBulkPayload::Narthex(part) = &self.payload {
+            let unit = self.metadata.region_metadata.time_index_type().unit();
+            let parts = part
+                .parts()
+                .iter()
+                .map(NarthexSamplePartMeta::from)
+                .collect::<smallvec::SmallVec<[_; 1]>>();
+
+            return Some(SstInfo {
+                file_id: part.file_id(),
+                time_range: (
+                    Timestamp::new(self.metadata.min_timestamp, unit),
+                    Timestamp::new(self.metadata.max_timestamp, unit),
+                ),
+                file_size: parts.iter().map(|part| part.file_size).sum(),
+                num_rows: self.metadata.num_rows,
+                num_series: self.metadata.num_series,
+                format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta { parts })),
+                ..Default::default()
+            });
+        }
+        let parquet_metadata = self.parquet_metadata()?;
         let unit = self.metadata.region_metadata.time_index_type().unit();
-        let max_row_group_uncompressed_size: u64 = self
-            .metadata
-            .parquet_metadata
-            .row_groups()
-            .iter()
-            .map(|rg| {
-                rg.columns()
-                    .iter()
-                    .map(|c| c.uncompressed_size() as u64)
-                    .sum::<u64>()
-            })
-            .max()
-            .unwrap_or(0);
-        SstInfo {
+        let max_row_group_uncompressed_size = max_row_group_uncompressed_size(parquet_metadata);
+        let max_row_group_decoded_size = max_row_group_decoded_size(parquet_metadata);
+        Some(SstInfo {
             file_id,
             time_range: (
                 Timestamp::new(self.metadata.min_timestamp, unit),
                 Timestamp::new(self.metadata.max_timestamp, unit),
             ),
-            file_size: self.data.len() as u64,
+            file_size: self.size_bytes() as u64,
             max_row_group_uncompressed_size,
+            max_row_group_decoded_size,
             num_rows: self.metadata.num_rows,
-            num_row_groups: self.metadata.parquet_metadata.num_row_groups() as u64,
-            file_metadata: Some(self.metadata.parquet_metadata.clone()),
+            num_row_groups: parquet_metadata.num_row_groups() as u64,
+            file_metadata: Some(parquet_metadata.clone()),
             index_metadata: IndexOutput::default(),
             num_series: self.metadata.num_series,
+            format: Default::default(),
+        })
+    }
+
+    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+        match &self.payload {
+            EncodedBulkPayload::Narthex(part) => Some(part.primary_keys()),
+            EncodedBulkPayload::Parquet(_) => None,
         }
     }
 
@@ -1253,20 +1465,44 @@ impl EncodedBulkPart {
         sequence: Option<SequenceRange>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Option<BoxedRecordBatchIterator>> {
+        let parquet_part = match &self.payload {
+            EncodedBulkPayload::Parquet(part) => part,
+            EncodedBulkPayload::Narthex(part) => {
+                let iter = part.read(self.schema.clone()).flat_map(
+                    move |batch| -> BoxedRecordBatchIterator {
+                        match batch {
+                            Ok(batch) => {
+                                Box::new(super::part_reader::BulkPartBatchIter::from_single(
+                                    batch,
+                                    context.clone(),
+                                    sequence,
+                                    1,
+                                    mem_scan_metrics.clone(),
+                                ))
+                            }
+                            Err(error) => Box::new(std::iter::once(Err(error))),
+                        }
+                    },
+                );
+                return Ok(Some(Box::new(iter)));
+            }
+        };
+        let parquet_metadata = &parquet_part.metadata;
         // Compute skip_fields for row group pruning from the configured pre-filter mode.
         let skip_fields_for_pruning = context.pre_filter_mode().skip_fields();
 
         // use predicate to find row groups to read.
         let row_groups_to_read =
-            context.row_groups_to_read(&self.metadata.parquet_metadata, skip_fields_for_pruning);
+            context.row_groups_to_read(parquet_metadata, skip_fields_for_pruning);
 
         if row_groups_to_read.is_empty() {
             // All row groups are filtered.
             return Ok(None);
         }
 
-        let iter = EncodedBulkPartIter::try_new(
-            self,
+        let iter = ParquetBulkPartIter::try_new(
+            parquet_part,
+            self.metadata.num_series as usize,
             context,
             row_groups_to_read,
             sequence,
@@ -1285,14 +1521,16 @@ pub struct BulkPartMeta {
     pub max_timestamp: i64,
     /// Min timestamp in part.
     pub min_timestamp: i64,
-    /// Part file metadata.
-    pub parquet_metadata: Arc<ParquetMetaData>,
     /// Part region schema.
     pub region_metadata: RegionMetadataRef,
     /// Number of series.
     pub num_series: u64,
+    /// Lower bound of input sequences, including rows removed by deduplication.
+    pub min_sequence: SequenceNumber,
     /// Maximum sequence number in part.
     pub max_sequence: u64,
+    /// Decoded bytes of string and binary values.
+    pub var_len_bytes: u64,
 }
 
 /// Metrics for encoding a part.
@@ -1313,6 +1551,8 @@ pub struct BulkPartEncodeMetrics {
 pub struct BulkPartEncoder {
     metadata: RegionMetadataRef,
     writer_props: Option<WriterProperties>,
+    narthex_format: bool,
+    dedup_mode: Option<MergeMode>,
 }
 
 impl BulkPartEncoder {
@@ -1320,7 +1560,7 @@ impl BulkPartEncoder {
         Self::new_with_float_field_encoding(metadata, row_group_size, FloatFieldEncoding::default())
     }
 
-    pub(super) fn new_with_float_field_encoding(
+    pub(crate) fn new_with_float_field_encoding(
         metadata: RegionMetadataRef,
         row_group_size: usize,
         float_field_encoding: FloatFieldEncoding,
@@ -1330,7 +1570,6 @@ impl BulkPartEncoder {
         let key_value_meta =
             parquet::file::metadata::KeyValue::new(PARQUET_METADATA_KEY.to_string(), json);
 
-        // TODO(yingwen): Do we need compression?
         let mut props = WriterProperties::builder()
             .set_key_value_metadata(Some(vec![key_value_meta]))
             .set_write_batch_size(row_group_size)
@@ -1338,37 +1577,128 @@ impl BulkPartEncoder {
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
             .set_column_index_truncate_length(COLUMN_INDEX_TRUNCATE_LENGTH)
             .set_statistics_truncate_length(None);
+        props = apply_internal_column_encoding(props, &metadata);
         props = apply_float_field_encoding(props, &metadata, float_field_encoding);
+        props = apply_column_compression(props, &metadata)?;
         let writer_props = Some(props.build());
 
         Ok(Self {
             metadata,
             writer_props,
+            narthex_format: false,
+            dedup_mode: None,
         })
     }
 }
 
 impl BulkPartEncoder {
+    pub(crate) fn with_dedup_mode(mut self, mode: Option<MergeMode>) -> Self {
+        self.dedup_mode = mode;
+        self
+    }
+
+    pub(crate) fn with_narthex_format(mut self, narthex_format: bool) -> Self {
+        self.narthex_format = narthex_format;
+        self
+    }
+
+    /// Returns a tracker cutting row groups like a writer using `props`.
+    fn row_group_value_bytes(props: &Option<WriterProperties>) -> RowGroupValueBytes {
+        RowGroupValueBytes::new(
+            props
+                .as_ref()
+                .and_then(WriterProperties::max_row_group_row_count)
+                .unwrap_or(usize::MAX),
+        )
+    }
+
+    /// Returns writer properties for a part whose first batch is `batch`.
+    fn writer_props_for(&self, batch: &RecordBatch) -> Option<WriterProperties> {
+        let large_value_columns = large_value_fields(&self.metadata, batch);
+        if large_value_columns.is_empty() {
+            return self.writer_props.clone();
+        }
+        self.writer_props
+            .clone()
+            .map(|props| skip_statistics(props.into_builder(), &large_value_columns).build())
+    }
+
     /// Encodes [BoxedRecordBatchIterator] into [EncodedBulkPart] with min/max timestamps.
     pub fn encode_record_batch_iter(
         &self,
-        iter: BoxedRecordBatchIterator,
+        mut iter: BoxedRecordBatchIterator,
         arrow_schema: SchemaRef,
         min_timestamp: i64,
         max_timestamp: i64,
-        max_sequence: u64,
+        sequence_bounds: RangeInclusive<SequenceNumber>,
         metrics: &mut BulkPartEncodeMetrics,
     ) -> Result<Option<EncodedBulkPart>> {
+        if self.narthex_format {
+            let mut part = crate::series_index::samples::writer::SamplesWriter::memory(
+                self.metadata.clone(),
+                Default::default(),
+            )?;
+            let mut total_rows = 0;
+            let mut var_len_bytes = 0;
+            for batch in iter {
+                let batch = batch?;
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                metrics.raw_size += record_batch_estimated_size(&batch);
+                var_len_bytes += var_len_value_bytes(&batch);
+                total_rows += batch.num_rows();
+                let start = Instant::now();
+                part.push_memory(&batch)?;
+                metrics.write_cost += start.elapsed();
+            }
+            if total_rows == 0 {
+                return Ok(None);
+            }
+            let start = Instant::now();
+            let part = part.finish_memory()?;
+            metrics.write_cost += start.elapsed();
+            let num_series = part.series_count();
+            metrics.encoded_size += part.size_bytes();
+            metrics.num_rows += total_rows;
+            return Ok(Some(EncodedBulkPart {
+                payload: EncodedBulkPayload::Narthex(part),
+                metadata: BulkPartMeta {
+                    num_rows: total_rows,
+                    var_len_bytes,
+                    min_timestamp,
+                    max_timestamp,
+                    region_metadata: self.metadata.clone(),
+                    num_series,
+                    min_sequence: *sequence_bounds.start(),
+                    max_sequence: *sequence_bounds.end(),
+                },
+                schema: arrow_schema,
+            }));
+        }
+        let mut iter_start = Instant::now();
+        // The first non-empty batch decides which columns skip statistics.
+        let first = loop {
+            match iter.next() {
+                None => return Ok(None),
+                Some(batch) => {
+                    let batch = batch?;
+                    if batch.num_rows() > 0 {
+                        break batch;
+                    }
+                }
+            }
+        };
         let mut buf = Vec::with_capacity(4096);
-        let mut writer =
-            ArrowWriter::try_new(&mut buf, arrow_schema.clone(), self.writer_props.clone())
-                .context(EncodeMemtableSnafu)?;
+        let props = self.writer_props_for(&first);
+        let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+        let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
+            .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
+        let mut var_len_bytes = 0;
         let mut series_estimator = SeriesEstimator::default();
 
-        // Process each batch from the iterator
-        let mut iter_start = Instant::now();
-        for batch_result in iter {
+        for batch_result in std::iter::once(Ok(first)).chain(iter) {
             metrics.iter_cost += iter_start.elapsed();
             let batch = batch_result?;
             if batch.num_rows() == 0 {
@@ -1376,6 +1706,8 @@ impl BulkPartEncoder {
             }
 
             series_estimator.update_flat(&batch);
+            var_len_bytes += var_len_value_bytes(&batch);
+            row_group_value_bytes.update(&batch);
             metrics.raw_size += record_batch_estimated_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
@@ -1385,11 +1717,17 @@ impl BulkPartEncoder {
         }
         metrics.iter_cost += iter_start.elapsed();
 
-        if total_rows == 0 {
-            return Ok(None);
-        }
-
         let close_start = Instant::now();
+        for kv in row_group_value_bytes.into_key_values() {
+            writer.append_key_value_metadata(kv);
+        }
+        if self.dedup_mode == Some(MergeMode::LastNonNull) {
+            // The final row group must also participate in the delete check.
+            writer.flush().context(EncodeMemtableSnafu)?;
+        }
+        if let Some(marker) = deduped_sst_marker(self.dedup_mode, writer.flushed_row_groups()) {
+            writer.append_key_value_metadata(marker);
+        }
         let file_metadata = writer.close().context(EncodeMemtableSnafu)?;
         metrics.write_cost += close_start.elapsed();
         metrics.encoded_size += buf.len();
@@ -1400,15 +1738,19 @@ impl BulkPartEncoder {
         let num_series = series_estimator.finish();
 
         Ok(Some(EncodedBulkPart {
-            data: buf,
+            payload: EncodedBulkPayload::Parquet(ParquetBulkPart {
+                data: buf,
+                metadata: parquet_metadata,
+            }),
             metadata: BulkPartMeta {
                 num_rows: total_rows,
                 max_timestamp,
                 min_timestamp,
-                parquet_metadata,
                 region_metadata: self.metadata.clone(),
                 num_series,
-                max_sequence,
+                min_sequence: *sequence_bounds.start(),
+                max_sequence: *sequence_bounds.end(),
+                var_len_bytes,
             },
             schema: arrow_schema,
         }))
@@ -1420,14 +1762,29 @@ impl BulkPartEncoder {
             return Ok(None);
         }
 
+        if self.narthex_format {
+            return self.encode_record_batch_iter(
+                Box::new(std::iter::once(Ok(part.batch.clone()))),
+                part.batch.schema(),
+                part.min_timestamp,
+                part.max_timestamp,
+                part.min_sequence..=part.sequence,
+                &mut BulkPartEncodeMetrics::default(),
+            );
+        }
         let mut buf = Vec::with_capacity(4096);
         let arrow_schema = part.batch.schema();
 
         let file_metadata = {
-            let mut writer =
-                ArrowWriter::try_new(&mut buf, arrow_schema.clone(), self.writer_props.clone())
-                    .context(EncodeMemtableSnafu)?;
+            let props = self.writer_props_for(&part.batch);
+            let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+            let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
+                .context(EncodeMemtableSnafu)?;
             writer.write(&part.batch).context(EncodeMemtableSnafu)?;
+            row_group_value_bytes.update(&part.batch);
+            for kv in row_group_value_bytes.into_key_values() {
+                writer.append_key_value_metadata(kv);
+            }
             writer.finish().context(EncodeMemtableSnafu)?
         };
 
@@ -1435,15 +1792,19 @@ impl BulkPartEncoder {
         let parquet_metadata = Arc::new(file_metadata);
 
         Ok(Some(EncodedBulkPart {
-            data: buf,
+            payload: EncodedBulkPayload::Parquet(ParquetBulkPart {
+                data: buf,
+                metadata: parquet_metadata,
+            }),
             metadata: BulkPartMeta {
                 num_rows: part.batch.num_rows(),
                 max_timestamp: part.max_timestamp,
                 min_timestamp: part.min_timestamp,
-                parquet_metadata,
                 region_metadata: self.metadata.clone(),
                 num_series: part.estimated_series_count() as u64,
                 max_sequence: part.sequence,
+                min_sequence: part.min_sequence,
+                var_len_bytes: var_len_value_bytes(&part.batch),
             },
             schema: arrow_schema,
         }))
@@ -1653,6 +2014,8 @@ pub struct MultiBulkPart {
     max_timestamp: i64,
     /// Min timestamp in part.
     min_timestamp: i64,
+    /// Lower bound of input sequences, including rows removed by deduplication.
+    min_sequence: SequenceNumber,
     /// Max sequence number in part.
     max_sequence: SequenceNumber,
     /// Number of series.
@@ -1663,6 +2026,15 @@ pub struct MultiBulkPart {
 }
 
 impl MultiBulkPart {
+    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+        let iterators = self
+            .batches
+            .iter()
+            .map(bulk_primary_keys)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Box::new(iterators.into_iter().flatten()))
+    }
+
     /// Creates a new MultiBulkPart from a single BulkPart.
     pub fn from_bulk_part(part: BulkPart, metadata: &RegionMetadata) -> Self {
         let num_rows = part.num_rows();
@@ -1676,6 +2048,7 @@ impl MultiBulkPart {
             total_rows: num_rows,
             max_timestamp: part.max_timestamp,
             min_timestamp: part.min_timestamp,
+            min_sequence: part.min_sequence,
             max_sequence: part.sequence,
             series_count,
             batch_stats,
@@ -1688,6 +2061,7 @@ impl MultiBulkPart {
     /// * `batches` - Ordered record batches
     /// * `min_timestamp` - Minimum timestamp across all batches
     /// * `max_timestamp` - Maximum timestamp across all batches
+    /// * `min_sequence` - Lower bound of input sequences
     /// * `max_sequence` - Maximum sequence number across all batches
     /// * `series_count` - Number of series in the batches
     /// * `metadata` - Region metadata for computing batch statistics
@@ -1698,6 +2072,7 @@ impl MultiBulkPart {
         batches: Vec<RecordBatch>,
         min_timestamp: i64,
         max_timestamp: i64,
+        min_sequence: SequenceNumber,
         max_sequence: SequenceNumber,
         series_count: usize,
         metadata: &RegionMetadata,
@@ -1712,6 +2087,7 @@ impl MultiBulkPart {
             total_rows,
             max_timestamp,
             min_timestamp,
+            min_sequence,
             max_sequence,
             series_count,
             batch_stats,
@@ -1735,6 +2111,11 @@ impl MultiBulkPart {
     /// Returns the maximum timestamp.
     pub fn max_timestamp(&self) -> i64 {
         self.max_timestamp
+    }
+
+    /// Returns the lower bound of input sequences.
+    pub fn min_sequence(&self) -> SequenceNumber {
+        self.min_sequence
     }
 
     /// Returns the maximum sequence number.
@@ -1823,31 +2204,71 @@ impl MultiBulkPart {
 
         MemtableStats {
             estimated_bytes: self.estimated_size(),
+            decoded_bytes: None,
             time_range: Some((min_ts, max_ts)),
             num_rows: self.num_rows(),
             num_ranges: 1,
             max_sequence: self.max_sequence,
-            min_sequence: 0,
+            min_sequence: self.min_sequence,
             series_count: self.series_count,
         }
     }
 }
 
+/// Reads only the primary-key array of an already materialized bulk batch.
+pub(crate) fn bulk_primary_keys(
+    batch: &RecordBatch,
+) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
+    use datatypes::arrow::array::BinaryArray;
+    let column = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)?;
+    let (values, indices) =
+        if let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() {
+            (
+                dictionary
+                    .values()
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()?
+                    .clone(),
+                Some(dictionary.keys().clone()),
+            )
+        } else {
+            (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
+        };
+    let rows = batch.num_rows();
+    let mut row = 0;
+    Some(Box::new(std::iter::from_fn(move || {
+        if row == rows {
+            return None;
+        }
+        let value = |row| {
+            values.value(
+                indices
+                    .as_ref()
+                    .map_or(row, |keys| keys.value(row) as usize),
+            )
+        };
+        let bytes = value(row);
+        row += 1;
+        while row < rows && value(row) == bytes {
+            row += 1;
+        }
+        Some(bytes::Bytes::copy_from_slice(bytes))
+    })))
+}
+
 #[cfg(test)]
 mod tests {
-    use api::v1::{Row, SemanticType, WriteHint};
+    use api::v1::{Row, WriteHint};
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
         BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::prelude::{ConcreteDataType, Value};
-    use datatypes::schema::ColumnSchema;
     use mito_codec::row_converter::build_primary_key_codec;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
-    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
-    use store_api::storage::RegionId;
+    use store_api::metadata::RegionMetadataBuilder;
     use store_api::storage::consts::ReservedColumnId;
     use table::predicate::Predicate;
 
@@ -2469,7 +2890,6 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn build_key_values_with_sparse_encoding(
         metadata: &RegionMetadataRef,
-        primary_key_codec: &Arc<dyn PrimaryKeyCodec>,
         table_id: u32,
         tsid: u64,
         k0: String,
@@ -2486,7 +2906,7 @@ mod tests {
             (1, Value::String(k1.clone().into())),
         ];
         let mut encoded_key = Vec::new();
-        primary_key_codec
+        mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
             .encode_values(&pk_values, &mut encoded_key)
             .unwrap();
         assert!(!encoded_key.is_empty());
@@ -2571,47 +2991,30 @@ mod tests {
         KeyValues::new(metadata.as_ref(), mutation).unwrap()
     }
 
+    fn sparse_metadata_for_test() -> RegionMetadataRef {
+        let mut metadata = metadata_for_test().as_ref().clone();
+        metadata.column_metadatas[1].column_schema.data_type = ConcreteDataType::string_datatype();
+        let mut builder = RegionMetadataBuilder::from_existing(metadata);
+        let reserved = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        );
+        for column in reserved.column_metadatas.into_iter().take(2) {
+            builder.push_column_metadata(column);
+        }
+        builder
+            .primary_key(vec![
+                ReservedColumnId::table_id(),
+                ReservedColumnId::tsid(),
+                0,
+                1,
+            ])
+            .primary_key_encoding(PrimaryKeyEncoding::Sparse);
+        Arc::new(builder.build().unwrap())
+    }
+
     #[test]
     fn test_bulk_part_converter_sparse_primary_key_encoding() {
-        use api::v1::SemanticType;
-        use datatypes::schema::ColumnSchema;
-        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
-        use store_api::storage::RegionId;
-
-        let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 456));
-        builder
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("k0", ConcreteDataType::string_datatype(), false),
-                semantic_type: SemanticType::Tag,
-                column_id: 0,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("k1", ConcreteDataType::string_datatype(), false),
-                semantic_type: SemanticType::Tag,
-                column_id: 1,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                ),
-                semantic_type: SemanticType::Timestamp,
-                column_id: 2,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("v0", ConcreteDataType::int64_datatype(), true),
-                semantic_type: SemanticType::Field,
-                column_id: 3,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("v1", ConcreteDataType::float64_datatype(), true),
-                semantic_type: SemanticType::Field,
-                column_id: 4,
-            })
-            .primary_key(vec![0, 1])
-            .primary_key_encoding(PrimaryKeyEncoding::Sparse);
-        let metadata = Arc::new(builder.build().unwrap());
+        let metadata = sparse_metadata_for_test();
 
         let primary_key_codec = build_primary_key_codec(&metadata);
         let schema = to_flat_sst_arrow_schema(
@@ -2623,12 +3026,16 @@ mod tests {
         assert_eq!(primary_key_codec.encoding(), PrimaryKeyEncoding::Sparse);
 
         let capacity = 100;
-        let mut converter =
-            BulkPartConverter::new(&metadata, schema, capacity, primary_key_codec.clone(), true);
+        let mut converter = BulkPartConverter::new(
+            &metadata,
+            schema.clone(),
+            capacity,
+            primary_key_codec.clone(),
+            true,
+        );
 
         let key_values1 = build_key_values_with_sparse_encoding(
             &metadata,
-            &primary_key_codec,
             2048u32, // table_id
             100u64,  // tsid
             "key11".to_string(),
@@ -2638,9 +3045,8 @@ mod tests {
             1,
         );
 
-        let key_values2 = build_key_values_with_sparse_encoding(
+        let mut key_values2 = build_key_values_with_sparse_encoding(
             &metadata,
-            &primary_key_codec,
             4096u32, // table_id
             200u64,  // tsid
             "key12".to_string(),
@@ -2649,6 +3055,101 @@ mod tests {
             vec![Some(3.0)].into_iter(),
             2,
         );
+        key_values2.mutation.op_type = OpType::Delete as i32;
+
+        let mut raw_mutation = key_values1.mutation.clone();
+        raw_mutation.write_hint = None;
+        let rows = raw_mutation.rows.as_mut().unwrap();
+        rows.schema.splice(
+            0..1,
+            ["k0", "k1"].map(|name| api::v1::ColumnSchema {
+                column_name: name.to_string(),
+                datatype: api::v1::ColumnDataType::String as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            }),
+        );
+        for row in &mut rows.rows {
+            row.values.splice(
+                0..1,
+                ["raw🦀", ""]
+                    .map(|value| api::v1::value::ValueData::StringValue(value.to_string()).into()),
+            );
+        }
+        rows.schema.extend(
+            [
+                ("__table_id", api::v1::ColumnDataType::Uint32),
+                ("__tsid", api::v1::ColumnDataType::Uint64),
+            ]
+            .map(|(name, datatype)| api::v1::ColumnSchema {
+                column_name: name.into(),
+                datatype: datatype as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            }),
+        );
+        for row in &mut rows.rows {
+            row.values.extend([
+                api::v1::value::ValueData::U32Value(2048).into(),
+                api::v1::value::ValueData::U64Value(100).into(),
+            ]);
+        }
+        let raw = KeyValues::new(&metadata, raw_mutation).unwrap();
+        let mut raw_converter = BulkPartConverter::new(
+            &metadata,
+            schema.clone(),
+            capacity,
+            primary_key_codec.clone(),
+            true,
+        );
+        raw_converter.append_key_values(&raw).unwrap();
+        let raw_part = raw_converter.convert().unwrap();
+        assert_eq!(2, raw_part.num_rows());
+        let keys = arrow::compute::cast(
+            raw_part
+                .batch
+                .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+                .unwrap(),
+            &ArrowDataType::Binary,
+        )
+        .unwrap();
+        let keys = keys.as_any().downcast_ref::<BinaryArray>().unwrap();
+        for key in keys.iter().flatten() {
+            let decoded = primary_key_codec.decode(key).unwrap().into_sparse();
+            assert_eq!(
+                Some(&Value::UInt32(2048)),
+                decoded.get(&ReservedColumnId::table_id())
+            );
+            assert_eq!(
+                Some(&Value::UInt64(100)),
+                decoded.get(&ReservedColumnId::tsid())
+            );
+            assert_eq!(Some(&Value::from("raw🦀")), decoded.get(&0));
+            assert_eq!(Some(&Value::from("")), decoded.get(&1));
+        }
+
+        for op_type in [OpType::Put, OpType::Delete] {
+            let mut mutation = key_values1.mutation.clone();
+            mutation.op_type = op_type as i32;
+            mutation.rows.as_mut().unwrap().rows[1].values[0].value_data = Some(
+                api::v1::value::ValueData::BinaryValue(b"truncated".to_vec()),
+            );
+            let invalid = KeyValues::new(&metadata, mutation).unwrap();
+            // Raw rows before or after encoded input must not disable its validation.
+            for batches in [vec![&invalid], vec![&raw, &invalid], vec![&invalid, &raw]] {
+                let mut invalid_converter = BulkPartConverter::new(
+                    &metadata,
+                    schema.clone(),
+                    capacity,
+                    primary_key_codec.clone(),
+                    true,
+                );
+                for batch in batches {
+                    invalid_converter.append_key_values(batch).unwrap();
+                }
+                assert!(invalid_converter.convert().is_err());
+            }
+        }
 
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
@@ -2660,6 +3161,26 @@ mod tests {
         assert_eq!(bulk_part.max_timestamp, 2000);
         assert_eq!(bulk_part.sequence, 2);
         assert_eq!(bulk_part.timestamp_index, bulk_part.batch.num_columns() - 4);
+        assert_eq!(
+            bulk_part
+                .batch
+                .column_by_name("__sequence")
+                .unwrap()
+                .as_ref(),
+            &UInt64Array::from(vec![1, 2, 2]) as &dyn Array,
+        );
+        assert_eq!(
+            bulk_part
+                .batch
+                .column_by_name("__op_type")
+                .unwrap()
+                .as_ref(),
+            &UInt8Array::from(vec![
+                OpType::Put as u8,
+                OpType::Put as u8,
+                OpType::Delete as u8
+            ]) as &dyn Array,
+        );
 
         // For sparse encoding, primary key columns should NOT be stored individually
         // even when store_primary_key_columns is true, because sparse encoding
@@ -2900,48 +3421,21 @@ mod tests {
 
     #[test]
     fn test_convert_bulk_part_sparse_encoding() {
-        let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 456));
-        builder
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("k0", ConcreteDataType::string_datatype(), false),
-                semantic_type: SemanticType::Tag,
-                column_id: 0,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("k1", ConcreteDataType::string_datatype(), false),
-                semantic_type: SemanticType::Tag,
-                column_id: 1,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    "ts",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                ),
-                semantic_type: SemanticType::Timestamp,
-                column_id: 2,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("v0", ConcreteDataType::int64_datatype(), true),
-                semantic_type: SemanticType::Field,
-                column_id: 3,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new("v1", ConcreteDataType::float64_datatype(), true),
-                semantic_type: SemanticType::Field,
-                column_id: 4,
-            })
-            .primary_key(vec![0, 1])
-            .primary_key_encoding(PrimaryKeyEncoding::Sparse);
-        let metadata = Arc::new(builder.build().unwrap());
+        let metadata = sparse_metadata_for_test();
 
         let primary_key_codec = build_primary_key_codec(&metadata);
 
         // Create input batch with __primary_key column (sparse encoding)
-        let pk_array = Arc::new(arrow::array::BinaryArray::from(vec![
-            b"encoded_key_1".as_slice(),
-            b"encoded_key_2".as_slice(),
-        ]));
+        let keys = (1..=2)
+            .map(|tsid| {
+                let mut key = Vec::new();
+                mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+                    .encode_internal(123, tsid, &mut key)
+                    .unwrap();
+                key
+            })
+            .collect::<Vec<_>>();
+        let pk_array = Arc::new(BinaryArray::from_iter_values(&keys));
         let v0_array = Arc::new(arrow::array::Int64Array::from(vec![100, 200]));
         let v1_array = Arc::new(arrow::array::Float64Array::from(vec![1.0, 2.0]));
         let ts_array = Arc::new(TimestampMillisecondArray::from(vec![1000, 2000]));
@@ -2955,11 +3449,24 @@ mod tests {
                 ArrowDataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
                 false,
             ),
+            Field::new("__table_id", ArrowDataType::UInt32, false),
         ]));
 
-        let input_batch =
-            RecordBatch::try_new(input_schema, vec![pk_array, v0_array, v1_array, ts_array])
-                .unwrap();
+        let input_batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                pk_array,
+                v0_array,
+                v1_array,
+                ts_array,
+                Arc::new(UInt32Array::from(vec![123, 123])),
+            ],
+        )
+        .unwrap();
+
+        // Partition expressions may need a materialized table ID alongside the key.
+        // Sparse conversion must keep using the encoded key and omit companion tags.
+        assert!(!crate::request::check_bulk_insert_batch(&metadata, &input_batch).unwrap());
 
         let part = BulkPart {
             batch: input_batch,
@@ -2975,6 +3482,153 @@ mod tests {
             &metadata,
             &FlatSchemaOptions::from_encoding(metadata.primary_key_encoding),
         );
+
+        let dictionary_values = Arc::new(BinaryArray::from(vec![
+            Some(keys[0].as_slice()),
+            Some(keys[1].as_slice()),
+            Some(b"truncated".as_slice()),
+            None,
+            Some(keys[0].as_slice()),
+        ]));
+        let with_keys = |keys: ArrayRef| {
+            let mut input = part.clone();
+            let mut fields = input.batch.schema().fields().to_vec();
+            fields[0] = Arc::new(Field::new(
+                PRIMARY_KEY_COLUMN_NAME,
+                keys.data_type().clone(),
+                true,
+            ));
+            let mut columns = input.batch.columns().to_vec();
+            columns[0] = keys;
+            input.batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+            input
+        };
+        // Slicing retains malformed/null dictionary values outside the selected rows.
+        let sliced = DictionaryArray::try_new(
+            UInt32Array::from(vec![2, 0, 1, 3]),
+            dictionary_values.clone(),
+        )
+        .unwrap()
+        .slice(1, 2);
+        for key_type in [
+            ArrowDataType::Int8,
+            ArrowDataType::Int16,
+            ArrowDataType::Int32,
+            ArrowDataType::Int64,
+            ArrowDataType::UInt8,
+            ArrowDataType::UInt16,
+            ArrowDataType::UInt32,
+            ArrowDataType::UInt64,
+        ] {
+            let keys = arrow::compute::cast(
+                &sliced,
+                &ArrowDataType::Dictionary(Box::new(key_type), Box::new(ArrowDataType::Binary)),
+            )
+            .unwrap();
+            let converted = convert_bulk_part(
+                with_keys(keys),
+                &metadata,
+                primary_key_codec.clone(),
+                output_schema.clone(),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let keys = arrow::compute::cast(
+                converted
+                    .batch
+                    .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+                    .unwrap(),
+                &ArrowDataType::Binary,
+            )
+            .unwrap();
+            assert_eq!(keys.as_ref(), part.batch.column(0).as_ref());
+            for (name, index) in [("v0", 1), ("v1", 2), ("ts", 3)] {
+                assert_eq!(
+                    converted.batch.column_by_name(name).unwrap().as_ref(),
+                    part.batch.column(index).as_ref()
+                );
+            }
+            assert_eq!(
+                converted
+                    .batch
+                    .column_by_name("__sequence")
+                    .unwrap()
+                    .as_ref(),
+                &UInt64Array::from(vec![7, 7]) as &dyn Array
+            );
+            assert_eq!(
+                converted
+                    .batch
+                    .column_by_name("__op_type")
+                    .unwrap()
+                    .as_ref(),
+                &UInt8Array::from(vec![OpType::Put as u8; 2]) as &dyn Array
+            );
+        }
+        // Equal bytes under distinct dictionary slots remain separate observations.
+        let repeated =
+            DictionaryArray::try_new(UInt32Array::from(vec![0, 4]), dictionary_values.clone())
+                .unwrap();
+        assert_eq!(
+            convert_bulk_part(
+                with_keys(Arc::new(repeated)),
+                &metadata,
+                primary_key_codec.clone(),
+                output_schema.clone(),
+                true
+            )
+            .unwrap()
+            .unwrap()
+            .num_rows(),
+            2
+        );
+        for indices in [
+            vec![Some(0), Some(2)],
+            vec![Some(0), Some(3)],
+            vec![Some(0), None],
+        ] {
+            let dictionary =
+                DictionaryArray::try_new(UInt32Array::from(indices), dictionary_values.clone())
+                    .unwrap();
+            assert!(
+                convert_bulk_part(
+                    with_keys(Arc::new(dictionary)),
+                    &metadata,
+                    primary_key_codec.clone(),
+                    output_schema.clone(),
+                    true
+                )
+                .is_err()
+            );
+        }
+
+        for invalid_keys in [
+            Arc::new(arrow::array::StringArray::from(vec!["invalid"; 2])) as ArrayRef,
+            Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+            Arc::new(BinaryArray::from_iter_values([b"truncated"; 2])),
+        ] {
+            let mut invalid = part.clone();
+            let mut fields = invalid.batch.schema().fields().to_vec();
+            fields[0] = Arc::new(Field::new(
+                PRIMARY_KEY_COLUMN_NAME,
+                invalid_keys.data_type().clone(),
+                true,
+            ));
+            let mut columns = invalid.batch.columns().to_vec();
+            columns[0] = invalid_keys;
+            invalid.batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+            assert!(
+                convert_bulk_part(
+                    invalid,
+                    &metadata,
+                    primary_key_codec.clone(),
+                    output_schema.clone(),
+                    true,
+                )
+                .is_err()
+            );
+        }
 
         let result = convert_bulk_part(
             part,
@@ -3147,12 +3801,14 @@ mod tests {
         let mut all_batches = Vec::new();
         let mut min_ts = i64::MAX;
         let mut max_ts = i64::MIN;
+        let mut min_seq = u64::MAX;
         let mut max_seq = 0u64;
 
         for inputs in groups {
             let part = build_converted_bulk_part(inputs);
             min_ts = min_ts.min(part.min_timestamp);
             max_ts = max_ts.max(part.max_timestamp);
+            min_seq = min_seq.min(part.min_sequence);
             max_seq = max_seq.max(part.sequence);
             all_batches.push(part.batch);
         }
@@ -3161,6 +3817,7 @@ mod tests {
             all_batches,
             min_ts,
             max_ts,
+            min_seq,
             max_seq,
             groups.len(),
             &metadata,

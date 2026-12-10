@@ -16,17 +16,20 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use common_telemetry::{debug, info};
+use strum::AsRefStr;
 
 use crate::error::{Error, RdsTransactionRetryFailedSnafu, Result, UnexpectedSnafu};
 use crate::kv_backend::txn::{
     Compare, Txn as KvTxn, TxnOp, TxnOpResponse, TxnResponse as KvTxnResponse,
 };
-use crate::kv_backend::{KvBackend, TxnService};
+use crate::kv_backend::{
+    ClosableKvBackend, KvBackend, KvBackendCapabilities, TxnCapability, TxnService,
+};
 use crate::metrics::METRIC_META_TXN_REQUEST;
 use crate::rpc::KeyValue;
 use crate::rpc::store::{
@@ -52,6 +55,93 @@ mod mysql;
 pub use mysql::MySqlStore;
 
 const RDS_STORE_TXN_RETRY_COUNT: usize = 3;
+
+const EMPTY: &[u8] = &[0];
+
+/// Type of range template.
+#[derive(Debug, Clone, Copy, AsRefStr)]
+enum RangeTemplateType {
+    Point,
+    Range,
+    Full,
+    LeftBounded,
+    // Kept distinct for metrics; the SQL uses the same byte bounds as Range.
+    Prefix,
+}
+
+impl RangeTemplateType {
+    /// Builds the parameters using the bounds defined by [RangeRequest].
+    fn build_params(&self, key: Vec<u8>, range_end: Vec<u8>) -> Vec<Vec<u8>> {
+        match self {
+            RangeTemplateType::Point | RangeTemplateType::LeftBounded => vec![key],
+            RangeTemplateType::Range | RangeTemplateType::Prefix => vec![key, range_end],
+            RangeTemplateType::Full => vec![],
+        }
+    }
+}
+
+/// Templates for range request.
+#[derive(Debug, Clone)]
+struct RangeTemplate {
+    point: String,
+    range: String,
+    full: String,
+    left_bounded: String,
+}
+
+impl RangeTemplate {
+    /// Gets the template for the given type.
+    fn get(&self, typ: RangeTemplateType) -> &str {
+        match typ {
+            RangeTemplateType::Point => &self.point,
+            RangeTemplateType::Range | RangeTemplateType::Prefix => &self.range,
+            RangeTemplateType::Full => &self.full,
+            RangeTemplateType::LeftBounded => &self.left_bounded,
+        }
+    }
+
+    /// Adds limit to the template.
+    fn with_limit(template: &str, limit: i64) -> String {
+        if limit == 0 {
+            return format!("{};", template);
+        }
+        format!("{} LIMIT {};", template, limit)
+    }
+}
+
+fn is_prefix_range(start: &[u8], end: &[u8]) -> bool {
+    match (start.split_last(), end.split_last()) {
+        (Some((start_last, start_prefix)), Some((end_last, end_prefix))) => {
+            start_last.checked_add(1) == Some(*end_last) && start_prefix == end_prefix
+        }
+        _ => false,
+    }
+}
+
+/// Determine the template type for range request.
+fn range_template(key: &[u8], range_end: &[u8]) -> RangeTemplateType {
+    match (key, range_end) {
+        (_, &[]) => RangeTemplateType::Point,
+        (EMPTY, EMPTY) => RangeTemplateType::Full,
+        (_, EMPTY) => RangeTemplateType::LeftBounded,
+        (start, end) => {
+            if is_prefix_range(start, end) {
+                RangeTemplateType::Prefix
+            } else {
+                RangeTemplateType::Range
+            }
+        }
+    }
+}
+
+/// Maximum keys or key-value pairs per statement, read once on first use.
+/// `GREPTIME_RDS_BATCH_SIZE` accepts 1..=65_535; other values use 65_535.
+/// Each backend additionally caps writes by its bind-parameter limit.
+#[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
+pub(crate) static RDS_BATCH_SIZE: LazyLock<usize> = LazyLock::new(|| {
+    let value = std::env::var("GREPTIME_RDS_BATCH_SIZE").ok();
+    parse_batch_size(value.as_deref())
+});
 
 #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
 static RUSTLS_CRYPTO_PROVIDER_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
@@ -103,6 +193,9 @@ pub trait Executor: Send + Sync {
     }
 
     async fn txn_executor<'a>(&'a mut self) -> Result<Self::Transaction<'a>>;
+
+    /// Starts a read-only transaction whose plain reads share one snapshot.
+    async fn read_only_txn_executor<'a>(&'a mut self) -> Result<Self::Transaction<'a>>;
 }
 
 /// Transaction query executor for rds. It can execute queries in transaction or commit the transaction.
@@ -121,6 +214,11 @@ pub trait Transaction<'a>: Send + Sync {
 /// Factory for creating default and transaction query executors.
 #[async_trait::async_trait]
 pub trait ExecutorFactory<T: Executor>: Send + Sync {
+    /// Closes the connection pool to new acquisitions. This affects all shared pool handles.
+    /// MySQL waits for checked-out connections to be returned; PostgreSQL allows them to
+    /// finish and releases them when returned. Stop consumers before closing the backend.
+    async fn close(&self);
+
     async fn default_executor(&self) -> Result<T>;
 
     async fn txn_executor<'a>(&self, default_executor: &'a mut T) -> Result<T::Transaction<'a>>;
@@ -204,6 +302,8 @@ pub trait KvQueryExecutor<T: Executor> {
         Ok(PutResponse::default())
     }
 
+    /// Applies all writes atomically. Implementations that split a request across
+    /// statements must run them in one transaction, reusing the caller's transaction if present.
     async fn batch_put_with_query_executor(
         &self,
         query_executor: &mut ExecutorImpl<'_, T>,
@@ -489,6 +589,12 @@ where
     T: Executor + 'static,
     S: ExecutorFactory<T> + 'static,
 {
+    fn capabilities(&self) -> KvBackendCapabilities {
+        KvBackendCapabilities {
+            atomic_batch_put: true,
+        }
+    }
+
     fn name(&self) -> &str {
         T::name()
     }
@@ -580,9 +686,34 @@ where
         RdsTransactionRetryFailedSnafu {}.fail()
     }
 
-    fn max_txn_ops(&self) -> usize {
-        self.max_txn_ops
+    fn txn_capability(&self) -> Option<TxnCapability> {
+        Some(TxnCapability {
+            max_ops: self.max_txn_ops,
+        })
     }
+}
+
+#[async_trait::async_trait]
+impl<T, S, R> ClosableKvBackend for RdsStore<T, S, R>
+where
+    R: 'static,
+    Self: KvQueryExecutor<T> + Send + Sync,
+    T: Executor + 'static,
+    S: ExecutorFactory<T> + 'static,
+{
+    async fn close(&self) -> Result<()> {
+        self.executor_factory.close().await;
+        Ok(())
+    }
+}
+
+/// Parses an optional row limit without exceeding the statement's parameter budget.
+#[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
+fn parse_batch_size(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.parse().ok())
+        .filter(|size| (1..=u16::MAX as usize).contains(size))
+        .unwrap_or(u16::MAX as usize)
 }
 
 /// Checks if the transaction operations are the same type.
@@ -617,4 +748,51 @@ macro_rules! record_rds_sql_execute_elapsed {
                     .observe(timer.elapsed().as_millis() as f64);
             })
     }};
+}
+
+#[cfg(all(test, any(feature = "pg_kvbackend", feature = "mysql_kvbackend")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_batch_size() {
+        for (value, expected) in [
+            (None, 65_535),
+            (Some("1"), 1),
+            (Some("1024"), 1024),
+            (Some("65535"), 65_535),
+            (Some("0"), 65_535),
+            (Some("65536"), 65_535),
+            (Some("-1"), 65_535),
+            (Some("invalid"), 65_535),
+            (Some(""), 65_535),
+            (Some("18446744073709551616"), 65_535),
+        ] {
+            assert_eq!(parse_batch_size(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn test_range_bounds_preserve_metric_labels() {
+        let cases: &[(&[u8], &[u8], &str)] = &[
+            (b"key", b"", "Point"),
+            (b"\0", b"\0", "Full"),
+            (b"key", b"\0", "LeftBounded"),
+            (b"", b"\0", "LeftBounded"),
+            (b"\xff\xff", b"\0", "LeftBounded"),
+            (b"prefix/", b"prefix0", "Prefix"),
+            (b"a", b"z", "Range"),
+            (b"a\xff", b"b", "Range"),
+            // A last byte of 0xff must not wrap to zero for reversed bounds.
+            (b"a\xff", b"a\0", "Range"),
+        ];
+
+        for &(key, range_end, expected) in cases {
+            assert_eq!(
+                range_template(key, range_end).as_ref(),
+                expected,
+                "key={key:?}, range_end={range_end:?}"
+            );
+        }
+    }
 }

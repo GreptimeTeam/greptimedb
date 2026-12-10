@@ -15,15 +15,17 @@
 mod checked;
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use bytes::BufMut;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::{Value, ValueRef};
+use fxhash::FxHasher;
 use memcomparable::{Deserializer, Serializer};
 use serde::{Deserialize, Serialize};
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
@@ -39,30 +41,29 @@ use crate::row_converter::dense::SortField;
 pub use crate::row_converter::sparse::checked::SparsePrimaryKeyView;
 use crate::row_converter::{CompositeValues, PrimaryKeyCodec, PrimaryKeyFilter};
 
-/// A codec for sparse key of metrics.
+/// A codec for sparse keys with reserved table ID and TSID columns.
 ///
 /// ## Encoding format
 /// Each primary key is encoded as a sequence of `(column_id, value)` pairs:
-/// - The first two fields are always the reserved `table_id` (uint32) and `tsid` (uint64).
-/// - User-defined labels follow, sorted by **column name** in lexicographical order.
-/// - Null values are omitted (not encoded).
+/// - Keys start with reserved `table_id` (uint32) and `tsid` (uint64).
+/// - String tags follow the reserved prefix; null tags are omitted.
 ///
 /// The `column_id` is encoded as a 4-byte big-endian integer, and the value is encoded
 /// using memcomparable serialization.
 ///
-/// `decode_leftmost` always decodes the first value from the encoded bytes (i.e., the
-/// `table_id` field).
+/// `decode_leftmost` returns the reserved `table_id` value.
 ///
 /// ## Requirements
-/// It requires the input primary key columns are sorted by the column name in lexicographical order.
-/// It encodes the column id of the physical region.
+/// Encoders supply columns in the layout's order using stable physical-region IDs.
+/// New keys keep the longest prefix of whole labels that fits [`MAX_SPARSE_KEY_BYTES`].
 #[derive(Clone, Debug)]
 pub struct SparsePrimaryKeyCodec {
     inner: Arc<SparsePrimaryKeyCodecInner>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SparsePrimaryKeyCodecInner {
+    fields: Option<Vec<(ColumnId, SortField)>>,
     // Internal fields
     table_id_field: SortField,
     // Internal fields
@@ -136,6 +137,13 @@ pub const RESERVED_COLUMN_ID_TSID: ColumnId = ReservedColumnId::tsid();
 pub const RESERVED_COLUMN_ID_TABLE_ID: ColumnId = ReservedColumnId::table_id();
 /// The size of the column id in the encoded sparse row.
 pub const COLUMN_ID_ENCODE_SIZE: usize = 4;
+/// Maximum size of a newly encoded sparse primary key, including its reserved prefix.
+pub const MAX_SPARSE_KEY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Column ID, non-null and nonempty markers, plus nine bytes per eight string bytes.
+fn encoded_label_len(value_len: usize) -> usize {
+    6 + value_len.div_ceil(8) * 9
+}
 
 // Fixed byte offsets for reserved columns in the sparse encoding.
 // Layout: [table_id_col_id: 4B][marker: 1B][table_id: 4B][tsid_col_id: 4B][marker: 1B][tsid: 8B]
@@ -145,6 +153,74 @@ const TABLE_ID_VALUE_OFFSET: usize = COLUMN_ID_ENCODE_SIZE;
 const TSID_VALUE_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SIZE;
 /// Byte offset where tag columns start (after 9-byte table_id + 13-byte tsid entries).
 const TAGS_START_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SIZE + 9;
+
+/// Reads IDs from a sparse key whose encoding has already been established.
+pub fn read_prevalidated_series_ids(key: &[u8]) -> Option<(u32, u64)> {
+    let prefix = key.first_chunk::<TAGS_START_OFFSET>()?;
+    let table_id = u32::from_be_bytes(prefix[TABLE_ID_VALUE_OFFSET + 1..].first_chunk().copied()?);
+    let tsid = u64::from_be_bytes(prefix[TSID_VALUE_OFFSET + 1..].first_chunk().copied()?);
+    Some((table_id, tsid))
+}
+
+/// Validates complete sparse keys without materializing their values.
+///
+/// Scratch buffers retain capacity between keys; validation does not depend on region metadata.
+#[derive(Default)]
+pub struct SparsePrimaryKeyValidator {
+    column_ids: Vec<ColumnId>,
+    label_buf: Vec<u8>,
+}
+
+impl SparsePrimaryKeyValidator {
+    /// Checks the prefix, all label framing and UTF-8, and rejects duplicate or reserved labels.
+    pub fn validate(&mut self, bytes: &[u8]) -> Result<()> {
+        self.column_ids.clear();
+        validate_prefix(bytes)?;
+        let mut remaining = &bytes[TAGS_START_OFFSET..];
+        while !remaining.is_empty() {
+            let id = remaining.first_chunk::<COLUMN_ID_ENCODE_SIZE>().context(
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "truncated label column id",
+                },
+            )?;
+            let column_id = u32::from_be_bytes(*id);
+            ensure!(
+                !ReservedColumnId::is_reserved(column_id),
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "reserved column id in sparse labels",
+                }
+            );
+            self.column_ids.push(column_id);
+            let encoded = &remaining[COLUMN_ID_ENCODE_SIZE..];
+            let (length, ascii) = crate::row_converter::encoded_string_info::<true>(encoded)
+                .context(DeserializeFieldSnafu)?;
+            let encoded = &encoded[..length];
+            // Framing is already checked; ASCII needs no unchunking to establish valid UTF-8.
+            if !ascii {
+                self.label_buf.clear();
+                self.label_buf.reserve(length);
+                Deserializer::new(&encoded[1..])
+                    .read_bytes_into(&mut self.label_buf)
+                    .context(DeserializeFieldSnafu)?;
+                std::str::from_utf8(&self.label_buf).map_err(|_| {
+                    InvalidSparsePrimaryKeySnafu {
+                        reason: "label is not valid UTF-8",
+                    }
+                    .build()
+                })?;
+            }
+            remaining = &remaining[COLUMN_ID_ENCODE_SIZE + length..];
+        }
+        self.column_ids.sort_unstable();
+        ensure!(
+            !self.column_ids.windows(2).any(|pair| pair[0] == pair[1]),
+            InvalidSparsePrimaryKeySnafu {
+                reason: "duplicate column id in sparse key",
+            }
+        );
+        Ok(())
+    }
+}
 
 /// Inline capacity for the small-vec fast path of [`SparseOffsetsCache`].
 ///
@@ -225,6 +301,7 @@ impl SparsePrimaryKeyCodec {
         let columns = columns_ids.collect();
         Self {
             inner: Arc::new(SparsePrimaryKeyCodecInner {
+                fields: None,
                 table_id_field: SortField::new(ConcreteDataType::uint32_datatype()),
                 tsid_field: SortField::new(ConcreteDataType::uint64_datatype()),
                 label_field: SortField::new(ConcreteDataType::string_datatype()),
@@ -235,7 +312,16 @@ impl SparsePrimaryKeyCodec {
 
     /// Creates a new [`SparsePrimaryKeyCodec`] instance.
     pub fn new(region_metadata: &RegionMetadataRef) -> Self {
-        Self::from_columns(region_metadata.primary_key_columns().map(|c| c.column_id))
+        let fields = region_metadata
+            .primary_key_columns()
+            .map(|c| {
+                (
+                    c.column_id,
+                    SortField::new(c.column_schema.data_type.clone()),
+                )
+            })
+            .collect();
+        Self::with_fields(fields)
     }
 
     /// Returns a new [`SparsePrimaryKeyCodec`] instance.
@@ -244,6 +330,7 @@ impl SparsePrimaryKeyCodec {
     pub fn schemaless() -> Self {
         Self {
             inner: Arc::new(SparsePrimaryKeyCodecInner {
+                fields: None,
                 table_id_field: SortField::new(ConcreteDataType::uint32_datatype()),
                 tsid_field: SortField::new(ConcreteDataType::uint64_datatype()),
                 label_field: SortField::new(ConcreteDataType::string_datatype()),
@@ -252,27 +339,20 @@ impl SparsePrimaryKeyCodec {
         }
     }
 
-    /// Creates a new [`SparsePrimaryKeyCodec`] instance with additional label `fields`.
+    /// Creates a schema-aware sparse codec.
     pub fn with_fields(fields: Vec<(ColumnId, SortField)>) -> Self {
-        Self {
-            inner: Arc::new(SparsePrimaryKeyCodecInner {
-                columns: Some(fields.iter().map(|f| f.0).collect()),
-                table_id_field: SortField::new(ConcreteDataType::uint32_datatype()),
-                tsid_field: SortField::new(ConcreteDataType::uint64_datatype()),
-                label_field: SortField::new(ConcreteDataType::string_datatype()),
-            }),
-        }
+        let mut codec = Self::from_columns(fields.iter().map(|f| f.0));
+        Arc::make_mut(&mut codec.inner).fields = Some(fields);
+        codec
     }
 
     /// Returns the field of the given column id.
     fn get_field(&self, column_id: ColumnId) -> Option<&SortField> {
-        // if the `columns` is not specified, all unknown columns is primary key(label field).
         if let Some(columns) = &self.inner.columns
             && !columns.contains(&column_id)
         {
             return None;
         }
-
         match column_id {
             RESERVED_COLUMN_ID_TABLE_ID => Some(&self.inner.table_id_field),
             RESERVED_COLUMN_ID_TSID => Some(&self.inner.tsid_field),
@@ -285,13 +365,19 @@ impl SparsePrimaryKeyCodec {
     where
         I: Iterator<Item = (ColumnId, ValueRef<'a>)>,
     {
-        let mut serializer = Serializer::new(buffer);
         for (column_id, value) in row {
             if value.is_null() {
                 continue;
             }
 
             if let Some(field) = self.get_field(column_id) {
+                if let ValueRef::String(value) = &value
+                    && encoded_label_len(value.len())
+                        > MAX_SPARSE_KEY_BYTES.saturating_sub(buffer.len())
+                {
+                    break;
+                }
+                let mut serializer = Serializer::new(&mut *buffer);
                 column_id
                     .serialize(&mut serializer)
                     .context(SerializeFieldSnafu)?;
@@ -304,13 +390,28 @@ impl SparsePrimaryKeyCodec {
         Ok(())
     }
 
+    /// Appends raw labels to a sparse key, stopping before the first label that does not fit.
     pub fn encode_raw_tag_value<'a, I>(&self, row: I, buffer: &mut Vec<u8>) -> Result<()>
     where
         I: Iterator<Item = (ColumnId, &'a [u8])>,
     {
+        self.encode_raw_tags(row, buffer, MAX_SPARSE_KEY_BYTES);
+        Ok(())
+    }
+
+    fn encode_raw_tags<'a>(
+        &self,
+        row: impl Iterator<Item = (ColumnId, &'a [u8])>,
+        buffer: &mut Vec<u8>,
+        max_end: usize,
+    ) {
         for (tag_column_id, tag_value) in row {
             let value_len = tag_value.len();
-            buffer.reserve(6 + value_len.div_ceil(8) * 9);
+            let encoded_len = encoded_label_len(value_len);
+            if encoded_len > max_end.saturating_sub(buffer.len()) {
+                break;
+            }
+            buffer.reserve(encoded_len);
             buffer.put_u32(tag_column_id);
             buffer.put_u8(1);
             buffer.put_u8(!tag_value.is_empty() as u8);
@@ -337,7 +438,6 @@ impl SparsePrimaryKeyCodec {
                 buffer.put_u8(remainder as u8);
             }
         }
-        Ok(())
     }
 
     /// Encodes the given bytes into a [`SparseValues`].
@@ -349,6 +449,25 @@ impl SparsePrimaryKeyCodec {
         buffer.put_u32(RESERVED_COLUMN_ID_TSID);
         buffer.put_u8(1);
         buffer.put_u64(tsid);
+        Ok(())
+    }
+
+    /// Appends the reserved `(table_id, tsid)` prefix followed by ordered non-null raw tag values.
+    ///
+    /// Callers must pass non-null tags in the destination primary-key layout order.
+    pub fn encode_raw<'a, I>(
+        &self,
+        table_id: u32,
+        tsid: u64,
+        ordered_tags: I,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (ColumnId, &'a [u8])>,
+    {
+        let max_end = buffer.len().saturating_add(MAX_SPARSE_KEY_BYTES);
+        self.encode_internal(table_id, tsid, buffer)?;
+        self.encode_raw_tags(ordered_tags.into_iter(), buffer, max_end);
         Ok(())
     }
 
@@ -405,32 +524,50 @@ impl SparsePrimaryKeyCodec {
 
     /// Decodes the given bytes into a [`SparseValues`].
     fn decode_sparse(&self, bytes: &[u8]) -> Result<SparseValues> {
-        let mut deserializer = Deserializer::new(bytes);
         let mut values = SparseValues::with_capacity(16);
-
-        let column_id = u32::deserialize(&mut deserializer).context(DeserializeFieldSnafu)?;
-        let value = self.inner.table_id_field.deserialize(&mut deserializer)?;
-        values.insert(column_id, value);
-
-        let column_id = u32::deserialize(&mut deserializer).context(DeserializeFieldSnafu)?;
-        let value = self.inner.tsid_field.deserialize(&mut deserializer)?;
-        values.insert(column_id, value);
-        while deserializer.has_remaining() {
-            let column_id = u32::deserialize(&mut deserializer).context(DeserializeFieldSnafu)?;
-            let value = self.inner.label_field.deserialize(&mut deserializer)?;
+        let (table_id, tsid) = self.decode_ids(bytes)?;
+        values.insert(RESERVED_COLUMN_ID_TABLE_ID, Value::UInt32(table_id));
+        values.insert(RESERVED_COLUMN_ID_TSID, Value::UInt64(tsid));
+        let mut remaining = &bytes[TAGS_START_OFFSET..];
+        while !remaining.is_empty() {
+            let id = remaining.first_chunk::<COLUMN_ID_ENCODE_SIZE>().context(
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "truncated label column id",
+                },
+            )?;
+            let column_id = u32::from_be_bytes(*id);
+            ensure!(
+                !ReservedColumnId::is_reserved(column_id),
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "reserved column id in sparse labels"
+                }
+            );
+            let encoded = &remaining[COLUMN_ID_ENCODE_SIZE..];
+            let length =
+                crate::row_converter::encoded_string_len(encoded).context(DeserializeFieldSnafu)?;
+            let value = self
+                .inner
+                .label_field
+                .deserialize(&mut Deserializer::new(&encoded[..length]))?;
+            ensure!(
+                values.get(&column_id).is_none(),
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "duplicate column id in sparse key",
+                }
+            );
             values.insert(column_id, value);
+            remaining = &encoded[length..];
         }
-
         Ok(values)
     }
 
-    /// Decodes the given bytes into a [`Value`].
+    /// Decodes the reserved table ID from the key prefix.
     fn decode_leftmost(&self, bytes: &[u8]) -> Result<Option<Value>> {
-        let mut deserializer = Deserializer::new(bytes);
-        // Skip the column id.
-        deserializer.advance(COLUMN_ID_ENCODE_SIZE);
-        let value = self.inner.table_id_field.deserialize(&mut deserializer)?;
-        Ok(Some(value))
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        self.decode_ids(bytes)
+            .map(|(table_id, _)| Some(Value::UInt32(table_id)))
     }
 
     /// Returns the offset of the given column id in the given primary key.
@@ -529,11 +666,18 @@ impl SparsePrimaryKeyCodec {
 }
 
 impl PrimaryKeyCodec for SparsePrimaryKeyCodec {
-    fn encode_key_value(&self, _key_value: &KeyValue, _buffer: &mut Vec<u8>) -> Result<()> {
-        UnsupportedOperationSnafu {
-            err_msg: "The encode_key_value method is not supported in SparsePrimaryKeyCodec.",
-        }
-        .fail()
+    fn encode_key_value(&self, key_value: &KeyValue, buffer: &mut Vec<u8>) -> Result<()> {
+        let fields = self
+            .inner
+            .fields
+            .as_ref()
+            .context(UnsupportedOperationSnafu {
+                err_msg: "raw row encoding requires primary key metadata",
+            })?;
+        self.encode_to_vec(
+            fields.iter().map(|f| f.0).zip(key_value.primary_keys()),
+            buffer,
+        )
     }
 
     fn encode_values(&self, values: &[(ColumnId, Value)], buffer: &mut Vec<u8>) -> Result<()> {
@@ -578,6 +722,60 @@ impl PrimaryKeyCodec for SparsePrimaryKeyCodec {
 
     fn decode_leftmost(&self, bytes: &[u8]) -> Result<Option<Value>> {
         self.decode_leftmost(bytes)
+    }
+}
+
+fn validate_prefix(pk: &[u8]) -> Result<()> {
+    ensure!(
+        pk.len() >= TAGS_START_OFFSET
+            && pk[..COLUMN_ID_ENCODE_SIZE] == RESERVED_COLUMN_ID_TABLE_ID.to_be_bytes()
+            && pk[TSID_VALUE_OFFSET - COLUMN_ID_ENCODE_SIZE..TSID_VALUE_OFFSET]
+                == RESERVED_COLUMN_ID_TSID.to_be_bytes()
+            && pk[TABLE_ID_VALUE_OFFSET] == 1
+            && pk[TSID_VALUE_OFFSET] == 1,
+        InvalidSparsePrimaryKeySnafu {
+            reason: "invalid table_id/tsid prefix"
+        }
+    );
+    Ok(())
+}
+
+/// Deterministic 64-bit hash generator for `__tsid` from sorted tag pairs.
+#[derive(Default)]
+pub struct TsidGenerator {
+    hasher: FxHasher,
+}
+
+impl TsidGenerator {
+    /// Computes the metric TSID from non-null tags sorted by name, retaining empty values.
+    pub fn from_sorted_tags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> u64 {
+        let mut names = Self::default();
+        for (name, _) in tags.clone() {
+            names.write_str(name);
+        }
+        let mut values = Self::new(names.finish());
+        for (_, value) in tags {
+            values.write_str(value);
+        }
+        values.finish()
+    }
+
+    /// Creates a [`TsidGenerator`] seeded with a precomputed label-name hash.
+    pub fn new(label_name_hash: u64) -> Self {
+        let mut hasher = FxHasher::default();
+        hasher.write_u64(label_name_hash);
+        Self { hasher }
+    }
+
+    /// Writes a label name or value into the TSID hash stream.
+    pub fn write_str(&mut self, value: &str) {
+        self.hasher.write(value.as_bytes());
+        self.hasher.write_u8(0xff);
+    }
+
+    /// Returns the finished 64-bit TSID hash.
+    pub fn finish(&mut self) -> u64 {
+        self.hasher.finish()
     }
 }
 
@@ -792,12 +990,88 @@ mod tests {
                 .encode_to_vec([(1, ValueRef::String(&label))].into_iter(), &mut expected)
                 .unwrap();
             actual.clear();
-            codec.encode_internal(42, 7, &mut actual).unwrap();
             codec
-                .encode_raw_tag_value([(1, label.as_bytes())].into_iter(), &mut actual)
+                .encode_raw(42, 7, [(1, label.as_bytes())], &mut actual)
                 .unwrap();
             assert_eq!(actual, expected, "label length {len}");
         }
+
+        let mut appended = b"prefix".to_vec();
+        let mut expected = b"prefix".to_vec();
+        let utf8_label = "1234567🦀_multi_chunk";
+        codec
+            .encode_to_vec(
+                [
+                    (RESERVED_COLUMN_ID_TABLE_ID, ValueRef::UInt32(99)),
+                    (RESERVED_COLUMN_ID_TSID, ValueRef::UInt64(1234)),
+                    (2, ValueRef::String("")),
+                    (5, ValueRef::String(utf8_label)),
+                ]
+                .into_iter(),
+                &mut expected,
+            )
+            .unwrap();
+        codec
+            .encode_raw(
+                99,
+                1234,
+                [(2, b"".as_slice()), (5, utf8_label.as_bytes())],
+                &mut appended,
+            )
+            .unwrap();
+        assert_eq!(appended, expected);
+    }
+
+    #[test]
+    fn sparse_encoding_stops_at_the_key_size_limit() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let large_label = "x".repeat((MAX_SPARSE_KEY_BYTES - TAGS_START_OFFSET - 6) / 9 * 8);
+        let labels = [(1, large_label.as_str()), (2, "suffix")];
+
+        let mut raw = Vec::new();
+        codec
+            .encode_raw(
+                42,
+                7,
+                labels.map(|(id, value)| (id, value.as_bytes())),
+                &mut raw,
+            )
+            .unwrap();
+        assert_eq!(MAX_SPARSE_KEY_BYTES, raw.len());
+
+        let mut typed = Vec::new();
+        codec.encode_internal(42, 7, &mut typed).unwrap();
+        codec
+            .encode_to_vec(
+                labels
+                    .map(|(id, value)| (id, ValueRef::String(value)))
+                    .into_iter(),
+                &mut typed,
+            )
+            .unwrap();
+        assert_eq!(raw, typed);
+        let decoded = codec.decode_sparse(&raw).unwrap();
+        assert_eq!(codec.decode_ids(&raw).unwrap(), (42, 7));
+        assert!(decoded.get(&1).is_some());
+        assert!(decoded.get(&2).is_none());
+
+        let mut skipped = Vec::new();
+        codec
+            .encode_raw(
+                42,
+                7,
+                [
+                    (3, b"first".as_slice()),
+                    (1, large_label.as_bytes()),
+                    (2, b"suffix"),
+                ],
+                &mut skipped,
+            )
+            .unwrap();
+        let decoded = codec.decode_sparse(&skipped).unwrap();
+        assert!(decoded.get(&3).is_some());
+        assert!(decoded.get(&1).is_none());
+        assert!(decoded.get(&2).is_none());
     }
 
     #[test]
@@ -846,6 +1120,12 @@ mod tests {
         assert!(!buffer.is_empty());
         let result = codec.decode_leftmost(&buffer).unwrap().unwrap();
         assert_eq!(result, Value::UInt32(42));
+        assert_eq!(codec.decode_leftmost(&[]).unwrap(), None);
+        assert!(
+            codec
+                .decode_leftmost(&buffer[..TAGS_START_OFFSET - 1])
+                .is_err()
+        );
     }
 
     #[test]
@@ -861,6 +1141,132 @@ mod tests {
         invalid[0..4].copy_from_slice(&1_u32.to_be_bytes());
         assert!(codec.decode_ids(&invalid).is_err());
         assert!(codec.decode_ids(&buffer[..buffer.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn test_sparse_validator_matches_decoder() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+        let mut prefix = Vec::new();
+        codec.encode_internal(0, 0, &mut prefix).unwrap();
+        let mut cases = vec![prefix.clone()];
+        let mut max_prefix = Vec::new();
+        codec
+            .encode_internal(u32::MAX, u64::MAX, &mut max_prefix)
+            .unwrap();
+        cases.push(max_prefix);
+
+        for label in ["", "a", "12345678", "123456789", "1234567🦀末尾", "日本語"]
+            .into_iter()
+            .map(String::from)
+            .chain([
+                "a".repeat(128),
+                format!("{}🦀", "a".repeat(127)),
+                format!("🦀{}", "a".repeat(127)),
+            ])
+        {
+            let mut key = prefix.clone();
+            codec
+                .encode_raw_tag_value([(37, label.as_bytes())].into_iter(), &mut key)
+                .unwrap();
+            assert!(validator.validate(&key).is_ok());
+            cases.push(key);
+        }
+
+        // Null labels, unknown IDs and arbitrary label order are accepted by the decoder.
+        let mut labels = prefix.clone();
+        labels.extend_from_slice(&12_u32.to_be_bytes());
+        labels.push(0);
+        codec
+            .encode_raw_tag_value(
+                [(999, b"unknown".as_slice()), (0, b"first".as_slice())].into_iter(),
+                &mut labels,
+            )
+            .unwrap();
+        assert!(validator.validate(&labels).is_ok());
+        cases.push(labels.clone());
+
+        // Padding outside the significant bytes has never been required to be zero.
+        let mut padded = cases[3].clone();
+        let padding_offset = padded.len() - 2;
+        padded[padding_offset] = 0xff;
+        assert!(codec.decode(&padded).is_ok());
+        assert!(validator.validate(&padded).is_ok());
+        cases.push(padded);
+
+        for id in [
+            12,
+            RESERVED_COLUMN_ID_TABLE_ID,
+            RESERVED_COLUMN_ID_TSID,
+            u32::MAX,
+        ] {
+            let mut invalid = labels.clone();
+            invalid.extend_from_slice(&id.to_be_bytes());
+            invalid.push(0);
+            assert!(codec.decode(&invalid).is_err());
+            assert!(validator.validate(&invalid).is_err());
+            cases.push(invalid);
+        }
+        for label in [
+            b"\xff".as_slice(),
+            b"\xc0\xaf",
+            b"\xed\xa0\x80",
+            b"1234567\xf4\x90\x80\x80",
+        ] {
+            let mut invalid = prefix.clone();
+            codec
+                .encode_raw_tag_value([(37, label)].into_iter(), &mut invalid)
+                .unwrap();
+            assert!(codec.decode(&invalid).is_err());
+            assert!(validator.validate(&invalid).is_err());
+            cases.push(invalid);
+        }
+
+        // Reuse the same scratch state across successes and failures, including every
+        // truncation and byte substitution in this corpus of framing and UTF-8 boundaries.
+        let mut compare = |bytes: &[u8]| {
+            assert_eq!(
+                validator.validate(bytes).is_ok(),
+                codec.decode(bytes).is_ok(),
+                "{bytes:02x?}"
+            );
+        };
+        for key in cases {
+            compare(&key);
+            for end in 0..key.len() {
+                compare(&key[..end]);
+            }
+            for offset in 0..key.len() {
+                let mut mutated = key.clone();
+                for byte in 0..=u8::MAX {
+                    mutated[offset] = byte;
+                    compare(&mutated);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sparse_validator_reuses_state_for_unordered_columns() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut validator = SparsePrimaryKeyValidator::default();
+        for num_tags in [512, 32, 1] {
+            let mut key = Vec::new();
+            codec.encode_internal(0, 0, &mut key).unwrap();
+            codec
+                .encode_raw_tag_value(
+                    (0..num_tags).map(|index| (index * 17 % num_tags, "1234567🦀".as_bytes())),
+                    &mut key,
+                )
+                .unwrap();
+            assert!(validator.validate(&key).is_ok());
+
+            let mut duplicate = key.clone();
+            duplicate.extend_from_slice(&0_u32.to_be_bytes());
+            duplicate.push(0);
+            assert!(validator.validate(&duplicate).is_err());
+            assert!(validator.validate(&key).is_ok());
+        }
     }
 
     #[test]

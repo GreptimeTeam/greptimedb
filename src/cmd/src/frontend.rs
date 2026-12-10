@@ -27,10 +27,10 @@ use catalog::kvbackend::{
     CachedKvBackendBuilder, CatalogManagerConfiguratorRef, KvBackendCatalogManagerBuilder,
     new_read_only_meta_kv_backend,
 };
-use catalog::process_manager::ProcessManager;
 use clap::Parser;
 use client::client_manager::NodeClients;
 use common_base::Plugins;
+use common_base::secrets::SecretString;
 use common_config::{Configurable, DEFAULT_DATA_HOME};
 use common_error::ext::BoxedError;
 use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
@@ -52,7 +52,6 @@ use plugins::frontend::context::{
     CatalogManagerConfigureContext, DistributedCatalogManagerConfigureContext,
 };
 use plugins::options::PluginOptionsDeserializerImpl;
-use servers::addrs;
 use servers::grpc::GrpcOptions;
 use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
@@ -212,6 +211,10 @@ pub struct StartCommand {
     internal_grpc_server_addr: Option<String>,
     #[clap(long)]
     http_addr: Option<String>,
+    /// The address to bind the dedicated public HTTP API server. Setting this
+    /// flag also enables the API server.
+    #[clap(long)]
+    http_api_server_addr: Option<String>,
     #[clap(long)]
     http_timeout: Option<u64>,
     #[clap(long)]
@@ -233,7 +236,7 @@ pub struct StartCommand {
     #[clap(long)]
     tls_watch: bool,
     #[clap(long)]
-    user_provider: Option<String>,
+    user_provider: Option<SecretString>,
     #[clap(long)]
     disable_dashboard: Option<bool>,
     #[clap(long, default_value = "GREPTIMEDB_FRONTEND")]
@@ -299,6 +302,11 @@ impl StartCommand {
 
         if let Some(disable_dashboard) = self.disable_dashboard {
             opts.http.disable_dashboard = disable_dashboard;
+        }
+
+        if let Some(addr) = &self.http_api_server_addr {
+            opts.http.api_server_addr.clone_from(addr);
+            opts.http.enable_api_server = true;
         }
 
         if let Some(addr) = &self.grpc_bind_addr {
@@ -376,7 +384,8 @@ impl StartCommand {
             &opts.component.tracing,
             opts.component.node_id.clone(),
             Some(&opts.component.slow_query),
-        );
+        )
+        .context(crate::error::InitLoggingSnafu)?;
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
@@ -456,7 +465,9 @@ impl StartCommand {
         )
         .context(error::BuildCacheRegistrySnafu)?;
 
-        if let Some(plugin_cache_builder) = plugins::frontend::configure_cache_registry(&plugins) {
+        if let Some(plugin_cache_builder) =
+            plugins::frontend::configure_cache_registry(&plugins, cached_meta_backend.clone())
+        {
             layered_cache_builder =
                 layered_cache_builder.add_cache_registry(plugin_cache_builder.build());
         }
@@ -479,10 +490,7 @@ impl StartCommand {
         ));
         plugins.insert::<InformationExtensionRef>(information_extension.clone());
 
-        let process_manager = Arc::new(ProcessManager::new(
-            addrs::resolve_addr(&opts.grpc.bind_addr, Some(&opts.grpc.server_addr)),
-            Some(meta_client.clone()),
-        ));
+        let process_manager = opts.create_process_manager(Some(meta_client.clone()));
 
         let builder = KvBackendCatalogManagerBuilder::new(
             information_extension,
@@ -643,7 +651,6 @@ mod tests {
     use common_config::ENV_VAR_SEP;
     use common_test_util::temp_dir::create_named_temp_file;
     use servers::grpc::GrpcOptions;
-    use servers::http::HttpOptions;
 
     use super::*;
     use crate::options::GlobalOptions;
@@ -770,6 +777,7 @@ mod tests {
         assert_eq!(ReadableSize::mb(64), opts.http.body_limit);
         assert_eq!(opts.mysql.addr, "127.0.0.1:5678");
         assert_eq!(opts.postgres.addr, "127.0.0.1:5432");
+        assert_eq!(ReadableSize::mb(64), opts.postgres.max_copy_in_payload);
 
         let internal_grpc = opts.internal_grpc.as_ref().unwrap();
         assert_eq!(internal_grpc.bind_addr, "127.0.0.1:4010");
@@ -779,12 +787,7 @@ mod tests {
 
         assert_eq!(opts.grpc.bind_addr, default_opts.grpc.bind_addr);
         assert!(opts.mysql.enable);
-        assert_eq!(opts.mysql.runtime_size, default_opts.mysql.runtime_size);
         assert!(opts.postgres.enable);
-        assert_eq!(
-            opts.postgres.runtime_size,
-            default_opts.postgres.runtime_size
-        );
         assert!(opts.opentsdb.enable);
 
         assert!(!opts.influxdb.enable);
@@ -798,6 +801,9 @@ mod tests {
             addr = "127.0.0.1:4000"
             timeout = "0s"
             body_limit = "2GB"
+
+            [postgres]
+            max_copy_in_payload = "128MB"
 
             [opentsdb]
             enable = false
@@ -820,6 +826,7 @@ mod tests {
         assert_eq!(Duration::from_secs(0), fe_opts.http.timeout);
 
         assert_eq!(ReadableSize::gb(2), fe_opts.http.body_limit);
+        assert_eq!(ReadableSize::mb(128), fe_opts.postgres.max_copy_in_payload);
 
         assert_eq!("debug", fe_opts.logging.level.as_ref().unwrap());
         assert_eq!(
@@ -830,16 +837,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_try_from_start_command_to_anymap() {
-        let fe_opts = frontend::frontend::FrontendOptions {
-            http: HttpOptions {
-                disable_dashboard: false,
-                ..Default::default()
-            },
-            meta_client: Some(MetaClientOptions::default()),
-            user_provider: Some("static_user_provider:cmd:test=test".to_string()),
-            ..Default::default()
-        };
+    async fn test_user_provider_cli_redacts_passwords() {
+        let command = StartCommand::try_parse_from([
+            "frontend",
+            "--user-provider",
+            "static_user_provider:cmd:test=cli-secret",
+        ])
+        .unwrap();
+        let debug = format!("{command:#?}");
+        assert!(!debug.contains("cli-secret"));
+        assert!(debug.contains("[REDACTED]"));
+
+        let mut fe_opts = command.load_options(&Default::default()).unwrap().component;
+        // Downstream frontend plugins require a meta client outside standalone mode.
+        fe_opts.meta_client = Some(MetaClientOptions::default());
 
         let mut plugins = Plugins::new();
         plugins::setup_frontend_plugins_pre_build(&mut plugins, &[], &fe_opts, None)
@@ -850,7 +861,7 @@ mod tests {
         let result = provider
             .authenticate(
                 Identity::UserId("test", None),
-                Password::PlainText("test".to_string().into()),
+                Password::PlainText("cli-secret".to_string().into()),
             )
             .await;
         let _ = result.unwrap();
@@ -910,11 +921,11 @@ mod tests {
                     Some("127.0.0.1:14002"),
                 ),
                 (
-                    // mysql.runtime_size = 11
+                    // mysql.prepared_stmt_cache_size = 11
                     [
                         env_prefix.to_string(),
                         "mysql".to_uppercase(),
-                        "runtime_size".to_uppercase(),
+                        "prepared_stmt_cache_size".to_uppercase(),
                     ]
                     .join(ENV_VAR_SEP),
                     Some("11"),
@@ -951,7 +962,7 @@ mod tests {
                 let fe_opts = command.load_options(&Default::default()).unwrap().component;
 
                 // Should be read from env, env > default values.
-                assert_eq!(fe_opts.mysql.runtime_size, 11);
+                assert_eq!(fe_opts.mysql.prepared_stmt_cache_size, 11);
                 assert_eq!(
                     fe_opts.meta_client.unwrap().metasrv_addrs,
                     vec![

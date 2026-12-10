@@ -61,12 +61,16 @@ lazy_static! {
         .with_label_values(&["parse_sql"]);
     pub static ref PARSE_PROMQL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["parse_promql"]);
+    pub(crate) static ref ANALYZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["analyze_logicalplan"]);
     pub static ref OPTIMIZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_logicalplan"]);
     pub static ref OPTIMIZE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_physicalplan"]);
     pub static ref CREATE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["create_physicalplan"]);
+    pub(crate) static ref BUILD_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
+        .with_label_values(&["build_physicalplan"]);
     pub static ref EXEC_PLAN_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["execute_plan"]);
     pub static ref MERGE_SCAN_POLL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
@@ -119,6 +123,30 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Slices looked up by the slice aggregate cache, labeled with the result.
+    pub static ref SLICE_AGG_CACHE_SLICES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_slices_total",
+        "slices looked up by the slice aggregate cache",
+        &["result"]
+    )
+    .unwrap();
+
+    /// Aggregations over a region scan that the slice aggregate cache did not rewrite,
+    /// labeled with the reason.
+    pub static ref SLICE_AGG_CACHE_SKIPPED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_slice_agg_cache_skipped_total",
+        "aggregations not rewritten by the slice aggregate cache",
+        &["reason"]
+    )
+    .unwrap();
+
+    /// Bytes held by the slice aggregate caches.
+    pub static ref SLICE_AGG_CACHE_BYTES: IntGauge = register_int_gauge!(
+        "greptime_query_slice_agg_cache_bytes",
+        "bytes held by the slice aggregate caches"
+    )
+    .unwrap();
+
     /// Remote dynamic filter encode results, labeled with result.
     pub static ref REMOTE_DYN_FILTER_ENCODE_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_query_remote_dyn_filter_encode_total",
@@ -126,6 +154,39 @@ lazy_static! {
         &["result"]
     )
     .unwrap();
+
+    /// Statements the native PromQL route refused, by the cause it recorded.
+    ///
+    /// A refused statement fails: no other route plans it, so the counter and the log line beside
+    /// it are what make its rate observable per cause.
+    pub static ref NATIVE_PROMQL_DECLINED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_query_native_promql_declined_total",
+        "native PromQL expressions the route refused, by cause",
+        &["reason"]
+    )
+    .unwrap();
+
+    /// Statements whose metadata drop the native PromQL planner could not prove for its key
+    /// columns, by reason.
+    ///
+    /// A plan-time risk hint, not a record of work done. The canonical pass decides a drop from the
+    /// labels a tree reports; the one fact those labels cannot state is the scan's key columns: a
+    /// primary-key column that holds `NULL` in one series and `''` in another decodes to an absent
+    /// and to an empty label, and a name-dropping kernel drops the empty one with the metadata
+    /// labels, so two such series can leave it as one label set. Nothing is collected for that pair,
+    /// so this counts the statements where it is possible at all.
+    ///
+    /// The statement is counted when *every* input's key columns lack the proof - the fact is taken
+    /// as an `all` over the inputs, like the flag that reports it. Being counted therefore does not
+    /// mean a collision happens: the pair needs two stored series that agree on every other label,
+    /// and it says nothing about whether anything was collected above them.
+    pub static ref DUPLICATE_LABELSET_CHECK_UNPROVED_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "greptime_query_duplicate_labelset_check_unproved_total",
+            "native PromQL statements whose metadata drop its key columns could not prove, by reason",
+            &["reason"]
+        )
+        .unwrap();
 }
 
 /// A stream to call the callback once a RecordBatch stream is done.
@@ -407,7 +468,7 @@ fn finalize_region_watermarks(merged: BTreeMap<u64, MergeState>) -> Vec<RegionWa
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use api::v1::region::{RemoteDynFilterUnregister, RemoteDynFilterUpdate};
@@ -493,7 +554,6 @@ mod tests {
                 Arc::new(NoopRegionQueryHandler),
                 query_ctx,
                 1,
-                BTreeMap::<String, BTreeSet<datafusion_common::Column>>::new(),
                 Some(RemoteDynFilterProducerId::new(0)),
                 false,
             )

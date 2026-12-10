@@ -6,104 +6,42 @@ CREATE TABLE distinct_basic (
     TIME INDEX(ts)
 )WITH ('ttl' = 'instant');
 
--- request-local DISTINCT is supported in streaming mode
--- SQLNESS REPLACE id=\d+ id=REDACTED
+-- Instant-TTL source tables are no longer accepted as flow sources: a
+-- stateless projection/DISTINCT query is rejected like any other flow.
 CREATE FLOW test_distinct_basic SINK TO out_distinct_basic AS
 SELECT
     DISTINCT number as dis
 FROM
     distinct_basic;
 
--- instant-TTL sources reject non-stateless LIMIT plans
-CREATE FLOW test_limit_instant_rejected SINK TO out_limit_instant_rejected AS
+-- An aggregate query over an instant-TTL source is rejected as well.
+CREATE FLOW test_aggr_instant_rejected SINK TO out_aggr_instant_rejected AS
 SELECT
-    number
+    max(number) AS max_number
 FROM
-    distinct_basic
-LIMIT 1;
+    distinct_basic;
 
--- flow_options should have a flow_type:streaming
--- since source table's ttl=instant and DISTINCT is request-local
-SELECT flow_name, options FROM INFORMATION_SCHEMA.FLOWS;
-
-SHOW CREATE TABLE distinct_basic;
-
--- SQLNESS REPLACE \d{4} REDACTED
-SHOW CREATE TABLE out_distinct_basic;
-
--- SQLNESS SLEEP 3s
-INSERT INTO
-    distinct_basic
-VALUES
-    (20, "2021-07-01 00:00:00.200"),
-    (20, "2021-07-01 00:00:00.200"),
-    (22, "2021-07-01 00:00:00.600");
-
--- Mirror inserts reach the flownode asynchronously; wait before flushing.
--- SQLNESS SLEEP 3s
--- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
-ADMIN FLUSH_FLOW('test_distinct_basic');
-
-SELECT
-    dis
-FROM
-    out_distinct_basic;
-
-SELECT number FROM distinct_basic;
-
-ADMIN FLUSH_TABLE('distinct_basic');
-
--- Recover the persisted streaming DISTINCT flow, then replan its first write
--- against an extended source schema without recreating the flow.
--- SQLNESS ARG restart=true
-SELECT 1;
-
-ALTER TABLE distinct_basic ADD COLUMN extra INT NULL;
-
-INSERT INTO
-    distinct_basic (number, ts)
-VALUES
-    (23, "2021-07-01 00:00:01.600"),
-    (23, "2021-07-01 00:00:01.600");
-
--- Mirror inserts reach the flownode asynchronously; wait before flushing.
--- SQLNESS SLEEP 3s
--- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
-ADMIN FLUSH_FLOW('test_distinct_basic');
-
-SELECT
-    dis
-FROM
-    out_distinct_basic;
-
-SELECT number FROM distinct_basic;
-
-DROP FLOW test_distinct_basic;
-DROP TABLE distinct_basic;
-DROP TABLE out_distinct_basic;
-
--- test ttl = instant with EVAL INTERVAL must be rejected
--- since the batching scheduler cannot read instant-TTL source tables and the
--- streaming engine cannot honor the schedule
-CREATE TABLE distinct_basic (
-    "number" INT,
-    ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY(number),
-    TIME INDEX(ts)
-)WITH ('ttl' = 'instant');
-
--- SQLNESS REPLACE id=\d+ id=REDACTED
-CREATE FLOW test_distinct_basic SINK TO out_distinct_basic EVAL INTERVAL '1m' AS
+-- EVAL INTERVAL does not bypass the rejection: the batching scheduler is the
+-- only execution profile left and it cannot read instant-TTL source tables.
+CREATE FLOW test_scheduled_instant_rejected
+SINK TO out_scheduled_instant_rejected
+EVAL INTERVAL '1m'
+AS
 SELECT
     DISTINCT number as dis
 FROM
     distinct_basic;
 
-SELECT count(*) FROM INFORMATION_SCHEMA.FLOWS WHERE flow_name = 'test_distinct_basic';
+SELECT count(*) FROM INFORMATION_SCHEMA.FLOWS
+WHERE flow_name IN (
+    'test_distinct_basic',
+    'test_aggr_instant_rejected',
+    'test_scheduled_instant_rejected'
+);
 
 DROP TABLE distinct_basic;
 
--- test ttl = 5s (DISTINCT remains batching for persisted sources)
+-- test ttl = 5s (persisted sources use the batching scheduler)
 CREATE TABLE distinct_basic (
     "number" INT,
     ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -111,8 +49,8 @@ CREATE TABLE distinct_basic (
     TIME INDEX(ts)
 )WITH ('ttl' = '5s');
 
--- Without a schedule, persisted DISTINCT must reach batching validation,
--- not silently become request-local streaming.
+-- Without a schedule, a window-less flow must reach batching validation
+-- instead of silently becoming a request-local query.
 CREATE FLOW test_distinct_persisted_unscheduled
 SINK TO out_distinct_persisted_unscheduled AS
 SELECT DISTINCT number AS dis FROM distinct_basic;
@@ -127,7 +65,6 @@ FROM
     distinct_basic;
 
 -- flow_options should have a flow_type:batching
--- persisted-source DISTINCT retains batching semantics
 SELECT flow_name, options FROM INFORMATION_SCHEMA.FLOWS;
 
 -- SQLNESS ARG restart=true

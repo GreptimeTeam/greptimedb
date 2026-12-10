@@ -16,7 +16,7 @@
 //! is usually a row group in a parquet file.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::{BitAnd, Range};
+use std::ops::BitAnd;
 use std::sync::Arc;
 
 use api::v1::{OpType, SemanticType};
@@ -27,43 +27,33 @@ use datatypes::arrow::array::{Array as _, ArrayRef, BooleanArray};
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::Schema;
-use futures::StreamExt;
 use mito_codec::row_converter::PrimaryKeyCodec;
-use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::statistics::Statistics;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{ColumnId, TimeSeriesRowSelector};
 use table::predicate::Predicate;
-use tokio::sync::OnceCell;
 
 use crate::cache::CacheStrategy;
 use crate::error::{
-    ComputeArrowSnafu, DecodeStatsSnafu, EvalPartitionFilterSnafu, InvalidRecordBatchSnafu,
-    NewRecordBatchSnafu, RecordBatchSnafu, Result, StatsNotPresentSnafu, UnexpectedSnafu,
+    ComputeArrowSnafu, DecodeStatsSnafu, EvalPartitionFilterSnafu, NewRecordBatchSnafu,
+    RecordBatchSnafu, Result, StatsNotPresentSnafu, UnexpectedSnafu,
 };
 use crate::read::compat::FlatCompatBatch;
-use crate::read::flat_projection::CompactionProjectionMapper;
 use crate::read::last_row::FlatRowGroupLastRowCachedReader;
 use crate::read::prune::FlatPruneReader;
 use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
-    DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, primary_key_column_index,
-    time_index_column_index,
+    DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
-use crate::sst::parquet::json_align::ProjectedRecordBatchStream;
-use crate::sst::parquet::prefilter::primary_key_filter_mask;
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
     SimpleFilterContext,
 };
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
-use crate::sst::parquet::row_selection::{intersect_row_selections, row_selection_from_row_ranges};
 use crate::sst::parquet::stats::RowGroupPruningStats;
-use crate::sst::range_index::{SstRangeIndexSearcher, range_index_path};
 
 /// Checks if a row group contains delete operations by examining the min value of op_type column.
 ///
@@ -104,33 +94,6 @@ pub struct FileRange {
 }
 
 impl FileRange {
-    /// Returns the shared range-index searcher, opening it on first use.
-    pub(crate) async fn range_index_searcher(&self) -> Result<Option<&SstRangeIndexSearcher>> {
-        self.context.range_index_searcher().await
-    }
-
-    /// Returns the region metadata stored in this SST.
-    pub(crate) fn region_metadata(&self) -> &RegionMetadataRef {
-        self.context.read_format().metadata()
-    }
-
-    /// Returns encoded primary-key min/max statistics for this row group.
-    pub(crate) fn primary_key_range(&self) -> Option<(&[u8], &[u8])> {
-        let metadata = self.context.reader_builder.parquet_metadata();
-        let num_columns = metadata.file_metadata().schema_descr().num_columns();
-        let primary_key_index = primary_key_column_index(num_columns);
-        match metadata
-            .row_group(self.row_group_idx)
-            .column(primary_key_index)
-            .statistics()?
-        {
-            Statistics::ByteArray(statistics) => {
-                Some((statistics.min_bytes_opt()?, statistics.max_bytes_opt()?))
-            }
-            _ => None,
-        }
-    }
-
     /// Creates a new [FileRange].
     pub(crate) fn new(
         context: FileRangeContextRef,
@@ -264,149 +227,9 @@ impl FileRange {
         Ok(Some(flat_prune_reader))
     }
 
-    /// Creates a reader that returns only the encoded primary-key column.
-    ///
-    /// The returned primary keys are compatible with the expected region metadata.
-    pub(crate) async fn primary_key_reader(
-        &self,
-        fetch_metrics: Option<&ParquetFetchMetrics>,
-    ) -> Result<Option<ProjectedRecordBatchStream>> {
-        self.primary_key_reader_inner(fetch_metrics, true).await
-    }
-
-    async fn primary_key_reader_inner(
-        &self,
-        fetch_metrics: Option<&ParquetFetchMetrics>,
-        check_dynamic_filter: bool,
-    ) -> Result<Option<ProjectedRecordBatchStream>> {
-        if check_dynamic_filter && !self.in_dynamic_filter_range() {
-            return Ok(None);
-        }
-        let stream = self
-            .context
-            .reader_builder
-            .build_primary_key(self.context.build_context(
-                self.row_group_idx,
-                self.row_selection.clone(),
-                fetch_metrics,
-            ))
-            .await?;
-        if self.context.compat_batch().is_none() {
-            return Ok(Some(stream));
-        }
-
-        let context = self.context.clone();
-        let stream = stream
-            .map(move |batch| {
-                let batch = batch?;
-                let compat = context.compat_batch().context(UnexpectedSnafu {
-                    reason: "Primary-key compatibility helper is missing",
-                })?;
-                let primary_key = compat.compat_primary_key(batch.column(0))?;
-                RecordBatch::try_new(batch.schema(), vec![primary_key]).context(NewRecordBatchSnafu)
-            })
-            .boxed();
-        Ok(Some(stream))
-    }
-
-    /// Builds a full-projection reader selected only by the provided encoded-PK
-    /// filter and this range's existing row selection.
-    ///
-    /// This deliberately bypasses generic predicate prefiltering. The series
-    /// pruner selected the row group independently, and simple predicates retained
-    /// by the disabled prefilter plan are applied precisely before merge.
-    pub(crate) async fn reader_by_primary_key(
-        &self,
-        primary_key_filter: &mut dyn mito_codec::row_converter::PrimaryKeyFilter,
-        fetch_metrics: Option<&ParquetFetchMetrics>,
-    ) -> Result<Option<FlatRowGroupReader>> {
-        let Some(mut primary_keys) = self.primary_key_reader_inner(fetch_metrics, false).await?
-        else {
-            return Ok(None);
-        };
-
-        let mut masks = Vec::new();
-        while let Some(batch) = primary_keys.next().await {
-            let batch = batch?;
-            masks.push(BooleanArray::from(primary_key_filter_mask(
-                &batch,
-                primary_key_filter,
-            )?));
-        }
-        let Some(selected) = refine_primary_key_selection(&masks, &self.row_selection) else {
-            return Ok(None);
-        };
-
-        let stream = self
-            .context
-            .reader_builder
-            .build_without_prefilter(self.context.build_context(
-                self.row_group_idx,
-                Some(selected),
-                fetch_metrics,
-            ))
-            .await?;
-        Ok(Some(FlatRowGroupReader::new(self.context.clone(), stream)))
-    }
-
-    /// Returns the source SST row-group index.
-    pub(crate) fn row_group_index(&self) -> usize {
-        self.row_group_idx
-    }
-
-    /// Builds a reader from absolute row-group offsets supplied by a range index.
-    /// Existing pruning is intersected before reading, without predicate prefiltering.
-    pub(crate) async fn reader_by_row_ranges(
-        &self,
-        ranges: Vec<Range<usize>>,
-        fetch_metrics: Option<&ParquetFetchMetrics>,
-    ) -> Result<Option<FlatRowGroupReader>> {
-        let num_rows = self
-            .context
-            .reader_builder
-            .parquet_metadata()
-            .row_group(self.row_group_idx)
-            .num_rows() as usize;
-        let Some(selected) = refine_row_range_selection(ranges, num_rows, &self.row_selection)?
-        else {
-            return Ok(None);
-        };
-        let stream = self
-            .context
-            .reader_builder
-            .build_without_prefilter(self.context.build_context(
-                self.row_group_idx,
-                Some(selected),
-                fetch_metrics,
-            ))
-            .await?;
-        Ok(Some(FlatRowGroupReader::new(self.context.clone(), stream)))
-    }
-
     /// Returns the helper to compat batches.
     pub(crate) fn compat_batch(&self) -> Option<&FlatCompatBatch> {
         self.context.compat_batch()
-    }
-
-    /// Returns the helper to project batches.
-    pub(crate) fn compaction_projection_mapper(&self) -> Option<&CompactionProjectionMapper> {
-        self.context.compaction_projection_mapper()
-    }
-
-    /// Filters a full-projection batch using this range's precise filters.
-    pub(crate) fn precise_filter_flat(
-        &self,
-        input: RecordBatch,
-        skip_fields: bool,
-        skip_tags: bool,
-    ) -> Result<Option<RecordBatch>> {
-        self.context
-            .precise_filter_flat(input, skip_fields, skip_tags)
-    }
-
-    /// Returns the precise-filter mode configured for this range.
-    pub(crate) fn pre_filter_mode(&self) -> PreFilterMode {
-        self.context.pre_filter_mode()
     }
 
     /// Returns the file handle of the file range.
@@ -415,53 +238,8 @@ impl FileRange {
     }
 }
 
-/// Intersects source-row offsets, rather than offsets within an already selected stream.
-fn refine_row_range_selection(
-    ranges: Vec<Range<usize>>,
-    num_rows: usize,
-    original: &Option<RowSelection>,
-) -> Result<Option<RowSelection>> {
-    let mut previous_end = 0;
-    for range in &ranges {
-        ensure!(
-            range.start >= previous_end && range.start < range.end && range.end <= num_rows,
-            InvalidRecordBatchSnafu {
-                reason: format!(
-                    "invalid range-index row range {range:?} after {previous_end}, row group has {num_rows} rows"
-                ),
-            }
-        );
-        previous_end = range.end;
-    }
-    let selected = row_selection_from_row_ranges(ranges.into_iter(), num_rows);
-    let selected = match original {
-        Some(original) => intersect_row_selections(original, &selected),
-        None => selected,
-    };
-    Ok((selected.row_count() > 0).then_some(selected))
-}
-
-fn refine_primary_key_selection(
-    masks: &[BooleanArray],
-    original: &Option<RowSelection>,
-) -> Option<RowSelection> {
-    if masks.is_empty() {
-        return None;
-    }
-    let selected = RowSelection::from_filters(masks);
-    let selected = match original {
-        Some(original) => original.and_then(&selected),
-        None => selected,
-    };
-    (selected.row_count() > 0).then_some(selected)
-}
-
 /// Context shared by ranges of the same parquet SST.
 pub struct FileRangeContext {
-    /// Store for a range index registered in the scan's index snapshot.
-    range_index_store: Option<ObjectStore>,
-    /// Lazily opened range index shared by all ranges of this file.
-    range_index_searcher: OnceCell<SstRangeIndexSearcher>,
     /// Row group reader builder for the file.
     reader_builder: RowGroupReaderBuilder,
     /// Base of the context.
@@ -472,32 +250,11 @@ pub type FileRangeContextRef = Arc<FileRangeContext>;
 
 impl FileRangeContext {
     /// Creates a new [FileRangeContext].
-    pub(crate) fn new(
-        reader_builder: RowGroupReaderBuilder,
-        base: RangeBase,
-        range_index_store: Option<ObjectStore>,
-    ) -> Self {
+    pub(crate) fn new(reader_builder: RowGroupReaderBuilder, base: RangeBase) -> Self {
         Self {
             reader_builder,
             base,
-            range_index_store,
-            range_index_searcher: OnceCell::new(),
         }
-    }
-
-    /// Opens the range index once, retaining the SST handle throughout its use.
-    async fn range_index_searcher(&self) -> Result<Option<&SstRangeIndexSearcher>> {
-        let Some(store) = &self.range_index_store else {
-            return Ok(None);
-        };
-        self.range_index_searcher
-            .get_or_try_init(|| async {
-                let file = self.reader_builder.file_handle();
-                let path = range_index_path(file.region_id(), file.file_id().file_id());
-                SstRangeIndexSearcher::open(store.clone(), &path).await
-            })
-            .await
-            .map(Some)
     }
 
     /// Returns filters pushed down.
@@ -535,19 +292,12 @@ impl FileRangeContext {
         self.base.compat_batch.as_ref()
     }
 
-    /// Returns the helper to project batches.
-    pub(crate) fn compaction_projection_mapper(&self) -> Option<&CompactionProjectionMapper> {
-        self.base.compaction_projection_mapper.as_ref()
-    }
-
     /// Sets the compat helper to the context.
     pub(crate) fn set_compat_batch(&mut self, compat: Option<FlatCompatBatch>) {
         self.base.compat_batch = compat;
     }
 
-    /// Filters the input RecordBatch by the pushed down predicate and returns RecordBatch.
-    /// If a partition expr filter is configured, it is also applied.
-    /// Physical filter exprs are not evaluated here; they are only applied during prefiltering.
+    /// Applies source-batch filtering; see [RangeBase::precise_filter_flat] for layout invariants.
     pub(crate) fn precise_filter_flat(
         &self,
         input: RecordBatch,
@@ -589,7 +339,7 @@ impl FileRangeContext {
 }
 
 /// Mode to pre-filter columns in a range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreFilterMode {
     /// Filters all columns.
     All,
@@ -626,8 +376,6 @@ pub(crate) struct RangeBase {
     pub(crate) codec: Arc<dyn PrimaryKeyCodec>,
     /// Optional helper to compat batches.
     pub(crate) compat_batch: Option<FlatCompatBatch>,
-    /// Optional helper to project batches.
-    pub(crate) compaction_projection_mapper: Option<CompactionProjectionMapper>,
     /// Mode to pre-filter columns.
     pub(crate) pre_filter_mode: PreFilterMode,
     /// Partition filter.
@@ -649,9 +397,11 @@ impl TagDecodeState {
 }
 
 impl RangeBase {
-    /// Filters the input RecordBatch by the pushed down predicate and returns RecordBatch.
+    /// Filters converted source batches before compatibility and merge.
+    /// Predicate projections are temporary: only their row mask is applied to the
+    /// original batch, preserving its schema and complete encoded primary keys.
     ///
-    /// It assumes all necessary tags are already decoded from the primary key.
+    /// Missing predicate tags are decoded from the primary key on demand.
     ///
     /// # Arguments
     /// * `input` - The RecordBatch to filter
@@ -722,10 +472,20 @@ impl RangeBase {
         tag_decode_state: &mut TagDecodeState,
     ) -> Result<Option<BooleanBuffer>> {
         let metadata = self.read_format.metadata();
-        // A pruned column rejects the batch without decoding any tag payloads.
-        if self
-            .filters
-            .iter()
+        // Honor skip_fields/skip_tags before inspecting MaybeFilter::Pruned: a predicate
+        // marked Pruned is still skipped if it must not run before merge/dedup.
+        // For example, after adding nullable JSON2 column j to a last_non_null table,
+        // an old SST may contain (key=a, ts=1, f=10) without j, while a newer row has
+        // (key=a, ts=1, f=NULL, j={"a":1}). WHERE j IS NOT NULL is Pruned for the old
+        // SST, but discarding that row here would lose f=10 needed for backfill.
+        // Keep it for merge/dedup and evaluate the field predicate on the merged row.
+        // This also applies to added non-JSON2 fields, not only JSON2 columns.
+        let filters = self.filters.iter().filter(|ctx| {
+            !(skip_fields && ctx.semantic_type() == SemanticType::Field
+                || skip_tags && ctx.semantic_type() == SemanticType::Tag)
+        });
+        if filters
+            .clone()
             .any(|ctx| matches!(ctx.filter(), MaybeFilter::Pruned))
         {
             return Ok(None);
@@ -757,7 +517,7 @@ impl RangeBase {
         let mut mask = BooleanBuffer::new_set(input.num_rows());
 
         // Run filter one by one and combine them result
-        for filter_ctx in &self.filters {
+        for filter_ctx in filters {
             let filter = match filter_ctx.filter() {
                 MaybeFilter::Filter(f) => f,
                 // Column matches.
@@ -765,14 +525,6 @@ impl RangeBase {
                 // Column doesn't match, filter the entire batch.
                 MaybeFilter::Pruned => return Ok(None),
             };
-
-            // Skip field filters if skip_fields is true
-            if skip_fields && filter_ctx.semantic_type() == SemanticType::Field {
-                continue;
-            }
-            if skip_tags && filter_ctx.semantic_type() == SemanticType::Tag {
-                continue;
-            }
 
             // Get the column directly by its projected index.
             // If the column is missing and it's not a tag/time column, this filter is skipped.
@@ -998,6 +750,14 @@ impl RangeBase {
 mod tests {
     use std::sync::Arc;
 
+    use super::*;
+    use crate::read::read_columns::ReadColumns;
+    use crate::sst::parquet::flat_format::FlatReadFormat;
+    use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+    use crate::test_util::sst_util::{
+        new_record_batch_with_custom_sequence, sst_region_metadata,
+        sst_region_metadata_with_encoding,
+    };
     use datafusion_expr::{col, lit};
     use datatypes::arrow::array::{
         BinaryDictionaryBuilder, TimestampMillisecondArray, UInt8Array, UInt64Array,
@@ -1007,17 +767,9 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use datatypes::value::Value;
     use mito_codec::row_converter::SparsePrimaryKeyCodec;
-    use parquet::arrow::arrow_reader::RowSelector;
-    use partition::expr::col as partition_col;
 
-    use super::*;
-    use crate::read::read_columns::ReadColumns;
-    use crate::sst::parquet::flat_format::FlatReadFormat;
-    use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
-    use crate::test_util::sst_util::{
-        new_record_batch_with_custom_sequence, sst_region_metadata,
-        sst_region_metadata_with_encoding,
-    };
+    use partition::expr::col as partition_col;
+    use store_api::metadata::RegionMetadataBuilder;
 
     fn new_test_range_base(filters: Vec<SimpleFilterContext>) -> RangeBase {
         let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
@@ -1039,7 +791,6 @@ mod tests {
             prune_schema: metadata.schema.clone(),
             codec: mito_codec::row_converter::build_primary_key_codec(metadata.as_ref()),
             compat_batch: None,
-            compaction_projection_mapper: None,
             pre_filter_mode: PreFilterMode::All,
             partition_filter: None,
         }
@@ -1085,11 +836,28 @@ mod tests {
         assert_eq!(batch, filtered);
     }
 
-    #[test]
-    fn test_sparse_filter_and_partition_tags_preserve_skip_modes() {
-        let metadata = Arc::new(sst_region_metadata_with_encoding(
-            PrimaryKeyEncoding::Sparse,
-        ));
+    #[rstest::rstest]
+    #[case(2)]
+    #[case(40)]
+    #[case(3600)]
+    fn test_sparse_filter_and_partition_tags_preserve_skip_modes(#[case] tag_count: u32) {
+        let source = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+        let mut keys = source.primary_key.clone();
+        let mut builder = RegionMetadataBuilder::from_existing(source);
+        for id in 4..tag_count + 2 {
+            builder.push_column_metadata(store_api::metadata::ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    format!("tag_{id}"),
+                    ConcreteDataType::string_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Tag,
+                column_id: id,
+            });
+            keys.push(id);
+        }
+        builder.primary_key(keys);
+        let metadata = Arc::new(builder.build().unwrap());
         let codec = SparsePrimaryKeyCodec::schemaless();
         let long_tag = "x".repeat(80);
         let mut pk_builder = BinaryDictionaryBuilder::<UInt32Type>::new();
@@ -1157,7 +925,10 @@ mod tests {
             )
             .unwrap();
             let batch = read_format.convert_batch(raw.clone(), None).unwrap();
-            let base = RangeBase {
+            if !materialized {
+                assert_eq!(batch, raw);
+            }
+            let mut base = RangeBase {
                 filters: filters.clone(),
                 dyn_filters: vec![],
                 read_format,
@@ -1165,7 +936,6 @@ mod tests {
                 prune_schema: metadata.schema.clone(),
                 codec: Arc::new(codec.clone()),
                 compat_batch: None,
-                compaction_projection_mapper: None,
                 pre_filter_mode: PreFilterMode::All,
                 partition_filter: Some(PartitionFilterContext {
                     partition_schema: partition_schema.clone(),
@@ -1178,6 +948,19 @@ mod tests {
                 (false, true, vec![3, 4, 5]),
                 (true, true, vec![0, 1, 3, 4, 5]),
             ] {
+                let mut state = TagDecodeState::new();
+                base.compute_filter_mask_flat(&batch, skip_fields, skip_tags, &mut state)
+                    .unwrap();
+                let mut decoded = state.decoded_tag_cache.keys().copied().collect::<Vec<_>>();
+                decoded.sort_unstable();
+                assert_eq!(
+                    decoded,
+                    if !materialized && !skip_tags {
+                        vec![0, 1]
+                    } else {
+                        vec![1]
+                    }
+                );
                 let output = base
                     .precise_filter_flat(batch.clone(), skip_fields, skip_tags)
                     .unwrap()
@@ -1192,7 +975,76 @@ mod tests {
                     expected.as_slice(),
                     "materialized={materialized}, skip_fields={skip_fields}, skip_tags={skip_tags}"
                 );
+                let mask = BooleanArray::from(
+                    (0..6)
+                        .map(|row| expected.contains(&row))
+                        .collect::<Vec<_>>(),
+                );
+                assert_eq!(
+                    output,
+                    datatypes::arrow::compute::filter_record_batch(&batch, &mask).unwrap()
+                );
+                // Query materialization stays separate from compaction. Both
+                // compaction consumers pass encoded batches directly to compat.
+                if materialized {
+                    continue;
+                }
+                let compacted = output;
+                assert_eq!(
+                    compacted,
+                    datatypes::arrow::compute::filter_record_batch(&raw, &mask).unwrap()
+                );
+                // Exercise that boundary with an added nullable field.
+                let mut target = RegionMetadataBuilder::from_existing(metadata.as_ref().clone());
+                target.push_column_metadata(store_api::metadata::ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "added",
+                        ConcreteDataType::uint64_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: tag_count + 2,
+                });
+                let target = Arc::new(target.build().unwrap());
+                let projection =
+                    crate::read::flat_projection::FlatProjectionMapper::all(&target).unwrap();
+                let compat = FlatCompatBatch::try_new(&projection, &base.read_format, true)
+                    .unwrap()
+                    .unwrap();
+                let compatible = compat.compat(compacted.clone()).unwrap();
+                assert_eq!(compatible.schema(), projection.input_arrow_schema(true));
+                assert_eq!(compatible.column(1).null_count(), compatible.num_rows());
+                assert_eq!(compatible.column(0), compacted.column(0));
+                assert_eq!(&compatible.columns()[2..], &compacted.columns()[1..]);
             }
+            // Missing partition tags produce NULL, which must reject the row
+            // even when ordinary tag and field predicates are skipped.
+            base.filters.clear();
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "tag_0",
+                ConcreteDataType::dictionary_datatype(
+                    ConcreteDataType::uint32_datatype(),
+                    ConcreteDataType::string_datatype(),
+                ),
+                true,
+            )]));
+            base.partition_filter = Some(PartitionFilterContext {
+                region_partition_physical_expr: partition_col("tag_0")
+                    .eq(Value::String("".into()))
+                    .try_as_physical_expr(schema.arrow_schema())
+                    .unwrap(),
+                partition_schema: schema.clone(),
+            });
+            let temporary = base
+                .project_record_batch_for_pruning_flat(&batch, &schema, &mut TagDecodeState::new())
+                .unwrap();
+            // Dictionary keys can be valid while the referenced value is NULL.
+            assert_eq!(temporary.column(0).logical_null_count(), 1);
+            let filtered = base
+                .precise_filter_flat(batch.clone(), true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(filtered, batch.slice(1, 1));
         }
     }
 
@@ -1264,73 +1116,30 @@ mod tests {
     }
 
     #[test]
-    fn test_refine_row_range_selection() {
-        let original = Some(RowSelection::from(vec![
-            RowSelector::skip(2),
-            RowSelector::select(3),
-            RowSelector::skip(1),
-            RowSelector::select(2),
-        ]));
-        let selected = refine_row_range_selection(vec![0..3, 4..7, 9..10], 10, &original)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            selected,
-            RowSelection::from(vec![
-                RowSelector::skip(2),
-                RowSelector::select(1),
-                RowSelector::skip(1),
-                RowSelector::select(1),
-                RowSelector::skip(1),
-                RowSelector::select(1),
-                RowSelector::skip(1),
-            ])
-        );
+    fn test_pruned_missing_field_respects_skip_fields()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let metadata = Arc::new(sst_region_metadata());
+        let mut builder = RegionMetadataBuilder::from_existing(metadata.as_ref().clone());
+        builder.push_column_metadata(store_api::metadata::ColumnMetadata {
+            column_schema: ColumnSchema::new("added", ConcreteDataType::float64_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 100,
+        });
+        let expected = builder.build()?;
+        let filter =
+            SimpleFilterContext::new_opt(&metadata, Some(&expected), &col("added").is_not_null())
+                .ok_or("expected a missing-column filter")?;
+        assert!(matches!(filter.filter(), MaybeFilter::Pruned));
+        let base = new_test_range_base(vec![filter]);
+        let batch = new_record_batch_with_custom_sequence(&["b", "x"], 0, 4, 1);
         assert!(
-            refine_row_range_selection(vec![0..2, 8..10], 10, &original)
-                .unwrap()
+            base.compute_filter_mask_flat(&batch, false, false, &mut TagDecodeState::new())?
                 .is_none()
         );
-        assert!(
-            refine_row_range_selection(vec![], 10, &None)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            refine_row_range_selection(vec![2..4, 4..6], 10, &None)
-                .unwrap()
-                .unwrap(),
-            RowSelection::from(vec![RowSelector::skip(2), RowSelector::select(4)])
-        );
-        for ranges in [
-            std::iter::once(0..11).collect(),
-            std::iter::once(11..12).collect(),
-            std::iter::once(3..3).collect(),
-            vec![4..6, 5..7],
-            vec![4..6, 0..2],
-        ] {
-            assert!(refine_row_range_selection(ranges, 10, &None).is_err());
-        }
-    }
-
-    #[test]
-    fn test_refine_primary_key_selection_intersects_original_selection() {
-        let original = Some(RowSelection::from(vec![
-            RowSelector::skip(2),
-            RowSelector::select(3),
-            RowSelector::skip(1),
-            RowSelector::select(2),
-        ]));
-        let mask = BooleanArray::from(vec![true, false, true, false, true]);
-        let actual = refine_primary_key_selection(&[mask], &original).unwrap();
-        let expected = RowSelection::from(vec![
-            RowSelector::skip(2),
-            RowSelector::select(1),
-            RowSelector::skip(1),
-            RowSelector::select(1),
-            RowSelector::skip(2),
-            RowSelector::select(1),
-        ]);
-        assert_eq!(actual, expected);
+        let mask = base
+            .compute_filter_mask_flat(&batch, true, false, &mut TagDecodeState::new())?
+            .ok_or("skipped field filter must preserve backfill rows")?;
+        assert_eq!(batch.num_rows(), mask.count_set_bits());
+        Ok(())
     }
 }

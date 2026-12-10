@@ -67,6 +67,15 @@ pub enum Error {
         error: object_store::Error,
     },
 
+    #[snafu(display("Source metadata file disappeared while copying {path}"))]
+    MetadataCopyFileNotFound {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "Manifest delta {} disappeared after it was listed, path: {}",
         version,
@@ -109,6 +118,36 @@ pub enum Error {
     SerializeColumnMetadata {
         #[snafu(source)]
         error: serde_json::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Manifest version {version} conflicts in {manifest_dir}: {reason}"))]
+    ManifestVersionConflict {
+        version: ManifestVersion,
+        manifest_dir: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Manifest checkpoint {version} in {manifest_dir} was removed after it was listed"
+    ))]
+    ManifestCheckpointVanished {
+        version: ManifestVersion,
+        manifest_dir: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Manifest checkpoint {checkpoint_version} in {manifest_dir} covers replay start {replay_start_version}"
+    ))]
+    ManifestCheckpointAdvanced {
+        replay_start_version: ManifestVersion,
+        checkpoint_version: ManifestVersion,
+        manifest_dir: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -159,6 +198,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Engine is stopped"))]
+    EngineStopped {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to recv result"))]
     Recv {
         #[snafu(source)]
@@ -194,6 +239,27 @@ pub enum Error {
         path: String,
         #[snafu(source)]
         error: parquet::errors::ParquetError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to load range result"))]
+    LoadRangeResult {
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to load SST metadata"))]
+    LoadSstMeta {
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to load Parquet page"))]
+    LoadParquetPage {
+        source: Arc<Error>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -345,6 +411,17 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Cannot remap regions that hold files they did not create: {}",
+        offenders
+    ))]
+    ForeignFilePartitionExpr {
+        /// One entry per offending file: the holding region and the file it must settle.
+        offenders: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Files lost during remapping: old={}, new={}", old_count, new_count))]
     FilesLost {
         old_count: usize,
@@ -436,6 +513,38 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display("Failed to read the WAL of node {} for region {}", node_id, region_id))]
+    ReadNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display(
+        "Failed to replay the WAL of node {} for the catchup of region {}",
+        node_id,
+        region_id
+    ))]
+    ReplayNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+        source: Arc<Error>,
+    },
+
+    #[snafu(display("Failed to list the WAL of node {} for region {}", node_id, region_id))]
+    ListNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+        /// Shared by the takeovers of a batch whose source's WAL failed to list.
+        source: Arc<BoxedError>,
+    },
+
     #[snafu(display("Failed to decode WAL entry, region_id: {}", region_id))]
     DecodeWal {
         region_id: RegionId,
@@ -455,6 +564,30 @@ pub enum Error {
 
     #[snafu(display("Failed to wait for the WAL to be durable, region_id: {}", region_id))]
     WaitWalDurable {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to check the WAL history, region_id: {}", region_id))]
+    CheckWalHistory {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to hand the WAL of region {} over to this node", region_id))]
+    HandoffWal {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to resolve the WAL provider, region_id: {}", region_id))]
+    ResolveWalProvider {
         region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
@@ -517,8 +650,8 @@ pub enum Error {
         error: datafusion::error::DataFusionError,
     },
 
-    #[snafu(display("Failed to merge candidate series"))]
-    MergeCandidateSeries {
+    #[snafu(display("Scan memory exhausted"))]
+    ScanMemoryExhausted {
         #[snafu(implicit)]
         location: Location,
         #[snafu(source)]
@@ -641,6 +774,85 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Region {} rejects writes while in staging", region_id))]
+    RejectWriteInStaging {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Region {} still has WAL tails to recover", region_id))]
+    RegionPendingTails {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} cannot read pending WAL tails of node {}",
+        region_id,
+        node_id
+    ))]
+    RemoteWalUnsupported {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} cannot read entry {} of the WAL of node {}, where its pending tail ends",
+        region_id,
+        entry_id,
+        node_id
+    ))]
+    TailEntryMissing {
+        region_id: RegionId,
+        node_id: u64,
+        entry_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Region {} does not hold a valid leader lease", region_id))]
+    RegionLeaseExpired {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} has not received a leader lease since a catchup made it writable",
+        region_id
+    ))]
+    RegionLeaseNotReceived {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} did not receive the lease of its migration candidate: {}",
+        region_id,
+        reason
+    ))]
+    CandidateLeaseNotReceived {
+        region_id: RegionId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Region {} lost its leader lease while writing to the WAL, the write may have been applied",
+        region_id
+    ))]
+    UnacknowledgedWrite {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to compact region {}", region_id))]
     CompactRegion {
         region_id: RegionId,
@@ -653,6 +865,24 @@ pub enum Error {
     EditRegion {
         region_id: RegionId,
         source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Failed to end staging of region {}, which is still staging",
+        region_id
+    ))]
+    EndStaging {
+        region_id: RegionId,
+        source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Region {} waits for a retry of its end-of-staging commit", region_id))]
+    EndStagingPending {
+        region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
     },
@@ -756,6 +986,18 @@ pub enum Error {
     BuildIndexAsync {
         region_id: RegionId,
         source: Arc<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Index build did not complete for files {:?} in region {}",
+        file_ids,
+        region_id
+    ))]
+    IndexBuildIncomplete {
+        region_id: RegionId,
+        file_ids: Vec<FileId>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -893,12 +1135,6 @@ pub enum Error {
     BiErrors {
         first: Box<Error>,
         second: Box<Error>,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Encode null value"))]
-    IndexEncodeNull {
         #[snafu(implicit)]
         location: Location,
     },
@@ -1087,6 +1323,14 @@ pub enum Error {
         column_name: String,
     },
 
+    #[snafu(display("Failed to retrieve compression options of column {column_name}"))]
+    CompressionOptions {
+        #[snafu(implicit)]
+        location: Location,
+        source: datatypes::error::Error,
+        column_name: String,
+    },
+
     #[snafu(display("Failed to create fulltext index creator"))]
     CreateFulltextCreator {
         source: index::fulltext_index::error::Error,
@@ -1160,6 +1404,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("The catchup of region {} is abandoned by its caller", region_id))]
+    CatchupAbandoned {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to get schema metadata"))]
     GetSchemaMetadata {
         source: common_meta::error::Error,
@@ -1205,6 +1456,9 @@ pub enum Error {
 
     #[snafu(display("Compaction is cancelled."))]
     CompactionCancelled {},
+
+    #[snafu(display("SST write is cancelled."))]
+    SstWriteCancelled {},
 
     #[snafu(display("Flush is cancelled."))]
     FlushCancelled {},
@@ -1403,6 +1657,10 @@ impl Error {
         match self {
             Error::OpenDal { error, .. } => error.kind() == ErrorKind::NotFound,
             Error::ManifestDeltaNotFound { .. } => true,
+            Error::LoadSstMeta { source, .. }
+            | Error::ScanSeries { source, .. }
+            | Error::LoadParquetPage { source, .. }
+            | Error::LoadRangeResult { source, .. } => source.is_object_not_found(),
             _ => false,
         }
     }
@@ -1410,13 +1668,21 @@ impl Error {
     /// Returns whether a failed manifest update may have been persisted.
     ///
     /// Unknown errors are treated conservatively because deleting output SSTs after an ambiguous
-    /// manifest write could leave the manifest referencing missing files.
+    /// manifest write could leave the manifest referencing missing files. The retry layer returns
+    /// the last attempt's error, so an error that can follow a stored attempt (throttling, or a 403
+    /// from a revoked key, a changed bucket policy or clock skew) never proves nothing was written.
     pub(crate) fn may_have_persisted_manifest_update(&self) -> bool {
         match self {
-            Error::UpdateManifest { .. }
+            // Applicability and capability checks reject the edit before storage I/O.
+            Error::InvalidRequest { .. }
+            | Error::UpdateManifest { .. }
             | Error::RegionState { .. }
             | Error::RegionTruncated { .. }
             | Error::RegionStopped { .. }
+            | Error::RegionLeaseExpired { .. }
+            | Error::RegionLeaseNotReceived { .. }
+            | Error::EndStagingPending { .. }
+            | Error::CatchupAbandoned { .. }
             | Error::SerdeJson { .. }
             | Error::CompressObject { .. } => false,
             Error::OpenDal { error, .. } => !matches!(
@@ -1424,11 +1690,9 @@ impl Error {
                 ErrorKind::Unsupported
                     | ErrorKind::ConfigInvalid
                     | ErrorKind::NotFound
-                    | ErrorKind::PermissionDenied
                     | ErrorKind::IsADirectory
                     | ErrorKind::NotADirectory
                     | ErrorKind::AlreadyExists
-                    | ErrorKind::RateLimited
                     | ErrorKind::IsSameFile
                     | ErrorKind::ConditionNotMatch
                     | ErrorKind::RangeNotSatisfied
@@ -1444,13 +1708,22 @@ impl ErrorExt for Error {
 
         match self {
             DataTypeMismatch { source, .. } => source.status_code(),
-            OpenDal { .. } | ManifestDeltaNotFound { .. } | ReadParquet { .. } => {
-                StatusCode::StorageUnavailable
-            }
+            OpenDal { .. }
+            | MetadataCopyFileNotFound { .. }
+            | ManifestDeltaNotFound { .. }
+            | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
+            | ManifestCheckpointVanished { .. }
+            | ReadParquet { .. } => StatusCode::StorageUnavailable,
             WriteWal { source, .. }
             | ReadWal { source, .. }
+            | ReadNodeWal { source, .. }
             | DeleteWal { source, .. }
-            | WaitWalDurable { source, .. } => source.status_code(),
+            | WaitWalDurable { source, .. }
+            | ResolveWalProvider { source, .. }
+            | CheckWalHistory { source, .. }
+            | HandoffWal { source, .. } => source.status_code(),
+            ReplayNodeWal { source, .. } => source.status_code(),
             CompressObject { .. }
             | DecompressObject { .. }
             | SerdeJson { .. }
@@ -1461,7 +1734,6 @@ impl ErrorExt for Error {
             | CreateDefault { .. }
             | InvalidParquet { .. }
             | OperateAbortedIndex { .. }
-            | IndexEncodeNull { .. }
             | NoCheckpoint { .. }
             | NoManifests { .. }
             | FilesLost { .. }
@@ -1502,11 +1774,11 @@ impl ErrorExt for Error {
             | RegionMetadataNotFound { .. }
             | Join { .. }
             | WorkerStopped { .. }
+            | EngineStopped { .. }
             | Recv { .. }
             | DecodeWal { .. }
             | ComputeArrow { .. }
             | EvalPartitionFilter { .. }
-            | MergeCandidateSeries { .. }
             | BiErrors { .. }
             | StopScheduler { .. }
             | ComputeVector { .. }
@@ -1524,7 +1796,10 @@ impl ErrorExt for Error {
             OpenRegion { source, .. } => source.status_code(),
 
             WriteParquet { .. } => StatusCode::StorageUnavailable,
-            WriteGroup { source, .. } => source.status_code(),
+            WriteGroup { source, .. }
+            | LoadSstMeta { source, .. }
+            | LoadParquetPage { source, .. }
+            | LoadRangeResult { source, .. } => source.status_code(),
             InvalidBatch { .. } => StatusCode::InvalidArguments,
             InvalidRecordBatch { .. } => StatusCode::InvalidArguments,
             ConvertVector { source, .. } => source.status_code(),
@@ -1537,16 +1812,26 @@ impl ErrorExt for Error {
                 StatusCode::StorageUnavailable
             }
             FlushRegion { source, .. } | BuildIndexAsync { source, .. } => source.status_code(),
+            IndexBuildIncomplete { .. } => StatusCode::IllegalState,
+            ForeignFilePartitionExpr { .. } => StatusCode::IllegalState,
             RegionDropped { .. } => StatusCode::Cancelled,
             RegionClosed { .. } => StatusCode::Cancelled,
             StaleCompactionExecution { .. } => StatusCode::Cancelled,
             RegionTruncated { .. } => StatusCode::Cancelled,
-            RejectWrite { .. } => StatusCode::StorageUnavailable,
+            RejectWrite { .. } | RejectWriteInStaging { .. } => StatusCode::StorageUnavailable,
             CompactRegion { source, .. } => source.status_code(),
-            EditRegion { source, .. } => source.status_code(),
+            EditRegion { source, .. } | EndStaging { source, .. } => source.status_code(),
             CompatReader { .. } => StatusCode::Unexpected,
             InvalidRegionRequest { source, .. } => source.status_code(),
             RegionState { .. } | UpdateManifest { .. } => StatusCode::RegionNotReady,
+            RegionLeaseExpired { .. }
+            | RegionLeaseNotReceived { .. }
+            | CandidateLeaseNotReceived { .. }
+            | UnacknowledgedWrite { .. } => StatusCode::RegionNotReady,
+            ListNodeWal { source, .. } => source.status_code(),
+            RegionPendingTails { .. } => StatusCode::RegionNotReady,
+            RemoteWalUnsupported { .. } => StatusCode::Unsupported,
+            TailEntryMissing { .. } => StatusCode::StorageUnavailable,
             JsonOptions { .. } => StatusCode::InvalidArguments,
             EmptyRegionDir { .. } | EmptyManifestDir { .. } => StatusCode::RegionNotFound,
             ConvertValue { source, .. } => source.status_code(),
@@ -1579,6 +1864,7 @@ impl ErrorExt for Error {
             RemoteCompaction { .. } => StatusCode::Unexpected,
 
             IndexOptions { source, .. } => source.status_code(),
+            CompressionOptions { source, .. } => source.status_code(),
             CreateFulltextCreator { source, .. } => source.status_code(),
             CastVector { source, .. } => source.status_code(),
             FulltextPushText { source, .. }
@@ -1588,9 +1874,9 @@ impl ErrorExt for Error {
             | StatsNotPresent { .. }
             | InvalidPrimaryKeyRange { .. }
             | DecodePrimaryKeyRange { .. } => StatusCode::Internal,
-            RegionBusy { .. } => StatusCode::RegionBusy,
+            RegionBusy { .. } | EndStagingPending { .. } => StatusCode::RegionBusy,
             GetSchemaMetadata { source, .. } => source.status_code(),
-            Timeout { .. } => StatusCode::Cancelled,
+            Timeout { .. } | CatchupAbandoned { .. } => StatusCode::Cancelled,
 
             DecodeArrowRowGroup { .. } => StatusCode::Internal,
 
@@ -1598,14 +1884,17 @@ impl ErrorExt for Error {
                 source.status_code()
             }
 
-            ManualCompactionOverride {} | CompactionCancelled {} | FlushCancelled {} => {
-                StatusCode::Cancelled
-            }
+            ManualCompactionOverride {}
+            | CompactionCancelled {}
+            | FlushCancelled {}
+            | SstWriteCancelled {} => StatusCode::Cancelled,
 
             // A concurrent manual compaction fails fast instead of being queued;
             // the conflict is reported to the caller, which decides whether to
             // issue a new request after the running one finishes.
             ManualCompactionAlreadyRunning { .. } => StatusCode::RegionBusy,
+
+            ScanMemoryExhausted { .. } => StatusCode::RuntimeResourcesExhausted,
 
             CompactionMemoryExhausted { source, .. } => source.status_code(),
 
@@ -1639,6 +1928,18 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
+            PartitionExprVersionMismatch { .. }
+            | RegionNotFound { .. }
+            | RegionClosed { .. }
+            | RejectWriteInStaging { .. }
+            | RegionLeaseExpired { .. }
+            | RegionLeaseNotReceived { .. }
+            | CandidateLeaseNotReceived { .. }
+            | UnacknowledgedWrite { .. }
+            | RegionState {
+                state: RegionRoleState::Follower,
+                ..
+            } => RetryHint::RetryAfterRouteRefresh,
             ReadParquet { .. }
             | WriteParquet { .. }
             | RejectWrite { .. }
@@ -1648,9 +1949,17 @@ impl ErrorExt for Error {
             | UpdateManifest { .. }
             | RegionStopped { .. }
             | RegionBusy { .. }
+            | RegionPendingTails { .. }
+            | ReplayNodeWal { .. }
+            | EndStaging { .. }
+            | EndStagingPending { .. }
             | ManualCompactionAlreadyRunning { .. }
             | FlushableRegionState { .. }
-            | ManifestDeltaNotFound { .. } => RetryHint::Retryable,
+            | MetadataCopyFileNotFound { .. }
+            | ManifestDeltaNotFound { .. }
+            | ManifestVersionConflict { .. }
+            | ManifestCheckpointAdvanced { .. }
+            | ManifestCheckpointVanished { .. } => RetryHint::Retryable,
 
             OpenDal { error, .. }
             | DeleteSsts { error, .. }
@@ -1659,12 +1968,20 @@ impl ErrorExt for Error {
 
             WriteWal { source, .. }
             | ReadWal { source, .. }
+            | ReadNodeWal { source, .. }
             | DeleteWal { source, .. }
             | WaitWalDurable { source, .. }
+            | ResolveWalProvider { source, .. }
+            | CheckWalHistory { source, .. }
+            | HandoffWal { source, .. }
             | FetchManifests { source, .. }
             | External { source, .. } => source.retry_hint(),
+            ListNodeWal { source, .. } => source.retry_hint(),
 
             OpenRegion { source, .. }
+            | LoadSstMeta { source, .. }
+            | LoadParquetPage { source, .. }
+            | LoadRangeResult { source, .. }
             | WriteGroup { source, .. }
             | FlushRegion { source, .. }
             | BuildIndexAsync { source, .. }
@@ -1677,6 +1994,7 @@ impl ErrorExt for Error {
             | ConvertVector { source, .. }
             | ConvertValue { source, .. }
             | IndexOptions { source, .. }
+            | CompressionOptions { source, .. }
             | CastVector { source, .. } => source.retry_hint(),
 
             BuildIndexApplier { source, .. }
@@ -1720,6 +2038,107 @@ mod tests {
     use snafu::IntoError;
 
     use super::*;
+    use crate::region::RegionLeaderState;
+
+    #[test]
+    fn test_partition_version_mismatch_retry_hint() {
+        let error = PartitionExprVersionMismatchSnafu {
+            region_id: RegionId::new(1, 1),
+            request_version: 1u64,
+            expected_version: 2u64,
+        }
+        .build();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
+
+    #[test]
+    fn test_region_state_retry_hint() {
+        let region_id = RegionId::new(1, 1);
+        let writable = RegionRoleState::Leader(RegionLeaderState::Writable);
+        let follower_error = RegionStateSnafu {
+            region_id,
+            state: RegionRoleState::Follower,
+            expect: writable,
+        }
+        .build();
+        assert_eq!(
+            follower_error.retry_hint(),
+            RetryHint::RetryAfterRouteRefresh
+        );
+        assert_eq!(follower_error.status_code(), StatusCode::RegionNotReady);
+        let leader_error = RegionStateSnafu {
+            region_id,
+            state: writable,
+            expect: RegionRoleState::Follower,
+        }
+        .build();
+        assert_eq!(leader_error.retry_hint(), RetryHint::Retryable);
+        for (error, status, hint) in [
+            (
+                RejectWriteSnafu { region_id }.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
+            ),
+            (
+                RejectWriteInStagingSnafu { region_id }.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            (
+                RegionNotFoundSnafu { region_id }.build(),
+                StatusCode::RegionNotFound,
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            (
+                RegionClosedSnafu { region_id }.build(),
+                StatusCode::Cancelled,
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            (
+                RegionDroppedSnafu { region_id }.build(),
+                StatusCode::Cancelled,
+                RetryHint::NonRetryable,
+            ),
+            (
+                RegionTruncatedSnafu { region_id }.build(),
+                StatusCode::Cancelled,
+                RetryHint::NonRetryable,
+            ),
+        ] {
+            assert_eq!(error.status_code(), status);
+            assert_eq!(error.retry_hint(), hint);
+        }
+    }
+
+    #[test]
+    fn test_shared_sst_metadata_preserves_error_semantics() {
+        for source in [
+            OpenDalSnafu {}
+                .into_error(object_store::Error::new(ErrorKind::NotFound, "missing SST")),
+            OpenDalSnafu {}.into_error(object_store::Error::new(
+                ErrorKind::Unexpected,
+                "read failed",
+            )),
+            RejectWriteSnafu {
+                region_id: RegionId::new(1, 1),
+            }
+            .build(),
+        ] {
+            let expected_not_found = source.is_object_not_found();
+            let expected_status = source.status_code();
+            let expected_retry = source.retry_hint();
+            let source = Arc::new(source);
+            for wrapped in [
+                LoadSstMetaSnafu.into_error(source.clone()),
+                LoadRangeResultSnafu.into_error(source),
+            ] {
+                assert_eq!(expected_not_found, wrapped.is_object_not_found());
+                assert_eq!(expected_status, wrapped.status_code());
+                assert_eq!(expected_retry, wrapped.retry_hint());
+            }
+        }
+    }
 
     #[test]
     fn test_manifest_update_persistence() {
@@ -1727,11 +2146,9 @@ mod tests {
             ErrorKind::Unsupported,
             ErrorKind::ConfigInvalid,
             ErrorKind::NotFound,
-            ErrorKind::PermissionDenied,
             ErrorKind::IsADirectory,
             ErrorKind::NotADirectory,
             ErrorKind::AlreadyExists,
-            ErrorKind::RateLimited,
             ErrorKind::IsSameFile,
             ErrorKind::ConditionNotMatch,
             ErrorKind::RangeNotSatisfied,
@@ -1744,16 +2161,58 @@ mod tests {
             );
         }
 
-        let error =
-            OpenDalSnafu {}.into_error(object_store::Error::new(ErrorKind::Unexpected, "test"));
-        assert!(error.may_have_persisted_manifest_update());
+        // The last retry can fail with these kinds even though an earlier attempt was stored.
+        for kind in [
+            ErrorKind::Unexpected,
+            ErrorKind::RateLimited,
+            ErrorKind::PermissionDenied,
+        ] {
+            let error = OpenDalSnafu {}.into_error(object_store::Error::new(kind, "test"));
+            assert!(
+                error.may_have_persisted_manifest_update(),
+                "error kind {kind:?} should not prove the manifest was not persisted"
+            );
+        }
 
         let region_id = RegionId::new(1, 1);
         let error = RegionTruncatedSnafu { region_id }.build();
         assert!(!error.may_have_persisted_manifest_update());
+        let error = InvalidRequestSnafu {
+            region_id,
+            reason: "manifest applicability check rejected the edit",
+        }
+        .build();
+        assert!(!error.may_have_persisted_manifest_update());
+        // Staging that waits for a retried end commit refuses before storage I/O.
+        let error = EndStagingPendingSnafu { region_id }.build();
+        assert!(!error.may_have_persisted_manifest_update());
+        assert!(error.retry_hint().is_retryable());
+        assert_eq!(error.status_code(), StatusCode::RegionBusy);
+        // Other busy errors keep the conservative classification.
+        let error = RegionBusySnafu { region_id }.build();
+        assert!(error.may_have_persisted_manifest_update());
+
+        // A commit refused before its PUT because the Leader deadline has passed.
+        let error = RegionLeaseExpiredSnafu { region_id }.build();
+        assert!(!error.may_have_persisted_manifest_update());
+
+        // A commit refused before its PUT because no Leader lease has confirmed the catchup.
+        let error = RegionLeaseNotReceivedSnafu { region_id }.build();
+        assert!(!error.may_have_persisted_manifest_update());
+        assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+        assert!(error.retry_hint().is_retryable());
 
         // This can be raised while applying an edit after its manifest file was saved.
         let error = RegionMetadataNotFoundSnafu {}.build();
         assert!(error.may_have_persisted_manifest_update());
+
+        let error = ManifestVersionConflictSnafu {
+            version: 1u64,
+            manifest_dir: "manifest/",
+            reason: "test",
+        }
+        .build();
+        assert!(error.may_have_persisted_manifest_update());
+        assert!(error.retry_hint().is_retryable());
     }
 }

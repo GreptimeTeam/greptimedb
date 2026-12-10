@@ -30,19 +30,22 @@ use common_batcher::flush_limiter::FlushLimiter;
 use common_batcher::flush_policy::timing::TimingFlushPolicy;
 use common_batcher::request_limiter::RequestLimiter;
 use common_batcher::worker_registry::WorkerRegistry;
-use operator::batcher::PendingRowsBatcher;
-use operator::error::{BatchFlushSnafu, Result, UnexpectedSnafu};
+use common_error::ext::BoxedError;
+use common_query::{Output, WriteCompletion, WriteProgress};
+use operator::batcher::{PendingRowsBatcher, PendingRowsPermit};
+use operator::error::{ExternalSnafu, Result, UnexpectedSnafu};
 use operator::insert::Inserter;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 use table::metadata::TableInfoRef;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
+use tokio::sync::{Semaphore, broadcast, oneshot};
 
 use crate::batcher::pending_rows_batch_sync_enabled;
 use crate::batcher::table::flow_notifier::FlowNotifier;
 use crate::batcher::table::metrics::PENDING_WORKERS;
 use crate::batcher::table::pending_batch::PendingBatch;
 use crate::batcher::table::pending_worker::{PendingWorker, WorkerCommand, start_worker};
+use crate::request_memory_limiter::ServerMemoryLimiter;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct BatchKey {
@@ -70,6 +73,7 @@ pub struct TablePendingRowsBatcher {
     flush_policy: TimingFlushPolicy,
     flush_limiter: FlushLimiter,
     request_limiter: RequestLimiter,
+    memory_limiter: ServerMemoryLimiter,
     worker_channel_capacity: usize,
     pending_rows_batch_sync: bool,
     worker_idle_timeout: Duration,
@@ -80,6 +84,7 @@ pub struct TablePendingRowsBatcher {
 
 impl TablePendingRowsBatcher {
     /// Creates a shared timing batcher, rejecting disabled or unsupported limits.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         flush_interval: Duration,
         max_batch_rows: usize,
@@ -87,6 +92,7 @@ impl TablePendingRowsBatcher {
         worker_channel_capacity: usize,
         max_inflight_requests: usize,
         flow_notification_queue_capacity: NonZeroUsize,
+        memory_limiter: ServerMemoryLimiter,
         inserter: Arc<Inserter>,
     ) -> Option<Arc<Self>> {
         if worker_channel_capacity == 0
@@ -111,6 +117,7 @@ impl TablePendingRowsBatcher {
             flush_policy,
             flush_limiter,
             request_limiter,
+            memory_limiter,
             worker_channel_capacity,
             pending_rows_batch_sync: pending_rows_batch_sync_enabled(),
             worker_idle_timeout: flush_interval.checked_mul(3).unwrap_or(flush_interval),
@@ -152,15 +159,25 @@ impl Drop for TablePendingRowsBatcher {
 
 #[async_trait]
 impl PendingRowsBatcher for TablePendingRowsBatcher {
+    fn memory_limit_bytes(&self) -> u64 {
+        self.memory_limiter.limit_bytes()
+    }
+
     /// Acquires once per original request, before submitting any of its tables.
     /// Retain a clone in every submission until its flush has completed.
-    async fn acquire(&self) -> Result<Arc<OwnedSemaphorePermit>> {
-        self.request_limiter.acquire().await.map_err(|_| {
+    async fn acquire(&self, estimated_bytes: usize, held_bytes: u64) -> Result<PendingRowsPermit> {
+        let permit = self.request_limiter.acquire().await.map_err(|_| {
             UnexpectedSnafu {
                 violated: "batcher admission closed".to_string(),
             }
             .build()
-        })
+        })?;
+        let memory = self
+            .memory_limiter
+            .reserve_conversion_memory(estimated_bytes, held_bytes)
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?;
+        Ok(Arc::new((permit, memory)))
     }
 
     /// Acknowledges according to the global batching policy. Cancellation does
@@ -170,11 +187,12 @@ impl PendingRowsBatcher for TablePendingRowsBatcher {
         table_info: TableInfoRef,
         batch: RecordBatch,
         ctx: QueryContextRef,
-        permit: Arc<OwnedSemaphorePermit>,
-    ) -> Result<usize> {
+        permit: PendingRowsPermit,
+    ) -> Result<Output> {
         let total_rows = batch.num_rows();
+        let confirmed = ctx.confirmed_writes();
         if total_rows == 0 {
-            return Ok(0);
+            return Ok(Output::new_with_affected_rows(0));
         }
         if table_info.catalog_name != ctx.current_catalog()
             || table_info.schema_name != ctx.current_schema()
@@ -186,7 +204,9 @@ impl PendingRowsBatcher for TablePendingRowsBatcher {
         }
         let key = batch_key_from_ctx(&table_info.name, &ctx);
         let (response_tx, response_rx) = oneshot::channel();
+        let progress = ctx.write_progress().cloned();
         let pending = PendingBatch {
+            _completion: progress.as_ref().map(|progress| progress.start()),
             table_info,
             batch,
             ctx,
@@ -213,19 +233,24 @@ impl PendingRowsBatcher for TablePendingRowsBatcher {
             }
             .fail();
         }
-        if !self.pending_rows_batch_sync {
-            return Ok(total_rows);
+        let completion = async move {
+            response_rx.await.unwrap_or_else(|_| WriteProgress::failed(BoxedError::new(
+                UnexpectedSnafu { violated: "batch worker stopped before acknowledging its write; storage outcome unknown".to_string() }.build()
+            )))
+        };
+        let mut output = Output::new_with_affected_rows(total_rows);
+        if self.pending_rows_batch_sync && !confirmed {
+            completion.await.into_result().context(ExternalSnafu)?;
+        } else {
+            if let Some(progress) = progress {
+                progress.mark_accepted();
+            }
+            output
+                .meta
+                .write_completions
+                .push(WriteCompletion::with_progress(completion));
         }
-        response_rx
-            .await
-            .map_err(|_| {
-                UnexpectedSnafu {
-                    violated: "batch worker stopped before reporting its write result".to_string(),
-                }
-                .build()
-            })?
-            .context(BatchFlushSnafu)?;
-        Ok(total_rows)
+        Ok(output)
     }
 }
 
@@ -252,6 +277,7 @@ mod tests {
     use common_batcher::worker_registry::WorkerRegistry;
     use common_catalog::consts::default_engine;
     use common_grpc::flight::FlightDecoder;
+    use common_memory_manager::OnExhaustedPolicy;
     use common_meta::error::Result as MetaResult;
     use common_meta::peer::Peer;
     use common_meta::test_util::{MockDatanodeHandler, MockDatanodeManager};
@@ -263,7 +289,6 @@ mod tests {
     use datatypes::value::Value as DtValue;
     use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
     use operator::batcher::PendingRowsBatcher;
-    use operator::error::Error;
     use operator::insert::Inserter;
     use operator::metrics::DIST_INGEST_ROW_COUNT;
     use operator::req_convert::insert::rows_to_record_batch;
@@ -283,6 +308,7 @@ mod tests {
     use crate::batcher::table::pending_worker::{WorkerCommand, start_worker};
     use crate::batcher::table::{PendingWorkers, TablePendingRowsBatcher, batch_key_from_ctx};
     use crate::batcher::test_util::mock_table_flownode_cache;
+    use crate::request_memory_limiter::ServerMemoryLimiter;
 
     #[derive(Clone)]
     struct BulkHandler {
@@ -328,6 +354,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_acknowledgement_preserves_admission() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
         use operator::error::UnexpectedSnafu;
 
         use crate::batcher::pending_rows_batch_sync_enabled;
@@ -335,7 +363,8 @@ mod tests {
         use crate::batcher::table::pending_batch::notify_batches;
 
         for sync in [false, true] {
-            for fail in [false, true] {
+            for outcome in ["success", "failure", "cancel"] {
+                let fail = outcome == "failure";
                 let backend = prepare_mocked_backend().await;
                 let nodes = Arc::new(MockDatanodeManager::new(BulkHandler {
                     requests: Arc::new(Mutex::new(Vec::new())),
@@ -350,6 +379,12 @@ mod tests {
                     mock_table_flownode_cache(1, vec![]).await,
                     true,
                 ));
+                let policy = if sync {
+                    OnExhaustedPolicy::default()
+                } else {
+                    OnExhaustedPolicy::Fail
+                };
+                let memory = ServerMemoryLimiter::new(4096, policy);
                 let mut batcher = TablePendingRowsBatcher::try_new(
                     Duration::from_secs(3600),
                     1,
@@ -357,6 +392,7 @@ mod tests {
                     1,
                     1,
                     NonZeroUsize::new(1).unwrap(),
+                    memory.clone(),
                     inserter,
                 )
                 .unwrap();
@@ -365,8 +401,36 @@ mod tests {
                     pending_rows_batch_sync_enabled()
                 );
                 Arc::get_mut(&mut batcher).unwrap().pending_rows_batch_sync = sync;
+                assert!(batcher.acquire(4097, 0).await.is_err());
+                let held = memory.try_acquire(3072).unwrap();
+                let Err(error) = batcher.acquire(2048, held.granted_bytes()).await else {
+                    panic!("body and conversion together exceed the entire quota");
+                };
+                assert_eq!(error.status_code(), StatusCode::RateLimited);
+                let additional = batcher.acquire(1024, held.granted_bytes()).await.unwrap();
+                assert_eq!(memory.used_bytes(), 4096);
+                drop(additional);
+                // The same occupied quota belongs to another request and can be released.
+                let acquire = batcher.acquire(2048, 0);
+                tokio::pin!(acquire);
+                let std::task::Poll::Ready(Err(error)) = futures::poll!(acquire.as_mut()) else {
+                    panic!("conversion memory must not wait while a request holds other permits");
+                };
+                assert_eq!(
+                    error.status_code(),
+                    if sync {
+                        StatusCode::RuntimeResourcesExhausted
+                    } else {
+                        StatusCode::RateLimited
+                    }
+                );
+                drop(held);
+                assert_eq!(memory.used_bytes(), 0);
                 let table = Arc::new(new_test_table_info(1, "ack", [0].into_iter()));
-                let ctx = QueryContext::arc();
+                let progress = Arc::new(session::write_progress::WriteProgress::default());
+                let mut ctx = QueryContext::with("greptime", "public");
+                ctx.set_write_progress(progress.clone());
+                let ctx = Arc::new(ctx);
                 let key = batch_key_from_ctx(&table.name, &ctx);
                 // Hold the worker command to control completion independently of scheduling.
                 let (_, receiver) = batcher.workers.get_or_create(key, 1).await;
@@ -376,7 +440,7 @@ mod tests {
                     Arc::new(Int32Array::from(vec![1])) as ArrayRef,
                 )])
                 .unwrap();
-                let permit = batcher.acquire().await.unwrap();
+                let permit = batcher.acquire(2048, 0).await.unwrap();
                 let submitter = batcher.clone();
                 let submitted =
                     tokio::spawn(async move { submitter.submit(table, batch, ctx, permit).await });
@@ -386,20 +450,33 @@ mod tests {
                         .unwrap()
                         .unwrap();
                 let mut submitted = Some(submitted);
+                let mut completion = None;
                 if sync {
                     assert!(!submitted.as_ref().unwrap().is_finished());
                 } else {
-                    assert_eq!(
-                        timeout(Duration::from_secs(5), submitted.take().unwrap())
-                            .await
-                            .unwrap()
-                            .unwrap()
-                            .unwrap(),
-                        1
-                    );
+                    let mut output = timeout(Duration::from_secs(5), submitted.take().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(output.extract_rows_and_cost().0, 1);
+                    assert_eq!(output.meta.write_completions.len(), 1);
+                    let mut pending = Box::pin(output.meta.write_completions.pop().unwrap().wait());
+                    assert!(futures::poll!(pending.as_mut()).is_pending());
+                    completion = Some(pending);
                 }
+                assert_eq!(progress.accepted(), !sync);
+                assert_eq!(progress.written(), 0);
+                if outcome == "cancel" {
+                    if let Some(submitted) = submitted.take() {
+                        submitted.abort();
+                        assert!(submitted.await.unwrap_err().is_cancelled());
+                    }
+                    drop(completion.take());
+                }
+                assert_eq!(memory.used_bytes(), 2048);
                 // Early acknowledgement must not release capacity before completion.
-                let acquire = batcher.acquire();
+                let acquire = batcher.acquire(0, 0);
                 tokio::pin!(acquire);
                 assert!(futures::poll!(acquire.as_mut()).is_pending());
                 let result = if fail {
@@ -413,6 +490,7 @@ mod tests {
                     Ok(())
                 };
                 notify_batches(vec![pending], result);
+                assert_eq!(memory.used_bytes(), 0);
                 if let Some(submitted) = submitted {
                     let result = timeout(Duration::from_secs(5), submitted)
                         .await
@@ -420,8 +498,14 @@ mod tests {
                         .unwrap();
                     assert_eq!(result.is_err(), fail);
                     if !fail {
-                        assert_eq!(result.unwrap(), 1);
+                        let output = result.unwrap();
+                        assert_eq!(output.extract_rows_and_cost().0, 1);
+                        assert!(output.meta.write_completions.is_empty());
                     }
+                }
+                if let Some(completion) = completion {
+                    let result = timeout(Duration::from_secs(5), completion).await.unwrap();
+                    assert_eq!(result.is_err(), fail);
                 }
                 timeout(Duration::from_secs(5), acquire)
                     .await
@@ -515,6 +599,7 @@ mod tests {
             4,
             if shared_request { 1 } else { 4 },
             NonZeroUsize::new(16).unwrap(),
+            ServerMemoryLimiter::default(),
             inserter,
         )
         .unwrap();
@@ -528,16 +613,23 @@ mod tests {
         let ingest_count =
             DIST_INGEST_ROW_COUNT.with_label_values(&[influx_ctx.get_db_string().as_str()]);
         assert_eq!(0, ingest_count.get());
-        influx_ctx.set_skip_wal(skip_wal);
-        opentsdb_ctx.set_skip_wal(skip_wal);
         let (first_result, second_result) = timeout(Duration::from_secs(5), async {
             if shared_request {
-                let permit = batcher.acquire().await.unwrap();
-                tokio::join!(
+                influx_ctx.set_skip_wal(skip_wal);
+                opentsdb_ctx.set_skip_wal(skip_wal);
+                let permit = batcher.acquire(0, 0).await.unwrap();
+                let (first, second) = tokio::join!(
                     batcher.submit(table.clone(), first, influx_ctx, permit.clone()),
                     batcher.submit(table.clone(), second, opentsdb_ctx, permit),
+                );
+                (
+                    first.map(|output| output.extract_rows_and_cost().0),
+                    second.map(|output| output.extract_rows_and_cost().0),
                 )
             } else {
+                // TableInsertRequest owns the WAL policy even when its context disagrees.
+                influx_ctx.set_skip_wal(!skip_wal);
+                opentsdb_ctx.set_skip_wal(!skip_wal);
                 let inserter = Inserter::new(
                     MemoryCatalogManager::new_with_table(DistTable::table(table.clone())),
                     partitions,
@@ -659,6 +751,100 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_exemplar_coalesced_table_flush_retains_each_requests_progress() {
+        #[derive(Clone)]
+        struct PartialHandler;
+        #[async_trait::async_trait]
+        impl MockDatanodeHandler for PartialHandler {
+            async fn handle(&self, _: &Peer, request: RegionRequest) -> MetaResult<RegionResponse> {
+                let Some(region_request::Body::BulkInsert(request)) = request.body else {
+                    panic!("expected bulk")
+                };
+                let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = request.body else {
+                    panic!("expected Arrow")
+                };
+                let batch = FlightDecoder::try_from_schema_bytes(&ipc.schema)
+                    .unwrap()
+                    .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+                    .unwrap();
+                let values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                if values.values().contains(&20) {
+                    return common_meta::error::UnexpectedSnafu {
+                        err_msg: "lost acknowledgement",
+                    }
+                    .fail();
+                }
+                Ok(RegionResponse::new(batch.num_rows()))
+            }
+            async fn handle_query(
+                &self,
+                _: &Peer,
+                _: QueryRequest,
+            ) -> MetaResult<SendableRecordBatchStream> {
+                unreachable!()
+            }
+        }
+        for sync in [false, true] {
+            let partitions = create_partition_rule_manager(prepare_mocked_backend().await).await;
+            let inserter = Arc::new(Inserter::new(
+                MemoryCatalogManager::new(),
+                partitions,
+                Arc::new(MockDatanodeManager::new(PartialHandler)),
+                mock_table_flownode_cache(1, vec![]).await,
+                true,
+            ));
+            let mut batcher = TablePendingRowsBatcher::try_new(
+                Duration::from_secs(3600),
+                3,
+                1,
+                4,
+                4,
+                NonZeroUsize::new(16).unwrap(),
+                ServerMemoryLimiter::default(),
+                inserter,
+            )
+            .unwrap();
+            Arc::get_mut(&mut batcher).unwrap().pending_rows_batch_sync = sync;
+            let table = Arc::new(new_test_table_info(1, "table_1", [1, 2, 3].into_iter()));
+            let mut first = rows(1);
+            first.rows.extend(rows(20).rows);
+            let first = rows_to_record_batch(&first, &table).unwrap();
+            let second = rows_to_record_batch(&rows(2), &table).unwrap();
+            let counters =
+                [0, 1].map(|_| Arc::new(session::write_progress::WriteProgress::default()));
+            let contexts = counters.each_ref().map(|counter| {
+                let mut ctx = QueryContext::arc().with_confirmed_writes();
+                ctx.set_write_progress(counter.clone());
+                Arc::new(ctx)
+            });
+            let first_permit = batcher.acquire(0, 0).await.unwrap();
+            let second_permit = batcher.acquire(0, 0).await.unwrap();
+            let (first, second) = tokio::join!(
+                batcher.submit(table.clone(), first, contexts[0].clone(), first_permit),
+                batcher.submit(table, second, contexts[1].clone(), second_permit),
+            );
+            let first = timeout(Duration::from_secs(5), first.unwrap().write_progress())
+                .await
+                .unwrap();
+            let second = timeout(Duration::from_secs(5), second.unwrap().write_progress())
+                .await
+                .unwrap();
+            assert_eq!(first.affected_rows, 1);
+            assert!(first.error.is_some());
+            assert_eq!(second.affected_rows, 1);
+            assert!(second.error.is_none());
+            for counter in counters {
+                counter.wait().await;
+                assert_eq!(counter.written(), 1);
+            }
+        }
+    }
+
     #[test]
     fn test_batch_key_uses_name_and_wal_policy() {
         let ctx = QueryContext::arc();
@@ -774,7 +960,7 @@ mod tests {
             &self,
             count: usize,
             changed_schema: bool,
-        ) -> oneshot::Receiver<Result<(), Arc<Error>>> {
+        ) -> oneshot::Receiver<common_query::WriteProgress> {
             self.submit_with_table(count, changed_schema, self.table.clone())
                 .await
         }
@@ -784,7 +970,7 @@ mod tests {
             count: usize,
             changed_schema: bool,
             table_info: TableInfoRef,
-        ) -> oneshot::Receiver<Result<(), Arc<Error>>> {
+        ) -> oneshot::Receiver<common_query::WriteProgress> {
             let mut input = rows(1);
             input.rows = vec![input.rows[0].clone(); count];
             let mut batch = rows_to_record_batch(&input, &self.table).unwrap();
@@ -801,6 +987,7 @@ mod tests {
             let (response_tx, response_rx) = oneshot::channel();
             self.tx
                 .send(WorkerCommand::Submit(PendingBatch {
+                    _completion: None,
                     table_info,
                     batch,
                     ctx: QueryContext::arc(),
@@ -851,11 +1038,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .into_result()
             .unwrap();
         timeout(WORKER_TIMEOUT, second)
             .await
             .unwrap()
             .unwrap()
+            .into_result()
             .unwrap();
         worker.shutdown.send(()).unwrap();
         worker.stopped().await;
@@ -880,11 +1069,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .into_result()
             .unwrap();
         timeout(WORKER_TIMEOUT, second)
             .await
             .unwrap()
             .unwrap()
+            .into_result()
             .unwrap();
         worker.shutdown.send(()).unwrap();
         worker.stopped().await;
@@ -919,6 +1110,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
+                .into_result()
                 .unwrap();
             if recreated {
                 // The recreated table has no route in this fixture; its error belongs only to it.
@@ -927,6 +1119,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap()
+                        .into_result()
                         .is_err()
                 );
             } else {
@@ -936,6 +1129,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
+                    .into_result()
                     .unwrap();
             }
             worker.shutdown.send(()).unwrap();
@@ -957,6 +1151,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .into_result()
             .unwrap();
         worker.stopped().await;
         assert!(matches!(
@@ -968,6 +1163,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+            .into_result()
             .unwrap();
     }
 }

@@ -11,6 +11,7 @@ workspace = true
 default = ["ai_functions"]
 ai_functions = ["common-function/ai_functions"]
 enterprise = ["sql/enterprise"]
+testing = []
 
 [dependencies]
 ahash.workspace = true
@@ -51,12 +52,14 @@ datatypes.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 greptime-proto.workspace = true
+humantime-serde.workspace = true
 itertools.workspace = true
 jsonb.workspace = true
 lazy_static.workspace = true
 log-query.workspace = true
 meter-core.workspace = true
 meter-macros.workspace = true
+moka = { workspace = true, features = ["sync"] }
 object-store.workspace = true
 once_cell.workspace = true
 partition.workspace = true
@@ -69,9 +72,11 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 session.workspace = true
+sha2.workspace = true
 snafu.workspace = true
 sql.workspace = true
 sqlparser.workspace = true
+stacker.workspace = true
 store-api.workspace = true
 substrait.workspace = true
 table.workspace = true
@@ -81,10 +86,13 @@ uuid.workspace = true
 
 [dev-dependencies]
 arrow.workspace = true
+cache.workspace = true
 catalog = { workspace = true, features = ["testing"] }
 common-function.workspace = true
 common-macro.workspace = true
+common-procedure.workspace = true
 common-query = { workspace = true, features = ["testing"] }
+criterion = { workspace = true, features = ["async", "async_tokio"] }
 fastrand = "2.0"
 moka = { workspace = true, features = ["future"] }
 nalgebra.workspace = true
@@ -94,3 +102,8 @@ rand.workspace = true
 store-api.workspace = true
 table = { workspace = true, features = ["testing"] }
 toml.workspace = true
+
+[[bench]]
+name = "bench_planning"
+harness = false
+required-features = ["testing"]

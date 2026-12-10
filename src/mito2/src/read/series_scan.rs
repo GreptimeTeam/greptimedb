@@ -14,102 +14,95 @@
 
 //! Per-series scan implementation.
 
+pub(crate) mod prepared;
+mod raw;
+
+use std::collections::HashSet;
 use std::fmt;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use api::v1::SemanticType;
 use async_stream::try_stream;
 use common_error::ext::BoxedError;
+use common_query::native_histogram::is_native_histogram_value_type;
 use common_recordbatch::util::ChainedRecordBatchStream;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::tracing::{self, Instrument};
-use common_telemetry::warn;
+use common_telemetry::{debug, warn};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
+use datafusion_common::tree_node::TreeNode;
+use datafusion_expr::{Expr, Volatility};
 use datatypes::arrow::array::BinaryArray;
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
-use futures::{StreamExt, TryStreamExt};
+use datatypes::series::SeriesOrdering;
+use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
+    ScannerProperties, SendableRawSeriesStream,
 };
+use store_api::storage::consts::{ReservedColumnId, is_internal_column};
+use table::predicate::Predicate;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::error::{SendTimeoutError, TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
+use crate::compaction::format_panic_reason;
 use crate::error::{
-    Error, InvalidSenderSnafu, JoinSnafu, PartitionOutOfRangeSnafu, Result, ScanMultiTimesSnafu,
-    ScanSeriesSnafu, TooManyFilesToReadSnafu,
+    Error, InvalidRecordBatchSnafu, InvalidSenderSnafu, JoinSnafu, PartitionOutOfRangeSnafu,
+    Result, ScanMultiTimesSnafu, ScanSeriesSnafu, TooManyFilesToReadSnafu, UnexpectedSnafu,
 };
+use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
 use crate::read::ScannerMetrics;
-use crate::read::pruner::{PartitionPruner, Pruner, PrunerOptions};
+use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, SeriesDistributorMetrics, compute_average_batch_size,
     compute_parallel_channel_size,
 };
-use crate::read::seq_scan::SeqScan;
-use crate::read::series_candidate::{SeriesCandidateScanner, is_sparse_metric_metadata};
-use crate::read::series_reader::{AssignedSeriesBatch, SeriesBatchCollector, SeriesReader};
+use crate::read::seq_scan::{FlatReadMode, SeqScan};
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream};
+use crate::series_index::is_sparse_metric_metadata;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::PrimaryKeyArray;
-
-/// Timeout to send a batch to a sender.
-const SEND_TIMEOUT: Duration = Duration::from_micros(100);
-
-/// Maximum number of candidate series retained before distributing assignments.
-const CANDIDATE_SERIES_ASSIGNMENT_THRESHOLD: usize = 1_000_000;
 
 /// Legacy data receivers for output partitions.
 type LegacyReceiverList = Vec<Option<Receiver<Result<SeriesBatch>>>>;
 
-/// Candidate assignment receivers for output partitions.
-type CandidateReceiverList = Vec<Option<CandidateReceiver>>;
-
-/// Candidate assignment senders for output partitions.
-type CandidateSenderList = Vec<Option<mpsc::UnboundedSender<Result<SeriesReaderInput>>>>;
-
-struct CandidateReceiver {
-    receiver: mpsc::UnboundedReceiver<Result<SeriesReaderInput>>,
-    active_receivers: Arc<AtomicUsize>,
+#[derive(Clone)]
+pub(crate) struct RawScanPreparation {
+    schema: Arc<SeriesSchema>,
+    fields: Vec<(usize, ConcreteDataType)>,
+    predicates: Vec<Arc<dyn PhysicalExpr>>,
 }
 
-impl CandidateReceiver {
-    async fn recv(&mut self) -> Option<Result<SeriesReaderInput>> {
-        self.receiver.recv().await
-    }
-}
-
-impl Drop for CandidateReceiver {
-    fn drop(&mut self) {
-        let previous = self.active_receivers.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(previous > 0);
-    }
-}
-
-/// Input required by a partition-local series reader.
-struct SeriesReaderInput {
-    assigned_series: AssignedSeriesBatch,
-    partition_pruner: Arc<PartitionPruner>,
-    range_semaphore: Arc<Semaphore>,
-}
+/// Memoized raw-scan preflight: the label binding it was computed for, and its answer.
+///
+/// A cached `None` means the scan cannot serve this label binding.
+type PreflightCache = Option<(RawLabelSource, Option<RawScanPreparation>)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeriesScanMode {
+    Prepared,
     Legacy,
-    TwoPhase,
 }
 
 impl SeriesScanMode {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Prepared => "prepared",
             Self::Legacy => "legacy",
-            Self::TwoPhase => "two_phase",
         }
     }
 }
@@ -122,6 +115,10 @@ impl SeriesScanMode {
 pub struct SeriesScan {
     /// Implementation used by this scan.
     mode: SeriesScanMode,
+    prepared: Arc<prepared::Preparation>,
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -130,65 +127,353 @@ pub struct SeriesScan {
     pruner: Arc<Pruner>,
     /// Legacy data receivers for each partition.
     legacy_receivers: Mutex<LegacyReceiverList>,
-    /// Candidate assignment receivers for each partition.
-    candidate_receivers: Mutex<CandidateReceiverList>,
     /// Metrics for each partition.
     /// The scanner only sets in query and keeps it empty during compaction.
     metrics_list: Arc<PartitionMetricsList>,
+    /// Memoized result of [`Self::prepare_raw_scan`] for the label binding it was computed for.
+    ///
+    /// Preflight only reads pinned scanner state, and one execution asks for it once per output
+    /// partition, so the first answer serves the rest. Errors are never stored, and every entry
+    /// that mutates the state the answer depends on clears the entry. The guard is taken and
+    /// released inside a synchronous call, so it never spans an await.
+    preflight: Mutex<PreflightCache>,
+    /// Test-only number of preflight computations performed by this scanner.
+    ///
+    /// A cached answer does not increment it, so a test can prove that a repeated preflight over
+    /// the same pinned state is served from [`Self::preflight`].
+    #[cfg(test)]
+    preflight_runs: AtomicUsize,
 }
 
 impl SeriesScan {
     /// Creates a new [SeriesScan].
-    pub(crate) fn new(input: ScanInput, experimental_series_scan_v2: bool) -> Self {
-        let mode = if experimental_series_scan_v2 && Self::supports_two_phase(&input) {
-            SeriesScanMode::TwoPhase
+    pub(crate) fn new(input: ScanInput) -> Self {
+        let mode = if input.requires_narthex_preparation() {
+            SeriesScanMode::Prepared
         } else {
             SeriesScanMode::Legacy
         };
-        let mut properties = ScannerProperties::default()
-            .with_append_mode(input.append_mode)
-            .with_total_rows(input.total_rows())
-            .with_total_rows_is_exact(input.append_mode && input.total_rows_is_exact());
-        if let Some(counters) = input.query_stat_counters.clone() {
-            properties.set_query_stat_counters(counters);
-        }
+        let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
         // Create the shared pruner with number of workers equal to CPU cores.
         let num_workers = common_stat::get_total_cpu_cores().max(1);
-        let pruner = match mode {
-            SeriesScanMode::Legacy => Arc::new(Pruner::new(stream_ctx.clone(), num_workers)),
-            SeriesScanMode::TwoPhase => Arc::new(Pruner::new_with_options(
-                stream_ctx.clone(),
-                num_workers,
-                PrunerOptions {
-                    retain_builders: true,
-                    enable_predicate_prefilter: false,
-                },
-            )),
-        };
+        let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
             mode,
+            prepared: Arc::new(prepared::Preparation::default()),
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
             legacy_receivers: Mutex::new(Vec::new()),
-            candidate_receivers: Mutex::new(Vec::new()),
             metrics_list: Arc::new(PartitionMetricsList::default()),
+            preflight: Mutex::new(None),
+            #[cfg(test)]
+            preflight_runs: AtomicUsize::new(0),
         }
     }
 
-    fn supports_two_phase(input: &ScanInput) -> bool {
-        if !is_sparse_metric_metadata(input.region_metadata()) {
-            return false;
+    /// Returns the number of preflight computations this scanner has run.
+    ///
+    /// Test-only: a memoized preflight does not count, so a test can distinguish a cache hit from a
+    /// recomputation.
+    #[cfg(test)]
+    pub(crate) fn preflight_runs(&self) -> usize {
+        self.preflight_runs.load(Ordering::Relaxed)
+    }
+
+    /// Drops the memoized preflight.
+    ///
+    /// Every entry point that mutates state the preflight reads calls this, so a stale answer can
+    /// never outlive the state it was derived from.
+    fn clear_preflight_cache(&self) {
+        *self.preflight.lock().unwrap() = None;
+    }
+
+    /// Returns the memoized preflight, if it was computed for the same label binding.
+    ///
+    /// A binding only matches when its immutable identity matches as well: the preflight validates
+    /// the pinned metadata snapshot and the label binding, so an answer for another binding must
+    /// never be reused even when the labels look alike.
+    fn cached_preflight(
+        &self,
+        label_source: &RawLabelSource,
+    ) -> Option<Option<RawScanPreparation>> {
+        let cache = self.preflight.lock().unwrap();
+        let (cached_source, cached) = cache.as_ref()?;
+        if !prepared::same_labels(cached_source, label_source) {
+            return None;
         }
-        #[cfg(feature = "enterprise")]
-        if !input.extension_ranges().is_empty() {
-            return false;
+        Some(cached.clone())
+    }
+
+    /// Prepares the raw scan for the supplied label binding.
+    ///
+    /// The answer only depends on pinned scanner state plus the label binding, and an execution
+    /// asks for it once per output partition, so it is memoized per binding. Only successful
+    /// answers are stored: a rejected binding must fail on every call, not replay a rejection or
+    /// hide a later one.
+    fn prepare_raw_scan(
+        &self,
+        label_source: &RawLabelSource,
+    ) -> Result<Option<RawScanPreparation>, BoxedError> {
+        if let Some(cached) = self.cached_preflight(label_source) {
+            return Ok(cached);
         }
-        true
+        let computed = self.prepare_raw_scan_uncached(label_source)?;
+        if self.stream_ctx.input.requires_narthex_preparation() && computed.is_none() {
+            return Err(BoxedError::new(
+                InvalidRecordBatchSnafu {
+                    reason: "Narthex raw scans require prepared-series support",
+                }
+                .build(),
+            ));
+        }
+        // Both sides of the cache are cheap to clone, and callers own their copy: the merge schema
+        // helper rewrites the field indices and predicates of the preparation it is given, which
+        // must never reach the stored answer.
+        *self.preflight.lock().unwrap() = Some((label_source.clone(), computed.clone()));
+        Ok(computed)
+    }
+
+    /// Computes a fresh [`Self::prepare_raw_scan`] answer from the pinned scanner state.
+    fn prepare_raw_scan_uncached(
+        &self,
+        label_source: &RawLabelSource,
+    ) -> Result<Option<RawScanPreparation>, BoxedError> {
+        #[cfg(test)]
+        self.preflight_runs.fetch_add(1, Ordering::Relaxed);
+        let input = &self.stream_ctx.input;
+        let metadata = input.mapper.metadata();
+        match label_source {
+            RawLabelSource::PrimaryKey {
+                physical_metadata,
+                logical_tags,
+                ..
+            } => {
+                if !Arc::ptr_eq(metadata, physical_metadata) {
+                    debug!(
+                        "Raw series scan preflight rejected metadata snapshot: region_id={}, physical_region_id={}, schema_version={}, physical_schema_version={}",
+                        metadata.region_id,
+                        physical_metadata.region_id,
+                        metadata.schema_version,
+                        physical_metadata.schema_version,
+                    );
+                    return Err(BoxedError::new(
+                        InvalidRecordBatchSnafu {
+                            reason: "raw label source metadata does not match scanner snapshot"
+                                .to_string(),
+                        }
+                        .build(),
+                    ));
+                }
+                let mut ids = HashSet::new();
+                let mut names = HashSet::new();
+                for tag in logical_tags.iter() {
+                    let column = metadata.column_by_id(tag.column_id).filter(|column| {
+                        column.semantic_type == SemanticType::Tag
+                            && metadata.primary_key.contains(&tag.column_id)
+                    });
+                    let valid = column.is_some_and(|column| {
+                        column.column_schema.name == tag.name.as_ref()
+                            && tag.name.as_ref() != "__name__"
+                            && !is_internal_column(tag.name.as_ref())
+                            && !is_metric_engine_internal_column(tag.name.as_ref())
+                            && !ReservedColumnId::is_reserved(tag.column_id)
+                    });
+                    let unique_id = valid && ids.insert(tag.column_id);
+                    let unique_name = unique_id && names.insert(tag.name.as_ref());
+                    if !valid || !unique_id || !unique_name {
+                        debug!(
+                            "Raw series scan preflight rejected label binding: region_id={}, column_id={}, binding_valid={}, unique_id={}, unique_name={}",
+                            metadata.region_id, tag.column_id, valid, unique_id, unique_name,
+                        );
+                        return Err(BoxedError::new(
+                            InvalidRecordBatchSnafu {
+                                reason: "invalid raw label binding".to_string(),
+                            }
+                            .build(),
+                        ));
+                    }
+                }
+            }
+            RawLabelSource::Explicit => {
+                debug!(
+                    "Raw series scan preflight rejected explicit labels: region_id={}",
+                    metadata.region_id,
+                );
+                return Ok(None);
+            }
+        }
+        let narthex = input.requires_narthex_preparation();
+        if narthex && !is_sparse_metric_metadata(metadata) {
+            return Ok(None);
+        }
+        let selected = input.mapper.output_schema();
+        let mut fields = Vec::new();
+        let mut specs = Vec::new();
+        for output in selected.column_schemas() {
+            let Some(column) = metadata.column_metadatas.iter().find(|column| {
+                column.column_schema.name == output.name
+                    && column.semantic_type == SemanticType::Field
+            }) else {
+                continue;
+            };
+            let Some((index, (_, data_type))) = input
+                .mapper
+                .batch_schema()
+                .iter()
+                .enumerate()
+                .find(|(_, (id, _))| *id == column.column_id)
+            else {
+                debug!(
+                    "Raw series scan preflight missing mapper field: region_id={}, column_id={}",
+                    metadata.region_id, column.column_id,
+                );
+                return Err(BoxedError::new(
+                    InvalidRecordBatchSnafu {
+                        reason: format!(
+                            "selected field {} is missing from mapper batch schema",
+                            output.name
+                        ),
+                    }
+                    .build(),
+                ));
+            };
+            // The raw converter casts a numeric field to `Float64` and converts a native histogram
+            // struct into histogram samples; nothing else has a raw representation.
+            let numeric = if narthex {
+                *data_type == ConcreteDataType::float64_datatype()
+            } else {
+                data_type.is_numeric()
+            };
+            if !numeric && !is_native_histogram_value_type(data_type) {
+                debug!(
+                    "Raw series scan preflight rejected field type: region_id={}, column_id={}",
+                    metadata.region_id, column.column_id,
+                );
+                return Ok(None);
+            }
+            fields.push((index, data_type.clone()));
+            specs.push(FieldSpec {
+                name: Arc::from(output.name.as_str()),
+            });
+        }
+        if fields.is_empty() || input.series_row_selector.is_some() {
+            debug!(
+                "Raw series scan preflight rejected scan options: region_id={}, selected_fields={}, append_mode={}, row_selector={}",
+                metadata.region_id,
+                fields.len(),
+                input.append_mode,
+                input.series_row_selector.is_some(),
+            );
+            return Ok(None);
+        }
+        let schema = Arc::new(SeriesSchema {
+            fields: specs.into(),
+            eval_grid: None,
+        });
+        let typed_schema = input.mapper.input_arrow_schema(false);
+        let mut predicates = Vec::new();
+        let predicate = if narthex {
+            input.predicate_group().predicate()
+        } else {
+            // The ordinary scan applies region predicates before this residual filtering.
+            input.predicate_group().predicate_without_region()
+        };
+        if let Some(predicate) = predicate {
+            if !predicate.dyn_filters().is_empty() {
+                debug!(
+                    "Raw series scan preflight rejected dynamic predicate filters: region_id={}",
+                    metadata.region_id,
+                );
+                return Ok(None);
+            }
+            for expr in predicate.exprs() {
+                // Fresh execution properties cannot preserve Stable or query-dependent semantics.
+                if expr
+                    .exists(|node| {
+                        Ok(matches!(node, Expr::ScalarFunction(function)
+                            if function.func.signature().volatility != Volatility::Immutable)
+                            || matches!(node, Expr::ScalarVariable(..)))
+                    })
+                    .unwrap_or(true)
+                {
+                    debug!(
+                        "Raw series scan preflight rejected predicate volatility or variable: region_id={}",
+                        metadata.region_id,
+                    );
+                    return Ok(None);
+                }
+                // Evaluate residuals with original types before raw conversion to Float64.
+                let Ok(physical) = Predicate::to_physical_expr(expr, &typed_schema) else {
+                    debug!(
+                        "Raw series scan preflight failed predicate compilation: region_id={}",
+                        metadata.region_id,
+                    );
+                    return Ok(None);
+                };
+                if !matches!(
+                    physical.data_type(&typed_schema),
+                    Ok(ArrowDataType::Boolean | ArrowDataType::Null)
+                ) {
+                    debug!(
+                        "Raw series scan preflight rejected predicate type: region_id={}",
+                        metadata.region_id,
+                    );
+                    return Ok(None);
+                }
+                predicates.push(physical);
+            }
+        }
+        Ok(Some(RawScanPreparation {
+            schema,
+            fields,
+            predicates,
+        }))
+    }
+
+    /// Starts scanner-wide preparation from the preflight already performed by the caller.
+    fn prepare_series_with_raw(
+        &self,
+        ctx: &QueryScanContext,
+        metrics_set: &ExecutionPlanMetricsSet,
+        label_source: &RawLabelSource,
+        preparation: Result<Option<RawScanPreparation>, BoxedError>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<Option<Arc<dyn store_api::region_engine::PreparedSeriesSource>>, BoxedError>,
+    > {
+        let scan_pool = ctx.memory_pool.clone();
+        let state = self.prepared.clone();
+        let stream_ctx = self.stream_ctx.clone();
+        let ranges = self
+            .properties
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let labels = label_source.clone();
+        let metrics = new_partition_metrics(
+            &self.stream_ctx,
+            ctx.explain_verbose,
+            metrics_set,
+            0,
+            &self.metrics_list,
+        );
+        Box::pin(async move {
+            let Some(preparation) = preparation? else {
+                return Ok(None);
+            };
+            state
+                .prepare(stream_ctx, ranges, labels, preparation, metrics, scan_pool)
+                .await
+                .map(Some)
+        })
     }
 
     #[tracing::instrument(
@@ -260,13 +545,21 @@ impl SeriesScan {
         );
 
         match self.mode {
-            SeriesScanMode::Legacy => self.scan_legacy_batch_in_partition(
+            SeriesScanMode::Prepared => Ok(prepared::scan_batches(
+                self.prepared.clone(),
+                self.stream_ctx.clone(),
+                self.properties
+                    .partitions
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect(),
                 partition,
+                self.properties.num_partitions().max(1),
                 part_metrics,
-                metrics_set,
-                ctx.explain_verbose,
-            ),
-            SeriesScanMode::TwoPhase => self.scan_two_phase_batch_in_partition(
+                ctx.memory_pool.clone(),
+            )),
+            SeriesScanMode::Legacy => self.scan_legacy_batch_in_partition(
                 partition,
                 part_metrics,
                 metrics_set,
@@ -309,67 +602,6 @@ impl SeriesScan {
         Ok(Box::pin(stream))
     }
 
-    fn scan_two_phase_batch_in_partition(
-        &self,
-        partition: usize,
-        part_metrics: PartitionMetrics,
-        metrics_set: &ExecutionPlanMetricsSet,
-        explain_verbose: bool,
-    ) -> Result<ScanBatchStream> {
-        self.maybe_start_candidate_distributor(metrics_set, explain_verbose);
-        // Safety: `scan_batch_in_partition` validates the index, and the receiver
-        // list always contains one entry for each output partition.
-        let mut receiver = self.candidate_receivers.lock().unwrap()[partition]
-            .take()
-            .context(ScanMultiTimesSnafu { partition })?;
-        let stream_ctx = self.stream_ctx.clone();
-        let partition_ranges = self
-            .properties
-            .partitions
-            .iter()
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
-        let stream = try_stream! {
-            part_metrics.on_first_poll();
-
-            let mut fetch_start = Instant::now();
-            let mut metrics = ScannerMetrics::default();
-            while let Some(input) = receiver.recv().await {
-                let input = input?;
-                metrics.scan_cost += fetch_start.elapsed();
-
-                let build_start = Instant::now();
-                let reader = SeriesReader::try_new(
-                    stream_ctx.clone(),
-                    partition_ranges.clone(),
-                    input.assigned_series,
-                    input.partition_pruner,
-                    input.range_semaphore,
-                    part_metrics.clone(),
-                )?;
-                let mut reader_stream = reader.build_stream().await?;
-                metrics.scan_cost += build_start.elapsed();
-                fetch_start = Instant::now();
-                while let Some(record_batch) = reader_stream.try_next().await? {
-                    metrics.scan_cost += fetch_start.elapsed();
-                    metrics.num_batches += 1;
-                    metrics.num_rows += record_batch.num_rows();
-
-                    let yield_start = Instant::now();
-                    yield ScanBatch::RecordBatch(record_batch);
-                    metrics.yield_cost += yield_start.elapsed();
-                    fetch_start = Instant::now();
-                }
-            }
-            metrics.scan_cost += fetch_start.elapsed();
-
-            part_metrics.merge_metrics(&metrics);
-            part_metrics.on_finish();
-        };
-        Ok(Box::pin(stream))
-    }
-
     fn maybe_start_legacy_distributor(
         &self,
         metrics_set: &ExecutionPlanMetricsSet,
@@ -396,42 +628,11 @@ impl SeriesScan {
         let span = tracing::info_span!("SeriesScan::distributor", region_id = %region_id);
         common_runtime::spawn_query(
             async move {
-                distributor.execute().await;
-            }
-            .instrument(span),
-        );
-
-        *rx_list = receivers;
-    }
-
-    fn maybe_start_candidate_distributor(
-        &self,
-        metrics_set: &ExecutionPlanMetricsSet,
-        explain_verbose: bool,
-    ) {
-        let mut rx_list = self.candidate_receivers.lock().unwrap();
-        if !rx_list.is_empty() {
-            return;
-        }
-
-        let (senders, receivers, active_receivers) =
-            new_candidate_channel_list(self.properties.num_partitions());
-        let mut distributor = SeriesCandidateDistributor {
-            stream_ctx: self.stream_ctx.clone(),
-            range_semaphore: Arc::new(Semaphore::new(self.properties.num_partitions())),
-            partitions: self.properties.partitions.clone(),
-            pruner: self.pruner.clone(),
-            senders,
-            active_receivers,
-            metrics_set: metrics_set.clone(),
-            metrics_list: self.metrics_list.clone(),
-            explain_verbose,
-        };
-        let region_id = distributor.stream_ctx.input.mapper.metadata().region_id;
-        let span = tracing::info_span!("SeriesScan::candidate_distributor", region_id = %region_id);
-        common_runtime::spawn_query(
-            async move {
-                distributor.execute().await;
+                // A panic would drop the senders and every partition would end as
+                // if the scan were complete, so report it to the partitions instead.
+                if let Err(e) = catch_distributor_panic(distributor.execute()).await {
+                    distributor.senders.send_error(e).await;
+                }
             }
             .instrument(span),
         );
@@ -447,8 +648,9 @@ impl SeriesScan {
     pub(crate) async fn build_stream(&self) -> Result<SendableRecordBatchStream, BoxedError> {
         let part_num = self.properties.num_partitions();
         let metrics_set = ExecutionPlanMetricsSet::default();
+        let ctx = QueryScanContext::default();
         let streams = (0..part_num)
-            .map(|i| self.scan_partition(&QueryScanContext::default(), &metrics_set, i))
+            .map(|i| self.scan_partition(&ctx, &metrics_set, i))
             .collect::<Result<Vec<_>, BoxedError>>()?;
         let chained_stream = ChainedRecordBatchStream::new(streams).map_err(BoxedError::new)?;
         Ok(Box::pin(chained_stream))
@@ -458,6 +660,7 @@ impl SeriesScan {
     pub(crate) fn scan_all_partitions(&self) -> Result<ScanBatchStream> {
         let metrics_set = ExecutionPlanMetricsSet::new();
 
+        let ctx = QueryScanContext::default();
         let streams = (0..self.properties.partitions.len())
             .map(|partition| {
                 let metrics = new_partition_metrics(
@@ -468,12 +671,7 @@ impl SeriesScan {
                     &self.metrics_list,
                 );
 
-                self.scan_batch_in_partition(
-                    &QueryScanContext::default(),
-                    partition,
-                    metrics,
-                    &metrics_set,
-                )
+                self.scan_batch_in_partition(&ctx, partition, metrics, &metrics_set)
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -494,6 +692,15 @@ impl SeriesScan {
             })
             .sum();
 
+        if !self.stream_ctx.input.compaction {
+            SCAN_MAX_CONCURRENT_FILES
+                .with_label_values(&["query"])
+                .observe(total_files as f64);
+        }
+        if self.stream_ctx.input.uses_scan_memory_limit() {
+            return Ok(());
+        }
+
         let max_concurrent_files = self.stream_ctx.input.max_concurrent_scan_files;
         if total_files > max_concurrent_files {
             return TooManyFilesToReadSnafu {
@@ -507,6 +714,20 @@ impl SeriesScan {
     }
 }
 
+/// Runs the distributor and turns a panic into an error for its partitions.
+async fn catch_distributor_panic(run: impl Future<Output = ()>) -> Result<()> {
+    std::panic::AssertUnwindSafe(run)
+        .catch_unwind()
+        .await
+        .map_err(|payload| {
+            let reason = format!(
+                "Series distributor panicked: {}",
+                format_panic_reason(payload.as_ref())
+            );
+            UnexpectedSnafu { reason }.build()
+        })
+}
+
 fn new_legacy_channel_list(num_partitions: usize) -> (SenderList, LegacyReceiverList) {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..num_partitions)
         .map(|_| {
@@ -515,26 +736,6 @@ fn new_legacy_channel_list(num_partitions: usize) -> (SenderList, LegacyReceiver
         })
         .unzip();
     (SenderList::new(senders), receivers)
-}
-
-fn new_candidate_channel_list(
-    num_partitions: usize,
-) -> (CandidateSenderList, CandidateReceiverList, Arc<AtomicUsize>) {
-    let active_receivers = Arc::new(AtomicUsize::new(num_partitions));
-    let (senders, receivers) = (0..num_partitions)
-        .map(|_| {
-            // Partition streams can be consumed sequentially. A bounded channel for an unpolled
-            // partition could block the distributor and prevent it from sending more assignments
-            // to the partition currently being consumed, causing a deadlock.
-            let (sender, receiver) = mpsc::unbounded_channel();
-            let receiver = CandidateReceiver {
-                receiver,
-                active_receivers: active_receivers.clone(),
-            };
-            (Some(sender), Some(receiver))
-        })
-        .unzip();
-    (senders, receivers, active_receivers)
 }
 
 impl RegionScanner for SeriesScan {
@@ -564,8 +765,126 @@ impl RegionScanner for SeriesScan {
             .map_err(BoxedError::new)
     }
 
+    fn raw_series_ordering(&self) -> Result<SeriesOrdering, BoxedError> {
+        // Both prepared-columnar and ordinary scans guarantee key/time order.
+        Ok(SeriesOrdering::KeyThenTime)
+    }
+
+    fn raw_series_schema(
+        &self,
+        label_source: &RawLabelSource,
+    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
+        Ok(self
+            .prepare_raw_scan(label_source)?
+            .map(|preparation| preparation.schema))
+    }
+
+    fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
+        let Some(mut raw) = self.prepare_raw_scan(labels)? else {
+            return Ok(false);
+        };
+        Ok(self.mode == SeriesScanMode::Prepared
+            && prepared::sample_merge_schema(&self.stream_ctx, &mut raw)
+                .map_err(BoxedError::new)?
+                .is_some())
+    }
+
+    fn scan_series_partition(
+        &self,
+        ctx: &QueryScanContext,
+        metrics_set: &ExecutionPlanMetricsSet,
+        partition: usize,
+        label_source: &RawLabelSource,
+    ) -> Result<Option<SendableRawSeriesStream>, BoxedError> {
+        let Some(preparation) = self.prepare_raw_scan(label_source)? else {
+            return Ok(None);
+        };
+        if self.mode == SeriesScanMode::Prepared {
+            let partitions = self.properties.num_partitions().max(1);
+            if partition >= partitions {
+                return Err(BoxedError::new(
+                    PartitionOutOfRangeSnafu {
+                        given: partition,
+                        all: partitions,
+                    }
+                    .build(),
+                ));
+            }
+            // Preflight needs the declaration before the stream is polled, while preparation
+            // needs the original field indices and predicates to derive its own merge schema.
+            let explicit_labels =
+                prepared::sample_merge_schema(&self.stream_ctx, &mut preparation.clone())
+                    .map_err(BoxedError::new)?
+                    .is_some();
+            let schema = preparation.schema.clone();
+            let preparation = self
+                .check_scan_limit()
+                .map_err(BoxedError::new)
+                .map(|_| Some(preparation));
+            let future = self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation);
+            let labels = label_source.clone();
+            let stream = async_stream::try_stream! {
+                let source = future.await?.ok_or_else(|| BoxedError::new(InvalidRecordBatchSnafu { reason: "columnar prepared capability disappeared" }.build()))?;
+                let n = source.num_series() as u128;
+                let start = (n * partition as u128 / partitions as u128) as usize;
+                let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
+                let mut reader = source.read_series(start..end)?;
+                while let Some(chunk) = reader.try_next().await? { yield chunk; }
+            };
+            return Ok(Some(raw::from_stream(
+                schema,
+                labels,
+                SeriesOrdering::KeyThenTime,
+                explicit_labels,
+                Box::pin(stream),
+            )));
+        }
+        // Read Parquet regions through the ordinary per-series scan.
+        let metrics = new_partition_metrics(
+            &self.stream_ctx,
+            ctx.explain_verbose,
+            metrics_set,
+            partition,
+            &self.metrics_list,
+        );
+        let batches = self
+            .scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)
+            .map_err(BoxedError::new)?;
+        Ok(Some(raw::make_stream(
+            batches,
+            preparation.schema,
+            label_source.clone(),
+            preparation.fields,
+            metrics,
+            preparation.predicates,
+            SeriesOrdering::KeyThenTime,
+            self.stream_ctx.input.append_mode,
+        )))
+    }
+
+    fn prepare_series(
+        &self,
+        ctx: &QueryScanContext,
+        metrics_set: &ExecutionPlanMetricsSet,
+        label_source: &RawLabelSource,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<Option<Arc<dyn store_api::region_engine::PreparedSeriesSource>>, BoxedError>,
+    > {
+        if !self.stream_ctx.input.requires_narthex_preparation() {
+            return Box::pin(async { Ok(None) });
+        }
+        let preparation = self
+            .check_scan_limit()
+            .map_err(BoxedError::new)
+            .and_then(|_| self.prepare_raw_scan(label_source));
+        self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
+    }
+
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
+        self.prepared = Arc::new(prepared::Preparation::default());
+        self.clear_preflight_cache();
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 
@@ -581,29 +900,38 @@ impl RegionScanner for SeriesScan {
         predicate.is_some()
     }
 
+    fn time_range_fingerprint(
+        &self,
+        start: common_time::Timestamp,
+        end: common_time::Timestamp,
+    ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
+        if self.ranges_narrowed {
+            return None;
+        }
+        self.stream_ctx.time_range_fingerprint(start, end)
+    }
+
     fn add_dyn_filter_to_predicate(
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        if self.stream_ctx.input.requires_narthex_preparation() {
+            return vec![false; filter_exprs.len()];
+        }
+        self.properties.clear_exact_num_rows();
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        // The added filters change the predicate group the preflight inspects.
+        self.clear_preflight_cache();
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.prepared = Arc::new(prepared::Preparation::default());
+        self.clear_preflight_cache();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
-        self.pruner = match self.mode {
-            SeriesScanMode::Legacy => Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers)),
-            SeriesScanMode::TwoPhase => Arc::new(Pruner::new_with_options(
-                self.stream_ctx.clone(),
-                num_workers,
-                PrunerOptions {
-                    retain_builders: true,
-                    enable_predicate_prefilter: false,
-                },
-            )),
-        };
+        self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.legacy_receivers.lock().unwrap().clear();
-        self.candidate_receivers.lock().unwrap().clear();
         self.metrics_list = Arc::new(PartitionMetricsList::default());
     }
 
@@ -622,24 +950,8 @@ impl RegionScanner for SeriesScan {
 
 impl DisplayAs for SeriesScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "SeriesScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)?;
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-            }
-        }
-        write!(f, ", \"mode\":\"{}\"", self.mode.as_str())?;
-        if matches!(t, DisplayFormatType::Verbose) {
-            self.metrics_list.format_verbose_metrics(f)?;
-        }
-        Ok(())
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, Some(self.mode.as_str()), t, f)
     }
 }
 
@@ -718,6 +1030,7 @@ impl SeriesDistributor {
 
         // Create PartitionPruner covering all partitions
         let all_partition_ranges: Vec<_> = self.partitions.iter().flatten().cloned().collect();
+        let needs_merge = all_partition_ranges.len() > 1;
         let partition_pruner = Arc::new(PartitionPruner::new(
             self.pruner.clone(),
             &all_partition_ranges,
@@ -750,7 +1063,11 @@ impl SeriesDistributor {
                     SeqScan::build_flat_partition_range_read(
                         &stream_ctx,
                         &part_range,
-                        false,
+                        if needs_merge {
+                            FlatReadMode::CrossRangeMerge
+                        } else {
+                            FlatReadMode::Sequential
+                        },
                         &part_metrics,
                         partition_pruner,
                         file_scan_semaphore,
@@ -830,7 +1147,6 @@ impl SeriesDistributor {
         }
 
         metrics.scan_cost += fetch_start.elapsed();
-        metrics.num_series_send_timeout = self.senders.num_timeout;
         metrics.num_series_send_full = self.senders.num_full;
         part_metrics.set_distributor_metrics(&metrics);
 
@@ -840,114 +1156,10 @@ impl SeriesDistributor {
     }
 }
 
-/// Discovers metric series and sends one reader assignment to each partition.
-struct SeriesCandidateDistributor {
-    stream_ctx: Arc<StreamContext>,
-    range_semaphore: Arc<Semaphore>,
-    partitions: Vec<Vec<PartitionRange>>,
-    pruner: Arc<Pruner>,
-    senders: CandidateSenderList,
-    active_receivers: Arc<AtomicUsize>,
-    metrics_set: ExecutionPlanMetricsSet,
-    metrics_list: Arc<PartitionMetricsList>,
-    explain_verbose: bool,
-}
-
-impl SeriesCandidateDistributor {
-    async fn execute(&mut self) {
-        if let Err(e) = self.distribute().await {
-            self.send_error(e);
-        }
-    }
-
-    async fn distribute(&mut self) -> Result<()> {
-        let part_metrics = new_partition_metrics(
-            &self.stream_ctx,
-            self.explain_verbose,
-            &self.metrics_set,
-            self.partitions.len(),
-            &self.metrics_list,
-        );
-        part_metrics.on_first_poll();
-
-        let candidate_scanner = SeriesCandidateScanner::try_new(
-            self.stream_ctx.clone(),
-            self.partitions.clone(),
-            self.pruner.clone(),
-            self.range_semaphore.clone(),
-            self.stream_ctx.input.scan_memory_pool.clone(),
-            self.metrics_set.clone(),
-            part_metrics.clone(),
-        )?;
-        let partition_pruner = candidate_scanner.partition_pruner();
-        let mut candidates = candidate_scanner.build_stream().await?;
-        let mut collector =
-            SeriesBatchCollector::new(self.partitions.len()).context(InvalidSenderSnafu)?;
-        let mut chunked = false;
-        while let Some(batch) = candidates.try_next().await? {
-            if !self.should_fetch_candidates() {
-                part_metrics.on_finish();
-                return Ok(());
-            }
-            collector.push(batch);
-            if collector.len() >= CANDIDATE_SERIES_ASSIGNMENT_THRESHOLD {
-                chunked = true;
-                self.send_assignments(collector.finish(false), &partition_pruner);
-                if !self.should_fetch_candidates() {
-                    part_metrics.on_finish();
-                    return Ok(());
-                }
-                collector =
-                    SeriesBatchCollector::new(self.partitions.len()).context(InvalidSenderSnafu)?;
-            }
-        }
-
-        if collector.len() > 0 {
-            self.send_assignments(collector.finish(!chunked), &partition_pruner);
-        }
-        part_metrics.on_finish();
-        Ok(())
-    }
-
-    fn send_assignments(
-        &mut self,
-        assignments: Vec<AssignedSeriesBatch>,
-        partition_pruner: &Arc<PartitionPruner>,
-    ) {
-        for (partition, assigned_series) in assignments.into_iter().enumerate() {
-            if assigned_series.series().is_empty() {
-                continue;
-            }
-            let Some(sender) = self.senders[partition].as_ref() else {
-                continue;
-            };
-            let sent = sender
-                .send(Ok(SeriesReaderInput {
-                    assigned_series,
-                    partition_pruner: partition_pruner.clone(),
-                    range_semaphore: self.range_semaphore.clone(),
-                }))
-                .is_ok();
-            if !sent {
-                self.senders[partition] = None;
-            }
-        }
-    }
-
-    fn should_fetch_candidates(&self) -> bool {
-        self.active_receivers.load(Ordering::Relaxed) > 0
-    }
-
-    fn send_error(&mut self, error: Error) {
-        let error = Arc::new(error);
-        for sender in self.senders.iter_mut().filter_map(Option::take) {
-            let result = Err(error.clone()).context(ScanSeriesSnafu);
-            let _ = sender.send(result);
-        }
-    }
-}
-
-/// Batches of the same series.
+/// Batches of complete series.
+///
+/// A package may hold rows of more than one series, and every series in it is complete: no later
+/// package of the same stream holds more rows of those series.
 #[derive(Debug)]
 pub enum SeriesBatch {
     Flat(FlatSeriesBatch),
@@ -982,8 +1194,6 @@ struct SenderList {
     num_nones: usize,
     /// Index of the current partition to send.
     sender_idx: usize,
-    /// Number of timeout.
-    num_timeout: usize,
     /// Number of full senders.
     num_full: usize,
 }
@@ -995,7 +1205,6 @@ impl SenderList {
             senders,
             num_nones,
             sender_idx: 0,
-            num_timeout: 0,
             num_full: 0,
         }
     }
@@ -1031,54 +1240,48 @@ impl SenderList {
     }
 
     /// Finds a partition and sends the batch to the partition.
-    async fn send_batch(&mut self, mut batch: SeriesBatch) -> Result<()> {
-        // Sends the batch without blocking first.
-        match self.try_send_batch(batch)? {
-            Some(b) => {
-                // Unable to send batch to partition.
-                batch = b;
-            }
-            None => {
-                return Ok(());
-            }
-        }
+    async fn send_batch(&mut self, batch: SeriesBatch) -> Result<()> {
+        let Some(batch) = self.try_send_batch(batch)? else {
+            return Ok(());
+        };
 
         loop {
             ensure!(self.num_nones < self.senders.len(), InvalidSenderSnafu);
 
-            let sender_idx = self.fetch_add_sender_idx();
-            let Some(sender) = &self.senders[sender_idx] else {
-                continue;
+            // Waits on every partition at once and sends to whichever frees a slot first. A
+            // consumer may leave partitions unpolled for a long time, e.g. one that drains them one
+            // after another, and waiting on such a partition would stall the scan.
+            let closed = {
+                let reservations = self.senders.iter().enumerate().filter_map(|(idx, sender)| {
+                    sender
+                        .as_ref()
+                        .map(|sender| Box::pin(async move { (idx, sender.reserve().await) }))
+                });
+                let ((idx, reserved), _, _) = futures::future::select_all(reservations).await;
+                match reserved {
+                    Ok(permit) => {
+                        permit.send(Ok(batch));
+                        return Ok(());
+                    }
+                    Err(_) => idx,
+                }
             };
-            // Adds a timeout to avoid blocking indefinitely and sending
-            // the batch in a round-robin fashion when some partitions
-            // don't poll their inputs. This may happen if we have a
-            // node like sort merging. But it is rare when we are using SeriesScan.
-            match sender.send_timeout(Ok(batch), SEND_TIMEOUT).await {
-                Ok(()) => break,
-                Err(SendTimeoutError::Timeout(res)) => {
-                    self.num_timeout += 1;
-                    // Safety: we send Ok.
-                    batch = res.unwrap();
-                }
-                Err(SendTimeoutError::Closed(res)) => {
-                    self.senders[sender_idx] = None;
-                    self.num_nones += 1;
-                    // Safety: we send Ok.
-                    batch = res.unwrap();
-                }
-            }
+            self.senders[closed] = None;
+            self.num_nones += 1;
         }
-
-        Ok(())
     }
 
     async fn send_error(&self, error: Error) {
         let error = Arc::new(error);
-        for sender in self.senders.iter().flatten() {
+        // Sends to every partition at once, so a full partition that nobody
+        // reads doesn't hold the error back from the others.
+        futures::future::join_all(self.senders.iter().flatten().map(|sender| {
             let result = Err(error.clone()).context(ScanSeriesSnafu);
-            let _ = sender.send(result).await;
-        }
+            async move {
+                let _ = sender.send(result).await;
+            }
+        }))
+        .await;
     }
 
     fn fetch_add_sender_idx(&mut self) -> usize {
@@ -1234,50 +1437,111 @@ mod tests {
     use datatypes::arrow::record_batch::RecordBatch;
 
     use super::*;
-    use crate::read::flat_projection::FlatProjectionMapper;
-    use crate::read::scan_region::PredicateGroup;
-    use crate::test_util::scheduler_util::SchedulerEnv;
-    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
 
     #[tokio::test]
-    async fn two_phase_eligibility_allows_exact_sequence_range() {
-        let env = SchedulerEnv::new().await;
-        let metadata = Arc::new(sst_region_metadata_with_encoding(
-            store_api::codec::PrimaryKeyEncoding::Sparse,
-        ));
-        let predicate = PredicateGroup::default();
-
-        let eligible = ScanInput::builder(
-            env.access_layer.clone(),
-            FlatProjectionMapper::new(&metadata, [0]).unwrap(),
-        )
-        .with_predicate(predicate.clone())
-        .build();
-        assert!(SeriesScan::supports_two_phase(&eligible));
-
-        let exact_sequence = ScanInput::builder(
-            env.access_layer.clone(),
-            FlatProjectionMapper::new(&metadata, [0]).unwrap(),
-        )
-        .with_predicate(predicate)
-        .with_sequence_range(Some(store_api::storage::SequenceRange::GtLtEq {
-            min: 1,
-            max: 2,
-        }))
-        .build();
-        assert!(SeriesScan::supports_two_phase(&exact_sequence));
+    async fn distributor_does_not_stall_on_partitions_read_one_after_another() {
+        const NUM_BATCHES: usize = 2000;
+        let (mut senders, receivers) = new_legacy_channel_list(16);
+        let producer = tokio::spawn(async move {
+            for _ in 0..NUM_BATCHES {
+                senders
+                    .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+                    .await
+                    .unwrap();
+            }
+        });
+        // Reads partition 0 to its end before touching the next one, so all other partitions stay
+        // full while the producer still has batches to send.
+        let consume = async {
+            let mut received = 0;
+            for mut receiver in receivers.into_iter().flatten() {
+                while let Some(batch) = receiver.recv().await {
+                    batch.unwrap();
+                    received += 1;
+                }
+            }
+            received
+        };
+        let received = tokio::time::timeout(std::time::Duration::from_secs(1), consume)
+            .await
+            .expect("the distributor stalled on partitions the consumer was not reading");
+        producer.await.unwrap();
+        assert_eq!(NUM_BATCHES, received);
     }
 
-    #[test]
-    fn candidate_distributor_stops_after_all_receivers_close() {
-        let (_senders, mut receivers, active_receivers) = new_candidate_channel_list(2);
-        assert_eq!(2, active_receivers.load(Ordering::Relaxed));
+    #[tokio::test]
+    async fn distributor_panic_is_reported_to_every_partition() {
+        let (mut senders, receivers) = new_legacy_channel_list(2);
+        let result = catch_distributor_panic(async {
+            senders
+                .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+                .await
+                .unwrap();
+            panic!("distributor failed");
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("distributor failed"), "{error}");
+        // Partitions are read while the error is sent, as during a query.
+        let report = async move {
+            senders.send_error(error).await;
+        };
+        let read = async {
+            let mut errors = 0;
+            let mut batches = 0;
+            for mut receiver in receivers.into_iter().flatten() {
+                // The partition that already got a batch sees the error after it.
+                let mut last = None;
+                while let Some(item) = receiver.recv().await {
+                    if item.is_ok() {
+                        batches += 1;
+                    }
+                    last = Some(item);
+                }
+                if last.is_some_and(|item| item.is_err()) {
+                    errors += 1;
+                }
+            }
+            (batches, errors)
+        };
+        let ((), (batches, errors)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(report, read)
+            })
+            .await
+            .unwrap();
+        assert_eq!(1, batches);
+        assert_eq!(2, errors);
+    }
 
-        drop(receivers[0].take());
-        assert_eq!(1, active_receivers.load(Ordering::Relaxed));
-
-        drop(receivers[1].take());
-        assert_eq!(0, active_receivers.load(Ordering::Relaxed));
+    #[tokio::test]
+    async fn distributor_error_reaches_a_partition_while_another_is_full() {
+        let (mut senders, mut receivers) = new_legacy_channel_list(2);
+        // Fills partition 0, which nobody reads in this test.
+        senders
+            .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+            .await
+            .unwrap();
+        let mut partition_1 = receivers[1].take().unwrap();
+        let report = async move {
+            senders
+                .send_error(
+                    UnexpectedSnafu {
+                        reason: "distributor failed",
+                    }
+                    .build(),
+                )
+                .await;
+        };
+        let read = async move { partition_1.recv().await };
+        let report = tokio::spawn(report);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("partition 1 never got the error");
+        assert!(first.is_some_and(|item| item.is_err()));
+        // Partition 0's pending send ends once its receiver is dropped.
+        drop(receivers);
+        report.await.unwrap();
     }
 
     fn new_test_record_batch(

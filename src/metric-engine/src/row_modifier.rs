@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::Hasher;
 
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Row, Rows, SemanticType, Value};
 use datatypes::value::ValueRef;
-use fxhash::FxHasher;
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use smallvec::SmallVec;
 use snafu::ResultExt;
@@ -196,25 +194,12 @@ impl RowModifier {
             }
             ts_id_gen.finish()
         } else {
-            // Slow path: row contains null, recompute label hash
-            let mut hasher = TsidGenerator::default();
-            // 1. Find out label names with non-null values and get the hash.
-            for (name, value) in iter.primary_keys_with_name() {
-                // The type is checked before. So only null is ignored.
-                if let Some(ValueData::StringValue(_)) = &value.value_data {
-                    hasher.write_str(name);
-                }
-            }
-            let label_name_hash = hasher.finish();
-
-            // 2. Use label name hash as seed and continue with label values.
-            let mut final_hasher = TsidGenerator::new(label_name_hash);
-            for (_, value) in iter.primary_keys_with_name() {
-                if let Some(ValueData::StringValue(value)) = &value.value_data {
-                    final_hasher.write_str(value);
-                }
-            }
-            final_hasher.finish()
+            TsidGenerator::from_sorted_tags(iter.primary_keys_with_name().filter_map(
+                |(name, value)| match &value.value_data {
+                    Some(ValueData::StringValue(value)) => Some((name.as_str(), value.as_str())),
+                    _ => None,
+                },
+            ))
         };
 
         (
@@ -225,29 +210,7 @@ impl RowModifier {
 }
 
 /// Tsid generator.
-#[derive(Default)]
-pub struct TsidGenerator {
-    hasher: FxHasher,
-}
-
-impl TsidGenerator {
-    pub fn new(label_name_hash: u64) -> Self {
-        let mut hasher = FxHasher::default();
-        hasher.write_u64(label_name_hash);
-        Self { hasher }
-    }
-
-    /// Writes a label pair to the generator.
-    pub fn write_str(&mut self, value: &str) {
-        self.hasher.write(value.as_bytes());
-        self.hasher.write_u8(0xff);
-    }
-
-    /// Generates a new TSID.
-    pub fn finish(&mut self) -> u64 {
-        self.hasher.finish()
-    }
-}
+pub use mito_codec::row_converter::TsidGenerator;
 
 /// Index of a value.
 #[derive(Debug, Clone, Copy)]
@@ -376,7 +339,7 @@ pub struct RowIter<'a> {
 
 impl RowIter<'_> {
     /// Returns the primary keys with their names.
-    fn primary_keys_with_name(&self) -> impl Iterator<Item = (&String, &Value)> {
+    fn primary_keys_with_name(&self) -> impl Iterator<Item = (&String, &Value)> + Clone {
         self.index.indices[..self.index.num_primary_key_column]
             .iter()
             .map(|idx| {
@@ -788,6 +751,34 @@ mod tests {
             tsid1, tsid2,
             "TSID should be same when only difference is null label values"
         );
+    }
+
+    #[test]
+    fn test_sorted_tags_match_metric_rows() {
+        let names = ["b", "a", "absent"];
+        for values in [
+            [Some("B"), Some(""), Some("C")],
+            [Some("B"), Some(""), None],
+            [None, Some("A"), None],
+            [None, None, None],
+        ] {
+            let tags = names
+                .into_iter()
+                .zip(values)
+                .filter_map(|(name, value)| value.map(|value| (name, value)))
+                .collect::<BTreeMap<_, _>>();
+            let tsid =
+                TsidGenerator::from_sorted_tags(tags.iter().map(|(name, value)| (*name, *value)));
+            assert_eq!(
+                tsid,
+                extract_tsid(
+                    create_multi_label_schema(&names),
+                    create_row_with_nulls(&values),
+                    &create_name_to_column_id(&names),
+                    42
+                )
+            );
+        }
     }
 
     #[test]

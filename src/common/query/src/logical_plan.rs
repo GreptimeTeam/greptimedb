@@ -23,7 +23,9 @@ use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion_common::{Column, TableReference};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::{DmlStatement, TableSource, WriteOp, col};
-pub use expr::{build_filter_from_timestamp, build_same_type_ts_filter};
+pub use expr::{
+    build_filter_from_timestamp, build_same_type_ts_filter, is_lossless_substrait_type,
+};
 
 use crate::error::Result;
 
@@ -31,18 +33,13 @@ use crate::error::Result;
 /// renamed does not exist. The `renames` parameter is a `Vector` with elements
 /// in the form of `(old_name, new_name)`.
 pub fn rename_logical_plan_columns(
-    enable_ident_normalization: bool,
     plan: LogicalPlan,
     renames: Vec<(&str, &str)>,
 ) -> DatafusionResult<LogicalPlan> {
     let mut projection = Vec::with_capacity(renames.len());
 
     for (old_name, new_name) in renames {
-        let old_column: Column = if enable_ident_normalization {
-            Column::from_qualified_name(old_name)
-        } else {
-            Column::from_qualified_name_ignore_case(old_name)
-        };
+        let old_column = Column::from_name(old_name);
 
         let (qualifier_rename, field_rename) =
             plan.schema().qualified_field_from_column(&old_column)?;
@@ -176,13 +173,40 @@ mod tests {
     #[test]
     fn test_rename_logical_plan_columns() {
         let plan = mock_plan();
-        let new_plan =
-            rename_logical_plan_columns(true, plan, vec![("id", "a"), ("name", "b")]).unwrap();
+        let new_plan = rename_logical_plan_columns(plan, vec![("id", "a"), ("name", "b")]).unwrap();
 
         assert_eq!(
             r#"
 Projection: person.id AS a, person.name AS b
   Filter: person.id > Int32(500)
+    TableScan: person"#,
+            format!("\n{}", new_plan)
+        );
+    }
+
+    /// A view's column list is applied to the names the decoded plan stores, verbatim: `Tag` and
+    /// `tag` are two different columns, and each keeps its own new name.
+    #[test]
+    fn test_rename_logical_plan_columns_keeps_mixed_case_names() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let table_source = LogicalTableSource::new(SchemaRef::new(schema));
+        let plan = LogicalPlanBuilder::scan("person", Arc::new(table_source), None)
+            .unwrap()
+            .project(vec![col("id").alias("Tag"), col("name").alias("tag")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let new_plan =
+            rename_logical_plan_columns(plan, vec![("Tag", "upper"), ("tag", "lower")]).unwrap();
+
+        assert_eq!(
+            r#"
+Projection: Tag AS upper, tag AS lower
+  Projection: person.id AS Tag, person.name AS tag
     TableScan: person"#,
             format!("\n{}", new_plan)
         );

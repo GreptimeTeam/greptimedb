@@ -15,95 +15,256 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use common_cache::Cache;
+use common_cache::metrics::CacheMetrics;
 use index::bloom_filter::applier::InListPredicate;
 use index::inverted_index::search::predicate::{Predicate, RangePredicate};
-use moka::notification::RemovalCause;
-use moka::sync::Cache;
-use store_api::storage::{ColumnId, FileId};
+use index::target::IndexTarget;
+use prometheus::IntGauge;
+use snafu::IntoError;
+use store_api::storage::FileId;
 
-use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS};
+use crate::error::{Error, Result, ScanSeriesSnafu};
+use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
+use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
-    FulltextQuery, FulltextRequest, FulltextTerm,
+    FulltextLike, FulltextQuery, FulltextRequest, FulltextTerm,
 };
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
 const INDEX_RESULT_TYPE: &str = "index_result";
+const SERIES_COLUMN_TYPE: &str = "index_result_series_column";
+const SERIES_BLOCK_TYPE: &str = "index_result_series_block";
 
-/// Cache for storing index query results.
-///
-/// The `RowGroupSelection` is a collection of row groups that match the predicate.
-///
-/// Row groups can be partially searched. Row groups that not contained in `RowGroupSelection` are not searched.
-/// User can retrieve the partial results and handle uncontained row groups required by the predicate subsequently.
+/// The location of an immutable payload within a published series index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SeriesIndexKey {
+    pub(crate) generation: FileId,
+    pub(crate) part_id: u32,
+    pub(crate) offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum IndexResultKey {
+    Parquet(PredicateKey, FileId),
+    SeriesColumn(SeriesIndexKey),
+    SeriesBlock(SeriesIndexKey),
+}
+
+impl IndexResultKey {
+    fn metric_type(&self) -> &'static str {
+        match self {
+            Self::Parquet(..) => INDEX_RESULT_TYPE,
+            Self::SeriesColumn(_) => SERIES_COLUMN_TYPE,
+            Self::SeriesBlock(_) => SERIES_BLOCK_TYPE,
+        }
+    }
+}
+
+enum IndexResultValue {
+    Parquet(Arc<RowGroupSelection>),
+    SeriesColumn(Arc<Decoded>),
+    SeriesBlock(Arc<DecodedProjection>),
+}
+
+struct IndexResultEntry {
+    value: IndexResultValue,
+    weight: u32,
+    bytes: IntGauge,
+}
+
+impl IndexResultEntry {
+    fn new(key: &IndexResultKey, value: IndexResultValue, weight: u32) -> Arc<Self> {
+        let bytes = CACHE_BYTES.with_label_values(&[key.metric_type()]);
+        bytes.add(weight.into());
+        Arc::new(Self {
+            value,
+            weight,
+            bytes,
+        })
+    }
+}
+
+impl Drop for IndexResultEntry {
+    fn drop(&mut self) {
+        // Each cache entry owns its charge, including during replacement or cancelled insertion.
+        self.bytes.sub(self.weight.into());
+    }
+}
+
+const ENTRY_OVERHEAD: usize =
+    size_of::<IndexResultKey>() + size_of::<IndexResultEntry>() + 2 * size_of::<usize>();
+
+enum Uncached<T> {
+    Oversized(Arc<T>),
+    Error(Arc<Error>),
+}
+
+/// A shared cache for Parquet predicate results and immutable decoded series index payloads.
 pub struct IndexResultCache {
-    cache: Cache<(PredicateKey, FileId), Arc<RowGroupSelection>>,
+    cache: Cache<IndexResultKey, Arc<IndexResultEntry>>,
+    series_column_metrics: Arc<CacheMetrics>,
+    series_block_metrics: Arc<CacheMetrics>,
 }
 
 impl IndexResultCache {
     /// Creates a new cache with the given capacity.
     pub fn new(capacity: u64) -> Self {
-        fn to_str(cause: RemovalCause) -> &'static str {
-            match cause {
-                RemovalCause::Expired => "expired",
-                RemovalCause::Explicit => "explicit",
-                RemovalCause::Replaced => "replaced",
-                RemovalCause::Size => "size",
-            }
-        }
-
-        let cache = Cache::builder()
-            .max_capacity(capacity)
-            .weigher(Self::index_result_cache_weight)
-            .eviction_listener(|k, v, cause| {
-                let size = Self::index_result_cache_weight(&k, &v);
-                CACHE_BYTES
-                    .with_label_values(&[INDEX_RESULT_TYPE])
-                    .sub(size.into());
+        let cache = Cache::new(
+            INDEX_RESULT_TYPE,
+            capacity,
+            |_, entry: &Arc<IndexResultEntry>| entry.weight,
+            |key: Arc<IndexResultKey>, _, cause| {
                 CACHE_EVICTION
-                    .with_label_values(&[INDEX_RESULT_TYPE, to_str(cause)])
+                    .with_label_values(&[key.metric_type(), cause.as_str()])
                     .inc();
-            })
-            .support_invalidation_closures()
-            .build();
-        Self { cache }
-    }
-
-    /// Puts a query result into the cache.
-    ///
-    /// Allow user to put a partial result (not containing all row groups) into the cache.
-    pub fn put(&self, key: PredicateKey, file_id: FileId, result: Arc<RowGroupSelection>) {
-        let key = (key, file_id);
-        let size = Self::index_result_cache_weight(&key, &result);
-        CACHE_BYTES
-            .with_label_values(&[INDEX_RESULT_TYPE])
-            .add(size.into());
-        self.cache.insert(key, result);
-    }
-
-    /// Gets a query result from the cache.
-    ///
-    /// Note: the returned `RowGroupSelection` only contains the row groups that are searched.
-    ///       Caller should handle the uncontained row groups required by the predicate subsequently.
-    pub fn get(&self, key: &PredicateKey, file_id: FileId) -> Option<Arc<RowGroupSelection>> {
-        let res = self.cache.get(&(key.clone(), file_id));
-        if res.is_some() {
-            CACHE_HIT.with_label_values(&[INDEX_RESULT_TYPE]).inc();
-        } else {
-            CACHE_MISS.with_label_values(&[INDEX_RESULT_TYPE]).inc()
+            },
+        );
+        Self {
+            cache,
+            series_column_metrics: cache_loading_metrics(SERIES_COLUMN_TYPE),
+            series_block_metrics: cache_loading_metrics(SERIES_BLOCK_TYPE),
         }
-        res
     }
 
-    /// Calculates the memory usage of a cache entry.
-    fn index_result_cache_weight(k: &(PredicateKey, FileId), v: &Arc<RowGroupSelection>) -> u32 {
-        k.0.mem_usage() as u32 + v.mem_usage() as u32
+    /// Puts a query result into the cache. It may cover only some row groups.
+    pub async fn put(
+        &self,
+        predicate: PredicateKey,
+        file_id: FileId,
+        result: Arc<RowGroupSelection>,
+    ) {
+        let retained = ENTRY_OVERHEAD
+            .saturating_add(predicate.mem_usage())
+            .saturating_add(result.mem_usage());
+        let Ok(weight) = u32::try_from(retained) else {
+            return;
+        };
+        let key = IndexResultKey::Parquet(predicate, file_id);
+        let entry = IndexResultEntry::new(&key, IndexResultValue::Parquet(result), weight);
+        self.cache.insert(key, entry).await;
     }
 
-    /// Removes cached results for the given file.
+    /// Gets a query result. Callers must handle any row groups it does not cover.
+    pub async fn get(&self, key: &PredicateKey, file_id: FileId) -> Option<Arc<RowGroupSelection>> {
+        let entry = self
+            .lookup(&IndexResultKey::Parquet(key.clone(), file_id))
+            .await?;
+        let IndexResultValue::Parquet(result) = &entry.value else {
+            unreachable!("Parquet key contains a series index payload");
+        };
+        Some(result.clone())
+    }
+
+    /// Loads a decoded column in the calling scan and shares it with concurrent readers.
+    pub(crate) async fn load_series_column(
+        &self,
+        key: SeriesIndexKey,
+        loader: impl Future<Output = Result<Decoded>> + Send,
+    ) -> Result<Arc<Decoded>> {
+        self.load_series(
+            IndexResultKey::SeriesColumn(key),
+            &self.series_column_metrics,
+            Decoded::retained_size,
+            IndexResultValue::SeriesColumn,
+            |value| match value {
+                IndexResultValue::SeriesColumn(column) => column.clone(),
+                _ => unreachable!("series column key contains a different payload"),
+            },
+            loader,
+        )
+        .await
+    }
+
+    /// Loads a predicate-independent block projection in the calling scan.
+    pub(crate) async fn load_series_block(
+        &self,
+        key: SeriesIndexKey,
+        loader: impl Future<Output = Result<DecodedProjection>> + Send,
+    ) -> Result<Arc<DecodedProjection>> {
+        self.load_series(
+            IndexResultKey::SeriesBlock(key),
+            &self.series_block_metrics,
+            |columns: &DecodedProjection| {
+                // The block can outlive separately cached entries for these columns.
+                columns.capacity() * size_of::<(String, Arc<Decoded>)>()
+                    + columns
+                        .iter()
+                        .map(|(name, column)| {
+                            name.capacity() + column.retained_size() + 2 * size_of::<usize>()
+                        })
+                        .sum::<usize>()
+            },
+            IndexResultValue::SeriesBlock,
+            |value| match value {
+                IndexResultValue::SeriesBlock(block) => block.clone(),
+                _ => unreachable!("series block key contains a different payload"),
+            },
+            loader,
+        )
+        .await
+    }
+
+    /// Removes cached Parquet results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
-            .invalidate_entries_if(move |(_, cached_file_id), _| *cached_file_id == file_id)
+            .invalidate_if(move |key, _| {
+                matches!(key, IndexResultKey::Parquet(_, cached) if *cached == file_id)
+            })
             .expect("cache should support invalidation closures");
+    }
+
+    async fn lookup(&self, key: &IndexResultKey) -> Option<Arc<IndexResultEntry>> {
+        let result = self.cache.get(key).await;
+        if result.is_some() {
+            CACHE_HIT.with_label_values(&[key.metric_type()]).inc();
+        } else {
+            CACHE_MISS.with_label_values(&[key.metric_type()]).inc();
+        }
+        result
+    }
+
+    async fn load_series<T: Send + Sync + 'static>(
+        &self,
+        key: IndexResultKey,
+        metrics: &CacheMetrics,
+        retained_size: fn(&T) -> usize,
+        wrap: fn(Arc<T>) -> IndexResultValue,
+        extract: fn(&IndexResultValue) -> Arc<T>,
+        loader: impl Future<Output = Result<T>> + Send,
+    ) -> Result<Arc<T>> {
+        if let Some(entry) = self.lookup(&key).await {
+            return Ok(extract(&entry.value));
+        }
+
+        let result = self
+            .cache
+            .try_get_with_unobserved(key.clone(), async {
+                let value = Arc::new(
+                    metrics
+                        .loads
+                        .observe(loader)
+                        .await
+                        .map_err(|error| Uncached::Error(Arc::new(error)))?,
+                );
+                let retained = retained_size(&value).saturating_add(ENTRY_OVERHEAD);
+                if let Ok(weight) = u32::try_from(retained)
+                    && u64::from(weight) <= self.cache.capacity()
+                {
+                    Ok(IndexResultEntry::new(&key, wrap(value), weight))
+                } else {
+                    Err(Uncached::Oversized(value))
+                }
+            })
+            .await;
+
+        match result {
+            Ok(entry) => Ok(extract(&entry.value)),
+            Err(outcome) => match outcome.as_ref() {
+                Uncached::Oversized(value) => Ok(value.clone()),
+                Uncached::Error(error) => Err(ScanSeriesSnafu.into_error(error.clone())),
+            },
+        }
     }
 }
 
@@ -122,17 +283,17 @@ pub enum PredicateKey {
 
 impl PredicateKey {
     /// Creates a new fulltext index key.
-    pub fn new_fulltext(predicates: Arc<BTreeMap<ColumnId, FulltextRequest>>) -> Self {
+    pub fn new_fulltext(predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>) -> Self {
         Self::Fulltext(FulltextIndexKey::new(predicates))
     }
 
     /// Creates a new bloom filter key.
-    pub fn new_bloom(predicates: Arc<BTreeMap<ColumnId, Vec<InListPredicate>>>) -> Self {
+    pub fn new_bloom(predicates: Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>) -> Self {
         Self::Bloom(BloomFilterKey::new(predicates))
     }
 
     /// Creates a new inverted index key.
-    pub fn new_inverted(predicates: Arc<BTreeMap<ColumnId, Vec<Predicate>>>) -> Self {
+    pub fn new_inverted(predicates: Arc<BTreeMap<IndexTarget, Vec<Predicate>>>) -> Self {
         Self::Inverted(InvertedIndexKey::new(predicates))
     }
 
@@ -155,17 +316,18 @@ impl PredicateKey {
 /// Key for fulltext index queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct FulltextIndexKey {
-    predicates: Arc<BTreeMap<ColumnId, FulltextRequest>>,
+    predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>,
     mem_usage: usize,
 }
 
 impl FulltextIndexKey {
     /// Creates a new fulltext index key with the given predicates.
     /// Calculates memory usage based on the size of queries and terms.
-    pub fn new(predicates: Arc<BTreeMap<ColumnId, FulltextRequest>>) -> Self {
+    pub fn new(predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>) -> Self {
         let mem_usage = predicates
-            .values()
-            .map(|request| {
+            .iter()
+            .map(|(target, request)| {
+                let target_size = target.approx_mem_size();
                 let query_size = request
                     .queries
                     .iter()
@@ -176,7 +338,12 @@ impl FulltextIndexKey {
                     .iter()
                     .map(|term| term.term.len() + size_of::<FulltextTerm>())
                     .sum::<usize>();
-                query_size + term_size
+                let like_size = request
+                    .likes
+                    .iter()
+                    .map(|like| like.pattern.len() + size_of::<FulltextLike>())
+                    .sum::<usize>();
+                target_size + query_size + term_size + like_size
             })
             .sum();
         Self {
@@ -189,21 +356,24 @@ impl FulltextIndexKey {
 /// Key for bloom filter queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct BloomFilterKey {
-    predicates: Arc<BTreeMap<ColumnId, Vec<InListPredicate>>>,
+    predicates: Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>,
     mem_usage: usize,
 }
 
 impl BloomFilterKey {
     /// Creates a new bloom filter key with the given predicates.
     /// Calculates memory usage based on the size of predicate lists.
-    pub fn new(predicates: Arc<BTreeMap<ColumnId, Vec<InListPredicate>>>) -> Self {
+    pub fn new(predicates: Arc<BTreeMap<IndexTarget, Vec<InListPredicate>>>) -> Self {
         let mem_usage = predicates
-            .values()
-            .map(|predicates| {
-                predicates
-                    .iter()
-                    .map(|predicate| predicate.list.iter().map(|list| list.len()).sum::<usize>())
-                    .sum::<usize>()
+            .iter()
+            .map(|(target, predicates)| {
+                target.approx_mem_size()
+                    + predicates
+                        .iter()
+                        .map(|predicate| {
+                            predicate.list.iter().map(|list| list.len()).sum::<usize>()
+                        })
+                        .sum::<usize>()
             })
             .sum();
         Self {
@@ -216,27 +386,28 @@ impl BloomFilterKey {
 /// Key for inverted index queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct InvertedIndexKey {
-    predicates: Arc<BTreeMap<ColumnId, Vec<Predicate>>>,
+    predicates: Arc<BTreeMap<IndexTarget, Vec<Predicate>>>,
     mem_usage: usize,
 }
 
 impl InvertedIndexKey {
     /// Creates a new inverted index key with the given predicates.
     /// Calculates memory usage based on the type and size of predicates.
-    pub fn new(predicates: Arc<BTreeMap<ColumnId, Vec<Predicate>>>) -> Self {
+    pub fn new(predicates: Arc<BTreeMap<IndexTarget, Vec<Predicate>>>) -> Self {
         let mem_usage = predicates
-            .values()
-            .map(|predicates| {
-                predicates
-                    .iter()
-                    .map(|predicate| match predicate {
-                        Predicate::InList(predicate) => {
-                            predicate.list.iter().map(|list| list.len()).sum::<usize>()
-                        }
-                        Predicate::Range(_) => size_of::<RangePredicate>(),
-                        Predicate::RegexMatch(predicate) => predicate.pattern.len(),
-                    })
-                    .sum::<usize>()
+            .iter()
+            .map(|(target, predicates)| {
+                target.approx_mem_size()
+                    + predicates
+                        .iter()
+                        .map(|predicate| match predicate {
+                            Predicate::InList(predicate) => {
+                                predicate.list.iter().map(|list| list.len()).sum::<usize>()
+                            }
+                            Predicate::Range(_) => size_of::<RangePredicate>(),
+                            Predicate::RegexMatch(predicate) => predicate.pattern.len(),
+                        })
+                        .sum::<usize>()
             })
             .sum();
 
@@ -272,213 +443,82 @@ impl MinMaxKey {
 }
 
 #[cfg(test)]
-#[allow(clippy::single_range_in_vec_init)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
-
-    use index::bloom_filter::applier::InListPredicate as BloomInListPredicate;
-    use index::inverted_index::search::predicate::{Predicate, Range, RangePredicate};
+    use index::inverted_index::search::predicate::Range;
 
     use super::*;
-    use crate::sst::index::fulltext_index::applier::builder::{
-        FulltextQuery, FulltextRequest, FulltextTerm,
-    };
-    use crate::sst::parquet::row_selection::RowGroupSelection;
 
-    #[test]
-    fn test_cache_basic_operations() {
-        let cache = IndexResultCache::new(1000);
-        let file_id = FileId::random();
-
-        // Create a test key and value
-        let predicates = BTreeMap::new();
-        let key = PredicateKey::new_fulltext(Arc::new(predicates));
-        let selection = Arc::new(RowGroupSelection::from_row_ids(
-            [1, 2, 3].into_iter().collect(),
-            1,
-            10,
-        ));
-
-        // Test put and get
-        cache.put(key.clone(), file_id, selection.clone());
-        let retrieved = cache.get(&key, file_id);
-        assert!(retrieved.is_some());
-        assert_eq!(
-            retrieved.unwrap().as_ref().row_count(),
-            selection.as_ref().row_count()
-        );
-
-        // Test get non-existent key
-        let non_existent_file_id = FileId::random();
-        assert!(cache.get(&key, non_existent_file_id).is_none());
+    #[tokio::test]
+    async fn test_inverted_cache_separates_json_paths() {
+        let key = |path: &str| {
+            PredicateKey::new_inverted(Arc::new(BTreeMap::from([(
+                IndexTarget::new_json_path(1, vec![path.into()]).unwrap(),
+                vec![Predicate::Range(RangePredicate {
+                    range: Range {
+                        lower: None,
+                        upper: None,
+                    },
+                })],
+            )])))
+        };
+        let a = key("a");
+        let b = key("b");
+        let cache = IndexResultCache::new(10000);
+        let file = FileId::random();
+        cache
+            .put(a.clone(), file, Arc::new(RowGroupSelection::new(10, 10)))
+            .await;
+        assert!(cache.get(&a, file).await.is_some());
+        assert!(cache.get(&b, file).await.is_none());
     }
 
     #[test]
     fn test_minmax_key_should_distinguish_schema_version_and_skip_fields() {
         let exprs = Arc::new(vec!["col > 1".to_string()]);
-
-        let key1 = PredicateKey::new_minmax(exprs.clone(), 1, false);
-        let key2 = PredicateKey::new_minmax(exprs.clone(), 2, false);
-        assert_ne!(key1, key2);
-
-        let key3 = PredicateKey::new_minmax(exprs, 1, true);
-        assert_ne!(key1, key3);
+        let key = PredicateKey::new_minmax(exprs.clone(), 1, false);
+        assert_ne!(key, PredicateKey::new_minmax(exprs.clone(), 1, true));
+        assert_ne!(key, PredicateKey::new_minmax(exprs, 2, false));
     }
 
-    #[test]
-    fn test_cache_capacity_limit() {
-        // Create a cache with small capacity (100 bytes)
-        let cache = IndexResultCache::new(100);
-        let file_id1 = FileId::random();
-        let file_id2 = FileId::random();
-
-        // Create two large keys that will exceed capacity
-        let mut predicates1 = BTreeMap::new();
-        let request1 = FulltextRequest {
-            queries: vec![
-                FulltextQuery(
-                    "test query 1 with a very long string to ensure large weight".to_string(),
-                ),
-                FulltextQuery("another long query string".to_string()),
-            ],
-            terms: vec![],
+    #[tokio::test]
+    async fn test_cache_capacity_limit() {
+        let cache = IndexResultCache::new((ENTRY_OVERHEAD + 256) as u64);
+        let file = FileId::random();
+        let predicate = PredicateKey::new_minmax(Arc::new(vec!["tag = 'foo'".into()]), 1, false);
+        let selection = Arc::new(RowGroupSelection::new(10, 10));
+        let block_key = SeriesIndexKey {
+            generation: file,
+            part_id: 0,
+            offset: 0,
         };
-        predicates1.insert(1, request1);
-        let key1 = PredicateKey::new_fulltext(Arc::new(predicates1));
-        let selection1 = Arc::new(RowGroupSelection::default());
+        let block = IndexResultKey::SeriesBlock(block_key);
 
-        let mut predicates2 = BTreeMap::new();
-        let request2 = FulltextRequest {
-            queries: vec![
-                FulltextQuery(
-                    "test query 2 with a very long string to ensure large weight".to_string(),
-                ),
-                FulltextQuery("another long query string".to_string()),
-            ],
-            terms: vec![],
-        };
-        predicates2.insert(1, request2);
-        let key2 = PredicateKey::new_fulltext(Arc::new(predicates2));
-        let selection2 = Arc::new(RowGroupSelection::default());
+        let parquet_only = IndexResultCache::new(cache.cache.capacity());
+        parquet_only
+            .put(predicate.clone(), file, selection.clone())
+            .await;
+        parquet_only.cache.run_pending_tasks().await;
+        assert!(parquet_only.get(&predicate, file).await.is_some());
 
-        // Calculate weights
-        let weight1 =
-            IndexResultCache::index_result_cache_weight(&(key1.clone(), file_id1), &selection1);
-        let weight2 =
-            IndexResultCache::index_result_cache_weight(&(key2.clone(), file_id2), &selection2);
-        assert!(weight1 > 100);
-        assert!(weight2 > 100);
+        cache
+            .load_series_block(block_key, async {
+                Ok(DecodedProjection::from([(
+                    "tag".into(),
+                    Arc::new(Decoded::Null(10)),
+                )]))
+            })
+            .await
+            .unwrap();
+        cache.cache.run_pending_tasks().await;
+        assert!(cache.cache.get(&block).await.is_some());
 
-        // Put first key-value pair
-        cache.put(key1.clone(), file_id1, selection1.clone());
-
-        // Verify first key is in cache
-        let retrieved1 = cache.get(&key1, file_id1);
-        assert!(retrieved1.is_some());
-        assert_eq!(
-            retrieved1.unwrap().as_ref().row_count(),
-            selection1.as_ref().row_count()
-        );
-
-        // Put second key-value pair, which should trigger eviction
-        cache.put(key2.clone(), file_id2, selection2.clone());
-
-        // Verify second key is in cache
-        let retrieved2 = cache.get(&key2, file_id2);
-        assert!(retrieved2.is_some());
-        assert_eq!(
-            retrieved2.unwrap().as_ref().row_count(),
-            selection2.as_ref().row_count()
-        );
-
-        // Verify first key was evicted
-        cache.cache.run_pending_tasks();
-        let retrieved1_after_eviction = cache.get(&key1, file_id1);
-        assert!(
-            retrieved1_after_eviction.is_none(),
-            "First key should have been evicted"
-        );
-    }
-
-    #[test]
-    fn test_index_result_cache_weight() {
-        let file_id = FileId::random();
-
-        // Test empty values
-        let empty_predicates = BTreeMap::new();
-        let empty_key = PredicateKey::new_fulltext(Arc::new(empty_predicates));
-        let empty_selection = Arc::new(RowGroupSelection::default());
-        let empty_weight = IndexResultCache::index_result_cache_weight(
-            &(empty_key.clone(), file_id),
-            &empty_selection,
-        );
-        assert_eq!(empty_weight, 0);
-        assert_eq!(
-            empty_weight,
-            empty_key.mem_usage() as u32 + empty_selection.mem_usage() as u32
-        );
-
-        // Test 1: FulltextIndexKey
-        let mut predicates1 = BTreeMap::new();
-        let request1 = FulltextRequest {
-            queries: vec![FulltextQuery("test query".to_string())],
-            terms: vec![FulltextTerm {
-                col_lowered: false,
-                term: "test term".to_string(),
-            }],
-        };
-        predicates1.insert(1, request1);
-        let key1 = PredicateKey::new_fulltext(Arc::new(predicates1));
-        let selection1 = Arc::new(RowGroupSelection::new(100, 250));
-        let weight1 =
-            IndexResultCache::index_result_cache_weight(&(key1.clone(), file_id), &selection1);
-        assert!(weight1 > 0);
-        assert_eq!(
-            weight1,
-            key1.mem_usage() as u32 + selection1.mem_usage() as u32
-        );
-
-        // Test 2: BloomFilterKey
-        let mut predicates2 = BTreeMap::new();
-        let predicate2 = BloomInListPredicate {
-            list: BTreeSet::from([b"test1".to_vec(), b"test2".to_vec()]),
-        };
-        predicates2.insert(1, vec![predicate2]);
-        let key2 = PredicateKey::new_bloom(Arc::new(predicates2));
-        let selection2 = Arc::new(RowGroupSelection::from_row_ids(
-            [1, 2, 3].into_iter().collect(),
-            100,
-            1,
-        ));
-        let weight2 =
-            IndexResultCache::index_result_cache_weight(&(key2.clone(), file_id), &selection2);
-        assert!(weight2 > 0);
-        assert_eq!(
-            weight2,
-            key2.mem_usage() as u32 + selection2.mem_usage() as u32
-        );
-
-        // Test 3: InvertedIndexKey
-        let mut predicates3 = BTreeMap::new();
-        let predicate3 = Predicate::Range(RangePredicate {
-            range: Range {
-                lower: None,
-                upper: None,
-            },
-        });
-        predicates3.insert(1, vec![predicate3]);
-        let key3 = PredicateKey::new_inverted(Arc::new(predicates3));
-        let selection3 = Arc::new(RowGroupSelection::from_row_ranges(
-            vec![(0, vec![5..15])],
-            20,
-        ));
-        let weight3 =
-            IndexResultCache::index_result_cache_weight(&(key3.clone(), file_id), &selection3);
-        assert!(weight3 > 0);
-        assert_eq!(
-            weight3,
-            key3.mem_usage() as u32 + selection3.mem_usage() as u32
+        cache.put(predicate.clone(), file, selection).await;
+        cache.cache.run_pending_tasks().await;
+        assert_eq!(cache.cache.entry_count(), 1);
+        assert!(cache.cache.weighted_size() <= cache.cache.capacity());
+        assert_ne!(
+            cache.get(&predicate, file).await.is_some(),
+            cache.cache.get(&block).await.is_some()
         );
     }
 }

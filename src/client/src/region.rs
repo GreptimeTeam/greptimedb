@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod codec;
+
+use std::borrow::Borrow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use api::region::RegionResponse;
+use api::region::{BatchRegionResponse, RegionResponse};
 use api::v1::ResponseHeader;
+use api::v1::region::RegionResponse as PbRegionResponse;
 use api::v1::region::{
     RegionRequest, RegionRequestHeader, RemoteDynFilterRequest, RemoteDynFilterUnregister,
     RemoteDynFilterUpdate, region_request, remote_dyn_filter_request,
@@ -46,13 +50,15 @@ use tonic::codec::CompressionEncoding;
 
 use crate::error::{
     self, FlightGetSnafu, IllegalDatabaseResponseSnafu, IllegalFlightMessagesSnafu,
-    MissingFieldSnafu, Result, ServerSnafu,
+    MissingFieldSnafu, Result,
 };
 use crate::flight::{FlightMessageReader, decode_flight_data};
+use crate::region::codec::RegionCodec;
 use crate::{Client, metrics};
 
 const FLIGHT_DO_GET_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Sends region operations through a configured gRPC client.
 #[derive(Debug)]
 pub struct RegionRequester {
     client: Client,
@@ -62,28 +68,19 @@ pub struct RegionRequester {
 
 #[async_trait]
 impl Datanode for RegionRequester {
-    async fn handle(&self, request: RegionRequest) -> MetaResult<RegionResponse> {
-        self.handle_inner(request).await.map_err(|err| {
-            if err.should_retry() {
-                meta_error::Error::RetryLater {
-                    source: BoxedError::new(err),
-                    clean_poisons: false,
-                }
-            } else {
-                meta_error::Error::External {
-                    source: BoxedError::new(err),
-                    location: location!(),
-                }
-            }
-        })
+    async fn handle_request(&self, request: Arc<RegionRequest>) -> MetaResult<RegionResponse> {
+        self.handle_inner(request).await.map_err(Into::into)
     }
 
     async fn handle_query(&self, request: QueryRequest) -> MetaResult<SendableRecordBatchStream> {
-        let plan = DFLogicalSubstraitConvertor
-            .encode(&request.plan, DefaultSerializer)
-            .map_err(BoxedError::new)
-            .context(meta_error::ExternalSnafu)?
-            .to_vec();
+        let plan = match request.prepared_plan {
+            Some(bytes) => bytes.to_vec(),
+            None => DFLogicalSubstraitConvertor
+                .encode(&request.plan, DefaultSerializer)
+                .map_err(BoxedError::new)
+                .context(meta_error::ExternalSnafu)?
+                .to_vec(),
+        };
         let request = api::v1::region::QueryRequest {
             header: request.header,
             region_id: request.region_id.as_u64(),
@@ -144,11 +141,51 @@ impl RegionRequester {
         recordbatches_from_flight_message_stream(addr, flight_message_stream).await
     }
 
-    async fn handle_inner(&self, request: RegionRequest) -> Result<RegionResponse> {
+    /// Sends an owned or shared request without deep-cloning its protobuf payload.
+    ///
+    /// Accepts both [`RegionRequest`] and [`Arc<RegionRequest>`]. Callers can retain a
+    /// shared request for another attempt; this method does not retry or determine
+    /// whether replaying the request is safe. Callers accepting partial results in the
+    /// request header must inspect failed entries before retrying.
+    pub async fn handle<R>(&self, request: R) -> Result<RegionResponse>
+    where
+        R: Borrow<RegionRequest> + Send + Sync + 'static,
+    {
+        self.handle_inner(request).await
+    }
+
+    /// Sends a remote dynamic filter update to the region service.
+    pub async fn handle_remote_dyn_filter_update(
+        &self,
+        query_id: impl Into<String>,
+        update: RemoteDynFilterUpdate,
+    ) -> Result<RegionResponse> {
+        self.handle_inner(build_remote_dyn_filter_update_request(query_id, update))
+            .await
+    }
+
+    /// Unregisters a remote dynamic filter in the region service.
+    pub async fn handle_remote_dyn_filter_unregister(
+        &self,
+        query_id: impl Into<String>,
+        unregister: RemoteDynFilterUnregister,
+    ) -> Result<RegionResponse> {
+        self.handle_inner(build_remote_dyn_filter_unregister_request(
+            query_id, unregister,
+        ))
+        .await
+    }
+
+    async fn handle_inner<R>(&self, request: R) -> Result<RegionResponse>
+    where
+        R: Borrow<RegionRequest> + Send + Sync + 'static,
+    {
         let request_body = request
+            .borrow()
             .body
             .as_ref()
-            .with_context(|| MissingFieldSnafu { field: "body" })?;
+            .context(MissingFieldSnafu { field: "body" })?;
+        let write_entries = partial_write_entry_count(request.borrow());
         let is_insert = matches!(
             request_body,
             region_request::Body::Inserts(_) | region_request::Body::BulkInsert(_)
@@ -168,48 +205,40 @@ impl RegionRequester {
             }
         }
 
-        let response = client
-            .handle(request)
-            .await
-            .map_err(|e| {
-                let code = e.code();
-                // Uses `Error::RegionServer` instead of `Error::Server`
-                error::Error::RegionServer {
-                    addr,
-                    code,
-                    source: BoxedError::new(error::Error::from(e)),
-                    location: location!(),
-                }
-            })?
-            .into_inner();
-
-        check_response_header(&response.header)?;
-
-        Ok(RegionResponse::from_region_response(response))
-    }
-
-    pub async fn handle(&self, request: RegionRequest) -> Result<RegionResponse> {
-        self.handle_inner(request).await
-    }
-
-    pub async fn handle_remote_dyn_filter_update(
-        &self,
-        query_id: impl Into<String>,
-        update: RemoteDynFilterUpdate,
-    ) -> Result<RegionResponse> {
-        self.handle_inner(build_remote_dyn_filter_update_request(query_id, update))
-            .await
-    }
-
-    pub async fn handle_remote_dyn_filter_unregister(
-        &self,
-        query_id: impl Into<String>,
-        unregister: RemoteDynFilterUnregister,
-    ) -> Result<RegionResponse> {
-        self.handle_inner(build_remote_dyn_filter_unregister_request(
-            query_id, unregister,
-        ))
+        let response = async {
+            client
+                .ready()
+                .await
+                .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {e}")))?;
+            let mut request = tonic::Request::new(request);
+            request.extensions_mut().insert(tonic::GrpcMethod::new(
+                "greptime.v1.region.Region",
+                "Handle",
+            ));
+            client
+                .unary(
+                    request,
+                    tonic::codegen::http::uri::PathAndQuery::from_static(
+                        "/greptime.v1.region.Region/Handle",
+                    ),
+                    RegionCodec::default(),
+                )
+                .await
+        }
         .await
+        .map_err(|status| map_region_error(status, addr))?
+        .into_inner();
+
+        decode_region_response_for_write(response, write_entries)
+    }
+}
+
+fn map_region_error(status: tonic::Status, addr: String) -> error::Error {
+    error::Error::RegionServer {
+        addr,
+        code: status.code(),
+        source: BoxedError::new(error::Error::from(status)),
+        location: location!(),
     }
 }
 
@@ -315,10 +344,15 @@ fn flight_stream_error(addr: &str, error: error::Error) -> error::Error {
         );
     }
 
-    error::Error::FlightGet {
+    // The failure's own sentence travels with it: a region read crosses a process boundary, and
+    // the message is the only thing that says what the region refused.
+    let message = error.to_string();
+    error::Error::FlightStream {
         addr: addr.to_string(),
         tonic_code,
+        message,
         source: BoxedError::new(error),
+        location: snafu::location!(),
     }
 }
 
@@ -360,6 +394,7 @@ fn build_remote_dyn_filter_request(
     }
 }
 
+/// Checks that the response contains a successful application status.
 pub fn check_response_header(header: &Option<ResponseHeader>) -> Result<()> {
     let status = header
         .as_ref()
@@ -371,27 +406,138 @@ pub fn check_response_header(header: &Option<ResponseHeader>) -> Result<()> {
     if StatusCode::is_success(status.status_code) {
         Ok(())
     } else {
-        let code =
-            StatusCode::from_u32(status.status_code).context(IllegalDatabaseResponseSnafu {
-                err_msg: format!("unknown server status: {:?}", status),
-            })?;
-        ServerSnafu {
-            code,
-            msg: status.err_msg.clone(),
-        }
-        .fail()
+        Err(error::Error::try_from_response_status(status)?)
     }
+}
+
+/// Decodes an ordinary region response without per-entry write failures.
+pub fn decode_region_response(response: PbRegionResponse) -> Result<RegionResponse> {
+    if !response.failures.is_empty() {
+        return IllegalDatabaseResponseSnafu {
+            err_msg: "Failure details are only valid for inserts/deletes",
+        }
+        .fail();
+    }
+    check_response_header(&response.header)?;
+    Ok(RegionResponse::from_region_response(response))
+}
+
+/// Number of write entries when `request` opted into per-entry partial results
+/// through its header. `None` for other requests, including legacy callers whose
+/// header keeps failing the whole RPC.
+pub fn partial_write_entry_count(request: &RegionRequest) -> Option<usize> {
+    let entry_count = match request.body.as_ref()? {
+        region_request::Body::Inserts(requests) => requests.requests.len(),
+        region_request::Body::Deletes(requests) => requests.requests.len(),
+        _ => return None,
+    };
+    let accept_partial_result = request
+        .header
+        .as_ref()
+        .and_then(|header| header.query_context.as_ref())
+        .and_then(|context| context.extensions.get(api::region::ACCEPT_PARTIAL_RESULT))
+        .is_some_and(|value| value == "true");
+    accept_partial_result.then_some(entry_count)
+}
+
+/// Decodes a region response for the write described by [`partial_write_entry_count`].
+/// Callers that did not negotiate per-entry results must pass `None`.
+pub fn decode_region_response_for_write(
+    response: PbRegionResponse,
+    partial_entry_count: Option<usize>,
+) -> Result<RegionResponse> {
+    match partial_entry_count {
+        Some(entry_count) => decode_write_response(response, entry_count),
+        None => decode_region_response(response),
+    }
+}
+
+/// Decodes an inserts/deletes response, validating failures against the original entry count.
+/// A failed single-entry request returns its underlying error.
+fn decode_write_response(response: PbRegionResponse, entry_count: usize) -> Result<RegionResponse> {
+    if response.failures.is_empty() {
+        if response
+            .header
+            .as_ref()
+            .and_then(|header| header.status.as_ref())
+            .is_some_and(|status| status.status_code == StatusCode::PartialFailure as u32)
+        {
+            return IllegalDatabaseResponseSnafu {
+                err_msg: "Partial failure has no failed entries",
+            }
+            .fail();
+        }
+        return decode_region_response(response);
+    }
+    let status = response
+        .header
+        .as_ref()
+        .and_then(|header| header.status.as_ref())
+        .context(IllegalDatabaseResponseSnafu {
+            err_msg: "Missing region response status",
+        })?;
+    if status.status_code != StatusCode::PartialFailure as u32 {
+        return IllegalDatabaseResponseSnafu {
+            err_msg: "Failure details require a partial-failure status",
+        }
+        .fail();
+    }
+    let mut seen = std::collections::HashSet::with_capacity(response.failures.len());
+    let mut failures = Vec::with_capacity(response.failures.len());
+    for error in response.failures {
+        let index = error.request_index as usize;
+        if index >= entry_count || !seen.insert(index) {
+            return IllegalDatabaseResponseSnafu {
+                err_msg: "Invalid or duplicate batch error index",
+            }
+            .fail();
+        }
+        let status = error.status.context(IllegalDatabaseResponseSnafu {
+            err_msg: "Missing batch error status",
+        })?;
+        if StatusCode::is_success(status.status_code) {
+            return IllegalDatabaseResponseSnafu {
+                err_msg: "Batch error contains a success status",
+            }
+            .fail();
+        }
+        failures.push((index, error::Error::try_from_response_status(&status)?));
+    }
+    // A single failed entry has no successful peers to preserve.
+    if entry_count == 1
+        && let Some((_, error)) = failures.pop()
+    {
+        return Err(error);
+    }
+    Err(error::Error::PartialRegion {
+        response: Box::new(BatchRegionResponse {
+            affected_rows: response.affected_rows as _,
+            extensions: response.extensions,
+            failures,
+        }),
+    })
 }
 
 #[cfg(test)]
 #[allow(deprecated)]
-mod test {
-    use api::v1::Status as PbStatus;
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use api::v1::ResponseHeader;
     use api::v1::region::region_server::{Region, RegionServer};
     use api::v1::region::{
-        BulkInsertRequest, RegionResponse as PbRegionResponse, RemoteDynFilterUnregister,
-        RemoteDynFilterUpdate, region_request, remote_dyn_filter_request,
+        BulkInsertRequest, InsertRequest, InsertRequests, RegionRequestFailure,
+        RegionResponse as PbRegionResponse, RemoteDynFilterUnregister, RemoteDynFilterUpdate,
+        region_request, remote_dyn_filter_request,
     };
+    use api::v1::value::ValueData;
+    use api::v1::{
+        ColumnDataType, ColumnSchema as PbColumnSchema, Row, Rows, Status as PbStatus, Value,
+    };
+    use common_error::ext::RetryHint;
+    use common_error::status_code::StatusCode;
+    use common_grpc::channel_manager::{ChannelConfig, ChannelManager};
     use common_recordbatch::adapter::RecordBatchMetrics;
     use datatypes::arrow::array::Int32Array;
     use datatypes::prelude::{ConcreteDataType, VectorRef};
@@ -399,74 +545,635 @@ mod test {
     use datatypes::vectors::Int32Vector;
     use futures_util::stream;
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::codec::CompressionEncoding;
     use tonic::{Request, Response, Status};
 
     use super::*;
-    use crate::Error::{self, IllegalDatabaseResponse, Server};
+    use crate::Error;
 
-    #[derive(Clone)]
-    struct CompressionRecordingRegionService {
-        zstd_headers: Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+    #[derive(Clone, Default)]
+    struct RecordingRegionService {
+        requests: Arc<Mutex<Vec<(RegionRequest, bool, bool)>>>,
+        responses: Arc<Mutex<VecDeque<std::result::Result<PbRegionResponse, Status>>>>,
     }
 
     #[tonic::async_trait]
-    impl Region for CompressionRecordingRegionService {
+    impl Region for RecordingRegionService {
         async fn handle(
             &self,
             request: Request<RegionRequest>,
         ) -> std::result::Result<Response<PbRegionResponse>, Status> {
             let metadata = request.metadata();
-            let sends_zstd = metadata
-                .get("grpc-encoding")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|value| value == "zstd");
+            let sends_zstd = metadata.get("grpc-encoding").is_some_and(|v| v == "zstd");
             let accepts_zstd = metadata
                 .get("grpc-accept-encoding")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.split(',').any(|encoding| encoding == "zstd"));
-            self.zstd_headers
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(',').any(|encoding| encoding == "zstd"));
+            self.requests
                 .lock()
                 .unwrap()
-                .push((sends_zstd, accepts_zstd));
+                .push((request.into_inner(), sends_zstd, accepts_zstd));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(build_response(StatusCode::Success)))
+                .map(Response::new)
+        }
+    }
 
-            Ok(Response::new(PbRegionResponse {
-                header: Some(ResponseHeader {
-                    status: Some(PbStatus {
-                        status_code: StatusCode::Success as u32,
-                        ..Default::default()
-                    }),
+    struct RegionTestServer {
+        addr: String,
+        service: RecordingRegionService,
+        task: JoinHandle<()>,
+    }
+
+    impl RegionTestServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let service = RecordingRegionService::default();
+            let server_service = service.clone();
+            let task = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        RegionServer::new(server_service)
+                            .accept_compressed(CompressionEncoding::Zstd)
+                            .send_compressed(CompressionEncoding::Zstd),
+                    )
+                    .serve_with_incoming(TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            Self {
+                addr,
+                service,
+                task,
+            }
+        }
+
+        fn create_requester(
+            &self,
+            config: ChannelConfig,
+            send: bool,
+            accept: bool,
+        ) -> RegionRequester {
+            RegionRequester::new(
+                Client::with_manager_and_urls(
+                    ChannelManager::with_config(config, None),
+                    [self.addr.clone()],
+                ),
+                send,
+                accept,
+            )
+        }
+    }
+
+    impl Drop for RegionTestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn build_response(code: StatusCode) -> PbRegionResponse {
+        PbRegionResponse {
+            header: Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: code as u32,
+                    ..Default::default()
                 }),
-                ..Default::default()
-            }))
+            }),
+            affected_rows: 1,
+            ..Default::default()
         }
     }
 
     #[tokio::test]
-    async fn test_inserts_and_bulk_insert_use_transport_compression() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let zstd_headers = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let service = CompressionRecordingRegionService {
-            zstd_headers: zstd_headers.clone(),
+    async fn test_cancel_compaction_through_handle() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let request = RegionRequest {
+            header: Some(RegionRequestHeader::default()),
+            body: Some(region_request::Body::CancelCompaction(
+                api::v1::region::CancelCompactionRequest {
+                    region_id: 42,
+                    task_id: "cycle-id".into(),
+                },
+            )),
         };
-        let server = tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(
-                    RegionServer::new(service)
-                        .accept_compressed(CompressionEncoding::Zstd)
-                        .send_compressed(CompressionEncoding::Zstd),
-                )
-                .serve_with_incoming(TcpListenerStream::new(listener))
+        for affected_rows in [0, 1] {
+            let mut response = build_response(StatusCode::Success);
+            response.affected_rows = affected_rows;
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(response));
+            assert_eq!(
+                requester
+                    .handle(request.clone())
+                    .await
+                    .unwrap()
+                    .affected_rows,
+                affected_rows as usize
+            );
+        }
+        let requests = server.service.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (actual, _, _) in requests.iter() {
+            assert_eq!(actual.body, request.body);
+        }
+    }
+
+    fn build_insert_request() -> RegionRequest {
+        RegionRequest {
+            header: Some(RegionRequestHeader {
+                dbname: "shared-request-test".to_string(),
+                ..Default::default()
+            }),
+            body: Some(region_request::Body::Inserts(InsertRequests {
+                requests: vec![InsertRequest {
+                    region_id: 42,
+                    rows: Some(Rows {
+                        schema: vec![
+                            PbColumnSchema {
+                                column_name: "message".to_string(),
+                                datatype: ColumnDataType::String as i32,
+                                ..Default::default()
+                            },
+                            PbColumnSchema {
+                                column_name: "payload".to_string(),
+                                datatype: ColumnDataType::Binary as i32,
+                                ..Default::default()
+                            },
+                        ],
+                        rows: vec![Row {
+                            values: vec![
+                                Value {
+                                    value_data: Some(ValueData::StringValue(
+                                        "hello 世界".to_string(),
+                                    )),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::BinaryValue(vec![0, 1, 127, 255])),
+                                },
+                            ],
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+            })),
+        }
+    }
+
+    fn with_partial_result(mut request: RegionRequest) -> RegionRequest {
+        request
+            .header
+            .get_or_insert_with(Default::default)
+            .query_context
+            .get_or_insert_with(Default::default)
+            .extensions
+            .insert(
+                api::region::ACCEPT_PARTIAL_RESULT.to_string(),
+                "true".to_string(),
+            );
+        request
+    }
+
+    #[tokio::test]
+    async fn test_owned_and_shared_requests_preserve_payload_and_compression() {
+        let server = RegionTestServer::start().await;
+        let shared = Arc::new(build_insert_request());
+        for (send, accept) in [(false, false), (true, false), (false, true), (true, true)] {
+            let requester = server.create_requester(ChannelConfig::default(), send, accept);
+            let channel =
+                tonic::transport::Endpoint::from_shared(format!("http://{}", server.addr))
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+            let mut baseline = api::v1::region::region_client::RegionClient::new(channel);
+            if send {
+                baseline = baseline.send_compressed(CompressionEncoding::Zstd);
+            }
+            if accept {
+                baseline = baseline.accept_compressed(CompressionEncoding::Zstd);
+            }
+            assert_eq!(
+                baseline
+                    .handle(build_insert_request())
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .affected_rows,
+                1
+            );
+            assert_eq!(
+                requester
+                    .handle(build_insert_request())
+                    .await
+                    .unwrap()
+                    .affected_rows,
+                1
+            );
+            assert_eq!(
+                requester
+                    .handle(Arc::clone(&shared))
+                    .await
+                    .unwrap()
+                    .affected_rows,
+                1
+            );
+        }
+        let requests = server.service.requests.lock().unwrap();
+        assert_eq!(requests.len(), 12);
+        for ((request, sends, accepts), (send, accept)) in requests.iter().zip(
+            [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .flat_map(|settings| [settings, settings, settings]),
+        ) {
+            assert_eq!(request, shared.as_ref());
+            assert_eq!((*sends, *accepts), (send, accept));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partial_result_requires_explicit_acceptance() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        for accepted in [false, true] {
+            let request = if accepted {
+                with_partial_result(build_insert_request())
+            } else {
+                build_insert_request()
+            };
+            let shared = Arc::new(request);
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(PbRegionResponse {
+                    header: Some(ResponseHeader {
+                        status: Some(PbStatus {
+                            status_code: StatusCode::PartialFailure as u32,
+                            ..Default::default()
+                        }),
+                    }),
+                    failures: vec![RegionRequestFailure {
+                        request_index: 0,
+                        status: Some(PbStatus {
+                            status_code: StatusCode::RegionNotFound as u32,
+                            retry_hint: RetryHint::RetryAfterRouteRefresh.as_str().to_string(),
+                            ..Default::default()
+                        }),
+                    }],
+                    ..Default::default()
+                }));
+            let error = requester.handle(Arc::clone(&shared)).await.unwrap_err();
+            if accepted {
+                assert_eq!(error.status_code(), StatusCode::RegionNotFound);
+                assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+            } else {
+                assert!(matches!(error, Error::IllegalDatabaseResponse { .. }));
+            }
+            assert_eq!(
+                &server.service.requests.lock().unwrap().last().unwrap().0,
+                shared.as_ref()
+            );
+            assert_eq!(Arc::strong_count(&shared), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shared_request_can_be_resent_after_transport_error() {
+        let server = RegionTestServer::start().await;
+        let mut status = Status::unavailable("migrating");
+        status.metadata_mut().insert(
+            common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+            RetryHint::Retryable.as_str().parse().unwrap(),
+        );
+        server
+            .service
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Err(status));
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let shared = Arc::new(build_insert_request());
+        let error = requester.handle(Arc::clone(&shared)).await.unwrap_err();
+        assert_eq!(error.retry_hint(), RetryHint::Retryable);
+        assert!(
+            matches!(error, Error::RegionServer { addr, code: tonic::Code::Unavailable, .. } if addr == server.addr)
+        );
+        requester.handle(Arc::clone(&shared)).await.unwrap();
+        let requests = server.service.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(&requests[0].0, shared.as_ref());
+        assert_eq!(&requests[1].0, shared.as_ref());
+    }
+
+    #[test]
+    fn test_retry_hint_wire_compatibility() {
+        for (name, wire_hint, expected_hint) in [
+            ("legacy_missing", None, RetryHint::NonRetryable),
+            ("legacy_retryable", Some("retryable"), RetryHint::Retryable),
+            (
+                "legacy_non_retryable",
+                Some("non_retryable"),
+                RetryHint::NonRetryable,
+            ),
+            (
+                "route_refresh",
+                Some("retry_after_route_refresh"),
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            (
+                "unknown_future_hint",
+                Some("future_retry_hint"),
+                RetryHint::NonRetryable,
+            ),
+        ] {
+            let mut status = Status::failed_precondition("region unavailable");
+            status.metadata_mut().insert(
+                common_error::GREPTIME_DB_HEADER_ERROR_CODE,
+                (StatusCode::RegionNotReady as u32)
+                    .to_string()
+                    .parse()
+                    .unwrap(),
+            );
+            if let Some(hint) = wire_hint {
+                status.metadata_mut().insert(
+                    common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+                    hint.parse().unwrap(),
+                );
+            }
+            let error: Error = status.into();
+            assert_eq!(error.retry_hint(), expected_hint, "{name}");
+            assert_eq!(error.status_code(), StatusCode::RegionNotReady, "{name}");
+            assert_eq!(
+                error.tonic_code(),
+                Some(tonic::Code::FailedPrecondition),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transport_error_parity_and_datanode_mapping() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        for hint in [
+            RetryHint::Retryable,
+            RetryHint::RetryAfterRouteRefresh,
+            RetryHint::NonRetryable,
+        ] {
+            let mut status = Status::failed_precondition("region unavailable");
+            status.metadata_mut().insert(
+                common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+                hint.as_str().parse().unwrap(),
+            );
+            status.metadata_mut().insert(
+                common_error::GREPTIME_DB_HEADER_ERROR_CODE,
+                (StatusCode::RegionNotFound as u32)
+                    .to_string()
+                    .parse()
+                    .unwrap(),
+            );
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .extend((0..4).map(|_| Err(status.clone())));
+            let mut baseline = api::v1::region::region_client::RegionClient::connect(format!(
+                "http://{}",
+                server.addr
+            ))
+            .await
+            .unwrap();
+            let baseline: Error = baseline
+                .handle(build_insert_request())
                 .await
-                .unwrap();
+                .unwrap_err()
+                .into();
+            assert_eq!(baseline.status_code(), StatusCode::RegionNotFound);
+            assert_eq!(baseline.retry_hint(), hint);
+            assert_eq!(baseline.tonic_code(), Some(tonic::Code::FailedPrecondition));
+            let owned = requester.handle(build_insert_request()).await.unwrap_err();
+            let shared = requester
+                .handle(Arc::new(build_insert_request()))
+                .await
+                .unwrap_err();
+            for error in [owned, shared] {
+                assert_eq!(error.status_code(), baseline.status_code());
+                assert_eq!(error.retry_hint(), baseline.retry_hint());
+                assert_eq!(error.tonic_code(), baseline.tonic_code());
+            }
+            let datanode: &dyn Datanode = &requester;
+            let error = datanode
+                .handle_request(Arc::new(build_insert_request()))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::RegionNotFound);
+            assert_eq!(error.retry_hint(), hint);
+            assert!(matches!(error, meta_error::Error::External { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_datanode_transport_retry_hints() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let datanode: &dyn Datanode = &requester;
+        let statuses = [
+            tonic::Code::Unavailable,
+            tonic::Code::Cancelled,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::FailedPrecondition,
+        ]
+        .into_iter()
+        .flat_map(|code| {
+            [
+                None,
+                Some(RetryHint::NonRetryable),
+                Some(RetryHint::Retryable),
+                Some(RetryHint::RetryAfterRouteRefresh),
+            ]
+            .into_iter()
+            .map(move |hint| (code, hint))
         });
-        let client = Client::with_urls([addr.to_string()]);
-        let requester = RegionRequester::new(client.clone(), true, true);
-        let send_only_requester = RegionRequester::new(client.clone(), true, false);
-        let accept_only_requester = RegionRequester::new(client.clone(), false, true);
-        let disabled_requester = RegionRequester::new(client, false, false);
+        for (code, hint) in statuses {
+            for body in [
+                region_request::Body::Inserts(Default::default()),
+                region_request::Body::Deletes(Default::default()),
+                region_request::Body::BulkInsert(Default::default()),
+                region_request::Body::Create(Default::default()),
+                region_request::Body::RemoteDynFilter(Default::default()),
+            ] {
+                let request_type = body.as_ref().to_string();
+                let mut status = Status::new(code, "request failed");
+                // Metadata status is deliberately different from the transport status.
+                status.metadata_mut().insert(
+                    common_error::GREPTIME_DB_HEADER_ERROR_CODE,
+                    (StatusCode::RegionNotReady as u32)
+                        .to_string()
+                        .parse()
+                        .unwrap(),
+                );
+                if let Some(hint) = hint {
+                    status.metadata_mut().insert(
+                        common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+                        hint.as_str().parse().unwrap(),
+                    );
+                }
+                let original = Error::from(status.clone());
+                let expected = if original.should_retry() && !original.retry_hint().is_retryable() {
+                    RetryHint::Retryable
+                } else {
+                    original.retry_hint()
+                };
+                server
+                    .service
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .extend([Err(status.clone()), Err(status)]);
+                let request = RegionRequest {
+                    header: None,
+                    body: Some(body),
+                };
+                let shared = Arc::new(request);
+                let shared_error = datanode
+                    .handle_request(Arc::clone(&shared))
+                    .await
+                    .unwrap_err();
+                assert_eq!(Arc::strong_count(&shared), 1);
+                let request = Arc::try_unwrap(shared).unwrap();
+                let owned_error = datanode
+                    .handle_request(Arc::new(request))
+                    .await
+                    .unwrap_err();
+                for error in [owned_error, shared_error] {
+                    assert_eq!(
+                        error.retry_hint(),
+                        expected,
+                        "{code:?}, {hint:?}, {request_type}"
+                    );
+                    assert_eq!(error.retry_hint().is_retryable(), original.should_retry());
+                    assert_eq!(error.status_code(), StatusCode::RegionNotReady);
+                    let meta_error::Error::External { source, .. } = error else {
+                        panic!("expected an external error");
+                    };
+                    assert_eq!(source.retry_hint(), expected);
+                    let Error::RegionServer {
+                        source,
+                        code: actual_code,
+                        ..
+                    } = source.as_any().downcast_ref::<Error>().unwrap()
+                    else {
+                        panic!("expected a region server error");
+                    };
+                    assert_eq!(*actual_code, code);
+                    assert_eq!(source.retry_hint(), original.retry_hint());
+                    assert_eq!(source.to_string(), original.to_string());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shared_request_preserves_response_header_errors() {
+        let server = RegionTestServer::start().await;
+        server.service.responses.lock().unwrap().extend([
+            Ok(PbRegionResponse::default()),
+            Ok(build_response(StatusCode::RegionNotFound)),
+        ]);
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let shared = Arc::new(build_insert_request());
+        assert!(matches!(
+            requester.handle(Arc::clone(&shared)).await.unwrap_err(),
+            Error::IllegalDatabaseResponse { .. }
+        ));
+        assert!(matches!(
+            requester.handle(shared).await.unwrap_err(),
+            Error::Server {
+                code: StatusCode::RegionNotFound,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_shared_request_respects_configured_message_limits() {
+        let server = RegionTestServer::start().await;
+        let shared = Arc::new(build_insert_request());
+        for send_limit in [true, false] {
+            let mut config = ChannelConfig::default();
+            if send_limit {
+                config.max_send_message_size = "1B".parse().unwrap();
+            } else {
+                config.max_recv_message_size = "1B".parse().unwrap();
+            }
+            let mut baseline = api::v1::region::region_client::RegionClient::connect(format!(
+                "http://{}",
+                server.addr
+            ))
+            .await
+            .unwrap()
+            .max_encoding_message_size(config.max_send_message_size.as_bytes() as usize)
+            .max_decoding_message_size(config.max_recv_message_size.as_bytes() as usize);
+            let baseline: Error = baseline
+                .handle(build_insert_request())
+                .await
+                .unwrap_err()
+                .into();
+            if !send_limit {
+                assert_eq!(
+                    baseline.tonic_code(),
+                    Some(tonic::Code::OutOfRange),
+                    "{baseline:?}"
+                );
+            }
+            let requester = server.create_requester(config, false, false);
+            let error = requester.handle(Arc::clone(&shared)).await.unwrap_err();
+            assert_eq!(
+                error.tonic_code(),
+                baseline.tonic_code(),
+                "shared: {error:?}; generated: {baseline:?}"
+            );
+            assert_eq!(
+                error.status_code(),
+                baseline.status_code(),
+                "shared: {error:?}; generated: {baseline:?}"
+            );
+            let Error::RegionServer { source, .. } = &error else {
+                panic!("expected a region server error: {error:?}");
+            };
+            assert_eq!(
+                source.retry_hint(),
+                baseline.retry_hint(),
+                "shared: {error:?}; generated: {baseline:?}"
+            );
+            assert_eq!(
+                server.service.requests.lock().unwrap().len(),
+                if send_limit { 0 } else { 2 }
+            );
+        }
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        requester.handle(shared).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_inserts_and_bulk_insert_use_transport_compression() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), true, true);
+        let send_only_requester = server.create_requester(ChannelConfig::default(), true, false);
+        let accept_only_requester = server.create_requester(ChannelConfig::default(), false, true);
+        let disabled_requester = server.create_requester(ChannelConfig::default(), false, false);
         let inserts = || RegionRequest {
             body: Some(region_request::Body::Inserts(Default::default())),
             ..Default::default()
@@ -502,9 +1209,15 @@ mod test {
                 (false, false),
                 (false, false)
             ],
-            *zstd_headers.lock().unwrap()
+            server
+                .service
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, send, accept)| (*send, *accept))
+                .collect::<Vec<_>>()
         );
-        server.abort();
     }
 
     #[test]
@@ -516,7 +1229,7 @@ mod test {
 
         assert!(matches!(
             error,
-            error::Error::FlightGet {
+            error::Error::FlightStream {
                 addr,
                 tonic_code: tonic::Code::Unavailable,
                 ..
@@ -537,7 +1250,7 @@ mod test {
 
         assert!(matches!(
             error,
-            error::Error::FlightGet {
+            error::Error::FlightStream {
                 addr,
                 tonic_code: tonic::Code::Unknown,
                 ..
@@ -561,24 +1274,334 @@ mod test {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn test_partial_response_validation_and_compression() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), true, true);
+        let mut request = build_insert_request();
+        if let Some(region_request::Body::Inserts(inserts)) = &mut request.body {
+            inserts.requests.push(inserts.requests[0].clone());
+        }
+        let request = Arc::new(with_partial_result(request));
+        let failure = RegionRequestFailure {
+            request_index: 0,
+            status: Some(PbStatus {
+                status_code: StatusCode::RegionNotFound as u32,
+                err_msg: "moved".to_string(),
+                retry_hint: "retry_after_route_refresh".to_string(),
+            }),
+        };
+        for (failures, valid) in [
+            (vec![], true),
+            (vec![failure.clone()], true),
+            (vec![failure.clone(), failure.clone()], false),
+            (
+                vec![RegionRequestFailure {
+                    request_index: u32::MAX,
+                    ..failure.clone()
+                }],
+                false,
+            ),
+            (
+                vec![RegionRequestFailure {
+                    request_index: 0,
+                    status: None,
+                }],
+                false,
+            ),
+            (
+                vec![RegionRequestFailure {
+                    request_index: 0,
+                    status: Some(PbStatus::default()),
+                }],
+                false,
+            ),
+            (
+                vec![RegionRequestFailure {
+                    request_index: 0,
+                    status: Some(PbStatus {
+                        status_code: u32::MAX,
+                        ..Default::default()
+                    }),
+                }],
+                false,
+            ),
+        ] {
+            let has_error = !failures.is_empty();
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(PbRegionResponse {
+                    header: Some(ResponseHeader {
+                        status: Some(PbStatus {
+                            status_code: if has_error {
+                                StatusCode::PartialFailure
+                            } else {
+                                StatusCode::Success
+                            } as u32,
+                            ..Default::default()
+                        }),
+                    }),
+                    affected_rows: 3,
+                    extensions: std::collections::HashMap::from([("test".to_string(), vec![1, 2])]),
+                    failures,
+                    ..Default::default()
+                }));
+            let response = requester.handle_inner(Arc::clone(&request)).await;
+            if valid {
+                if has_error {
+                    let error = response.unwrap_err();
+                    assert!(error.output_msg().contains("entry 0"));
+                    assert!(error.output_msg().contains("moved"));
+                    let error: common_meta::error::Error = error.into();
+                    assert!(error.output_msg().contains("moved"));
+                    let common_meta::error::Error::PartialRegion { response } = error else {
+                        panic!("Expected partial region failure");
+                    };
+                    assert_eq!(response.affected_rows, 3);
+                    assert_eq!(response.extensions["test"], vec![1, 2]);
+                    assert_eq!(
+                        response.failures[0].1.retry_hint(),
+                        RetryHint::RetryAfterRouteRefresh
+                    );
+                } else {
+                    let response = response.unwrap();
+                    assert_eq!(response.affected_rows, 3);
+                    assert_eq!(response.extensions["test"], vec![1, 2]);
+                }
+            } else {
+                assert!(matches!(
+                    response.unwrap_err(),
+                    Error::IllegalDatabaseResponse { .. }
+                ));
+            }
+        }
+        for (received, send, accept) in server.service.requests.lock().unwrap().iter() {
+            assert_eq!(received, request.as_ref());
+            assert!(*send && *accept);
+        }
+        assert_eq!(Arc::strong_count(&request), 1);
+    }
+
+    #[test]
+    fn test_partial_response_envelope() {
+        let failure = RegionRequestFailure {
+            request_index: 0,
+            status: Some(PbStatus {
+                status_code: StatusCode::RegionNotFound as u32,
+                retry_hint: RetryHint::RetryAfterRouteRefresh.as_str().to_string(),
+                ..Default::default()
+            }),
+        };
+        for (status, failures, count) in [
+            (Some(StatusCode::Success), vec![failure.clone()], Some(2)),
+            (Some(StatusCode::PartialFailure), vec![], Some(2)),
+            (
+                Some(StatusCode::PartialFailure),
+                vec![failure.clone()],
+                None,
+            ),
+            (None, vec![failure.clone()], Some(2)),
+        ] {
+            let response = PbRegionResponse {
+                header: status.map(|code| ResponseHeader {
+                    status: Some(PbStatus {
+                        status_code: code as u32,
+                        ..Default::default()
+                    }),
+                }),
+                failures,
+                ..Default::default()
+            };
+            assert!(matches!(
+                match count {
+                    Some(count) => decode_write_response(response, count),
+                    None => decode_region_response(response),
+                },
+                Err(Error::IllegalDatabaseResponse { .. })
+            ));
+        }
+        let response = PbRegionResponse {
+            header: Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: StatusCode::PartialFailure as u32,
+                    ..Default::default()
+                }),
+            }),
+            failures: vec![failure],
+            ..Default::default()
+        };
+        // A partial envelope must not be interpreted as success by the header-only decoder.
+        assert!(check_response_header(&response.header).is_err());
+        let error = decode_write_response(response, 1).unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::RegionNotFound);
+        assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
+
+    #[test]
+    fn test_partial_write_entry_count_requires_header_opt_in() {
+        let mut request = build_insert_request();
+        assert_eq!(None, partial_write_entry_count(&request));
+        request = with_partial_result(request);
+        assert_eq!(Some(1), partial_write_entry_count(&request));
+        if let Some(region_request::Body::Inserts(inserts)) = &mut request.body {
+            inserts.requests.push(inserts.requests[0].clone());
+        }
+        assert_eq!(Some(2), partial_write_entry_count(&request));
+        request.body = Some(region_request::Body::BulkInsert(Default::default()));
+        assert_eq!(None, partial_write_entry_count(&request));
+
+        // A negotiated count is enforced: an index outside the entries is not a notification.
+        let response = PbRegionResponse {
+            header: Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: StatusCode::PartialFailure as u32,
+                    ..Default::default()
+                }),
+            }),
+            failures: vec![RegionRequestFailure {
+                request_index: 1,
+                status: Some(PbStatus {
+                    status_code: StatusCode::RegionNotFound as u32,
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_region_response_for_write(response, Some(1)),
+            Err(Error::IllegalDatabaseResponse { .. })
+        ));
+    }
+
+    #[test]
+    fn test_partial_error_preserves_status_and_retry_hint() {
+        let expected_message = "Region request has 2 failed entries; entry 0: first input failed";
+        for code in [StatusCode::StorageUnavailable, StatusCode::InvalidArguments] {
+            let response = PbRegionResponse {
+                header: Some(ResponseHeader {
+                    status: Some(PbStatus {
+                        status_code: StatusCode::PartialFailure as u32,
+                        ..Default::default()
+                    }),
+                }),
+                failures: vec![
+                    RegionRequestFailure {
+                        request_index: 1,
+                        status: Some(PbStatus {
+                            status_code: StatusCode::Internal as u32,
+                            err_msg: "later input failed".to_string(),
+                            ..Default::default()
+                        }),
+                    },
+                    RegionRequestFailure {
+                        request_index: 0,
+                        status: Some(PbStatus {
+                            status_code: code as u32,
+                            err_msg: "first input failed".to_string(),
+                            retry_hint: RetryHint::NonRetryable.as_str().to_string(),
+                        }),
+                    },
+                ],
+                ..Default::default()
+            };
+            let error = decode_write_response(response, 2).unwrap_err();
+            assert_eq!(code, error.status_code());
+            assert_eq!(expected_message, error.to_string());
+            assert_eq!(RetryHint::Retryable, error.retry_hint());
+            let error: common_meta::error::Error = error.into();
+            assert_eq!(code, error.status_code());
+            assert_eq!(expected_message, error.to_string());
+            assert_eq!(RetryHint::Retryable, error.retry_hint());
+            let common_meta::error::Error::PartialRegion { response } = error else {
+                panic!("expected partial result")
+            };
+            assert!(
+                response
+                    .failures
+                    .iter()
+                    .all(|(_, error)| error.retry_hint() == RetryHint::NonRetryable)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_region_rpc_errors() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let request = Arc::new(build_insert_request());
+        let mut business_error = Status::unimplemented("unsupported write");
+        business_error.metadata_mut().insert(
+            common_error::GREPTIME_DB_HEADER_ERROR_CODE,
+            (StatusCode::Unsupported as u32)
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        for status in [
+            Status::unimplemented("unknown method"),
+            business_error,
+            Status::unavailable("lost response"),
+            Status::deadline_exceeded("timeout"),
+        ] {
+            let code = status.code();
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Err(status));
+            let error = requester
+                .handle_inner(Arc::clone(&request))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::RegionServer { code: actual, .. } if actual == code));
+        }
+        assert_eq!(server.service.requests.lock().unwrap().len(), 4);
+    }
+
     #[test]
     fn test_check_response_header() {
+        for (hint, expected) in [
+            ("retryable", RetryHint::Retryable),
+            (
+                "retry_after_route_refresh",
+                RetryHint::RetryAfterRouteRefresh,
+            ),
+            ("non_retryable", RetryHint::NonRetryable),
+            ("", RetryHint::NonRetryable),
+            ("future_hint", RetryHint::NonRetryable),
+        ] {
+            let error = check_response_header(&Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: StatusCode::RegionNotFound as u32,
+                    err_msg: "region moved".to_string(),
+                    retry_hint: hint.to_string(),
+                }),
+            }))
+            .unwrap_err();
+            assert_eq!(error.retry_hint(), expected, "{hint}");
+        }
+
         let result = check_response_header(&None);
         assert!(matches!(
             result.unwrap_err(),
-            IllegalDatabaseResponse { .. }
+            Error::IllegalDatabaseResponse { .. }
         ));
 
         let result = check_response_header(&Some(ResponseHeader { status: None }));
         assert!(matches!(
             result.unwrap_err(),
-            IllegalDatabaseResponse { .. }
+            Error::IllegalDatabaseResponse { .. }
         ));
 
         let result = check_response_header(&Some(ResponseHeader {
             status: Some(PbStatus {
                 status_code: StatusCode::Success as u32,
                 err_msg: String::default(),
+                ..Default::default()
             }),
         }));
         assert!(result.is_ok());
@@ -587,20 +1610,22 @@ mod test {
             status: Some(PbStatus {
                 status_code: u32::MAX,
                 err_msg: String::default(),
+                ..Default::default()
             }),
         }));
         assert!(matches!(
             result.unwrap_err(),
-            IllegalDatabaseResponse { .. }
+            Error::IllegalDatabaseResponse { .. }
         ));
 
         let result = check_response_header(&Some(ResponseHeader {
             status: Some(PbStatus {
                 status_code: StatusCode::Internal as u32,
                 err_msg: "blabla".to_string(),
+                ..Default::default()
             }),
         }));
-        let Server { code, msg, .. } = result.unwrap_err() else {
+        let Error::Server { code, msg, .. } = result.unwrap_err() else {
             unreachable!()
         };
         assert_eq!(code, StatusCode::Internal);
@@ -830,10 +1855,15 @@ mod test {
         .unwrap();
 
         let err = recordbatches.next().await.unwrap().unwrap_err();
-        assert_eq!("External error", err.to_string());
+        // The failure keeps its message: a client reading the error learns what went wrong, not
+        // just that a stream failed.
         assert!(
-            format!("{err:?}").contains("boom after metrics"),
-            "unexpected error: {err:?}"
+            err.to_string().starts_with("External error: "),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("boom after metrics"),
+            "unexpected error: {err}"
         );
         assert!(recordbatches.next().await.is_none());
     }

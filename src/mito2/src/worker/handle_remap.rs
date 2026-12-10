@@ -33,6 +33,24 @@ impl<S> RegionWorkerLoop<S> {
     pub(crate) fn handle_remap_manifests_request(&mut self, request: RemapManifestsRequest) {
         let region_id = request.region_id;
         let sender = request.sender;
+        if request.validate_only {
+            // The pre-publication check of the repartition procedure: nothing is staged yet, so
+            // this reads the region's ordinary manifest and reports whether it holds a file it
+            // did not create itself. It writes nothing and returns no manifest paths.
+            let Some(region) = self.regions.get_region(region_id) else {
+                let _ = sender.send(error::RegionNotFoundSnafu { region_id }.fail());
+                return;
+            };
+            common_runtime::spawn_global(async move {
+                let manifest = region.manifest_ctx.manifest().await;
+                let result =
+                    crate::remap_manifest::ensure_region_owns_its_files(region_id, &manifest)
+                        .map(|()| HashMap::new());
+                let _ = sender.send(result);
+            });
+            return;
+        }
+
         let region = match self.regions.staging_region(region_id) {
             Ok(region) => region,
             Err(e) => {
@@ -58,8 +76,12 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let region_metadata_loader =
-            RegionMetadataLoader::new(self.config.clone(), self.object_store_manager.clone());
+        let region_metadata_loader = RegionMetadataLoader::new(
+            self.config.clone(),
+            self.object_store_manager.clone(),
+            self.node_lease.is_enabled(),
+            self.file_ref_manager.file_metadata_interner.clone(),
+        );
         common_runtime::spawn_global(async move {
             let result = Self::fetch_and_remap_manifests(
                 region,
@@ -92,11 +114,11 @@ impl<S> RegionWorkerLoop<S> {
         let now = Instant::now();
         for input_region in &input_regions {
             let region_dir = region_dir_from_table_dir(table_dir, *input_region, path_type);
-            let storage = region_options.storage.clone();
+            let region_options = region_options.clone();
             let moved_region_metadata_loader = region_metadata_loader.clone();
             tasks.push(async move {
                 moved_region_metadata_loader
-                    .load_manifest(&region_dir, &storage)
+                    .load_manifest(&region_dir, &region_options)
                     .await
             });
         }

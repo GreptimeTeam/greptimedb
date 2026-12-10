@@ -17,12 +17,13 @@ use std::hash::{Hash, Hasher};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{ScalarFunctionArgs, ScalarUDFImpl};
-use datafusion_expr::ScalarUDF;
+use datafusion_expr::{ExpressionPlacement, ScalarUDF};
 
 use crate::function::FunctionRef;
 
 struct ScalarUdf {
     function: FunctionRef,
+    placement: ExpressionPlacement,
 }
 
 impl Debug for ScalarUdf {
@@ -35,7 +36,14 @@ impl Debug for ScalarUdf {
 
 impl PartialEq for ScalarUdf {
     fn eq(&self, other: &Self) -> bool {
-        self.function.signature() == other.function.signature()
+        // Identity first: many unrelated functions share one signature (for
+        // example `Signature::any(1, Immutable)`), and DataFusion compares
+        // expressions (and therefore `ScalarUDF`s) structurally, so matching on
+        // the signature alone makes different functions interchangeable and
+        // corrupts planning (see `rebase_expr`).
+        self.placement == other.placement
+            && self.function.name() == other.function.name()
+            && self.function.signature() == other.function.signature()
     }
 }
 
@@ -43,13 +51,18 @@ impl Eq for ScalarUdf {}
 
 impl Hash for ScalarUdf {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.function.signature().hash(state)
+        self.function.name().hash(state);
+        self.function.signature().hash(state);
     }
 }
 
 impl ScalarUDFImpl for ScalarUdf {
     fn name(&self) -> &str {
         self.function.name()
+    }
+
+    fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        self.placement
     }
 
     fn aliases(&self) -> &[String] {
@@ -81,7 +94,17 @@ impl ScalarUDFImpl for ScalarUdf {
 
 /// Create a ScalarUdf from function, query context and state.
 pub fn create_udf(function: FunctionRef) -> ScalarUDF {
-    ScalarUDF::new_from_impl(ScalarUdf { function })
+    create_udf_with_placement(function, ExpressionPlacement::KeepInPlace)
+}
+
+pub(super) fn create_udf_with_placement(
+    function: FunctionRef,
+    placement: ExpressionPlacement,
+) -> ScalarUDF {
+    ScalarUDF::new_from_impl(ScalarUdf {
+        function,
+        placement,
+    })
 }
 
 #[cfg(test)]

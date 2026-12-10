@@ -35,7 +35,7 @@ use crate::region::opener::{
     RegionOpener, get_object_store, provider_from_wal_options, sanitize_open_request_options,
 };
 use crate::region::options::RegionOptions;
-use crate::request::OptionOutputTx;
+use crate::request::{BackgroundNotify, OptionOutputTx, WorkerRequest, WorkerRequestWithTime};
 use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::WalEntryReceiver;
 use crate::worker::handle_drop::{
@@ -63,6 +63,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let options = RegionOptions::try_from_options(region_id, &request.options)?;
         let object_store = get_object_store(&options.storage, &self.object_store_manager)?;
         let provider = provider_from_wal_options::<S>(region_id, &options.wal_options)?;
+        let provider = self.wal.resolve_provider(region_id, provider)?;
         self.wal.obsolete_all(region_id, &provider).await?;
 
         let table_dir = normalize_dir(&request.table_dir);
@@ -185,6 +186,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region_id,
             &request.table_dir,
             request.path_type,
+            self.node_lease.clone(),
             self.memtable_builder_provider.clone(),
             self.object_store_manager.clone(),
             self.purge_scheduler.clone(),
@@ -196,8 +198,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         )
         .skip_wal_replay(request.skip_wal_replay)
         .cache(Some(self.cache_manager.clone()))
-        .series_index_store(self.series_index_store.clone())
-        .series_index_purger(self.series_index_purger.clone())
         .hook(self.plugins.get())
         .wal_entry_reader(wal_entry_receiver.map(|receiver| Box::new(receiver) as _))
         .replay_checkpoint(request.checkpoint.map(|checkpoint| checkpoint.entry_id))
@@ -221,13 +221,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         let now = Instant::now();
-        let regions = self.regions.clone();
+        let request_sender = self.sender.clone();
         let wal = self.wal.clone();
         let config = self.config.clone();
         let opening_regions = self.opening_regions.clone();
-        let region_count = self.region_count.clone();
         let worker_id = self.id;
-        let series_index_task_state = self.series_index_task_state.clone();
+        let listener = self.listener.clone();
         opening_regions.insert_sender(region_id, sender);
         common_runtime::spawn_global(async move {
             match opener.open(&config, &wal).await {
@@ -239,8 +238,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         worker_id,
                         now.elapsed()
                     );
-                    region_count.inc();
-
                     // Notify the region hook that the region has been opened.
                     // Fires before registration; allocates nothing when no hook
                     // is registered.
@@ -248,15 +245,27 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         hook.on_region_opened(region_id, &region.metadata()).await;
                     }
 
-                    // Insert the Region into the RegionMap.
-                    regions.insert_region(region);
-                    if let Some(state) = &series_index_task_state {
-                        state.wake();
-                    }
-
-                    let senders = opening_regions.remove_sender(region_id);
-                    for sender in senders {
-                        sender.send(Ok(0));
+                    // The worker installs both the region and its resident scheduler state.
+                    let (registered, receiver) = tokio::sync::oneshot::channel();
+                    let sent = request_sender
+                        .send(WorkerRequestWithTime::new(WorkerRequest::Background {
+                            region_id,
+                            notify: BackgroundNotify::RegionOpened {
+                                region: region.clone(),
+                                registered,
+                            },
+                        }))
+                        .await
+                        .is_ok();
+                    let accepted = sent && receiver.await.is_ok();
+                    if accepted {
+                        listener.on_region_open_registered(region_id).await;
+                    } else {
+                        region.stop().await;
+                        let senders = opening_regions.remove_sender(region_id);
+                        for sender in senders {
+                            sender.send(crate::error::RegionClosedSnafu { region_id }.fail());
+                        }
                     }
                 }
                 Err(err) => {

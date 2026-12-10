@@ -12,34 +12,49 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use auth::tests::{DatabaseAuthInfo, MockUserProvider};
 use auth::{
-    BEARER_TOKEN_USER, Identity, Password, UserInfoRef, UserProvider, UserProviderRef,
-    format_pg_scram_sha256_password_verifier, user_provider_from_option,
+    BEARER_TOKEN_USER, Identity, Password, PgAuthInfo, PgScramSha256Verifier, UserInfoRef,
+    UserProvider, UserProviderRef, format_pg_scram_sha256_password_verifier,
+    user_provider_from_option,
 };
+use common_base::readable_size::ReadableSize;
+use common_base::secrets::ExposeSecret;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_memory_manager::OnExhaustedPolicy;
 use common_runtime::Builder as RuntimeBuilder;
 use common_runtime::runtime::BuilderBuild;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
 use pgwire::api::Type;
 use postgres_types::FromSql;
+use prost::Message;
 use rand::Rng;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::{Error, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName};
 use servers::error::Result;
 use servers::install_default_crypto_provider;
+use servers::postgres::COPY_IN_MAX_PAYLOAD_BYTES;
 use servers::postgres::PostgresServer;
+use servers::query_handler::OpenTelemetryProtocolHandlerRef;
+use servers::request_memory_limiter::ServerMemoryLimiter;
 use servers::server::Server;
 use servers::tls::{ReloadableTlsServerConfig, TlsOption};
 use table::TableRef;
 use table::test_util::MemTable;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Error as PgError, NoTls, SimpleQueryMessage};
 
 use crate::create_testing_instance;
@@ -89,6 +104,116 @@ impl UserProvider for BearerProvider {
     }
 }
 
+const MIXED_AUTH_SCRAM_USER: &str = "scram_user";
+const MIXED_AUTH_SCRAM_PASSWORD: &[u8] = b"scram-password";
+const MIXED_AUTH_CLEARTEXT_USER: &str = "clear_user";
+const MIXED_AUTH_CLEARTEXT_PASSWORD: &str = "clear-password";
+const MIXED_AUTH_DENIED_USER: &str = "denied_user";
+
+/// Selects SCRAM-SHA-256 for [`MIXED_AUTH_SCRAM_USER`] and
+/// [`MIXED_AUTH_DENIED_USER`] (whose authorization is denied) and cleartext
+/// for everyone else, so one endpoint serves both mechanisms.
+struct MixedAuthProvider {
+    scram_verifier: PgScramSha256Verifier,
+    selections: Mutex<HashMap<String, &'static str>>,
+    authorize_calls: Mutex<HashMap<String, usize>>,
+}
+
+#[async_trait]
+impl UserProvider for MixedAuthProvider {
+    fn name(&self) -> &str {
+        "mixed-auth-test"
+    }
+
+    async fn authenticate(
+        &self,
+        id: Identity<'_>,
+        password: Password<'_>,
+    ) -> auth::error::Result<UserInfoRef> {
+        let Identity::UserId(username, _) = id;
+        let Password::PlainText(password) = password else {
+            return auth::error::UnsupportedPasswordTypeSnafu {
+                password_type: "plain_text",
+            }
+            .fail();
+        };
+
+        let verified = if username == MIXED_AUTH_SCRAM_USER || username == MIXED_AUTH_DENIED_USER {
+            self.scram_verifier
+                .verify_plain_password(password.expose_secret().as_bytes())?
+        } else if username == MIXED_AUTH_CLEARTEXT_USER {
+            password.expose_secret() == MIXED_AUTH_CLEARTEXT_PASSWORD
+        } else {
+            return auth::error::UserNotFoundSnafu {
+                username: username.to_string(),
+            }
+            .fail();
+        };
+
+        if verified {
+            Ok(auth::userinfo_by_name(Some(username.to_string())))
+        } else {
+            auth::error::UserPasswordMismatchSnafu {
+                username: username.to_string(),
+            }
+            .fail()
+        }
+    }
+
+    async fn authorize(
+        &self,
+        catalog: &str,
+        schema: &str,
+        user_info: &UserInfoRef,
+    ) -> auth::error::Result<()> {
+        *self
+            .authorize_calls
+            .lock()
+            .unwrap()
+            .entry(user_info.username().to_string())
+            .or_insert(0) += 1;
+
+        if user_info.username() == MIXED_AUTH_DENIED_USER {
+            return auth::error::AccessDeniedSnafu {
+                catalog: catalog.to_string(),
+                schema: schema.to_string(),
+                username: user_info.username().to_string(),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
+    async fn postgres_auth_info(
+        &self,
+        id: Identity<'_>,
+        _catalog: &str,
+    ) -> auth::error::Result<PgAuthInfo> {
+        let Identity::UserId(username, _) = id;
+        let auth_info = if username == MIXED_AUTH_SCRAM_USER || username == MIXED_AUTH_DENIED_USER {
+            PgAuthInfo::ScramSha256 {
+                verifier: self.scram_verifier.clone(),
+                user_info: Some(auth::userinfo_by_name(Some(username.to_string()))),
+            }
+        } else {
+            PgAuthInfo::Cleartext
+        };
+
+        // Record the mechanism from the returned variant, so the map can
+        // never claim a mechanism the provider did not hand out.
+        let method = match &auth_info {
+            PgAuthInfo::ScramSha256 { .. } => "scram",
+            PgAuthInfo::Cleartext => "cleartext",
+        };
+        self.selections
+            .lock()
+            .unwrap()
+            .insert(username.to_string(), method);
+
+        Ok(auth_info)
+    }
+}
+
 fn create_postgres_server(
     table: TableRef,
     check_pwd: bool,
@@ -112,7 +237,19 @@ fn create_postgres_server_with_user_provider(
     tls: TlsOption,
     user_provider: Option<UserProviderRef>,
 ) -> Result<Box<dyn Server>> {
+    create_postgres_server_inner(table, tls, user_provider, None).map(|(server, _)| server)
+}
+
+fn create_postgres_server_inner(
+    table: TableRef,
+    tls: TlsOption,
+    user_provider: Option<UserProviderRef>,
+    otlp_handler: Option<OpenTelemetryProtocolHandlerRef>,
+) -> Result<(Box<dyn Server>, Arc<crate::RecordingCopyInHandler>)> {
     let instance = Arc::new(create_testing_instance(table));
+    let copy_in_handler = Arc::new(crate::RecordingCopyInHandler::new(
+        instance.catalog_manager(),
+    ));
     let io_runtime = RuntimeBuilder::default()
         .worker_threads(4)
         .thread_name("postgres-io-handlers")
@@ -124,15 +261,21 @@ fn create_postgres_server_with_user_provider(
             .expect("Failed to load certificates and keys"),
     );
 
-    Ok(Box::new(PostgresServer::new(
+    let mut server = PostgresServer::new(
         instance,
+        copy_in_handler.clone(),
         tls.should_force_tls(),
         tls_server_config,
         0,
         io_runtime,
         user_provider,
         None,
-    )))
+    );
+    if let Some(otlp_handler) = otlp_handler {
+        server = server.with_otlp_handler(otlp_handler, false);
+    }
+
+    Ok((Box::new(server), copy_in_handler))
 }
 
 async fn start_test_server_with_user_provider(
@@ -215,6 +358,132 @@ async fn test_schema_validating() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_database_existence_is_checked_after_authentication_and_authorization() -> Result<()> {
+    let provider = Arc::new(MixedAuthProvider {
+        scram_verifier: PgScramSha256Verifier::from_password(
+            MIXED_AUTH_SCRAM_PASSWORD,
+            b"database-auth-salt",
+            4096,
+        )
+        .unwrap(),
+        selections: Mutex::new(HashMap::new()),
+        authorize_calls: Mutex::new(HashMap::new()),
+    });
+    let (server, port) = start_test_server_with_user_provider(provider, Default::default()).await?;
+    for database in [DEFAULT_SCHEMA_NAME, "missing", "missing_catalog-public"] {
+        for (user, password, authenticated) in [
+            (MIXED_AUTH_CLEARTEXT_USER, "wrong", false),
+            (MIXED_AUTH_SCRAM_USER, "wrong", false),
+            ("unknown", "wrong", false),
+            (MIXED_AUTH_DENIED_USER, "scram-password", false),
+            (
+                MIXED_AUTH_CLEARTEXT_USER,
+                MIXED_AUTH_CLEARTEXT_PASSWORD,
+                true,
+            ),
+            (MIXED_AUTH_SCRAM_USER, "scram-password", true),
+        ] {
+            let result = tokio_postgres::Config::new()
+                .host("127.0.0.1")
+                .port(port)
+                .user(user)
+                .password(password)
+                .dbname(database)
+                .connect_timeout(Duration::from_secs(2))
+                .connect(NoTls)
+                .await;
+            if authenticated && database == DEFAULT_SCHEMA_NAME {
+                let (client, connection) = result.unwrap();
+                let task = tokio::spawn(connection);
+                client.simple_query("SELECT 1").await.unwrap();
+                drop(client);
+                task.await.unwrap().unwrap();
+            } else {
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => panic!("unexpected successful login for {user} in {database}"),
+                };
+                assert_eq!(
+                    Some(if !authenticated {
+                        &SqlState::INVALID_PASSWORD
+                    } else if database == "missing_catalog-public" {
+                        &SqlState::INTERNAL_ERROR
+                    } else {
+                        &SqlState::INVALID_CATALOG_NAME
+                    }),
+                    error.code(),
+                    "{user} in {database}: {error}"
+                );
+            }
+        }
+    }
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_startup_database_backend_error_closes_connection() -> Result<()> {
+    let provider = Arc::new(MixedAuthProvider {
+        scram_verifier: PgScramSha256Verifier::from_password(
+            MIXED_AUTH_SCRAM_PASSWORD,
+            b"database-auth-salt",
+            4096,
+        )
+        .unwrap(),
+        selections: Mutex::new(HashMap::new()),
+        authorize_calls: Mutex::new(HashMap::new()),
+    });
+    let (server, port) = start_test_server_with_user_provider(provider, Default::default()).await?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // The in-memory catalog reports an error for an unknown catalog, exercising
+    // the backend-error path after successful authentication and authorization.
+    let mut startup = 196608i32.to_be_bytes().to_vec();
+    startup.extend_from_slice(
+        format!("user\0{MIXED_AUTH_CLEARTEXT_USER}\0database\0missing_catalog-public\0\0")
+            .as_bytes(),
+    );
+    stream
+        .write_all(&((startup.len() + 4) as i32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&startup).await.unwrap();
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(b'R', header[0]);
+    let mut body = vec![0; i32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+    stream.read_exact(&mut body).await.unwrap();
+    assert_eq!(3i32.to_be_bytes(), body.as_slice());
+    let password = format!("{MIXED_AUTH_CLEARTEXT_PASSWORD}\0");
+    let mut message = vec![b'p'];
+    message.extend_from_slice(&((password.len() + 4) as i32).to_be_bytes());
+    message.extend_from_slice(password.as_bytes());
+    stream.write_all(&message).await.unwrap();
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(b'E', header[0]);
+    let mut body = vec![0; i32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+    stream.read_exact(&mut body).await.unwrap();
+    assert!(body.windows(7).any(|part| part == b"SFATAL\0"));
+    assert!(body.windows(7).any(|part| part == b"CXX000\0"));
+    // A client that ignores the startup error must not enter the query loop.
+    let query = b"SELECT 1\0";
+    let mut message = vec![b'Q'];
+    message.extend_from_slice(&((query.len() + 4) as i32).to_be_bytes());
+    message.extend_from_slice(query);
+    let _ = stream.write_all(&message).await;
+    let mut response = [0];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut response))
+        .await
+        .unwrap();
+    assert!(
+        matches!(read, Ok(0))
+            || matches!(read, Err(ref error) if error.kind() == std::io::ErrorKind::ConnectionReset),
+        "{read:?}"
+    );
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_pg_scram_sha256_auth() -> Result<()> {
     let verifier =
         format_pg_scram_sha256_password_verifier(b"greptime", b"pg-scram-salt", 4096).unwrap();
@@ -245,6 +514,92 @@ async fn test_pg_scram_sha256_auth() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pg_scram_rejects_channel_binding_request() -> Result<()> {
+    // The server supports no channel binding (no certificate configured),
+    // so RFC 5802 §6 requires rejecting a client-first with a "p" flag.
+    let verifier =
+        format_pg_scram_sha256_password_verifier(b"greptime", b"pg-scram-salt", 4096).unwrap();
+    let user_provider =
+        user_provider_from_option(&format!("static_user_provider:cmd:greptime={verifier}"))
+            .unwrap();
+    let (postgres_server, server_port) =
+        start_test_server_with_user_provider(user_provider, Default::default()).await?;
+
+    // "p" flag: rejected with an error
+    let response = raw_scram_client_first(
+        server_port,
+        b"p=tls-server-end-point,,n=greptime,r=clientnonce",
+    )
+    .await?;
+    assert_eq!(
+        b'E', response,
+        "expected an ErrorResponse for a p-flag client-first"
+    );
+
+    // "n" flag (tokio_postgres sends this): handshake continues normally
+    let response = raw_scram_client_first(server_port, b"n,,n=greptime,r=clientnonce").await?;
+    assert_eq!(
+        b'R', response,
+        "expected a SASLContinue for an n-flag client-first"
+    );
+
+    postgres_server.shutdown().await.unwrap();
+    Ok(())
+}
+
+/// A minimal raw SCRAM client: sends the startup message and a
+/// SASLInitialResponse carrying `client_first`, returns the message type
+/// byte of the server's answer ('R' for Authentication::SASL*, 'E' for
+/// ErrorResponse).
+async fn raw_scram_client_first(port: u16, client_first: &[u8]) -> Result<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+    fn put_i32(buf: &mut Vec<u8>, v: i32) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    async fn read_message(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await.unwrap();
+        let len = i32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        (header[0], body)
+    }
+
+    // startup message: i32 len | i32 196608 | user/database params
+    let mut body = Vec::new();
+    put_i32(&mut body, 196608);
+    body.extend_from_slice(b"user\0greptime\0database\0public\0\0");
+    let mut message = Vec::new();
+    put_i32(&mut message, (body.len() + 4) as i32);
+    message.extend_from_slice(&body);
+    stream.write_all(&message).await.unwrap();
+
+    // Authentication::SASL advertisement: 'R' | len | i32 10 | mechanism cstrings
+    let (typ, body) = read_message(&mut stream).await;
+    assert_eq!(b'R', typ, "expected the SASL mechanism advertisement");
+    assert_eq!(10, i32::from_be_bytes(body[..4].try_into().unwrap()));
+    assert!(
+        body.windows(b"SCRAM-SHA-256".len())
+            .any(|w| w == b"SCRAM-SHA-256")
+    );
+
+    // SASLInitialResponse: 'p' | len | "SCRAM-SHA-256"\0 | i32 len | client-first
+    let mut body = Vec::new();
+    body.extend_from_slice(b"SCRAM-SHA-256\0");
+    put_i32(&mut body, client_first.len() as i32);
+    body.extend_from_slice(client_first);
+    let mut message = Vec::new();
+    message.push(b'p');
+    put_i32(&mut message, (body.len() + 4) as i32);
+    message.extend_from_slice(&body);
+    stream.write_all(&message).await.unwrap();
+
+    Ok(read_message(&mut stream).await.0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_pg_cleartext_auth_fallback() -> Result<()> {
     common_telemetry::init_default_ut_logging();
     let table = MemTable::default_numbers_table();
@@ -264,6 +619,103 @@ async fn test_pg_cleartext_auth_fallback() -> Result<()> {
     let wrong_password =
         create_plain_connection_with_credentials(server_port, "greptime", "wrong").await;
     assert!(wrong_password.is_err());
+
+    postgres_server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_pg_mixed_auth_scram_and_cleartext() -> Result<()> {
+    let provider = Arc::new(MixedAuthProvider {
+        scram_verifier: PgScramSha256Verifier::from_password(
+            MIXED_AUTH_SCRAM_PASSWORD,
+            b"mixed-auth-salt",
+            4096,
+        )
+        .unwrap(),
+        selections: Mutex::new(HashMap::new()),
+        authorize_calls: Mutex::new(HashMap::new()),
+    });
+    let (postgres_server, server_port) =
+        start_test_server_with_user_provider(provider.clone(), Default::default()).await?;
+
+    // SCRAM-selected user
+    let client = create_plain_connection_with_credentials(
+        server_port,
+        MIXED_AUTH_SCRAM_USER,
+        "scram-password",
+    )
+    .await
+    .unwrap();
+    let rows = client
+        .simple_query("SELECT uint32s FROM numbers LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!("0", unwrap_results(&rows)[0]);
+
+    assert!(
+        create_plain_connection_with_credentials(server_port, MIXED_AUTH_SCRAM_USER, "wrong")
+            .await
+            .is_err()
+    );
+
+    // cleartext-selected user
+    let client = create_plain_connection_with_credentials(
+        server_port,
+        MIXED_AUTH_CLEARTEXT_USER,
+        MIXED_AUTH_CLEARTEXT_PASSWORD,
+    )
+    .await
+    .unwrap();
+    let rows = client
+        .simple_query("SELECT uint32s FROM numbers LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!("0", unwrap_results(&rows)[0]);
+
+    assert!(
+        create_plain_connection_with_credentials(server_port, MIXED_AUTH_CLEARTEXT_USER, "wrong",)
+            .await
+            .is_err()
+    );
+
+    // unknown user falls back to cleartext and fails authentication
+    assert!(
+        create_plain_connection_with_credentials(server_port, "nobody", "whatever")
+            .await
+            .is_err()
+    );
+
+    // SCRAM-selected user denied by authorization: the client proof
+    // verifies, authorize rejects, and the failure reaches the client as
+    // 28P01 before SASLFinal/AuthenticationOk/ReadyForQuery were sent —
+    // had the completion fired first, this connection would succeed.
+    let denied = create_plain_connection_with_credentials(
+        server_port,
+        MIXED_AUTH_DENIED_USER,
+        "scram-password",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(Some(&SqlState::INVALID_PASSWORD), denied.code());
+
+    // both mechanisms were served by the same endpoint
+    let selections = provider.selections.lock().unwrap().clone();
+    assert_eq!(Some(&"scram"), selections.get(MIXED_AUTH_SCRAM_USER));
+    assert_eq!(Some(&"scram"), selections.get(MIXED_AUTH_DENIED_USER));
+    assert_eq!(
+        Some(&"cleartext"),
+        selections.get(MIXED_AUTH_CLEARTEXT_USER)
+    );
+
+    // authorize ran exactly once for every password-verified user —
+    // including the denied one, proving it was rejected by authorization
+    // after successful SCRAM verification, not by authentication
+    let authorize_calls = provider.authorize_calls.lock().unwrap().clone();
+    assert_eq!(Some(&1), authorize_calls.get(MIXED_AUTH_SCRAM_USER));
+    assert_eq!(Some(&1), authorize_calls.get(MIXED_AUTH_DENIED_USER));
+    assert_eq!(Some(&1), authorize_calls.get(MIXED_AUTH_CLEARTEXT_USER));
+    assert!(!authorize_calls.contains_key("nobody"));
 
     postgres_server.shutdown().await.unwrap();
     Ok(())
@@ -520,6 +972,20 @@ impl<'a> FromSql<'a> for RegprocOid {
 }
 
 #[tokio::test]
+async fn test_extended_query_rejects_multiple_statements() -> Result<()> {
+    let server_port = start_test_server(TlsOption::default()).await?;
+    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
+        .await
+        .unwrap();
+    for sql in ["SELECT 1; SELECT 2", "BEGIN; SELECT 1", "COMMIT; SELECT 1"] {
+        let error = client.prepare(sql).await.unwrap_err();
+        assert_eq!(error.code().map(|code| code.code()), Some("42601"), "{sql}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_extended_query_regproc_response() -> Result<()> {
     let server_port = start_test_server(TlsOption::default()).await?;
     let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
@@ -621,6 +1087,31 @@ async fn test_simple_query_empty_statements() -> Result<()> {
 
     let messages = client.simple_query("SELECT 1").await.unwrap();
     assert_eq!(unwrap_results(&messages), vec!["1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_simple_query_runs_statements_around_transaction_fixtures() -> Result<()> {
+    let server_port = start_test_server(Default::default()).await?;
+    let client = create_plain_connection(server_port, false).await.unwrap();
+
+    for (query, expected) in [
+        ("BEGIN; SELECT 1; COMMIT", vec!["1"]),
+        ("SELECT 1; BEGIN; SELECT 2; ROLLBACK", vec!["1", "2"]),
+    ] {
+        let messages = client.simple_query(query).await.unwrap();
+        assert_eq!(unwrap_results(&messages), expected, "{query}");
+    }
+
+    // adbc-driver-postgresql 1.10 commits and rolls back with these.
+    for (query, completions) in [("COMMIT; BEGIN TRANSACTION", 2), ("ROLLBACK AND CHAIN", 1)] {
+        let messages = client.simple_query(query).await.unwrap();
+        let count = messages
+            .iter()
+            .filter(|message| matches!(message, SimpleQueryMessage::CommandComplete(_)))
+            .count();
+        assert_eq!(count, completions, "{query}");
+    }
     Ok(())
 }
 
@@ -848,4 +1339,544 @@ async fn do_simple_query_with_secure_server(
     };
 
     do_simple_query(server_tls, client_tls).await
+}
+
+// ---------------------------------------------------------------------------
+// COPY FROM STDIN tests
+// ---------------------------------------------------------------------------
+
+use futures::SinkExt;
+
+fn copy_in_test_table() -> TableRef {
+    use common_recordbatch::RecordBatch;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use datatypes::types::TimestampType;
+    use datatypes::vectors::{Float64Vector, StringVector, TimestampMillisecondVector, VectorRef};
+
+    let column_schemas = vec![
+        ColumnSchema::new(
+            "ts",
+            ConcreteDataType::Timestamp(TimestampType::Millisecond(Default::default())),
+            false,
+        )
+        .with_time_index(true),
+        ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+        ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
+        ColumnSchema::new("note", ConcreteDataType::string_datatype(), true),
+    ];
+    let schema = Arc::new(datatypes::schema::Schema::new(column_schemas));
+    let columns: Vec<VectorRef> = vec![
+        Arc::new(TimestampMillisecondVector::from_slice([0i64])),
+        Arc::new(StringVector::from_slice(&["localhost"])),
+        Arc::new(Float64Vector::from_slice([1.0f64])),
+        Arc::new(StringVector::from_slice(&["seed"])),
+    ];
+    let recordbatch = RecordBatch::new(schema, columns).unwrap();
+    MemTable::table("metrics", recordbatch)
+}
+
+async fn start_copy_in_test_server(
+    table: TableRef,
+) -> Result<(Box<dyn Server>, u16, Arc<crate::RecordingCopyInHandler>)> {
+    common_telemetry::init_default_ut_logging();
+    let _ = install_default_crypto_provider();
+    let (mut server, handler) =
+        create_postgres_server_inner(table, Default::default(), None, None)?;
+    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    server.start(listening).await.unwrap();
+    let port = server.bind_addr().unwrap().port();
+    Ok((server, port, handler))
+}
+
+fn recorded_rows(handler: &crate::RecordingCopyInHandler) -> Vec<api::v1::Row> {
+    handler
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|request| {
+            request.inserts.iter().flat_map(|insert| {
+                insert
+                    .rows
+                    .clone()
+                    .map(|rows| rows.rows)
+                    .unwrap_or_default()
+            })
+        })
+        .collect()
+}
+
+async fn feed_copy_in(
+    client: &Client,
+    sql: &str,
+    chunks: Vec<bytes::Bytes>,
+) -> std::result::Result<u64, PgError> {
+    let mut sink = Box::pin(client.copy_in(sql).await?);
+    for chunk in chunks {
+        sink.as_mut().send(chunk).await?;
+    }
+    sink.as_mut().finish().await
+}
+
+/// A scoped provider denies every COPY target outside `greptime.public`:
+/// qualified OTLP targets must be rejected before any data transfers,
+/// without reaching the OTLP handler and without disturbing the
+/// session's scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_otlp_target_authorization() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let _ = install_default_crypto_provider();
+
+    let otlp_handler = Arc::new(crate::CountingOtlpHandler::new());
+    let table = MemTable::default_numbers_table();
+    let (server, server_port) = {
+        let mut postgres_server = create_postgres_server_inner(
+            table,
+            Default::default(),
+            // The mock provider authorizes only greptime.public for
+            // user greptime, exactly like a scoped login database.
+            Some(Arc::new(MockUserProvider::default())),
+            Some(otlp_handler.clone()),
+        )?
+        .0;
+        let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        postgres_server.start(listening).await.unwrap();
+        let port = postgres_server.bind_addr().unwrap().port();
+        (postgres_server, port)
+    };
+
+    let client = create_plain_connection_with_credentials(server_port, "greptime", "greptime")
+        .await
+        .unwrap();
+
+    // Both cross-schema and cross-catalog targets are denied — the
+    // table_name override keeps the target's scope, so it is denied too.
+    for sql in [
+        "COPY denied_schema.dest FROM STDIN WITH (FORMAT otlp, signal 'logs')",
+        "COPY other_catalog.public.dest FROM STDIN WITH (FORMAT otlp, signal 'traces')",
+        "COPY denied_schema.ignored FROM STDIN WITH (FORMAT otlp, signal 'logs', table_name 'override')",
+    ] {
+        let error = client.simple_query(sql).await.unwrap_err();
+        let db_error = error
+            .as_db_error()
+            .unwrap_or_else(|| panic!("{sql}: {error}"));
+        // The authorization failure surfaces as insufficient privilege
+        // (SQLSTATE 42501), not an internal error.
+        assert_eq!(
+            db_error.code(),
+            &SqlState::INSUFFICIENT_PRIVILEGE,
+            "{sql}: {}",
+            db_error.message()
+        );
+    }
+    // Denied before ingestion: the handler was never reached.
+    assert_eq!(otlp_handler.calls(), 0);
+
+    // The session scope is untouched: a table-less copy in the session's
+    // own scope still ingests afterwards.
+    let payload = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs::default()],
+    }
+    .encode_to_vec();
+    let rows = feed_copy_in(
+        &client,
+        "COPY FROM STDIN WITH (FORMAT otlp, signal 'logs')",
+        vec![bytes::Bytes::from(payload)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(otlp_handler.calls(), 1);
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_csv() -> Result<()> {
+    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    let rows = feed_copy_in(
+        &client,
+        "COPY metrics FROM STDIN WITH (FORMAT csv)",
+        vec![bytes::Bytes::from_static(
+            b"2023-11-14 22:13:20,host1,1.5,hello\n2023-11-14 22:13:21,host2,,\"quoted, comma\"\n",
+        )],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, 2);
+
+    let rows = recorded_rows(&handler);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].values[1].value_data,
+        Some(api::v1::value::ValueData::StringValue("host1".to_string()))
+    );
+    assert_eq!(
+        rows[0].values[2].value_data,
+        Some(api::v1::value::ValueData::F64Value(1.5))
+    );
+    // Unquoted empty field is NULL, quoted field keeps its content.
+    assert_eq!(rows[1].values[2].value_data, None);
+    assert_eq!(
+        rows[1].values[3].value_data,
+        Some(api::v1::value::ValueData::StringValue(
+            "quoted, comma".to_string()
+        ))
+    );
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_column_list_and_batches() -> Result<()> {
+    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    let mut chunks = Vec::new();
+    let mut payload = String::new();
+    for i in 0..70000u64 {
+        payload.push_str(&format!("{i},2023-11-14 22:13:20,host{i},0.5\n"));
+        if (i + 1) % 100 == 0 {
+            chunks.push(bytes::Bytes::from(std::mem::take(&mut payload)));
+        }
+    }
+    let rows = feed_copy_in(
+        &client,
+        "COPY metrics (note, ts, host, val) FROM STDIN (FORMAT csv)",
+        chunks,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, 70000);
+
+    let recorded = handler.requests.lock().unwrap().clone();
+    // The 70000 rows must have been flushed in multiple batches of at
+    // most COPY_IN_FLUSH_ROWS.
+    assert!(recorded.len() > 1);
+    let total: usize = recorded
+        .iter()
+        .map(|request| {
+            request.inserts[0]
+                .rows
+                .as_ref()
+                .map(|rows| rows.rows.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    assert_eq!(total, 70000);
+
+    let rows = recorded_rows(&handler);
+    // The column list reorders the fields: first field lands in `note`.
+    assert_eq!(
+        rows[0].values[0].value_data,
+        Some(api::v1::value::ValueData::StringValue("0".to_string()))
+    );
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_unknown_table() -> Result<()> {
+    let (server, port, _handler) = start_copy_in_test_server(copy_in_test_table()).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    let err = match client
+        .copy_in::<_, bytes::Bytes>("COPY not_exist FROM STDIN WITH (FORMAT csv)")
+        .await
+    {
+        Ok(_) => panic!("expected COPY to unknown table to fail"),
+        Err(e) => e,
+    };
+    let message = err.as_db_error().expect("expected db error").message();
+    assert!(message.contains("does not exist"), "{message}");
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_bad_value() -> Result<()> {
+    let (server, port, handler) = start_copy_in_test_server(copy_in_test_table()).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    let err = match feed_copy_in(
+        &client,
+        "COPY metrics FROM STDIN WITH (FORMAT csv)",
+        vec![bytes::Bytes::from_static(b"not_a_timestamp,host1,1.5,x\n")],
+    )
+    .await
+    {
+        Ok(_) => panic!("expected COPY to fail"),
+        Err(e) => e,
+    };
+    let message = err.as_db_error().expect("expected db error").message();
+    assert!(message.contains("failed to parse"), "{message}");
+    // The failed batch must not be written.
+    assert!(handler.requests.lock().unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_multi_statement_rejected() -> Result<()> {
+    let (server, port, _handler) = start_copy_in_test_server(copy_in_test_table()).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    let err = match feed_copy_in(
+        &client,
+        "COPY metrics FROM STDIN WITH (FORMAT csv); SELECT 1",
+        vec![bytes::Bytes::from_static(b"1,2,3,4\n")],
+    )
+    .await
+    {
+        Ok(_) => panic!("expected multi-statement COPY to fail"),
+        Err(e) => e,
+    };
+    let message = err
+        .as_db_error()
+        .expect("expected db error")
+        .message()
+        .to_string();
+    assert!(message.contains("alone"), "{message}");
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+const MIB: usize = 1024 * 1024;
+const OTLP_LOGS_COPY: &str = "COPY FROM STDIN WITH (FORMAT otlp, signal 'logs')";
+
+/// A server wired with the OTLP double, a memory limiter and a table-less
+/// COPY payload bound, so table-less copies can be driven end to end and
+/// checked for whether ingestion was reached.
+async fn start_table_less_copy_server(
+    limiter: ServerMemoryLimiter,
+    max_copy_in_payload: ReadableSize,
+) -> Result<(Box<dyn Server>, u16, Arc<crate::CountingOtlpHandler>)> {
+    common_telemetry::init_default_ut_logging();
+    let _ = install_default_crypto_provider();
+    let otlp_handler = Arc::new(crate::CountingOtlpHandler::new());
+    let instance = Arc::new(create_testing_instance(MemTable::default_numbers_table()));
+    let copy_in_handler = Arc::new(crate::RecordingCopyInHandler::new(
+        instance.catalog_manager(),
+    ));
+    let io_runtime = RuntimeBuilder::default()
+        .worker_threads(2)
+        .thread_name("postgres-io-handlers")
+        .build()
+        .unwrap();
+    let mut server = PostgresServer::new(
+        instance,
+        copy_in_handler,
+        false,
+        Arc::new(ReloadableTlsServerConfig::try_new(Default::default()).unwrap()),
+        0,
+        io_runtime,
+        None,
+        None,
+    )
+    .with_otlp_handler(otlp_handler.clone(), false)
+    .with_memory_limiter(limiter)
+    .with_max_copy_in_payload(max_copy_in_payload);
+    let listening = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    server.start(listening).await.unwrap();
+    let port = server.bind_addr().unwrap().port();
+    Ok((Box::new(server), port, otlp_handler))
+}
+
+/// A valid OTLP logs payload of exactly `bytes` bytes: one log record
+/// whose string body is padded to size, so a payload that passes the bound
+/// decodes instead of failing for another reason.
+fn otlp_logs_payload_of_size(bytes: usize) -> bytes::Bytes {
+    use opentelemetry_proto::tonic::common::v1::AnyValue;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValueValue;
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ScopeLogs};
+    use std::cmp::Ordering;
+
+    let build = |body_len: usize| ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    body: Some(AnyValue {
+                        value: Some(AnyValueValue::StringValue("x".repeat(body_len))),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let overhead = build(0).encode_to_vec().len();
+    let mut body_len = bytes - overhead;
+    loop {
+        let encoded = build(body_len).encode_to_vec();
+        match encoded.len().cmp(&bytes) {
+            Ordering::Equal => return bytes::Bytes::from(encoded),
+            // The body's varint length prefix grows with the body.
+            Ordering::Greater => body_len -= encoded.len() - bytes,
+            Ordering::Less => body_len += bytes - encoded.len(),
+        }
+    }
+}
+
+/// Splits `payload` into `chunk`-sized CopyData messages.
+fn chunks_of(payload: bytes::Bytes, chunk: usize) -> Vec<bytes::Bytes> {
+    (0..payload.len())
+        .step_by(chunk)
+        .map(|start| payload.slice(start..(start + chunk).min(payload.len())))
+        .collect()
+}
+
+/// Asserts the error is the payload bound's (22P04) and returns its message.
+fn copy_in_bound_message(error: PgError) -> String {
+    let message = error
+        .as_db_error()
+        .filter(|db_error| *db_error.code() == SqlState::BAD_COPY_FILE_FORMAT)
+        .map(|db_error| db_error.message().to_string())
+        .unwrap_or_else(|| panic!("expected the payload bound's 22P04 error, got {error}"));
+    assert!(message.contains("exceeds the"), "{message}");
+    message
+}
+
+/// The default bound accepts a payload of exactly 64 MiB and rejects one
+/// byte more — as bad copy data naming a human-readable size — whether the
+/// excess arrives as many chunks or as one message; nothing is flushed and
+/// the connection stays usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_payload_bound_default() -> Result<()> {
+    let (server, port, otlp_handler) = start_table_less_copy_server(
+        ServerMemoryLimiter::default(),
+        ReadableSize(COPY_IN_MAX_PAYLOAD_BYTES),
+    )
+    .await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    feed_copy_in(
+        &client,
+        OTLP_LOGS_COPY,
+        chunks_of(otlp_logs_payload_of_size(64 * MIB), MIB),
+    )
+    .await
+    .unwrap();
+    assert_eq!(otlp_handler.calls(), 1);
+
+    for chunks in [
+        chunks_of(otlp_logs_payload_of_size(64 * MIB + 1), MIB),
+        vec![otlp_logs_payload_of_size(64 * MIB + 1)],
+    ] {
+        let message = copy_in_bound_message(
+            feed_copy_in(&client, OTLP_LOGS_COPY, chunks)
+                .await
+                .expect_err("one byte over the bound must fail"),
+        );
+        assert!(
+            message.contains(
+                "exceeds the 64.0MiB limit; split the import into multiple COPY statements"
+            ),
+            "{message}"
+        );
+        // Rejected before ingestion.
+        assert_eq!(otlp_handler.calls(), 1);
+        // The connection stays usable.
+        client.simple_query("SELECT 1").await.unwrap();
+    }
+
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+/// `postgres.max_copy_in_payload` is honored, and 0 leaves the payload
+/// unbounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_payload_bound_configurable() -> Result<()> {
+    let (server, port, otlp_handler) =
+        start_table_less_copy_server(ServerMemoryLimiter::default(), ReadableSize::mb(8)).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    feed_copy_in(
+        &client,
+        OTLP_LOGS_COPY,
+        chunks_of(otlp_logs_payload_of_size(8 * MIB), MIB),
+    )
+    .await
+    .unwrap();
+    let message = copy_in_bound_message(
+        feed_copy_in(
+            &client,
+            OTLP_LOGS_COPY,
+            vec![otlp_logs_payload_of_size(8 * MIB + 1)],
+        )
+        .await
+        .expect_err("the configured bound must apply"),
+    );
+    assert!(message.contains("exceeds the 8.0MiB limit"), "{message}");
+    assert_eq!(otlp_handler.calls(), 1);
+    server.shutdown().await.unwrap();
+
+    let (server, port, otlp_handler) =
+        start_table_less_copy_server(ServerMemoryLimiter::default(), ReadableSize(0)).await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+    feed_copy_in(
+        &client,
+        OTLP_LOGS_COPY,
+        chunks_of(otlp_logs_payload_of_size(64 * MIB + 1), MIB),
+    )
+    .await
+    .unwrap();
+    assert_eq!(otlp_handler.calls(), 1);
+    server.shutdown().await.unwrap();
+    Ok(())
+}
+
+/// The bound is checked before a chunk is charged against the memory
+/// limiter: a chunk it rejects fails at once with the bound's error even
+/// when the limiter's Wait policy would otherwise stall it, and the permits
+/// held so far are released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_copy_in_payload_bound_precedes_memory_quota() -> Result<()> {
+    // The test holds 15 MiB of the 80 MiB budget, so a copy that already
+    // buffers 60 MiB cannot get the next 10 MiB chunk from the limiter
+    // without waiting. That chunk also pushes the payload over the default
+    // bound.
+    let limiter = ServerMemoryLimiter::new(
+        80 * MIB as u64,
+        OnExhaustedPolicy::Wait {
+            timeout: Duration::from_secs(60),
+        },
+    );
+    let held = limiter.acquire(15 * MIB as u64).await.unwrap();
+    let (server, port, otlp_handler) =
+        start_table_less_copy_server(limiter.clone(), ReadableSize(COPY_IN_MAX_PAYLOAD_BYTES))
+            .await?;
+    let client = create_plain_connection(port, false).await.unwrap();
+
+    let payload = otlp_logs_payload_of_size(70 * MIB);
+    let mut chunks = chunks_of(payload.slice(..60 * MIB), MIB);
+    chunks.push(payload.slice(60 * MIB..));
+    // Under the old ordering the chunk would wait out the policy's timeout.
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        feed_copy_in(&client, OTLP_LOGS_COPY, chunks),
+    )
+    .await
+    .expect("the bound must reject the chunk without waiting on the limiter")
+    .expect_err("the chunk exceeds the bound");
+    copy_in_bound_message(error);
+    assert_eq!(otlp_handler.calls(), 0);
+    // Only the test's own reservation is left held.
+    assert_eq!(limiter.used_bytes(), 15 * MIB as u64);
+    client.simple_query("SELECT 1").await.unwrap();
+
+    drop(held);
+    assert_eq!(limiter.used_bytes(), 0);
+    server.shutdown().await.unwrap();
+    Ok(())
 }

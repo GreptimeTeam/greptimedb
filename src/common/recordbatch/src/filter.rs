@@ -19,12 +19,13 @@ mod predicate;
 mod tests;
 mod timestamp;
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::{Expr, Literal, Operator};
+use datafusion::logical_expr::{Expr, Literal, Operator, utils};
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::arrow::array::{ArrayRef, Datum};
+use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::cast::{as_boolean_array, as_null_array};
 use datafusion_common::{DataFusionError, ScalarValue, internal_err};
@@ -36,13 +37,49 @@ use datatypes::value::Value;
 use datatypes::vectors::VectorRef;
 use snafu::ResultExt;
 
-pub use self::predicate::{regexp_is_match_dictionary, regexp_is_match_scalar};
+pub use self::predicate::{CompiledRegex, regexp_is_match_dictionary, regexp_is_match_scalar};
 pub use self::timestamp::timestamp_scalar_value;
 use crate::error::{Result, ToArrowScalarSnafu};
 use crate::filter::predicate::SimplePredicate;
 
-/// Evaluates supported single-column predicates with precompiled regular expressions.
+/// Prunes candidates using known metadata columns. Missing columns and unsupported
+/// predicates cannot exclude a candidate. Complete SQL predicates must still run
+/// after pruning.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataFilter {
+    filters: Arc<[SimpleFilterEvaluator]>,
+}
+
+impl MetadataFilter {
+    /// Builds supported conjuncts once for reuse across scan stages; regex patterns compile on
+    /// first evaluation. OR is never split: an unknown alternative might match the candidate.
+    pub fn new(expressions: &[Expr]) -> Self {
+        Self {
+            filters: expressions
+                .iter()
+                .flat_map(utils::split_conjunction)
+                .filter_map(SimpleFilterEvaluator::try_new)
+                .collect(),
+        }
+    }
+
+    /// Returns false only when known metadata proves a conjunct cannot match.
+    /// `None` means unavailable metadata, distinct from a known SQL NULL scalar.
+    /// Values may be borrowed so repeated predicates can reuse allocated strings.
+    pub fn matches<T: Borrow<ScalarValue>>(
+        &self,
+        mut value: impl FnMut(&str) -> Option<T>,
+    ) -> bool {
+        self.filters.iter().all(|filter| {
+            value(filter.column_name())
+                .is_none_or(|value| filter.evaluate_scalar(value.borrow()).unwrap_or(true))
+        })
+    }
+}
+
+/// Evaluates supported single-column predicates with lazily compiled regular expressions.
 /// Compound predicates preserve SQL null semantics until conversion to a scan mask.
+/// Float comparisons treat `-0.0` and `+0.0` as equal, as DataFusion does.
 #[derive(Debug, Clone)]
 pub struct SimpleFilterEvaluator {
     column_name: String,
@@ -68,7 +105,9 @@ impl SimpleFilterEvaluator {
         Some(Self {
             column_name,
             predicate: SimplePredicate::Comparison {
-                literal: value.to_scalar().ok()?,
+                literal: datafusion_common::utils::normalize_float_zero_scalar(value)
+                    .to_scalar()
+                    .ok()?,
                 op,
                 regex: None,
                 regex_negative: false,
@@ -188,11 +227,15 @@ impl SimpleFilterEvaluator {
         let input = input
             .to_scalar()
             .with_context(|_| ToArrowScalarSnafu { v: input.clone() })?;
+        let input = Scalar::new(datafusion_common::utils::normalize_float_zero(
+            &input.into_inner(),
+        ));
         Ok(self.evaluate_datum(&input, 1)?.value(0))
     }
 
     pub fn evaluate_array(&self, input: &ArrayRef) -> Result<BooleanBuffer> {
-        self.evaluate_datum(input, input.len())
+        let input = datafusion_common::utils::normalize_float_zero(input);
+        self.evaluate_datum(&input, input.len())
     }
 
     pub fn evaluate_vector(&self, input: &VectorRef) -> Result<BooleanBuffer> {

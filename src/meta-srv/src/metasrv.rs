@@ -23,9 +23,11 @@ use api::v1::meta::{HeartbeatConfig, Role};
 use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
+use common_base::secrets::SecretString;
 use common_config::{Configurable, DEFAULT_DATA_HOME};
 use common_event_recorder::EventRecorderOptions;
 use common_greptimedb_telemetry::GreptimeDBTelemetryTask;
+use common_meta::affinity::{AffinityFallback, AffinityRef, AffinityResolverRef};
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::ddl::allocator::resource_id::ResourceIdAllocatorRef;
 use common_meta::ddl_manager::DdlManagerRef;
@@ -66,6 +68,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::cluster::MetaPeerClientRef;
 use crate::discovery;
+use crate::discovery::node_info::NodeInfoAccessor;
 use crate::error::{
     self, InitMetadataSnafu, KvBackendSnafu, Result, StartProcedureManagerSnafu,
     StartTelemetryTaskSnafu, StopProcedureManagerSnafu,
@@ -73,7 +76,9 @@ use crate::error::{
 use crate::failure_detector::PhiAccrualFailureDetectorOptions;
 use crate::gc::{GcSchedulerOptions, GcTickerRef};
 use crate::handler::{HeartbeatHandlerGroupBuilder, HeartbeatHandlerGroupRef};
+use crate::node_scheduling::NodeSchedulingManagerRef;
 use crate::procedure::ProcedureManagerListenerAdapter;
+use crate::procedure::drain_datanode::manager::DrainDatanodeManagerRef;
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 use crate::procedure::repartition::gc_requirement::RepartitionGcRequirementManagerRef;
 use crate::procedure::wal_prune::manager::WalPruneTickerRef;
@@ -212,6 +217,7 @@ pub struct MetasrvOptions {
     #[deprecated(note = "Use grpc.server_addr instead")]
     pub server_addr: String,
     /// The address of the store, e.g., etcd.
+    #[serde(serialize_with = "serialize_store_addrs")]
     pub store_addrs: Vec<String>,
     /// TLS configuration for kv store backend (PostgreSQL/MySQL)
     /// Only applicable when using PostgreSQL or MySQL as the metadata store
@@ -244,6 +250,9 @@ pub struct MetasrvOptions {
     pub grpc: GrpcOptions,
     /// The HTTP server options.
     pub http: HttpOptions,
+    /// Provider for admin authentication. Inline credentials are redacted on serialization.
+    #[serde(serialize_with = "auth::serialize_user_provider_option")]
+    pub user_provider: Option<SecretString>,
     /// The logging options.
     pub logging: LoggingOptions,
     /// The procedure options.
@@ -308,7 +317,7 @@ impl fmt::Debug for MetasrvOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug_struct = f.debug_struct("MetasrvOptions");
         debug_struct
-            .field("store_addrs", &self.sanitize_store_addrs())
+            .field("store_addrs", &sanitize_store_addrs(&self.store_addrs))
             .field("backend_tls", &self.backend_tls)
             .field("selector", &self.selector)
             .field("enable_region_failover", &self.enable_region_failover)
@@ -318,6 +327,7 @@ impl fmt::Debug for MetasrvOptions {
             )
             .field("grpc", &self.grpc)
             .field("http", &self.http)
+            .field("user_provider", &self.user_provider)
             .field("logging", &self.logging)
             .field("procedure", &self.procedure)
             .field("failure_detector", &self.failure_detector)
@@ -370,6 +380,7 @@ impl Default for MetasrvOptions {
                 ..Default::default()
             },
             http: HttpOptions::default(),
+            user_provider: None,
             logging: LoggingOptions::default(),
             procedure: ProcedureConfig {
                 max_retry_times: 12,
@@ -417,13 +428,18 @@ impl Configurable for MetasrvOptions {
     }
 }
 
-impl MetasrvOptions {
-    fn sanitize_store_addrs(&self) -> Vec<String> {
-        self.store_addrs
-            .iter()
-            .map(|addr| common_meta::kv_backend::util::sanitize_connection_string(addr))
-            .collect()
-    }
+fn sanitize_store_addrs(addrs: &[String]) -> Vec<String> {
+    addrs
+        .iter()
+        .map(|addr| common_meta::kv_backend::util::sanitize_connection_string(addr))
+        .collect()
+}
+
+fn serialize_store_addrs<S>(addrs: &[String], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    sanitize_store_addrs(addrs).serialize(serializer)
 }
 
 pub struct MetasrvInfo {
@@ -486,6 +502,10 @@ impl Display for SelectTarget {
 #[derive(Clone)]
 pub struct SelectorContext {
     pub peer_discovery: PeerDiscoveryRef,
+    /// Evaluator shared by datanode and flownode selection.
+    pub affinity: AffinityRef,
+    /// Whether selection may retry without affinity when candidates are insufficient.
+    pub affinity_fallback: AffinityFallback,
 }
 
 pub type SelectorRef = Arc<dyn Selector<Context = SelectorContext, Output = Vec<Peer>>>;
@@ -507,6 +527,18 @@ pub struct SelectorFactoryContext {
 /// Builds the final datanode selector metasrv should use.
 pub trait SelectorFactory: Send + Sync {
     fn build(&self, ctx: SelectorFactoryContext) -> SelectorRef;
+
+    /// Builds the optional affinity resolver used by placement flows.
+    ///
+    /// The accessor includes last-known records of inactive source nodes; discovery
+    /// is the shared scheduling-aware view of active nodes.
+    fn build_affinity_resolver(
+        &self,
+        _node_info_accessor: Arc<dyn NodeInfoAccessor>,
+        _peer_discovery: PeerDiscoveryRef,
+    ) -> Option<AffinityResolverRef> {
+        None
+    }
 }
 
 /// Shared selector factory plugin registered through [`common_base::Plugins`].
@@ -559,6 +591,7 @@ impl MetaStateHandler {
 }
 
 pub struct Metasrv {
+    node_expiry_listener: Arc<NodeExpiryListener>,
     state: StateRef,
     started: Arc<AtomicBool>,
     start_time_ms: u64,
@@ -576,6 +609,7 @@ pub struct Metasrv {
     flow_selector: SelectorRef,
     handler_group: RwLock<Option<HeartbeatHandlerGroupRef>>,
     handler_group_builder: Mutex<Option<HeartbeatHandlerGroupBuilder>>,
+    leadership_change_notifier: Mutex<Option<LeadershipChangeNotifier>>,
     election: Option<ElectionRef>,
     procedure_manager: ProcedureManagerRef,
     mailbox: MailboxRef,
@@ -587,6 +621,7 @@ pub struct Metasrv {
     memory_region_keeper: MemoryRegionKeeperRef,
     greptimedb_telemetry_task: Arc<GreptimeDBTelemetryTask>,
     region_migration_manager: RegionMigrationManagerRef,
+    drain_datanode_manager: DrainDatanodeManagerRef,
     region_supervisor_ticker: Option<RegionSupervisorTickerRef>,
     cache_invalidator: CacheInvalidatorRef,
     leader_region_registry: LeaderRegionRegistryRef,
@@ -598,6 +633,7 @@ pub struct Metasrv {
     resource_stat: ResourceStatRef,
     gc_ticker: Option<GcTickerRef>,
     database_operator: DatabaseOperatorRef,
+    node_scheduling_manager: NodeSchedulingManagerRef,
 
     plugins: Plugins,
 }
@@ -656,25 +692,8 @@ impl Metasrv {
             leadership_change_notifier.add_listener(self.wal_provider.clone());
             leadership_change_notifier
                 .add_listener(Arc::new(ProcedureManagerListenerAdapter(procedure_manager)));
-            leadership_change_notifier.add_listener(Arc::new(NodeExpiryListener::new(
-                self.options.node_max_idle_time,
-                self.in_memory.clone(),
-            )));
-            if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
-                leadership_change_notifier.add_listener(region_supervisor_ticker.clone() as _);
-            }
-            if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
-                leadership_change_notifier.add_listener(wal_prune_ticker.clone() as _);
-            }
-            if let Some(region_flush_trigger) = &self.region_flush_ticker {
-                leadership_change_notifier.add_listener(region_flush_trigger.clone() as _);
-            }
-            if let Some(gc_ticker) = &self.gc_ticker {
-                leadership_change_notifier.add_listener(gc_ticker.clone() as _);
-            }
-            if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
-                customizer.customize(&mut leadership_change_notifier);
-            }
+            leadership_change_notifier.add_listener(self.node_expiry_listener.clone());
+            self.add_leader_only_listeners(&mut leadership_change_notifier);
 
             let state_handler = MetaStateHandler {
                 greptimedb_telemetry_task,
@@ -762,11 +781,35 @@ impl Metasrv {
                 .start()
                 .await
                 .context(StartProcedureManagerSnafu)?;
+            self.node_expiry_listener.start();
+
+            let mut leadership_change_notifier = LeadershipChangeNotifier::default();
+            self.add_leader_only_listeners(&mut leadership_change_notifier);
+            leadership_change_notifier.notify_on_leader_start().await;
+            *self.leadership_change_notifier.lock().unwrap() = Some(leadership_change_notifier);
         }
 
         info!("Metasrv started");
 
         Ok(())
+    }
+
+    fn add_leader_only_listeners(&self, notifier: &mut LeadershipChangeNotifier) {
+        if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
+            notifier.add_listener(region_supervisor_ticker.clone() as _);
+        }
+        if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
+            notifier.add_listener(wal_prune_ticker.clone() as _);
+        }
+        if let Some(region_flush_ticker) = &self.region_flush_ticker {
+            notifier.add_listener(region_flush_ticker.clone() as _);
+        }
+        if let Some(gc_ticker) = &self.gc_ticker {
+            notifier.add_listener(gc_ticker.clone() as _);
+        }
+        if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
+            customizer.customize(notifier);
+        }
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -779,6 +822,12 @@ impl Metasrv {
             return Ok(());
         }
 
+        let leadership_change_notifier = self.leadership_change_notifier.lock().unwrap().take();
+        if let Some(leadership_change_notifier) = leadership_change_notifier {
+            leadership_change_notifier.notify_on_leader_stop().await;
+        }
+
+        self.node_expiry_listener.stop();
         self.procedure_manager
             .stop()
             .await
@@ -839,6 +888,15 @@ impl Metasrv {
         &self.kv_backend
     }
 
+    /// Returns the shared KV backend that caches metadata while the leader cache is enabled.
+    pub fn leader_cached_kv_backend(&self) -> &Arc<LeaderCachedKvBackend> {
+        &self.leader_cached_kv_backend
+    }
+
+    /// Returns the undecorated peer client.
+    ///
+    /// Its `active_datanodes` does not know about node scheduling states. Use
+    /// [`Metasrv::selector_ctx`] for any consumer that places regions or picks datanodes.
     pub fn meta_peer_client(&self) -> &MetaPeerClientRef {
         &self.meta_peer_client
     }
@@ -847,6 +905,7 @@ impl Metasrv {
         &self.selector
     }
 
+    /// Returns the selector context, whose `peer_discovery` stamps node scheduling states.
     pub fn selector_ctx(&self) -> &SelectorContext {
         &self.selector_ctx
     }
@@ -891,6 +950,11 @@ impl Metasrv {
         &self.region_migration_manager
     }
 
+    /// Returns the [`DrainDatanodeManagerRef`].
+    pub fn drain_datanode_manager(&self) -> &DrainDatanodeManagerRef {
+        &self.drain_datanode_manager
+    }
+
     pub fn publish(&self) -> Option<PublisherRef> {
         self.plugins.get::<PublisherRef>()
     }
@@ -909,6 +973,10 @@ impl Metasrv {
 
     pub fn database_operator(&self) -> &DatabaseOperatorRef {
         &self.database_operator
+    }
+
+    pub fn node_scheduling_manager(&self) -> &NodeSchedulingManagerRef {
+        &self.node_scheduling_manager
     }
 
     pub fn plugins(&self) -> &Plugins {
@@ -965,6 +1033,36 @@ mod tests {
     use crate::metasrv::MetasrvNodeInfo;
 
     #[test]
+    fn test_admin_provider_configuration_redaction() {
+        use common_base::secrets::ExposeSecret;
+        let opts: super::MetasrvOptions =
+            toml::from_str(r#"user_provider = "static_user_provider:cmd:root:rw=admin-secret""#)
+                .unwrap();
+        assert_eq!(
+            opts.user_provider.as_ref().unwrap().expose_secret(),
+            "static_user_provider:cmd:root:rw=admin-secret"
+        );
+        let serialized = toml::to_string(&opts).unwrap();
+        assert!(!serialized.contains("admin-secret"));
+        assert!(serialized.contains("user_provider = \"[REDACTED]\""));
+        assert!(!format!("{opts:?}").contains("admin-secret"));
+        assert!(super::MetasrvOptions::default().user_provider.is_none());
+    }
+
+    #[test]
+    fn test_store_addresses_are_redacted() {
+        let address = "mysql://alice:store-secret@localhost/database?password=query-secret";
+        let options: MetasrvOptions =
+            toml::from_str(&format!("store_addrs = ['{address}']")).unwrap();
+        assert_eq!(options.store_addrs, [address]);
+        for output in [options.to_toml().unwrap(), format!("{options:#?}")] {
+            assert!(!output.contains("store-secret"));
+            assert!(!output.contains("query-secret"));
+            assert!(output.contains("alice"));
+        }
+    }
+
+    #[test]
     fn test_deserialize_metasrv_node_info() {
         let str = r#"{"addr":"127.0.0.1:4002","version":"0.1.0","git_commit":"1234567890","start_time_ms":1715145600}"#;
         let node_info: MetasrvNodeInfo = serde_json::from_str(str).unwrap();
@@ -988,5 +1086,101 @@ mod tests {
         );
         assert!(selected.event_types.allows("create_database"));
         assert!(!selected.event_types.allows("drop_database"));
+    }
+
+    #[tokio::test]
+    async fn test_metasrv_starts_and_stops_leadership_listeners_without_election() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_meta::leadership_notifier::{
+            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeListener,
+        };
+
+        use crate::metasrv::builder::MetasrvBuilder;
+        use crate::procedure::wal_prune::manager::WalPruneTicker;
+        use crate::region::flush_trigger::RegionFlushTicker;
+
+        #[derive(Default)]
+        struct RecordingListener {
+            starts: AtomicUsize,
+            stops: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LeadershipChangeListener for RecordingListener {
+            fn name(&self) -> &str {
+                "RecordingListener"
+            }
+
+            async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut options = MetasrvOptions {
+            enable_region_failover: true,
+            allow_region_failover_on_local_wal: true,
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        options.gc.enable = true;
+
+        let mut metasrv = MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+        assert!(metasrv.election().is_none());
+
+        let (wal_prune_tx, _wal_prune_rx) = tokio::sync::mpsc::channel(8);
+        let wal_prune_ticker = Arc::new(WalPruneTicker::new(Duration::from_secs(60), wal_prune_tx));
+        metasrv.wal_prune_ticker = Some(wal_prune_ticker.clone());
+
+        let (region_flush_tx, _region_flush_rx) = tokio::sync::mpsc::channel(8);
+        let region_flush_ticker = Arc::new(RegionFlushTicker::new(
+            Duration::from_secs(60),
+            region_flush_tx,
+        ));
+        metasrv.region_flush_ticker = Some(region_flush_ticker.clone());
+
+        let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
+        let gc_ticker = metasrv.gc_ticker.clone().unwrap();
+
+        let listener = Arc::new(RecordingListener::default());
+        let customizer: LeadershipChangeNotifierCustomizerRef =
+            Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
+        customizer.add_listener(listener.clone());
+        metasrv.plugins().insert(customizer);
+
+        assert!(!region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+
+        metasrv.try_start().await.unwrap();
+
+        assert!(region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_some());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_some());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+
+        metasrv.shutdown().await.unwrap();
+
+        assert!(!region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
     }
 }

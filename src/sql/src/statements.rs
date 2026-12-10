@@ -35,21 +35,17 @@ pub mod truncate;
 
 use std::sync::Arc;
 
-use api::helper::ColumnDataTypeWrapper;
-use api::v1::{ColumnOptions, SemanticType};
-use arrow_schema::extension::{
-    EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
-};
+use api::v1::column_def::try_as_column_def;
 use common_sql::default_constraint::parse_column_default_constraint;
 use common_time::timezone::Timezone;
 use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use datatypes::json::JsonSettings;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{COMMENT_KEY, ColumnDefaultConstraint, ColumnSchema};
+use datatypes::schema::{COMMENT_KEY, ColumnSchema};
 use datatypes::types::json_type::JsonNativeType;
-use datatypes::types::{JsonFormat, JsonType, TimestampType};
+use datatypes::types::{Decimal128Type, JsonFormat, JsonType, TimestampType};
 use datatypes::value::Value;
-use snafu::ResultExt;
+use snafu::{OptionExt, ResultExt};
 use sqlparser::ast::{ExactNumberInfo, Ident};
 
 use crate::ast::{
@@ -57,9 +53,8 @@ use crate::ast::{
     Value as SqlValue,
 };
 use crate::error::{
-    self, ConvertToGrpcDataTypeSnafu, ConvertValueSnafu, Result,
-    SerializeColumnDefaultConstraintSnafu, SetFulltextOptionSnafu, SetSkippingIndexOptionSnafu,
-    SqlCommonSnafu,
+    self, ConvertToGrpcDataTypeSnafu, ConvertValueSnafu, Result, SetCompressionOptionSnafu,
+    SetFulltextOptionSnafu, SetSkippingIndexOptionSnafu, SqlCommonSnafu,
 };
 use crate::statements::create::Column;
 pub use crate::statements::option_map::OptionMap;
@@ -104,8 +99,14 @@ pub fn column_to_schema(
     time_index: &str,
     timezone: Option<&Timezone>,
 ) -> Result<ColumnSchema> {
-    let is_time_index = column.name().value == time_index;
+    build_column_schema(column, column.name().value == time_index, timezone)
+}
 
+fn build_column_schema(
+    column: &Column,
+    is_time_index: bool,
+    timezone: Option<&Timezone>,
+) -> Result<ColumnSchema> {
     let is_nullable = column
         .options()
         .iter()
@@ -149,6 +150,31 @@ pub fn column_to_schema(
             .context(SetSkippingIndexOptionSnafu)?;
     }
 
+    #[cfg(feature = "enterprise")]
+    if let Some(precision) = column.extensions.hll_precision {
+        column_schema
+            .set_hll_options(&datatypes::schema::HllOptions { precision })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(capacity) = column.extensions.mg_capacity {
+        column_schema
+            .set_mg_options(&datatypes::schema::MgOptions { capacity })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+    #[cfg(feature = "enterprise")]
+    if let Some(capacity) = column.extensions.kll_capacity {
+        column_schema
+            .set_kll_options(&datatypes::schema::KllOptions { capacity })
+            .context(error::SetSketchOptionSnafu)?;
+    }
+
+    if let Some(options) = column.extensions.build_compression_options()? {
+        column_schema = column_schema
+            .with_compression_options(options)
+            .context(SetCompressionOptionSnafu)?;
+    }
+
     column_schema.set_inverted_index(column.extensions.inverted_index_options.is_some());
 
     set_json2_extension(&mut column_schema, column)?;
@@ -174,69 +200,20 @@ fn set_json2_extension(column_schema: &mut ColumnSchema, column: &Column) -> Res
 }
 
 /// Converts a SQL [`Column`] to a `ColumnDef` in gRPC proto.
+///
+/// Shares `build_column_schema` with [`column_to_schema`], so ALTER TABLE ADD COLUMN keeps every
+/// column option that CREATE TABLE keeps.
 pub fn sql_col_to_grpc_col_def(
     column: &Column,
     timezone: Option<&Timezone>,
 ) -> Result<api::v1::ColumnDef> {
-    let col = &column.column_def;
-    let name = col.name.value.clone();
-    let data_type = sql_data_type_to_concrete_data_type(&col.data_type)?;
-
-    let is_nullable = col
-        .options
-        .iter()
-        .all(|o| !matches!(o.option, ColumnOption::NotNull));
-
-    let default_constraint =
-        parse_column_default_constraint(&name, &data_type, &col.options, timezone)
-            .context(SqlCommonSnafu)?
-            .map(ColumnDefaultConstraint::try_into) // serialize default constraint to bytes
-            .transpose()
-            .context(SerializeColumnDefaultConstraintSnafu)?;
-    // convert ConcreteDataType to grpc ColumnDataTypeWrapper
-    let (datatype, datatype_ext) = ColumnDataTypeWrapper::try_from(data_type.clone())
-        .context(ConvertToGrpcDataTypeSnafu)?
-        .to_parts();
-
-    let is_primary_key = col
-        .options
+    // ADD COLUMN cannot add a time index.
+    let column_schema = build_column_schema(column, false, timezone)?;
+    let is_primary_key = column
+        .options()
         .iter()
         .any(|o| matches!(o.option, ColumnOption::PrimaryKey(..)));
-
-    let semantic_type = if is_primary_key {
-        SemanticType::Tag
-    } else {
-        SemanticType::Field
-    };
-
-    let settings = column
-        .extensions
-        .build_json_settings()?
-        .unwrap_or_else(JsonSettings::new_v2);
-    let options = json2_extension(&col.data_type, settings).map(|extension| {
-        let mut options = ColumnOptions::default();
-        options.options.insert(
-            EXTENSION_TYPE_NAME_KEY.to_string(),
-            Json2ExtensionType::NAME.to_string(),
-        );
-        if let Some(metadata) = extension.serialize_metadata() {
-            options
-                .options
-                .insert(EXTENSION_TYPE_METADATA_KEY.to_string(), metadata);
-        }
-        options
-    });
-
-    Ok(api::v1::ColumnDef {
-        name,
-        data_type: datatype as i32,
-        is_nullable,
-        default_constraint: default_constraint.unwrap_or_default(),
-        semantic_type: semantic_type as _,
-        comment: String::new(),
-        datatype_extension: datatype_ext,
-        options,
-    })
+    try_as_column_def(&column_schema, is_primary_key).context(ConvertToGrpcDataTypeSnafu)
 }
 
 fn json2_extension(data_type: &SqlDataType, settings: JsonSettings) -> Option<Json2ExtensionType> {
@@ -300,15 +277,20 @@ pub fn sql_data_type_to_concrete_data_type(data_type: &SqlDataType) -> Result<Co
             .map(|t| ConcreteDataType::timestamp_datatype(t.unit()))
             .unwrap_or(ConcreteDataType::timestamp_millisecond_datatype())),
         SqlDataType::Interval { .. } => Ok(ConcreteDataType::interval_month_day_nano_datatype()),
-        SqlDataType::Decimal(exact_info) => match exact_info {
-            ExactNumberInfo::None => Ok(ConcreteDataType::decimal128_default_datatype()),
-            // refer to https://dev.mysql.com/doc/refman/8.0/en/fixed-point-types.html
-            // In standard SQL, the syntax DECIMAL(M) is equivalent to DECIMAL(M,0).
-            ExactNumberInfo::Precision(p) => Ok(ConcreteDataType::decimal128_datatype(*p as u8, 0)),
-            ExactNumberInfo::PrecisionAndScale(p, s) => {
-                Ok(ConcreteDataType::decimal128_datatype(*p as u8, *s as i8))
-            }
-        },
+        SqlDataType::Decimal(exact_info) => {
+            let (precision, scale) = match exact_info {
+                ExactNumberInfo::None => return Ok(ConcreteDataType::decimal128_default_datatype()),
+                // refer to https://dev.mysql.com/doc/refman/8.0/en/fixed-point-types.html
+                // In standard SQL, the syntax DECIMAL(M) is equivalent to DECIMAL(M,0).
+                ExactNumberInfo::Precision(p) => (*p, 0),
+                ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
+            };
+            Decimal128Type::try_new(precision, scale)
+                .map(ConcreteDataType::Decimal128)
+                .with_context(|| error::SqlTypeNotSupportedSnafu {
+                    t: data_type.clone(),
+                })
+        }
         SqlDataType::JSON => Ok(ConcreteDataType::Json(JsonType::new(JsonFormat::Jsonb))),
         // Vector type and JSON2 type
         SqlDataType::Custom(name, args) if name.0.len() == 1 => {
@@ -392,9 +374,10 @@ pub fn concrete_data_type_to_sql_data_type(data_type: &ConcreteDataType) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use api::v1::ColumnDataType;
+    use api::v1::{ColumnDataType, SemanticType};
     use datatypes::schema::{
-        COLUMN_FULLTEXT_OPT_KEY_ANALYZER, COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE, FulltextAnalyzer,
+        COLUMN_FULLTEXT_OPT_KEY_ANALYZER, COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE,
+        ColumnDefaultConstraint, FulltextAnalyzer,
     };
     use sqlparser::ast::{ColumnOptionDef, Expr, PrimaryKeyConstraint};
 
@@ -489,6 +472,33 @@ mod tests {
             ),
             ConcreteDataType::vector_datatype(3),
         );
+        check_type(
+            SqlDataType::Decimal(ExactNumberInfo::Precision(10)),
+            ConcreteDataType::decimal128_datatype(10, 0),
+        );
+        check_type(
+            SqlDataType::Decimal(ExactNumberInfo::PrecisionAndScale(38, 38)),
+            ConcreteDataType::decimal128_datatype(38, 38),
+        );
+    }
+
+    #[test]
+    pub fn test_invalid_decimal_to_concrete_data_type() {
+        for info in [
+            ExactNumberInfo::Precision(0),
+            ExactNumberInfo::Precision(39),
+            ExactNumberInfo::Precision(266),
+            ExactNumberInfo::PrecisionAndScale(65, 30),
+            ExactNumberInfo::PrecisionAndScale(266, 2),
+            ExactNumberInfo::PrecisionAndScale(5, -1),
+            ExactNumberInfo::PrecisionAndScale(5, 6),
+        ] {
+            let sql_type = SqlDataType::Decimal(info);
+            assert!(
+                sql_data_type_to_concrete_data_type(&sql_type).is_err(),
+                "{sql_type} should be rejected"
+            );
+        }
     }
 
     #[test]
@@ -509,6 +519,19 @@ mod tests {
         assert!(grpc_column_def.is_nullable); // nullable when options are empty
         assert_eq!(ColumnDataType::Float64 as i32, grpc_column_def.data_type);
         assert!(grpc_column_def.default_constraint.is_empty());
+        assert_eq!(grpc_column_def.semantic_type, SemanticType::Field as i32);
+
+        // An added column is never the time index, whatever its name.
+        let column = Column {
+            column_def: ColumnDef {
+                name: "".into(),
+                data_type: SqlDataType::Timestamp(None, TimezoneInfo::None),
+                options: vec![],
+            },
+            extensions: ColumnExtensions::default(),
+        };
+        let grpc_column_def = sql_col_to_grpc_col_def(&column, None).unwrap();
+        assert!(grpc_column_def.is_nullable);
         assert_eq!(grpc_column_def.semantic_type, SemanticType::Field as i32);
 
         // test not null
@@ -727,6 +750,8 @@ mod tests {
                     path: vec!["kind".to_string()],
                     data_type: ConcreteDataType::string_datatype(),
                     inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
                 }],
                 None,
             )?)?;

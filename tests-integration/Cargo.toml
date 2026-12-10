@@ -33,6 +33,7 @@ common-datasource.workspace = true
 common-error.workspace = true
 common-event-recorder.workspace = true
 common-grpc.workspace = true
+common-memory-manager.workspace = true
 common-meta.workspace = true
 common-procedure.workspace = true
 common-query.workspace = true
@@ -56,6 +57,7 @@ meta-srv = { workspace = true, features = ["mock"] }
 mito2.workspace = true
 object-store.workspace = true
 operator.workspace = true
+pipeline.workspace = true
 prost.workspace = true
 query.workspace = true
 rand.workspace = true
@@ -76,6 +78,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+bytes.workspace = true
 catalog = { workspace = true, features = ["testing"] }
 chrono.workspace = true
 clap.workspace = true
@@ -106,9 +109,10 @@ mysql_async = { version = "0.37", default-features = false, features = [
 opentelemetry-proto.workspace = true
 operator = { workspace = true, features = ["testing"] }
 otel-arrow-rust.workspace = true
+partition.workspace = true
 paste.workspace = true
-pipeline.workspace = true
 plugins.workspace = true
+promql = { workspace = true, features = ["test-utils"] }
 prost.workspace = true
 rand.workspace = true
 rskafka.workspace = true
@@ -119,11 +123,14 @@ servers = { workspace = true, features = ["testing"] }
 similar-asserts.workspace = true
 sqlx = { workspace = true, features = [
     "mysql",
+    "mysql-rsa",
     "postgres",
     "chrono",
 ] }
 store-api.workspace = true
+temp-env.workspace = true
 time = "0.3"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres = { workspace = true }
 tokio-util.workspace = true
 url = "2.3"

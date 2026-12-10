@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -32,6 +32,8 @@ use common_meta::heartbeat::handler::{
 };
 use common_meta::heartbeat::mailbox::{HeartbeatMailbox, MailboxRef};
 use common_meta::heartbeat::utils::outgoing_message_to_mailbox_message;
+use common_meta::key::MetadataValue;
+use common_meta::key::datanode_epoch::{DatanodeEpochKey, DatanodeEpochValue};
 use common_meta::kv_backend::KvBackendRef;
 use common_stat::ResourceStatRef;
 use common_telemetry::{debug, error, info, trace, warn};
@@ -47,7 +49,9 @@ use tokio::time::Instant;
 use self::handler::RegionHeartbeatResponseHandler;
 use crate::alive_keeper::{CountdownTaskHandlerExtRef, RegionAliveKeeper};
 use crate::config::DatanodeOptions;
-use crate::error::{self, MetaClientInitSnafu, RegionEngineNotFoundSnafu, Result};
+use crate::error::{
+    self, GetMetadataSnafu, MetaClientInitSnafu, RegionEngineNotFoundSnafu, Result,
+};
 use crate::event_listener::RegionServerEventReceiver;
 use crate::metrics::{self, HEARTBEAT_RECV_COUNT, HEARTBEAT_SENT_COUNT};
 use crate::region_server::RegionServer;
@@ -55,11 +59,29 @@ use crate::region_server::RegionServer;
 pub(crate) mod handler;
 pub(crate) mod task_tracker;
 
+/// Returns the epoch of this process: its start time, or one more than the epoch the metasrv has
+/// recorded for the node when the record is not lower than the start time, as after a restart on
+/// a slower clock or after the clock stepped back. The metasrv fences an epoch lower than the
+/// recorded one.
+async fn node_epoch_above_record(
+    kv_backend: &KvBackendRef,
+    node_id: u64,
+    start_time_ms: u64,
+) -> Result<u64> {
+    let key = DatanodeEpochKey::new(node_id).to_bytes();
+    let Some(kv) = kv_backend.get(&key).await.context(GetMetadataSnafu)? else {
+        return Ok(start_time_ms);
+    };
+    let recorded = DatanodeEpochValue::try_from_raw_value(&kv.value).context(GetMetadataSnafu)?;
+    Ok(start_time_ms.max(recorded.node_epoch + 1))
+}
+
 /// The datanode heartbeat task which sending `[HeartbeatRequest]` to Metasrv periodically in background.
 pub struct HeartbeatTask {
     node_id: u64,
     workload_types: Vec<DatanodeWorkloadType>,
     node_epoch: u64,
+    start_time_ms: u64,
     peer_addr: String,
     running: Arc<AtomicBool>,
     meta_client: MetaClientRef,
@@ -87,6 +109,9 @@ impl HeartbeatTask {
         plugins: Plugins,
         resource_stat: ResourceStatRef,
     ) -> Result<Self> {
+        let node_id = opts.node_id.unwrap_or(0);
+        let start_time_ms = common_time::util::current_time_millis() as u64;
+        let node_epoch = node_epoch_above_record(&kv_backend, node_id, start_time_ms).await?;
         let countdown_task_handler_ext = plugins.get::<CountdownTaskHandlerExtRef>();
         let region_alive_keeper = Arc::new(RegionAliveKeeper::new(
             region_server.clone(),
@@ -105,10 +130,10 @@ impl HeartbeatTask {
         ]));
 
         Ok(Self {
-            node_id: opts.node_id.unwrap_or(0),
+            node_id,
             workload_types: opts.workload_types.clone(),
-            // We use datanode's start time millis as the node's epoch.
-            node_epoch: common_time::util::current_time_millis() as u64,
+            node_epoch,
+            start_time_ms,
             peer_addr: addrs::resolve_addr(&opts.grpc.bind_addr, Some(&opts.grpc.server_addr)),
             running: Arc::new(AtomicBool::new(false)),
             meta_client,
@@ -227,6 +252,7 @@ impl HeartbeatTask {
         }
         let node_id = self.node_id;
         let node_epoch = self.node_epoch;
+        let start_time_ms = self.start_time_ms;
         let addr = &self.peer_addr;
 
         let meta_client = self.meta_client.clone();
@@ -281,13 +307,14 @@ impl HeartbeatTask {
         let total_memory_bytes = self.resource_stat.get_total_memory_bytes();
         let resource_stat = self.resource_stat.clone();
         let region_alive_keeper = self.region_alive_keeper.clone();
-        let gc_limiter = self
+        let mito_engine = self
             .region_server
             .mito_engine()
-            .context(RegionEngineNotFoundSnafu { name: "mito" })?
-            .gc_limiter();
+            .context(RegionEngineNotFoundSnafu { name: "mito" })?;
+        let gc_limiter = mito_engine.gc_limiter();
         let mut env_var_extensions = HashMap::new();
         self.env_vars.into_extensions(&mut env_var_extensions);
+        let requested_heartbeat = mito_engine.heartbeat_request();
 
         common_runtime::spawn_hb(async move {
             let sleep = tokio::time::sleep(Duration::from_millis(0));
@@ -301,7 +328,7 @@ impl HeartbeatTask {
                 info: Some(NodeInfo {
                     version: build_info.version.to_string(),
                     git_commit: build_info.commit_short.to_string(),
-                    start_time_ms: node_epoch,
+                    start_time_ms,
                     total_cpu_millicores,
                     total_memory_bytes,
                     cpu_usage_millicores: 0,
@@ -320,12 +347,24 @@ impl HeartbeatTask {
                 ..Default::default()
             };
 
+            // Whether the task waits to reconnect, which a requested heartbeat must not shorten.
+            let mut in_backoff = false;
+            // Whether a requested heartbeat must follow the next one, see requested_heartbeat_at.
+            let mut pending_followup = false;
             loop {
                 if !running.load(Ordering::Relaxed) {
                     info!("shutdown heartbeat task");
                     break;
                 }
                 let req = tokio::select! {
+                    // The engine needs the leases of a heartbeat sent from now on.
+                    _ = requested_heartbeat.notified() => {
+                        let (at, followup) =
+                            requested_heartbeat_at(Instant::now(), sleep.deadline(), in_backoff);
+                        sleep.as_mut().reset(at);
+                        pending_followup |= followup;
+                        None
+                    }
                     message = outgoing_rx.recv() => {
                         if let Some(message) = message {
                             match outgoing_message_to_mailbox_message(message) {
@@ -353,7 +392,32 @@ impl HeartbeatTask {
                         }
                     }
                     _ = &mut sleep => {
-                        let region_stats = Self::load_region_stats(&region_server_clone);
+                        // Read opening first so a completed open is covered by either snapshot.
+                        let opening_regions = region_server_clone.opening_regions();
+                        let region_server = region_server_clone.clone();
+                        let region_stats = match common_runtime::spawn_blocking_hb(move || {
+                            Self::load_region_stats(&region_server)
+                        }).await {
+                            Ok(stats) => stats,
+                            Err(e) => {
+                                error!(e; "Failed to collect region statistics for heartbeat");
+                                sleep.as_mut().reset(Instant::now() + Duration::from_millis(interval));
+                                continue;
+                            }
+                        };
+                        let opening_regions = if opening_regions.is_empty() {
+                            Vec::new()
+                        } else {
+                            let reported_regions: HashSet<_> = region_stats.iter()
+                                .map(|stat| stat.region_id)
+                                .collect();
+                            opening_regions.into_iter()
+                                .filter(|region_id| !reported_regions.contains(&region_id.as_u64()))
+                                .map(|region_id| api::v1::meta::OpeningRegion {
+                                    region_id: region_id.as_u64(),
+                                })
+                                .collect()
+                        };
                         let topic_stats = region_server_clone.topic_stats();
                         let now = Instant::now();
                         let duration_since_epoch = (now - epoch).as_millis() as u64;
@@ -363,6 +427,7 @@ impl HeartbeatTask {
                         gc_stat.into_extensions(&mut extensions);
 
                         let mut req = HeartbeatRequest {
+                            opening_regions,
                             region_stats,
                             topic_stats,
                             duration_since_epoch,
@@ -375,7 +440,12 @@ impl HeartbeatTask {
                             info.memory_usage_bytes = resource_stat.get_memory_usage_bytes();
                         }
 
-                        sleep.as_mut().reset(now + Duration::from_millis(interval));
+                        let next = if std::mem::take(&mut pending_followup) {
+                            now + Duration::from_millis(1)
+                        } else {
+                            now + Duration::from_millis(interval)
+                        };
+                        sleep.as_mut().reset(next);
                         Some(req)
                     }
                     // If the heartbeat stream is broken, send a dummy heartbeat request to re-create the heartbeat stream.
@@ -415,12 +485,14 @@ impl HeartbeatTask {
                                 );
                                 // Triggers to send heartbeat immediately.
                                 sleep.as_mut().reset(Instant::now());
+                                in_backoff = false;
                             }
                             Err(e) => {
                                 // Before the META_LEASE_SECS expires,
                                 // any retries are meaningless, it always reads the old meta leader address.
                                 // Triggers to retry after retry_interval from Metasrv config.
                                 sleep.as_mut().reset(Instant::now() + retry_interval);
+                                in_backoff = true;
                                 error!(e; "Failed to reconnect to metasrv!");
                             }
                         }
@@ -459,6 +531,12 @@ impl HeartbeatTask {
             .collect()
     }
 
+    /// Exposes the lifecycle flag for shutdown-order tests without a network task.
+    #[cfg(test)]
+    pub(crate) fn running_flag_for_test(&self) -> Arc<AtomicBool> {
+        self.running.clone()
+    }
+
     pub fn close(&self) -> Result<()> {
         let running = self.running.clone();
         if running
@@ -469,5 +547,102 @@ impl HeartbeatTask {
         }
 
         Ok(())
+    }
+}
+
+/// Returns when to send the next heartbeat once one is requested at `now`, given the one
+/// `scheduled`, and whether another must follow it. A heartbeat due later is brought forward to a
+/// millisecond after the request, so its send time, kept in whole milliseconds, is after the
+/// request. One due sooner is kept, so requests never postpone a heartbeat; as its send time may
+/// not be after the request, another follows it a millisecond after it is sent. While the task
+/// waits to reconnect, the scheduled time is kept.
+fn requested_heartbeat_at(now: Instant, scheduled: Instant, in_backoff: bool) -> (Instant, bool) {
+    let soon = now + Duration::from_millis(1);
+    if in_backoff {
+        (scheduled, false)
+    } else if scheduled > soon {
+        (soon, false)
+    } else {
+        (scheduled, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_meta::cache_invalidator::DummyCacheInvalidator;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::rpc::store::PutRequest;
+    use common_stat::ResourceStatImpl;
+    use meta_client::client::MetaClientBuilder;
+
+    use super::*;
+    use crate::tests::mock_region_server;
+
+    #[test]
+    fn test_requested_heartbeat_is_sent_after_the_request_and_not_during_backoff() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(1);
+        let scheduled = now + Duration::from_secs(3);
+        assert_eq!((soon, false), requested_heartbeat_at(now, scheduled, false));
+        assert_eq!(
+            (scheduled, false),
+            requested_heartbeat_at(now, scheduled, true)
+        );
+        // A heartbeat due sooner, as one an earlier request brought forward, is not postponed;
+        // another follows it.
+        assert_eq!((now, true), requested_heartbeat_at(now, now, false));
+        let later = now + Duration::from_micros(500);
+        assert_eq!((soon, true), requested_heartbeat_at(later, soon, false));
+    }
+
+    const NODE_ID: u64 = 7;
+
+    async fn kv_backend_with_record(node_epoch: Option<u64>) -> KvBackendRef {
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        if let Some(node_epoch) = node_epoch {
+            let key = DatanodeEpochKey::new(NODE_ID).to_bytes();
+            let value = DatanodeEpochValue { node_epoch }
+                .try_as_raw_value()
+                .unwrap();
+            let req = PutRequest::new().with_key(key).with_value(value);
+            kv_backend.put(req).await.unwrap();
+        }
+        kv_backend
+    }
+
+    #[tokio::test]
+    async fn test_node_epoch_above_record() {
+        for (record, expected) in [
+            (None, 1000),
+            (Some(500), 1000),
+            (Some(1000), 1001),
+            (Some(5000), 5001),
+        ] {
+            let kv_backend = kv_backend_with_record(record).await;
+            let node_epoch = node_epoch_above_record(&kv_backend, NODE_ID, 1000).await;
+            assert_eq!(node_epoch.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_start_time_stays_local_above_a_record() {
+        let now = common_time::util::current_time_millis() as u64;
+        let record = now + 60_000;
+        let task = HeartbeatTask::try_new(
+            &DatanodeOptions {
+                node_id: Some(NODE_ID),
+                ..Default::default()
+            },
+            mock_region_server(),
+            Arc::new(MetaClientBuilder::datanode_default_options(NODE_ID).build()),
+            kv_backend_with_record(Some(record)).await,
+            Arc::new(DummyCacheInvalidator),
+            Plugins::default(),
+            Arc::new(ResourceStatImpl::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.node_epoch, record + 1);
+        assert!(task.start_time_ms >= now && task.start_time_ms < record);
     }
 }

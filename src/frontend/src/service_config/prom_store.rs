@@ -27,6 +27,9 @@ pub struct PromStoreOptions {
     /// Validation mode while decoding Prometheus remote write requests.
     #[serde(default)]
     pub prom_validation_mode: PromValidationMode,
+    /// Whether to persist exemplars received via Prometheus Remote Write.
+    #[serde(default)]
+    pub store_exemplars: bool,
     #[serde(default, with = "humantime_serde")]
     pub pending_rows_flush_interval: Duration,
     #[serde(default = "default_max_batch_rows")]
@@ -86,6 +89,7 @@ impl Default for PromStoreOptions {
             enable: true,
             with_metric_engine: true,
             prom_validation_mode: PromValidationMode::Strict,
+            store_exemplars: false,
             pending_rows_flush_interval: Duration::ZERO,
             max_batch_rows: default_max_batch_rows(),
             max_concurrent_flushes: default_max_concurrent_flushes(),
@@ -148,6 +152,7 @@ mod tests {
         assert!(default.enable);
         assert!(default.with_metric_engine);
         assert_eq!(default.prom_validation_mode, PromValidationMode::Strict);
+        assert!(!default.store_exemplars);
         assert_eq!(default.pending_rows_flush_interval, Duration::ZERO);
         assert_eq!(default.max_batch_rows, default_max_batch_rows());
         assert_eq!(
@@ -162,6 +167,16 @@ mod tests {
         assert_eq!(
             default.flow_notification_queue_capacity,
             default_flow_notification_queue_capacity()
+        );
+
+        let options: PromStoreOptions =
+            toml::from_str("enable = true\nwith_metric_engine = true\nstore_exemplars = true\n")
+                .unwrap();
+        assert!(options.store_exemplars);
+        let serialized = toml::to_string(&options).unwrap();
+        assert_eq!(
+            toml::from_str::<PromStoreOptions>(&serialized).unwrap(),
+            options
         );
     }
 }

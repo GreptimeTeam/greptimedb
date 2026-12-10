@@ -23,6 +23,13 @@ use snafu::{Location, Snafu};
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
+    #[snafu(display("Failed to initialize logging"))]
+    InitLogging {
+        #[snafu(implicit)]
+        location: Location,
+        source: common_telemetry::logging::InitLoggingError,
+    },
+
     #[snafu(display("Failed to install ring crypto provider: {}", msg))]
     InitTlsProvider {
         #[snafu(implicit)]
@@ -83,6 +90,13 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: datanode::error::Error,
+    },
+
+    #[snafu(display("Failed to close the metadata kv backend"))]
+    CloseMetadataKvBackend {
+        #[snafu(implicit)]
+        location: Location,
+        source: common_meta::error::Error,
     },
 
     #[snafu(display("Failed to start flownode"))]
@@ -177,21 +191,6 @@ pub enum Error {
         source: meta_srv::error::Error,
     },
 
-    #[snafu(display("Failed to parse SQL: {}", sql))]
-    ParseSql {
-        sql: String,
-        #[snafu(implicit)]
-        location: Location,
-        source: query::error::Error,
-    },
-
-    #[snafu(display("Failed to plan statement"))]
-    PlanStatement {
-        #[snafu(implicit)]
-        location: Location,
-        source: query::error::Error,
-    },
-
     #[snafu(display("Failed to load layered config"))]
     LoadLayeredConfig {
         #[snafu(source(from(common_config::error::Error, Box::new)))]
@@ -200,34 +199,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to connect to Etcd at {etcd_addr}"))]
-    ConnectEtcd {
-        etcd_addr: String,
-        #[snafu(source)]
-        error: etcd_client::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to serde json"))]
     SerdeJson {
         #[snafu(source)]
         error: serde_json::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to run http request: {reason}"))]
-    HttpQuerySql {
-        reason: String,
-        #[snafu(source)]
-        error: reqwest::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Empty result from output"))]
-    EmptyResult {
         #[snafu(implicit)]
         location: Location,
     },
@@ -260,20 +235,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to build runtime"))]
-    BuildRuntime {
-        #[snafu(implicit)]
-        location: Location,
-        source: common_runtime::error::Error,
-    },
-
-    #[snafu(display("Failed to get cache from cache registry: {}", name))]
-    CacheRequired {
-        #[snafu(implicit)]
-        location: Location,
-        name: String,
-    },
-
     #[snafu(display("Failed to build cache registry"))]
     BuildCacheRegistry {
         #[snafu(implicit)]
@@ -286,14 +247,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: meta_client::error::Error,
-    },
-
-    #[snafu(display("Cannot find schema {schema} in catalog {catalog}"))]
-    SchemaNotFound {
-        catalog: String,
-        schema: String,
-        #[snafu(implicit)]
-        location: Location,
     },
 
     #[snafu(display("Failed to build wal provider"))]
@@ -330,9 +283,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
+            Error::InitLogging { source, .. } => source.status_code(),
             Error::StartDatanode { source, .. } => source.status_code(),
             Error::StartFrontend { source, .. } => source.status_code(),
             Error::ShutdownDatanode { source, .. } => source.status_code(),
+            Error::CloseMetadataKvBackend { source, .. } => source.status_code(),
             Error::ShutdownFrontend { source, .. } => source.status_code(),
             Error::StartMetaServer { source, .. } => source.status_code(),
             Error::ShutdownMetaServer { source, .. } => source.status_code(),
@@ -351,17 +306,11 @@ impl ErrorExt for Error {
             | Error::LoadLayeredConfig { .. }
             | Error::IllegalConfig { .. }
             | Error::InitTimezone { .. }
-            | Error::ConnectEtcd { .. }
-            | Error::CreateDir { .. }
-            | Error::EmptyResult { .. } => StatusCode::InvalidArguments,
+            | Error::CreateDir { .. } => StatusCode::InvalidArguments,
 
             Error::StartProcedureManager { source, .. }
             | Error::StopProcedureManager { source, .. } => source.status_code(),
             Error::BuildWalProvider { source, .. } | Error::StartWalProvider { source, .. } => {
-                source.status_code()
-            }
-            Error::HttpQuerySql { .. } => StatusCode::Internal,
-            Error::ParseSql { source, .. } | Error::PlanStatement { source, .. } => {
                 source.status_code()
             }
 
@@ -373,14 +322,11 @@ impl ErrorExt for Error {
 
             Error::Other { source, .. } => source.status_code(),
 
-            Error::BuildRuntime { source, .. } => source.status_code(),
-
-            Error::CacheRequired { .. } | Error::BuildCacheRegistry { .. } => StatusCode::Internal,
+            Error::BuildCacheRegistry { .. } => StatusCode::Internal,
             Self::StartFlownode { source, .. } | Self::ShutdownFlownode { source, .. } => {
                 source.status_code()
             }
             Error::MetaClientInit { source, .. } => source.status_code(),
-            Error::SchemaNotFound { .. } => StatusCode::DatabaseNotFound,
             Error::InvalidWalProvider { .. } => StatusCode::InvalidArguments,
         }
     }

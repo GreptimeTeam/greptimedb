@@ -129,6 +129,42 @@ tql eval (3000, 3000, '1s') http_requests{g="canary"} unless sum(http_requests);
 | 1970-01-01T00:50:00 | app | 1        | canary | 800.0          |
 +---------------------+-----+----------+--------+----------------+
 
+-- #9173: the missing operand may be on either side, and a label-less operand
+-- still participates in many-to-many matching instead of failing with a 400.
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') unknown_metric unless http_requests{g="canary"};
+
++------+-------+
+| time | value |
++------+-------+
++------+-------+
+
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') unknown_metric and http_requests{g="canary"};
+
++------+-------+
+| time | value |
++------+-------+
++------+-------+
+
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') sum(http_requests) unless http_requests{g="canary"};
+
++---------------------+-----------------------------------+
+| ts                  | sum(http_requests.greptime_value) |
++---------------------+-----------------------------------+
+| 1970-01-01T00:50:00 | 3600.0                            |
++---------------------+-----------------------------------+
+
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') vector(1) unless http_requests{g="canary"};
+
++---------------------+----------------+
+| time                | greptime_value |
++---------------------+----------------+
+| 1970-01-01T00:50:00 | 1.0            |
++---------------------+----------------+
+
 -- OR is a control: it should retain the left values and add the non-overlapping RHS.
 -- SQLNESS SORT_RESULT 3 1
 tql eval (3000, 3000, '1s') http_requests{g="canary"} or http_requests{g="production"};

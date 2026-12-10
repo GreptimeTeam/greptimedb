@@ -112,8 +112,10 @@ impl StatementExecutor {
         &self,
         database_name: &str,
         opts: OptionMap,
+        query_ctx: &QueryContextRef,
     ) -> Result<Output> {
-        query::sql::show_create_database(database_name, opts).context(ExecuteStatementSnafu)
+        query::sql::show_create_database(database_name, opts, query_ctx)
+            .context(ExecuteStatementSnafu)
     }
 
     #[tracing::instrument(skip_all)]
@@ -314,8 +316,7 @@ impl StatementExecutor {
                 flow_name: &flow_name,
             })?;
 
-        query::sql::show_create_flow(obj_name.clone(), flow_val, query_ctx)
-            .context(error::ExecuteStatementSnafu)
+        query::sql::show_create_flow(flow_val, query_ctx).context(error::ExecuteStatementSnafu)
     }
 
     #[cfg(feature = "enterprise")]
@@ -350,6 +351,15 @@ impl StatementExecutor {
 
     #[tracing::instrument(skip_all)]
     pub fn show_variable(&self, stmt: ShowVariables, query_ctx: QueryContextRef) -> Result<Output> {
+        if let Some(output) = query::sql::show_query_option(
+            stmt.clone(),
+            query_ctx.clone(),
+            self.query_engine.as_ref(),
+        )
+        .context(error::ExecuteStatementSnafu)?
+        {
+            return Ok(output);
+        }
         query::sql::show_variable(stmt, query_ctx).context(error::ExecuteStatementSnafu)
     }
 
@@ -414,7 +424,7 @@ pub(crate) fn create_partitions_stmt(
             partition
                 .partition_expr
                 .as_ref()
-                .map(|expr| expr.to_parser_expr())
+                .map(|expr| expr.as_ref().to_parser_expr())
         })
         .collect();
 

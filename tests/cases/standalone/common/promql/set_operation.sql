@@ -61,6 +61,20 @@ tql eval (3000, 3000, '1s') http_requests{g="canary"} unless ignoring(g) sum(htt
 -- SQLNESS SORT_RESULT 3 1
 tql eval (3000, 3000, '1s') http_requests{g="canary"} unless sum(http_requests);
 
+-- #9173: the missing operand may be on either side, and a label-less operand
+-- still participates in many-to-many matching instead of failing with a 400.
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') unknown_metric unless http_requests{g="canary"};
+
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') unknown_metric and http_requests{g="canary"};
+
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') sum(http_requests) unless http_requests{g="canary"};
+
+-- SQLNESS SORT_RESULT 3 1
+tql eval (3000, 3000, '1s') vector(1) unless http_requests{g="canary"};
+
 -- OR is a control: it should retain the left values and add the non-overlapping RHS.
 -- SQLNESS SORT_RESULT 3 1
 tql eval (3000, 3000, '1s') http_requests{g="canary"} or http_requests{g="production"};
