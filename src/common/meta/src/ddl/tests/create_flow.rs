@@ -367,14 +367,18 @@ fn test_validate_flow_options_rejects_negative_expire_after() {
         TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "my_sink_table"),
         false,
     );
-    task.expire_after = Some(-3600);
+    task.expire_after = Some(0);
+    validate_flow_options(&task).unwrap();
 
-    let err = validate_flow_options(&task).unwrap_err();
-    assert_eq!(StatusCode::InvalidArguments, err.status_code());
-    assert!(
-        err.output_msg()
-            .contains("EXPIRE AFTER must not be negative")
-    );
+    for secs in [-3600, i64::MIN] {
+        task.expire_after = Some(secs);
+        let err = validate_flow_options(&task).unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert_eq!(
+            format!("Invalid SQL, error: EXPIRE AFTER must not be negative, got {secs} seconds"),
+            err.output_msg()
+        );
+    }
 }
 
 /// A default build does not support the `max_memory` flow option: it must be
