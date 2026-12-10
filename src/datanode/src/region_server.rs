@@ -650,6 +650,12 @@ impl RegionServer {
         }
     }
 
+    /// Returns the engine statistics reported in a heartbeat for this region.
+    pub(crate) fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        let engine = Arc::clone(self.inner.region_map.get(&region_id)?.value());
+        engine.heartbeat_statistic(region_id)
+    }
+
     /// Stop the region server.
     pub async fn stop(&self) -> Result<()> {
         self.inner.stop().await

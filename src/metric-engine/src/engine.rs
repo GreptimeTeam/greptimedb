@@ -68,7 +68,7 @@ use crate::error::{
 use crate::metadata_region::MetadataRegion;
 use crate::repeated_task::FlushMetadataRegionTask;
 use crate::row_modifier::RowModifier;
-use crate::utils::{self, get_region_statistic};
+use crate::utils;
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// # Metric Engine
@@ -388,7 +388,17 @@ impl RegionEngine for MetricEngine {
     /// Note: Returns `None` if it's a logical region.
     fn region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
         if self.inner.is_physical_region(region_id) {
-            get_region_statistic(&self.inner.mito, region_id)
+            utils::get_region_statistic(&self.inner.mito, region_id)
+        } else {
+            None
+        }
+    }
+
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        if self.inner.is_physical_region(region_id) {
+            utils::get_region_statistic_with(region_id, |id| {
+                self.inner.mito.heartbeat_statistic(id)
+            })
         } else {
             None
         }
@@ -1590,8 +1600,40 @@ mod test {
         let logical_region_id = env.default_logical_region_id();
         let physical_region_id = env.default_physical_region_id();
 
-        assert!(env.metric().region_statistic(logical_region_id).is_none());
-        assert!(env.metric().region_statistic(physical_region_id).is_some());
+        let metric = env.metric();
+        let mito = env.mito();
+        assert!(metric.region_statistic(logical_region_id).is_none());
+        assert!(metric.heartbeat_statistic(logical_region_id).is_none());
+
+        assert!(mito.refresh_region_storage_stats_while(|| true));
+        let before = metric.region_statistic(physical_region_id).unwrap();
+        metric
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["job"]),
+                        rows: build_rows(1, 5),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let live = metric.region_statistic(physical_region_id).unwrap();
+        assert_eq!(before.num_rows + 5, live.num_rows);
+        let sampled = metric.heartbeat_statistic(physical_region_id).unwrap();
+        assert_eq!(before.num_rows, sampled.num_rows);
+        assert_eq!(before.memtable_size, sampled.memtable_size);
+        assert_eq!(live.manifest, sampled.manifest);
+
+        assert!(mito.refresh_region_storage_stats_while(|| true));
+        let refreshed = metric.heartbeat_statistic(physical_region_id).unwrap();
+        assert_eq!(live.num_rows, refreshed.num_rows);
+        assert_eq!(live.max_timestamp, refreshed.max_timestamp);
     }
 
     #[tokio::test]

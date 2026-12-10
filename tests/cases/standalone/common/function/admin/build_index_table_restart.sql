@@ -62,8 +62,8 @@ WHERE table_id = (
 )
 AND index_type LIKE 'fulltext%';
 
--- Distributed region statistics come from datanode heartbeats.
--- SQLNESS SLEEP 1s
+-- Allow the datanode to refresh storage statistics and send them on its next heartbeat.
+-- SQLNESS SLEEP 3s
 -- Fulltext index size is reported after the build
 SELECT index_size FROM INFORMATION_SCHEMA.REGION_STATISTICS
 WHERE table_id = (

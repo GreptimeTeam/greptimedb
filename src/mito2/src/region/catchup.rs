@@ -510,6 +510,8 @@ impl<S: LogStore> RegionCatchupTask<S> {
                 ),
             }
         );
+        // A catchup can replay into an open follower or a replacement awaiting registration.
+        self.region.refresh_memtable_stats_after_replay();
         Ok(())
     }
 
