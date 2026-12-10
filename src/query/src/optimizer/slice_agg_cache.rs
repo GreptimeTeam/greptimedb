@@ -62,27 +62,29 @@ use self::exec::{SliceAggExec, SliceColumn, SliceStartExpr};
 use self::identity::{has_non_immutable_expr, plan_exprs, plan_identity};
 use self::store::SliceCacheStore;
 
-const MINUTE_NANOS: i64 = 60_000_000_000;
-const HOUR_NANOS: i64 = 60 * MINUTE_NANOS;
+const NANOS_PER_MINUTE: i64 = 60_000_000_000;
+const NANOS_PER_HOUR: i64 = 60 * NANOS_PER_MINUTE;
+const NANOS_PER_DAY: i64 = 24 * NANOS_PER_HOUR;
 /// Slice widths by the shortest window span they apply to. On sliding dashboard windows
 /// with an unflushed head, these widths were the fastest of 1m to 6h for windows of 1h,
 /// 6h, 24h and 7d. Shorter windows gained nothing, as most of their rows are unflushed.
 const WIDTH_TIERS: [(i64, i64); 3] = [
-    (72 * HOUR_NANOS, 30 * MINUTE_NANOS),
-    (6 * HOUR_NANOS, 15 * MINUTE_NANOS),
-    (HOUR_NANOS, 5 * MINUTE_NANOS),
+    (72 * NANOS_PER_HOUR, 30 * NANOS_PER_MINUTE),
+    (6 * NANOS_PER_HOUR, 15 * NANOS_PER_MINUTE),
+    (NANOS_PER_HOUR, 5 * NANOS_PER_MINUTE),
 ];
-/// Wider slices to try when the tier width is not a multiple of a bucket's stride.
-const WIDER: [i64; 7] = [
-    15 * MINUTE_NANOS,
-    30 * MINUTE_NANOS,
-    HOUR_NANOS,
-    2 * HOUR_NANOS,
-    6 * HOUR_NANOS,
-    12 * HOUR_NANOS,
-    24 * HOUR_NANOS,
+/// Slice widths in nanoseconds wider than the tiers, tried in order when a window holds
+/// more than `MAX_SLICES` tier slices, or when the tier width is not a multiple of any
+/// bucket stride.
+const WIDER_WIDTHS: [i64; 7] = [
+    15 * NANOS_PER_MINUTE,
+    30 * NANOS_PER_MINUTE,
+    NANOS_PER_HOUR,
+    2 * NANOS_PER_HOUR,
+    6 * NANOS_PER_HOUR,
+    12 * NANOS_PER_HOUR,
+    24 * NANOS_PER_HOUR,
 ];
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 const MAX_SLICES: i64 = 10_000;
 const SLICE_COLUMN: &str = "__slice_start";
 const SLICE_TS_COLUMN: &str = "__slice_ts";
@@ -316,7 +318,7 @@ fn rewrite(
     };
     let strides: Vec<_> = buckets.iter().map(|(_, _, stride)| *stride).collect();
     let Some((width, bucket)) = slice_width(span, &strides, store.fixed_width) else {
-        return skip(if span < HOUR_NANOS {
+        return skip(if span < NANOS_PER_HOUR {
             "short_window"
         } else {
             "too_many_slices"
@@ -325,7 +327,7 @@ fn rewrite(
     let bucket = bucket.map(|i| buckets[i]);
     // Only a fixed width can be finer than the time index unit.
     if width % factor != 0 {
-        return skip("slice_width");
+        return skip("width_not_aligned");
     }
     let width = width / factor;
     let slices = match split_slices(start, end, width) {
@@ -568,14 +570,14 @@ fn slice_width(span: i64, strides: &[i64], fixed: Option<i64>) -> Option<(i64, O
         .map(|(_, width)| *width)?;
     // Windows too long for `MAX_SLICES` tier slices take the first wider width that fits.
     let width = std::iter::once(tier)
-        .chain(WIDER.into_iter().filter(|wider| *wider > tier))
+        .chain(WIDER_WIDTHS.into_iter().filter(|wider| *wider > tier))
         .find(|width| span / width <= MAX_SLICES)?;
     if let Some(bucket) = fit(width) {
         return Some((width, Some(bucket)));
     }
     // A wider slice still keeps a bucket path while the window holds a few of them.
     Some(
-        WIDER
+        WIDER_WIDTHS
             .into_iter()
             .filter(|wider| *wider > width && *wider <= span / 4)
             .find_map(|wider| fit(wider).map(|bucket| (wider, Some(bucket))))
@@ -638,8 +640,8 @@ mod tests {
 
     #[test]
     fn test_slice_width() {
-        const M: i64 = MINUTE_NANOS;
-        const H: i64 = HOUR_NANOS;
+        const M: i64 = NANOS_PER_MINUTE;
+        const H: i64 = NANOS_PER_HOUR;
         type Case = (
             i64,
             &'static [i64],
