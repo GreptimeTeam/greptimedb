@@ -136,6 +136,37 @@ WHERE p.p_id < 200
 ORDER BY b.ts DESC, p.p_id, b.b_id
 LIMIT 5;
 
+-- A volatile build side: the build rows carry `random()`, which a second evaluation of the scan
+-- cannot reproduce. Materializing the build side on the frontend evaluates that scan exactly once
+-- and ships the rows it produced to the probe regions, which is what makes the volatile value
+-- safe here, so the rewrite has to apply to this shape as well. `random()` is never NULL, so
+-- `b_noise_present` is always true and both statements stay deterministic.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val,
+       b.b_noise IS NOT NULL AS b_noise_present
+FROM dist_join_probe p INNER JOIN
+     (SELECT b_id, b_key, b_val, random() AS b_noise FROM dist_join_build) b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
+-- The rewritten volatile join returns the same rows as the plain one.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val,
+       b.b_noise IS NOT NULL AS b_noise_present
+FROM dist_join_probe p INNER JOIN
+     (SELECT b_id, b_key, b_val, random() AS b_noise FROM dist_join_build) b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;
