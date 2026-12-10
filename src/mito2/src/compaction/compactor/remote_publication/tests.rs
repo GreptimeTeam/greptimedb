@@ -405,6 +405,7 @@ enum RacingEdit {
     RemoveInput,
     UpdateInputSequence,
     ChangePartition,
+    ChangeFieldType,
     TakeOutputId,
 }
 
@@ -415,6 +416,7 @@ async fn test_revalidate_after_hook_without_truncate_marker(
         RacingEdit::RemoveInput,
         RacingEdit::UpdateInputSequence,
         RacingEdit::ChangePartition,
+        RacingEdit::ChangeFieldType,
         RacingEdit::TakeOutputId
     )]
     race: RacingEdit,
@@ -462,6 +464,29 @@ async fn test_revalidate_after_hook_without_truncate_marker(
                 partition_expr: Some(String::new()),
             })
         }
+        RacingEdit::ChangeFieldType => {
+            use datatypes::prelude::ConcreteDataType;
+            use store_api::metadata::RegionMetadataBuilder;
+            use store_api::region_request::{AlterKind, ModifyColumnType};
+
+            use crate::manifest::action::RegionChange;
+
+            let mut builder = RegionMetadataBuilder::from_existing((*base.region_metadata).clone());
+            builder
+                .bump_version()
+                .alter(AlterKind::ModifyColumnTypes {
+                    columns: vec![ModifyColumnType {
+                        column_name: "v0".into(),
+                        target_type: ConcreteDataType::boolean_datatype(),
+                    }],
+                })
+                .unwrap();
+            RegionMetaAction::Change(RegionChange {
+                metadata: Arc::new(builder.build().unwrap()),
+                sst_format: FormatType::default(),
+                append_mode: Some(base.current_version.options.append_mode),
+            })
+        }
         RacingEdit::TakeOutputId => edit_action(vec![out.clone()], vec![]),
     };
     let expected = {
@@ -478,7 +503,10 @@ async fn test_revalidate_after_hook_without_truncate_marker(
     };
     assert!(expected.truncated_entry_id.is_none());
     resume.notify_one();
-    assert!(commit.await.is_err());
+    let error = commit.await.unwrap_err();
+    if matches!(race, RacingEdit::ChangeFieldType) {
+        assert!(matches!(error, Error::StaleCompactionExecution { .. }));
+    }
     assert_eq!(expected, base.manifest_ctx.manifest().await);
     // A fresh permit also rejects an already-stale proposal *before* the hook.
     let (stale, state) = submission(&base, &inputs, 1);
