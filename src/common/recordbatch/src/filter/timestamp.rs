@@ -20,7 +20,7 @@ use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datatypes::arrow::datatypes::TimeUnit;
 
-use crate::filter::predicate::SimplePredicate;
+use crate::filter::predicate::{EqChain, SimplePredicate};
 
 /// Builds a tz-naive timestamp literal for `value` in `unit`.
 pub fn timestamp_scalar_value(value: i64, unit: TimeUnit) -> ScalarValue {
@@ -69,9 +69,9 @@ impl SimplePredicate {
             }
             Self::IsNull { .. } => Some(self.clone()),
             Self::Constant(value) => Some(Self::Constant(Some(value.unwrap_or(false)))),
-            Self::OrEqChain { literals } => {
-                let mut converted = Vec::with_capacity(literals.len());
-                for literal in literals {
+            Self::OrEqChain(chain) => {
+                let mut converted = Vec::with_capacity(chain.literals().len());
+                for literal in chain.literals() {
                     let scalar = ScalarValue::try_from_array(literal.get().0, 0).ok()?;
                     let (value, unit) = timestamp_scalar_parts(&scalar)?;
                     let Some(value) = value else {
@@ -85,9 +85,8 @@ impl SimplePredicate {
                 if converted.is_empty() {
                     return Some(Self::Constant(Some(false)));
                 }
-                Some(Self::OrEqChain {
-                    literals: converted,
-                })
+                // The converted literals are rebuilt into a chain, which builds their set here.
+                Some(Self::OrEqChain(EqChain::new(converted)))
             }
             Self::Comparison { literal, op, .. } => {
                 let scalar = ScalarValue::try_from_array(literal.get().0, 0).ok()?;

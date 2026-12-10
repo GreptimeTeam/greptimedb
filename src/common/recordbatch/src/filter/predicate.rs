@@ -52,9 +52,7 @@ pub(crate) enum SimplePredicate {
         regex: Option<Arc<CompiledRegex>>,
         regex_negative: bool,
     },
-    OrEqChain {
-        literals: Vec<Scalar<ArrayRef>>,
-    },
+    OrEqChain(EqChain),
     IsNull {
         negated: bool,
     },
@@ -77,7 +75,13 @@ impl SimplePredicate {
                     (left.equality_literals(), right.equality_literals())
                 {
                     lhs.extend(rhs);
-                    return Some(Self::OrEqChain { literals: lhs });
+                    let merged = EqChain::new(lhs);
+                    // A member that cannot join a set must not cost an admitted child its set:
+                    // keep the disjunction so each side keeps its own evaluation.
+                    if merged.has_membership() || !(left.has_membership() || right.has_membership())
+                    {
+                        return Some(Self::OrEqChain(merged));
+                    }
                 }
                 Some(Self::Or(Box::new(left), Box::new(right)))
             }
@@ -118,42 +122,34 @@ impl SimplePredicate {
             }
             Expr::InList(in_list) if !in_list.negated => {
                 Self::check_column(&in_list.expr, column_type)?;
-                // DataFusion's physical `InList` compares `ScalarValue` float bit patterns, while
-                // `OrEqChain` compares with Arrow's equality kernel after
-                // `normalize_float_zero_scalar`. They disagree on `-0.0` against `+0.0`: the chain
-                // keeps a row that `IN` excludes. Tag and timestamp `IN` is classified `Exact`, so
-                // no residual filter can correct that; float membership stays with the full
-                // expression.
-                if matches!(
-                    column_type,
-                    Some(DataType::Float16 | DataType::Float32 | DataType::Float64)
-                ) {
-                    return None;
-                }
                 let mut literals = Vec::with_capacity(in_list.list.len());
                 for member in &in_list.list {
                     let Expr::Literal(literal, _) = member else {
                         return None;
                     };
-                    if literal.is_null() {
-                        return None;
-                    }
-                    // Nested `InList` membership has no `OrEqChain` equivalent.
-                    if literal.data_type().is_nested() {
-                        return None;
-                    }
-                    if matches!(
-                        literal.data_type(),
-                        DataType::Float16 | DataType::Float32 | DataType::Float64
-                    ) {
-                        return None;
-                    }
                     literals.push(Self::literal_scalar(literal)?);
                 }
                 if literals.is_empty() {
                     return None;
                 }
-                Some(Self::OrEqChain { literals })
+                // A recognized `InList` must beat the hash set DataFusion already evaluates: only
+                // lower the list when its literals have an exact membership set. Otherwise leave
+                // the hash `InListExpr` in place instead of comparing once per member here.
+                //
+                // This is also where a float list is declined. DataFusion's physical `InList`
+                // compares `ScalarValue` float bit patterns while the chain uses Arrow's equality
+                // kernel after `normalize_float_zero_scalar`, and they disagree on `-0.0` against
+                // `+0.0`; a `NULL` literal leaves unmatched rows `NULL` rather than `false`, which
+                // no gathered mask reproduces.
+                let chain = EqChain::with_membership(literals)?;
+                // With a resolved column type the set must be able to answer for that column, or
+                // the chain would fall through to comparisons of mismatched types.
+                if let Some(column_type) = column_type
+                    && !chain.accepts_column(column_type)
+                {
+                    return None;
+                }
+                Some(Self::OrEqChain(chain))
             }
             Expr::IsNull(column) | Expr::IsNotNull(column) => {
                 Self::check_column(column, column_type)?;
@@ -193,6 +189,11 @@ impl SimplePredicate {
             .ok()
     }
 
+    /// Whether this predicate can already answer its rows from a membership set.
+    fn has_membership(&self) -> bool {
+        matches!(self, Self::OrEqChain(chain) if chain.has_membership())
+    }
+
     fn equality_literals(&self) -> Option<Vec<Scalar<ArrayRef>>> {
         match self {
             Self::Comparison {
@@ -200,7 +201,7 @@ impl SimplePredicate {
                 op: Operator::Eq,
                 ..
             } => Some(vec![literal.clone()]),
-            Self::OrEqChain { literals } => Some(literals.clone()),
+            Self::OrEqChain(chain) => Some(chain.literals().to_vec()),
             _ => None,
         }
     }
@@ -233,7 +234,7 @@ impl SimplePredicate {
                 }
             }
             .context(ArrowComputeSnafu),
-            Self::OrEqChain { literals } => Self::evaluate_eq_chain(input, len, literals),
+            Self::OrEqChain(chain) => chain.evaluate(input, len),
             Self::IsNull { negated } => {
                 let values = match input.get().0.logical_nulls() {
                     Some(nulls) if *negated => nulls.inner().clone(),
@@ -254,34 +255,6 @@ impl SimplePredicate {
                     .context(ArrowComputeSnafu)
             }
         }
-    }
-
-    /// Evaluates an equality chain as one set probe per row where the column type allows it.
-    ///
-    /// A one-row evaluation costs no more than building the set, so the scalar path used by
-    /// metadata pruning keeps the per-literal comparison.
-    fn evaluate_eq_chain(
-        input: &impl Datum,
-        len: usize,
-        literals: &[Scalar<ArrayRef>],
-    ) -> Result<BooleanArray> {
-        debug_assert!(!literals.is_empty(), "an equality chain is never empty");
-        let array = input.get().0;
-        if len > 1
-            && let Some(matched) = EqMembership::try_new(literals, array.data_type())
-                .and_then(|members| members.probe(array))
-        {
-            return Ok(matched);
-        }
-
-        // The reference semantics: `NULL` propagates through every comparison and stays `NULL`
-        // for rows no literal matches.
-        let mut result = BooleanArray::from(vec![false; len]);
-        for literal in literals {
-            let rhs = cmp::eq(input, literal).context(ArrowComputeSnafu)?;
-            result = or_kleene(&result, &rhs).context(ArrowComputeSnafu)?;
-        }
-        Ok(result)
     }
 
     /// Builds a regex pattern from a scalar value and operator.
@@ -355,16 +328,88 @@ impl SimplePredicate {
     }
 }
 
+/// An equality chain on one column, evaluated as one set probe per row where the literals allow it.
+///
+/// The set is derived from the literals alone, so it never depends on which batch arrives first.
+/// Every evaluation re-reads the batch's own type, key width, values, and validity.
+#[derive(Debug, Clone)]
+pub(crate) struct EqChain {
+    literals: Vec<Scalar<ArrayRef>>,
+    membership: Option<EqMembership>,
+}
+
+impl EqChain {
+    /// Builds a chain whose literals may have no exact membership set, which keeps the per-literal
+    /// comparison. An explicit `OR` of equalities is already evaluated here, so it stays.
+    pub(crate) fn new(literals: Vec<Scalar<ArrayRef>>) -> Self {
+        let membership = EqMembership::try_new(&literals);
+        Self {
+            literals,
+            membership,
+        }
+    }
+
+    /// Builds a chain only when its literals have an exact membership set.
+    pub(crate) fn with_membership(literals: Vec<Scalar<ArrayRef>>) -> Option<Self> {
+        let chain = Self::new(literals);
+        chain.membership.as_ref()?;
+        Some(chain)
+    }
+
+    pub(crate) fn literals(&self) -> &[Scalar<ArrayRef>] {
+        &self.literals
+    }
+
+    pub(crate) fn has_membership(&self) -> bool {
+        self.membership.is_some()
+    }
+
+    /// Whether the set can answer for a column of `column_type`, directly or through the supported
+    /// dictionary wrapper. `true` for a chain with no set, which never probes.
+    fn accepts_column(&self, column_type: &DataType) -> bool {
+        self.membership
+            .as_ref()
+            .is_none_or(|membership| membership.accepts(column_type))
+    }
+
+    fn evaluate(&self, input: &impl Datum, len: usize) -> Result<BooleanArray> {
+        debug_assert!(
+            !self.literals.is_empty(),
+            "an equality chain is never empty"
+        );
+        let array = input.get().0;
+        if let Some(membership) = &self.membership
+            && let Some(matched) = membership.probe(array)
+        {
+            return Ok(matched);
+        }
+
+        // The reference semantics: `NULL` propagates through every comparison and stays `NULL`
+        // for rows no literal matches.
+        let mut result = BooleanArray::from(vec![false; len]);
+        for literal in &self.literals {
+            let rhs = cmp::eq(input, literal).context(ArrowComputeSnafu)?;
+            result = or_kleene(&result, &rhs).context(ArrowComputeSnafu)?;
+        }
+        Ok(result)
+    }
+}
+
 /// Membership structure for an equality chain over a type whose equality is exact set membership.
 ///
-/// Floats are absent on purpose: Arrow compares them by bit pattern, so `NaN` matches a `NaN`
-/// literal and `-0.0` differs from `0.0`; a set of values does not reproduce that, and float chains
-/// keep the per-literal comparison.
+/// A dictionary batch masks its values once and gathers that mask through its own keys, so each row
+/// costs one key lookup. Floats are absent on purpose: Arrow compares them by bit pattern, so `NaN`
+/// matches a `NaN` literal and `-0.0` differs from `0.0`; a set of values does not reproduce that,
+/// and float chains keep the per-literal comparison.
+#[derive(Debug, Clone)]
 struct EqMembership {
-    data_type: DataType,
+    /// The value type the set holds, taken from the literals; a dictionary batch matches it through
+    /// the dictionary's value type.
+    value_type: DataType,
     values: EqValues,
 }
 
+#[derive(Debug, Clone)]
 enum EqValues {
     Str(HashSet<String>),
     Int(HashSet<i128>),
@@ -372,67 +417,136 @@ enum EqValues {
 }
 
 impl EqMembership {
-    /// Builds the set, or `None` to keep the per-literal comparison path.
+    /// Builds the set from the literals alone, or `None` when they have no exact set.
     ///
-    /// Every literal must be a non-`NULL` scalar of exactly `data_type`. A `NULL` literal leaves the
-    /// rows no other literal matches `NULL` rather than `false`, and a literal of a different type
-    /// reaches the rows through Arrow's coercion; both keep the per-literal comparison.
-    fn try_new(literals: &[Scalar<ArrayRef>], data_type: &DataType) -> Option<Self> {
-        let values = match data_type {
+    /// Every literal must be a non-`NULL` scalar holding exactly one value, and all of them must
+    /// share one value type; a dictionary literal contributes its value. A `NULL` literal makes
+    /// every row no other literal matches `NULL` rather than `false`, which a gathered mask cannot
+    /// express, so such a chain keeps the per-literal comparison. The set is immutable, so it is
+    /// built once and compared against each batch's own type, keys, and validity.
+    fn try_new(literals: &[Scalar<ArrayRef>]) -> Option<Self> {
+        let literals = literals
+            .iter()
+            .map(literal_value)
+            .collect::<Option<Vec<_>>>()?;
+        let value_type = literals.first()?.data_type().clone();
+        if literals
+            .iter()
+            .any(|literal| literal.data_type() != &value_type)
+        {
+            return None;
+        }
+        let values = match &value_type {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 let mut set = HashSet::with_capacity(literals.len());
-                for literal in literals {
-                    set.insert(literal_str(literal_array(literal, data_type)?)?);
+                for literal in &literals {
+                    set.insert(literal_str(literal.as_ref())?);
                 }
                 EqValues::Str(set)
             }
             DataType::Boolean => {
                 let mut set = HashSet::with_capacity(literals.len());
-                for literal in literals {
-                    set.insert(literal_bool(literal_array(literal, data_type)?)?);
+                for literal in &literals {
+                    set.insert(literal_bool(literal.as_ref())?);
                 }
                 EqValues::Bool(set)
             }
             _ => {
                 let mut set = HashSet::with_capacity(literals.len());
-                for literal in literals {
-                    set.insert(literal_int(literal_array(literal, data_type)?)?);
+                for literal in &literals {
+                    set.insert(literal_int(literal.as_ref())?);
                 }
                 EqValues::Int(set)
             }
         };
-        Some(Self {
-            data_type: data_type.clone(),
-            values,
-        })
+        Some(Self { value_type, values })
     }
 
-    /// Probes every row, or `None` when `array` is not exactly the literals' type.
+    /// The type whose values a column of `data_type` holds.
+    fn value_type_of(data_type: &DataType) -> &DataType {
+        match data_type {
+            DataType::Dictionary(_, value_type) => value_type,
+            data_type => data_type,
+        }
+    }
+
+    /// Whether a column of `column_type` can be probed against this set.
+    fn accepts(&self, column_type: &DataType) -> bool {
+        Self::value_type_of(column_type) == &self.value_type
+    }
+
+    /// Probes every row, or `None` when the batch's values are not the set's value type.
     fn probe(&self, array: &dyn Array) -> Option<BooleanArray> {
-        if array.data_type() != &self.data_type {
+        if !self.accepts(array.data_type()) {
             return None;
         }
         let nulls = array.logical_nulls();
-        let mut matched = BooleanBufferBuilder::new(array.len());
+        let matched = if matches!(array.data_type(), DataType::Dictionary(..)) {
+            self.match_dictionary(array)?
+        } else {
+            self.match_values(array)?
+        };
+        Some(BooleanArray::new(matched, nulls))
+    }
+
+    /// One set probe per value.
+    fn match_values(&self, values: &dyn Array) -> Option<BooleanBuffer> {
+        let mut matched = BooleanBufferBuilder::new(values.len());
         match &self.values {
-            EqValues::Str(set) => for_each_str_value(array, |value| {
+            EqValues::Str(set) => for_each_str_value(values, |value| {
                 matched.append(value.is_some_and(|value| set.contains(value)));
             })?,
-            EqValues::Int(set) => for_each_int_value(array, |value| {
+            EqValues::Int(set) => for_each_int_value(values, |value| {
                 matched.append(value.is_some_and(|value| set.contains(&value)));
             })?,
-            EqValues::Bool(set) => for_each_bool_value(array, |value| {
+            EqValues::Bool(set) => for_each_bool_value(values, |value| {
                 matched.append(value.is_some_and(|value| set.contains(&value)));
             })?,
         }
-        Some(BooleanArray::new(matched.finish(), nulls))
+        Some(matched.finish())
+    }
+
+    /// Masks the dictionary values once, then gathers that mask through the keys.
+    fn match_dictionary(&self, array: &dyn Array) -> Option<BooleanBuffer> {
+        macro_rules! gather {
+            ($($key_type:ty),+ $(,)?) => {
+                $(
+                    if let Some(dictionary) = array.as_any().downcast_ref::<DictionaryArray<$key_type>>() {
+                        let values = self.match_values(dictionary.values().as_ref())?;
+                        let mut matched = BooleanBufferBuilder::new(dictionary.len());
+                        for key in dictionary.keys().iter() {
+                            // A `NULL` key, and one outside the value range, stays unmasked here;
+                            // `NULL` keys reach the result through the array's logical nulls.
+                            let key = key
+                                .and_then(|key| usize::try_from(key).ok())
+                                .filter(|key| *key < values.len());
+                            matched.append(key.is_some_and(|key| values.value(key)));
+                        }
+                        return Some(matched.finish());
+                    }
+                )+
+            };
+        }
+        gather!(
+            Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+            UInt64Type,
+        );
+        None
     }
 }
 
-/// Returns the literal's one-element array, which must be a non-`NULL` scalar of `data_type`.
-fn literal_array<'a>(literal: &'a Scalar<ArrayRef>, data_type: &DataType) -> Option<&'a dyn Array> {
+/// Returns the literal's single value as a one-element array, unwrapping a dictionary literal, or
+/// `None` when it is `NULL` or holds more than one value.
+fn literal_value(literal: &Scalar<ArrayRef>) -> Option<ArrayRef> {
     let array = literal.get().0;
-    (array.len() == 1 && array.data_type() == data_type && !array.is_null(0)).then_some(array)
+    if array.len() != 1 || array.is_null(0) {
+        return None;
+    }
+    let DataType::Dictionary(_, value_type) = array.data_type() else {
+        return Some(array.slice(0, 1));
+    };
+    let value = datatypes::arrow::compute::cast(array, value_type).ok()?;
+    (value.len() == 1 && !value.is_null(0)).then_some(value)
 }
 
 fn literal_str(array: &dyn Array) -> Option<String> {
@@ -736,16 +850,18 @@ mod tests {
     use datafusion_common::arrow::buffer::BooleanBuffer;
     use datafusion_common::{Column, DFSchema, ScalarValue};
     use datatypes::arrow::array::{
-        Array, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float64Array, Int32Array,
-        LargeStringArray, RecordBatch, StringArray, StringArrayType, StringViewArray,
+        Array, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float64Array, Int8Array,
+        Int32Array, LargeStringArray, RecordBatch, StringArray, StringArrayType, StringViewArray,
         TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
     };
-    use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
+    use datatypes::arrow::datatypes::{
+        DataType, Field, Int8Type, Int32Type, Schema, TimeUnit, UInt32Type,
+    };
     use datatypes::value::Value;
     use regex::Regex;
 
     use crate::filter::predicate::{
-        CompiledRegex, EqMembership, SimplePredicate, regexp_is_match_dictionary,
+        CompiledRegex, EqChain, EqMembership, SimplePredicate, regexp_is_match_dictionary,
         regexp_is_match_scalar,
     };
     use crate::filter::{SimpleFilterEvaluator, batch_filter};
@@ -832,10 +948,11 @@ mod tests {
     }
 
     fn chain_literals(predicate: &SimplePredicate) -> Vec<ScalarValue> {
-        let SimplePredicate::OrEqChain { literals } = predicate else {
+        let SimplePredicate::OrEqChain(chain) = predicate else {
             panic!("expected an equality chain, got {predicate:?}");
         };
-        literals
+        chain
+            .literals()
             .iter()
             .map(|literal| ScalarValue::try_from_array(literal.get().0, 0).unwrap())
             .collect()
@@ -1006,13 +1123,13 @@ mod tests {
             .iter()
             .map(|literal| literal.to_scalar().unwrap())
             .collect::<Vec<_>>();
+        let membership = EqMembership::try_new(&literals)
+            .unwrap_or_else(|| panic!("{name}: the membership path must apply"));
         assert!(
-            EqMembership::try_new(&literals, input.data_type()).is_some(),
-            "{name}: the membership path must apply"
+            membership.probe(input.as_ref()).is_some(),
+            "{name}: the probe must apply"
         );
-        let chain = SimplePredicate::OrEqChain {
-            literals: literals.clone(),
-        };
+        let chain = SimplePredicate::OrEqChain(EqChain::new(literals.clone()));
         assert_eq!(
             linear_equality_chain(&literals, &input),
             chain.evaluate(&input, input.len()).unwrap(),
@@ -1049,6 +1166,32 @@ mod tests {
         ] {
             assert_chain_equivalence(name, input, members(literal));
         }
+        // Dictionary columns: a `NULL` key, a repeated key, and a value no literal carries.
+        assert_chain_equivalence(
+            "dictionary uint32 keys",
+            Arc::new(DictionaryArray::<UInt32Type>::new(
+                UInt32Array::from(vec![Some(0), Some(1), None, Some(2), Some(0)]),
+                Arc::new(StringArray::from(vec![
+                    Some("lo"),
+                    Some("eth0"),
+                    Some("unused"),
+                    Some(""),
+                ])),
+            )),
+            vec![utf8("eth0"), utf8("eth0"), utf8("absent"), utf8("")],
+        );
+        assert_chain_equivalence(
+            "dictionary int8 keys",
+            Arc::new(DictionaryArray::<Int8Type>::new(
+                Int8Array::from(vec![Some(1), Some(0), None, Some(0)]),
+                Arc::new(StringArray::from(vec![Some("lo"), Some("eth0")])),
+            )),
+            vec![
+                utf8("eth0"),
+                utf8("lo"),
+                ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(utf8("absent"))),
+            ],
+        );
         assert_chain_equivalence(
             "int32",
             Arc::new(Int32Array::from(vec![Some(1), Some(-2), None, Some(7)])),
@@ -1112,37 +1255,182 @@ mod tests {
     }
 
     #[test]
-    fn equality_chain_membership_declines_types_without_exact_membership() {
+    fn equality_chain_membership_declines_literals_without_an_exact_set() {
         let literal = |value: ScalarValue| value.to_scalar().unwrap();
-        let dictionary = Arc::new(DictionaryArray::<UInt32Type>::new(
-            UInt32Array::from(vec![Some(0), Some(1)]),
-            Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
-        )) as ArrayRef;
-        for data_type in [
-            dictionary.data_type().clone(),
-            DataType::Binary,
-            DataType::Float32,
-            DataType::Float64,
+        for value in [
+            ScalarValue::Binary(Some(vec![1, 2])),
+            ScalarValue::Binary(None),
+            ScalarValue::Float32(Some(1.0)),
+            ScalarValue::Float64(Some(1.0)),
+            ScalarValue::Decimal128(Some(1), 10, 2),
+            // A `NULL` literal makes rows no other literal matches `NULL`, not `false`.
+            ScalarValue::Utf8(None),
         ] {
             assert!(
-                EqMembership::try_new(
-                    &[literal(ScalarValue::Utf8(Some("a".to_string())))],
-                    &data_type
-                )
-                .is_none(),
-                "{data_type:?}"
+                EqMembership::try_new(&[literal(value.clone())]).is_none(),
+                "{value:?}"
             );
         }
 
-        // A `NULL` literal keeps the comparison path: it makes non-matching rows `NULL`, not
-        // `false`.
+        // Literals of different value types have no single set; `Utf8` and `LargeUtf8` stay apart.
         assert!(
-            EqMembership::try_new(&[literal(ScalarValue::Utf8(None))], &DataType::Utf8).is_none()
+            EqMembership::try_new(&[
+                literal(ScalarValue::Utf8(Some("a".to_string()))),
+                literal(ScalarValue::LargeUtf8(Some("a".to_string()))),
+            ])
+            .is_none()
         );
-        // A literal of another type compares through Arrow's coercion, not by set membership.
+        let utf8 = EqMembership::try_new(&[literal(ScalarValue::Utf8(Some("a".to_string())))])
+            .expect("a utf8 literal has a membership set");
         assert!(
-            EqMembership::try_new(&[literal(ScalarValue::Int64(Some(1)))], &DataType::Utf8)
+            utf8.probe(&LargeStringArray::from(vec![Some("a")]))
+                .is_none(),
+            "a utf8 set must not answer for a large utf8 batch"
+        );
+    }
+
+    #[test]
+    fn in_list_without_a_membership_set_is_not_recognized() {
+        let binary_in_list = col("b").in_list(
+            vec![
+                lit(ScalarValue::Binary(Some(vec![1]))),
+                lit(ScalarValue::Binary(Some(vec![2]))),
+            ],
+            false,
+        );
+        assert!(
+            SimplePredicate::try_new(&binary_in_list, Some(&DataType::Binary)).is_none(),
+            "a binary IN list must leave the hash comparison to DataFusion"
+        );
+        assert!(
+            SimpleFilterEvaluator::try_new_with_column_type(&binary_in_list, &|_| Some(
+                DataType::Binary
+            ))
+            .is_none()
+        );
+        // A `NULL` member cannot be a set key: unmatched rows would become `false`, not `NULL`.
+        let null_in_list = col("s").in_list(vec![lit("a"), lit(ScalarValue::Utf8(None))], false);
+        assert!(SimplePredicate::try_new(&null_in_list, Some(&DataType::Utf8)).is_none());
+
+        // An explicit `OR` of equalities is already evaluated here, so it keeps the per-literal
+        // comparison instead of being declined.
+        let binary_or = col("b")
+            .eq(lit(ScalarValue::Binary(Some(vec![1]))))
+            .or(col("b").eq(lit(ScalarValue::Binary(Some(vec![2])))));
+        let Some(SimplePredicate::OrEqChain(chain)) =
+            SimplePredicate::try_new(&binary_or, Some(&DataType::Binary))
+        else {
+            panic!("an explicit OR of equalities must stay an equality chain");
+        };
+        assert!(EqMembership::try_new(chain.literals()).is_none());
+    }
+
+    #[test]
+    fn or_keeps_an_admitted_set_instead_of_flattening_it() {
+        let in_list = col("s").in_list(
+            (0..64).map(|index| format!("s{index}").lit()).collect(),
+            false,
+        );
+        let expr = in_list.or(col("s").eq(lit(ScalarValue::Utf8(None))));
+
+        // Flattening the two sides would give 65 literals, no set, and 65 comparisons per batch.
+        let Some(SimplePredicate::Or(left, right)) =
+            SimplePredicate::try_new(&expr, Some(&DataType::Utf8))
+        else {
+            panic!("a NULL member must not flatten an admitted IN list out of its set");
+        };
+        let SimplePredicate::OrEqChain(set) = &*left else {
+            panic!("the IN list side must stay an equality chain, got {left:?}");
+        };
+        assert!(set.has_membership());
+        assert_eq!(64, set.literals().len());
+        let SimplePredicate::Comparison {
+            op: Operator::Eq,
+            literal,
+            ..
+        } = &*right
+        else {
+            panic!("the NULL side must stay one comparison, got {right:?}");
+        };
+        assert!(literal.get().0.is_null(0));
+
+        let input: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("s1"),
+            Some("s63"),
+            Some("absent"),
+            None,
+        ]));
+        assert_eq!(
+            vec![Some(true), Some(true), Some(false), None],
+            set.evaluate(&input, input.len())
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            "the chain side is one set probe"
+        );
+        assert_eq!(
+            vec![Some(true), Some(true), None, None],
+            SimplePredicate::try_new(&expr, Some(&DataType::Utf8))
+                .unwrap()
+                .evaluate(&input, input.len())
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            "a non-matching row meets the NULL comparison, so the disjunction stays NULL"
+        );
+    }
+
+    #[test]
+    fn in_list_of_another_type_than_the_column_is_not_recognized() {
+        let expr = col("f").in_list(vec![lit(1_i64), lit(2_i64), lit(3_i64), lit(4_i64)], false);
+
+        // `Int64` literals make a valid set, but a `Float64` column cannot be probed against it.
+        assert!(
+            SimplePredicate::try_new(&expr, Some(&DataType::Float64)).is_none(),
+            "an int set must not be admitted for a float column"
+        );
+        assert!(
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Float64))
                 .is_none()
+        );
+
+        // The supported dictionary wrapper of the same value type keeps the admission.
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Int64));
+        assert!(SimplePredicate::try_new(&expr, Some(&dictionary)).is_some());
+        // Without a column hint the admission depends on the batch that arrives.
+        assert!(SimplePredicate::try_new(&expr, None).is_some());
+    }
+
+    #[test]
+    fn dictionary_membership_keeps_null_keys_and_null_values() {
+        // `values = ["x", "x", NULL, "y"]`, `keys = [0, 1, 2, NULL, 3]`, literals
+        // `["x", "absent"]`: both `NULL` keys and keys into `NULL` values stay `NULL`.
+        let input: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::new(
+            Int32Array::from(vec![Some(0), Some(1), Some(2), None, Some(3)]),
+            Arc::new(StringArray::from(vec![
+                Some("x"),
+                Some("x"),
+                None,
+                Some("y"),
+            ])),
+        ));
+        let literals = vec![
+            ScalarValue::Utf8(Some("x".to_string()))
+                .to_scalar()
+                .unwrap(),
+            ScalarValue::Utf8(Some("absent".to_string()))
+                .to_scalar()
+                .unwrap(),
+        ];
+        let chain = SimplePredicate::OrEqChain(EqChain::new(literals));
+        assert_eq!(
+            vec![Some(true), Some(true), None, None, Some(false)],
+            chain
+                .evaluate(&input, input.len())
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1154,7 +1442,7 @@ mod tests {
         let chain = col("f").eq(zero()).or(col("f").eq(nan()));
         assert!(matches!(
             SimplePredicate::try_new(&chain, Some(&DataType::Float64)),
-            Some(SimplePredicate::OrEqChain { .. })
+            Some(SimplePredicate::OrEqChain(_))
         ));
         let input: ArrayRef = Arc::new(Float64Array::from(vec![
             Some(-0.0),
@@ -1167,10 +1455,10 @@ mod tests {
             ScalarValue::Float64(Some(0.0)).to_scalar().unwrap(),
             ScalarValue::Float64(Some(f64::NAN)).to_scalar().unwrap(),
         ];
-        assert!(EqMembership::try_new(&literals, &DataType::Float64).is_none());
+        assert!(EqMembership::try_new(&literals).is_none());
         assert_eq!(
             linear_equality_chain(&literals, &input),
-            SimplePredicate::OrEqChain { literals }
+            SimplePredicate::OrEqChain(EqChain::new(literals))
                 .evaluate(&input, input.len())
                 .unwrap()
         );

@@ -1,0 +1,87 @@
+# IN-list filtering over a tag column and over a non-indexed integer field.
+#
+# Both lists hold 64 values on purpose: DataFusion rewrites an `IN` list of up to
+# three items into `OR`, so a short list never reaches the `InList` path. The two
+# queries differ in the column the list applies to, which is what separates the
+# two evaluation paths:
+#
+# - `host` is a tag and the only primary key column, so the list reaches the
+#   encoded primary-key filter (one encoded-key lookup per row) and the tag
+#   prefilter. This is the query that must get faster.
+# - `num` is a plain `UINT64` field with no key and no index, so the list can
+#   only be answered by comparing the column. This query guards against a
+#   regression on that path.
+#
+# The fixture is a single 262144-row SST: the comparison is about per-row
+# predicate cost, not about file layout. `host` cycles through 256 values, so
+# `host0`..`host63` select a quarter of the rows. `num` is a per-row counter, so
+# the 64 listed multiples of 4096 select exactly one row each.
+#
+# The count results are not automatic assertions: they should stay 65536 for the
+# tag query and 64 for the field query on both targets. The tag query carries a
+# speedup gate because the whole point of the change it protects is that a long
+# list on an encoded primary key no longer costs one comparison per member.
+
+[case]
+name = "sql_in_list_filter"
+description = "64-value IN list on a tag column and on a non-indexed integer field column"
+
+[scenario]
+kind = "direct_readable_sst"
+seed = 7311
+
+[[scenario.tables]]
+database = "public"
+name = "sql_in_list_filter"
+engine = "mito"
+append_mode = true
+sst_format = "flat"
+primary_key = ["host"]
+time_index = "ts"
+
+[[scenario.tables.columns]]
+name = "host"
+type = "STRING"
+semantic = "tag"
+distribution = { kind = "cardinality", values = 256, prefix = "host" }
+
+[[scenario.tables.columns]]
+name = "num"
+type = "UINT64"
+semantic = "field"
+
+[[scenario.tables.columns]]
+name = "ts"
+type = "TIMESTAMP(9)"
+semantic = "timestamp"
+
+[scenario.layout]
+regions = 1
+sst_count = 1
+rows_per_sst = 262144
+row_group_size = 65536
+series_count = 256
+start_unix_nanos = 1704067200000000000
+step_nanos = 1000000000
+time_range_layout = "non_overlapping_per_sst"
+series_layout = "round_robin"
+
+[[scenario.queries]]
+name = "tag_in_list_64"
+kind = "sql"
+query = "SELECT count(*) FROM sql_in_list_filter WHERE host IN ('host0', 'host1', 'host2', 'host3', 'host4', 'host5', 'host6', 'host7', 'host8', 'host9', 'host10', 'host11', 'host12', 'host13', 'host14', 'host15', 'host16', 'host17', 'host18', 'host19', 'host20', 'host21', 'host22', 'host23', 'host24', 'host25', 'host26', 'host27', 'host28', 'host29', 'host30', 'host31', 'host32', 'host33', 'host34', 'host35', 'host36', 'host37', 'host38', 'host39', 'host40', 'host41', 'host42', 'host43', 'host44', 'host45', 'host46', 'host47', 'host48', 'host49', 'host50', 'host51', 'host52', 'host53', 'host54', 'host55', 'host56', 'host57', 'host58', 'host59', 'host60', 'host61', 'host62', 'host63')"
+warmup = 2
+iterations = 10
+
+[scenario.queries.thresholds]
+min_candidate_latency_speedup_pct = 25
+
+[[scenario.queries]]
+name = "field_in_list_64"
+kind = "sql"
+query = "SELECT count(*) FROM sql_in_list_filter WHERE num IN (0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056, 49152, 53248, 57344, 61440, 65536, 69632, 73728, 77824, 81920, 86016, 90112, 94208, 98304, 102400, 106496, 110592, 114688, 118784, 122880, 126976, 131072, 135168, 139264, 143360, 147456, 151552, 155648, 159744, 163840, 167936, 172032, 176128, 180224, 184320, 188416, 192512, 196608, 200704, 204800, 208896, 212992, 217088, 221184, 225280, 229376, 233472, 237568, 241664, 245760, 249856, 253952, 258048)"
+warmup = 2
+iterations = 10
+
+[scenario.queries.thresholds]
+max_candidate_latency_regression_pct = 25
