@@ -259,12 +259,10 @@ impl Drop for ChargeGuard {
     fn drop(&mut self) {
         let mut state = self.budget.lock();
         // The critical section runs no user code and mutates one counter, so it
-        // cannot leave a partially updated state. `parking_lot::Mutex` does not
-        // poison. Every guard is created for a charge the budget already
-        // committed, so under the budget's reservation invariants the retained
-        // counter covers this release; the assertion documents that invariant.
-        // Only a guard constructed outside the reservation paths could violate
-        // it.
+        // cannot leave a partially updated state. Every guard is created for a
+        // charge the budget already committed, so the retained counter covers
+        // this release; the assertion documents that invariant. Only a guard
+        // constructed outside the reservation paths could violate it.
         match self.charge {
             Charge::Bytes(bytes) => {
                 debug_assert!(state.retained_bytes >= bytes);
@@ -349,6 +347,40 @@ mod tests {
         let guard = budget.reserve(7).unwrap();
         assert_eq!(budget.retained_bytes(), 7);
         drop(guard);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn test_single_and_multi_component_reservations_share_capacity() {
+        // Both reservation paths draw from the same retained counters, so a
+        // charge taken through one path limits what the other can take.
+        let budget = MemoryBudget::new(10, 4);
+        let held = budget.reserve(4).unwrap();
+        assert_eq!(budget.retained_bytes(), 4);
+
+        // Seven bytes fit an empty budget; with the four already retained they
+        // do not.
+        assert!(matches!(
+            budget.reserve_components(2, 2, 3),
+            Err(RejectReason::FullBytes)
+        ));
+        assert_eq!(budget.retained_bytes(), 4);
+        assert_eq!(budget.retained_records(), 0);
+
+        drop(held);
+        assert_eq!(budget.retained_bytes(), 0);
+
+        let reserved = budget.reserve_components(2, 2, 3).unwrap();
+        assert_eq!(budget.retained_bytes(), 7);
+        assert_eq!(budget.retained_records(), 1);
+
+        // The multi-component charges now limit the single-component path.
+        assert!(matches!(budget.reserve(4), Err(RejectReason::FullBytes)));
+        assert_eq!(budget.retained_bytes(), 7);
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(reserved);
         assert_eq!(budget.retained_bytes(), 0);
         assert_eq!(budget.retained_records(), 0);
     }

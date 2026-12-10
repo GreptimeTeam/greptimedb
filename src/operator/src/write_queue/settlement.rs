@@ -31,9 +31,7 @@ pub(crate) enum FinalSettlement {
     /// resolved outcome, so whether the write was applied is unknown.
     IssueUnknown,
     /// Replay was refused because the retained planning state no longer
-    /// matches the current write target, for example after a table identity
-    /// or partition expression change or because a region is no longer
-    /// writable.
+    /// matches the current write target.
     StaleTarget,
     /// A replay attempt was observed to fail, and no replay attempt has an
     /// unresolved outcome.
@@ -42,8 +40,8 @@ pub(crate) enum FinalSettlement {
     /// unresolved.
     ///
     /// It is valid only when the queue can prove both conditions; see the
-    /// module documentation for the proof conditions and how authorization
-    /// relates to them.
+    /// [`write_queue`](crate::write_queue) module documentation for the proof
+    /// conditions and how authorization relates to them.
     ReplayNotSent,
 }
 
@@ -60,15 +58,15 @@ pub(crate) enum FinalSettlement {
 )]
 pub(crate) struct SettlementEvidence {
     /// A replay attempt was confirmed applied by the server.
-    pub applied: bool,
+    pub(crate) applied: bool,
     /// At least one replay attempt may have reached the server without a
     /// resolved outcome.
-    pub issue_unknown: bool,
+    pub(crate) issue_unknown: bool,
     /// Replay was refused because the retained planning state no longer
     /// matches the current target.
-    pub stale_target: bool,
+    pub(crate) stale_target: bool,
     /// A replay attempt was observed to fail.
-    pub observed_failure: bool,
+    pub(crate) observed_failure: bool,
 }
 
 impl FinalSettlement {
