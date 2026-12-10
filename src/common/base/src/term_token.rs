@@ -183,18 +183,13 @@ pub fn extract_like_probes(pattern: &str) -> Vec<String> {
 /// Only a `^`-anchored pattern whose first element is literal yields a prefix, so `^abc.*` gives
 /// `abc` and `^a[0-9]` gives `a`. A pattern without that anchor, or one starting with an
 /// alternation, a repetition or a class, gives nothing: the texts it matches need not share a
-/// prefix. So does a pattern with a multiline or CRLF `^`, which also matches right after a
-/// newline, and a case-insensitive literal, which case folding rewrites as a character class. An
-/// unparsable pattern gives nothing.
+/// prefix. A case-insensitive literal gives nothing either, because case folding rewrites it as a
+/// character class. An unparsable pattern gives nothing.
 pub fn extract_anchored_prefix(pattern: &str) -> Option<String> {
     let hir = regex_syntax::Parser::new().parse(pattern).ok()?;
-    // `^` translates to `Look::Start` unless `(?m)` or `(?R)` widen it to an anchor that also
-    // matches after a newline.
-    let looks = hir.properties().look_set();
-    if looks.contains(Look::StartLF) || looks.contains(Look::StartCRLF) {
-        return None;
-    }
-    // Every match must pass exactly this one anchor before consuming any text.
+    // Every match must pass exactly this one anchor before consuming any text. A `(?m)` or `(?R)`
+    // anchor is `Look::StartLF` / `Look::StartCRLF`, so a multiline pattern fails this test on its
+    // own; no separate flag check is needed.
     if hir.properties().look_set_prefix() != LookSet::singleton(Look::Start) {
         return None;
     }

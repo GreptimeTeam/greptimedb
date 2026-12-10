@@ -3267,19 +3267,11 @@ mod tests {
             false,
         );
 
+        // The unanchored, `^`, `(?m)`, `(?i)`, alternation and invalid-pattern cases are covered by
+        // `test_anchored_prefix` and never reach a different path here. What this test adds is the
+        // pruning-level wiring: `!~` must not synthesize a range, and an integer column has no
+        // string bounds to tighten.
         for (schema, op, pattern) in [
-            // Unanchored text says nothing about the first characters.
-            (&schema, Operator::RegexMatch, "abc"),
-            // `^` alone requires nothing of the text.
-            (&schema, Operator::RegexMatch, "^"),
-            // A multiline `^` also matches after a newline inside the text.
-            (&schema, Operator::RegexMatch, "(?m)^abc.*"),
-            // Case folding widens a literal match beyond the literal.
-            (&schema, Operator::RegexMatch, "(?i)^abc.*"),
-            // An alternation has no common prefix.
-            (&schema, Operator::RegexMatch, "^abcd|^abce"),
-            // Not a valid pattern.
-            (&schema, Operator::RegexMatch, "^abc("),
             // `!~` matches texts that do not start with the prefix.
             (&schema, Operator::RegexNotMatch, "^abc.*"),
         ] {
