@@ -15,7 +15,7 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_VIEW_TABLE_ID;
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_VIEW_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -27,6 +27,7 @@ use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::StringVectorBuilder;
 use futures::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 use table::metadata::TableType;
@@ -43,6 +44,7 @@ use crate::system_schema::information_schema::loaders;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, VIEWS,
 };
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 const INIT_CAPACITY: usize = 42;
 
 pub const TABLE_CATALOG: &str = "table_catalog";
@@ -62,14 +64,21 @@ pub(super) struct InformationSchemaViews {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    /// The resolving query's context; see `InformationSchemaTables`.
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaViews {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -101,6 +110,7 @@ impl InformationSchemaViews {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -144,6 +154,7 @@ struct InformationSchemaViewsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     catalog_names: StringVectorBuilder,
     schema_names: StringVectorBuilder,
@@ -162,11 +173,13 @@ impl InformationSchemaViewsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             catalog_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             schema_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -191,6 +204,12 @@ impl InformationSchemaViewsBuilder {
                 .catalog_manager
                 .upgrade()
                 .context(UpgradeWeakCatalogManagerRefSnafu)?;
+            let visibility = RowVisibility::for_scan(
+                catalog_manager.as_ref(),
+                self.query_ctx.as_ref(),
+                &catalog_name,
+                INFORMATION_SCHEMA_NAME,
+            )?;
             let predicates = Predicates::from_scan_request(&request);
             let view_info_cache = catalog_manager
                 .as_any()
@@ -201,9 +220,20 @@ impl InformationSchemaViewsBuilder {
             for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
                 let views = catalog_manager
                     .tables(&catalog_name, &schema_name, None)
-                    .try_filter_map(|table| async move {
+                    .try_filter_map(|table| {
                         let info = table.table_info();
-                        Ok((info.table_type == TableType::View).then_some(info))
+                        std::future::ready(if info.table_type == TableType::View {
+                            visibility
+                                .is_visible(MetadataObject::Table {
+                                    catalog: &catalog_name,
+                                    schema: &schema_name,
+                                    table: &info.name,
+                                    is_physical_metric_table: false,
+                                })
+                                .map(|visible| visible.then_some(info))
+                        } else {
+                            Ok(None)
+                        })
                     });
                 let batches = BatchScanner::METADATA.scan(views, |tables| {
                     loaders::load_view_definitions(&view_info_cache, tables)

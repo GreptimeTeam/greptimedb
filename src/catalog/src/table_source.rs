@@ -134,11 +134,13 @@ impl DfTableSourceProvider {
                 table: format_full_table_name(catalog_name, schema_name, table_name),
             })?;
 
-        let provider: Arc<dyn TableProvider> = if table.table_info().table_type == TableType::View {
-            self.create_view_provider(&table).await?
-        } else {
-            Arc::new(DfTableProviderAdapter::new(table))
-        };
+        // Expanding a view would discard a frontend-only scan on a protected catalog name.
+        let provider: Arc<dyn TableProvider> =
+            if table.table_type() == TableType::View && !table.requires_frontend_scan() {
+                self.create_view_provider(&table).await?
+            } else {
+                Arc::new(DfTableProviderAdapter::new(table))
+            };
 
         let source = provider_as_source(provider);
 

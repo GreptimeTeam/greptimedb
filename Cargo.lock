@@ -1697,6 +1697,7 @@ dependencies = [
  "api",
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
+ "arrow-select 59.2.0",
  "async-stream",
  "async-trait",
  "bytes",
