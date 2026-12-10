@@ -14,9 +14,12 @@
 
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
-use cmd::options::GreptimeOptions;
+use clap::Parser;
+use cmd::options::{GlobalOptions, GreptimeOptions};
 use common_base::memory_limit::MemoryLimit;
 use common_base::readable_size::ReadableSize;
 use common_base::secrets::ExposeSecret;
@@ -34,7 +37,7 @@ use flow::FlownodeOptions;
 use frontend::frontend::FrontendOptions;
 use frontend::service_config::PendingRowsBatcherOptions;
 use meta_client::MetaClientOptions;
-use meta_srv::metasrv::MetasrvOptions;
+use meta_srv::metasrv::{BackendImpl, MetasrvOptions};
 use meta_srv::selector::SelectorType;
 use metric_engine::config::EngineConfig as MetricEngineConfig;
 use mito2::config::MitoConfig;
@@ -44,6 +47,389 @@ use servers::http::HttpOptions;
 use servers::tls::{TlsMode, TlsOption};
 use standalone::options::StandaloneOptions;
 use store_api::path_utils::WAL_DIR;
+
+const TEST_ENV_PREFIX: &str = "SERVER_CONFIG_TEST";
+
+fn start_args<'a>(component: &'a str, path: &'a Path) -> [&'a str; 6] {
+    [
+        component,
+        "start",
+        "--env-prefix",
+        TEST_ENV_PREFIX,
+        "-c",
+        path.to_str().unwrap(),
+    ]
+}
+
+/// Global options of a startup that must fail on unknown configuration keys.
+fn strict_options() -> GlobalOptions {
+    GlobalOptions {
+        strict: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_strict_startup_rejects_misplaced_write_cache() {
+    let mut file = create_named_temp_file();
+    write!(
+        file,
+        r#"
+        unknown_root = true
+        "logging.level_override" = "warn"
+
+        [storage]
+        write_cache_size = "redact-this-value"
+        sparse_primary_key_encoding = false
+
+        [[region_engine]]
+        [region_engine.mito]
+        write_cache_capacity = "10GiB"
+        "#,
+    )
+    .unwrap();
+
+    let reserved_grpc_addr = DatanodeOptions::default().grpc.bind_addr;
+    // The conflicting gRPC address keeps Standalone from serving if key validation regresses.
+    let commands: &[&[&str]] = &[
+        &["datanode", "start"],
+        &[
+            "standalone",
+            "start",
+            "--grpc-bind-addr",
+            &reserved_grpc_addr,
+        ],
+        #[cfg(unix)]
+        &[
+            "standalone",
+            "start",
+            "--daemon",
+            "--grpc-bind-addr",
+            &reserved_grpc_addr,
+        ],
+    ];
+    for &args in commands {
+        let output = Command::new(env!("CARGO_BIN_EXE_greptime"))
+            .args(args)
+            .args(["--strict", "--env-prefix", TEST_ENV_PREFIX, "-c"])
+            .arg(file.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} accepted the config");
+        let error = String::from_utf8(output.stderr).unwrap();
+        for key in [
+            "unknown_root",
+            "logging.level_override",
+            "storage.write_cache_size",
+            "storage.sparse_primary_key_encoding",
+            "region_engine[0].mito.write_cache_capacity",
+        ] {
+            assert!(error.contains(key), "{args:?}: {error}");
+        }
+        assert!(error.contains(file.path().file_name().unwrap().to_str().unwrap()));
+        assert!(!error.contains("redact-this-value"));
+    }
+}
+
+#[test]
+fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
+    let mut file = create_named_temp_file();
+    file.write_all(
+        br#"
+        [storage]
+        type = "S3"
+        access_key_id = "example-id"
+        secret_access_key = "example-secret"
+
+        [[storage.providers]]
+        type = "Gcs"
+        name = "logs"
+        credential = "example-credential"
+        name_node = "hdfs://localhost:9000"
+        options = { "dfs.example.option" = "true" }
+
+        [wal]
+        provider = "kafka"
+        max_batch_size = "512KB"
+
+        [[region_engine]]
+        [region_engine.mito]
+        enable_write_cache = true
+        write_cache_size = "20GiB"
+        write_cache_ttl = "8h"
+
+        [region_engine.mito.inverted_index]
+        intermediate_path = "legacy-index"
+        write_buffer_size = "8MiB"
+        "#,
+    )
+    .unwrap();
+
+    let opts = cmd::standalone::Command::parse_from([
+        "standalone",
+        "start",
+        "--env-prefix",
+        TEST_ENV_PREFIX,
+        "-c",
+        file.path().to_str().unwrap(),
+    ])
+    .load_options(&strict_options())
+    .unwrap();
+    let mito = find_mito(&opts.component.region_engine);
+    assert!(mito.enable_write_cache);
+    assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
+    assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
+    let DatanodeWalConfig::Kafka(kafka) = &opts.component.wal else {
+        panic!("expected the Kafka WAL provider");
+    };
+    assert_eq!(kafka.max_batch_bytes, ReadableSize::kb(512));
+}
+
+#[test]
+fn test_datanode_startup_loads_quoted_source_paths() {
+    let mut file = create_named_temp_file();
+    file.write_all(
+        br#"
+        node_id = 1
+        "logging.level" = "warn"
+        "region_engine[0].mito.write_cache_size" = "20GiB"
+        "region_engine[-2].mito.write_cache_ttl" = "8h"
+        "#,
+    )
+    .unwrap();
+    let opts = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
+        .load_options(&strict_options())
+        .unwrap();
+    assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
+    let mito = find_mito(&opts.component.region_engine);
+    assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
+    assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
+}
+
+#[test]
+fn test_datanode_startup_rejects_unknown_keys_in_quoted_array_paths() {
+    for (input, path) in [
+        (
+            r#""region_engine[0].mito.write_cache_capacity" = "10GiB""#,
+            r#""region_engine[0].mito.write_cache_capacity""#,
+        ),
+        (
+            r#""region_engine[0]" = { mito = { write_cache_capacity = "10GiB" } }"#,
+            r#""region_engine[0]".mito.write_cache_capacity"#,
+        ),
+    ] {
+        let mut file = create_named_temp_file();
+        file.write_all(input.as_bytes()).unwrap();
+        let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
+            .load_options(&strict_options())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unknown configuration keys: {path}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn test_startup_rejects_unknown_keys_only_in_strict_mode() {
+    let mut file = create_named_temp_file();
+    write!(file, "unknown_root = true").unwrap();
+
+    let frontend = cmd::frontend::Command::parse_from(start_args("frontend", file.path()));
+    let flownode = cmd::flownode::Command::parse_from(
+        start_args("flownode", file.path())
+            .into_iter()
+            .chain(["--node-id", "1"]),
+    );
+    for (component, loaded) in [
+        (
+            "frontend",
+            frontend.load_options(&strict_options()).map(drop),
+        ),
+        (
+            "flownode",
+            flownode.load_options(&strict_options()).map(drop),
+        ),
+    ] {
+        let error = loaded.unwrap_err().to_string();
+        assert!(
+            error.contains("unknown configuration keys: unknown_root"),
+            "{component}: {error}"
+        );
+    }
+    // Without the flag the keys are ignored; the error log is covered by the unit
+    // test of the startup loader, which can read the buffered message.
+    frontend.load_options(&GlobalOptions::default()).unwrap();
+    flownode.load_options(&GlobalOptions::default()).unwrap();
+}
+
+#[test]
+fn test_startup_rejects_positional_struct_sequences() {
+    // `runtime` is a struct. A named table is the supported spelling; a positional
+    // sequence cannot be checked, so neither syntax is accepted.
+    for (input, path) in [
+        (
+            "node_id = 1\nruntime = [4, 2, 16, 4, 4, { enable = true, query_weight = 9 }]",
+            "runtime (as a sequence",
+        ),
+        ("node_id = 1\n\"runtime[0]\" = 4", "\"runtime[0]\""),
+        (
+            // The earlier positions have to be filled for the loader to accept the table.
+            "node_id = 1\n\"runtime[0]\" = 4\n\"runtime[1]\" = 2\n\"runtime[2]\" = 16\n\
+             \"runtime[3]\" = 4\n\"runtime[4]\" = 4\n\
+             \"runtime[5].query_weight\" = 9",
+            "\"runtime[5].query_weight\"",
+        ),
+    ] {
+        let mut file = create_named_temp_file();
+        file.write_all(input.as_bytes()).unwrap();
+        let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
+            .load_options(&strict_options())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(path), "{input}: {error}");
+    }
+}
+
+#[test]
+fn test_standalone_startup_loads_enum_tables_and_rejects_unknown_variants() {
+    let mut file = create_named_temp_file();
+    file.write_all(br#""mysql.tls.mode.require" = {}"#).unwrap();
+    let opts = cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&strict_options())
+        .unwrap();
+    assert_eq!(opts.component.mysql.tls.mode, TlsMode::Require);
+
+    // The variant name is checked while loading, before the key check runs.
+    let mut file = create_named_temp_file();
+    file.write_all(br#""mysql.tls.mode.unknown_mode" = {}"#)
+        .unwrap();
+    // The chain's source carries the variant error; the outermost context is the load.
+    let error = cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&GlobalOptions::default())
+        .unwrap_err();
+    let mut chain = vec![error.to_string()];
+    let mut source = std::error::Error::source(&error);
+    while let Some(link) = source {
+        chain.push(link.to_string());
+        source = link.source();
+    }
+    assert!(
+        chain.iter().any(|link| link.contains("unknown variant")),
+        "{chain:?}"
+    );
+}
+
+#[test]
+fn test_startup_accepts_removed_kafka_index_options() {
+    let mut file = create_named_temp_file();
+    write!(
+        file,
+        r#"
+        [wal]
+        provider = "kafka"
+        create_index = true
+        dump_index_interval = "10s"
+        "#,
+    )
+    .unwrap();
+
+    let global = strict_options();
+    let datanode = cmd::datanode::Command::parse_from(
+        start_args("datanode", file.path())
+            .into_iter()
+            .chain(["--node-id", "1"]),
+    );
+    let standalone = cmd::standalone::Command::parse_from(start_args("standalone", file.path()));
+    datanode.load_options(&global).unwrap();
+    standalone.load_options(&global).unwrap();
+}
+
+#[test]
+fn test_metasrv_startup_loads_quoted_unit_variant_and_event_types() {
+    let mut file = create_named_temp_file();
+    file.write_all(
+        br#"
+        "backend.memory_store" = {}
+        "event_recorder.event_types[0]" = "create_database"
+        "event_recorder.event_types[1]" = "drop_database"
+        "#,
+    )
+    .unwrap();
+
+    let opts = cmd::metasrv::Command::parse_from(start_args("metasrv", file.path()))
+        .load_options(&strict_options())
+        .unwrap();
+    assert_eq!(opts.component.backend, BackendImpl::MemoryStore);
+    let event_types = &opts.component.event_recorder.event_types;
+    assert!(event_types.allows("create_database"));
+    assert!(event_types.allows("drop_database"));
+    assert!(!event_types.allows("create_table"));
+}
+
+#[test]
+fn test_startup_validates_kafka_wal_subtables_even_when_kafka_is_inactive() {
+    let global = strict_options();
+    for provider in ["raft_engine", "kafka"] {
+        for invalid in [false, true] {
+            let mut file = create_named_temp_file();
+            let (unknown_tls, unknown_sasl) = if invalid {
+                (
+                    "server_ca_cert_override = true",
+                    "mechanism_override = true",
+                )
+            } else {
+                ("", "")
+            };
+            write!(
+                file,
+                r#"
+                [wal]
+                provider = "{provider}"
+
+                [wal.tls]
+                server_ca_cert_path = "ca.pem"
+                {unknown_tls}
+
+                [wal.sasl]
+                type = "PLAIN"
+                username = "test-user"
+                password = "example-secret"
+                {unknown_sasl}
+                "#,
+            )
+            .unwrap();
+
+            let datanode = cmd::datanode::Command::parse_from(
+                start_args("datanode", file.path())
+                    .into_iter()
+                    .chain(["--node-id", "1"]),
+            );
+            let metasrv = cmd::metasrv::Command::parse_from(start_args("metasrv", file.path()));
+            let standalone =
+                cmd::standalone::Command::parse_from(start_args("standalone", file.path()));
+            for (component, loaded) in [
+                ("datanode", datanode.load_options(&global).map(drop)),
+                ("metasrv", metasrv.load_options(&global).map(drop)),
+                ("standalone", standalone.load_options(&global).map(drop)),
+            ] {
+                if invalid {
+                    let error = loaded.unwrap_err().to_string();
+                    for path in [
+                        "wal.tls.server_ca_cert_override",
+                        "wal.sasl.mechanism_override",
+                    ] {
+                        assert!(error.contains(path), "{component}/{provider}: {error}");
+                    }
+                    assert!(!error.contains("example-secret"));
+                } else {
+                    loaded.unwrap_or_else(|error| panic!("{component}/{provider}: {error}"));
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn test_load_datanode_runtime_options_from_runtime_section() {
@@ -824,11 +1210,13 @@ fn test_load_removed_histogram_options() {
         )
         .unwrap();
 
-        let frontend =
-            GreptimeOptions::<FrontendOptions>::load_layered_options(config.path().to_str(), "")
-                .unwrap();
+        let global = strict_options();
+        let frontend = cmd::frontend::Command::parse_from(start_args("frontend", config.path()))
+            .load_options(&global)
+            .unwrap();
         let standalone =
-            GreptimeOptions::<StandaloneOptions>::load_layered_options(config.path().to_str(), "")
+            cmd::standalone::Command::parse_from(start_args("standalone", config.path()))
+                .load_options(&global)
                 .unwrap();
         let defaults = FrontendOptions::default();
         for options in [frontend.component, standalone.component.frontend_options()] {
@@ -1002,36 +1390,40 @@ fn test_load_metric_config_with_removed_sparse_primary_key_encoding() {
     // it must be tolerated (ignored), not rejected.
     let mut file = create_named_temp_file();
     let toml_str = r#"
-        node_id = 42
-
-        [meta_client]
-        metasrv_addrs = ["127.0.0.1:3002"]
-
         [[region_engine]]
         [region_engine.metric]
         sparse_primary_key_encoding = false
-        flush_metadata_region_interval = "30s"
+        flush_metadata_region_interval = "45s"
     "#;
     write!(file, "{}", toml_str).unwrap();
 
-    let options =
-        GreptimeOptions::<DatanodeOptions>::load_layered_options(file.path().to_str(), "")
-            .expect("config with removed 'sparse_primary_key_encoding' should load without error");
-
-    // The unknown option is ignored; known metric engine options are still parsed/applied.
-    let metric = options
-        .component
-        .region_engine
-        .iter()
-        .find_map(|c| match c {
-            RegionEngineConfig::Metric(c) => Some(c),
-            _ => None,
-        })
-        .expect("metric engine config should be present");
-    assert_eq!(
-        metric.flush_metadata_region_interval,
-        Duration::from_secs(30)
-    );
+    let global = strict_options();
+    let datanode = cmd::datanode::Command::parse_from(
+        start_args("datanode", file.path())
+            .into_iter()
+            .chain(["--node-id", "42"]),
+    )
+    .load_options(&global)
+    .unwrap();
+    let standalone = cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&global)
+        .unwrap();
+    for engines in [
+        &datanode.component.region_engine,
+        &standalone.component.region_engine,
+    ] {
+        let metric = engines
+            .iter()
+            .find_map(|c| match c {
+                RegionEngineConfig::Metric(c) => Some(c),
+                _ => None,
+            })
+            .expect("metric engine config should be present");
+        assert_eq!(
+            metric.flush_metadata_region_interval,
+            Duration::from_secs(45)
+        );
+    }
 }
 
 /// Returns the mito engine config of a loaded `region_engine` sequence.

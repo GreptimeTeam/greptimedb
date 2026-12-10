@@ -28,7 +28,7 @@ use clap::Parser;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
 use common_catalog::consts::{MIN_USER_FLOW_ID, MIN_USER_TABLE_ID};
-use common_config::{Configurable, metadata_store_dir};
+use common_config::metadata_store_dir;
 use common_datasource::object_store::{LocalFileAccess, configured_local_path};
 use common_error::ext::BoxedError;
 use common_meta::DatanodeId;
@@ -73,24 +73,28 @@ use plugins::frontend::context::{
 use plugins::standalone::context::DdlManagerConfigureContext;
 use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
-use standalone::options::StandaloneOptions;
+use standalone::options::StandaloneOptions as StandaloneComponents;
 use standalone::{
     StandaloneDatanodeManager, StandaloneInformationExtension,
     StandaloneRepartitionProcedureFactory,
 };
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::config::load_server_options;
 use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile};
 
 pub const APP_NAME: &str = "greptime-standalone";
 
+/// The options of every server the standalone mode starts.
+pub type StandaloneOptions = GreptimeOptions<StandaloneComponents>;
+
 /// Builds the WAL provider that allocates region WAL options in standalone mode.
 ///
 /// The object store WAL allocates the node prefix of `node_id`, the datanode id
 /// of the standalone instance; an absent id is treated as 0, the id
-/// `StandaloneOptions::datanode_options` assigns.
+/// `StandaloneComponents::datanode_options` assigns.
 pub async fn build_standalone_wal_provider(
     wal: &DatanodeWalConfig,
     node_id: Option<DatanodeId>,
@@ -173,14 +177,11 @@ pub struct Command {
 }
 
 impl Command {
-    pub async fn build(&self, opts: GreptimeOptions<StandaloneOptions>) -> Result<Instance> {
+    pub async fn build(&self, opts: StandaloneOptions) -> Result<Instance> {
         self.subcmd.build(opts).await
     }
 
-    pub fn load_options(
-        &self,
-        global_options: &GlobalOptions,
-    ) -> Result<GreptimeOptions<StandaloneOptions>> {
+    pub fn load_options(&self, global_options: &GlobalOptions) -> Result<StandaloneOptions> {
         self.subcmd.load_options(global_options)
     }
 
@@ -196,16 +197,13 @@ enum SubCommand {
 }
 
 impl SubCommand {
-    async fn build(&self, opts: GreptimeOptions<StandaloneOptions>) -> Result<Instance> {
+    async fn build(&self, opts: StandaloneOptions) -> Result<Instance> {
         match self {
             SubCommand::Start(cmd) => cmd.build(opts).await,
         }
     }
 
-    fn load_options(
-        &self,
-        global_options: &GlobalOptions,
-    ) -> Result<GreptimeOptions<StandaloneOptions>> {
+    fn load_options(&self, global_options: &GlobalOptions) -> Result<StandaloneOptions> {
         match self {
             SubCommand::Start(cmd) => cmd.load_options(global_options),
         }
@@ -387,15 +385,12 @@ impl StartCommand {
     }
 
     /// Load the GreptimeDB options from various sources (command line, config file or env).
-    pub fn load_options(
-        &self,
-        global_options: &GlobalOptions,
-    ) -> Result<GreptimeOptions<StandaloneOptions>> {
-        let mut opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+    pub fn load_options(&self, global_options: &GlobalOptions) -> Result<StandaloneOptions> {
+        let mut opts: StandaloneOptions = load_server_options(
             self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(error::LoadLayeredConfigSnafu)?;
+            &self.env_prefix,
+            global_options.strict,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts.component)?;
         opts.component.sanitize();
@@ -407,7 +402,7 @@ impl StartCommand {
     pub fn merge_with_cli_options(
         &self,
         global_options: &GlobalOptions,
-        opts: &mut StandaloneOptions,
+        opts: &mut StandaloneComponents,
     ) -> Result<()> {
         if let Some(dir) = &global_options.log_dir {
             opts.logging.dir.clone_from(dir);
@@ -491,7 +486,7 @@ impl StartCommand {
     #[allow(unused_variables)]
     #[allow(clippy::diverging_sub_expression)]
     /// Build GreptimeDB instance with the loaded options.
-    pub async fn build(&self, opts: GreptimeOptions<StandaloneOptions>) -> Result<Instance> {
+    pub async fn build(&self, opts: StandaloneOptions) -> Result<Instance> {
         let guard = common_telemetry::init_global_logging(
             APP_NAME,
             &opts.component.logging,
@@ -503,7 +498,7 @@ impl StartCommand {
 
         common_runtime::init_standalone_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
@@ -518,7 +513,7 @@ impl StartCommand {
     }
 
     pub async fn build_with(
-        mut opts: StandaloneOptions,
+        mut opts: StandaloneComponents,
         plugin_opts: Vec<PluginOptions>,
         creator: InstanceCreator,
     ) -> Result<(Instance, InstanceCreatorResult)> {
@@ -866,7 +861,7 @@ pub trait MetadataKvBackendCreator: Send + Sync {
     async fn create(
         &self,
         metadata_dir: String,
-        opts: &StandaloneOptions,
+        opts: &StandaloneComponents,
     ) -> Result<ClosableKvBackendRef>;
 }
 
@@ -877,7 +872,7 @@ impl MetadataKvBackendCreator for DefaultMetadataKvBackendCreator {
     async fn create(
         &self,
         metadata_dir: String,
-        opts: &StandaloneOptions,
+        opts: &StandaloneComponents,
     ) -> Result<ClosableKvBackendRef> {
         standalone::open_metadata_kvbackend(metadata_dir, opts.metadata_store)
             .context(error::BuildMetadataKvbackendSnafu)
@@ -1114,7 +1109,7 @@ mod tests {
     use auth::{Identity, Password, UserProviderRef};
     use clap::{CommandFactory, Parser};
     use common_base::readable_size::ReadableSize;
-    use common_config::ENV_VAR_SEP;
+    use common_config::{Configurable, ENV_VAR_SEP};
     use common_meta::ddl::allocator::wal_options::WalOptionsAllocator;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_options::plugin_options::StandaloneFlag;
@@ -1177,7 +1172,7 @@ mod tests {
     async fn test_stop_runs_every_step_and_returns_the_first_error() {
         common_telemetry::init_default_ut_logging();
         let data_home = create_temp_dir("standalone-stop");
-        let mut opts = StandaloneOptions {
+        let mut opts = StandaloneComponents {
             wal: DatanodeWalConfig::ObjectStore(ObjectStoreWalConfig::default()),
             ..Default::default()
         };
@@ -1353,9 +1348,9 @@ mod tests {
 
     #[test]
     fn test_toml() {
-        let opts = StandaloneOptions::default();
+        let opts = StandaloneComponents::default();
         let toml_string = toml::to_string(&opts).unwrap();
-        let parsed: StandaloneOptions = toml::from_str(&toml_string).unwrap();
+        let parsed: StandaloneComponents = toml::from_str(&toml_string).unwrap();
         assert_eq!(parsed.otlp, opts.otlp);
     }
 
@@ -1363,7 +1358,6 @@ mod tests {
     fn test_read_from_config_file() {
         let mut file = create_named_temp_file();
         let toml_str = r#"
-            enable_memory_catalog = true
             max_concurrent_queries = 8
             concurrent_query_limiter_timeout = "250ms"
 
@@ -1390,15 +1384,6 @@ mod tests {
             access_key_id = "access_key_id"
             secret_access_key = "secret_access_key"
 
-            [storage.compaction]
-            max_inflight_tasks = 3
-            max_files_in_level0 = 7
-            max_purge_tasks = 32
-
-            [storage.manifest]
-            checkpoint_margin = 9
-            gc_duration = '7s'
-
             [http]
             addr = "127.0.0.1:4000"
             timeout = "33s"
@@ -1422,7 +1407,10 @@ mod tests {
         };
 
         let options = cmd
-            .load_options(&GlobalOptions::default())
+            .load_options(&GlobalOptions {
+                strict: true,
+                ..Default::default()
+            })
             .unwrap()
             .component;
         let fe_opts = options.frontend_options();
@@ -1494,6 +1482,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict: false,
             })
             .unwrap()
             .component;
@@ -1620,8 +1609,8 @@ mod tests {
     #[test]
     fn test_load_default_standalone_options() {
         let options =
-            StandaloneOptions::load_layered_options(None, "GREPTIMEDB_STANDALONE").unwrap();
-        let default_options = StandaloneOptions::default();
+            StandaloneComponents::load_layered_options(None, "GREPTIMEDB_STANDALONE").unwrap();
+        let default_options = StandaloneComponents::default();
         assert_eq!(options.enable_telemetry, default_options.enable_telemetry);
         assert_eq!(options.http, default_options.http);
         assert_eq!(options.grpc, default_options.grpc);
@@ -1646,7 +1635,7 @@ mod tests {
             [storage.cache_config]
             enable_read_cache = true
         "#;
-        let mut opts: StandaloneOptions = toml::from_str(toml_str).unwrap();
+        let mut opts: StandaloneComponents = toml::from_str(toml_str).unwrap();
         opts.sanitize();
         assert!(opts.storage.store.cache_config().unwrap().enable_read_cache);
         assert_eq!(
@@ -1674,7 +1663,7 @@ AnotherUnknownPlugin = {{}}
         )
         .unwrap();
 
-        let opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+        let opts = GreptimeOptions::<StandaloneComponents>::load_layered_options(
             Some(file.path().to_str().unwrap()),
             "GREPTIMEDB_STANDALONE_UT",
         )
@@ -1703,7 +1692,7 @@ Dummy = {{ unexpected = "payload" }}
         )
         .unwrap();
 
-        let result = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+        let result = GreptimeOptions::<StandaloneComponents>::load_layered_options(
             Some(file.path().to_str().unwrap()),
             "GREPTIMEDB_STANDALONE_UT",
         );
@@ -1730,7 +1719,7 @@ SecondUnknownPlugin = {{ b = 2 }}
         )
         .unwrap();
 
-        let opts = GreptimeOptions::<StandaloneOptions>::load_layered_options(
+        let opts = GreptimeOptions::<StandaloneComponents>::load_layered_options(
             Some(file.path().to_str().unwrap()),
             "GREPTIMEDB_STANDALONE_UT",
         )
