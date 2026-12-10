@@ -47,6 +47,8 @@ pub enum StatusCode {
     Suspended = 1009,
     /// One or more entries failed; inspect per-entry results before retrying.
     PartialFailure = 1010,
+    /// A column's actual data type differs from the type required by its schema.
+    SchemaTypeMismatch = 1011,
     // ====== End of common status code ================
 
     // ====== Begin of SQL related status code =========
@@ -156,6 +158,7 @@ impl StatusCode {
             | StatusCode::Success
             | StatusCode::Unsupported
             | StatusCode::InvalidArguments
+            | StatusCode::SchemaTypeMismatch
             | StatusCode::InvalidSyntax
             | StatusCode::TableAlreadyExists
             | StatusCode::TableNotFound
@@ -315,9 +318,10 @@ pub fn status_to_tonic_code(status_code: StatusCode) -> Code {
         | StatusCode::Internal
         | StatusCode::PlanQuery
         | StatusCode::EngineExecuteQuery => Code::Internal,
-        StatusCode::InvalidArguments | StatusCode::InvalidSyntax | StatusCode::RequestOutdated => {
-            Code::InvalidArgument
-        }
+        StatusCode::InvalidArguments
+        | StatusCode::SchemaTypeMismatch
+        | StatusCode::InvalidSyntax
+        | StatusCode::RequestOutdated => Code::InvalidArgument,
         StatusCode::Cancelled => Code::Cancelled,
         StatusCode::DeadlineExceeded => Code::DeadlineExceeded,
         StatusCode::TableAlreadyExists
