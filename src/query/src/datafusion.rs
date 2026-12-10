@@ -4908,7 +4908,7 @@ mod tests {
             .optimize(analyzed, state, |_, _| {})
             .unwrap();
         engine
-            .maybe_materialize_broadcast(&optimized, &ctx, stats.as_ref())
+            .maybe_materialize_broadcast(optimized, &ctx, stats.as_ref())
             .await
             .unwrap()
     }
