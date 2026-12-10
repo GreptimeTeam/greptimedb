@@ -262,7 +262,7 @@ fn mock_region_metadata_with_tsid(region_id: RegionId) -> RegionMetadata {
     builder.build().unwrap()
 }
 
-fn log_region_metadata() -> RegionMetadataRef {
+pub(crate) fn log_region_metadata() -> RegionMetadataRef {
     let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
     builder
         .push_column_metadata(ColumnMetadata {
@@ -305,6 +305,7 @@ pub(crate) fn log_region_scan(
                         end: Timestamp::new_millisecond(id as i64 * 10 + 10),
                         num_rows: 1,
                         identifier: id,
+                        num_rows_unknown: false,
                     }
                 })
                 .collect()
@@ -364,6 +365,7 @@ pub(crate) fn metadata_aggr_scanner(
             end: Timestamp::new_millisecond(identifier as i64 * 10 + 10),
             num_rows,
             identifier,
+            num_rows_unknown: false,
         })
         .collect();
     let scanner = |ranges: Vec<PartitionRange>, exact, statistics_split| {
@@ -423,6 +425,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
             end: Timestamp::new_millisecond(10_000),
             num_rows: residual_len,
             identifier: 1,
+            num_rows_unknown: false,
         };
         let mut residual_batches = HashMap::new();
         residual_batches.insert(1, make_batch(residual_ts));
@@ -440,6 +443,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
             end: Timestamp::new_millisecond(10_000),
             num_rows: residual_len + stats.exact_rows.unwrap_or(1),
             identifier: 0,
+            num_rows_unknown: false,
         };
         let mut whole_batches = HashMap::new();
         whole_batches.insert(0, make_batch(vec![]));
@@ -459,6 +463,7 @@ pub(crate) fn metadata_aggr_ts_scanner(
             end: Timestamp::new_millisecond(10_000),
             num_rows: 1,
             identifier: 0,
+            num_rows_unknown: false,
         };
         let mut batches = HashMap::new();
         batches.insert(0, make_batch(vec![9_999]));

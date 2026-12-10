@@ -1319,6 +1319,7 @@ mod test {
                 end: Timestamp::new_millisecond(end),
                 num_rows,
                 identifier: id,
+                num_rows_unknown: false,
             }
         }
 
@@ -1530,6 +1531,7 @@ mod test {
             end: Timestamp::new_nanosecond(1_000_001),
             num_rows: 1,
             identifier: 0,
+            num_rows_unknown: false,
         };
 
         let projected = project_partition_range_for_sort(
@@ -2007,6 +2009,7 @@ mod test {
                     end: Timestamp::new_second(2),
                     num_rows: 2,
                     identifier: 0,
+                    num_rows_unknown: false,
                 }],
                 BTreeMap::from_iter(
                     vec![(
@@ -2024,12 +2027,14 @@ mod test {
                         end: Timestamp::new_second(2),
                         num_rows: 2,
                         identifier: 0,
+                        num_rows_unknown: false,
                     },
                     PartitionRange {
                         start: Timestamp::new_second(1),
                         end: Timestamp::new_second(2),
                         num_rows: 2,
                         identifier: 1,
+                        num_rows_unknown: false,
                     },
                 ],
                 BTreeMap::from_iter(
@@ -2047,12 +2052,14 @@ mod test {
                         end: Timestamp::new_second(3),
                         num_rows: 2,
                         identifier: 0,
+                        num_rows_unknown: false,
                     },
                     PartitionRange {
                         start: Timestamp::new_second(2),
                         end: Timestamp::new_second(4),
                         num_rows: 2,
                         identifier: 1,
+                        num_rows_unknown: false,
                     },
                 ],
                 BTreeMap::from_iter(
@@ -2081,18 +2088,21 @@ mod test {
                         end: Timestamp::new_second(3),
                         num_rows: 2,
                         identifier: 0,
+                        num_rows_unknown: false,
                     },
                     PartitionRange {
                         start: Timestamp::new_second(2),
                         end: Timestamp::new_second(4),
                         num_rows: 2,
                         identifier: 1,
+                        num_rows_unknown: false,
                     },
                     PartitionRange {
                         start: Timestamp::new_second(1),
                         end: Timestamp::new_second(4),
                         num_rows: 2,
                         identifier: 2,
+                        num_rows_unknown: false,
                     },
                 ],
                 BTreeMap::from_iter(
@@ -2120,18 +2130,21 @@ mod test {
                         end: Timestamp::new_second(3),
                         num_rows: 2,
                         identifier: 0,
+                        num_rows_unknown: false,
                     },
                     PartitionRange {
                         start: Timestamp::new_second(1),
                         end: Timestamp::new_second(4),
                         num_rows: 2,
                         identifier: 1,
+                        num_rows_unknown: false,
                     },
                     PartitionRange {
                         start: Timestamp::new_second(2),
                         end: Timestamp::new_second(4),
                         num_rows: 2,
                         identifier: 2,
+                        num_rows_unknown: false,
                     },
                 ],
                 BTreeMap::from_iter(
@@ -2881,6 +2894,7 @@ mod test {
                     end,
                     num_rows: arr.len(),
                     identifier: part_id,
+                    num_rows_unknown: false,
                 };
                 input_ranged_data.push((range, vec![arr]));
             }
