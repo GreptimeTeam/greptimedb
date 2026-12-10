@@ -16997,8 +16997,9 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         assert_eq!(native, legacy, "{query}: answers differ");
     }
 
-    // The left branch finishes its grouped max in the frontend over region-side partial state.
-    // Each prefix the parent receives reads exactly one source.
+    // This two-table statement is segmented: each segment binds its own scan, so it can be placed
+    // in a region. A cut carrying two sources is still declined in `build_inner_segment`, so each
+    // prefix the parent receives reads exactly one source.
     let query = "sum(max by (host) (seg_a)) / sum(seg_b)";
     let sql = format!("TQL EVAL (0, 1, '1s') {query}");
     observer.clear();
@@ -17011,14 +17012,9 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
     }
     assert_eq!(
         frontend.len(),
-        2,
-        "{query}: the frontend needs the parent and the final max: {}",
+        1,
+        "{query}: the whole-vector parent is the frontend's own: {}",
         datafusion::physical_plan::displayable(root.as_ref()).indent(true)
-    );
-    assert_eq!(root.name(), "FusedSeriesExec");
-    assert!(
-        holds_split_merge(&root),
-        "{query}: the max merges partial state"
     );
     assert!(
         regions >= 1,
@@ -17447,20 +17443,6 @@ fn debug_merge_scan_child(child: &Arc<dyn datafusion::physical_plan::ExecutionPl
     format!("{scan:?}")
 }
 
-fn split_aggregate_state_input(branch: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
-
-    let finalize =
-        find_plan_node(branch, "FusedSeriesExec").expect("the branch finalizes its state");
-    let children = finalize.children();
-    let [state] = children.as_slice() else {
-        panic!("the final aggregate must have one state input");
-    };
-    let frame = SeriesFrameDeclaration::parse(state.schema().as_ref()).unwrap();
-    assert_eq!(FrameContent::AggregateState, frame.content());
-    Arc::clone(state)
-}
-
 /// The four disjoint time windows the metric fixtures write, one per flushed range.
 ///
 /// A series is kept inside one window, so the samples of one series never span two windows. Each
@@ -17658,18 +17640,11 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         "{query}: the native route must answer this statement; it declined: {root_display}"
     );
     let frontend_fused = fused_nodes_in_root(&root);
-    assert_eq!(root.name(), "FusedSeriesExec");
-    assert_eq!(frontend_fused.len(), 2, "{root_display}");
-    assert!(holds_split_merge(&root), "{root_display}");
-    let children = root.children();
-    let [usage, requests] = children.as_slice() else {
-        panic!("Q04 must read both sources: {root_display}");
-    };
-    let usage_state = split_aggregate_state_input(usage);
-    let child_debug = [
-        debug_merge_scan_child(&usage_state),
-        debug_merge_scan_child(requests),
-    ];
+    let child_debug = frontend_fused[0]
+        .children()
+        .iter()
+        .map(|child| debug_merge_scan_child(child))
+        .collect::<Vec<_>>();
     common_telemetry::info!(
         "Q04 root name={} fused_frontend={} child merge scans={child_debug:?} value columns legacy={legacy_columns:?} native={native_columns:?}, legacy_rows={legacy_rows:?} native_rows={native_rows:?}, root:\n{root_display}",
         root.name(),
@@ -17683,11 +17658,18 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         "Q04 series scan partitions: {scan_report} native partition vectors: {partitions_report}"
     );
     assert_eq!(native_rows, legacy_rows, "Q04 labelled rows");
+    assert_eq!(root.name(), "FusedSeriesExec");
+    assert_eq!(frontend_fused.len(), 1);
+    let children = frontend_fused[0].children();
+    assert_eq!(children.len(), 2);
+    assert!(child_debug.iter().any(|debug| {
+        debug.contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m")
+    }));
     assert!(
-        child_debug[0]
-            .contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m")
+        child_debug
+            .iter()
+            .any(|debug| debug.contains("namespace_cpu:kube_pod_container_resource_requests:sum"))
     );
-    assert!(child_debug[1].contains("namespace_cpu:kube_pod_container_resource_requests:sum"));
     assert!(
         child_debug
             .iter()
