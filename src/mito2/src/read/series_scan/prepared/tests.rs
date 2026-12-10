@@ -21,7 +21,7 @@ use api::v1::region::build_index_request;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_expr::{col, lit};
+use datafusion_expr::{col, ident, lit};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
@@ -829,7 +829,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
     let (_env, engine, region) = fixture().await;
     build(&engine, &region).await;
     let metadata = region.version().metadata.clone();
-    let time = col(&metadata.time_index_column().column_schema.name);
+    let time = ident(&metadata.time_index_column().column_schema.name);
     let range_start = Timestamp::new_millisecond(1000);
     let range_end = Timestamp::new_millisecond(3000);
     let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
@@ -840,7 +840,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         .iter()
         .find(|column| column.semantic_type == api::v1::SemanticType::Field)
         .unwrap();
-    let field_filter = col(&field.column_schema.name).gt(lit(0.0f64));
+    let field_filter = ident(&field.column_schema.name).gt(lit(0.0f64));
     for (scan_start, residuals, covered) in [
         (
             range_start,
@@ -1878,9 +1878,13 @@ async fn narthex_index_open_error_falls_back_to_samples() {
     let version = region.version();
     let index = version.ssts.series_indexes().values().next().unwrap();
     let dir = region.access_layer.build_region_dir(id);
-    *failed_path.lock().unwrap() = crate::sst::location::narthex_manifest_path(
-        &crate::sst::location::narthex_file_dir(&dir, index.meta_ref().file_id),
-    );
+    *failed_path.lock().unwrap() = index
+        .meta_ref()
+        .narthex_objects(&dir)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
@@ -2258,7 +2262,6 @@ async fn authoritative_copy_failure_cleans_only_planned_objects() {
         source: source.into(),
         target: target.into(),
         size: 7,
-        manifest: None,
     };
     let copier = RegionFileCopier::new(region.access_layer.clone());
     assert!(

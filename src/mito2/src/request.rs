@@ -890,6 +890,12 @@ pub(crate) enum WorkerRequest {
         sender: Sender<SetRegionRoleStateResponse>,
     },
 
+    /// Finalizes a promotion by a Leader lease without changing the role.
+    FinalizeLeasePromotion {
+        region_id: RegionId,
+        sender: Sender<()>,
+    },
+
     /// Stops admitting compactions and reports when the active cycle ends.
     PauseCompaction {
         region_id: RegionId,

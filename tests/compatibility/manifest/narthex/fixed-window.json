@@ -20,16 +20,16 @@
               }
             ],
             "level": 0,
-            "file_size": 40,
+            "file_size": 200,
             "num_rows": 0,
             "num_series": 1,
             "sequence": 7,
             "format": {
               "narthex_series_index": {
-                "manifest_size": 10,
+                "catalog_tail_size": 150,
                 "parts": [
                   {
-                    "file_size": 30
+                    "file_size": 200
                   }
                 ],
                 "window": {
