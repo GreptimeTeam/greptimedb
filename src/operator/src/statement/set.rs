@@ -32,11 +32,11 @@ use crate::error::{InvalidConfigValueSnafu, InvalidSqlSnafu, NotSupportedSnafu, 
 
 lazy_static! {
     // Regex rules:
-    // The string must start with a number (one or more digits).
+    // The string must start with a number (one or more ASCII digits).
     // The number must be followed by one of the valid time units (ms, s, min, h, d).
     // The string must end immediately after the unit, meaning there can be no extra
     // characters or spaces after the valid time specification.
-    static ref PG_TIME_INPUT_REGEX: Regex = Regex::new(r"^(\d+)(ms|s|min|h|d)$").unwrap();
+    static ref PG_TIME_INPUT_REGEX: Regex = Regex::new(r"^([0-9]+)(ms|s|min|h|d)$").unwrap();
 }
 
 /// Sets the session WAL policy for ordinary inserts without changing table options.
@@ -458,16 +458,13 @@ fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
                         input
                     ),
                 })?;
-            timeout.ok_or_else(|| {
-                InvalidConfigValueSnafu.into_error(
-                    session::session_config::Error::InvalidConfigValue {
-                        name: "statement_timeout".to_string(),
-                        value: input.to_string(),
-                        hint: format!("Timeout must not exceed {} milliseconds", u64::MAX),
-                        location: snafu::Location::new(file!(), line!(), column!()),
-                    },
-                )
-            })
+            timeout
+                .with_context(|| session::session_config::InvalidConfigValueSnafu {
+                    name: "statement_timeout",
+                    value: input,
+                    hint: format!("Timeout must not exceed {} milliseconds", u64::MAX),
+                })
+                .context(InvalidConfigValueSnafu)
         }
     }
 }
@@ -559,6 +556,10 @@ mod test {
         assert!(parse_pg_query_timeout_input("5s 1ms").is_err());
         assert!(matches!(
             parse_pg_query_timeout_input("3a"),
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            parse_pg_query_timeout_input("１ms"),
             Err(Error::NotSupported { .. })
         ));
         assert!(parse_pg_query_timeout_input("1.5min").is_err());
