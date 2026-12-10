@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use common_base::term_token::extract_like_probes;
+use common_base::term_token::{extract_like_probes, extract_regex_probes};
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
@@ -41,6 +41,7 @@ pub struct FulltextRequest {
     pub queries: Vec<FulltextQuery>,
     pub terms: Vec<FulltextTerm>,
     pub likes: Vec<FulltextLike>,
+    pub regexes: Vec<FulltextRegex>,
     /// Each inner `Vec` is one disjunction: a row group is prunable only if it
     /// contains none of its branches. A branch holds a conjunction of leaves, so
     /// every leaf probe of it must be present. Groups are conjoined with each other
@@ -70,6 +71,16 @@ pub struct FulltextTerm {
 /// `col_lowered` indicates whether the column is lowercased, e.g. `lower(text) LIKE '%foo bar%'`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FulltextLike {
+    pub col_lowered: bool,
+    pub pattern: String,
+}
+
+/// A case-sensitive regex pattern to be matched in fulltext index.
+///
+/// `pattern` is e.g. "^error: " in `SELECT * FROM t WHERE text ~ '^error: '`.
+/// `col_lowered` indicates whether the column is lowercased, e.g. `lower(text) ~ '^error: '`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FulltextRegex {
     pub col_lowered: bool,
     pub pattern: String,
 }
@@ -320,6 +331,17 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                     requests.entry(target).or_default().likes.push(like);
                 }
             }
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::RegexMatch,
+                right,
+            }) => {
+                // Only `~` reaches this arm: `!~` and `!~*` match rows without the
+                // pattern's literals, and `~*` and `!~*` fold case.
+                if let Some((target, regex)) = Self::expr_to_regex(metadata, left, right)? {
+                    requests.entry(target).or_default().regexes.push(regex);
+                }
+            }
             Expr::ScalarFunction(func) => {
                 if let Some((target, query)) = Self::expr_to_query(metadata, func)? {
                     requests.entry(target).or_default().queries.push(query);
@@ -436,6 +458,48 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         Ok(Some((
             target,
             FulltextLike {
+                col_lowered,
+                pattern: pattern.clone(),
+            },
+        )))
+    }
+
+    /// Resolves `col ~ pattern` to a bloom fulltext index target and its pattern.
+    ///
+    /// Returns `None` when the pattern yields no probe: a request without probes
+    /// only costs an index read.
+    fn expr_to_regex(
+        metadata: &RegionMetadata,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<(IndexTarget, FulltextRegex)>> {
+        let (expr, col_lowered) = Self::unwrap_lower(left);
+        let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
+            return Ok(None);
+        };
+        let Some(options) = fulltext_target_options(metadata, &target)? else {
+            return Ok(None);
+        };
+        if options.backend != FulltextBackend::Bloom {
+            return Ok(None);
+        }
+
+        let Expr::Literal(
+            ScalarValue::Utf8(Some(pattern))
+            | ScalarValue::LargeUtf8(Some(pattern))
+            | ScalarValue::Utf8View(Some(pattern)),
+            _,
+        ) = right
+        else {
+            return Ok(None);
+        };
+        if extract_regex_probes(pattern).is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some((
+            target,
+            FulltextRegex {
                 col_lowered,
                 pattern: pattern.clone(),
             },
@@ -626,6 +690,115 @@ mod tests {
             ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
                 .provide(Default::default()),
         )
+    }
+
+    #[test]
+    fn test_regex_predicate_extraction() {
+        let metadata = mock_metadata();
+        let pattern = "code=alpha status";
+        let regex_expr = |left: Expr, right: Expr| {
+            Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(left),
+                op: Operator::RegexMatch,
+                right: Box::new(right),
+            })
+        };
+        fn binary(expr: &Expr) -> (&Expr, &Expr) {
+            match expr {
+                Expr::BinaryExpr(binary) => (binary.left.as_ref(), binary.right.as_ref()),
+                _ => unreachable!("{expr}"),
+            }
+        }
+
+        for literal in [
+            ScalarValue::Utf8(Some(pattern.into())),
+            ScalarValue::LargeUtf8(Some(pattern.into())),
+            ScalarValue::Utf8View(Some(pattern.into())),
+        ] {
+            for col_lowered in [false, true] {
+                let mut left = datafusion_expr::col("text");
+                if col_lowered {
+                    left = lower().call(vec![left]);
+                }
+                let expr = regex_expr(left, Expr::Literal(literal.clone(), None));
+                let (left, right) = binary(&expr);
+                assert_eq!(
+                    FulltextIndexApplierBuilder::expr_to_regex(&metadata, left, right).unwrap(),
+                    Some((
+                        IndexTarget::ColumnId(1),
+                        FulltextRegex {
+                            col_lowered,
+                            pattern: pattern.into()
+                        }
+                    ))
+                );
+
+                let mut requests = BTreeMap::new();
+                FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
+                assert_eq!(
+                    requests.get(&IndexTarget::ColumnId(1)).unwrap().regexes,
+                    vec![FulltextRegex {
+                        col_lowered,
+                        pattern: pattern.into()
+                    }]
+                );
+            }
+        }
+
+        // A pattern with no probe, a case-insensitive pattern and a pattern that is
+        // not a literal keep the predicate out of the index.
+        for right in [
+            "alpha".lit(),
+            "(?i)alpha".lit(),
+            datafusion_expr::col("text"),
+        ] {
+            let expr = regex_expr(datafusion_expr::col("text"), right);
+            let mut requests = BTreeMap::new();
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
+            assert!(requests.is_empty(), "{expr}");
+        }
+
+        // Only `~` prunes: `!~` and `!~*` match rows without the pattern's literals,
+        // and `~*` folds case.
+        for op in [
+            Operator::RegexNotMatch,
+            Operator::RegexIMatch,
+            Operator::RegexNotIMatch,
+        ] {
+            let expr = Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(datafusion_expr::col("text")),
+                op,
+                right: Box::new(pattern.lit()),
+            });
+            let mut requests = BTreeMap::new();
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
+            assert!(requests.is_empty(), "{expr}");
+        }
+
+        // Another backend or no index at all has no bloom tokens to probe.
+        for metadata in [
+            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+            mock_metadata_without_fulltext(),
+        ] {
+            let expr = regex_expr(datafusion_expr::col("text"), pattern.lit());
+            let mut requests = BTreeMap::new();
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
+            assert!(requests.is_empty(), "{expr}");
+        }
+
+        // A JSON path resolves through its fulltext hint.
+        let json = json_metadata(Some(FulltextOptions {
+            enable: true,
+            ..Default::default()
+        }));
+        let expr = regex_expr(json_expr("$.message", None), pattern.lit());
+        let (left, right) = binary(&expr);
+        assert_eq!(
+            FulltextIndexApplierBuilder::expr_to_regex(&json, left, right)
+                .unwrap()
+                .map(|(target, _)| target),
+            Some(IndexTarget::new_json_path(3, vec!["message".into()]).unwrap())
+        );
     }
 
     #[test]

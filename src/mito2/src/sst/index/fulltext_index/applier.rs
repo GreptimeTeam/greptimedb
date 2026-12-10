@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common_base::range_read::RangeReader;
-use common_base::term_token::{extract_like_probes, extract_term_probes};
+use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
@@ -432,7 +432,10 @@ impl FulltextIndexApplier {
         let mut applied = false;
 
         for (target, request) in requests.iter() {
-            if request.terms.is_empty() && request.likes.is_empty() && request.or_groups.is_empty()
+            if request.terms.is_empty()
+                && request.likes.is_empty()
+                && request.regexes.is_empty()
+                && request.or_groups.is_empty()
             {
                 continue;
             }
@@ -578,9 +581,10 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Converts terms, `LIKE` patterns and `OR` groups to predicates.
+    /// Converts terms, `LIKE` patterns, regex patterns and `OR` groups to predicates.
     ///
-    /// Each term token or `LIKE` token becomes its own predicate, so those are conjoined.
+    /// Each term token, `LIKE` token or regex token becomes its own predicate, so
+    /// those are conjoined.
     ///
     /// An `OR` group is distributed into CNF. A branch of several probes needs all of
     /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
@@ -606,10 +610,14 @@ impl FulltextIndexApplier {
             .likes
             .iter()
             .flat_map(|like| probes(like.col_lowered, extract_like_probes(&like.pattern)));
+        let regex_probes = request
+            .regexes
+            .iter()
+            .flat_map(|regex| probes(regex.col_lowered, extract_regex_probes(&regex.pattern)));
 
         // Predicates are conjoined, so a probe set repeated across them is redundant.
         let mut lists = HashSet::new();
-        for probe in term_probes.chain(like_probes) {
+        for probe in term_probes.chain(like_probes).chain(regex_probes) {
             lists.insert(iter::once(probe).collect::<BTreeSet<_>>());
         }
         'groups: for group in &request.or_groups {
@@ -944,7 +952,7 @@ mod tests {
     use super::*;
     use crate::cache::index::result_cache::PredicateKey;
     use crate::sst::index::fulltext_index::applier::builder::{
-        FulltextLike, FulltextTerm, OrBranch,
+        FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
     };
 
     #[test]
@@ -1081,10 +1089,12 @@ mod tests {
         assert!(applier.compatible_requests_for_sst(&disabled).is_some());
     }
 
-    /// A `matches_term` or `LIKE` predicate on `col`, or on `lower(col)` when `lowered`.
+    /// A `matches_term`, `LIKE` or `~` predicate on `col`, or on `lower(col)` when
+    /// `lowered`.
     enum Predicate<'a> {
         Term(&'a str),
         Like(&'a str),
+        Regex(&'a str),
         LowerTerm(&'a str),
         LowerLike(&'a str),
     }
@@ -1102,6 +1112,7 @@ mod tests {
             match self {
                 Predicate::Term(term) => MatchesTermFinder::new(term).find(text),
                 Predicate::Like(pattern) => like_matches(text, pattern),
+                Predicate::Regex(pattern) => regex::Regex::new(pattern).unwrap().is_match(text),
                 Predicate::LowerTerm(term) => {
                     MatchesTermFinder::new(term).find(&text.to_lowercase())
                 }
@@ -1111,20 +1122,28 @@ mod tests {
 
         fn request(&self) -> FulltextRequest {
             let mut request = FulltextRequest::default();
-            let (term, like, col_lowered) = match *self {
-                Predicate::Term(term) => (Some(term), None, false),
-                Predicate::Like(pattern) => (None, Some(pattern), false),
-                Predicate::LowerTerm(term) => (Some(term), None, true),
-                Predicate::LowerLike(pattern) => (None, Some(pattern), true),
-            };
-            request.terms.extend(term.map(|term| FulltextTerm {
-                col_lowered,
-                term: term.to_string(),
-            }));
-            request.likes.extend(like.map(|pattern| FulltextLike {
-                col_lowered,
-                pattern: pattern.to_string(),
-            }));
+            let col_lowered = !matches!(
+                self,
+                Predicate::Term(_) | Predicate::Like(_) | Predicate::Regex(_)
+            );
+            match *self {
+                Predicate::Term(term) | Predicate::LowerTerm(term) => {
+                    request.terms.push(FulltextTerm {
+                        col_lowered,
+                        term: term.to_string(),
+                    })
+                }
+                Predicate::Like(pattern) | Predicate::LowerLike(pattern) => {
+                    request.likes.push(FulltextLike {
+                        col_lowered,
+                        pattern: pattern.to_string(),
+                    })
+                }
+                Predicate::Regex(pattern) => request.regexes.push(FulltextRegex {
+                    col_lowered,
+                    pattern: pattern.to_string(),
+                }),
+            }
             request
         }
 
@@ -1309,6 +1328,325 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_regex_probes_keep_matching_rows() {
+        // (text, regex, whether the regex yields probes)
+        let cases = [
+            ("code=alpha status", "code=alpha status", true),
+            ("timeout while connecting", "timeout while connecting", true),
+            ("code=alpha status", "code=alpha status$", true),
+            ("code=alpha status", "^code=alpha status$", true),
+            // `~` matches anywhere, so a literal's edge is no proof of a token.
+            ("connection refused", "connection refused", false),
+            ("refused", "refuse", false),
+            ("code=alpha status", "alpha", false),
+            ("code=alpha status", "code=[a-z]+ status", false),
+            ("code=alpha status", "code=.* status", false),
+            ("code=alpha status", r"\bcode\b", false),
+            // Alternations keep only what every branch requires.
+            ("x alpha y", "x alpha y|z beta w", false),
+            ("x alpha y", "x alpha y|z alpha w", true),
+            // A repetition merges the body with the next copy, so `code (?:alpha)+
+            // status` prunes nothing: `alphaalpha` is one token.
+            ("code alphaalpha status", "code (?:alpha)+ status", false),
+            // A repetition with a minimum of zero can skip its body.
+            ("code alpha status", "code (?:alpha){1,3} status", false),
+            ("codealpha status", "code(?:alpha)* status", false),
+            // Case-insensitive patterns match text without their own characters.
+            ("code=alpha status", "(?i)code=alpha status", false),
+            ("错误error日志", "错误error日志", true),
+        ];
+        for (text, pattern, has_probes) in cases {
+            let predicate = Predicate::Regex(pattern);
+            assert!(predicate.eval(text), "case doesn't match: {text:?}");
+            assert_eq!(
+                predicate.assert_probes_indexed(text) > 0,
+                has_probes,
+                "text: {text:?}, pattern: {pattern:?}"
+            );
+        }
+    }
+
+    /// Random regexes cut from one text, checked like
+    /// `test_probes_keep_matching_rows_random`: every probe of a pattern that matches
+    /// `text` has to be a token of `text`.
+    ///
+    /// The patterns here are derived from the text they are checked against, so this
+    /// covers escaping, classes, anchors and `` but cannot reach a pattern matching a
+    /// *different* text than the one it was cut from.
+    /// `test_regex_probes_hold_for_every_matching_text` generates the patterns first and
+    /// expands them into several matching texts, and is the soundness check.
+    #[test]
+    fn test_regex_probes_keep_matching_rows_random() {
+        // Word characters of every class, separators, and the metacharacters a
+        // pattern has to escape. `\u{130}` is left out because lowercasing it
+        // changes both length and class.
+        const ALPHABET: &[char] = &[
+            'a', 'b', 'A', '1', '_', '-', ' ', '.', ':', '*', '+', '(', ')', '|', '[', ']', '\\',
+            '^', '$', '错', '误', '汉', 'é', 'Д', 'Σ',
+        ];
+        let mut rng = StdRng::seed_from_u64(7);
+        let random_char = |rng: &mut StdRng| ALPHABET[rng.random_range(0..ALPHABET.len())];
+
+        let mut matched = 0;
+        let mut probed = 0;
+        for _ in 0..20000 {
+            let text = (0..rng.random_range(0..10))
+                .map(|_| random_char(&mut rng))
+                .collect::<String>();
+            let chars = text.chars().collect::<Vec<_>>();
+            let start = rng.random_range(0..=chars.len());
+            let end = rng.random_range(start..=chars.len());
+
+            // Every construct below matches the character it replaces, so the pattern
+            // matches the slice it was built from.
+            let mut pattern = String::new();
+            if start == 0 && rng.random_bool(0.4) {
+                pattern.push('^');
+            }
+            for &c in &chars[start..end] {
+                let escaped = regex::escape(&c.to_string());
+                match rng.random_range(0..8) {
+                    0 => pattern.push('.'),
+                    1 => pattern.push_str(&format!("[{escaped}]")),
+                    2 => pattern.push_str(&format!("(?:{escaped}|[ab])")),
+                    3 => pattern.push_str(&format!("(?:{escaped})+")),
+                    4 => pattern.push_str(&format!("(?:{escaped})*")),
+                    5 => pattern.push_str(&format!("(?:{escaped}){{0,2}}")),
+                    6 => pattern.push_str(&format!(r"\b{escaped}\b")),
+                    _ => pattern.push_str(&escaped),
+                }
+            }
+            if end == chars.len() && rng.random_bool(0.4) {
+                pattern.push('$');
+            }
+            if rng.random_bool(0.2) {
+                pattern = format!("(?:{pattern}|{pattern})");
+            }
+
+            let Ok(compiled) = regex::Regex::new(&pattern) else {
+                continue;
+            };
+            if !compiled.is_match(&text) {
+                continue;
+            }
+            matched += 1;
+            let predicate = Predicate::Regex(&pattern);
+            assert!(predicate.eval(&text));
+            probed += usize::from(predicate.assert_probes_indexed(&text) > 0);
+        }
+        // A generator that stops matching would pass without checking anything. Only a
+        // literal run bracketed by the pattern's own separators probes here, so this
+        // corpus probes rarely; `test_regex_probes_hold_for_every_matching_text` is the
+        // denser one.
+        assert!(matched > 1000, "matched: {matched}");
+        assert!(probed > 50, "probed: {probed}");
+    }
+
+    /// A small regex tree, rendered both to a pattern and to texts that match it.
+    ///
+    /// [`Self::expand`] only builds texts the pattern matches by construction, which
+    /// lets one pattern be checked against several matching texts: repeats expand to
+    /// one, two or three copies, a class to one of its characters and an alternation
+    /// to one branch.
+    enum RegexNode {
+        Literal(String),
+        Class(Vec<char>),
+        Any,
+        Concat(Vec<RegexNode>),
+        Alt(Vec<RegexNode>),
+        Repeat {
+            body: Box<RegexNode>,
+            min: u32,
+            max: Option<u32>,
+        },
+    }
+
+    impl RegexNode {
+        fn render(&self) -> String {
+            match self {
+                RegexNode::Literal(text) => regex::escape(text),
+                RegexNode::Class(chars) => format!(
+                    "[{}]",
+                    chars
+                        .iter()
+                        .map(|c| regex::escape(&c.to_string()))
+                        .collect::<String>()
+                ),
+                RegexNode::Any => ".".to_string(),
+                RegexNode::Concat(children) => children.iter().map(RegexNode::render).collect(),
+                RegexNode::Alt(branches) => format!(
+                    "(?:{})",
+                    branches
+                        .iter()
+                        .map(RegexNode::render)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                ),
+                RegexNode::Repeat { body, min, max } => match max {
+                    None => format!("(?:{}){{{},}}", body.render(), min),
+                    Some(max) => format!("(?:{}){{{},{}}}", body.render(), min, max),
+                },
+            }
+        }
+
+        fn expand(&self, variant: usize) -> String {
+            match self {
+                RegexNode::Literal(text) => text.clone(),
+                RegexNode::Class(chars) => chars[variant % chars.len()].to_string(),
+                RegexNode::Any => "x".to_string(),
+                RegexNode::Concat(children) => children.iter().map(|c| c.expand(variant)).collect(),
+                RegexNode::Alt(branches) => branches[variant % branches.len()].expand(variant),
+                RegexNode::Repeat { body, min, max } => {
+                    let upper = max.unwrap_or(min + 2).min(min + 2);
+                    let count = min + variant as u32 % (upper - min + 1);
+                    (0..count).map(|_| body.expand(variant)).collect()
+                }
+            }
+        }
+    }
+
+    /// Word characters of every class and the separators between them.
+    const REGEX_WORD_CHARS: &[char] = &['a', 'b', 'A', '1', 'é', 'Д', 'Σ', '错', '误'];
+    const REGEX_SEPARATOR_CHARS: &[char] = &[
+        ' ', '.', '-', '=', ':', '_', '|', '(', ')', '*', '\\', '^', '$', '[', ']',
+    ];
+
+    fn pick(rng: &mut StdRng, alphabet: &[char]) -> char {
+        alphabet[rng.random_range(0..alphabet.len())]
+    }
+
+    fn random_word(rng: &mut StdRng) -> String {
+        (0..rng.random_range(1..=3))
+            .map(|_| pick(rng, REGEX_WORD_CHARS))
+            .collect()
+    }
+
+    fn random_repeat_range(rng: &mut StdRng, min: u32) -> Option<u32> {
+        match rng.random_range(0..3) {
+            0 => None,
+            1 => Some(min + 1),
+            _ => Some(min + 2),
+        }
+    }
+
+    fn random_regex_node(rng: &mut StdRng, depth: usize) -> RegexNode {
+        let separator_run = |rng: &mut StdRng| {
+            (0..rng.random_range(0..=2))
+                .map(|_| pick(rng, REGEX_SEPARATOR_CHARS))
+                .collect::<String>()
+        };
+        if depth == 0 {
+            return RegexNode::Literal(random_word(rng));
+        }
+        match rng.random_range(0..12) {
+            0..=2 => RegexNode::Literal(random_word(rng)),
+            3 => RegexNode::Literal(separator_run(rng)),
+            4 => RegexNode::Class(
+                (0..rng.random_range(1..=3))
+                    .map(|_| pick(rng, REGEX_WORD_CHARS))
+                    .collect(),
+            ),
+            5 => RegexNode::Any,
+            6 => RegexNode::Concat(
+                (0..rng.random_range(2..=3))
+                    .map(|_| random_regex_node(rng, depth - 1))
+                    .collect(),
+            ),
+            7 => RegexNode::Alt(vec![
+                random_regex_node(rng, depth - 1),
+                random_regex_node(rng, depth - 1),
+            ]),
+            _ => {
+                let min = [0, 1, 2][rng.random_range(0..3)];
+                let body = if rng.random_bool(0.7) {
+                    RegexNode::Literal(random_word(rng))
+                } else {
+                    random_regex_node(rng, depth - 1)
+                };
+                RegexNode::Repeat {
+                    body: Box::new(body),
+                    min,
+                    max: random_repeat_range(rng, min),
+                }
+            }
+        }
+    }
+
+    /// Every probe of a generated pattern must be a token of every text the pattern
+    /// matches.
+    ///
+    /// `test_regex_probes_keep_matching_rows_random` derives patterns from one text, so
+    /// it can only check that extraction agrees with the text the pattern was cut from,
+    /// and it repeats single characters only. Here the pattern comes first and is
+    /// expanded into several matching texts, so a quantifier over a multi-character word
+    /// is checked against both `word` and `wordword`, where the body's edge run is not a
+    /// token.
+    #[test]
+    fn test_regex_probes_hold_for_every_matching_text() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut texts_matched = 0;
+        let mut probed = 0;
+        for _ in 0..4000 {
+            // Half of the patterns are shaped like `X (?:word)+ Y`: a multi-character
+            // body repeated right next to the separators that would otherwise make its
+            // edge run look like a whole token.
+            let node = if rng.random_bool(0.5) {
+                let min = [1, 1, 2, 2][rng.random_range(0..4)];
+                let separator_run = |rng: &mut StdRng| {
+                    (1..=rng.random_range(1..=2))
+                        .map(|_| pick(rng, REGEX_SEPARATOR_CHARS))
+                        .collect::<String>()
+                };
+                RegexNode::Concat(vec![
+                    RegexNode::Literal(separator_run(&mut rng)),
+                    RegexNode::Repeat {
+                        body: Box::new(RegexNode::Literal(random_word(&mut rng))),
+                        min,
+                        max: random_repeat_range(&mut rng, min),
+                    },
+                    RegexNode::Literal(separator_run(&mut rng)),
+                ])
+            } else {
+                random_regex_node(&mut rng, 3)
+            };
+            let body = node.render();
+            for variant in 0..3 {
+                let text = node.expand(variant);
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                let first_is_word = text.chars().next().is_some_and(is_word);
+                let last_is_word = text.chars().next_back().is_some_and(is_word);
+                // `^`, `$` and `\b` hold at the edges of the expansion, so adding them
+                // keeps the match while covering anchors and word boundaries.
+                let mut patterns = vec![body.clone()];
+                if first_is_word {
+                    patterns.push(format!("^{body}"));
+                    patterns.push(format!(r"\b{body}"));
+                }
+                if last_is_word {
+                    patterns.push(format!("{body}$"));
+                    patterns.push(format!(r"{body}\b"));
+                }
+                if first_is_word && last_is_word {
+                    patterns.push(format!(r"^\b{body}\b$"));
+                }
+                for pattern in patterns {
+                    let regex = regex::Regex::new(&pattern).unwrap();
+                    assert!(
+                        regex.is_match(&text),
+                        "the expansion must match: {pattern:?} vs {text:?}"
+                    );
+                    texts_matched += 1;
+                    let predicate = Predicate::Regex(&pattern);
+                    probed += usize::from(predicate.assert_probes_indexed(&text) > 0);
+                }
+            }
+        }
+        // A generator that stops producing matches or probes would check nothing.
+        assert!(texts_matched > 4000, "texts: {texts_matched}");
+        assert!(probed > 100, "probes: {probed}");
     }
 
     fn test_config(case_sensitive: bool) -> Config {
