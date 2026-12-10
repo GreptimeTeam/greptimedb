@@ -73,7 +73,7 @@ fn report_unknown_file_keys<T: ServerConfig>(
     }
     crate::options::defer_unknown_config_error(format!(
         "Ignoring unknown configuration keys in {path:?}: {keys}. \
-         Start with --strict to reject them."
+         Start the server with --strict to reject them."
     ));
     Ok(())
 }
