@@ -665,7 +665,7 @@ impl StatementExecutor {
         );
 
         let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
-        validate_partition_columns(create_table, &partition_cols)?;
+        validate_new_table_partition_columns(create_table, &partition_cols)?;
         let mut table_info = create_table_info(create_table, partition_cols)?;
 
         let resp = self
@@ -2592,7 +2592,7 @@ impl StatementExecutor {
 /// that key, two rows sharing the same key can hash/range into different regions and
 /// both survive. Append-only tables keep duplicates by design, so they are free to
 /// partition on any column.
-fn ensure_partition_columns_in_dedup_key(
+fn validate_partition_columns_in_dedup_key(
     table: &str,
     dedup_columns: &HashSet<&str>,
     partition_cols: &[String],
@@ -2611,11 +2611,11 @@ fn ensure_partition_columns_in_dedup_key(
 }
 
 /// CREATE-side entry: validates the partition columns of a table that does not exist yet.
-fn validate_partition_columns(
+fn validate_new_table_partition_columns(
     create_table: &CreateTableExpr,
     partition_cols: &[String],
 ) -> Result<()> {
-    if is_append_only(
+    if keeps_duplicate_rows(
         &create_table.engine,
         create_table
             .table_options
@@ -2631,7 +2631,11 @@ fn validate_partition_columns(
         .map(String::as_str)
         .collect();
     dedup_columns.insert(create_table.time_index.as_str());
-    ensure_partition_columns_in_dedup_key(&create_table.table_name, &dedup_columns, partition_cols)
+    validate_partition_columns_in_dedup_key(
+        &create_table.table_name,
+        &dedup_columns,
+        partition_cols,
+    )
 }
 
 /// ALTER-side entry: validates the target partition columns of an existing table.
@@ -2645,7 +2649,7 @@ fn validate_table_partition_columns(
 ) -> Result<()> {
     let meta = &table_info.meta;
     let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
-    if is_append_only(&meta.engine, append_mode.map(String::as_str)) {
+    if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
         return Ok(());
     }
 
@@ -2671,11 +2675,11 @@ fn validate_table_partition_columns(
             }
         }
     }
-    ensure_partition_columns_in_dedup_key(&table_info.name, &dedup_columns, partition_cols)
+    validate_partition_columns_in_dedup_key(&table_info.name, &dedup_columns, partition_cols)
 }
 
 /// Returns whether the table keeps duplicate rows instead of deduplicating them.
-fn is_append_only(engine: &str, append_mode: Option<&str>) -> bool {
+fn keeps_duplicate_rows(engine: &str, append_mode: Option<&str>) -> bool {
     engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
 }
 
@@ -4134,7 +4138,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
-    fn test_validate_partition_columns() {
+    fn test_validate_new_table_partition_columns() {
         let create_table = CreateTableExpr {
             table_name: "my_table".to_string(),
             time_index: "ts".to_string(),
@@ -4148,10 +4152,11 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             vec!["b".to_string(), "a".to_string()],
             vec!["ts".to_string()],
         ] {
-            validate_partition_columns(&create_table, &partition_columns).unwrap();
+            validate_new_table_partition_columns(&create_table, &partition_columns).unwrap();
         }
 
-        let err = validate_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
+        let err =
+            validate_new_table_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Invalid partition columns for table 'my_table', reason: partition column \
@@ -4164,20 +4169,20 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         append_only
             .table_options
             .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
-        assert!(is_append_only(
+        assert!(keeps_duplicate_rows(
             &append_only.engine,
             append_only
                 .table_options
                 .get(APPEND_MODE_KEY)
                 .map(String::as_str)
         ));
-        validate_partition_columns(&append_only, &["c".to_string()]).unwrap();
+        validate_new_table_partition_columns(&append_only, &["c".to_string()]).unwrap();
 
         // The file engine never deduplicates rows.
         let mut file_engine = create_table.clone();
         file_engine.engine = FILE_ENGINE.to_string();
-        assert!(is_append_only(&file_engine.engine, None));
-        validate_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+        assert!(keeps_duplicate_rows(&file_engine.engine, None));
+        validate_new_table_partition_columns(&file_engine, &["c".to_string()]).unwrap();
     }
 
     #[test]
