@@ -1,0 +1,28 @@
+src/mito2/src/compaction/scheduler_test.rs
+  s_17057bba187655::t_ce8ba24ea2782e 1461
+src/mito2/src/metrics.rs
+  s_17057bba187655::t_ce8ba24ea2782e 603-615
+src/mito2/src/worker/handle_compaction.rs
+  s_17057bba187655::t_ce8ba24ea2782e 24-28,38-52,69,85-87,256
+  s_17057bba187655::t_5c8304da9f4991 257
+src/mito2/src/compaction/task.rs
+  s_17057bba187655::t_ce8ba24ea2782e 193,275
+src/mito2/src/request.rs
+  s_17057bba187655::t_ce8ba24ea2782e 1462
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ebede34a538f70360c3467751a45715e4d783a75",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
