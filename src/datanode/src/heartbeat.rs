@@ -671,6 +671,13 @@ mod tests {
     use common_meta::rpc::store::PutRequest;
     use common_stat::ResourceStatImpl;
     use meta_client::client::MetaClientBuilder;
+    use mito2::engine::MitoEngine;
+    use mito2::test_util::{
+        CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema,
+    };
+    use store_api::region_engine::{RegionEngine, RegionStatistic};
+    use store_api::region_request::RegionRequest;
+    use store_api::storage::RegionId;
 
     use super::*;
     use crate::tests::mock_region_server;
@@ -719,17 +726,16 @@ mod tests {
         kv_backend
     }
 
-    #[tokio::test]
-    async fn test_region_reports_continue_during_storage_stats_refresh() {
+    async fn with_paused_heartbeat_refresh(
+        engine: Arc<MitoEngine>,
+        id: RegionId,
+        check: impl AsyncFnOnce(&mut mpsc::UnboundedReceiver<HeartbeatRequest>),
+    ) {
         use api::v1::meta::heartbeat_server::{Heartbeat, HeartbeatServer};
         use api::v1::meta::{
             AskLeaderRequest, AskLeaderResponse, HeartbeatResponse, ResponseHeader,
         };
         use futures::stream::{BoxStream, unfold};
-        use mito2::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
-        use store_api::region_engine::{RegionEngine, RegionStatistic};
-        use store_api::region_request::RegionRequest;
-        use store_api::storage::RegionId;
         use tonic::{Request, Response, Status, Streaming};
 
         struct RecordingHeartbeatServer {
@@ -801,18 +807,6 @@ mod tests {
         let mut client = MetaClientBuilder::datanode_default_options(NODE_ID).build();
         client.start(&[addr]).await.unwrap();
 
-        let mut env = TestEnv::new().await;
-        let engine = Arc::new(env.create_engine(Default::default()).await);
-        let id = RegionId::new(1024, 27);
-        let create = CreateRequestBuilder::new().build();
-        let rows = api::v1::Rows {
-            schema: rows_schema(&create),
-            rows: build_rows(0, 1),
-        };
-        engine
-            .handle_request(id, RegionRequest::Create(create))
-            .await
-            .unwrap();
         let mut server = mock_region_server();
         server.register_engine(engine.clone());
         server.register_test_region(id, engine.clone());
@@ -845,27 +839,143 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             task.start(receiver, None).await.unwrap();
             refresh_started.notified().await;
-            put_rows(&engine, id, rows).await;
-            assert_eq!(engine.region_statistic(id).unwrap().num_rows, 1);
-            // Ignore any report already received before the refresh started.
-            while reports_rx.try_recv().is_ok() {}
-            for _ in 0..2 {
-                let report = reports_rx.recv().await.unwrap();
-                assert_eq!(report.region_stats.len(), 1);
-                let stat = &report.region_stats[0];
-                assert_eq!(stat.region_id, id.as_u64());
-                let usage =
-                    RegionStatistic::deserialize_from_slice(&stat.extensions[REGION_STATISTIC_KEY])
-                        .unwrap();
-                assert_eq!(usage.num_rows, 0);
-            }
+            check(&mut reports_rx).await;
         })
         .await
         .unwrap();
         task.close().unwrap();
         drop(release_tx);
         grpc.abort();
+    }
+
+    async fn next_reported_stats(
+        reports: &mut mpsc::UnboundedReceiver<HeartbeatRequest>,
+        id: RegionId,
+    ) -> RegionStatistic {
+        let report = reports.recv().await.unwrap();
+        assert_eq!(report.region_stats.len(), 1);
+        let stat = &report.region_stats[0];
+        assert_eq!(stat.region_id, id.as_u64());
+        RegionStatistic::deserialize_from_slice(&stat.extensions[REGION_STATISTIC_KEY]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_region_reports_continue_during_storage_stats_refresh() {
+        let mut env = TestEnv::new().await;
+        let engine = Arc::new(env.create_engine(Default::default()).await);
+        let id = RegionId::new(1024, 27);
+        let create = CreateRequestBuilder::new().build();
+        let rows = api::v1::Rows {
+            schema: rows_schema(&create),
+            rows: build_rows(0, 1),
+        };
+        engine
+            .handle_request(id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        with_paused_heartbeat_refresh(engine.clone(), id, async |reports| {
+            put_rows(&engine, id, rows).await;
+            assert_eq!(engine.region_statistic(id).unwrap().num_rows, 1);
+            while reports.try_recv().is_ok() {}
+            for _ in 0..2 {
+                assert_eq!(next_reported_stats(reports, id).await.num_rows, 0);
+            }
+        })
+        .await;
         engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_after_follower_sync_and_wal_replay() {
+        use common_wal::config::object_store::{FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
+        use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
+        use store_api::region_request::{PathType, RegionOpenRequest};
+
+        let mut env = TestEnv::new().await;
+        let config = ObjectStoreWalConfig::default();
+        let (leader, store) = env
+            .create_engine_with_object_store_wal(Default::default(), &config)
+            .await;
+        let follower = Arc::new(
+            env.create_engine_with_log_store(Default::default(), store)
+                .await,
+        );
+        let id = RegionId::new(1024, 27);
+        let wal = WalOptions::ObjectStore(ObjectStoreWalOptions::new(
+            config.node_prefix(0, FIXED_DIRECTORY_GENERATION),
+        ));
+        let create = CreateRequestBuilder::new()
+            .insert_option(WAL_OPTIONS_KEY, &serde_json::to_string(&wal).unwrap())
+            .build();
+        let schema = rows_schema(&create);
+        let open = RegionOpenRequest {
+            engine: String::new(),
+            table_dir: create.table_dir.clone(),
+            options: create.options.clone(),
+            path_type: PathType::Bare,
+            skip_wal_replay: true,
+            checkpoint: None,
+            requirements: Default::default(),
+        };
+        leader
+            .handle_request(id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        follower
+            .handle_request(id, RegionRequest::Open(open))
+            .await
+            .unwrap();
+
+        put_rows(
+            &leader,
+            id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows: build_rows(0, 1),
+            },
+        )
+        .await;
+        flush_region(&leader, id, None).await;
+        put_rows(
+            &leader,
+            id,
+            api::v1::Rows {
+                schema,
+                rows: build_rows(1, 2),
+            },
+        )
+        .await;
+        let manifest = leader.region_statistic(id).unwrap().manifest;
+        with_paused_heartbeat_refresh(follower.clone(), id, async |reports| {
+            assert_eq!(next_reported_stats(reports, id).await.num_rows, 0);
+            follower
+                .sync_region(id, manifest.clone().into())
+                .await
+                .unwrap();
+            follower
+                .handle_request(id, RegionRequest::Catchup(Default::default()))
+                .await
+                .unwrap();
+            let live = follower.region_statistic(id).unwrap();
+            assert_eq!((live.num_rows, live.sst_num), (2, 1));
+            assert!(live.memtable_size > 0);
+
+            // An older report may already be in flight. The refresh stays parked throughout.
+            loop {
+                let reported = next_reported_stats(reports, id).await;
+                if reported.manifest == manifest && reported.num_rows == live.num_rows {
+                    assert_eq!(reported.sst_num, live.sst_num);
+                    assert_eq!(reported.sst_size, live.sst_size);
+                    assert_eq!(reported.memtable_size, live.memtable_size);
+                    assert_eq!(reported.min_timestamp, live.min_timestamp);
+                    assert_eq!(reported.max_timestamp, live.max_timestamp);
+                    break;
+                }
+            }
+        })
+        .await;
+        follower.stop().await.unwrap();
+        leader.stop().await.unwrap();
     }
 
     #[tokio::test]

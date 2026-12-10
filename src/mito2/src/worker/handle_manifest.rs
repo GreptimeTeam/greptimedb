@@ -41,7 +41,7 @@ use crate::manifest::action::{
 use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::WRITE_CACHE_INFLIGHT_DOWNLOAD;
 use crate::region::opener::{
-    RegionLoadCacheTask, sanitize_region_options, version_builder_from_manifest_fields,
+    RegionLoadCacheTask, build_version_from_manifest, sanitize_region_options,
 };
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
@@ -322,15 +322,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Here it assumes the leader has backfilled the partition_expr of the metadata.
         let metadata = manifest.metadata.clone();
 
-        let version =
-            version_builder_from_manifest_fields(&manifest, metadata, new_mutable, region_options)
-                .add_series_indexes(
-                    region.file_purger.clone(),
-                    manifest.series_indexes.values().cloned(),
-                )
-                .add_files(region.file_purger.clone(), manifest.files.values().cloned())
-                .build();
-        region.version_control.overwrite_current(Arc::new(version));
+        let (version, sst_stats) = build_version_from_manifest(
+            region_id,
+            &manifest,
+            metadata,
+            new_mutable,
+            region_options,
+            region.file_purger.clone(),
+        );
+        region.install_synced_version(Arc::new(version), sst_stats);
         // Restore last sequence from the manifest.
         if let Some(sequence) = manifest.committed_sequence {
             region.version_control.update_last_sequence(sequence);

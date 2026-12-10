@@ -103,6 +103,10 @@ async fn test_sync_after_flush_region_with_format(flat_format: bool) {
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
+    engine
+        .get_region(region_id)
+        .unwrap()
+        .assert_heartbeat_ssts_cached();
     let rows = Rows {
         schema: column_schemas,
         rows: build_rows(0, 3),
@@ -164,13 +168,19 @@ async fn test_sync_after_flush_region_with_format(flat_format: bool) {
     let err = err.as_any().downcast_ref::<Error>().unwrap();
     assert_matches!(err, Error::InstallManifestTo { .. });
 
-    let manifest_info = RegionManifestInfo::mito(1, 0, 0);
-    follower_engine
-        .sync_region(region_id, manifest_info.into())
-        .await
-        .unwrap();
-    common_telemetry::info!("Scan the region on the follower engine after sync");
     let follower = follower_engine.get_region(region_id).unwrap();
+    for _ in 0..2 {
+        let manifest_info = RegionManifestInfo::mito(1, 0, 0);
+        follower_engine
+            .sync_region(region_id, manifest_info.into())
+            .await
+            .unwrap();
+        let stats = follower.heartbeat_statistic();
+        assert_eq!(3, stats.num_rows);
+        assert_eq!(1, stats.sst_num);
+        follower.assert_heartbeat_ssts_cached();
+    }
+    common_telemetry::info!("Scan the region on the follower engine after sync");
     assert_eq!(follower.version_control.current().last_sequence, 3);
     // Sync does not update committed sequence or entry id.
     assert_eq!(follower.version_control.committed_sequence(), 0);

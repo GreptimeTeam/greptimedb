@@ -76,7 +76,7 @@ use crate::request::OptionOutputTx;
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle};
-use crate::sst::file_purger::create_file_purger;
+use crate::sst::file_purger::{FilePurgerRef, create_file_purger};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
@@ -469,6 +469,8 @@ impl RegionOpener {
         ));
         let now = self.time_provider.current_time_millis();
 
+        let storage_stats =
+            StorageStatsSnapshot::new(&version_control.current().version, SstStatistics::default());
         Ok(Arc::new(MitoRegion {
             region_id,
             compaction_state: Default::default(),
@@ -494,7 +496,7 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(flushed_entry_id),
-            storage_stats: Default::default(),
+            storage_stats: storage_stats.into(),
             region_stats: RegionStats::new(),
             stats: self.stats,
         }))
@@ -630,27 +632,14 @@ impl RegionOpener {
         let mutable =
             TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
 
-        // Updates region options by manifest before creating version.
-        let mut sst_stats = SstStatistics::default();
-        let version =
-            version_builder_from_manifest_fields(&manifest, metadata, mutable, region_options)
-                .add_series_indexes(
-                    file_purger.clone(),
-                    manifest
-                        .series_indexes
-                        .values()
-                        .cloned()
-                        .inspect(|meta| sst_stats.add_series_index(region_id, meta)),
-                )
-                .add_files(
-                    file_purger.clone(),
-                    manifest
-                        .files
-                        .values()
-                        .cloned()
-                        .inspect(|meta| sst_stats.add_file(region_id, meta)),
-                )
-                .build();
+        let (version, sst_stats) = build_version_from_manifest(
+            region_id,
+            &manifest,
+            metadata,
+            mutable,
+            region_options,
+            file_purger.clone(),
+        );
         let flushed_entry_id = version.flushed_entry_id;
         let version_control = Arc::new(VersionControl::new(version));
 
@@ -826,14 +815,17 @@ fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -
         || object_store.info().scheme() == object_store::services::FS_SCHEME
 }
 
-/// Restores the version fields other than files and series indexes.
-pub(crate) fn version_builder_from_manifest_fields(
+/// Restores a version and collects its SST statistics while installing the manifest files.
+pub(crate) fn build_version_from_manifest(
+    region_id: RegionId,
     manifest: &RegionManifest,
     metadata: RegionMetadataRef,
     mutable: TimePartitions,
     region_options: RegionOptions,
-) -> VersionBuilder {
-    VersionBuilder::new(metadata, mutable)
+    file_purger: FilePurgerRef,
+) -> (Version, SstStatistics) {
+    let mut sst_stats = SstStatistics::default();
+    let version = VersionBuilder::new(metadata, mutable)
         .flushed_entry_id(manifest.flushed_entry_id)
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
@@ -841,6 +833,24 @@ pub(crate) fn version_builder_from_manifest_fields(
         .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
         .pending_tails(manifest.pending_tails.clone())
+        .add_series_indexes(
+            file_purger.clone(),
+            manifest
+                .series_indexes
+                .values()
+                .cloned()
+                .inspect(|meta| sst_stats.add_series_index(region_id, meta)),
+        )
+        .add_files(
+            file_purger,
+            manifest
+                .files
+                .values()
+                .cloned()
+                .inspect(|meta| sst_stats.add_file(region_id, meta)),
+        )
+        .build();
+    (version, sst_stats)
 }
 
 /// Updates region options by persistent options.

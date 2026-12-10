@@ -349,7 +349,7 @@ struct StorageStatsSnapshot {
     sst_stats: SstStatistics,
     /// Combined storage statistics reported by heartbeats.
     storage_stats: RegionStorageStats,
-    /// A catchup can publish a newer memtable sample while a periodic scan is running.
+    /// Prevents an older scan from overwriting a sample published by a later refresh, sync or catchup.
     generation: u64,
 }
 
@@ -1176,6 +1176,17 @@ impl MitoRegion {
                 snapshot.storage_stats = memtable_stats.with_sst_stats(sst_stats);
             }
         }
+    }
+
+    /// Installs a follower's synced version and publishes its sample before sync completes.
+    pub(crate) fn install_synced_version(&self, version: VersionRef, sst_stats: SstStatistics) {
+        let sample = StorageStatsSnapshot::new(&version, sst_stats);
+        self.version_control.overwrite_current(version);
+        let mut snapshot = self.storage_stats.lock().unwrap();
+        *snapshot = StorageStatsSnapshot {
+            generation: snapshot.generation + 1,
+            ..sample
+        };
     }
 
     /// Publishes replayed memtable statistics if the region already has current SST
@@ -3581,6 +3592,43 @@ mod tests {
 
     async fn build_test_region(env: &SchedulerEnv) -> MitoRegion {
         build_test_region_with_checkpoint_distance(env, 10).await
+    }
+
+    impl MitoRegion {
+        pub(crate) fn assert_heartbeat_ssts_cached(self: &Arc<Self>) {
+            Self::refresh_storage_stats_with(&Arc::downgrade(self), |_, _| {
+                panic!("unexpected SST scan after publishing a version")
+            });
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::sync_only(false)]
+    #[case::refresh_after_sync(true)]
+    #[tokio::test]
+    async fn test_synced_storage_stats_survive_older_scan(#[case] refresh_after_sync: bool) {
+        let env = SchedulerEnv::new().await;
+        let region = Arc::new(build_test_region(&env).await);
+        let file = super::FileMeta {
+            region_id: region.region_id,
+            num_rows: 7,
+            ..Default::default()
+        };
+        MitoRegion::refresh_storage_stats_with(&Arc::downgrade(&region), |id, old_ssts| {
+            let version = Arc::new(
+                super::version::VersionBuilder::from_version(region.version())
+                    .add_files(region.file_purger.clone(), std::iter::once(file))
+                    .build(),
+            );
+            let stats = version.ssts.statistics(id);
+            region.install_synced_version(version, stats);
+            if refresh_after_sync {
+                region.assert_heartbeat_ssts_cached();
+            }
+            old_ssts.statistics(id)
+        });
+
+        assert_eq!(7, region.heartbeat_statistic().num_rows);
     }
 
     #[tokio::test]
