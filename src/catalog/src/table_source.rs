@@ -47,6 +47,7 @@ pub struct DfTableSourceProvider {
     default_schema: String,
     query_ctx: QueryContextRef,
     plan_decoder: SubstraitPlanDecoderRef,
+    #[allow(dead_code)] // unused: renaming keeps stored names, so the switch cannot change it
     enable_ident_normalization: bool,
 }
 
@@ -201,7 +202,6 @@ impl DfTableSourceProvider {
         // https://github.com/apache/datafusion/issues/10815#issuecomment-2158666881
         let logical_plan = if !columns.is_empty() {
             rename_logical_plan_columns(
-                self.enable_ident_normalization,
                 logical_plan,
                 plan_columns
                     .iter()

@@ -14,7 +14,7 @@
 
 //! Structures to describe metadata of files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -22,12 +22,14 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use arrow_schema::extension::ExtensionType;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, warn};
 use common_time::Timestamp;
-use datatypes::schema::FulltextBackend;
+use datatypes::extension::json::Json2ExtensionType;
+use datatypes::schema::{FulltextBackend, FulltextOptions};
 use partition::expr::PartitionExpr;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -341,8 +343,8 @@ pub(crate) fn series_windows_cover(
 /// Immutable narthex series index. Coverage identifies samples; it does not own them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSeriesIndexMeta {
-    /// Encoded size of manifest.json.
-    pub manifest_size: u64,
+    /// Bytes from the start of the final part catalog to EOF.
+    pub catalog_tail_size: u64,
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexPartMeta; 1]>,
     /// Fixed time window and sequence watermark covered by this index.
@@ -399,7 +401,7 @@ pub struct FileMeta {
     pub max_row_group_decoded_size: u64,
     /// Available indexes of the file.
     pub available_indexes: IndexTypes,
-    /// Created indexes of the file for each column.
+    /// Created indexes for each column or JSON path in the file.
     ///
     /// This is essentially a more granular, column-level version of `available_indexes`,
     /// primarily used for manual index building in the asynchronous index construction mode.
@@ -409,6 +411,9 @@ pub struct FileMeta {
     /// Therefore, defaulting this `indexes` field to an empty list during deserialization is a
     /// reasonable and necessary step to ensure column information consistency.
     pub indexes: Vec<ColumnIndexMetadata>,
+    /// JSON path indexes known to be unsupported by this SST.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub json_path_index_skips: Vec<JsonPathIndexSkip>,
     /// Size of the index file.
     pub index_file_size: u64,
     /// Version of the index file.
@@ -608,7 +613,7 @@ pub enum IndexType {
     MgIndex,
 }
 
-/// Metadata of indexes created for a specific column in an SST file.
+/// Metadata of indexes created for a column or one of its JSON paths in an SST file.
 ///
 /// This structure tracks which index types have been successfully created for a column.
 /// It provides more granular, column-level index information compared to the file-level
@@ -622,13 +627,24 @@ pub enum IndexType {
 pub struct ColumnIndexMetadata {
     /// The column ID this index metadata applies to.
     pub column_id: ColumnId,
-    /// List of index types that have been successfully created for this column.
+    /// Path segments within the column, or `None` for a whole-column index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_path: Option<Vec<String>>,
+    /// Index types successfully created for this target.
     pub created_indexes: IndexTypes,
     /// Version of the column's fulltext bloom index. `0` means not recorded: the column
     /// has no bloom index, or its index is the legacy format, which `ssts_index_meta`
     /// reports as version 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub fulltext_bloom_version: u8,
+}
+
+/// A configured JSON path index that could not be built for this SST.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonPathIndexSkip {
+    pub column_id: ColumnId,
+    pub path: Vec<String>,
+    pub index_type: IndexType,
 }
 
 fn is_zero(version: &u8) -> bool {
@@ -643,7 +659,7 @@ impl FileMeta {
         }
     }
 
-    /// Returns the authoritative object path, using the first part for Narthex samples.
+    /// Returns the authoritative object path, using the first part for Narthex files.
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
         match &self.format {
             FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
@@ -654,13 +670,13 @@ impl FileMeta {
                 if matches!(format, FileFormat::NarthexSamples(_)) {
                     location::narthex_part_path(&file_dir, 0, "samples")
                 } else {
-                    location::narthex_manifest_path(&file_dir)
+                    location::narthex_part_path(&file_dir, 0, "series")
                 }
             }
         }
     }
 
-    /// Resolves the ordered part inventory and manifest against the physical owner's directory.
+    /// Resolves the ordered part inventory against the physical owner's directory.
     pub(crate) fn narthex_objects(
         &self,
         region_dir: &str,
@@ -687,19 +703,17 @@ impl FileMeta {
             }
             FileFormat::NarthexSeriesIndex(meta) => {
                 let dir = location::narthex_file_dir(region_dir, self.file_id);
-                let mut objects = Vec::with_capacity(meta.parts.len() + 1);
-                objects.extend(
+                Some(
                     meta.parts
                         .iter()
                         .enumerate()
-                        .map(|(id, part)| part_object(&dir, "series", id, part.file_size, None)),
-                );
-                objects.push(ArtifactObject {
-                    path: location::narthex_manifest_path(&dir),
-                    file_size: meta.manifest_size,
-                    tail_size: None,
-                });
-                Some(objects)
+                        .map(|(id, part)| {
+                            let tail =
+                                (id + 1 == meta.parts.len()).then_some(meta.catalog_tail_size);
+                            part_object(&dir, "series", id, part.file_size, tail)
+                        })
+                        .collect(),
+                )
             }
         }
     }
@@ -720,14 +734,25 @@ impl FileMeta {
                 })
             }
             FileFormat::NarthexSeriesIndex(meta) => {
-                if meta.parts.is_empty() {
+                use crate::series_index::columnar::{SERIES_HEADER_SIZE, SERIES_TRAILER_SIZE};
+                let Some(final_part) = meta.parts.last() else {
+                    return false;
+                };
+                if meta.catalog_tail_size <= SERIES_TRAILER_SIZE
+                    || final_part
+                        .file_size
+                        .checked_sub(meta.catalog_tail_size)
+                        .is_none_or(|start| start < SERIES_HEADER_SIZE)
+                    || meta.parts.len() > u32::MAX as usize
+                {
                     return false;
                 }
-                meta.parts
-                    .iter()
-                    .try_fold(meta.manifest_size, |total, part| {
-                        total.checked_add(part.file_size)
-                    })
+                meta.parts.iter().try_fold(0u64, |total, part| {
+                    if part.file_size <= SERIES_HEADER_SIZE + SERIES_TRAILER_SIZE {
+                        return None;
+                    }
+                    total.checked_add(part.file_size)
+                })
             }
         };
         size == Some(self.file_size)
@@ -814,76 +839,120 @@ impl FileMeta {
         self.index_file_size
     }
 
-    /// Check whether the file index is consistent with the given region metadata
-    /// and index options.
+    /// Returns whether this SST's recorded built-in indexes satisfy the region's index configuration.
+    ///
+    /// - Each required whole-column index must be present. Extra whole-column indexes are allowed.
+    /// - Each configured JSON path index must be present or have a matching [`JsonPathIndexSkip`]
+    ///   for the same column, path, and index type.
+    /// - When the configuration requires Bloom full-text indexing, a built index must meet the
+    ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
+    ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
         &self,
         metadata: &[ColumnMetadata],
         index_options: &IndexOptions,
     ) -> bool {
-        let id_to_indexes = self
-            .indexes
-            .iter()
-            .map(|index| (index.column_id, index))
-            .collect::<std::collections::HashMap<_, _>>();
-        let inverted_options = &index_options.inverted_index;
-        for column in metadata {
-            let schema = &column.column_schema;
-            // The index builder never creates these inverted indexes, so expecting
-            // them would make every manual build rebuild the file again.
-            let expects_inverted = schema.is_inverted_indexed()
-                && inverted_options.segment_row_count > 0
-                && !inverted_options
-                    .ignore_column_ids
-                    .contains(&column.column_id);
-            let expects_fulltext = schema.is_fulltext_indexed();
-            let expects_skipping = schema.is_skipping_indexed();
-            if !expects_inverted && !expects_fulltext && !expects_skipping {
-                continue;
-            }
-            let missing_index = |index_type: IndexType| {
-                debug!(
-                    "File index is missing, region_id: {}, file_id: {}, column_id: {}, index_type: {:?}",
-                    self.region_id, self.file_id, column.column_id, index_type
-                );
-                false
-            };
-            let Some(index) = id_to_indexes.get(&column.column_id) else {
-                debug!(
-                    "File has no index for column, region_id: {}, file_id: {}, column_id: {}",
-                    self.region_id, self.file_id, column.column_id
-                );
-                return false;
-            };
-            let indexes = &index.created_indexes;
-            if expects_inverted && !indexes.contains(&IndexType::InvertedIndex) {
-                return missing_index(IndexType::InvertedIndex);
-            }
-            if expects_fulltext && !indexes.contains(&IndexType::FulltextIndex) {
-                return missing_index(IndexType::FulltextIndex);
-            }
-            if schema
-                .fulltext_options()
-                .ok()
-                .flatten()
-                .is_some_and(|options| options.enable && options.backend == FulltextBackend::Bloom)
-                && index.fulltext_bloom_version < FULLTEXT_BLOOM_VERSION
-            {
-                debug!(
-                    "Fulltext bloom index is outdated, region_id: {}, file_id: {}, column_id: {}, version: {}, current: {}",
-                    self.region_id,
-                    self.file_id,
-                    column.column_id,
-                    index.fulltext_bloom_version,
-                    FULLTEXT_BLOOM_VERSION
-                );
-                return false;
-            }
-            if expects_skipping && !indexes.contains(&IndexType::BloomFilterIndex) {
-                return missing_index(IndexType::BloomFilterIndex);
+        let mut columns = HashMap::new();
+        let mut paths: HashMap<_, HashMap<&[String], u8>> = HashMap::new();
+        for index in &self.indexes {
+            if let Some(path) = &index.json_path {
+                for &kind in &index.created_indexes {
+                    paths
+                        .entry((index.column_id, kind))
+                        .or_default()
+                        .insert(path, index.fulltext_bloom_version);
+                }
+            } else {
+                columns.insert(index.column_id, index);
             }
         }
-        true
+
+        let skipped: HashSet<_> = self
+            .json_path_index_skips
+            .iter()
+            .map(|skip| (skip.column_id, skip.path.as_slice(), skip.index_type))
+            .collect();
+        for column in metadata {
+            let id = column.column_id;
+            let schema = &column.column_schema;
+            let mut has_indexes = |path: Option<&[String]>,
+                                   inverted: bool,
+                                   fulltext: Option<&FulltextOptions>,
+                                   skipping: bool| {
+                let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
+                    if opts.backend == FulltextBackend::Bloom {
+                        FULLTEXT_BLOOM_VERSION
+                    } else {
+                        0
+                    }
+                });
+                for (kind, required) in [
+                    (IndexType::InvertedIndex, inverted.then_some(0)),
+                    (IndexType::FulltextIndex, fulltext_version),
+                    (IndexType::BloomFilterIndex, skipping.then_some(0)),
+                ] {
+                    let Some(required) = required else { continue };
+                    let version = match path {
+                        Some(path) => paths
+                            .get_mut(&(id, kind))
+                            .and_then(|built| built.remove(path)),
+                        None => columns
+                            .get(&id)
+                            .filter(|index| index.created_indexes.contains(&kind))
+                            .map(|index| index.fulltext_bloom_version),
+                    };
+                    match version {
+                        Some(version) if version >= required => continue,
+                        None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    debug!(
+                        "Missing or outdated index, region_id: {}, file_id: {}, column_id: {id}, path: {path:?}, index_type: {kind:?}",
+                        self.region_id, self.file_id
+                    );
+                    return false;
+                }
+                true
+            };
+
+            let inverted = &index_options.inverted_index;
+            let inverted_enabled = inverted.segment_row_count > 0;
+            if !has_indexes(
+                None,
+                inverted_enabled
+                    && schema.is_inverted_indexed()
+                    && !inverted.ignore_column_ids.contains(&id),
+                schema.fulltext_options().ok().flatten().as_ref(),
+                schema.is_skipping_indexed(),
+            ) {
+                return false;
+            }
+            if !schema.data_type.is_json2() {
+                continue;
+            }
+            let extension = match schema.extension_type::<Json2ExtensionType>() {
+                Ok(Some(extension)) => extension,
+                Ok(None) => continue,
+                Err(_) => return false,
+            };
+            for hint in extension.metadata().json_settings().type_hints() {
+                if !has_indexes(
+                    Some(&hint.path),
+                    inverted_enabled && hint.inverted_index,
+                    hint.fulltext_index
+                        .as_ref()
+                        .filter(|_| column.semantic_type != api::v1::SemanticType::Tag),
+                    hint.skipping_index.is_some(),
+                ) {
+                    return false;
+                }
+            }
+        }
+        // Each configured path index was removed above. Any remaining one is obsolete.
+        paths.values().all(HashMap::is_empty)
     }
 
     /// Returns the cross-region file id.
@@ -1482,10 +1551,7 @@ impl UncommittedSsts {
                         && let Some(cache) =
                             self.cache_manager.as_ref().and_then(|c| c.write_cache())
                     {
-                        for part in (0..parts)
-                            .map(|i| Some(i as u32))
-                            .chain(std::iter::once(None))
-                        {
+                        for part in 0..parts as u32 {
                             cache
                                 .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
                                 .await;
@@ -1695,17 +1761,18 @@ mod tests {
                 end: 10,
                 max_sequence: 7,
             },
-            manifest_size: 5,
+            catalog_tail_size: 150,
             parts: smallvec::smallvec![
-                NarthexPartMeta { file_size: 11 },
-                NarthexPartMeta { file_size: 7 }
+                NarthexPartMeta { file_size: 200 },
+                NarthexPartMeta { file_size: 250 }
             ],
         }));
-        for (format, extension, manifest_size) in
-            [(samples, "samples", None), (series, "series", Some(5))]
-        {
+        for (format, extension, sizes) in [
+            (samples, "samples", [11, 7]),
+            (series, "series", [200, 250]),
+        ] {
             let meta = FileMeta {
-                file_size: 18 + manifest_size.unwrap_or(0),
+                file_size: sizes.iter().sum(),
                 format,
                 ..Default::default()
             };
@@ -1716,13 +1783,10 @@ mod tests {
                 .into_iter()
                 .map(|object| (object.path, object.file_size))
                 .collect();
-            let mut expected = vec![
-                (format!("{dir}part-0.{extension}"), 11),
-                (format!("{dir}part-1.{extension}"), 7),
+            let expected = vec![
+                (format!("{dir}part-0.{extension}"), sizes[0]),
+                (format!("{dir}part-1.{extension}"), sizes[1]),
             ];
-            if let Some(size) = manifest_size {
-                expected.push((format!("{dir}manifest.json"), size));
-            }
             assert_eq!(entries, expected);
         }
     }
@@ -2097,6 +2161,36 @@ mod tests {
     }
 
     #[test]
+    fn test_json_path_index_manifest_compatibility() {
+        let legacy: FileMeta = serde_json::from_str(
+            r#"{"indexes":[{"column_id":7,"created_indexes":["InvertedIndex"]}]}"#,
+        )
+        .unwrap();
+        assert!(legacy.indexes[0].json_path.is_none());
+        assert!(legacy.json_path_index_skips.is_empty());
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/json_path_indexes/file-meta.json"
+        ))
+        .unwrap();
+        let file: FileMeta = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(file.indexes[0].json_path.as_deref().unwrap(), ["a", "b"]);
+        assert_eq!(file.indexes[1].json_path.as_deref().unwrap(), ["a.b"]);
+        assert!(file.indexes[2].json_path.is_none());
+        assert!(
+            file.json_path_index_skips
+                .iter()
+                .any(|skip| skip.column_id == 7
+                    && skip.path == ["a", "b"]
+                    && skip.index_type == IndexType::FulltextIndex)
+        );
+        let encoded = serde_json::to_value(file).unwrap();
+        for key in ["indexes", "json_path_index_skips"] {
+            assert_eq!(encoded[key], fixture[key]);
+        }
+    }
+
+    #[test]
     fn test_file_meta_indexes_backward_compatibility() {
         // Old FileMeta format without the 'indexes' field
         let json_old_file_meta = r#"{
@@ -2372,6 +2466,7 @@ mod tests {
                 column_id: 1,
                 created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
                 fulltext_bloom_version,
+                json_path: None,
             }],
             ..Default::default()
         };

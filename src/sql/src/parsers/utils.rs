@@ -439,6 +439,20 @@ fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<Optio
         .into_iter()
         .map(parse_option_string)
         .collect::<Result<HashMap<String, OptionValue>>>()?;
+    #[cfg(feature = "enterprise")]
+    if let Some(value) = options.get(table::requests::SketchWindow::KEY) {
+        value
+            .as_string()
+            .unwrap_or_default()
+            .parse::<table::requests::SketchWindow>()
+            .map_err(|msg| InvalidSqlSnafu { msg }.build())?;
+        ensure!(
+            !options.contains_key(table::requests::LOGICAL_TABLE_METADATA_KEY),
+            InvalidSqlSnafu {
+                msg: "Set index.sketch.time_window on the physical table; logical tables inherit it"
+            }
+        );
+    }
     // Validate before OptionMap can discard non-scalar secret options.
     for (key, value) in &options {
         if ddl_only {

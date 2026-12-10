@@ -325,6 +325,12 @@ trace_ingest_chunk_size = 512
 ## Whether to synthesize the `greptime_otel_resource_info` table from OTLP metric
 ## resource attributes, so metrics-only services reach the semantic graph.
 experimental_enable_resource_info = false
+## Whether to store exemplars received via OTLP metrics ingestion (HTTP and PostgreSQL COPY).
+## Exemplar persistence also requires metric-engine ingestion (`prom_store.with_metric_engine = true`).
+## OTel-Arrow gRPC currently ingests without metric-engine mode (`with_metric_engine = false`) and always drops exemplars.
+## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total{protocol="otlp"}`,
+## while previously stored exemplars remain queryable via `query_exemplars`.
+store_exemplars = false
 
 ## Prometheus remote storage options
 [prom_store]
@@ -338,6 +344,15 @@ with_metric_engine = true
 ## - lossy: allow invalid UTF-8 strings, replace invalid characters with REPLACEMENT_CHARACTER(U+FFFD).
 ## - unchecked: same as `lossy`. Kept for compatibility.
 prom_validation_mode = "strict"
+## Whether to store exemplars received via Prometheus Remote Write (v1 and v2, over HTTP and PostgreSQL COPY).
+## Exemplar persistence also requires metric-engine ingestion (`with_metric_engine = true`).
+## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total`,
+## while previously stored exemplars remain queryable via `query_exemplars`.
+## For Remote Write v2 compatibility with v1.3.2, requests still return HTTP success with
+## `X-Prometheus-Remote-Write-Exemplars-Written: 0` when storage is disabled: Prometheus counts
+## unacknowledged exemplars in mixed batches as failures and logs an error, and treats an all-zero
+## response to an exemplar-only batch as a non-retryable failure.
+store_exemplars = false
 
 
 ## The WAL options.
@@ -627,6 +642,19 @@ memory_pool_size = "50%"
 ## Ignored unless mode is "custom".
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
+
+# --- Experimental: slice aggregate cache ---
+## Cache partial aggregation states per one-hour time slice, so aggregations repeated
+## over sliding time windows, such as dashboards, scan only changed slices.
+## A per-request query.experimental_slice_agg_cache option overrides it.
+#+ experimental_slice_agg_cache = false
+## Memory capacity of the slice aggregate cache.
+## If not set, it's default to 1/16 of OS memory with a max limitation of 512MB.
+## @toml2docs:none-default="Auto"
+#+ experimental_slice_agg_cache_size = "512MB"
+## Cache entries not read for this long are dropped.
+#+ experimental_slice_agg_cache_idle_timeout = "1h"
+# --- End slice aggregate cache ---
 
 ## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
 ## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check

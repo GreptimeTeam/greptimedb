@@ -345,11 +345,12 @@ mod tests {
             .into_iter()
             .chain(edit.series_indexes_to_add)
         {
-            let dir = location::narthex_file_dir(
-                &env.layer.build_region_dir(file.region_id),
-                file.file_id,
-            );
-            let paths = [format!("{dir}manifest.json"), format!("{dir}part-0")];
+            let paths: Vec<_> = file
+                .narthex_objects(&env.layer.build_region_dir(file.region_id))
+                .unwrap()
+                .into_iter()
+                .map(|object| object.path)
+                .collect();
             for path in &paths {
                 env.layer
                     .object_store()

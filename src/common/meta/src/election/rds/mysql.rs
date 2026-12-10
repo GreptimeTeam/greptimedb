@@ -37,6 +37,7 @@ use crate::error::{
     MySqlExecutionSnafu, Result, SerializeToJsonSnafu, SqlExecutionTimeoutSnafu, UnexpectedSnafu,
 };
 use crate::key::{CANDIDATES_ROOT, ELECTION_KEY};
+use crate::util;
 
 /// Builds a [`Query`] from a dynamic SQL template.
 ///
@@ -81,7 +82,8 @@ struct ElectionSqlSet {
     // SQL to get all values with expire time with the given key prefix.
     //
     // Parameters:
-    // `$1`: key prefix like 'prefix%'
+    // `$1`: key prefix (inclusive)
+    // `$2`: prefix end key (exclusive)
     //
     // Returns:
     // column 0: value,
@@ -154,7 +156,7 @@ impl<'a> ElectionSqlFactory<'a> {
 
     fn get_value_with_lease_by_prefix_sql(&self) -> String {
         format!(
-            r#"SELECT v, DATE_FORMAT(NOW(4), '%Y-%m-%d %T.%f') FROM `{}` WHERE k LIKE ?"#,
+            r#"SELECT v, DATE_FORMAT(NOW(4), '%Y-%m-%d %T.%f') FROM `{}` WHERE k >= ? AND k < ?"#,
             self.table_name
         )
     }
@@ -733,13 +735,20 @@ impl MySqlElection {
     }
 
     /// Returns all values and expire time with the given key prefix. Also returns the current time.
+    ///
+    /// The prefix must be non-empty. Since UTF-8 contains no `0xff` bytes,
+    /// the end key is finite. Candidate roots include the `/`-terminated
+    /// [`CANDIDATES_ROOT`].
     async fn get_value_with_lease_by_prefix(
         &self,
         key_prefix: &str,
         executor: &mut Executor<'_>,
     ) -> Result<(Vec<(String, Timestamp)>, Timestamp)> {
-        let key_prefix = format!("{}%", key_prefix).as_bytes().to_vec();
-        let query = template_query(&self.sql_set.get_value_with_lease_by_prefix).bind(key_prefix);
+        let key_prefix = key_prefix.as_bytes();
+        let range_end = util::get_prefix_end_key(key_prefix);
+        let query = template_query(&self.sql_set.get_value_with_lease_by_prefix)
+            .bind(key_prefix)
+            .bind(range_end);
         let res = executor
             .query(query, &self.sql_set.get_value_with_lease_by_prefix)
             .await?;
@@ -1119,6 +1128,13 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        // The old `LIKE 'test_key%'` predicate also matched this key.
+        let res = mysql_election
+            .put_value_with_lease("test-key_0", &value, 10, &mut executor)
+            .await
+            .unwrap();
+        assert!(res);
 
         let key_prefix = "test_key".to_string();
         let (res, _) = mysql_election

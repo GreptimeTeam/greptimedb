@@ -851,6 +851,22 @@ mod tests {
                     .series_indexes
                     .is_empty()
             );
+            let store = region.access_layer.object_store();
+            let dir = region.access_layer.build_region_dir(id);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while store
+                    .list_with(&dir)
+                    .recursive(true)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.path().ends_with(".series"))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("unpublished series parts must be purged");
         } else {
             result.unwrap();
         }
@@ -1024,16 +1040,12 @@ mod tests {
             })
             .unwrap();
         let broken_window = cheapest.meta_ref().series_window().unwrap().start;
-        let suffix = match broken {
-            BrokenIndex::IncompatibleSchema => "manifest.json",
-            BrokenIndex::MissingPart | BrokenIndex::TruncatedPart => ".series",
-        };
         let path = cheapest
             .meta_ref()
             .narthex_objects(&region.access_layer.build_region_dir(id))
             .unwrap()
             .into_iter()
-            .find(|o| o.path.ends_with(suffix))
+            .find(|o| o.tail_size.is_some())
             .unwrap()
             .path;
         let store = region.access_layer.object_store();
@@ -1044,13 +1056,36 @@ mod tests {
                 store.write(&path, saved.slice(..1)).await.unwrap();
             }
             BrokenIndex::IncompatibleSchema => {
-                let mut manifest: crate::series_index::columnar::Manifest =
-                    serde_json::from_slice(&saved).unwrap();
-                manifest.tags[0].column_id = 9;
-                assert!(metadata.column_by_id(9).is_none());
-                let incompatible = serde_json::to_vec(&manifest).unwrap();
-                assert_eq!(saved.len(), incompatible.len());
-                store.write(&path, incompatible).await.unwrap();
+                use crate::series_index::columnar::codec::Cursor;
+                use crate::series_index::columnar::reader::ColumnarReader;
+                use crate::series_index::columnar::{SERIES_TRAILER_SIZE, Trailer};
+
+                let mut bytes = saved.to_vec();
+                let trailer_start = bytes.len() - SERIES_TRAILER_SIZE as usize;
+                let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
+                let mapping_start = trailer.catalog_start().unwrap() as usize;
+                let mapping_end = mapping_start + trailer.mapping_size as usize;
+                let mut page = Cursor::new(&bytes[mapping_start..mapping_end]);
+                assert_eq!(page.u64().unwrap(), 1);
+                assert_eq!(page.u64().unwrap(), 0);
+                let stored = page.u64().unwrap();
+                assert_eq!(page.u64().unwrap(), stored);
+                let id_offset = mapping_end - page.remaining();
+                let column_id = metadata.primary_key[2];
+                assert_eq!(page.varint().unwrap(), u64::from(column_id) * 2);
+                assert_eq!(mapping_end - page.remaining(), id_offset + 1);
+                let unknown_id = 63;
+                assert!(metadata.column_by_id(unknown_id).is_none());
+                bytes[id_offset] = u8::try_from(unknown_id * 2).unwrap();
+                store.write(&path, bytes).await.unwrap();
+
+                ColumnarReader::open(
+                    store.clone(),
+                    cheapest.clone(),
+                    &region.access_layer.build_region_dir(id),
+                )
+                .await
+                .unwrap();
             }
         }
         drop(version);
@@ -1092,7 +1127,7 @@ mod tests {
                     file_id: FileId::from_bytes([id; 16]),
                     file_size: mib * (1u64 << 20),
                     format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-                        manifest_size: 0,
+                        catalog_tail_size: 1,
                         parts: Default::default(),
                         window: WindowSequence {
                             start,

@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use api::region::RegionResponse;
 use api::v1::SemanticType;
 use common_query::native_histogram::is_native_histogram_value_type;
 use common_telemetry::{debug, info};
@@ -255,7 +256,7 @@ impl DataRegion {
         &self,
         region_id: RegionId,
         request: RegionAlterRequest,
-    ) -> Result<AffectedRows> {
+    ) -> Result<RegionResponse> {
         match request.kind {
             AlterKind::SetRegionOptions { options: _ }
             | AlterKind::UnsetRegionOptions { keys: _ }
@@ -270,7 +271,6 @@ impl DataRegion {
                     .handle_request(region_id, RegionRequest::Alter(request))
                     .await
                     .context(MitoWriteOperationSnafu)
-                    .map(|result| result.affected_rows)
             }
             _ => {
                 info!(

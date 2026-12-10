@@ -739,6 +739,11 @@ impl OutputTx {
         // Ignores send result.
         let _ = self.0.send(result);
     }
+
+    /// Returns whether nobody waits for the result any more.
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
 }
 
 /// Optional output result sender.
@@ -773,6 +778,11 @@ impl OptionOutputTx {
     /// Takes the inner sender.
     pub(crate) fn take_inner(&mut self) -> Option<OutputTx> {
         self.0.take()
+    }
+
+    /// Returns whether there is a sender and nobody waits for its result any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.as_ref().is_some_and(|sender| sender.is_closed())
     }
 }
 
@@ -878,6 +888,12 @@ pub(crate) enum WorkerRequest {
         region_role_state: SettableRegionRoleState,
         /// The sender of [SetReadonlyResponse].
         sender: Sender<SetRegionRoleStateResponse>,
+    },
+
+    /// Finalizes a promotion by a Leader lease without changing the role.
+    FinalizeLeasePromotion {
+        region_id: RegionId,
+        sender: Sender<()>,
     },
 
     /// Stops admitting compactions and reports when the active cycle ends.
@@ -1767,6 +1783,16 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::test_util::ts_ms_value;
+
+    #[test]
+    fn test_output_tx_is_closed() {
+        assert!(!OptionOutputTx::none().is_closed());
+        let (sender, receiver) = oneshot::channel();
+        let sender = OptionOutputTx::from(sender);
+        assert!(!sender.is_closed());
+        drop(receiver);
+        assert!(sender.is_closed());
+    }
 
     #[test]
     fn test_sparse_write_requires_encoded_keys() {

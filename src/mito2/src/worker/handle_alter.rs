@@ -147,6 +147,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        // SyncColumns carries catalog columns. The sketch window belongs to the table options.
+        // Preserve its region-local copy before comparing or replacing the time index metadata.
+        #[cfg(feature = "enterprise")]
+        let request = {
+            let mut request = request;
+            if let AlterKind::SyncColumns { column_metadatas } = &mut request.kind {
+                let width = version
+                    .metadata
+                    .time_index_column()
+                    .column_schema
+                    .metadata()
+                    .get(store_api::mito_engine_options::SketchWindow::KEY)
+                    .cloned();
+                store_api::metadata::ColumnMetadata::set_sketch_window(column_metadatas, width);
+            }
+            request
+        };
+
         // Checks whether we need to alter the region.
         if !request.need_alter(&version.metadata) {
             warn!(
@@ -331,6 +349,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         all_options_altered = false;
                     }
                 }
+                SetRegionOption::SketchWindow(width) => {
+                    // Persist the time index metadata before direct SST writers see the new grid.
+                    if version
+                        .metadata
+                        .time_index_column()
+                        .column_schema
+                        .metadata()
+                        .get(store_api::mito_engine_options::SKETCH_TIME_WINDOW)
+                        != width.as_ref()
+                    {
+                        all_options_altered = false;
+                    }
+                }
                 SetRegionOption::AutoFlushInterval(new_interval) => {
                     // The flush logic reads the effective interval from the region's
                     // current version each cycle, so the change takes effect on the
@@ -476,6 +507,7 @@ fn new_region_options_on_empty_memtable(
     for option in &options {
         match option {
             SetRegionOption::WriteBufferSize(_)
+            | SetRegionOption::SketchWindow(_)
             | SetRegionOption::Ttl(_)
             | SetRegionOption::Twsc(_, _)
             | SetRegionOption::AutoFlushInterval(_)

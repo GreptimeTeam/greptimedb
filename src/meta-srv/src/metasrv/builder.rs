@@ -746,6 +746,7 @@ impl MetasrvBuilder {
             flow_selector,
             handler_group: RwLock::new(None),
             handler_group_builder: Mutex::new(Some(handler_group_builder)),
+            leadership_change_notifier: Mutex::new(None),
             election,
             procedure_manager,
             mailbox,

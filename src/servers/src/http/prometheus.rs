@@ -56,7 +56,9 @@ use promql_parser::parser::{
     AggregateExpr, BinModifier, BinaryExpr, Call, Expr as PromqlExpr, LabelModifier,
     MatrixSelector, ParenExpr, SubqueryExpr, UnaryExpr, VectorMatchCardinality, VectorSelector,
 };
-use query::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
+use query::parser::{
+    DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
+};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -487,10 +489,7 @@ pub async fn instant_query(
         start: time.clone(),
         end: time,
         step: "1s".to_string(),
-        lookback: params
-            .lookback
-            .or(form_params.lookback)
-            .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string()),
+        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
         alias: None,
     };
 
@@ -626,10 +625,7 @@ pub async fn range_query(
         start: params.start.or(form_params.start).unwrap_or_default(),
         end: params.end.or(form_params.end).unwrap_or_default(),
         step: params.step.or(form_params.step).unwrap_or_default(),
-        lookback: params
-            .lookback
-            .or(form_params.lookback)
-            .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string()),
+        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
         alias: None,
     };
 
@@ -868,10 +864,7 @@ pub async fn labels_query(
             .end
             .or(form_params.end)
             .unwrap_or_else(current_time_rfc3339);
-        let lookback = params
-            .lookback
-            .or(form_params.lookback)
-            .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string());
+        let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
         let prom_queries = queries
             .into_iter()
             .map(|query| PromQuery {
@@ -1961,9 +1954,7 @@ pub async fn label_values_query(
 
     let start = params.start.unwrap_or_else(yesterday_rfc3339);
     let end = params.end.unwrap_or_else(current_time_rfc3339);
-    let lookback = params
-        .lookback
-        .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string());
+    let lookback = lookback_or_default(params.lookback);
     let prom_queries = queries
         .into_iter()
         .map(|query| PromQuery {
@@ -2548,10 +2539,7 @@ pub async fn series_query(
         .end
         .or(form_params.end)
         .unwrap_or_else(current_time_rfc3339);
-    let lookback = params
-        .lookback
-        .or(form_params.lookback)
-        .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string());
+    let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(

@@ -48,16 +48,9 @@ pub(crate) fn narthex_file_dir(region_dir: &str, file_id: FileId) -> String {
     util::join_dir(region_dir, &file_id.to_string())
 }
 
-pub(crate) const NARTHEX_MANIFEST_NAME: &str = "manifest.json";
-
 /// Object-store path of a part in a Narthex file directory.
 pub(crate) fn narthex_part_path(dir: &str, id: usize, extension: &str) -> String {
     format!("{dir}part-{id}.{extension}")
-}
-
-/// Object-store path of the manifest in a Narthex file directory.
-pub(crate) fn narthex_manifest_path(file_dir: &str) -> String {
-    util::join_path(file_dir, NARTHEX_MANIFEST_NAME)
 }
 
 /// Parent directory of an object-store key, including the trailing separator.
@@ -216,24 +209,20 @@ mod tests {
         let id = FileId::random();
         let dir = narthex_file_dir("table/region/", id);
         assert_eq!(dir, format!("table/region/{id}/"));
-        assert_eq!(
-            narthex_manifest_path(&dir),
-            format!("table/region/{id}/manifest.json")
-        );
         {
             assert!(is_narthex_file_dir(&dir));
-            for name in ["manifest.json", "part-0.samples", "part-0.series"] {
+            for name in ["part-0.samples", "part-0.series"] {
                 let path = format!("{dir}{name}");
                 assert_eq!(parse_narthex_file_id(&path), Some(id));
             }
             assert_eq!(parse_narthex_file_id(&dir), None);
         }
         assert_eq!(
-            parse_narthex_file_id("table/region/index/manifest.json"),
+            parse_narthex_file_id("table/region/index/part-0.series"),
             None
         );
         assert_eq!(
-            parse_narthex_file_id(&format!("{dir}../manifest.json")),
+            parse_narthex_file_id(&format!("{dir}../part-0.series")),
             None
         );
         assert!(!is_narthex_file_dir("table/region/index/"));

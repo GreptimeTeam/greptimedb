@@ -83,8 +83,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
-  follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest. Compatibility fixtures:
+  follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
+  A missing `json_path` denotes a whole-column index. Keep it backward compatible.
+  Compaction task state does not belong in the manifest. Compatibility fixtures:
   `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
@@ -103,7 +104,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
 - **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
-  Narthex files and publishes index replacements through a region manifest edit. Expiry respects the certified window. Reader handles pin retired files until the last reader releases them.
+  Narthex files and publishes index replacements through a region manifest edit.
+  The last numbered series part holds the inline catalog. The region manifest
+  owns part sizes and certified coverage. Reader handles pin retired files.
 - **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
   schema and required artifacts before skipping sample keys. Samples and live memtables
   determine visibility. The series and sample wire formats are documented in
@@ -283,8 +286,13 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit (a
   handover's edit through `commit_catchup_locked`) as a Follower; fire its hook only after
   every manifest guard is dropped, including the old instance's read guard held by
-  `handle_caught_up_again`. No flush or compaction trigger starts work for a
-  waiting region except a downgrade's flush. The lease that ends the wait wakes the worker
+  `handle_caught_up_again`. Both observe the catchup's reply receiver once, under the
+  manifest write lock (`commit_catchup` also without conditional publication), and fail
+  if it is already closed; a receiver dropped after that observation does not stop the
+  commit or the promotion. A catchup that makes a region writable calls one of them
+  before it commits or promotes; its promotion, including `handle_handed_over`, does not
+  observe the receiver again. No flush or compaction trigger starts work for a waiting
+  region except a downgrade's flush. The lease that ends the wait wakes the worker
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
   region is then a writable leader, start a compaction. The missing indexes, the refused index
   build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker

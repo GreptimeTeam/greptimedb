@@ -120,6 +120,7 @@ pub async fn metrics(
         with_metric_engine,
         // set by the frontend from its config
         resource_info: false,
+        store_exemplars: false,
         metric_type: MetricType::Init,
         metric_translation_strategy: http_opts.metric_translation_strategy,
     }));

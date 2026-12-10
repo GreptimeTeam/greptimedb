@@ -4320,6 +4320,7 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
                     frontend.clone(),
                     None,
                     false,
+                    false,
                     PromValidationMode::Strict,
                     None,
                 )
@@ -4482,13 +4483,14 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
 
     let instance = GreptimeDbStandaloneBuilder::new("exemplar_physical_routing")
         .build()
         .await;
     let frontend = instance.fe_instance();
-    let server = build_test_prom_server(frontend.clone(), batching, None).build();
+    let server =
+        build_test_prom_server_with_exemplars(frontend.clone(), batching, true, None).build();
     let app = server.build(server.make_app()).unwrap();
     for version in [1, 2] {
         let request = WriteRequest {
@@ -4651,13 +4653,14 @@ async fn test_exemplar_unpinned_batches(#[case] kind: &str, #[values(false, true
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
 
     let instance = GreptimeDbStandaloneBuilder::new("exemplar_unpinned_batches")
         .build()
         .await;
     let frontend = instance.fe_instance();
-    let server = build_test_prom_server(frontend.clone(), batching, None).build();
+    let server =
+        build_test_prom_server_with_exemplars(frontend.clone(), batching, true, None).build();
     let app = server.build(server.make_app()).unwrap();
     let mut request = v2::Request {
         symbols: vec![String::new()],
@@ -5596,7 +5599,7 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
 
     use crate::cluster::GreptimeDbClusterBuilder;
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
     use crate::tests::test_util::{MockInstanceBuilder, RebuildableMockInstance, TestContext};
 
     let name = format!("exemplar_lifecycle_{distributed}_{batching}_{precreated}");
@@ -5615,11 +5618,14 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
             GreptimeDbClusterBuilder::new(&name)
                 .await
                 .with_datanodes(3)
+                .with_otlp_store_exemplars(true)
                 .with_table_batcher(table_batcher),
         )
     } else {
         MockInstanceBuilder::Standalone(
-            GreptimeDbStandaloneBuilder::new(&name).with_table_batcher(table_batcher),
+            GreptimeDbStandaloneBuilder::new(&name)
+                .with_otlp_store_exemplars(true)
+                .with_table_batcher(table_batcher),
         )
     };
     let mut context = TestContext::new(builder).await;
@@ -5642,13 +5648,14 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
     }
     let router = |frontend: Arc<Instance>| {
         let builder = if batching {
-            build_test_prom_server(frontend.clone(), true, None)
+            build_test_prom_server_with_exemplars(frontend.clone(), true, true, None)
         } else {
             HttpServerBuilder::new(HttpOptions::default())
                 .with_prometheus_handler(frontend.clone())
                 .with_prom_handler(
                     frontend.clone(),
                     None,
+                    true,
                     true,
                     PromValidationMode::Strict,
                     None,
@@ -6499,7 +6506,7 @@ async fn test_exemplar_typed_interceptor_hook() {
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
 
     struct TypedInterceptor {
         pre_write_exemplar_calls: AtomicUsize,
@@ -6543,7 +6550,7 @@ async fn test_exemplar_typed_interceptor_hook() {
         .build()
         .await;
     let frontend = instance.fe_instance();
-    let server = build_test_prom_server(frontend.clone(), false, None).build();
+    let server = build_test_prom_server_with_exemplars(frontend.clone(), false, true, None).build();
     let app = server.build(server.make_app()).unwrap();
 
     let send = |deny_value: &str| {
