@@ -32,7 +32,7 @@ use crate::compaction::scheduler::state::{CompactingFiles, CompactionExecution, 
 use crate::compaction::scheduler::{
     CompactionCoordinator, CompactionScheduler, CompactionTransition, ReadyUnit,
 };
-use crate::compaction::task::CompactionTask;
+use crate::compaction::task::{CompactionLocation, CompactionTask};
 use crate::compaction::unit::CompactionUnit;
 use crate::error::{self, Error, Result};
 use crate::metrics::{COMPACTION_MEMORY_REJECTED, INFLIGHT_COMPACTION_COUNT};
@@ -418,7 +418,7 @@ impl CompactionScheduler {
                             }
                             .build();
                             common_runtime::spawn_compact(async move {
-                                task.complete(Err(error), Instant::now(), "remote-fallback")
+                                task.complete(Err(error), Instant::now(), CompactionLocation::RemoteFallback)
                                     .await;
                                 completion.await;
                             });

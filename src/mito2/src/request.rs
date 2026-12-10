@@ -1470,7 +1470,7 @@ pub(crate) enum CompactionUnitNotification {
     },
 }
 
-/// Notifies a compaction job has finished.
+/// Whole-plan remote completion from the remote job notifier. Local tasks use unit notifications.
 #[derive(Debug)]
 pub(crate) struct CompactionFinished {
     /// Region id.

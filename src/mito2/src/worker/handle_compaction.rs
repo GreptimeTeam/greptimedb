@@ -14,6 +14,7 @@
 
 use api::v1::region::compact_request;
 use common_telemetry::{debug, error, info};
+use itertools::Itertools;
 use store_api::logstore::LogStore;
 use store_api::region_request::RegionCompactRequest;
 use store_api::storage::RegionId;
@@ -31,6 +32,7 @@ use crate::request::{
     BuildIndexRequest, CompactionFailed, CompactionFinished, CompactionUnitNotification, OnFailure,
     OptionOutputTx,
 };
+use crate::sst::file::{FileMeta, RegionFileId};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_rebuild_index::needs_background_indexes;
@@ -40,7 +42,7 @@ fn record_remote_l0_inputs(edit: &RegionEdit) {
     let mut files = 0;
     let mut rows = 0u64;
     let mut bytes = 0u64;
-    for input in edit.files_to_remove.iter().filter(|input| input.level == 0) {
+    for input in unique_l0_inputs(&edit.files_to_remove) {
         files += 1;
         rows = rows.saturating_add(input.num_rows);
         bytes = bytes.saturating_add(input.file_size);
@@ -48,6 +50,14 @@ fn record_remote_l0_inputs(edit: &RegionEdit) {
     REMOTE_COMPACTION_L0_INPUT_FILES.inc_by(files);
     REMOTE_COMPACTION_L0_INPUT_ROWS.inc_by(rows);
     REMOTE_COMPACTION_L0_INPUT_BYTES.inc_by(bytes);
+}
+
+/// Strict-window compaction can report the same input for several output windows.
+fn unique_l0_inputs(inputs: &[FileMeta]) -> impl Iterator<Item = &FileMeta> {
+    inputs
+        .iter()
+        .filter(|f| f.level == 0)
+        .unique_by(|f| RegionFileId::new(f.region_id, f.file_id))
 }
 
 fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
@@ -359,7 +369,44 @@ impl<S> RegionWorkerLoop<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::made_progress;
+    use store_api::storage::{FileId, RegionId};
+
+    use super::{FileMeta, made_progress, unique_l0_inputs};
+
+    #[test]
+    fn l0_inputs_spanning_output_windows_are_counted_once() {
+        let spanning = FileMeta {
+            file_id: FileId::random(),
+            level: 0,
+            num_rows: 30,
+            file_size: 300,
+            ..Default::default()
+        };
+        let other = FileMeta {
+            file_id: FileId::random(),
+            num_rows: 10,
+            file_size: 100,
+            ..spanning.clone()
+        };
+        let l1 = FileMeta {
+            file_id: FileId::random(),
+            level: 1,
+            ..spanning.clone()
+        };
+        let other_region = FileMeta {
+            region_id: RegionId::new(7, 1),
+            ..spanning.clone()
+        };
+        let removals = [
+            spanning.clone(),
+            other.clone(),
+            l1,
+            spanning.clone(),
+            other_region.clone(),
+        ];
+        let inputs: Vec<_> = unique_l0_inputs(&removals).collect();
+        assert_eq!(inputs, vec![&spanning, &other, &other_region]);
+    }
 
     #[test]
     fn test_nonempty_output_or_file_reduction_is_progress() {
