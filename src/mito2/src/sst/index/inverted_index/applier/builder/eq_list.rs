@@ -44,25 +44,35 @@ impl InvertedIndexApplierBuilder<'_> {
         Ok(())
     }
 
-    /// Collects eq list in the form of `column = lit OR column = lit OR ...`.
-    pub(crate) fn collect_or_eq_list(&mut self, eq_expr: &DfExpr, or_list: &DfExpr) -> Result<()> {
-        let DfExpr::BinaryExpr(BinaryExpr {
-            left,
+    /// Collects eq list in the form of `column = lit OR column = lit OR ...`, in
+    /// either nesting direction.
+    pub(crate) fn collect_or_eq_list(&mut self, left: &DfExpr, right: &DfExpr) -> Result<()> {
+        let (eq_left, eq_right, or_list) = if let DfExpr::BinaryExpr(BinaryExpr {
+            left: l,
             op: Operator::Eq,
-            right,
-        }) = eq_expr
-        else {
+            right: r,
+        }) = left
+        {
+            (l.as_ref(), r.as_ref(), right)
+        } else if let DfExpr::BinaryExpr(BinaryExpr {
+            left: l,
+            op: Operator::Eq,
+            right: r,
+        }) = right
+        {
+            (l.as_ref(), r.as_ref(), left)
+        } else {
             return Ok(());
         };
 
-        let resolved = match self.expr_to_index_target(left)? {
+        let resolved = match self.expr_to_index_target(eq_left)? {
             Some(target) => Some(target),
-            None => self.expr_to_index_target(right)?,
+            None => self.expr_to_index_target(eq_right)?,
         };
         let Some((target, data_type)) = resolved else {
             return Ok(());
         };
-        let Some(lit) = Self::nonnull_lit(right).or_else(|| Self::nonnull_lit(left)) else {
+        let Some(lit) = Self::nonnull_lit(eq_right).or_else(|| Self::nonnull_lit(eq_left)) else {
             return Ok(());
         };
 
@@ -383,6 +393,168 @@ mod tests {
         });
 
         builder.collect_or_eq_list(&eq_expr, &or_eq_list).unwrap();
+        assert!(builder.output.is_empty());
+    }
+
+    fn eq_of(column: DfExpr, value: &str) -> DfExpr {
+        DfExpr::BinaryExpr(BinaryExpr {
+            left: Box::new(column),
+            op: Operator::Eq,
+            right: Box::new(string_lit(value)),
+        })
+    }
+
+    fn or_of(left: DfExpr, right: DfExpr) -> DfExpr {
+        DfExpr::BinaryExpr(BinaryExpr {
+            left: Box::new(left),
+            op: Operator::Or,
+            right: Box::new(right),
+        })
+    }
+
+    /// Builds `(a = "abc" OR a = "foo") OR a = "bar"`, the shape a left-associative
+    /// parser produces.
+    fn left_deep_chain() -> DfExpr {
+        or_of(
+            or_of(eq_of(tag_column(), "abc"), eq_of(tag_column(), "foo")),
+            eq_of(tag_column(), "bar"),
+        )
+    }
+
+    fn collect_or_chain(
+        builder: &mut InvertedIndexApplierBuilder<'_>,
+        or_expr: &DfExpr,
+    ) -> Result<()> {
+        let DfExpr::BinaryExpr(BinaryExpr { left, right, .. }) = or_expr else {
+            unreachable!()
+        };
+        builder.collect_or_eq_list(left, right)
+    }
+
+    #[test]
+    fn test_collect_or_eq_list_left_deep() {
+        let (_d, factory) =
+            PuffinManagerFactory::new_for_test_block("test_collect_or_eq_list_left_deep_");
+        let metadata = test_region_metadata();
+        let mut builder = InvertedIndexApplierBuilder::new(
+            "test".to_string(),
+            PathType::Bare,
+            test_object_store(),
+            &metadata,
+            HashSet::from_iter([1, 2, 3]),
+            factory,
+        );
+
+        let expr = left_deep_chain();
+        collect_or_chain(&mut builder, &expr).unwrap();
+
+        let predicates = builder
+            .output
+            .get(&index::target::IndexTarget::ColumnId(1))
+            .unwrap();
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(
+            predicates[0],
+            Predicate::InList(InListPredicate {
+                list: BTreeSet::from_iter([
+                    encoded_string("abc"),
+                    encoded_string("foo"),
+                    encoded_string("bar")
+                ])
+            })
+        );
+    }
+
+    #[test]
+    fn test_collect_or_eq_list_left_deep_matches_right_deep() {
+        let (_d, factory) = PuffinManagerFactory::new_for_test_block(
+            "test_collect_or_eq_list_left_deep_matches_right_deep_",
+        );
+        let metadata = test_region_metadata();
+        let builder = || {
+            InvertedIndexApplierBuilder::new(
+                "test".to_string(),
+                PathType::Bare,
+                test_object_store(),
+                &metadata,
+                HashSet::from_iter([1, 2, 3]),
+                factory.clone(),
+            )
+        };
+
+        let mut left_deep = builder();
+        collect_or_chain(&mut left_deep, &left_deep_chain()).unwrap();
+
+        // a = "abc" OR (a = "foo" OR a = "bar")
+        let mut right_deep = builder();
+        right_deep
+            .collect_or_eq_list(
+                &eq_of(tag_column(), "abc"),
+                &or_of(eq_of(tag_column(), "foo"), eq_of(tag_column(), "bar")),
+            )
+            .unwrap();
+
+        let target = index::target::IndexTarget::ColumnId(1);
+        let left_predicates = left_deep.output.get(&target).unwrap();
+        let right_predicates = right_deep.output.get(&target).unwrap();
+        assert_eq!(left_predicates.len(), 1);
+        assert_eq!(left_predicates, right_predicates);
+    }
+
+    #[test]
+    fn test_collect_or_eq_list_left_deep_multiple_columns() {
+        let (_d, factory) = PuffinManagerFactory::new_for_test_block(
+            "test_collect_or_eq_list_left_deep_multiple_columns_",
+        );
+        let metadata = test_region_metadata();
+        let mut builder = InvertedIndexApplierBuilder::new(
+            "test".to_string(),
+            PathType::Bare,
+            test_object_store(),
+            &metadata,
+            HashSet::from_iter([1, 2, 3]),
+            factory,
+        );
+
+        // (b = "foo" OR a = "abc") OR a = "bar"
+        let or_eq_list = or_of(
+            or_of(eq_of(tag_column2(), "foo"), eq_of(tag_column(), "abc")),
+            eq_of(tag_column(), "bar"),
+        );
+        collect_or_chain(&mut builder, &or_eq_list).unwrap();
+
+        assert!(builder.output.is_empty());
+    }
+
+    #[test]
+    fn test_collect_or_eq_list_left_deep_non_eq_member() {
+        let (_d, factory) = PuffinManagerFactory::new_for_test_block(
+            "test_collect_or_eq_list_left_deep_non_eq_member_",
+        );
+        let metadata = test_region_metadata();
+        let mut builder = InvertedIndexApplierBuilder::new(
+            "test".to_string(),
+            PathType::Bare,
+            test_object_store(),
+            &metadata,
+            HashSet::from_iter([1, 2, 3]),
+            factory,
+        );
+
+        // (a = "abc" OR a > "foo") OR a = "bar"
+        let or_eq_list = or_of(
+            or_of(
+                eq_of(tag_column(), "abc"),
+                DfExpr::BinaryExpr(BinaryExpr {
+                    left: Box::new(tag_column()),
+                    op: Operator::Gt, // not an equality
+                    right: Box::new(string_lit("foo")),
+                }),
+            ),
+            eq_of(tag_column(), "bar"),
+        );
+        collect_or_chain(&mut builder, &or_eq_list).unwrap();
+
         assert!(builder.output.is_empty());
     }
 }
