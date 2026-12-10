@@ -167,6 +167,7 @@ impl SstVersion {
                             let meta = FileMeta {
                                 available_indexes: current.available_indexes.clone(),
                                 indexes: current.indexes.clone(),
+                                json_path_index_skips: current.json_path_index_skips.clone(),
                                 index_file_size: current.index_file_size,
                                 index_version: current.index_version,
                                 ..file.as_ref().clone()

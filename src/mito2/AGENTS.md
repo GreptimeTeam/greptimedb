@@ -83,8 +83,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
-  follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest. Compatibility fixtures:
+  follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
+  A missing `json_path` denotes a whole-column index. Keep it backward compatible.
+  Compaction task state does not belong in the manifest. Compatibility fixtures:
   `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.

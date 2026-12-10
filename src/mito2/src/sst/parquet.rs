@@ -594,6 +594,7 @@ mod tests {
     use datatypes::schema::{
         CompressionOptions, FulltextAnalyzer, FulltextBackend, FulltextOptions,
     };
+    use index::target::IndexTarget;
     use object_store::ObjectStore;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::{ArrowWriter, AsyncArrowWriter};
@@ -2168,16 +2169,22 @@ mod tests {
         use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
         use puffin::puffin_manager::{PuffinManager, PuffinReader};
 
-        let columns = |kind| {
+        let targets = |kind| {
             info.index_metadata
                 .entries
                 .iter()
                 .filter(|entry| entry.kind.index_type() == kind)
-                .filter_map(|entry| entry.column_id)
+                .map(|entry| entry.target.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(columns(IndexType::InvertedIndex), vec![0]);
-        assert_eq!(columns(IndexType::BloomFilterIndex), vec![1]);
+        assert_eq!(
+            targets(IndexType::InvertedIndex),
+            vec![IndexTarget::ColumnId(0)]
+        );
+        assert_eq!(
+            targets(IndexType::BloomFilterIndex),
+            vec![IndexTarget::ColumnId(1)]
+        );
         let reader = manager
             .reader(&RegionIndexId::new(
                 RegionFileId::new(region_id, info.file_id),
@@ -3869,15 +3876,18 @@ mod tests {
         use crate::sst::index::kind::IndexKind;
         use index::bloom_filter::reader::{BloomFilterReader, BloomFilterReaderImpl};
         use puffin::puffin_manager::{PuffinManager, PuffinReader};
-        let mut columns = info
+        let mut targets = info
             .index_metadata
             .entries
             .iter()
             .filter(|entry| entry.kind == IndexKind::Fulltext)
-            .filter_map(|entry| entry.column_id)
+            .map(|entry| entry.target.clone())
             .collect::<Vec<_>>();
-        columns.sort_unstable();
-        assert_eq!(columns, vec![1, 2]);
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            vec![IndexTarget::ColumnId(1), IndexTarget::ColumnId(2)]
+        );
         let manager = env
             .get_puffin_manager()
             .build(object_store.clone(), file_path.clone());
