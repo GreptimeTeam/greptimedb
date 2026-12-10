@@ -194,6 +194,30 @@ impl SimplePredicate {
         matches!(self, Self::OrEqChain(chain) if chain.has_membership())
     }
 
+    /// The equality literals of a pure equality subtree, looking through retained `Or` nodes.
+    ///
+    /// Unlike [`Self::equality_literals`] this one recurses, so the primary-key codec can still
+    /// compare encoded keys for a disjunction kept as an `Or`. It is deliberately not used by the
+    /// `Or` merge in [`Self::try_new`]: an ancestor that flattened through a retained node would
+    /// discard the membership set that node keeps, which is exactly why this shape is retained.
+    pub(crate) fn equality_literals_recursive(&self) -> Option<Vec<Scalar<ArrayRef>>> {
+        match self {
+            Self::Comparison {
+                literal,
+                op: Operator::Eq,
+                ..
+            } => Some(vec![literal.clone()]),
+            Self::OrEqChain(chain) => Some(chain.literals().to_vec()),
+            Self::Or(left, right) => {
+                let mut literals = left.equality_literals_recursive()?;
+                literals.extend(right.equality_literals_recursive()?);
+                Some(literals)
+            }
+            _ => None,
+        }
+    }
+
+    /// The literals a disjunction merge may flatten, without looking through a retained `Or`.
     fn equality_literals(&self) -> Option<Vec<Scalar<ArrayRef>>> {
         match self {
             Self::Comparison {
@@ -1378,6 +1402,94 @@ mod tests {
                 .collect::<Vec<_>>(),
             "a non-matching row meets the NULL comparison, so the disjunction stays NULL"
         );
+        let evaluator =
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
+                .unwrap();
+        assert!(evaluator.is_or_eq_chain());
+        assert_eq!(65, evaluator.literal_list_values().unwrap().len());
+    }
+
+    #[test]
+    fn retained_or_of_equalities_still_reports_its_literals() {
+        let expr = col("s")
+            .eq(lit("a"))
+            .or(col("s").eq(lit("b")))
+            .or(col("s").eq(lit(ScalarValue::Utf8(None))));
+
+        // The middle node keeps its set, so the three-member merge cannot flatten.
+        let Some(SimplePredicate::Or(left, right)) =
+            SimplePredicate::try_new(&expr, Some(&DataType::Utf8))
+        else {
+            panic!("the pair with a set must stay an Or node");
+        };
+        let SimplePredicate::OrEqChain(set) = &*left else {
+            panic!("the equality pair must stay a chain, got {left:?}");
+        };
+        assert!(set.has_membership());
+        assert!(matches!(
+            *right,
+            SimplePredicate::Comparison {
+                op: Operator::Eq,
+                ..
+            }
+        ));
+
+        // The codec reads the literals through the retained `Or`; the membership set only serves
+        // this evaluator, so both views must agree on the same three literals.
+        let evaluator =
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
+                .unwrap();
+        assert!(evaluator.is_or_eq_chain());
+        assert_eq!(
+            vec![Value::from("a"), Value::from("b"), Value::Null],
+            evaluator.literal_list_values().unwrap()
+        );
+
+        let input: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c")]));
+        assert_eq!(
+            vec![true, true, false],
+            evaluator
+                .evaluate_array(&input)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn retained_or_with_a_non_equality_child_reports_no_literals() {
+        let expr = col("s").eq(lit("a")).or(col("s").gt(lit("m")));
+        let Some(SimplePredicate::Or(left, right)) =
+            SimplePredicate::try_new(&expr, Some(&DataType::Utf8))
+        else {
+            panic!("a non-equality disjunction must stay an Or node");
+        };
+        assert!(matches!(
+            *left,
+            SimplePredicate::Comparison {
+                op: Operator::Eq,
+                ..
+            }
+        ));
+        assert!(matches!(
+            *right,
+            SimplePredicate::Comparison {
+                op: Operator::Gt,
+                ..
+            }
+        ));
+        assert!(
+            SimplePredicate::try_new(&expr, Some(&DataType::Utf8))
+                .unwrap()
+                .equality_literals_recursive()
+                .is_none()
+        );
+
+        let evaluator =
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
+                .unwrap();
+        assert!(!evaluator.is_or_eq_chain());
+        assert!(evaluator.literal_list_values().is_none());
     }
 
     #[test]

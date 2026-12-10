@@ -346,7 +346,7 @@ mod tests {
 
     use api::v1::SemanticType;
     use common_query::prelude::{greptime_timestamp, greptime_value};
-    use datafusion_common::Column;
+    use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::{BinaryExpr, Expr, Literal, Operator};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
@@ -638,6 +638,41 @@ mod tests {
             ],
             false,
         );
+        let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
+        let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
+        assert!(!filter.matches(&pk).unwrap());
+    }
+
+    #[test]
+    fn test_dense_primary_key_filter_keeps_the_encoded_route_through_eq_disjunction() {
+        let metadata = setup_metadata();
+        let pk = encode_dense_pk(&metadata, create_test_row());
+        let codec = DensePrimaryKeyCodec::new(&metadata);
+        let pod = || Expr::Column(Column::from_name("pod"));
+
+        // The `NULL` member stops the evaluator from flattening the disjunction into one chain, so
+        // the literals have to be readable through the retained `Or`.
+        let matching = pod()
+            .eq("greptime-frontend-6989d9899-22221".lit())
+            .or(pod().eq("greptime-frontend-6989d9899-22222".lit()))
+            .or(pod().eq(ScalarValue::Utf8(None).lit()));
+        let filter = SimpleFilterEvaluator::try_new(&matching).unwrap();
+        assert!(filter.is_or_eq_chain());
+        let fast_path =
+            CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).unwrap();
+        let CompiledFastPath::InList(encoded) = &fast_path else {
+            panic!("an equality disjunction must compile to the encoded-key fast path");
+        };
+        assert_eq!(2, encoded.len(), "the NULL literal has no encoded key");
+
+        let mut filter =
+            DensePrimaryKeyFilter::new(metadata.clone(), Arc::new(vec![filter]), codec.clone());
+        assert!(filter.matches(&pk).unwrap());
+
+        let non_matching = pod()
+            .eq("greptime-frontend-6989d9899-22221".lit())
+            .or(pod().eq("greptime-frontend-6989d9899-22223".lit()))
+            .or(pod().eq(ScalarValue::Utf8(None).lit()));
         let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
         let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
         assert!(!filter.matches(&pk).unwrap());

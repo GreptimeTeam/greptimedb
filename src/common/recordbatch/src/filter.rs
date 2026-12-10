@@ -197,9 +197,10 @@ impl SimpleFilterEvaluator {
         )
     }
 
-    /// Returns true for an OR chain of equality comparisons.
+    /// Returns true for a disjunction of equality comparisons, including one kept as an `Or` node
+    /// so a child could keep its membership set.
     pub fn is_or_eq_chain(&self) -> bool {
-        matches!(self.predicate, SimplePredicate::OrEqChain(_))
+        self.predicate.equality_literals_recursive().is_some()
     }
 
     /// Returns the literal of a bare comparison, without discarding compound conditions.
@@ -212,11 +213,8 @@ impl SimpleFilterEvaluator {
 
     /// Returns equality-OR literals, or None for other predicates or unsupported values.
     pub fn literal_list_values(&self) -> Option<Vec<Value>> {
-        let SimplePredicate::OrEqChain(chain) = &self.predicate else {
-            return None;
-        };
-        chain
-            .literals()
+        self.predicate
+            .equality_literals_recursive()?
             .iter()
             .map(|literal| {
                 Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
