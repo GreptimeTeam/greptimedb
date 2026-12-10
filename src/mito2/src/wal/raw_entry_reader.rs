@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use async_stream::try_stream;
 use common_error::ext::BoxedError;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use snafu::ResultExt;
 use store_api::logstore::LogStore;
@@ -30,9 +31,21 @@ use crate::wal::EntryId;
 /// A stream that yields [Entry].
 pub type EntryStream<'a> = BoxStream<'a, Result<Entry>>;
 
-/// [RawEntryReader] provides the ability to read [Entry] from the underlying [LogStore].
+/// [RawEntryReader] reads [Entry] from the underlying [LogStore] and lists the WAL of another
+/// node for a bound.
 pub(crate) trait RawEntryReader: Send + Sync {
     fn read(&self, provider: &Provider, start_id: EntryId) -> Result<EntryStream<'static>>;
+
+    /// Returns a bound at or above every entry, of any region, in the listed objects of the WAL
+    /// of node `node_id`, see [LogStore::list_upper_bound], or None if the log store cannot list
+    /// that WAL. `region_id` only names the request in errors.
+    fn list_upper_bound(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+    ) -> BoxFuture<'_, std::result::Result<Option<EntryId>, BoxedError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Implement the [RawEntryReader] for the [LogStore].
@@ -47,6 +60,19 @@ impl<S> LogStoreRawEntryReader<S> {
 }
 
 impl<S: LogStore> RawEntryReader for LogStoreRawEntryReader<S> {
+    fn list_upper_bound(
+        &self,
+        node_id: u64,
+        region_id: RegionId,
+    ) -> BoxFuture<'_, std::result::Result<Option<EntryId>, BoxedError>> {
+        Box::pin(async move {
+            self.store
+                .list_upper_bound(node_id, region_id)
+                .await
+                .map_err(BoxedError::new)
+        })
+    }
+
     fn read(&self, provider: &Provider, start_id: EntryId) -> Result<EntryStream<'static>> {
         let store = self.store.clone();
         let provider = provider.clone();

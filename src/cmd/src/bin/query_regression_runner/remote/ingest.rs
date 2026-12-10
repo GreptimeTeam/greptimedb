@@ -20,28 +20,63 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use crate::query_regression_runner::model::{PromStore, RemoteWrite};
+use crate::query_regression_runner::model::{PromStore, PromqlRollupCache, RemoteWrite};
 use crate::query_regression_runner::plan::normalized_remote_write;
 use crate::query_regression_runner::sql::{
     extract_count_value, http_post_sql, sql_ident, sql_string, value_f64, value_u64,
 };
-use crate::query_regression_runner::{PrepareRemoteArgs, RenderRemoteConfigArgs, Result};
+use crate::query_regression_runner::{
+    PrepareRemoteArgs, RemoteTarget, RenderRemoteConfigArgs, Result,
+};
 
 pub(super) async fn run_render_remote_config(args: RenderRemoteConfigArgs) -> Result<()> {
     let (_, remote) = normalized_remote_write(&args.fixture_generator, &args.case)?;
-    fs::write(args.output, frontend_prom_config(&remote.prom_store)?)?;
+    fs::write(
+        args.output,
+        frontend_prom_config(&remote.prom_store, args.target)?,
+    )?;
     Ok(())
 }
 
-fn frontend_prom_config(prom: &PromStore) -> Result<String> {
-    Ok(format!(
+/// Renders the frontend configuration of one target.
+///
+/// `[prom_store]` is identical for both targets, because both ingest the same
+/// case. The base render writes no `[promql_rollup_cache]` table at all, so it
+/// keeps the frontend default (disabled) and a case that sets
+/// `candidate_promql_rollup_cache` compares an uncached base against a cached
+/// candidate.
+fn frontend_prom_config(prom: &PromStore, target: RemoteTarget) -> Result<String> {
+    let mut text = format!(
         "[prom_store]\nenable = true\nwith_metric_engine = true\npending_rows_flush_interval = {}\nmax_batch_rows = {}\nmax_concurrent_flushes = {}\nworker_channel_capacity = {}\nmax_inflight_requests = {}\n",
         serde_json::to_string(&prom.pending_rows_flush_interval)?,
         prom.max_batch_rows,
         prom.max_concurrent_flushes,
         prom.worker_channel_capacity,
         prom.max_inflight_requests,
-    ))
+    );
+    if let (RemoteTarget::Candidate, Some(cache)) = (target, &prom.candidate_promql_rollup_cache) {
+        text.push_str(&render_promql_rollup_cache(cache)?);
+    }
+    Ok(text)
+}
+
+/// Renders the `[promql_rollup_cache]` table with the units the frontend parses.
+///
+/// Only the bounds the case sets are written, so every other value stays the
+/// frontend's own default. Naming the table is what enables the cache.
+fn render_promql_rollup_cache(cache: &PromqlRollupCache) -> Result<String> {
+    let mut text = String::from("\n[promql_rollup_cache]\nenable = true\n");
+    for (key, value) in [
+        ("max_bytes", &cache.max_bytes),
+        ("chunk", &cache.chunk),
+        ("tail", &cache.tail),
+        ("ttl", &cache.ttl),
+    ] {
+        if let Some(value) = value {
+            text.push_str(&format!("{key} = {}\n", serde_json::to_string(value)?));
+        }
+    }
+    Ok(text)
 }
 
 pub(super) async fn run_prepare_remote(args: PrepareRemoteArgs) -> Result<()> {
@@ -467,6 +502,74 @@ mod tests {
     use super::*;
     use crate::query_regression_runner::model::{PromStore, RemoteValue};
 
+    fn prom_store(candidate_promql_rollup_cache: Option<PromqlRollupCache>) -> PromStore {
+        PromStore {
+            pending_rows_flush_interval: "1s".to_string(),
+            max_batch_rows: 100_000,
+            max_concurrent_flushes: 256,
+            worker_channel_capacity: 65_536,
+            max_inflight_requests: 3_000,
+            candidate_promql_rollup_cache,
+        }
+    }
+
+    #[test]
+    fn renders_prom_store_alone_when_no_rollup_cache_is_configured() {
+        let config = frontend_prom_config(&prom_store(None), RemoteTarget::Base).unwrap();
+        assert_eq!(
+            "[prom_store]\nenable = true\nwith_metric_engine = true\n\
+             pending_rows_flush_interval = \"1s\"\nmax_batch_rows = 100000\n\
+             max_concurrent_flushes = 256\nworker_channel_capacity = 65536\n\
+             max_inflight_requests = 3000\n",
+            config
+        );
+        assert_eq!(
+            config,
+            frontend_prom_config(&prom_store(None), RemoteTarget::Candidate).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_runner_reads_the_fixture_rollup_cache_json_without_defaults() {
+        // The plan JSON the query_perf_fixture test pins, read as the runner does.
+        let cache: PromqlRollupCache =
+            serde_json::from_str(r#"{"max_bytes":"256MB","chunk":"5m","tail":"0s","ttl":"1h"}"#)
+                .unwrap();
+        assert_eq!(Some("256MB"), cache.max_bytes.as_deref());
+        assert_eq!(Some("5m"), cache.chunk.as_deref());
+        assert_eq!(Some("0s"), cache.tail.as_deref());
+        assert_eq!(Some("1h"), cache.ttl.as_deref());
+
+        let cache: PromqlRollupCache =
+            serde_json::from_str(r#"{"max_bytes":null,"chunk":null,"tail":"0s","ttl":"1h"}"#)
+                .unwrap();
+        assert_eq!(None, cache.max_bytes);
+        assert_eq!(None, cache.chunk);
+        assert_eq!(
+            Some("0s"),
+            cache.tail.as_deref(),
+            "not the frontend default"
+        );
+        assert_eq!(Some("1h"), cache.ttl.as_deref());
+    }
+
+    #[test]
+    fn the_candidate_render_writes_only_the_bounds_the_case_sets() {
+        let store = prom_store(Some(
+            serde_json::from_str(r#"{"max_bytes":null,"chunk":null,"tail":"0s","ttl":"1h"}"#)
+                .unwrap(),
+        ));
+        let base = frontend_prom_config(&store, RemoteTarget::Base).unwrap();
+        assert!(!base.contains("[promql_rollup_cache]"));
+
+        let candidate = frontend_prom_config(&store, RemoteTarget::Candidate).unwrap();
+        assert!(
+            candidate
+                .ends_with("\n[promql_rollup_cache]\nenable = true\ntail = \"0s\"\nttl = \"1h\"\n"),
+            "{candidate}"
+        );
+    }
+
     async fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
         let mut request = Vec::new();
         let mut chunk = [0; 1024];
@@ -588,6 +691,7 @@ mod tests {
                 max_concurrent_flushes: 1,
                 worker_channel_capacity: 1,
                 max_inflight_requests: 1,
+                candidate_promql_rollup_cache: None,
             },
             value: RemoteValue {
                 pattern: "linear".to_string(),

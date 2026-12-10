@@ -76,7 +76,8 @@ impl MergeSortLogicalPlan {
 /// `SortPreservingMergeExec` with `CoalescePartitionsExec` when the parent does
 /// not require ordering. `MergeSortExec` represents the distributed TopK merge
 /// stage itself, so later physical optimizer rules must not rewrite it into an
-/// unordered fetch.
+/// unordered fetch: for `ORDER BY ts DESC LIMIT 1` that would return the first
+/// row of one region instead of the global TopK.
 #[derive(Debug, Clone)]
 pub(crate) struct MergeSortExec {
     inner: SortPreservingMergeExec,
@@ -144,28 +145,6 @@ impl ExecutionPlan for MergeSortExec {
         "MergeSortExec"
     }
 
-    /// Keeps this node intentionally opaque to DataFusion's type-specialized
-    /// optimizer rewrites.
-    ///
-    /// `MergeSortExec` delegates most behavior to DataFusion's
-    /// `SortPreservingMergeExec`, but it must not expose itself as that type.
-    /// DataFusion's `EnforceSorting` optimizer recognizes a bare
-    /// `SortPreservingMergeExec` via `downcast_ref::<...>()` and may
-    /// replace it with an unordered `CoalescePartitionsExec(fetch)` when the
-    /// parent does not require sorted output.
-    ///
-    /// That rewrite is valid for an ordinary SPM used only to satisfy parent
-    /// ordering, but not for GreptimeDB's distributed TopK merge stage. In a
-    /// scalar-subquery shape like `ORDER BY ts DESC LIMIT 1`, this node is the
-    /// operator that merges region-local TopK streams into the global TopK.
-    /// Replacing it with unordered coalescing can return a partial/latest row
-    /// from one region instead of the global latest row.
-    ///
-    /// `required_input_ordering()` separately tells DataFusion what ordering this
-    /// node needs from its child, so `EnforceSorting` can insert a `SortExec`
-    /// below `MergeSortExec` when `MergeScanExec` cannot preserve per-partition
-    /// ordering. This opacity is specifically about protecting the merge stage
-    /// itself from the `EnforceSorting` rewrite above.
     fn properties(&self) -> &Arc<PlanProperties> {
         self.inner.properties()
     }
@@ -174,9 +153,8 @@ impl ExecutionPlan for MergeSortExec {
     ///
     /// This mirrors `SortPreservingMergeExec::with_preserve_order()`: if the
     /// child can produce an order-preserving variant, rebuild the same merge
-    /// stage on top of that child. The returned plan must stay a
-    /// `MergeSortExec`, not a bare SPM, so the distributed TopK merge remains
-    /// opaque to `EnforceSorting`'s SPM-specific rewrite.
+    /// stage on top of that child. The result must stay a `MergeSortExec`, not a
+    /// bare SPM; see the struct docs.
     fn with_preserve_order(&self, preserve_order: bool) -> Option<Arc<dyn ExecutionPlan>> {
         self.inner
             .input()
@@ -201,10 +179,6 @@ impl ExecutionPlan for MergeSortExec {
     /// Tells DataFusion that `MergeSortExec` requires each input partition to be
     /// ordered. This is the contract that makes `EnforceSorting` insert a
     /// `SortExec` below `MergeSortExec` when the input cannot preserve ordering.
-    ///
-    /// The opacity of `MergeSortExec`'s downcast identity, not this requirement, is what
-    /// prevents DataFusion from rewriting the merge stage itself as a bare
-    /// `SortPreservingMergeExec`.
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
         vec![Some(OrderingRequirements::from(self.inner.expr().clone()))]
     }
@@ -297,10 +271,8 @@ impl ExecutionPlan for MergeSortExec {
     /// `with_fetch()`. What we must not allow is pushing an external limit below
     /// this required distributed TopK merge. DataFusion's limit pushdown rules
     /// know how to treat a bare `SortPreservingMergeExec` as a
-    /// partition-combining node, but `MergeSortExec` is intentionally opaque to
-    /// those SPM-specific downcasts. Enabling generic limit pushdown without also
-    /// teaching the optimizer about this wrapper could return partition-local
-    /// rows instead of the global TopK.
+    /// partition-combining node, but not this wrapper. Enabling generic limit
+    /// pushdown here could return partition-local rows instead of the global TopK.
     fn supports_limit_pushdown(&self) -> bool {
         false
     }

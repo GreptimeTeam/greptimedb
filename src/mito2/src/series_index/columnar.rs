@@ -14,8 +14,13 @@
 
 //! Columnar series format. See `docs/formats/mito-series.md` for the wire contract.
 
-pub(super) mod codec;
+mod catalog;
+pub(crate) mod codec;
 mod metadata;
+pub(crate) use metadata::{
+    HEADER_SIZE as SERIES_HEADER_SIZE, Page, PageReference, TRAILER_SIZE as SERIES_TRAILER_SIZE,
+    Trailer,
+};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
@@ -23,7 +28,7 @@ mod writer;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use crate::sst::file::{FileMeta, FileTimeRange};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -31,16 +36,9 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
 use crate::error::{InvalidMetaSnafu, Result};
-use crate::series_index::artifact::ArtifactFormat;
-use crate::series_index::catalog::SeriesIndexEntry;
-use crate::series_index::format::{FormatReader, FormatWriter, SeriesIndexFormat};
-use crate::series_index::identity::IdentityEncoding;
-use crate::series_index::{
-    MetricSeriesId, ROW_COUNT_COLUMN, SeriesIndexFileHandle, TABLE_ID_COLUMN, TSID_COLUMN,
-};
+use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 
 pub(crate) const VERSION: u32 = 1;
-pub(crate) const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Packing and compression choices are internal and do not change the wire version.
 #[derive(Debug, Clone)]
@@ -58,7 +56,7 @@ impl Default for ColumnarSeriesFormat {
     fn default() -> Self {
         Self {
             block_rows: 8192,
-            zstd_level: 3,
+            zstd_level: 1,
             compression: codec::Compression::Zstd,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 8 * 1024 * 1024,
@@ -68,60 +66,35 @@ impl Default for ColumnarSeriesFormat {
     }
 }
 
-#[cfg(test)]
 impl ColumnarSeriesFormat {
     pub(crate) fn narthex_writer(
         &self,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        entry: &SeriesIndexEntry,
-        prefix: String,
-    ) -> Result<Box<dyn FormatWriter>> {
-        Ok(Box::new(
-            writer::ColumnarWriter::new(self.clone(), metadata, store, entry)?
-                .with_prefix(prefix)?,
-        ))
-    }
-}
-
-#[async_trait]
-impl SeriesIndexFormat for ColumnarSeriesFormat {
-    fn format(&self) -> ArtifactFormat {
-        ArtifactFormat::ColumnarSeries
-    }
-
-    async fn writer(
-        &self,
-        metadata: RegionMetadataRef,
-        store: ObjectStore,
-        entry: &SeriesIndexEntry,
-    ) -> Result<Box<dyn FormatWriter>> {
+        file: &FileMeta,
+        region_dir: &str,
+    ) -> Result<Box<writer::ColumnarWriter>> {
         Ok(Box::new(writer::ColumnarWriter::new(
             self.clone(),
             metadata,
             store,
-            entry,
+            file,
+            region_dir,
         )?))
-    }
-
-    async fn reader(
-        &self,
-        store: ObjectStore,
-        handle: SeriesIndexFileHandle,
-    ) -> Result<Box<dyn FormatReader>> {
-        Ok(Box::new(reader::ColumnarReader::open(store, handle).await?))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Tag {
     pub(crate) column_id: u32,
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Part {
+    #[serde(skip)]
     pub(crate) part_id: u32,
+    #[serde(skip)]
     pub(crate) file_size: u64,
     pub(crate) num_series: u64,
     pub(crate) first: MetricSeriesId,
@@ -129,42 +102,32 @@ pub(crate) struct Part {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Manifest {
-    #[serde(skip)]
-    pub(crate) prefix: Option<String>,
-    pub(crate) format: ArtifactFormat,
-    pub(crate) version: u32,
-    /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
-    pub(crate) identity_encoding: IdentityEncoding,
-    pub(crate) region_id: u64,
-    pub(crate) generation: FileId,
-    pub(crate) tags: Vec<Tag>,
-    pub(crate) coverage: SeriesIndexEntry,
-    pub(crate) files: Vec<Part>,
+pub(crate) struct Descriptor {
+    pub(crate) time_range: FileTimeRange,
+    pub(crate) parts: Vec<Part>,
 }
 
-impl Manifest {
+#[derive(Debug, Clone)]
+pub(crate) struct Catalog {
+    pub(crate) generation: FileId,
+    pub(crate) tags: Vec<Tag>,
+    pub(crate) time_range: FileTimeRange,
+    pub(crate) files: Vec<Part>,
+    pub(crate) final_trailer: Trailer,
+}
+
+impl Catalog {
     fn retained_size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.prefix.as_ref().map_or(0, String::capacity) + self.files.capacity() * std::mem::size_of::<Part>()
+        std::mem::size_of::<Self>()
+            + self.files.capacity() * std::mem::size_of::<Part>()
             + self.tags.capacity() * std::mem::size_of::<Tag>()
-            + self.tags.iter().map(|tag| tag.name.capacity()).sum::<usize>()
-            + self.coverage.source_file_ids.capacity() * std::mem::size_of::<FileId>()
-            // BTree nodes include allocation and partially occupied key/value slots.
-            + 512
-            + self.coverage.window_sequences.len() * 128
+            + self
+                .tags
+                .iter()
+                .map(|tag| tag.name.len() + 2 * std::mem::size_of::<usize>())
+                .sum::<usize>()
     }
 
-    pub(crate) fn prefix(&self) -> String {
-        self.prefix
-            .clone()
-            .unwrap_or_else(|| format!("{}/series/{}/", self.region_id, self.generation))
-    }
-    pub(crate) fn part_path(&self, id: u32) -> String {
-        format!("{}part-{id}.series", self.prefix())
-    }
-    pub(crate) fn path(&self) -> String {
-        format!("{}manifest.json", self.prefix())
-    }
     pub(crate) fn schema(&self) -> SchemaRef {
         let mut fields = vec![
             Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
@@ -172,7 +135,10 @@ impl Manifest {
             Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         ];
         fields.extend(self.tags.iter().map(|tag| {
-            crate::sst::with_field_id(Field::new(&tag.name, DataType::Utf8, true), tag.column_id)
+            crate::sst::with_field_id(
+                Field::new(tag.name.as_ref(), DataType::Utf8, true),
+                tag.column_id,
+            )
         }));
         Arc::new(Schema::new(fields))
     }

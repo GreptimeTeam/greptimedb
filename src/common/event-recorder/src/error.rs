@@ -45,14 +45,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("Keyvalue backend error"))]
-    KvBackend {
-        // BoxedError is utilized here to prevent introducing a circular dependency that would arise from directly referencing `common_meta::error::Error`.
-        source: BoxedError,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -63,7 +55,7 @@ impl ErrorExt for Error {
             Error::MismatchedSchema { .. } | Error::SerializeEvent { .. } => {
                 StatusCode::InvalidArguments
             }
-            Error::InsertEvents { .. } | Error::KvBackend { .. } => StatusCode::Internal,
+            Error::InsertEvents { .. } => StatusCode::Internal,
         }
     }
 

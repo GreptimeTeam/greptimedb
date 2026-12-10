@@ -37,7 +37,7 @@ use common_wal::options::{KafkaWalOptions, WalOptions};
 use store_api::storage::RegionId;
 
 use crate::error::Result;
-use crate::metasrv::SelectorContext;
+use crate::metasrv::{SelectorContext, SelectorRef};
 use crate::node_scheduling::NodeSchedulingManagerRef;
 use crate::procedure::drain_datanode::manager::DrainDatanodeManager;
 use crate::procedure::drain_datanode::{
@@ -46,10 +46,18 @@ use crate::procedure::drain_datanode::{
 use crate::procedure::region_migration::manager::{
     RegionMigrationManager, RegionMigrationManagerRef,
 };
-use crate::procedure::region_migration::test_util::TestingEnv;
+use crate::procedure::region_migration::test_util::{
+    TestRegionFollowerMigrationProcedureFactory, TestingEnv,
+};
 use crate::procedure::test_util::{MockHeartbeatReceiver, new_open_region_reply};
+use crate::selector::round_robin::RoundRobinSelector;
 use crate::service::mailbox::{Channel, MailboxRef};
 use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
+
+pub(super) fn assert_migrated_regions(ctx: &Context, leaders: usize, followers: usize) {
+    assert_eq!(leaders, ctx.volatile_ctx.migrated_leaders);
+    assert_eq!(followers, ctx.volatile_ctx.migrated_followers);
+}
 
 pub(super) fn new_persistent_context(
     target_node_id: Option<DatanodeId>,
@@ -92,6 +100,7 @@ pub(super) struct TestEnv {
     pub(super) node_scheduling_manager: NodeSchedulingManagerRef,
     pub(super) region_migration_manager: RegionMigrationManagerRef,
     pub(super) selector_ctx: SelectorContext,
+    pub(super) selector: SelectorRef,
 }
 
 impl TestEnv {
@@ -137,7 +146,18 @@ impl TestEnv {
             node_scheduling_manager,
             region_migration_manager,
             selector_ctx,
+            selector: Arc::new(RoundRobinSelector::default()),
         }
+    }
+
+    pub(crate) fn with_follower_migration(mut self) -> Self {
+        let manager = RegionMigrationManager::new(
+            self.env.procedure_manager().clone(),
+            self.env.context_factory(),
+        );
+        let factory = Arc::new(TestRegionFollowerMigrationProcedureFactory::default());
+        self.region_migration_manager = Arc::new(manager.with_follower_migration_factory(factory));
+        self
     }
 
     pub(super) fn context(&self, persistent_ctx: PersistentContext) -> Context {
@@ -146,6 +166,8 @@ impl TestEnv {
             self.node_scheduling_manager.clone(),
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
+            self.selector.clone(),
+            None,
             persistent_ctx,
         )
     }
@@ -171,6 +193,8 @@ impl TestEnv {
             self.node_scheduling_manager.clone(),
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
+            self.selector.clone(),
+            None,
         )
     }
 
@@ -231,6 +255,8 @@ fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
                         metadata_last_entry_id: Some(1),
                         exists: true,
                         error: None,
+                        has_skip_wal_writes: false,
+                        write_fence_unconfirmed: false,
                     })
                     .collect(),
             ))

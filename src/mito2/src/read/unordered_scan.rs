@@ -49,6 +49,9 @@ use crate::read::{ScannerMetrics, scan_util};
 ///
 /// Only an append only table should use this scanner.
 pub struct UnorderedScan {
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -63,13 +66,7 @@ impl UnorderedScan {
     /// Creates a new [UnorderedScan].
     pub(crate) fn new(stream_ctx: StreamContext) -> Self {
         let input = &stream_ctx.input;
-        let mut properties = ScannerProperties::default()
-            .with_append_mode(input.append_mode)
-            .with_total_rows(input.total_rows())
-            .with_total_rows_is_exact(input.append_mode && input.total_rows_is_exact());
-        if let Some(counters) = input.query_stat_counters.clone() {
-            properties.set_query_stat_counters(counters);
-        }
+        let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
@@ -78,6 +75,7 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -335,7 +333,7 @@ impl RegionScanner for UnorderedScan {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         Ok(())
     }
@@ -360,10 +358,22 @@ impl RegionScanner for UnorderedScan {
         predicate.is_some()
     }
 
+    fn time_range_fingerprint(
+        &self,
+        start: common_time::Timestamp,
+        end: common_time::Timestamp,
+    ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
+        if self.ranges_narrowed {
+            return None;
+        }
+        self.stream_ctx.time_range_fingerprint(start, end)
+    }
+
     fn add_dyn_filter_to_predicate(
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
+        self.properties.clear_exact_num_rows();
         self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
     }
 
@@ -389,20 +399,8 @@ impl RegionScanner for UnorderedScan {
 
 impl DisplayAs for UnorderedScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "UnorderedScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-                self.metrics_list.format_verbose_metrics(f)
-            }
-        }
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, None, t, f)
     }
 }
 

@@ -20,24 +20,22 @@ use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
 use object_store::ObjectStore;
-use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 
-use crate::error::{Result, SerdeJsonSnafu};
+use crate::error::Result;
 use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
 use crate::series_index::artifact_writer::Outputs;
-use crate::series_index::catalog::SeriesIndexEntry;
 use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
 use crate::series_index::columnar::metadata::{
     self, Block, Column, Page, PageReference, Trailer, pack,
 };
-use crate::series_index::columnar::{
-    ColumnarSeriesFormat, MANIFEST_LIMIT, Manifest, Part, Tag, VERSION, invalid, require,
-};
+use crate::series_index::columnar::{ColumnarSeriesFormat, Part, catalog, invalid, require};
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
-use crate::series_index::writer::{decode_series_identity, tag_columns, validate_metadata};
+use crate::series_index::identity::ExactSeriesKey;
+use crate::series_index::identity::decode_series_identity;
+use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
+use crate::sst::file::FileMeta;
 
 /// Maximum owned row bytes per block; a single larger row is flushed on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
@@ -52,9 +50,12 @@ struct Row {
 
 pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
-    manifest: Manifest,
+    prefix: String,
+    generation: store_api::storage::FileId,
+    time_range: crate::sst::file::FileTimeRange,
+    parts: Vec<Part>,
     outputs: Outputs,
-    tags: Vec<(u32, String)>,
+    tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
     last_key: Vec<u8>,
@@ -69,23 +70,23 @@ pub(crate) struct ColumnarWriter {
     failed: bool,
 }
 impl ColumnarWriter {
-    #[cfg(test)]
-    pub(crate) fn with_prefix(mut self, prefix: String) -> Result<Self> {
-        require(
-            prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
-            "invalid narthex series prefix",
-        )?;
-        self.manifest.prefix = Some(prefix);
-        Ok(self)
+    pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
+        self.outputs.upload = Some(upload);
     }
 
     pub(crate) fn new(
         options: ColumnarSeriesFormat,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        entry: &SeriesIndexEntry,
+        file: &FileMeta,
+        region_dir: &str,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
+        let prefix = crate::sst::location::narthex_file_dir(region_dir, file.file_id);
+        require(
+            prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
+            "invalid narthex series prefix",
+        )?;
         require(
             options.block_rows > 0
                 && options.block_rows <= codec::COLUMN_LIMIT / 10
@@ -95,34 +96,18 @@ impl ColumnarWriter {
             "invalid columnar writer options",
         )?;
         let tags = tag_columns(&metadata);
-        let mut coverage = entry.clone();
-        coverage.file_size = 0;
-        coverage.artifact = None;
-        let manifest = Manifest {
-            prefix: None,
-            format: ArtifactFormat::ColumnarSeries,
-            version: VERSION,
-            identity_encoding: IdentityEncoding::CURRENT_SERIES_INDEX,
-            region_id: metadata.region_id.as_u64(),
-            generation: entry.index_uuid,
-            tags: tags
-                .iter()
-                .map(|(id, name)| Tag {
-                    column_id: *id,
-                    name: name.clone(),
-                })
-                .collect(),
-            coverage,
-            files: Vec::new(),
-        };
         Ok(Self {
             options,
-            manifest,
+            prefix,
+            generation: file.file_id,
+            time_range: file.time_range,
+            parts: Vec::new(),
             outputs: Outputs {
                 store,
                 active: None,
                 paths: Vec::new(),
                 committed: false,
+                upload: None,
             },
             tags,
             offsets: SparseOffsetsCache::new(),
@@ -167,18 +152,18 @@ impl ColumnarWriter {
         Ok(())
     }
 
-    /// Aggregates one row of input.
+    /// Aggregates the input rows represented by one exact key.
     ///
     /// Identity is the exact sparse primary key, never `(table_id, tsid)`: distinct
     /// series may share a `tsid`, and both keep their own row and labels. Rows carry
     /// their tags and are ordered by exact key, so the format can represent the pair
     /// without inventing a second identity.
-    async fn append_key(&mut self, key: &[u8]) -> Result<()> {
+    pub(crate) async fn append_key(&mut self, key: &[u8], count: u64) -> Result<()> {
         if self.current.is_some() && key == self.last_key.as_slice() {
             if let Some(row) = self.current.as_mut() {
                 row.count = row
                     .count
-                    .checked_add(1)
+                    .checked_add(count)
                     .ok_or_else(|| invalid("series row count overflow"))?;
             }
             return Ok(());
@@ -198,7 +183,7 @@ impl ColumnarWriter {
         self.push_current().await?;
         self.current = Some(Row {
             key: exact,
-            count: 1,
+            count,
             tags,
         });
         self.last_key.clear();
@@ -214,7 +199,7 @@ impl ColumnarWriter {
         if let Some(keys) = pk.as_any().downcast_ref::<BinaryArray>() {
             require(keys.null_count() == 0, "null series primary key")?;
             for key in keys.iter().flatten() {
-                self.append_key(key).await?;
+                self.append_key(key, 1).await?;
             }
         } else if let Some(keys) = pk.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() {
             require(keys.null_count() == 0, "null series primary key")?;
@@ -228,7 +213,7 @@ impl ColumnarWriter {
                     (*key as usize) < values.len() && !values.is_null(*key as usize),
                     "invalid series dictionary primary key",
                 )?;
-                self.append_key(values.value(*key as usize)).await?;
+                self.append_key(values.value(*key as usize), 1).await?;
             }
         } else {
             return Err(invalid(
@@ -255,16 +240,14 @@ impl ColumnarWriter {
         )?;
         let needs_leaf =
             !self.leaves.is_empty() && self.leaf_bytes + descriptor.len() > self.options.page_bytes;
-        if needs_leaf && self.leaves.len() == self.options.root_capacity {
-            self.finish_part().await?;
+        if self.outputs.active.is_some()
+            && (self.position >= self.options.part_bytes
+                || self.descriptor_bytes >= self.options.metadata_bytes
+                || needs_leaf && self.leaves.len() == self.options.root_capacity)
+        {
+            self.finish_part(false).await?;
         }
-        if self.outputs.active.is_none() {
-            let id = u32::try_from(self.manifest.files.len())
-                .map_err(|_| invalid("too many series parts"))?;
-            self.outputs.open(self.manifest.part_path(id)).await?;
-            self.outputs.write(metadata::header()).await?;
-            self.position = metadata::HEADER_SIZE;
-        }
+        self.ensure_part().await?;
         for (column, chunk) in block.columns.iter_mut().zip(chunks) {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
@@ -281,10 +264,22 @@ impl ColumnarWriter {
             .last_mut()
             .ok_or_else(|| invalid("missing series leaf"))?
             .push(block);
-        if self.position >= self.options.part_bytes
-            || self.descriptor_bytes >= self.options.metadata_bytes
-        {
-            self.finish_part().await?;
+        Ok(())
+    }
+
+    async fn ensure_part(&mut self) -> Result<()> {
+        if self.outputs.active.is_none() {
+            let id =
+                u32::try_from(self.parts.len()).map_err(|_| invalid("too many series parts"))?;
+            self.outputs
+                .open(crate::sst::location::narthex_part_path(
+                    &self.prefix,
+                    id as usize,
+                    "series",
+                ))
+                .await?;
+            self.outputs.write(metadata::header()).await?;
+            self.position = metadata::HEADER_SIZE;
         }
         Ok(())
     }
@@ -313,10 +308,8 @@ impl ColumnarWriter {
         })
     }
 
-    async fn finish_part(&mut self) -> Result<()> {
-        if self.leaves.is_empty() {
-            return Ok(());
-        }
+    async fn finish_part(&mut self, final_part: bool) -> Result<Trailer> {
+        self.ensure_part().await?;
         let payload_end = self.position;
         let mut children = Vec::new();
         for leaf in std::mem::take(&mut self.leaves) {
@@ -330,79 +323,102 @@ impl ColumnarWriter {
                 .last_id();
             children.push(self.write_page(Page::Leaf(leaf), first, last).await?);
         }
-        let first = children[0].first;
-        let last = children[children.len() - 1].last;
-        let depth = if children.len() == 1 { 1 } else { 2 };
-        let root = if depth == 1 {
-            children.remove(0)
-        } else {
-            self.write_page(Page::Internal(children), first, last)
-                .await?
+        let (root, depth) = match children.len() {
+            0 => (Trailer::empty_root(), 0),
+            1 => (children.remove(0), 1),
+            len => {
+                let first = children[0].first;
+                let last = children[len - 1].last;
+                (
+                    self.write_page(Page::Internal(children), first, last)
+                        .await?,
+                    2,
+                )
+            }
         };
+        let part_id =
+            u32::try_from(self.parts.len()).map_err(|_| invalid("too many series parts"))?;
+        self.parts.push(Part {
+            part_id,
+            file_size: 0,
+            num_series: self.part_rows,
+            first: root.first,
+            last: root.last,
+        });
+        let catalog_start = self.position;
+        if final_part {
+            catalog::write_mapping(
+                &mut self.outputs,
+                &mut self.position,
+                &self.tags,
+                self.options.zstd_level,
+            )
+            .await?;
+        }
+        let metadata_start = self.position;
+        if final_part {
+            catalog::write_descriptor(
+                &mut self.outputs,
+                &mut self.position,
+                self.time_range,
+                &self.parts,
+            )
+            .await?;
+        }
         let file_length = self
             .position
             .checked_add(metadata::TRAILER_SIZE)
             .ok_or_else(|| invalid("series file length overflow"))?;
-        self.outputs
-            .write(
-                Trailer {
-                    root,
-                    depth,
-                    file_length,
-                    payload_end,
-                }
-                .encode(),
-            )
-            .await?;
+        let trailer = Trailer {
+            root,
+            generation: self.generation,
+            part_id,
+            depth,
+            file_length,
+            payload_end,
+            mapping_size: metadata_start - catalog_start,
+            metadata_size: self.position - metadata_start,
+            extension_size: 0,
+        };
+        self.outputs.write(trailer.encode()).await?;
         self.outputs.close().await?;
-        self.manifest.files.push(Part {
-            part_id: u32::try_from(self.manifest.files.len())
-                .map_err(|_| invalid("too many series parts"))?,
-            file_size: file_length,
-            num_series: self.part_rows,
-            first,
-            last,
-        });
+        self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
         self.part_rows = 0;
         self.descriptor_bytes = 0;
         self.leaf_bytes = 12;
-        Ok(())
+        Ok(trailer)
     }
 
     async fn complete(&mut self) -> Result<ArtifactMetadata> {
         require(!self.failed, "series writer failed previously")?;
         self.push_current().await?;
         self.flush_block().await?;
-        self.finish_part().await?;
-        let bytes = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
-        require(
-            bytes.len() <= MANIFEST_LIMIT,
-            "series manifest exceeds size limit",
-        )?;
-        let mut file_size = bytes.len() as u64;
-        let manifest_size = file_size;
-        let mut objects = Vec::with_capacity(self.manifest.files.len() + 1);
-        for part in &self.manifest.files {
+        let trailer = self.finish_part(true).await?;
+        let mut file_size = 0u64;
+        let mut objects = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
             objects.push(ArtifactObject {
-                path: self.manifest.part_path(part.part_id),
+                path: crate::sst::location::narthex_part_path(
+                    &self.prefix,
+                    part.part_id as usize,
+                    "series",
+                ),
                 file_size: part.file_size,
+                tail_size: if part.part_id == trailer.part_id {
+                    Some(trailer.file_length - trailer.catalog_start()?)
+                } else {
+                    None
+                },
             });
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("series artifact length overflow"))?;
         }
-        objects.push(ArtifactObject {
-            path: self.manifest.path(),
-            file_size: manifest_size,
-        });
-        self.outputs.open(self.manifest.path()).await?;
-        self.outputs.write(bytes).await?;
-        self.outputs.close().await?;
-        self.outputs.committed = true;
+        self.outputs.commit().await;
         Ok(ArtifactMetadata {
             format: ArtifactFormat::ColumnarSeries,
-            generation: self.manifest.generation,
+            generation: self.generation,
             objects,
             file_size,
         })
@@ -437,7 +453,7 @@ impl FormatWriter for ColumnarWriter {
 
 fn encode_block(
     rows: Vec<Row>,
-    tags: &[(u32, String)],
+    tags: &[(u32, std::sync::Arc<str>)],
     options: &ColumnarSeriesFormat,
 ) -> Result<(Block, Vec<Vec<u8>>)> {
     let first = rows
@@ -475,6 +491,7 @@ fn encode_block(
         )?;
         block.columns.push(Column {
             name: name.into(),
+            ordinal: None,
             payload,
             null_count: 0,
             bounds: None,
@@ -509,6 +526,7 @@ fn encode_block(
         )?;
         block.columns.push(Column {
             name: name.clone(),
+            ordinal: Some(u32::try_from(index).map_err(|_| invalid("series ordinal overflow"))?),
             payload,
             null_count,
             bounds: Some((min.to_owned(), max.to_owned())),

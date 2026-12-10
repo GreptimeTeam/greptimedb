@@ -27,27 +27,34 @@ use common_time::range::TimestampRange;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::json::JsonSettings;
 use datatypes::prelude::VectorRef;
-use datatypes::schema::{
-    ColumnDefaultConstraint, ColumnSchema, FulltextOptions, Schema, SkippingIndexOptions,
-};
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
 use greptime_proto::v1::region::{build_index_request, compact_request};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
-    LOGICAL_TABLE_METADATA_KEY, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_option_key,
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PHYSICAL_TABLE_METADATA_KEY,
+    PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
 };
+#[cfg(feature = "enterprise")]
+pub use store_api::mito_engine_options::SketchWindow;
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, COMPACTION_TYPE, EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING, FloatFieldEncoding,
     MEMTABLE_BULK_ENCODE_BYTES_THRESHOLD, MEMTABLE_BULK_ENCODE_ROW_THRESHOLD,
     MEMTABLE_BULK_MAX_MERGE_GROUPS, MEMTABLE_BULK_MERGE_THRESHOLD, MEMTABLE_TYPE, MERGE_MODE_KEY,
-    SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+    SKETCH_TIME_WINDOW, SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_FALLBACK_TO_LOCAL, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
     TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_twcs_trigger_options,
 };
+pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
-use crate::error::{ConflictingTableOptionsSnafu, ParseTableOptionSnafu, Result};
+use crate::error::{
+    ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu, Result,
+    UnsupportedSnafu,
+};
 use crate::metadata::{TableId, TableVersion};
 
 mod semantic;
@@ -203,6 +210,7 @@ static VALID_DB_OPT_KEYS: Lazy<HashSet<&str>> = Lazy::new(|| {
     set.insert(TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER);
     set.insert(TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM);
     set.insert(TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER);
+    set.insert(TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW);
     set.insert(TWCS_MAX_OUTPUT_FILE_SIZE);
     set.insert(SST_FORMAT_KEY);
     set.insert(INGEST_ROWS_RATE_LIMIT_KEY);
@@ -233,6 +241,9 @@ pub fn validate_database_option_value(
         }
         TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => {
             (2, "expected an integer greater than or equal to 2")
+        }
+        TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => {
+            (1, "expected a positive integer fitting in usize")
         }
         _ => return Ok(()),
     };
@@ -313,6 +324,25 @@ impl TableOptions {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+
+        if kvs.contains_key(SKETCH_TIME_WINDOW) && !validate_table_option(SKETCH_TIME_WINDOW) {
+            return UnsupportedSnafu {
+                operation: format!("Setting {SKETCH_TIME_WINDOW} requires enterprise support"),
+            }
+            .fail();
+        }
+
+        if kvs.contains_key(LOGICAL_TABLE_METADATA_KEY) {
+            for key in [
+                PRIMARY_KEY_ENCODING,
+                MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+                SKETCH_TIME_WINDOW,
+            ] {
+                if kvs.contains_key(key) {
+                    return PhysicalTableOptionSnafu { key }.fail();
+                }
+            }
+        }
 
         normalize_twcs_trigger_options(&mut kvs).map_err(|conflict| {
             ConflictingTableOptionsSnafu {
@@ -824,50 +854,6 @@ pub struct SetDefaultRequest {
     pub default_constraint: Option<ColumnDefaultConstraint>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SetIndexOption {
-    Fulltext {
-        column_name: String,
-        options: FulltextOptions,
-    },
-    Inverted {
-        column_name: String,
-    },
-    Skipping {
-        column_name: String,
-        options: SkippingIndexOptions,
-    },
-}
-
-impl SetIndexOption {
-    /// Returns the column name of the index option.
-    pub fn column_name(&self) -> &str {
-        match self {
-            SetIndexOption::Fulltext { column_name, .. } => column_name,
-            SetIndexOption::Inverted { column_name, .. } => column_name,
-            SetIndexOption::Skipping { column_name, .. } => column_name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum UnsetIndexOption {
-    Fulltext { column_name: String },
-    Inverted { column_name: String },
-    Skipping { column_name: String },
-}
-
-impl UnsetIndexOption {
-    /// Returns the column name of the index option.
-    pub fn column_name(&self) -> &str {
-        match self {
-            UnsetIndexOption::Fulltext { column_name, .. } => column_name,
-            UnsetIndexOption::Inverted { column_name, .. } => column_name,
-            UnsetIndexOption::Skipping { column_name, .. } => column_name,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct InsertRequest {
     pub catalog_name: String,
@@ -1151,9 +1137,55 @@ mod tests {
         assert!(validate_database_option(
             "compaction.twcs.inactive_window.l1_merge_trigger"
         ));
+        assert!(validate_database_option(
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
+        ));
         assert!(validate_database_option(INGEST_ROWS_RATE_LIMIT_KEY));
         assert!(validate_database_option("ingest_rows_rate_limit"));
         assert!(!validate_database_option("foo"));
+    }
+
+    #[test]
+    fn test_sketch_window_create_feature_boundary() {
+        let physical = TableOptions::try_from_iter([
+            (PHYSICAL_TABLE_METADATA_KEY, ""),
+            (SKETCH_TIME_WINDOW, "10m"),
+        ]);
+        let logical = TableOptions::try_from_iter([
+            (LOGICAL_TABLE_METADATA_KEY, "metrics"),
+            (SKETCH_TIME_WINDOW, "10m"),
+        ]);
+
+        if cfg!(feature = "enterprise") {
+            assert_eq!(physical.unwrap().extra_options[SKETCH_TIME_WINDOW], "10m");
+            assert_eq!(
+                logical.unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        } else {
+            for error in [physical.unwrap_err(), logical.unwrap_err()] {
+                assert_eq!(error.status_code(), StatusCode::Unsupported);
+                assert!(error.to_string().contains(SKETCH_TIME_WINDOW));
+            }
+        }
+    }
+
+    #[test]
+    fn test_primary_key_encoding_on_metric_tables() {
+        for key in [
+            PRIMARY_KEY_ENCODING,
+            MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+        ] {
+            let error = TableOptions::try_from_iter([
+                (LOGICAL_TABLE_METADATA_KEY, "metrics"),
+                (key, "sparse"),
+            ])
+            .unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, error.status_code());
+            assert!(error.to_string().contains(key));
+            TableOptions::try_from_iter([(PHYSICAL_TABLE_METADATA_KEY, ""), (key, "sparse")])
+                .unwrap();
+        }
     }
 
     #[test]
@@ -1185,6 +1217,7 @@ mod tests {
             (TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, 0),
             (TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, 2),
             (TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, 2),
+            (TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW, 1),
         ] {
             for invalid in [
                 None,
@@ -1204,10 +1237,10 @@ mod tests {
                     "{key}: {valid}"
                 );
             }
-            for boundary in ["0", "1"] {
+            for (number, boundary) in [(0, "0"), (1, "1")] {
                 assert_eq!(
                     validate_database_option_value(key, Some(boundary)).is_ok(),
-                    minimum == 0,
+                    number >= minimum,
                     "{key}: {boundary}"
                 );
             }

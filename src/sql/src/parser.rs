@@ -126,6 +126,34 @@ impl ParserContext<'_> {
         Self::canonicalize_object_name(raw_table_name)
     }
 
+    /// [`Self::parse_table_name`] that also refuses a text the dialect parses only
+    /// as a prefix of itself.
+    ///
+    /// [`Self::parse_table_name`] reads one object name and stops at the first token
+    /// it cannot use, so `"a"."b" trailing` would otherwise resolve to `a.b` with the
+    /// rest silently dropped.
+    pub fn parse_table_name_fully(sql: &str, dialect: &dyn Dialect) -> Result<ObjectName> {
+        let parser = Parser::new(dialect)
+            .with_options(ParserOptions::new().with_trailing_commas(true))
+            .try_with_sql(sql)
+            .context(SyntaxSnafu)?;
+        let mut context = ParserContext {
+            parser,
+            sql,
+            scheduled_time: None,
+        };
+        let name = context.intern_parse_table_name()?;
+        let trailing = context.parser.peek_token();
+        if trailing.token != Token::EOF {
+            return error::UnexpectedTokenSnafu {
+                expected: "the end of the table name",
+                actual: trailing.to_string(),
+            }
+            .fail();
+        }
+        Ok(name)
+    }
+
     pub fn parse_function(sql: &str, dialect: &dyn Dialect) -> Result<Expr> {
         let mut parser = Parser::new(dialect)
             .with_options(ParserOptions::new().with_trailing_commas(true))
@@ -320,11 +348,14 @@ impl ParserContext<'_> {
     }
 
     /// Canonicalize the identifier to lowercase if it's not quoted.
+    ///
+    /// Delegates to [crate::ast::normalize_ident] so DDL, lookup and planning
+    /// fold names with one rule.
     pub fn canonicalize_identifier(ident: Ident) -> Ident {
         if ident.quote_style.is_some() {
             ident
         } else {
-            Ident::new(ident.value.to_lowercase())
+            Ident::new(crate::ast::normalize_ident(&ident))
         }
     }
 
@@ -361,6 +392,7 @@ mod tests {
     use sqlparser::dialect::MySqlDialect;
 
     use super::*;
+    use crate::ast::ObjectNamePartExt;
     use crate::dialect::GreptimeDbDialect;
     use crate::statements::create::CreateTable;
     use crate::statements::sql_data_type_to_concrete_data_type;
@@ -420,6 +452,40 @@ mod tests {
     }
 
     #[test]
+    pub fn test_unquoted_non_ascii_identifier_stored_as_queried() {
+        let stmt = ParserContext::create_with_dialect(
+            "CREATE TABLE \u{212A}PI (ts TIMESTAMP TIME INDEX)",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let Statement::CreateTable(CreateTable { name, .. }) = stmt else {
+            unreachable!()
+        };
+        let crate::ast::ObjectNamePart::Identifier(stored) = &name.0[0] else {
+            unreachable!()
+        };
+        // ASCII folding only: the Kelvin sign keeps its spelling, `PI` folds.
+        assert_eq!("\u{212A}pi", stored.value);
+
+        let stmt = ParserContext::create_with_dialect(
+            "SELECT * FROM \u{212A}PI",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let queried = crate::util::extract_tables_from_statement_checked(&stmt)
+            .unwrap()
+            .next()
+            .unwrap();
+
+        assert_eq!(1, queried.0.len());
+        assert_eq!(stored.value, queried.0[0].to_string_normalized());
+    }
+
+    #[test]
     pub fn test_parse_table_name() {
         let table_name = "a.b.c";
 
@@ -452,6 +518,16 @@ mod tests {
 
         assert_eq!(object_name.0.len(), 1);
         assert_eq!(object_name.to_string(), table_name.to_ascii_lowercase());
+    }
+
+    #[test]
+    pub fn test_parse_table_name_fully_refuses_trailing_input() {
+        let parsed = ParserContext::parse_table_name_fully("a.b", &GreptimeDbDialect {})
+            .expect("a complete table name parses");
+        assert_eq!(parsed.to_string(), "a.b");
+        assert!(
+            ParserContext::parse_table_name_fully("a.b trailing", &GreptimeDbDialect {}).is_err()
+        );
     }
 
     #[test]

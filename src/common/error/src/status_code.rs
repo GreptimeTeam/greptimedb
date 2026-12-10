@@ -247,7 +247,6 @@ macro_rules! define_from_tonic_status {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or($crate::ext::RetryHint::NonRetryable);
 
-                // TODO(LFC): Make the error variant defined automatically.
                 Self::$Variant {
                     code,
                     msg,
@@ -271,7 +270,13 @@ macro_rules! define_into_tonic_status {
                     GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
                 };
 
-                common_telemetry::error!(err; "Failed to handle request");
+                // Choose the log level before mapping to tonic. For example, RegionNotReady
+                // and StorageUnavailable both map to Unavailable but log at different levels.
+                if err.status_code().should_log_error() {
+                    common_telemetry::error!(err; "Failed to handle request");
+                } else {
+                    common_telemetry::debug!("Failed to handle request, err: {:?}", err);
+                }
 
                 let mut headers = HeaderMap::<HeaderValue>::with_capacity(3);
 

@@ -28,7 +28,7 @@ use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENG
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_procedure::store::poison_store::PoisonStore;
-use common_procedure::{Procedure, ProcedureId, Status};
+use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
@@ -56,7 +56,7 @@ use crate::error::{Error, Result};
 use crate::key::datanode_table::DatanodeTableKey;
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
-use crate::lock_key::RegionLock;
+use crate::lock_key::{RegionLock, TableLock};
 use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
@@ -750,7 +750,7 @@ async fn test_skip_wal_rejects_file_engine_table() {
 }
 
 #[test]
-fn test_skip_wal_holds_region_locks() {
+fn test_skip_wal_locks_table_before_regions() {
     let table_id = 1024;
     let region_ids = vec![RegionId::new(table_id, 2), RegionId::new(table_id, 1)];
     let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
@@ -777,13 +777,19 @@ fn test_skip_wal_holds_region_locks() {
         .unwrap();
 
         let lock_key = procedure.lock_key();
-        for region_id in &region_ids {
-            assert!(
-                lock_key
-                    .keys_to_lock()
-                    .any(|key| key == &RegionLock::Write(*region_id).into())
-            );
-        }
+        let write_locks = lock_key
+            .keys_to_lock()
+            .filter(|key| matches!(key, StringKey::Exclusive(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            write_locks,
+            vec![
+                TableLock::Write(table_id).into(),
+                RegionLock::Write(region_ids[1]).into(),
+                RegionLock::Write(region_ids[0]).into(),
+            ]
+        );
 
         let recovered =
             AlterTableProcedure::from_json(&procedure.dump().unwrap(), context.clone()).unwrap();
@@ -1650,4 +1656,152 @@ async fn test_widen_ts_unit_with_compatible_partition_bounds_completes() {
             .data_type,
         ConcreteDataType::timestamp_nanosecond_datatype()
     );
+}
+
+#[tokio::test]
+async fn test_alter_physical_metric_table_sync_and_visible_column_ids() {
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
+    use store_api::storage::consts::ReservedColumnId;
+
+    use crate::ddl::test_util::test_create_physical_table_task;
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let datanode_handler =
+        DatanodeWatcher::new(tx).with_handler(|_peer: Peer, request: RegionRequest| {
+            if let region_request::Body::Alter(req) = request.body.unwrap() {
+                let mut response = RegionResponse::new(0);
+                let region_id = RegionId::from(req.region_id);
+                response.extensions.insert(
+                    MANIFEST_INFO_EXTENSION_KEY.to_string(),
+                    RegionManifestInfo::encode_list(&[(
+                        region_id,
+                        RegionManifestInfo::metric(3, 1, 2, 1),
+                    )])
+                    .unwrap(),
+                );
+                response.extensions.insert(
+                    TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
+                    ColumnMetadata::encode_list(&[
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "ts",
+                                ConcreteDataType::timestamp_millisecond_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Timestamp,
+                            column_id: 0,
+                        },
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "value",
+                                ConcreteDataType::float64_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Field,
+                            column_id: 1,
+                        },
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                                ConcreteDataType::uint32_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: ReservedColumnId::table_id(),
+                        },
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                DATA_SCHEMA_TSID_COLUMN_NAME,
+                                ConcreteDataType::uint64_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: ReservedColumnId::tsid(),
+                        },
+                    ])
+                    .unwrap(),
+                );
+                return Ok(response);
+            }
+            Ok(RegionResponse::new(0))
+        });
+    let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_id = 1024;
+    let table_name = "phy_metric";
+    let mut create_task = test_create_physical_table_task(table_name);
+    create_task.set_table_id(table_id);
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_task.table_info.clone(),
+            prepare_table_route(table_id),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let alter_task = AlterTableTask {
+        alter_table: AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::SetTableOptions(SetTableOptions {
+                table_options: vec![api::v1::Option {
+                    key: TTL_KEY.to_string(),
+                    value: "30d".to_string(),
+                }],
+            })),
+        },
+    };
+    let procedure_id = ProcedureId::random();
+    let provider = Arc::new(MockContextProvider::default());
+    let mut procedure =
+        AlterTableProcedure::new(table_id, alter_task, ddl_context.clone()).unwrap();
+    procedure.on_prepare().await.unwrap();
+    procedure
+        .submit_alter_region_requests(procedure_id, provider.as_ref())
+        .await
+        .unwrap();
+
+    let mut sent = Vec::new();
+    for _ in 0..5 {
+        sent.push(rx.try_recv().unwrap());
+    }
+    rx.try_recv().unwrap_err();
+    sent.sort_unstable_by_key(|(peer, _)| peer.id);
+
+    // Peers 4 and 5 are followers of regions 2 and 1 respectively; both must
+    // receive MetricManifestInfo sync requests after the physical alter.
+    let assert_metric_sync = |(peer, req): (Peer, RegionRequest), peer_id: u64, region_seq: u32| {
+        assert_eq!(peer.id, peer_id);
+        let Some(region_request::Body::Sync(sync)) = req.body else {
+            panic!("expected Sync request, got {:?}", req.body);
+        };
+        assert_eq!(sync.region_id, RegionId::new(table_id, region_seq));
+        let Some(ManifestInfo::MetricManifestInfo(info)) = sync.manifest_info else {
+            panic!("expected MetricManifestInfo, got {:?}", sync.manifest_info);
+        };
+        assert_eq!(info.data_manifest_version, 3);
+        assert_eq!(info.metadata_manifest_version, 2);
+    };
+    assert_metric_sync(sent.remove(4), 5, 1);
+    assert_metric_sync(sent.remove(3), 4, 2);
+
+    procedure.on_update_metadata().await.unwrap();
+
+    let table_info = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner()
+        .table_info;
+    // Only visible schema columns belong in TableInfo::column_ids before any
+    // logical table expands the physical schema with __table_id / __tsid.
+    assert_eq!(table_info.meta.column_ids, vec![0, 1]);
 }

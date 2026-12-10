@@ -510,7 +510,6 @@ mod tests {
 
     use super::*;
     use crate::sst::file::RegionFileId;
-    use crate::sst::index::IndexBuildType;
     use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
     use crate::sst::index::bloom_filter::creator::tests::{
         mock_object_store, mock_region_metadata, new_batch, new_intm_mgr,
@@ -520,7 +519,6 @@ mod tests {
     async fn test_json_skipping_build_and_prune_both_formats() {
         use crate::read::{Batch, BatchColumn};
         use common_function::scalars::json::json_get::JsonGetWithType;
-        use common_function::scalars::udf::create_udf;
         use datafusion_common::ScalarValue;
         use datafusion_expr::expr::ScalarFunction;
         use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
@@ -568,7 +566,6 @@ mod tests {
                 &metadata,
                 new_intm_mgr(dir.path().to_string_lossy()).await,
                 None,
-                IndexBuildType::Flush,
             )
             .unwrap()
             .unwrap();
@@ -621,7 +618,7 @@ mod tests {
             writer.finish().await.unwrap();
             let json_expr = |path: &str, ty| {
                 Expr::ScalarFunction(ScalarFunction::new_udf(
-                    Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
+                    JsonGetWithType::udf(),
                     vec![col("field_u64"), lit(path), Expr::Literal(ty, None)],
                 ))
             };
@@ -887,7 +884,6 @@ mod tests {
             &region_metadata,
             intm_mgr,
             memory_usage_threshold,
-            IndexBuildType::Flush,
         )
         .unwrap()
         .unwrap();

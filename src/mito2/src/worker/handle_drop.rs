@@ -106,16 +106,24 @@ where
             .inspect_err(|e| {
                 error!(e; "Failed to write the drop marker file for region {}", region_id);
 
-                // Sets the state back to writable. It's possible that the marker file has been written.
-                // We set the state back to writable so we can retry the drop operation.
-                region.switch_state_to_writable(RegionLeaderState::Dropping);
+                // Returns to the state the drop started from, so a retry can drop it again and a
+                // failed drop inside a staging session keeps the session. The marker file may
+                // have been written.
+                if is_staging {
+                    region.switch_state_to_staging(RegionLeaderState::Dropping);
+                } else {
+                    region.switch_state_to_writable(RegionLeaderState::Dropping);
+                }
             })?;
 
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        if let Some(state) = &self.series_index_task_state {
+            state.forget_wake(region_id);
+        }
         self.granted_leases.remove(region_id);
-        self.lease_deferred_index_retries.remove(&region_id);
+        self.deferred_lease_work.remove(&region_id);
         region.deactivate_region_manifest_size_metric();
         self.cancel_tail_replay(region_id);
         self.dropping_regions.insert_region(region.clone());
@@ -150,13 +158,8 @@ where
             error!(e; "Failed to release the WAL of dropped region {}", region_id);
         }
 
-        if let Some(store) = &self.series_index_store {
-            crate::series_index::delete_catalogs(store, region_id).await;
-        }
-
         // Marks region version as dropped
         region.version_control.mark_dropped();
-        region.series_index_version_control.mark_dropped();
         info!(
             "Region {} is dropped logically, but some files are not deleted yet",
             region_id
@@ -226,6 +229,7 @@ where
 
     /// Cleans runtime state for a region that is no longer available to serve requests.
     pub(crate) async fn cleanup_dropped_region_runtime_state(&mut self, region_id: RegionId) {
+        self.fail_region_stalled_requests_as_not_found(&region_id);
         // A successful flush may hand off DROP before queued ALTERs and edits resume.
         // Reject their waiters here because the removed region has no next turn.
         self.reject_region_requests_as_not_found(region_id);

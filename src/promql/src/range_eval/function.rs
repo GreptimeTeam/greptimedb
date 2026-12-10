@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Float range-vector functions as window kernels.
-//!
-//! Each kernel follows the Prometheus function of the same name, including its floating point
-//! operation order. Arithmetic that GreptimeDB's range UDFs compute the same way is shared with
-//! them.
+//! Float range-vector functions as window kernels. Each kernel follows the Prometheus function
+//! of the same name, including its floating point operation order.
 
 use crate::functions::{EdgeKind, count_edges, extremum, instant_delta, kahan_inc};
 use crate::go_sort;
-use crate::range_eval::{BatchKernel, FloatWindow, FloatWindows, RangeModifier, WindowKernel};
+use crate::range_eval::{
+    BatchKernel, CounterReset, FloatWindow, FloatWindows, RangeModifier, WindowKernel,
+};
 
 /// A PromQL range-vector function over float and native histogram samples.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -72,6 +71,69 @@ impl RangeFunction {
         !matches!(self, Self::LastOverTime | Self::FirstOverTime)
     }
 
+    /// The PromQL name of this function.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Rate => "rate",
+            Self::Increase => "increase",
+            Self::Delta => "delta",
+            Self::Irate => "irate",
+            Self::Idelta => "idelta",
+            Self::AvgOverTime => "avg_over_time",
+            Self::MinOverTime => "min_over_time",
+            Self::MaxOverTime => "max_over_time",
+            Self::SumOverTime => "sum_over_time",
+            Self::CountOverTime => "count_over_time",
+            Self::LastOverTime => "last_over_time",
+            Self::PresentOverTime => "present_over_time",
+            Self::StddevOverTime => "stddev_over_time",
+            Self::StdvarOverTime => "stdvar_over_time",
+            Self::QuantileOverTime(_) => "quantile_over_time",
+            Self::Resets => "resets",
+            Self::Changes => "changes",
+            Self::Deriv => "deriv",
+            Self::PredictLinear(_) => "predict_linear",
+            Self::DoubleExponentialSmoothing { .. } => "double_exponential_smoothing",
+            Self::FirstOverTime => "first_over_time",
+            Self::MadOverTime => "mad_over_time",
+            Self::TsOfFirstOverTime => "ts_of_first_over_time",
+            Self::TsOfLastOverTime => "ts_of_last_over_time",
+            Self::TsOfMinOverTime => "ts_of_min_over_time",
+            Self::TsOfMaxOverTime => "ts_of_max_over_time",
+        }
+    }
+
+    /// The function `name` denotes when it takes no argument besides the range vector.
+    pub fn without_arguments(name: &str) -> Option<Self> {
+        [
+            Self::Rate,
+            Self::Increase,
+            Self::Delta,
+            Self::Irate,
+            Self::Idelta,
+            Self::AvgOverTime,
+            Self::MinOverTime,
+            Self::MaxOverTime,
+            Self::SumOverTime,
+            Self::CountOverTime,
+            Self::LastOverTime,
+            Self::PresentOverTime,
+            Self::StddevOverTime,
+            Self::StdvarOverTime,
+            Self::Resets,
+            Self::Changes,
+            Self::Deriv,
+            Self::FirstOverTime,
+            Self::MadOverTime,
+            Self::TsOfFirstOverTime,
+            Self::TsOfLastOverTime,
+            Self::TsOfMinOverTime,
+            Self::TsOfMaxOverTime,
+        ]
+        .into_iter()
+        .find(|function| function.name() == name)
+    }
+
     /// Whether a window holding native histograms can answer with one; every other function
     /// reduces it to a float.
     pub(crate) fn yields_histograms(self) -> bool {
@@ -89,30 +151,33 @@ impl RangeFunction {
         )
     }
 
-    /// Whether the evaluator has to index counter resets for this function.
-    ///
-    /// This must hold for exactly the kernels that read [`FloatWindow::counter_resets`], which is
-    /// the same as saying `IS_COUNTER` in `extrapolated_rate`: `rate` and `increase`. A kernel
-    /// that corrects counters without the index being maintained would silently drop every
-    /// correction, so a new counter function has to be added here as well.
-    ///
-    /// It governs both readers of the index: the per-window kernel above, and the batch kernel,
-    /// which reads [`FloatWindows::resets_of`]. When it returns `false`, `resets` stays empty and
-    /// `resets_of` yields nothing, so a batch kernel for a counter function would skip every
-    /// correction and report `delta`-like values.
+    /// Whether the evaluator has to index counter resets for this function. Must hold for
+    /// exactly the kernels that read [`FloatWindow::counter_resets`] or
+    /// [`FloatWindows::resets`]; otherwise they see no resets and silently skip corrections.
     pub(crate) fn indexes_counter_resets(self) -> bool {
         matches!(self, Self::Rate | Self::Increase)
     }
 
-    /// The batch form of this function, when it has one.
-    ///
-    /// Only the counter functions have one. The rest keep the per-window form, which the
-    /// evaluator falls back to, so adding a function here is what changes which shape its
-    /// evaluation takes.
+    /// The batch form of this function, when it has one; otherwise the evaluator uses
+    /// [`Self::kernel`] per window.
     pub(crate) fn batch_kernel(self) -> Option<BatchKernel> {
         match self {
             Self::Rate => Some(Box::new(extrapolated_rate_batch::<true, true>)),
             Self::Increase => Some(Box::new(extrapolated_rate_batch::<true, false>)),
+            _ => None,
+        }
+    }
+
+    /// The kernel of this function over a series of OTLP delta increments, as the existing plan
+    /// computes it: `increase` sums the window's samples and `rate` divides that sum by the range in
+    /// seconds. `None` for a function that reads a delta series like any other.
+    pub(crate) fn delta_temporality_kernel(self, range_ms: i64) -> Option<WindowKernel> {
+        let range_seconds = range_ms as f64 / 1000.0;
+        match self {
+            Self::Rate => Some(Box::new(move |window| {
+                Some(sum(window.values) / range_seconds)
+            })),
+            Self::Increase => Some(Box::new(|window| Some(sum(window.values)))),
             _ => None,
         }
     }
@@ -146,16 +211,16 @@ impl RangeFunction {
             }
             Self::Deriv => Box::new(|window| {
                 (window.values.len() >= 2)
-                    .then(|| linear_regression(&window, window.timestamps[0]).0)
+                    .then(|| linear_regression(&window, i128::from(window.timestamps[0])).0)
             }),
             // Prometheus regresses the unshifted samples around the evaluation time, which on the
-            // shifted timeline is `eval_ts + offset`; `RangeEvaluator::try_new` checks it fits.
+            // shifted timeline is `eval_ts + offset`, taken widened: only differences are read.
             Self::PredictLinear(duration) => Box::new(move |window| {
                 if window.values.len() < 2 {
                     return None;
                 }
-                let (slope, intercept) =
-                    linear_regression(&window, window.eval_ts.checked_add(offset_ms)?);
+                let intercept_time = i128::from(window.eval_ts) + i128::from(offset_ms);
+                let (slope, intercept) = linear_regression(&window, intercept_time);
                 Some(slope * duration + intercept)
             }),
             Self::DoubleExponentialSmoothing { smoothing, trend } => Box::new(move |window| {
@@ -194,10 +259,8 @@ impl RangeFunction {
 
 impl RangeFunction {
     /// Returns the kernel computing this function over windows read with `modifier`, for the
-    /// functions the modifier is allowed with (`RangeEvaluator::try_new` checks that).
-    ///
-    /// The window holds the samples the modifier reads around it as well, on the evaluation
-    /// timeline, so the window itself is `(eval_ts - range_ms, eval_ts]`.
+    /// functions the modifier is allowed with (`RangeEvaluator::try_new` checks that). The window
+    /// also holds the samples the modifier reads around `(eval_ts - range_ms, eval_ts]`.
     pub(crate) fn modified_kernel(self, modifier: RangeModifier) -> WindowKernel {
         let smoothed = matches!(modifier, RangeModifier::Smoothed { .. });
         match self {
@@ -398,28 +461,47 @@ fn extrapolated_rate<const IS_COUNTER: bool, const IS_RATE: bool>(
 }
 
 /// The arithmetic of [`extrapolated_rate`], over a window's endpoints and the previous values of
-/// its resets.
-///
-/// Both callers reach it: the per-window form with a slice of the field, the batch form with the
-/// field's own arrays. Keeping it in one place is what holds their results equal; the two differ
-/// only in how they find the endpoints.
+/// its resets. Shared by the per-window and batch forms so their results stay equal.
 fn extrapolated_rate_of(
-    (first_t, last_t): (i64, i64),
-    (first, last): (f64, f64),
+    timestamps: (i64, i64),
+    values: (f64, f64),
     samples_minus_one: usize,
     resets: impl Iterator<Item = f64>,
     eval_ts: i64,
     range_ms: i64,
     (is_counter, is_rate): (bool, bool),
 ) -> Option<f64> {
+    Some(extrapolated_change(
+        timestamps,
+        values,
+        samples_minus_one,
+        resets,
+        is_counter,
+        |span, zero| extrapolation_factor(span, eval_ts, range_ms, is_counter, is_rate, zero),
+    ))
+}
+
+fn extrapolated_change(
+    (first_t, last_t): (i64, i64),
+    (first, last): (f64, f64),
+    samples_minus_one: usize,
+    resets: impl Iterator<Item = f64>,
+    is_counter: bool,
+    scale: impl FnOnce(ExtrapolationSpan, Option<f64>) -> f64,
+) -> f64 {
     let mut result = last - first;
     if is_counter {
-        // The same additions in the same order as scanning the window for resets, reached
-        // through the evaluator's per-field reset index instead of the whole window.
+        // Same additions in the same order as scanning the window for resets.
         result = resets.fold(result, |result, previous_value| result + previous_value);
     }
-    let zero_point = (is_counter && result > 0.0 && first >= 0.0).then(|| first / result);
-    let factor = extrapolation_factor(
+    // With at least two gaps, a nonnegative sampled span bounds the extrapolated start gap.
+    // If the first value is at least the increase, extrapolating to zero cannot shorten that gap.
+    let zero_point = (is_counter
+        && result > 0.0
+        && first >= 0.0
+        && !(first >= result && samples_minus_one >= 2 && last_t.wrapping_sub(first_t) >= 0))
+        .then(|| first / result);
+    let factor = scale(
         ExtrapolationSpan {
             // A float sample carries no start timestamp, so both intervals start at the first
             // sample.
@@ -428,54 +510,199 @@ fn extrapolated_rate_of(
             last: last_t,
             samples_minus_one,
         },
-        eval_ts,
-        range_ms,
-        is_counter,
-        is_rate,
         zero_point,
     );
-    Some(result * factor)
+    result * factor
 }
 
-/// The batch form of [`extrapolated_rate`], over consecutive windows of one field at once.
-///
-/// Computes exactly what calling the per-window form once per point computes -- same arithmetic,
-/// same order -- but reaches each window's endpoints straight out of the field's arrays. A rate
-/// needs only the first and last sample, the sample count and the resets, so no per-window slice
-/// is built and no window struct crosses a boxed call per grid point.
+/// The batch form of [`extrapolated_rate`] over consecutive windows of one field; bit-identical
+/// to calling the per-window form once per point.
 pub(crate) fn extrapolated_rate_batch<const IS_COUNTER: bool, const IS_RATE: bool>(
+    batch: &FloatWindows<'_>,
+    out: &mut Vec<Option<f64>>,
+) {
+    if IS_COUNTER && !batch.resets.is_empty() {
+        extrapolated_rate_batch_dispatch::<IS_COUNTER, IS_RATE, true>(batch, out);
+    } else {
+        extrapolated_rate_batch_dispatch::<IS_COUNTER, IS_RATE, false>(batch, out);
+    }
+}
+
+fn extrapolated_rate_batch_dispatch<
+    const IS_COUNTER: bool,
+    const IS_RATE: bool,
+    const INDEX_RESETS: bool,
+>(
+    batch: &FloatWindows<'_>,
+    out: &mut Vec<Option<f64>>,
+) {
+    // A batch with frequent counter resets is more likely to need value-dependent correction.
+    let rare_resets = !INDEX_RESETS || batch.resets.len() <= batch.windows.len() / 8;
+    match if rare_resets {
+        window_shape_period(batch)
+    } else {
+        0
+    } {
+        1 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 1, INDEX_RESETS>(batch, out),
+        2 => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 2, INDEX_RESETS>(batch, out),
+        _ => extrapolated_rate_batch_with::<IS_COUNTER, IS_RATE, 0, INDEX_RESETS>(batch, out),
+    }
+}
+
+/// Picks one factor slot for a repeated shape, two for alternating shapes, and zero for
+/// irregular windows. Each lookup still checks the full shape before reusing a factor.
+fn window_shape_period(batch: &FloatWindows<'_>) -> usize {
+    if batch.windows.len() < 64 {
+        return 0;
+    }
+    let shape_at = |index: usize| {
+        let span = &batch.windows[index];
+        if span.len() < 2 {
+            return None;
+        }
+        Some(window_shape(
+            batch.timestamps[span.start],
+            batch.timestamps[span.end - 1],
+            batch.eval_ts[index],
+            batch.range_ms,
+            span.len() - 1,
+        ))
+    };
+    let middle = batch.windows.len() / 2;
+    let shape = shape_at(middle);
+    let previous = shape_at(middle - 1);
+    if shape.is_none() || previous.is_none() {
+        return 0;
+    }
+    let next = shape_at(middle + 1);
+    if previous == shape && next == shape {
+        return 1;
+    }
+    if previous != shape
+        && next == previous
+        && shape_at(middle - 2) == shape
+        && shape_at(middle + 2) == shape
+    {
+        return 2;
+    }
+    0
+}
+
+fn window_shape(
+    first: i64,
+    last: i64,
+    eval_ts: i64,
+    range_ms: i64,
+    samples_minus_one: usize,
+) -> (i64, i64, i64, usize) {
+    (
+        last.wrapping_sub(first),
+        first.wrapping_sub(eval_ts.wrapping_sub(range_ms)),
+        eval_ts.wrapping_sub(last),
+        samples_minus_one,
+    )
+}
+
+fn extrapolated_rate_batch_with<
+    const IS_COUNTER: bool,
+    const IS_RATE: bool,
+    const SHAPE_PERIOD: usize,
+    const INDEX_RESETS: bool,
+>(
     batch: &FloatWindows<'_>,
     out: &mut Vec<Option<f64>>,
 ) {
     out.clear();
     out.reserve(batch.windows.len());
+    let mut factors = [None; SHAPE_PERIOD];
+    let mut reset_start = 0;
+    let mut reset_end = 0;
     for (index, span) in batch.windows.iter().enumerate() {
         let Some(samples_minus_one) = span.len().checked_sub(1).filter(|n| *n > 0) else {
             out.push(None);
             continue;
         };
         let (start, last) = (span.start, span.end - 1);
-        out.push(extrapolated_rate_of(
+        // A reset contributes only when its predecessor is still in the window.
+        let resets = if INDEX_RESETS {
+            let first = batch.base + start as u64;
+            let last = batch.base + last as u64;
+            reset_start += reset_count_through(&batch.resets[reset_start..], first);
+            reset_end = reset_end.max(reset_start);
+            reset_end += reset_count_through(&batch.resets[reset_end..], last);
+            &batch.resets[reset_start..reset_end]
+        } else {
+            &[]
+        };
+        let eval_ts = batch.eval_ts[index];
+        out.push(Some(extrapolated_change(
             (batch.timestamps[start], batch.timestamps[last]),
             (batch.values[start], batch.values[last]),
             samples_minus_one,
-            batch
-                .resets_of(index)
-                .iter()
-                .map(|reset| reset.previous_value),
-            batch.eval_ts[index],
-            batch.range_ms,
-            (IS_COUNTER, IS_RATE),
-        ));
+            resets.iter().map(|reset| reset.previous_value),
+            IS_COUNTER,
+            |span, zero| {
+                // With a fixed range, the factor uses only the relative sample positions and
+                // their count. Zero extrapolation also depends on the counter values.
+                if SHAPE_PERIOD == 0 || zero.is_some() {
+                    return extrapolation_factor(
+                        span,
+                        eval_ts,
+                        batch.range_ms,
+                        IS_COUNTER,
+                        IS_RATE,
+                        zero,
+                    );
+                }
+                let signature = window_shape(
+                    span.average_from,
+                    span.last,
+                    eval_ts,
+                    batch.range_ms,
+                    span.samples_minus_one,
+                );
+                let entry = &mut factors[index % SHAPE_PERIOD.max(1)];
+                match *entry {
+                    Some((previous, factor)) if previous == signature => factor,
+                    _ => {
+                        let factor = extrapolation_factor(
+                            span,
+                            eval_ts,
+                            batch.range_ms,
+                            IS_COUNTER,
+                            IS_RATE,
+                            zero,
+                        );
+                        *entry = Some((signature, factor));
+                        factor
+                    }
+                }
+            },
+        )));
     }
 }
 
-/// The span one window's extrapolation factor is measured over.
-///
-/// A float window has one anchor: its first sample starts both the interval the increase was
-/// sampled over and the interval the average sample distance is measured over. A native histogram
-/// counter can have two, because a `start_timestamp` inside the window is a synthetic zero the
-/// sampled interval starts at, while the average sample distance still belongs to the real samples.
+/// Finds the reset boundary with work proportional to the logarithm of the cursor advance.
+fn reset_count_through(resets: &[CounterReset], position: u64) -> usize {
+    if resets.first().is_none_or(|reset| reset.position > position) {
+        return 0;
+    }
+    let mut upper = 1;
+    while resets
+        .get(upper)
+        .is_some_and(|reset| reset.position <= position)
+    {
+        upper *= 2;
+    }
+    // The last probed position below the boundary was upper / 2.
+    let lower = upper / 2 + 1;
+    lower
+        + resets[lower..upper.min(resets.len())].partition_point(|reset| reset.position <= position)
+}
+
+/// The span one window's extrapolation factor is measured over. A float window starts both
+/// intervals at its first sample; a native histogram counter with a `start_timestamp` inside the
+/// window starts the sampled interval at that synthetic zero instead.
 pub(super) struct ExtrapolationSpan {
     /// The first sample, or a native histogram's synthetic zero.
     pub sampled_from: i64,
@@ -488,18 +715,10 @@ pub(super) struct ExtrapolationSpan {
     pub samples_minus_one: usize,
 }
 
-/// The factor `extrapolatedRate` scales the sampled increase by. `zero_point` is the first value
-/// over the increase, given only when Prometheus extrapolates a counter to zero: it is the share of
-/// the sampled interval that lies before `span.sampled_from`, so `0` says the counter's zero point
-/// is `span.sampled_from` itself, which is what a synthetic zero is.
-///
-/// Floats and native histograms both come through here, and this is the only place the factor is
-/// computed; the two routes differ in the anchors they read, never in the arithmetic. The one
-/// deliberate difference is not in the formula: a zero `sampled_interval` makes this function
-/// answer `1.0` (`1 / range` for a rate), which is the identity a float window wants to multiply
-/// its increase by, while the histogram caller answers no value at all before calling this. Its
-/// buckets are all zero there, and an `Inf` or `NaN` rate would only poison what consumes it
-/// downstream; a float window has no such leftovers to hand on.
+/// The factor `extrapolatedRate` scales the sampled increase by, for floats and native
+/// histograms alike. `zero_point` is the first value over the increase, given only when a counter
+/// is extrapolated to zero; `0` puts the zero point at `span.sampled_from`, as a synthetic zero
+/// does. A zero sampled interval answers `1.0` (`1 / range` for a rate).
 pub(super) fn extrapolation_factor(
     span: ExtrapolationSpan,
     eval_ts: i64,
@@ -514,11 +733,7 @@ pub(super) fn extrapolation_factor(
         last,
         samples_minus_one,
     } = span;
-    // Millisecond differences in 64-bit arithmetic: widening to `i128` and narrowing back with
-    // `as f64` compiles to a call to the `__floattidf` builtin instead of an instruction, once per
-    // grid point per series. The subtractions wrap, which is what Go's `int64` arithmetic does, so
-    // an out-of-range window start produces the same value Prometheus computes rather than a
-    // clamped one; real timestamps are nowhere near that range, where both agree.
+    // Wrapping i64 arithmetic matches Go's int64 and avoids the slow i128-to-f64 conversion.
     let range_start = eval_ts.wrapping_sub(range_ms);
     let mut duration_to_start = average_from.wrapping_sub(range_start) as f64 / 1000.0;
     let mut duration_to_end = eval_ts.wrapping_sub(last) as f64 / 1000.0;
@@ -566,7 +781,7 @@ fn last_two<const IS_RATE: bool>(window: FloatWindow<'_>) -> Option<f64> {
 
 /// Prometheus `linearRegression`: `(slope, intercept)` with `x` in seconds from
 /// `intercept_time`. Needs at least two samples.
-fn linear_regression(window: &FloatWindow<'_>, intercept_time: i64) -> (f64, f64) {
+fn linear_regression(window: &FloatWindow<'_>, intercept_time: i128) -> (f64, f64) {
     let init_y = window.values[0];
     let mut const_y = true;
     let mut n = 0.0;
@@ -579,7 +794,7 @@ fn linear_regression(window: &FloatWindow<'_>, intercept_time: i64) -> (f64, f64
             const_y = false;
         }
         n += 1.0;
-        let x = (i128::from(t) - i128::from(intercept_time)) as f64 / 1e3;
+        let x = (i128::from(t) - intercept_time) as f64 / 1e3;
         (sum_x, c_x) = kahan_inc(x, sum_x, c_x);
         (sum_y, c_y) = kahan_inc(y, sum_y, c_y);
         (sum_xy, c_xy) = kahan_inc(x * y, sum_xy, c_xy);
@@ -691,12 +906,105 @@ impl std::hash::Hash for RangeFunction {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtrapolationSpan, extrapolation_factor};
+    use super::{
+        CounterReset, ExtrapolationSpan, FloatWindows, extrapolated_rate_batch,
+        extrapolated_rate_batch_with, extrapolated_rate_of, extrapolation_factor,
+        reset_count_through, window_shape_period,
+    };
 
-    /// One window as both range-function routes read it: `sampled_from` starts the interval the
-    /// increase was sampled over, `average_from` the interval the average sample distance is
-    /// measured over. They are the same timestamp except for a native histogram counter with a
-    /// synthetic zero, whose sampled interval starts at the zero.
+    #[test]
+    fn rate_batch_reuses_factors_only_for_the_same_time_shape() {
+        let timestamps = [
+            0, 1000, 2000, 5000, 6000, 7000, 10000, 11000, 12000, 15000, 15850, 17000,
+        ];
+        let values = [
+            10.0, 12.0, 14.0, 0.25, 3.0, 4.25, 100.0, 103.0, 107.0, 200.0, 205.0, 211.0,
+        ];
+        let windows = [0..3, 3..6, 6..9, 9..12];
+        let eval_ts = [2250, 7250, 12250, 17200];
+        let range_ms = 3500;
+        let batch = FloatWindows {
+            timestamps: &timestamps,
+            values: &values,
+            resets: &[CounterReset {
+                position: 3,
+                previous_value: 14.0,
+            }],
+            base: 0,
+            windows: &windows,
+            eval_ts: &eval_ts,
+            range_ms,
+        };
+        let mut actual = Vec::new();
+        extrapolated_rate_batch_with::<true, true, 1, true>(&batch, &mut actual);
+        for ((window, end), value) in windows.into_iter().zip(eval_ts).zip(actual) {
+            let (first, last) = (window.start, window.end - 1);
+            let expected = extrapolated_rate_of(
+                (timestamps[first], timestamps[last]),
+                (values[first], values[last]),
+                last - first,
+                std::iter::empty(),
+                end,
+                range_ms,
+                (true, true),
+            );
+            assert_eq!(value.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn rate_batch_checks_alternating_factors_against_each_window() {
+        let timestamps: Vec<_> = (0..100)
+            .map(|index| index * 30_000 + if index == 70 { 311 } else { index % 2 * 90 })
+            .collect();
+        let values: Vec<_> = (0..100).map(|index| 1_000.0 + f64::from(index)).collect();
+        let eval_ts: Vec<_> = (10..90).map(|index| index * 30_000 + 2_000).collect();
+        let range_ms = 300_000;
+        let windows: Vec<_> = eval_ts
+            .iter()
+            .map(|eval| {
+                timestamps.partition_point(|time| *time <= *eval - range_ms)
+                    ..timestamps.partition_point(|time| time <= eval)
+            })
+            .collect();
+        let batch = FloatWindows {
+            timestamps: &timestamps,
+            values: &values,
+            windows: &windows,
+            eval_ts: &eval_ts,
+            range_ms,
+            resets: &[],
+            base: 0,
+        };
+
+        assert_eq!(window_shape_period(&batch), 2);
+        let mut direct = Vec::new();
+        let mut reused = Vec::new();
+        extrapolated_rate_batch_with::<true, true, 0, false>(&batch, &mut direct);
+        extrapolated_rate_batch::<true, true>(&batch, &mut reused);
+        assert_eq!(direct.len(), reused.len());
+        for (direct, reused) in direct.into_iter().zip(reused) {
+            assert_eq!(direct.map(f64::to_bits), reused.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn reset_cursor_matches_partition_point() {
+        let resets: Vec<_> = (1..=65)
+            .map(|index| CounterReset {
+                position: index * 3,
+                previous_value: 0.0,
+            })
+            .collect();
+        for len in 0..=resets.len() {
+            let prefix = &resets[..len];
+            for position in 0..=200 {
+                let expected = prefix.partition_point(|reset| reset.position <= position);
+                assert_eq!(reset_count_through(prefix, position), expected);
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     struct Window {
         sampled_from: i64,
@@ -711,8 +1019,7 @@ mod tests {
     }
 
     impl Window {
-        /// The factor the float route computes. A float sample carries no start timestamp, so its
-        /// single anchor starts both intervals and `sampled_from` plays no part.
+        /// The float route ignores `sampled_from`: it has no start timestamp.
         fn as_float(self) -> f64 {
             extrapolation_factor(
                 ExtrapolationSpan {
@@ -729,8 +1036,6 @@ mod tests {
             )
         }
 
-        /// The factor the native histogram route computes, with both anchors as its call site
-        /// builds them.
         fn as_histogram(self) -> f64 {
             extrapolation_factor(
                 ExtrapolationSpan {
@@ -748,15 +1053,49 @@ mod tests {
         }
     }
 
-    /// Both routes reach one function, so their factors can only differ in how each fills the span.
-    /// A window without a synthetic zero is filled the same way by both, and the factors have to
-    /// agree to the bit. A window whose sampled anchor is a synthetic zero is the one shape the two
-    /// fills answer differently, and pinning both answers there is what puts the anchors, not only
-    /// the arithmetic, under the assertions.
+    #[test]
+    fn counter_start_extrapolation_keeps_close_zero_points() {
+        let increase = |first, last, gaps| {
+            extrapolated_rate_of(
+                (0, 1_000),
+                (first, last),
+                gaps,
+                std::iter::empty(),
+                1_000,
+                2_050,
+                (true, false),
+            )
+        };
+        // A two-sample window can extrapolate more than one sampled span to its start.
+        assert_eq!(increase(1.0, 2.0, 1), Some(2.0));
+        assert_eq!(increase(1.0, 2.0, 2), Some(1.25));
+        assert_eq!(increase(0.0, 1.0, 2), Some(1.0));
+
+        let wrapped = Window {
+            sampled_from: i64::MIN,
+            average_from: i64::MIN,
+            last: i64::MAX,
+            samples_minus_one: 2,
+            eval_ts: i64::MAX,
+            range_ms: 2,
+            is_counter: true,
+            is_rate: false,
+            zero_point: Some(1.0),
+        };
+        let increased = extrapolated_rate_of(
+            (wrapped.average_from, wrapped.last),
+            (1.0, 2.0),
+            wrapped.samples_minus_one,
+            std::iter::empty(),
+            wrapped.eval_ts,
+            wrapped.range_ms,
+            (true, false),
+        );
+        assert_eq!(increased, Some(wrapped.as_float()));
+    }
+
     #[test]
     fn both_routes_compute_one_extrapolation_factor() {
-        // Evaluation at 6500ms over a 6000ms range: the window opens at 500ms and the last sample
-        // sits 1500ms inside its closed end.
         let windows = [
             Window {
                 sampled_from: 2_000,
@@ -831,15 +1170,9 @@ mod tests {
             }
         }
 
-        // A synthetic zero at 2000ms with real samples at 2500ms and 4500ms, evaluated at 7000ms
-        // over a 6000ms range, gives the histogram route a sampled interval of 2500ms and the
-        // 2000ms average interval between the real samples. The end is 2500ms from the range end,
-        // past 1.1 * 2000ms, so it falls back to half the average interval; the start is 1500ms
-        // from the range start, inside that threshold, and the counter's zero point then takes it
-        // to 0: (2500 + 0 + 1000) / 2500 = 1.4. A float sample carries no start timestamp, so the
-        // float route samples the same 2000ms it measures its average over and answers
-        // (2000 + 0 + 1000) / 2000 = 1.5. The two fills disagree, which is what makes reading one
-        // anchor for the other observable rather than a change of arguments with no effect.
+        // Synthetic zero at 2000ms, samples at 2500ms and 4500ms: the end falls back to half the
+        // 2000ms average interval and the zero point takes the start to 0, so the histogram route
+        // answers (2500 + 0 + 1000) / 2500 = 1.4 and the float route (2000 + 0 + 1000) / 2000.
         let two_anchor = Window {
             sampled_from: 2_000,
             average_from: 2_500,
@@ -853,14 +1186,8 @@ mod tests {
         };
         assert_eq!(two_anchor.as_histogram().to_bits(), 1.4f64.to_bits());
         assert_eq!(two_anchor.as_float().to_bits(), 1.5f64.to_bits());
-        // Both directions an anchor can be replaced in are pinned, so neither the divisor nor the
-        // end's fallback can absorb the swap. Reading the average anchor for the sampled one
-        // shortens the sampled interval to 2000ms and answers 1.5; reading the sampled anchor for
-        // the average one widens the average interval to 2500ms, which puts the end back inside the
-        // threshold so it stays at 2500ms, and answers 2.0. The zero point takes the start to 0
-        // whatever the average interval says, so the end has to fall past one threshold and inside
-        // the other for that: an end falling back under both average intervals, or under neither,
-        // answers the same either way and pins nothing.
+        // Each swapped anchor gives a distinct answer: 1.5 with the average anchor read for the
+        // sampled one, 2.0 the other way round (the end stays inside the wider threshold).
         assert_eq!(
             Window {
                 sampled_from: two_anchor.average_from,
@@ -881,21 +1208,11 @@ mod tests {
         );
     }
 
-    /// A synthetic zero puts the sampled anchor before the average anchor, and no float window
-    /// describes that: a float window starting at the zero would move its average interval there
-    /// too. The geometry is chosen so the two answers differ -- measuring the average from the
-    /// synthetic zero answers 1.75 where the real samples answer 1.25 -- so a swapped anchor cannot
-    /// pass by agreeing with itself.
     #[test]
     fn a_synthetic_zero_moves_only_the_sampled_anchor() {
-        // A zero at 1000ms, real samples at 2000ms and 3000ms, evaluated at 4500ms over a 4000ms
-        // range: the window opens at 500ms and the range ends 1500ms past the last sample. The
-        // sampled interval runs 2000ms from the zero, the average interval is the 1000ms between
-        // the real samples, so both ends lie past 1.1 * 1000ms and fall back to half of it, and the
-        // counter's zero point then takes the start to 0: (2000 + 0 + 500) / 2000 = 1.25. Measuring
-        // the average from the synthetic zero instead makes the average interval 2000ms, leaves
-        // both ends inside 1.1 * 2000ms and answers (2000 + 0 + 1500) / 2000 = 1.75. Both are
-        // pinned below, so swapping the anchors fails here instead of agreeing with itself.
+        // Zero at 1000ms, samples at 2000ms and 3000ms: both ends fall back to half the 1000ms
+        // average interval and the zero point takes the start to 0: (2000 + 0 + 500) / 2000.
+        // Averaging from the zero instead gives (2000 + 0 + 1500) / 2000 = 1.75.
         let window = Window {
             sampled_from: 1_000,
             average_from: 2_000,
@@ -917,8 +1234,6 @@ mod tests {
             .to_bits(),
             (1.25f64 / 4.0).to_bits()
         );
-        // The answer a swapped average anchor gives, pinned so that this geometry stays one the
-        // assertions above can tell apart.
         assert_eq!(
             Window {
                 average_from: 1_000,
@@ -928,12 +1243,9 @@ mod tests {
             .to_bits(),
             1.75f64.to_bits()
         );
-        // The float route on the same numbers starts its sampled interval at the first sample,
-        // which is a different window: 1.5 rather than 1.25.
         assert_eq!(window.as_float().to_bits(), 1.5f64.to_bits());
 
-        // One real sample behind the zero leaves no average interval, so neither end is
-        // extrapolated and the factor is the identity.
+        // One real sample leaves no average interval: the factor is the identity.
         let single = Window {
             sampled_from: 1_000,
             average_from: 2_000,

@@ -17,11 +17,13 @@
 use std::sync::Arc;
 
 use datatypes::arrow::array::Float64Array;
+use datatypes::series::SeriesLabels;
 use datatypes::series::samples::{
     FieldSpec, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
-use datatypes::series::{Label, SeriesLabels};
+
+use crate::grid_series::reference::{Labels, close, metric_of};
 
 type Points = Vec<(usize, f64)>;
 
@@ -34,95 +36,154 @@ pub(crate) struct Case {
     pub(crate) result: Vec<(SeriesLabels, Points)>,
 }
 
-/// Parses a fixture of `case`/`expr`/`grid`/`series`/`scalar`/`result`/`end` blocks.
-pub(crate) fn cases(text: &str) -> Vec<Case> {
-    let mut cases = Vec::new();
+/// One `case` block of a fixture as written: the text after `case`, the `expr` and `grid` lines,
+/// the `<kind> <labels> ; <points>` lines in order, and the `error` line.
+pub(crate) struct Block<'a> {
+    pub(crate) header: &'a str,
+    pub(crate) expr: Option<&'a str>,
+    pub(crate) grid: GridSpec,
+    pub(crate) lines: Vec<Line<'a>>,
+    pub(crate) error: Option<&'a str>,
+}
+
+pub(crate) struct Line<'a> {
+    pub(crate) kind: &'a str,
+    /// Label pairs joined by the fixture's separator; `-` or empty for none.
+    pub(crate) label_text: &'a str,
+    /// `index:value` pairs in ascending order: a grid index (or a millisecond timestamp) and hex
+    /// bits, or `H` and a native histogram.
+    pub(crate) points: Vec<(i64, &'a str)>,
+}
+
+impl Line<'_> {
+    /// Fixtures join label pairs by `,`, or by `|` where a label value may hold a comma.
+    pub(crate) fn labels(&self, separator: char) -> Labels {
+        parse_labels(self.label_text, separator)
+    }
+
+    /// The points keyed by grid index.
+    pub(crate) fn float_points(&self) -> crate::grid_series::reference::Points {
+        self.points
+            .iter()
+            .map(|&(index, bits)| (grid_index(index), u64::from_str_radix(bits, 16).unwrap()))
+            .collect()
+    }
+}
+
+pub(crate) fn grid_index(index: i64) -> usize {
+    usize::try_from(index).expect("a grid index is not negative")
+}
+
+/// Splits a fixture into its `case` ... `end` blocks, skipping `#` comment lines.
+pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
+    let mut blocks = Vec::new();
     let mut lines = text.lines().filter(|line| !line.starts_with('#'));
     while let Some(line) = lines.next() {
         let header = line.strip_prefix("case ").expect("case line");
-        let expr = lines
-            .next()
-            .unwrap()
-            .strip_prefix("expr ")
-            .unwrap()
-            .to_string();
-        let grid: Vec<i64> = lines.next().unwrap()["grid ".len()..]
-            .split(' ')
-            .map(|v| v.parse().unwrap())
-            .collect();
-        let schema = Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: "value".into(),
-            }]
-            .into(),
-            eval_grid: Some(Arc::new(
-                EvalGrid::try_new(GridSpec::try_new(grid[0], grid[1], grid[2] as u64).unwrap())
-                    .unwrap(),
-            )),
-        });
-        let mut case = Case {
-            header: header.split(' ').map(String::from).collect(),
-            expr,
-            series: Vec::new(),
-            scalar: None,
-            result: Vec::new(),
-            schema,
-        };
+        let (mut expr, mut grid, mut error) = (None, None, None);
+        let mut block_lines = Vec::new();
         for line in lines.by_ref() {
             if line == "end" {
                 break;
             }
-            let (head, points) = line.split_once(';').unwrap();
-            let (kind, labels) = head
-                .trim_end()
-                .split_once(' ')
-                .unwrap_or((head.trim_end(), "-"));
-            let (metric, points) = (parse_metric(labels), parse_points(points));
-            match kind {
-                "series" => {
-                    if let Some(series) = grid_series(&case.schema, metric, &points) {
-                        case.series.push(series);
-                    }
-                }
-                "scalar" => case.scalar = grid_series(&case.schema, metric, &points),
-                "result" => case.result.push((metric, points)),
-                _ => panic!("unknown line {line}"),
+            if let Some(text) = line.strip_prefix("expr ") {
+                expr = Some(text);
+            } else if let Some(text) = line.strip_prefix("grid ") {
+                let spec: Vec<i64> = text.split(' ').map(|v| v.parse().unwrap()).collect();
+                grid = Some(GridSpec::try_new(spec[0], spec[1], spec[2] as u64).unwrap());
+            } else if let Some(text) = line.strip_prefix("error ") {
+                error = Some(text);
+            } else {
+                let (head, points) = line.split_once(';').unwrap();
+                let head = head.trim_end();
+                let (kind, label_text) = head.split_once(' ').unwrap_or((head, ""));
+                let points: Vec<(i64, &str)> = points
+                    .split_whitespace()
+                    .map(|point| {
+                        let (index, value) = point.split_once(':').unwrap();
+                        (index.parse().unwrap(), value)
+                    })
+                    .collect();
+                assert!(
+                    points.is_sorted_by(|(a, _), (b, _)| a < b),
+                    "{header}: points must strictly ascend: {line}"
+                );
+                block_lines.push(Line {
+                    kind,
+                    label_text,
+                    points,
+                });
             }
         }
-        cases.push(case);
+        blocks.push(Block {
+            header,
+            expr,
+            grid: grid.expect("grid line"),
+            lines: block_lines,
+            error,
+        });
     }
-    cases
+    blocks
 }
 
-fn parse_metric(labels: &str) -> SeriesLabels {
-    let mut name = None;
-    let mut tags = Vec::new();
-    for label in labels
-        .split(',')
-        .filter(|label| *label != "-" && !label.is_empty())
-    {
-        let (key, value) = label.split_once('=').unwrap();
-        if key == "__name__" {
-            name = Some(Arc::from(value));
-        } else {
-            tags.push(Label {
-                name: key.into(),
-                value: value.into(),
+/// Parses a fixture of `case`/`expr`/`grid`/`series`/`scalar`/`result`/`end` blocks.
+pub(crate) fn cases(text: &str) -> Vec<Case> {
+    blocks(text)
+        .into_iter()
+        .map(|block| {
+            assert!(
+                block.error.is_none(),
+                "{}: these fixtures expect no errors",
+                block.header
+            );
+            let schema = Arc::new(SeriesSchema {
+                fields: vec![FieldSpec {
+                    name: "value".into(),
+                }]
+                .into(),
+                eval_grid: Some(Arc::new(EvalGrid::try_new(block.grid).unwrap())),
             });
-        }
-    }
-    SeriesLabels::try_new(name, tags).unwrap()
+            let mut case = Case {
+                header: block.header.split(' ').map(String::from).collect(),
+                expr: block.expr.expect("expr line").to_string(),
+                series: Vec::new(),
+                scalar: None,
+                result: Vec::new(),
+                schema,
+            };
+            for line in &block.lines {
+                let metric = parse_metric(line.label_text);
+                let points: Points = line
+                    .float_points()
+                    .into_iter()
+                    .map(|(index, bits)| (index, f64::from_bits(bits)))
+                    .collect();
+                match line.kind {
+                    "series" => {
+                        if let Some(series) = grid_series(&case.schema, metric, &points) {
+                            case.series.push(series);
+                        }
+                    }
+                    "scalar" => case.scalar = grid_series(&case.schema, metric, &points),
+                    "result" => case.result.push((metric, points)),
+                    other => panic!("unknown line {other}"),
+                }
+            }
+            case
+        })
+        .collect()
 }
 
-fn parse_points(points: &str) -> Points {
-    points
-        .split_whitespace()
-        .map(|point| {
-            let (index, bits) = point.split_once(':').unwrap();
-            (
-                index.parse().unwrap(),
-                f64::from_bits(u64::from_str_radix(bits, 16).unwrap()),
-            )
+pub(crate) fn parse_metric(labels: &str) -> SeriesLabels {
+    metric_of(&parse_labels(labels, ','))
+}
+
+fn parse_labels(text: &str, separator: char) -> Labels {
+    text.split(separator)
+        .filter(|pair| *pair != "-" && !pair.is_empty())
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap();
+            (name.to_string(), value.to_string())
         })
         .collect()
 }
@@ -150,7 +211,8 @@ fn grid_series(schema: &SeriesSchema, metric: SeriesLabels, points: &Points) -> 
     )
 }
 
-/// Compares labels and the absolute range a result covers, and its values with [`close`].
+/// Compares labels and the absolute range a result covers, and its values with [`close`] at
+/// promql-compat's 1e-10.
 ///
 /// One label set must arrive as one series: a gap belongs in the series' axis, not in a second
 /// series, so two of `actual` sharing a label set fail the comparison rather than being folded
@@ -196,7 +258,7 @@ pub(crate) fn assert_result(case: &Case, actual: impl IntoIterator<Item = Series
             .collect::<Vec<_>>();
         for (point, row) in actual.time.positions() {
             for cursor in &mut cursors {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
+                match cursor.at(row) {
                     SampleRef::Float(value) => present.push((point, value)),
                     SampleRef::Missing => {}
                     _ => panic!("{}: non-float output", context()),
@@ -213,7 +275,7 @@ pub(crate) fn assert_result(case: &Case, actual: impl IntoIterator<Item = Series
         for (&(index, actual), &(expected_index, expected)) in present.iter().zip(points) {
             assert_eq!(index, expected_index, "{}", context());
             assert!(
-                close(actual, expected),
+                close(actual, expected, 1e-10),
                 "{} at {index}: {actual:e} ({:016x}) != {expected:e} ({:016x})",
                 context(),
                 actual.to_bits(),
@@ -264,13 +326,11 @@ fn fold_one(pieces: Vec<Series>) -> Series {
         for (position, row) in piece.time.positions() {
             let values: Vec<Option<f64>> = cursors
                 .iter_mut()
-                .map(
-                    |field| match field.at(row).expect("the axis and the fields are aligned") {
-                        SampleRef::Float(value) => Some(value),
-                        SampleRef::Missing => None,
-                        _ => panic!("a fixture only pins float outputs"),
-                    },
-                )
+                .map(|field| match field.at(row) {
+                    SampleRef::Float(value) => Some(value),
+                    SampleRef::Missing => None,
+                    _ => panic!("a fixture only pins float outputs"),
+                })
                 .collect();
             if values.iter().any(Option::is_some) {
                 assert!(
@@ -305,25 +365,6 @@ fn fold_one(pieces: Vec<Series>) -> Series {
         eval_grid: Some(grid),
     };
     Series::try_new(&schema, metric, TimeAxis::Grid(time), fields).unwrap()
-}
-
-/// Prometheus `almost.Equal` with relative tolerance 1e-10, treating results below 1e-10 as
-/// equal and any NaN as equal to NaN, as promql-compat compares engines.
-pub(crate) fn close(a: f64, b: f64) -> bool {
-    const EPSILON: f64 = 1e-10;
-    if a.is_nan() || b.is_nan() {
-        return a.is_nan() && b.is_nan();
-    }
-    if a == b {
-        return true;
-    }
-    let (diff, sum) = ((a - b).abs(), a.abs() + b.abs());
-    let equal = if a == 0.0 || b == 0.0 || sum < f64::MIN_POSITIVE {
-        diff < EPSILON * f64::MIN_POSITIVE
-    } else {
-        diff / sum.min(f64::MAX) < EPSILON
-    };
-    equal || (a.abs() < EPSILON && b.abs() < EPSILON)
 }
 
 /// A label set as name/value pairs, the way the fixtures name one.

@@ -781,13 +781,13 @@ impl HeartbeatHandlerGroupBuilder {
         };
 
         self.add_handler_last(ResponseHeaderHandler);
-        // `KeepLeaseHandler` should preferably be in front of `CheckLeaderHandler`,
-        // because even if the current meta-server node is no longer the leader it can
-        // still help the datanode to keep lease.
-        self.add_handler_last(DatanodeKeepLeaseHandler);
-        self.add_handler_last(FlownodeKeepLeaseHandler);
         self.add_handler_last(CheckLeaderHandler);
         self.add_handler_last(OnLeaderStartHandler);
+        // Keep-lease handlers write to the leader-local `in_memory` store, so
+        // they must run after `CheckLeaderHandler` and `OnLeaderStartHandler`
+        // (which resets `in_memory` on leadership start).
+        self.add_handler_last(DatanodeKeepLeaseHandler);
+        self.add_handler_last(FlownodeKeepLeaseHandler);
         self.add_handler_last(ExtractStatHandler);
         self.add_handler_last(CollectDatanodeClusterInfoHandler);
         self.add_handler_last(CollectFrontendClusterInfoHandler);
@@ -1008,10 +1008,15 @@ mod tests {
     use std::assert_matches;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use api::v1::meta::{HeartbeatRequest, HeartbeatResponse, MailboxMessage, RequestHeader, Role};
+    use api::v1::meta::{
+        HeartbeatRequest, HeartbeatResponse, MailboxMessage, Peer, RequestHeader, Role,
+    };
+    use common_meta::election::{Election, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo};
     use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::rpc::store::PutRequest;
     use common_meta::sequence::SequenceBuilder;
     use futures::future::poll_immediate;
     use tokio::sync::mpsc;
@@ -1025,6 +1030,7 @@ mod tests {
     use crate::handler::response_header_handler::ResponseHeaderHandler;
     use crate::handler::test_utils::TestEnv;
     use crate::handler::{HeartbeatHandlerGroup, HeartbeatMailbox, Pusher};
+    use crate::key::{DatanodeLeaseKey, FlownodeLeaseKey, LeaseValue};
     use crate::metasrv::Context;
     use crate::service::mailbox::{Channel, MailboxReceiver, MailboxRef};
 
@@ -1154,10 +1160,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1190,10 +1196,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1225,10 +1231,10 @@ mod tests {
         let names = [
             "CollectStatsHandler",
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1258,10 +1264,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1292,10 +1298,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1326,10 +1332,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1360,10 +1366,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "ResponseHeaderHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1394,10 +1400,10 @@ mod tests {
         let handlers = group.handlers;
         let names = [
             "CollectStatsHandler",
-            "DatanodeKeepLeaseHandler",
-            "FlownodeKeepLeaseHandler",
             "CheckLeaderHandler",
             "OnLeaderStartHandler",
+            "DatanodeKeepLeaseHandler",
+            "FlownodeKeepLeaseHandler",
             "ExtractStatHandler",
             "CollectDatanodeClusterInfoHandler",
             "CollectFrontendClusterInfoHandler",
@@ -1588,5 +1594,115 @@ mod tests {
         // The real `Pusher` still owns the signal.
         drop(pusher);
         assert!(signal.changed().await.is_ok());
+    }
+
+    struct TestElection {
+        in_infancy: AtomicBool,
+    }
+
+    impl TestElection {
+        fn new_leader_in_infancy() -> Self {
+            Self {
+                in_infancy: AtomicBool::new(true),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Election for TestElection {
+        type Leader = LeaderValue;
+
+        fn is_leader(&self) -> bool {
+            true
+        }
+
+        fn in_leader_infancy(&self) -> bool {
+            self.in_infancy.swap(false, Ordering::AcqRel)
+        }
+
+        async fn register_candidate(&self, _: &MetasrvNodeInfo) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+
+        async fn all_candidates(&self) -> common_meta::error::Result<Vec<MetasrvNodeInfo>> {
+            Ok(vec![])
+        }
+
+        async fn campaign(&self) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+
+        async fn leader(&self) -> common_meta::error::Result<Self::Leader> {
+            Ok(LeaderValue("127.0.0.1:3002".to_string()))
+        }
+
+        async fn resign(&self) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+
+        fn subscribe_leader_change(&self) -> tokio::sync::broadcast::Receiver<LeaderChangeMessage> {
+            tokio::sync::broadcast::channel(1).1
+        }
+    }
+
+    fn keep_lease_cases() -> [(Role, HeartbeatRequest, Vec<u8>); 2] {
+        let make_case = |role, node_id, addr: &str| {
+            let lease_key = match role {
+                Role::Datanode => DatanodeLeaseKey { node_id }.try_into().unwrap(),
+                Role::Flownode => FlownodeLeaseKey { node_id }.try_into().unwrap(),
+                other => panic!("unexpected role for keep-lease test: {other:?}"),
+            };
+            (
+                role,
+                HeartbeatRequest {
+                    header: Some(RequestHeader::new(node_id, role, Default::default())),
+                    peer: Some(Peer::new(node_id, addr)),
+                    ..Default::default()
+                },
+                lease_key,
+            )
+        };
+        [
+            make_case(Role::Datanode, 1, "127.0.0.1:4001"),
+            make_case(Role::Flownode, 2, "127.0.0.1:5001"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_first_heartbeat_after_leader_election_keeps_lease() {
+        for (role, req, lease_key) in keep_lease_cases() {
+            let expected_addr = req.peer.as_ref().unwrap().addr.clone();
+            let group = HeartbeatHandlerGroupBuilder::new(Pushers::default())
+                .add_default_handlers()
+                .build()
+                .unwrap();
+
+            let mut ctx = TestEnv::new().ctx();
+            ctx.election = Some(Arc::new(TestElection::new_leader_in_infancy()));
+            ctx.in_memory
+                .put(PutRequest {
+                    key: b"stale_key".to_vec(),
+                    value: b"stale_value".to_vec(),
+                    prev_kv: false,
+                })
+                .await
+                .unwrap();
+
+            let res = group.handle(req, ctx.clone()).await.unwrap();
+            assert!(!res.is_not_leader());
+            assert!(
+                ctx.in_memory.get(b"stale_key").await.unwrap().is_none(),
+                "OnLeaderStartHandler should reset stale in_memory entries"
+            );
+
+            let kv = ctx
+                .in_memory
+                .get(&lease_key)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected {role:?} lease to survive leader-start reset"));
+            let lease: LeaseValue = kv.value.try_into().unwrap();
+            assert_eq!(lease.node_addr, expected_addr);
+        }
     }
 }

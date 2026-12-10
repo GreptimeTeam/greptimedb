@@ -189,6 +189,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
@@ -218,6 +219,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
 | physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
 | physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
+| physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
@@ -356,6 +358,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
@@ -385,6 +388,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 | physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
 | physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
 | physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
+| physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
@@ -553,6 +557,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
+| physical_plan after partial_stat_aggr_| SAME TEXT AS ABOVE_|
 | physical_plan after join_selection_| SAME TEXT AS ABOVE_|
 | physical_plan after LimitedDistinctAggregation_| SAME TEXT AS ABOVE_|
 | physical_plan after FilterPushdown_| SAME TEXT AS ABOVE_|
@@ -582,6 +587,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after EnsureGlobalLimitForFetch_| SAME TEXT AS ABOVE_|
 | physical_plan after TopKFilterBatchSize_| SAME TEXT AS ABOVE_|
 | physical_plan after GlobalTopKOverFilteredScan_| SAME TEXT AS ABOVE_|
+| physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|

@@ -305,6 +305,7 @@ fn file_meta_from_sst_info(
         max_row_group_decoded_size: info.max_row_group_decoded_size,
         available_indexes: Default::default(),
         indexes: Default::default(),
+        json_path_index_skips: Vec::new(),
         index_file_size: 0,
         index_version: 0,
         num_rows: info.num_rows as u64,
@@ -315,6 +316,8 @@ fn file_meta_from_sst_info(
         primary_key_min: None,
         primary_key_max: None,
         preserve_row_sequence: false,
+        dedup_marker_trusted: false,
+        row_sequence_provenance: None,
         format: Default::default(),
     }
 }
@@ -519,6 +522,7 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
         append_mode: table.append_mode,
         pending_tails: Default::default(),
         series_indexes: Default::default(),
+        series_window_seconds: None,
         handoff_floors: Default::default(),
     };
     let checkpoint = RegionCheckpoint {

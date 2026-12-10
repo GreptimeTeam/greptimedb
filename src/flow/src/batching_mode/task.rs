@@ -32,7 +32,7 @@ use datafusion::sql::unparser::expr_to_sql;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::utils::quote_identifier;
 use datafusion_common::{DFSchemaRef, ScalarValue, TableReference};
-use datafusion_expr::{DmlStatement, LogicalPlan, Projection, WriteOp, col, lit};
+use datafusion_expr::{DmlStatement, LogicalPlan, Projection, WriteOp, ident, lit};
 use datatypes::schema::Schema;
 use datatypes::vectors::Helper;
 use futures::TryStreamExt;
@@ -163,6 +163,18 @@ pub struct TaskConfig {
     pub flow_eval_interval: Option<Duration>,
     /// Typed schedule configuration, pre-parsed at task creation time.
     pub eval_schedule: Option<EvalSchedule>,
+    /// Resolved per-flow memory budget in bytes, parsed from the flow's
+    /// `max_memory` option at creation time. Carried to the frontend as the
+    /// `flow.max_memory_bytes` extension with every query this task issues.
+    ///
+    /// Never set on a build without the `enterprise` feature:
+    /// `BatchingEngine::max_memory_bytes_for_flow_options` refuses the option
+    /// there, so the field - and therefore the extension below - stays `None` /
+    /// empty. It is kept ungated because it is the mechanism the enterprise build
+    /// activates, and gating it would fork the task's runtime behaviour.
+    pub max_memory_bytes: Option<u64>,
+    /// Whether the flow creator was authorized to auto-create the sink table when missing.
+    pub allow_sink_create: bool,
 }
 
 fn determine_query_type(query: &str, query_ctx: &QueryContextRef) -> Result<QueryType, Error> {
@@ -231,11 +243,24 @@ fn capture_recovery_batch_windows(
     let values = Helper::try_into_vector(batch.column(0).clone())
         .map_err(BoxedError::new)
         .context(ExternalSnafu)?;
-    for index in 0..values.len() {
-        let timestamp = values.get(index).as_timestamp().context(UnexpectedSnafu {
-            reason: "Recovery timestamp projection returned a null or non-timestamp value"
-                .to_string(),
-        })?;
+    let timestamps = (0..values.len())
+        .map(|index| {
+            values.get(index).as_timestamp().context(UnexpectedSnafu {
+                reason: "Recovery timestamp projection returned a null or non-timestamp value"
+                    .to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // `eval` may probe the expression many times, so call it once per window.
+    let mut window_representatives = BTreeMap::new();
+    for (lower, timestamp) in time_window_expr
+        .eval_lower_bounds(&timestamps)?
+        .into_iter()
+        .zip(timestamps)
+    {
+        window_representatives.entry(lower).or_insert(timestamp);
+    }
+    for timestamp in window_representatives.into_values() {
         let (start, end) = time_window_expr.eval(timestamp)?;
         let window = (
             start.context(UnexpectedSnafu {
@@ -316,6 +341,9 @@ pub struct TaskArgs<'a> {
     pub flow_eval_interval: Option<Duration>,
     /// Typed schedule configuration pre-parsed from `CreateFlowArgs`.
     pub eval_schedule: Option<EvalSchedule>,
+    /// Resolved per-flow memory budget in bytes, parsed from the `max_memory`
+    /// flow option by the engine.
+    pub max_memory_bytes: Option<u64>,
 }
 
 pub struct PlanInfo {
@@ -416,6 +444,7 @@ impl BatchingTask {
             batch_opts,
             flow_eval_interval,
             eval_schedule,
+            max_memory_bytes,
         }: TaskArgs<'_>,
         exact_sequence_range_required: bool,
     ) -> Result<Self, Error> {
@@ -446,6 +475,8 @@ impl BatchingTask {
                 batch_opts,
                 flow_eval_interval,
                 eval_schedule,
+                max_memory_bytes,
+                allow_sink_create: true,
             }),
             state: Arc::new(RwLock::new(state)),
             execution_lock: Arc::new(Mutex::new(())),
@@ -458,6 +489,11 @@ impl BatchingTask {
         execution: Option<Arc<dyn crate::BatchingExecution>>,
     ) -> Self {
         self.execution = execution;
+        self
+    }
+
+    pub(crate) fn with_allow_sink_create(mut self, allow_sink_create: bool) -> Self {
+        Arc::make_mut(&mut self.config).allow_sink_create = allow_sink_create;
         self
     }
 
@@ -476,7 +512,8 @@ impl BatchingTask {
     }
 
     /// Collect flow-related extensions from the task's query context that should be
-    /// forwarded to the frontend (e.g. scheduled time).
+    /// forwarded to the frontend (e.g. scheduled time), plus the fixed per-flow
+    /// memory budget resolved at creation time.
     fn frontend_extensions(&self) -> HashMap<String, String> {
         let ctx = self.state.read().unwrap();
         let all = ctx.query_ctx.extensions();
@@ -489,7 +526,45 @@ impl BatchingTask {
                 v.clone(),
             );
         }
+        flow_exts.extend(self.memory_budget_extensions());
         flow_exts
+    }
+
+    /// The per-flow memory budget extensions that every Flow-owned query
+    /// executed on a frontend must carry: `flow.max_memory_bytes` and the
+    /// `flow.flow_id` identity the budget is keyed on.
+    ///
+    /// The budget is part of the task config, not the mutable query context, so
+    /// the extensions are only returned when the flow was created with an
+    /// explicit `max_memory` option. The flow identity is returned together with
+    /// it so the execution side can key the budget on the flow, and is
+    /// deliberately absent otherwise: flows without the option keep sending
+    /// exactly the extensions they sent before.
+    ///
+    /// Every Flow-owned query path must merge these in (see
+    /// `frontend_extensions` and [`Self::capture_recovery_windows_since`], plus
+    /// flow-owned statements issued through `FrontendClient::sql`); a path that
+    /// drops them while a budget is configured escapes the budget and can run
+    /// unbounded.
+    ///
+    /// Unreachable on a build without the `enterprise` feature: a flow whose
+    /// options contain `max_memory` fails to be created or restored there, so
+    /// [`TaskConfig::max_memory_bytes`] is always `None`. Kept ungated because it
+    /// is the mechanism the enterprise build drives.
+    pub fn memory_budget_extensions(&self) -> Vec<(String, String)> {
+        let Some(max_memory_bytes) = self.config.max_memory_bytes else {
+            return Vec::new();
+        };
+        vec![
+            (
+                query::options::FLOW_MAX_MEMORY_BYTES.to_string(),
+                max_memory_bytes.to_string(),
+            ),
+            (
+                query::options::FLOW_ID.to_string(),
+                self.config.flow_id.to_string(),
+            ),
+        ]
     }
 
     /// mark time window range (now - expire_after, now) as dirty (or (0, now) if expire_after not set)
@@ -529,6 +604,15 @@ impl BatchingTask {
         frontend_client: &Arc<FrontendClient>,
     ) -> Result<TableRef, Error> {
         if !self.is_table_exist(&self.config.sink_table_name).await? {
+            snafu::ensure!(
+                self.config.allow_sink_create,
+                crate::error::PermissionDeniedSnafu {
+                    reason: format!(
+                        "Permission denied to auto-create missing flow sink table `{}`",
+                        self.config.sink_table_name.join(".")
+                    ),
+                }
+            );
             let create_table = self.gen_create_table_expr(engine.clone()).await?;
             info!(
                 "Try creating sink table(if not exists) with expr: {:?}",
@@ -799,7 +883,7 @@ impl BatchingTask {
             })?;
         let input = if let Some(retention_lower) = retention_lower {
             let mut add_filter = AddFilterRewriter::new(
-                col(&time_window_expr.column_name).gt_eq(lit(to_df_literal(retention_lower)?)),
+                ident(&time_window_expr.column_name).gt_eq(lit(to_df_literal(retention_lower)?)),
             );
             input
                 .rewrite(&mut add_filter)
@@ -811,7 +895,7 @@ impl BatchingTask {
             input
         };
         let timestamp_plan = LogicalPlan::Projection(
-            Projection::try_new(vec![col(&time_window_expr.column_name)], Arc::new(input))
+            Projection::try_new(vec![ident(&time_window_expr.column_name)], Arc::new(input))
                 .context(DatafusionSnafu {
                     context: "Failed to project recovery source timestamps".to_string(),
                 })?,
@@ -848,11 +932,21 @@ impl BatchingTask {
             }
             .build()
         })?;
-        let extensions = [
+        let fixed_extensions = [
             (FLOW_RETURN_REGION_SEQ, "true"),
             (FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE),
             (FLOW_INCREMENTAL_AFTER_SEQS, lower_json.as_str()),
         ];
+        // This is a Flow-owned query too: it must carry the per-flow memory
+        // budget extensions, otherwise a bounded flow could read unbounded
+        // regions through recovery window capture.
+        let budget_extensions = self.memory_budget_extensions();
+        let mut extensions: Vec<(&str, &str)> = fixed_extensions.to_vec();
+        extensions.extend(
+            budget_extensions
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
         let mut peer_desc = None;
         let result = frontend_client
             .query_with_terminal_metrics(
@@ -1596,7 +1690,7 @@ impl BatchingTask {
                 &dirty_windows_to_restore,
                 to_df_literal(lower_bound),
             )?;
-            let retention_filter = col(col_name).gt_eq(lit(lower));
+            let retention_filter = ident(col_name).gt_eq(lit(lower));
             let mut add_filter = AddFilterRewriter::new(retention_filter);
             plan = self.restore_unscoped_dirty_windows_on_err(
                 &dirty_windows_to_restore,
@@ -2220,7 +2314,7 @@ impl BatchingTask {
                 .unwrap_or(self.config.batch_opts.experimental_max_filter_num_per_query);
             let expr = state.gen_scoped_filter_exprs(
                 &col_name,
-                Some(expire_lower_bound),
+                self.config.expire_after.map(|_| expire_lower_bound),
                 window_size,
                 window_cnt,
                 self.config.flow_id,

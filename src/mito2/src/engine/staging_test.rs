@@ -44,8 +44,8 @@ use store_api::region_engine::{
 };
 use store_api::region_request::{
     ApplyStagingManifestRequest, EnterStagingRequest, RegionAlterRequest, RegionBulkInsertsRequest,
-    RegionCloseRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest, RegionRequest,
-    RegionTruncateRequest, StagingPartitionDirective,
+    RegionCloseRequest, RegionDropRequest, RegionFlushReason, RegionFlushRequest, RegionPutRequest,
+    RegionRequest, RegionTruncateRequest, StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
 
@@ -71,6 +71,7 @@ use crate::test_util::{
     reopen_region, rows_schema,
 };
 use crate::time_provider::mock::MockTimeProvider;
+use crate::worker::DROPPING_MARKER_FILE;
 use crate::worker::MAX_INITIAL_CHECK_DELAY_SECS;
 
 fn range_expr(col_name: &str, start: i64, end: i64) -> PartitionExpr {
@@ -250,22 +251,12 @@ async fn test_staging_state_validation_patterns() {
     assert!(writable_is_writable, "Writable regions should be writable");
 
     // Test flushable state check
-    let staging_is_flushable = matches!(
-        staging_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
-    );
-    assert!(staging_is_flushable, "Staging regions should be flushable");
-
-    let writable_is_flushable = matches!(
-        writable_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-            | RegionRoleState::Leader(RegionLeaderState::Downgrading)
+    assert!(
+        staging_state.is_flushable(),
+        "Staging regions should be flushable"
     );
     assert!(
-        writable_is_flushable,
+        writable_state.is_flushable(),
         "Writable regions should be flushable"
     );
 }
@@ -456,6 +447,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
 
     let result = engine
         .remap_manifests(RemapManifestsRequest {
+            validate_only: false,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1225,6 +1217,54 @@ async fn test_write_stall_on_enter_staging_with_format(flat_format: bool) {
     assert_eq!(expected, batches.pretty_print().unwrap());
 }
 
+#[tokio::test]
+async fn test_demotion_before_enter_staging_result_clears_partition_info() {
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(NotifyEnterStagingResultListener::default());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+
+    let engine_cloned = engine.clone();
+    let enter_job = tokio::spawn(async move {
+        engine_cloned
+            .handle_request(
+                region_id,
+                RegionRequest::EnterStaging(EnterStagingRequest {
+                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                        default_partition_expr(),
+                    ),
+                }),
+            )
+            .await
+    });
+    listener.wait_begin().await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    listener.wake_notify();
+
+    let err = enter_job.await.unwrap().unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionState {
+            expect: RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            ..
+        }
+    );
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(RegionRoleState::Follower, region.state());
+    assert!(region.manifest_ctx.staging_partition_info().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_enter_staging_waits_for_pending_checkpoint() {
     for block_last_checkpoint_write in [false, true] {
@@ -1341,20 +1381,21 @@ impl List for MockLister {
     }
 }
 
-/// Fails closing Parquet files while `fail_parquet` is set.
-struct ParquetFailWriter {
+/// Fails closing the files whose path ends with `suffix` while `fail` is set.
+struct SuffixFailWriter {
     path: String,
+    suffix: &'static str,
     inner: Writer,
-    fail_parquet: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
 }
 
-impl Write for ParquetFailWriter {
+impl Write for SuffixFailWriter {
     async fn write(&mut self, bs: Buffer) -> MockResult<()> {
         self.inner.write(bs).await
     }
 
     async fn close(&mut self) -> MockResult<Metadata> {
-        if self.fail_parquet.load(Ordering::Relaxed) && self.path.ends_with(".parquet") {
+        if self.fail.load(Ordering::Relaxed) && self.path.ends_with(self.suffix) {
             return Err(MockError::new(ErrorKind::Unexpected, "mock error"));
         }
         self.inner.close().await
@@ -1363,6 +1404,46 @@ impl Write for ParquetFailWriter {
     async fn abort(&mut self) -> MockResult<()> {
         self.inner.abort().await
     }
+}
+
+#[tokio::test]
+async fn test_failed_drop_keeps_staging_session() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let writer_flag = fail.clone();
+    let mock_layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _args, inner| {
+            Box::new(SuffixFailWriter {
+                path: path.to_string(),
+                suffix: DROPPING_MARKER_FILE,
+                inner,
+                fail: writer_flag.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 2);
+    create_staging_region(&engine, region_id).await;
+    let drop = || {
+        RegionRequest::Drop(RegionDropRequest {
+            fast_path: false,
+            force: false,
+            partial_drop: false,
+        })
+    };
+
+    engine.handle_request(region_id, drop()).await.unwrap_err();
+    let region = engine.get_region(region_id).unwrap();
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Staging),
+        region.state()
+    );
+    assert!(region.manifest_ctx.staging_partition_info().is_some());
+
+    fail.store(false, Ordering::Relaxed);
+    engine.handle_request(region_id, drop()).await.unwrap();
+    assert!(engine.get_region(region_id).is_none());
 }
 
 struct MockDeleter {
@@ -2174,10 +2255,11 @@ async fn test_stale_staging_edit_rejected_after_close_time_flush_fails() {
     let writer_flag = fail_parquet.clone();
     let mock_layer = MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _args, inner| {
-            Box::new(ParquetFailWriter {
+            Box::new(SuffixFailWriter {
                 path: path.to_string(),
+                suffix: ".parquet",
                 inner,
-                fail_parquet: writer_flag.clone(),
+                fail: writer_flag.clone(),
             })
         }))
         .build()
@@ -2695,6 +2777,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
         let partition_expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
         let manifests = engine
             .remap_manifests(RemapManifestsRequest {
+                validate_only: false,
                 region_id,
                 input_regions: vec![region_id],
                 region_mapping: [(region_id, vec![region_id])].into_iter().collect(),

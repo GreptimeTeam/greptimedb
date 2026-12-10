@@ -29,7 +29,6 @@ use api::v1::Rows;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
-use common_recordbatch::RecordBatches;
 use common_wal::config::object_store::{
     AckMode, CorruptedSegmentAction, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig,
 };
@@ -53,15 +52,15 @@ use store_api::region_request::{
     PathType, RegionCatchupRequest, RegionCloseRequest, RegionDropRequest, RegionFlushRequest,
     RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest, ReplayCheckpoint,
 };
-use store_api::storage::{RegionId, ScanRequest};
+use store_api::storage::RegionId;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::object_store_wal_test::{
-    encode_delta, is_replaced, next_manifest_version, publish_delta, wait_until,
+    CANDIDATE_LEASE_ID, is_replaced, next_manifest_version, scan_rows, wait_until,
 };
-use crate::engine::pending_tail_test::{set_pending_tails, tail};
+use crate::engine::pending_tail_test::set_pending_tails;
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
@@ -69,8 +68,8 @@ use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::WorkerRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, flush_region, nop_action,
-    put_rows, rows_schema,
+    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, encode_delta, flush_region,
+    nop_action, publish_delta, put_rows, rows_schema, tail,
 };
 use crate::wal::entry_distributor::WalEntryReceiver;
 
@@ -192,20 +191,6 @@ fn rows(schema: &[api::v1::ColumnSchema], start: usize, end: usize) -> Rows {
         schema: schema.to_vec(),
         rows: build_rows(start, end),
     }
-}
-
-/// Returns every row of the region as a table, so two scans can be compared
-/// row by row.
-async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
-    let stream = engine
-        .scan_to_stream(region_id, ScanRequest::default())
-        .await
-        .unwrap();
-    RecordBatches::try_collect(stream)
-        .await
-        .unwrap()
-        .pretty_print()
-        .unwrap()
 }
 
 fn region(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
@@ -486,7 +471,10 @@ async fn test_flush_collects_objects_below_the_watermark(#[case] ack_mode: AckMo
 #[case(AckMode::Durable)]
 #[case(AckMode::Enqueued)]
 #[tokio::test]
-async fn test_reopen_after_crash_replays_durable_entries_once(#[case] ack_mode: AckMode) {
+async fn test_reopen_after_crash_replays_durable_entries_once(
+    #[case] ack_mode: AckMode,
+    #[values(false, true)] replay_in_catchup: bool,
+) {
     let mut env = TestEnv::with_prefix("object-store-wal-crash").await;
     let object_store = memory_store();
     let store = open_store(&object_store, ack_mode).await;
@@ -506,9 +494,26 @@ async fn test_reopen_after_crash_replays_durable_entries_once(#[case] ack_mode: 
 
     let store = open_store(&object_store, ack_mode).await;
     let engine = new_engine(&mut env, store.clone()).await;
-    open_region(&engine, REGION_A, &table_dir, &[])
-        .await
-        .unwrap();
+    if replay_in_catchup {
+        engine
+            .handle_request(
+                REGION_A,
+                RegionRequest::Open(RegionOpenRequest {
+                    skip_wal_replay: true,
+                    ..open_request(&table_dir)
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(0, engine.heartbeat_statistic(REGION_A).unwrap().num_rows);
+        catchup_result(spawn_catchup(&engine, false, None))
+            .await
+            .unwrap();
+    } else {
+        open_region(&engine, REGION_A, &table_dir, &[])
+            .await
+            .unwrap();
+    }
 
     assert_eq!(
         RegionRecoveryState {
@@ -520,7 +525,7 @@ async fn test_reopen_after_crash_replays_durable_entries_once(#[case] ack_mode: 
     );
     assert_eq!(entry_id(1, 1), latest(&store, REGION_A));
     assert_eq!(rows_before, scan_rows(&engine, REGION_A).await);
-    assert_eq!(3, engine.get_region_statistic(REGION_A).unwrap().num_rows);
+    assert_replayed_heartbeat_stats(&engine);
 }
 
 #[rstest]
@@ -905,6 +910,7 @@ async fn test_reopen_a_region_created_on_an_empty_prefix_without_writes() {
             REGION_A,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -959,6 +965,7 @@ async fn test_moving_the_wal_keeps_the_history_only_with_its_objects() {
             REGION_A,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             }),
         )
@@ -1033,6 +1040,7 @@ async fn test_catchups_that_hand_nothing_over() {
     let catchup = |set_writable, entry_id| {
         RegionRequest::Catchup(RegionCatchupRequest {
             set_writable,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id,
             ..Default::default()
         })
@@ -1136,6 +1144,7 @@ async fn test_catchup_with_reported_entry_id_hands_the_region_over() {
             REGION_A,
             RegionRequest::Catchup(RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 entry_id: Some(reported_entry_id),
                 ..Default::default()
             }),
@@ -1666,6 +1675,7 @@ fn spawn_catchup(engine: &MitoEngine, set_writable: bool, entry_id: Option<u64>)
     tokio::spawn(async move {
         let request = RegionCatchupRequest {
             set_writable,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id,
             ..Default::default()
         };
@@ -1717,6 +1727,18 @@ fn grant_leader_lease(engine: &MitoEngine, sent_at: Instant, deadline: Instant) 
 
 async fn memtable_rows(engine: &MitoEngine) -> u64 {
     region_recovery_state(engine, REGION_A).await.memtable_rows
+}
+
+/// Checks the first heartbeat after recovering the three durable rows of [`REGION_A`].
+fn assert_replayed_heartbeat_stats(engine: &MitoEngine) {
+    let live = engine.region_statistic(REGION_A).unwrap();
+    assert_eq!(3, live.num_rows);
+    assert!(live.memtable_size > 0);
+    let heartbeat = engine.heartbeat_statistic(REGION_A).unwrap();
+    assert_eq!(live.num_rows, heartbeat.num_rows);
+    assert_eq!(live.memtable_size, heartbeat.memtable_size);
+    assert_eq!(live.min_timestamp, heartbeat.min_timestamp);
+    assert_eq!(live.max_timestamp, heartbeat.max_timestamp);
 }
 
 /// Writes row 3 to [REGION_A] without the WAL.
@@ -1864,6 +1886,7 @@ async fn test_catchup_again_hands_over_and_commits_before_the_swap() {
     let reported_entry_id = entry_id(100, 1);
     let request = RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         entry_id: Some(reported_entry_id),
         checkpoint: Some(ReplayCheckpoint {
             entry_id: reported_entry_id,
@@ -2056,6 +2079,7 @@ async fn test_catchup_again_drops_rows_written_without_wal() {
         .unwrap();
     assert!(is_replaced(engine, &w.waiting));
     assert_eq!(3, memtable_rows(engine).await);
+    assert_replayed_heartbeat_stats(engine);
 }
 
 /// A catchup again whose replay falls short keeps the region's instance with its rows, and a
@@ -2081,9 +2105,11 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
             REGION_A,
             RegionCatchupRequest {
                 set_writable: true,
+                candidate_lease_id: Some(CANDIDATE_LEASE_ID),
                 ..Default::default()
             },
             Some(WalEntryReceiver::new(entry_receiver, start_sender)),
+            None,
         );
         // The replay reads no entry.
         drop(entry_sender);
@@ -3118,7 +3144,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
             .extend(lease_deadline);
         region_a
             .manifest_ctx
-            .start_leader_lease_wait_for_test(REGION_A);
+            .start_leader_lease_wait_for_test(REGION_A, None);
     }
     clock.set_now(now + 240_000);
     if state != RegionRoleState::Leader(RegionLeaderState::Writable) || awaiting_leader_lease {

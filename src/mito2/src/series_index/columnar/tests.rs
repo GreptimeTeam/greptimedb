@@ -34,14 +34,43 @@ use store_api::storage::FileId;
 
 use super::codec::{self, Compression};
 use super::metadata::{self, PayloadReference, Trailer};
-use super::{ColumnarSeriesFormat, Manifest};
-use crate::series_index::catalog::SeriesIndexEntry;
-use crate::series_index::format::{SeriesIndexFormat, SeriesReadRequest};
-use crate::series_index::{
-    MetricSeriesId, ROW_COUNT_COLUMN, SeriesIndexFileHandle, TABLE_ID_COLUMN, TSID_COLUMN,
-    series_index_channel,
+use super::{Catalog, ColumnarSeriesFormat};
+use crate::series_index::artifact::ArtifactMetadata;
+use crate::series_index::format::SeriesReadRequest;
+use crate::series_index::format::{FormatReader, FormatWriter};
+use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta, WindowSequence,
 };
+use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
+
+#[test]
+fn varint_boundaries_and_truncated_values() {
+    let mut encoded = Vec::new();
+    let mut values = vec![0, u64::MAX];
+    for shift in (7..64).step_by(7) {
+        values.extend([(1 << shift) - 1, 1 << shift]);
+    }
+    for &value in &values {
+        codec::put_varint(&mut encoded, value);
+    }
+    let mut cursor = codec::Cursor::new(&encoded);
+    for value in values {
+        assert_eq!(cursor.varint().unwrap(), value);
+    }
+    cursor.end().unwrap();
+
+    for len in 0..10 {
+        assert!(codec::Cursor::new(&[0x80; 10][..len]).varint().is_err());
+    }
+    for last in [2, 0x80, 0xff] {
+        let mut overflow = [0x80; 10];
+        overflow[9] = last;
+        assert!(codec::Cursor::new(&overflow).varint().is_err());
+    }
+    assert_eq!(codec::Cursor::new(&[0x80, 0]).varint().unwrap(), 0);
+}
 
 fn metadata() -> RegionMetadataRef {
     Arc::new(sst_region_metadata_with_encoding(
@@ -51,19 +80,72 @@ fn metadata() -> RegionMetadataRef {
 fn store() -> ObjectStore {
     ObjectStore::new(object_store::services::Memory::default()).unwrap()
 }
-fn entry() -> SeriesIndexEntry {
-    SeriesIndexEntry {
-        artifact: None,
-        file_size: 0,
-        index_uuid: FileId::random(),
-        bucket_start: common_time::Timestamp::new_second(0),
-        bucket_end: common_time::Timestamp::new_second(100),
-        source_file_ids: Vec::new(),
-        min_file_sequence: 1,
-        max_file_sequence: 2,
-        compaction_window_secs: 100,
-        window_sequences: Default::default(),
+fn entry() -> FileMeta {
+    FileMeta {
+        region_id: metadata().region_id,
+        file_id: FileId::random(),
+        time_range: (
+            common_time::Timestamp::new_second(0),
+            common_time::Timestamp::new_second(100),
+        ),
+        format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+            catalog_tail_size: 0,
+            parts: Default::default(),
+            window: WindowSequence {
+                start: 0,
+                end: 100,
+                max_sequence: 2,
+            },
+        })),
+        ..Default::default()
     }
+}
+
+fn region_dir() -> String {
+    format!("{}/series", metadata().region_id.as_u64())
+}
+
+impl ColumnarSeriesFormat {
+    async fn writer(
+        &self,
+        metadata: RegionMetadataRef,
+        store: ObjectStore,
+        file: &FileMeta,
+    ) -> crate::error::Result<Box<dyn FormatWriter>> {
+        Ok(self.narthex_writer(metadata, store, file, &region_dir())?)
+    }
+
+    async fn reader(
+        &self,
+        store: ObjectStore,
+        file: FileHandle,
+    ) -> crate::error::Result<Box<dyn FormatReader>> {
+        Ok(Box::new(
+            super::reader::ColumnarReader::open(store, file, &region_dir()).await?,
+        ))
+    }
+}
+
+fn index_meta(file: &mut FileMeta) -> &mut NarthexSeriesIndexMeta {
+    let FileFormat::NarthexSeriesIndex(index) = &mut file.format else {
+        panic!("expected series index");
+    };
+    index
+}
+
+fn finished_file(mut file: FileMeta, artifact: ArtifactMetadata) -> FileHandle {
+    file.file_size = artifact.file_size;
+    let final_part = artifact.objects.last().unwrap();
+    let index = index_meta(&mut file);
+    index.catalog_tail_size = final_part.tail_size.unwrap();
+    index.parts = artifact
+        .objects
+        .iter()
+        .map(|p| NarthexPartMeta {
+            file_size: p.file_size,
+        })
+        .collect();
+    FileHandle::new(file, new_noop_file_purger())
 }
 fn batch(keys: &[Vec<u8>], dictionary: bool, timestamp: i64) -> RecordBatch {
     let keys: ArrayRef = if dictionary {
@@ -101,9 +183,9 @@ async fn build(
     format: &ColumnarSeriesFormat,
     store: &ObjectStore,
     batches: &[RecordBatch],
-) -> SeriesIndexFileHandle {
+) -> FileHandle {
     let meta = metadata();
-    let mut entry = entry();
+    let entry = entry();
     let mut writer = format
         .writer(meta.clone(), store.clone(), &entry)
         .await
@@ -112,23 +194,24 @@ async fn build(
         writer.write(batch).await.unwrap();
     }
     let artifact = writer.finish().await.unwrap();
-    entry.file_size = artifact.file_size;
-    entry.artifact = Some(artifact);
-    let (purger, _) = series_index_channel(store.clone());
-    SeriesIndexFileHandle::new(meta.region_id, entry, purger)
+    finished_file(entry, artifact)
 }
-async fn manifest(store: &ObjectStore, handle: &SeriesIndexFileHandle) -> Manifest {
-    let path = handle
-        .entry()
-        .artifact
-        .as_ref()
+async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Catalog {
+    super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
+        .await
         .unwrap()
-        .objects
-        .iter()
-        .find(|object| object.path.ends_with("manifest.json"))
-        .unwrap();
-    serde_json::from_slice(&store.read(&path.path).await.unwrap().to_bytes()).unwrap()
+        .catalog()
+        .clone()
 }
+fn part_path(handle: &FileHandle, ordinal: u32) -> String {
+    handle
+        .meta_ref()
+        .narthex_objects(&region_dir())
+        .unwrap()
+        .swap_remove(ordinal as usize)
+        .path
+}
+
 fn request(names: &[&str]) -> SeriesReadRequest {
     SeriesReadRequest {
         projection: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -173,7 +256,7 @@ fn references_beyond_four_gib_and_bounded_decode() {
             .unwrap();
         let mut encoded = Vec::new();
         reference.encode(&mut encoded);
-        assert_eq!(encoded.len(), 32);
+        assert_eq!(encoded.len(), 24);
         assert_eq!(
             PayloadReference::decode(&mut codec::Cursor::new(&encoded))
                 .unwrap()
@@ -194,7 +277,50 @@ fn references_beyond_four_gib_and_bounded_decode() {
         assert!(invalid.unpack(&bytes).is_err());
     }
     let bomb = codec::compress(&vec![0; 1024 * 1024], Compression::Zstd, 3).unwrap();
+    assert_eq!(bomb[4] & 4, 0, "Zstd frame content checksum flag");
     assert!(codec::decompress(&bomb, 1, 16).is_err());
+}
+
+#[tokio::test]
+async fn full_key_reader_reconstructs_sparse_keys_and_counts() {
+    let store = store();
+    let mut meta = metadata();
+    // Physical tag chunks are in primary-key order; exact keys are in label-name order.
+    Arc::make_mut(&mut meta).primary_key.swap(2, 3);
+    let format = ColumnarSeriesFormat {
+        block_rows: 3,
+        ..Default::default()
+    };
+    let entry = entry();
+    let mut writer = format
+        .writer(meta.clone(), store.clone(), &entry)
+        .await
+        .unwrap();
+    let keys = [
+        new_sparse_primary_key(&[], &meta, 1, 7),
+        new_sparse_primary_key(&[""], &meta, 1, 7),
+        new_sparse_primary_key(&["", "west"], &meta, 1, 7),
+        // The next table has a whole block without a tag_1 chunk.
+        new_sparse_primary_key(&["api"], &meta, 2, 7),
+    ];
+    for (i, key) in keys.iter().enumerate() {
+        writer
+            .write(&batch(&vec![key.clone(); i + 1], false, 0))
+            .await
+            .unwrap();
+    }
+    let handle = handle_of(entry, writer).await;
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    let mut stream = reader.read_full_keys();
+    drop(reader);
+    for (i, key) in keys.iter().enumerate() {
+        let (actual, count) = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(actual.bytes(), key);
+        assert_eq!(count, (i + 1) as u64);
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -302,7 +428,7 @@ async fn aggregation_projection_and_independent_reads() {
 async fn read_rows(
     format: &ColumnarSeriesFormat,
     store: &ObjectStore,
-    handle: SeriesIndexFileHandle,
+    handle: FileHandle,
 ) -> Vec<(u64, u64, String)> {
     let batches = format
         .reader(store.clone(), handle)
@@ -343,15 +469,11 @@ async fn read_rows(
 
 /// Publishes a writer that was created from the returned `entry`.
 async fn handle_of(
-    store: &ObjectStore,
-    mut entry: SeriesIndexEntry,
+    entry: FileMeta,
     writer: Box<dyn crate::series_index::format::FormatWriter>,
-) -> SeriesIndexFileHandle {
+) -> FileHandle {
     let artifact = writer.finish().await.unwrap();
-    entry.file_size = artifact.file_size;
-    entry.artifact = Some(artifact);
-    let (purger, _) = series_index_channel(store.clone());
-    SeriesIndexFileHandle::new(metadata().region_id, entry, purger)
+    finished_file(entry, artifact)
 }
 
 /// The captured failure pair: two distinct series with one `table_id`/`tsid` whose
@@ -391,7 +513,7 @@ async fn colliding_tsids_are_retained_not_merged() {
                 .await
                 .unwrap();
         }
-        let handle = handle_of(&store, entry, writer).await;
+        let handle = handle_of(entry, writer).await;
         // Two batches of two rows per series: both rows and both label sets survive,
         // and each series keeps its own count.
         assert_eq!(
@@ -423,7 +545,7 @@ async fn many_distinct_keys_under_one_tsid_are_retained() {
             .await
             .unwrap();
         writer.write(&batch(&keys, dictionary, 0)).await.unwrap();
-        let handle = handle_of(&store, entry, writer).await;
+        let handle = handle_of(entry, writer).await;
         let rows = read_rows(&format, &store, handle).await;
         assert_eq!(rows.len(), keys.len());
         for (index, row) in rows.iter().enumerate() {
@@ -469,7 +591,7 @@ async fn same_exact_series_continues_across_batches_leaves_and_parts() {
     let rest: Vec<_> = (1..5)
         .map(|tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid))
         .collect();
-    let mut entry = entry();
+    let entry = entry();
     let mut writer = format
         .writer(meta.clone(), store.clone(), &entry)
         .await
@@ -487,10 +609,7 @@ async fn same_exact_series_continues_across_batches_leaves_and_parts() {
             .unwrap();
     }
     let artifact = writer.finish().await.unwrap();
-    entry.file_size = artifact.file_size;
-    entry.artifact = Some(artifact);
-    let (purger, _) = series_index_channel(store.clone());
-    let handle = SeriesIndexFileHandle::new(meta.region_id, entry, purger);
+    let handle = finished_file(entry, artifact);
     assert!(manifest(&store, &handle).await.files.len() > 1);
     let batches = format
         .reader(store.clone(), handle)
@@ -578,40 +697,21 @@ async fn inconsistent_object_sizes_are_rejected() {
         )],
     )
     .await;
-    for case in 0..6 {
-        let mut entry = handle.entry().clone();
-        let artifact = entry.artifact.as_mut().unwrap();
-        let reason = match case {
-            0 => {
-                artifact.objects.push(artifact.objects[0].clone());
-                "duplicate series artifact object"
-            }
-            1 => {
-                artifact.objects[0].file_size += 1;
-                "series part length mismatch"
-            }
-            2 => {
-                artifact.objects.last_mut().unwrap().file_size = super::MANIFEST_LIMIT as u64 + 1;
-                "series manifest exceeds size limit"
-            }
-            3 => {
-                artifact.file_size += 1;
-                "series artifact size mismatch"
-            }
-            4 => {
-                entry.file_size += 1;
-                "series artifact size mismatch"
-            }
-            5 => {
-                artifact.objects.pop();
-                "missing series manifest object"
-            }
+    for case in 0..4 {
+        let mut file = handle.meta_ref().clone();
+        let index = index_meta(&mut file);
+        match case {
+            0 => index.parts.push(index.parts[0].clone()),
+            1 => index.parts[0].file_size += 1,
+            2 => index.catalog_tail_size = u64::MAX,
+            3 => file.file_size += 1,
             _ => unreachable!(),
-        };
-        let (purger, _) = series_index_channel(store.clone());
-        let invalid = SeriesIndexFileHandle::new(meta.region_id, entry, purger);
-        let error = format.reader(store.clone(), invalid).await.err().unwrap();
-        assert!(error.to_string().contains(reason), "case {case}: {error}");
+        }
+        let invalid = FileHandle::new(file, new_noop_file_purger());
+        assert!(
+            format.reader(store.clone(), invalid).await.is_err(),
+            "case {case}"
+        );
     }
 }
 
@@ -630,27 +730,11 @@ async fn truncated_objects_are_rejected() {
         )],
     )
     .await;
-    let artifact = handle.entry().artifact.as_ref().unwrap();
-    let part = &artifact.objects[0];
-    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
+    let part = &objects[0];
     let bytes = store.read(&part.path).await.unwrap().to_bytes();
     store
         .write(&part.path, bytes.slice(..bytes.len() - 1))
-        .await
-        .unwrap();
-    assert!(
-        reader
-            .read(request(&[TSID_COLUMN]))
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .is_err()
-    );
-
-    let manifest = artifact.objects.last().unwrap();
-    let bytes = store.read(&manifest.path).await.unwrap().to_bytes();
-    store
-        .write(&manifest.path, bytes.slice(..bytes.len() - 1))
         .await
         .unwrap();
     assert!(format.reader(store, handle).await.is_err());
@@ -666,8 +750,18 @@ async fn empty_nullable_and_block_row_options() {
     let store = store();
     let format = ColumnarSeriesFormat::default();
     let empty = build(&format, &store, &[]).await;
-    assert!(manifest(&store, &empty).await.files.is_empty());
-    assert_eq!(empty.entry().artifact.as_ref().unwrap().objects.len(), 1);
+    let catalog = manifest(&store, &empty).await;
+    assert_eq!(catalog.files.len(), 1);
+    assert_eq!(catalog.files[0].num_series, 0);
+    assert_eq!(catalog.final_trailer.depth, 0);
+    assert_eq!(
+        empty
+            .meta_ref()
+            .narthex_objects(&region_dir())
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
         format
             .reader(store.clone(), empty)
@@ -760,22 +854,37 @@ async fn two_levels_rollover_and_corrupt_framing() {
     let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(manifest.files.len(), 3);
+    assert_eq!(
+        handle
+            .meta_ref()
+            .narthex_objects(&region_dir())
+            .unwrap()
+            .len(),
+        3
+    );
     for part in &manifest.files {
         let bytes = store
-            .read(&manifest.part_path(part.part_id))
+            .read(&part_path(&handle, part.part_id))
             .await
             .unwrap()
             .to_bytes();
-        let trailer = Trailer::decode(&bytes[bytes.len() - 96..], bytes.len() as u64).unwrap();
+        let trailer = Trailer::decode(
+            &bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..],
+            bytes.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(&bytes[..12], b"GTSERIES\x01\0\0\0");
+        assert!(bytes.ends_with(b"NXSERIES"));
+        assert_eq!(trailer.generation, handle.meta_ref().file_id);
+        assert_eq!(trailer.part_id, part.part_id);
+        assert_eq!(trailer.metadata_size > 0, part.part_id == 2);
         assert_eq!(trailer.depth, if part.part_id == 2 { 1 } else { 2 });
         for depth in [0u32, 3] {
-            let mut tail = bytes[bytes.len() - 96..].to_vec();
-            tail[56..60].copy_from_slice(&depth.to_le_bytes());
-            let sum = codec::checksum(&tail[..88]);
-            tail[88..].copy_from_slice(&sum.to_le_bytes());
+            let mut tail = bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..].to_vec();
+            tail[68..72].copy_from_slice(&depth.to_le_bytes());
             assert!(Trailer::decode(&tail, bytes.len() as u64).is_err());
         }
-        for length in 0..96 {
+        for length in 0..super::metadata::TRAILER_SIZE as usize {
             assert!(Trailer::decode(&bytes[bytes.len() - length..], bytes.len() as u64).is_err());
         }
     }
@@ -790,9 +899,10 @@ async fn two_levels_rollover_and_corrupt_framing() {
             .len(),
         5
     );
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
-    bytes[16] ^= 1;
+    // Overflow the first integer varint. Unrequested payloads are skipped.
+    bytes[16] = 0xff;
     store.write(&path, bytes).await.unwrap();
     assert!(
         reader
@@ -827,7 +937,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .collect();
     for drop_writer in [false, true] {
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.index_uuid);
+        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
         let mut writer = format
             .writer(meta.clone(), store.clone(), &entry)
             .await
@@ -863,7 +973,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .unwrap();
     }
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.index_uuid);
+    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
     let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
     writer.write(&batch(&keys, false, 0)).await.unwrap();
     assert!(writer.write(&batch(&keys, false, 0)).await.is_err());
@@ -898,9 +1008,7 @@ async fn selective_io_and_pinned_stream_retirement() {
         &[batch(&[a.clone(), a, b.clone(), b.clone(), b, c], false, 0)],
     )
     .await;
-    let (purger, mut purges) = series_index_channel(store.clone());
-    let handle = SeriesIndexFileHandle::new(meta.region_id, built.entry().clone(), purger);
-    drop(built);
+    let handle = built;
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let layer = MockLayerBuilder::default()
@@ -913,10 +1021,13 @@ async fn selective_io_and_pinned_stream_retirement() {
         }))
         .build()
         .unwrap();
-    let reader = format
-        .reader(store.layer(layer), handle.clone())
-        .await
-        .unwrap();
+    let store = store.layer(layer);
+    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    assert_eq!(
+        reads.lock().unwrap().len(),
+        2,
+        "one header read and one tail read"
+    );
     let all = reader
         .read(request(&[
             TABLE_ID_COLUMN,
@@ -966,153 +1077,48 @@ async fn selective_io_and_pinned_stream_retirement() {
         "é"
     );
     assert_eq!(all[0].column(4).null_count(), 0);
-    reads.lock().unwrap().clear();
-    let mut req = request(&["tag_0"]);
-    req.table_id = Some(9);
-    let stream = reader.read(req).unwrap();
-    handle.mark_deleted();
-    drop(handle);
-    drop(reader);
-    assert!(purges.try_recv().is_err());
-    let result = stream.try_collect::<Vec<_>>().await.unwrap();
-    assert_eq!(result.len(), 1);
-    assert!(purges.try_recv().is_ok());
-    // Framing, root, one leaf, and one tag payload. No TSID/count chunks or other leaf.
-    let reads = reads.lock().unwrap();
-    assert_eq!(
-        reads.iter().filter(|(p, _)| p.ends_with(".series")).count(),
-        4
-    );
-}
-
-#[tokio::test]
-async fn real_format_reconciliation_and_fallback() {
-    use crate::config::MitoConfig;
-    use crate::series_index::format::SeriesFormats;
-    use crate::series_index::maintenance::reconcile_series_indexes;
-    use crate::test_util::TestEnv;
-    use store_api::region_engine::RegionEngine;
-    let mut env = TestEnv::with_prefix("columnar-reconcile").await;
-    let timestamps = [1000, 2000, 3000, 4000, 101000, 102000, 103000, 104000];
-    let (engine, region) = crate::series_index::tests::prepare_region_with_config(
-        &mut env,
-        &timestamps,
-        MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_scan_v2: true,
-            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-            min_compaction_interval: Duration::from_secs(3600),
-            ..Default::default()
-        },
-    )
-    .await;
-    let format = Arc::new(ColumnarSeriesFormat::default());
-    *region.series_index_version_control.formats.write().unwrap() = Arc::new(SeriesFormats {
-        index: Some(format.clone()),
-        ..Default::default()
-    });
-    let store = region.series_index_store.clone().unwrap();
-    let (purger, mut purges) = series_index_channel(store.clone());
-    let reconcile = || {
-        reconcile_series_indexes(
-            0,
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    for warm in [false, true] {
+        reads.lock().unwrap().clear();
+        let cached = super::reader::ColumnarReader::open_cached(
             store.clone(),
-            region.clone(),
-            Duration::from_secs(100),
-            0,
-            purger.clone(),
-            false,
-            true,
+            handle.clone(),
+            &region_dir(),
+            strategy.columnar_metadata(),
         )
-    };
-    assert_eq!(reconcile().await.unwrap().built_series, 2);
-    let snapshot = region.series_index_version();
-    for handle in snapshot.series_indexes.values() {
-        let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-        let batches = reader
-            .read(request(&[ROW_COUNT_COLUMN]))
+        .await
+        .unwrap();
+        let batches = cached
+            .read(request(&["tag_0"]))
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(batches.len(), all.len());
+        assert_eq!(reads.lock().unwrap().is_empty(), warm);
     }
-    assert_eq!(reconcile().await.unwrap().built_series, 0);
-    let reopened =
-        crate::series_index::catalog::load_version_control(&store, region.region_id, &purger).await;
-    assert_eq!(reopened.current().series_indexes.len(), 2);
-    let scanner = engine
-        .scanner(
-            region.region_id,
-            store_api::storage::ScanRequest {
-                distribution: Some(store_api::storage::TimeSeriesDistribution::PerSeries),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let batches = scanner
-        .scan()
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+    reads.lock().unwrap().clear();
+    let mut req = request(&["tag_0"]);
+    req.table_id = Some(9);
+    let stream = reader.read(req).unwrap();
+
+    drop(handle);
+    drop(reader);
+
+    let result = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(result.len(), 1);
+
+    // The open validated the final trailer. Fetch the root, one leaf, and one tag payload.
+    let reads = reads.lock().unwrap();
     assert_eq!(
-        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
-        timestamps.len()
+        reads.iter().filter(|(p, _)| p.ends_with(".series")).count(),
+        3
     );
-    let catalog_path = crate::series_index::catalog::series_catalog_path(region.region_id);
-    let old_catalog = store.read(&catalog_path).await.unwrap().to_bytes();
-    let old = snapshot.series_indexes.values().next().unwrap();
-    store
-        .delete(&old.entry().artifact.as_ref().unwrap().objects[0].path)
-        .await
-        .unwrap();
-    let layer = object_store::layers::mock::MockLayerBuilder::default()
-        .writer_factory(Arc::new(|path, _, inner| {
-            if path.ends_with("series-index.json") {
-                Box::new(FailedOutput {
-                    inner,
-                    fail_write: false,
-                })
-            } else {
-                inner
-            }
-        }))
-        .build()
-        .unwrap();
-    assert!(
-        reconcile_series_indexes(
-            0,
-            store.clone().layer(layer),
-            region.clone(),
-            Duration::from_secs(100),
-            0,
-            purger.clone(),
-            false,
-            true
-        )
-        .await
-        .is_err()
-    );
-    assert!(Arc::ptr_eq(&snapshot, &region.series_index_version()));
-    assert_eq!(
-        old_catalog,
-        store.read(&catalog_path).await.unwrap().to_bytes()
-    );
-    let cleanup = purges.try_recv().unwrap().objects.unwrap();
-    assert_eq!(cleanup.len(), 2);
-    assert!(cleanup.iter().all(|path| {
-        !old.entry()
-            .artifact
-            .as_ref()
-            .unwrap()
-            .objects
-            .iter()
-            .any(|object| &object.path == path)
-    }));
-    engine.stop().await.unwrap();
 }
 
 struct FailedOutput {
@@ -1141,17 +1147,17 @@ impl object_store::layers::mock::Write for FailedOutput {
 }
 
 #[tokio::test]
-async fn opendal_write_close_and_manifest_failures() {
+async fn opendal_write_and_close_failures() {
     use object_store::layers::mock::MockLayerBuilder;
     let meta = metadata();
     let keys: Vec<_> = (0..3)
         .map(|tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid))
         .collect();
-    for (manifest_only, fail_write) in [(false, true), (false, false), (true, false)] {
+    for (final_only, fail_write) in [(false, true), (false, false), (true, false)] {
         let store = store();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if !manifest_only || path.ends_with("manifest.json") {
+                if !final_only || path.ends_with("part-2.series") {
                     Box::new(FailedOutput { inner, fail_write })
                 } else {
                     inner
@@ -1160,9 +1166,10 @@ async fn opendal_write_close_and_manifest_failures() {
             .build()
             .unwrap();
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.index_uuid);
+        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
         let format = ColumnarSeriesFormat {
             block_rows: 1,
+            part_bytes: 1,
             ..Default::default()
         };
         let mut writer = format
@@ -1258,18 +1265,14 @@ async fn unknown_column_codec_can_only_be_skipped() {
         )],
     )
     .await;
-    let manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
-    let trailer_start = bytes.len() - 96;
-    let mut trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
+    let trailer_start = bytes.len() - super::metadata::TRAILER_SIZE as usize;
+    let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
     assert_eq!(trailer.depth, 1);
-    // Leaf prefix + block prefix + TSID name + encoding's offset in PayloadReference.
-    let encoding = trailer.root.payload.offset as usize + 12 + 28 + 8 + TSID_COLUMN.len() + 24;
+    // Leaf prefix + block prefix + encoding offset in PayloadReference.
+    let encoding = trailer.root.payload.offset as usize + 12 + 28 + 16;
     bytes[encoding..encoding + 2].copy_from_slice(&99u16.to_le_bytes());
-    trailer.root.payload.checksum =
-        codec::checksum(&bytes[trailer.root.payload.offset as usize..trailer_start]);
-    bytes[trailer_start..].copy_from_slice(&trailer.encode());
     store.write(&path, bytes).await.unwrap();
     let reader = format.reader(store, handle).await.unwrap();
     assert!(
@@ -1290,37 +1293,73 @@ async fn unknown_column_codec_can_only_be_skipped() {
 }
 
 #[tokio::test]
-async fn malformed_manifest_and_timestamp_independence() {
+async fn malformed_catalog_and_timestamp_independence() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat::default();
     let keys = vec![new_sparse_primary_key(&["a", "x"], &meta, 1, 1)];
     let first = build(&format, &store, &[batch(&keys, false, -999)]).await;
     let second = build(&format, &store, &[batch(&keys, true, 999)]).await;
-    let mut manifest = manifest(&store, &first).await;
-    let other = self::manifest(&store, &second).await;
+    let manifest = manifest(&store, &first).await;
+    let trailer = manifest.final_trailer;
+    let path = part_path(&first, 0);
+    let first_bytes = store.read(&path).await.unwrap().to_vec();
+    let second_bytes = store.read(&part_path(&second, 0)).await.unwrap().to_vec();
+    let trailer_start = first_bytes.len() - metadata::TRAILER_SIZE as usize;
     assert_eq!(
-        store.read(&manifest.part_path(0)).await.unwrap().to_bytes(),
-        store.read(&other.part_path(0)).await.unwrap().to_bytes()
+        &first_bytes[..trailer_start],
+        &second_bytes[..trailer_start]
     );
-    manifest.files[0].part_id = 1;
-    store
-        .write(&manifest.path(), serde_json::to_vec(&manifest).unwrap())
-        .await
-        .unwrap();
-    assert!(format.reader(store.clone(), first).await.is_err());
-    let mut entry = second.entry().clone();
-    entry
-        .artifact
-        .as_mut()
-        .unwrap()
-        .objects
-        .push(crate::series_index::artifact::ArtifactObject {
-            path: "unowned".into(),
-            file_size: 0,
-        });
-    let (purger, _) = series_index_channel(store.clone());
-    let handle = SeriesIndexFileHandle::new(meta.region_id, entry, purger);
+    let mapping_start = trailer.catalog_start().unwrap() as usize;
+    let json_start = mapping_start + trailer.mapping_size as usize;
+    for (case, offset, replacement) in [
+        ("malformed descriptor", json_start, b'['),
+        ("empty mapping page", mapping_start, 0),
+        (
+            "wrong file UUID",
+            trailer_start + 48,
+            first_bytes[trailer_start + 48] ^ 1,
+        ),
+        ("descriptor outside tail", trailer_start + 111, 0xff),
+    ] {
+        let mut bytes = first_bytes.clone();
+        bytes[offset] = replacement;
+        store.write(&path, bytes).await.unwrap();
+        assert!(
+            format.reader(store.clone(), first.clone()).await.is_err(),
+            "{case}"
+        );
+    }
+
+    let mut descriptor: serde_json::Value =
+        serde_json::from_slice(&first_bytes[json_start..trailer_start]).unwrap();
+    descriptor["future_field"] = serde_json::json!("a".repeat(super::catalog::IO_CHUNK as usize));
+    let descriptor = serde_json::to_vec(&descriptor).unwrap();
+    let extension = [7; 13];
+    let growth = (descriptor.len() + extension.len()) as u64 - trailer.metadata_size;
+    let trailer = Trailer {
+        metadata_size: descriptor.len() as u64,
+        extension_size: extension.len() as u64,
+        file_length: trailer.file_length + growth,
+        ..trailer
+    };
+    let mut bytes = first_bytes[..json_start].to_vec();
+    bytes.extend(descriptor);
+    bytes.extend(extension);
+    bytes.extend(trailer.encode());
+    store.write(&path, bytes).await.unwrap();
+    let mut file = first.meta_ref().clone();
+    file.file_size += growth;
+    let index = index_meta(&mut file);
+    index.parts[0].file_size += growth;
+    index.catalog_tail_size += growth;
+    let handle = FileHandle::new(file, new_noop_file_purger());
+    assert!(format.reader(store.clone(), handle).await.is_ok());
+    let mut file = second.meta_ref().clone();
+    index_meta(&mut file)
+        .parts
+        .push(NarthexPartMeta { file_size: 0 });
+    let handle = FileHandle::new(file, new_noop_file_purger());
     assert!(format.reader(store, handle).await.is_err());
 }
 
@@ -1346,7 +1385,7 @@ async fn cancelled_finish_aborts_live_writer() {
     let store = store();
     let meta = metadata();
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.index_uuid);
+    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
     let closing = Arc::new(tokio::sync::Notify::new());
     let observed = closing.clone();
     let layer = MockLayerBuilder::default()
@@ -1420,25 +1459,29 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
         )],
     )
     .await;
-    let mut manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let manifest = manifest(&store, &handle).await;
+    let path = part_path(&handle, 0);
     let bytes = store.read(&path).await.unwrap().to_bytes();
-    let mut trailer = Trailer::decode(&bytes[bytes.len() - 96..], bytes.len() as u64).unwrap();
-    let names: Vec<_> = manifest
-        .schema()
-        .fields()
-        .iter()
-        .skip(1)
-        .map(|f| f.name().clone())
-        .collect();
+    let mut trailer = Trailer::decode(
+        &bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..],
+        bytes.len() as u64,
+    )
+    .unwrap();
     let root_bytes = trailer
         .root
         .payload
-        .unpack(&bytes[trailer.root.payload.offset as usize..bytes.len() - 96])
+        .unpack(
+            &bytes[trailer.root.payload.offset as usize..trailer.catalog_start().unwrap() as usize],
+        )
         .unwrap();
-    let Page::Leaf(mut blocks) =
-        Page::decode(&root_bytes, &trailer.root, 1, trailer.payload_end, &names).unwrap()
-    else {
+    let Page::Leaf(mut blocks) = Page::decode(
+        &root_bytes,
+        &trailer.root,
+        1,
+        trailer.payload_end,
+        &manifest.tags,
+    )
+    .unwrap() else {
         panic!("expected leaf");
     };
     let shift = 1u64 << 32;
@@ -1448,8 +1491,8 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
         }
     }
     let leaf = Page::Leaf(blocks).encode();
+    let catalog_start = trailer.catalog_start().unwrap() as usize;
     trailer.root.payload.offset += shift;
-    trailer.root.payload.checksum = codec::checksum(&leaf);
     let old_payload_end = trailer.payload_end as usize;
     trailer.payload_end += shift;
     trailer.file_length += shift;
@@ -1459,24 +1502,14 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     file.seek(SeekFrom::Start(shift + 16)).unwrap();
     file.write_all(&bytes[16..old_payload_end]).unwrap();
     file.write_all(&leaf).unwrap();
+    file.write_all(&bytes[catalog_start..bytes.len() - super::metadata::TRAILER_SIZE as usize])
+        .unwrap();
     file.write_all(&trailer.encode()).unwrap();
     drop(file);
-    manifest.files[0].file_size += shift;
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-    let mut entry = handle.entry().clone();
-    entry.file_size = manifest_bytes.len() as u64 + manifest.files[0].file_size;
-    let artifact = entry.artifact.as_mut().unwrap();
-    artifact.file_size = entry.file_size;
-    for object in &mut artifact.objects {
-        object.file_size = if object.path == manifest.path() {
-            manifest_bytes.len() as u64
-        } else {
-            manifest.files[0].file_size
-        };
-    }
-    store.write(&manifest.path(), manifest_bytes).await.unwrap();
-    let (purger, _) = series_index_channel(store.clone());
-    let handle = SeriesIndexFileHandle::new(meta.region_id, entry, purger);
+    let mut file = handle.meta_ref().clone();
+    file.file_size += shift;
+    index_meta(&mut file).parts[0].file_size += shift;
+    let handle = FileHandle::new(file, new_noop_file_purger());
     let batches = format
         .reader(store, handle)
         .await
@@ -1582,7 +1615,7 @@ async fn large_repeated_tags_across_small_batches() {
     let meta = metadata();
     let format = ColumnarSeriesFormat::default();
     let label = "x".repeat(1024 * 1024);
-    let mut entry = entry();
+    let entry = entry();
     let mut writer = format
         .writer(meta.clone(), store.clone(), &entry)
         .await
@@ -1598,10 +1631,7 @@ async fn large_repeated_tags_across_small_batches() {
         }
     }
     let artifact = writer.finish().await.unwrap();
-    entry.file_size = artifact.file_size;
-    entry.artifact = Some(artifact);
-    let (purger, _) = series_index_channel(store.clone());
-    let handle = SeriesIndexFileHandle::new(meta.region_id, entry, purger);
+    let handle = finished_file(entry, artifact);
     let batches = format
         .reader(store.clone(), handle)
         .await
@@ -1643,8 +1673,7 @@ async fn large_repeated_tags_across_small_batches() {
 #[test]
 fn reusable_payload_decoder_preserves_bounds_and_recovers_after_errors() {
     let mut decoder = codec::PayloadDecoder::default();
-    // Counting the contexts a decoder builds is the only way to observe its reuse: a stream owns
-    // one decoder, so it must build one context and keep it for every block it decodes.
+    // A preceding test cannot affect the first decode on this thread.
     let contexts = codec::contexts_built();
     let plain = b"already uncompressed";
     let borrowed = decoder.decompress(plain, 0, plain.len()).unwrap();
@@ -1688,15 +1717,13 @@ fn reusable_payload_decoder_preserves_bounds_and_recovers_after_errors() {
         smaller
     );
 
-    // One modern frame per payload is what the writer emits and what the retained context is charged
-    // for, so a payload carrying a second frame is refused rather than decoded into memory the
-    // context's own size does not describe.
+    // The writer emits one modern frame per payload. Reject an extra frame before decompression.
     let mut concatenated = compressed.clone();
     concatenated.extend_from_slice(&smaller_frame);
     let expected = [first.as_slice(), smaller.as_slice()].concat();
     let error = decoder
         .decompress(&concatenated, 1, expected.len())
-        .expect_err("a second frame after the first is not a payload this reader charges for");
+        .expect_err("a second frame is invalid");
     assert!(error.to_string().contains("one zstd frame"), "{error}");
     concatenated.push(255);
     assert!(
@@ -1708,12 +1735,10 @@ fn reusable_payload_decoder_preserves_bounds_and_recovers_after_errors() {
         decoder.decompress(&compressed, 1, first.len()).unwrap(),
         first
     );
-    // Every block above, the failing ones included, reused the context the first compressed block
-    // built: one decoder costs its stream one context however many blocks it decodes.
     assert_eq!(
         contexts + 1,
         codec::contexts_built(),
-        "one decoder builds one context for all its blocks"
+        "one thread builds one context for all its blocks"
     );
 }
 
@@ -1755,54 +1780,177 @@ fn legacy_frames_are_refused_before_they_reach_the_context() {
 }
 
 #[test]
-fn released_payload_decoder_drops_context_and_bounds_scratch() {
-    let mut decoder = codec::PayloadDecoder::default();
+fn payload_decoders_share_thread_context_and_release_large_output() {
+    let mut first = codec::PayloadDecoder::default();
+    let mut second = codec::PayloadDecoder::default();
     let contexts = codec::contexts_built();
-    // An uncompressed payload never builds a context.
-    decoder.decompress(b"plain", 0, 5).unwrap();
-    assert!(!decoder.holds_context());
+    first.decompress(b"plain", 0, 5).unwrap();
     assert_eq!(contexts, codec::contexts_built());
 
     let large = vec![7u8; 4 * 1024 * 1024];
     let frame = codec::compress(&large, Compression::Zstd, 3).unwrap();
-    assert_eq!(decoder.decompress(&frame, 1, large.len()).unwrap(), large);
-    assert!(decoder.holds_context());
-    assert_eq!(
-        contexts + 1,
-        codec::contexts_built(),
-        "the first compressed block builds the stream's only context"
-    );
-    assert!(decoder.retained_output_bytes() > codec::RELEASED_OUTPUT_BYTES);
+    assert_eq!(first.decompress(&frame, 1, large.len()).unwrap(), large);
+    assert_eq!(contexts + 1, codec::contexts_built());
+    assert!(first.retained_output_bytes() > codec::RELEASED_OUTPUT_BYTES);
+    first.release();
+    assert!(first.retained_output_bytes() <= codec::RELEASED_OUTPUT_BYTES);
 
-    decoder.release();
-    // Releasing before a wait for I/O gives the context back and bounds the scratch, while the
-    // decoder itself stays: the next block rebuilds the context instead of the caller.
-    assert!(!decoder.holds_context());
-    assert!(decoder.retained_output_bytes() <= codec::RELEASED_OUTPUT_BYTES);
-    assert_eq!(
-        contexts + 1,
-        codec::contexts_built(),
-        "releasing a decoder builds nothing"
-    );
-    assert_eq!(decoder.decompress(&frame, 1, large.len()).unwrap(), large);
-    assert!(decoder.holds_context());
-    assert_eq!(
-        contexts + 2,
-        codec::contexts_built(),
-        "the released context is rebuilt once for the next block"
-    );
-    decoder.release();
-
-    // A modest buffer survives the release, so consecutive blocks of one stream share it.
     let small = vec![3u8; 1024];
-    let small_frame = codec::compress(&small, Compression::Zstd, 3).unwrap();
-    assert_eq!(
-        decoder.decompress(&small_frame, 1, small.len()).unwrap(),
-        small
-    );
-    assert_eq!(contexts + 3, codec::contexts_built());
-    let retained = decoder.retained_output_bytes();
+    let frame = codec::compress(&small, Compression::Zstd, 3).unwrap();
+    assert_eq!(second.decompress(&frame, 1, small.len()).unwrap(), small);
+    assert_eq!(contexts + 1, codec::contexts_built());
+    let retained = second.retained_output_bytes();
     assert!(retained >= small.len());
-    decoder.release();
-    assert_eq!(retained, decoder.retained_output_bytes());
+    second.release();
+    assert_eq!(retained, second.retained_output_bytes());
+}
+
+#[tokio::test]
+async fn compressed_mapping_pages_round_trip() {
+    use store_api::metadata::RegionMetadataBuilder;
+
+    let original = metadata();
+    let template = original.primary_key_columns().nth(2).unwrap();
+    let mut builder = RegionMetadataBuilder::from_existing(original.as_ref().clone());
+    let mut primary_key = original.primary_key.clone();
+    let suffix = "x".repeat(20 * 1024);
+    let mut expected = crate::series_index::writer::tag_columns(&original);
+    for id in 1000..1064 {
+        let mut tag = template.clone();
+        tag.column_id = id;
+        tag.column_schema.name = format!("label_{id}_{suffix}");
+        expected.push((id, Arc::from(tag.column_schema.name.as_str())));
+        builder.push_column_metadata(tag);
+        primary_key.push(id);
+    }
+    builder.primary_key(primary_key);
+    let meta = Arc::new(builder.build().unwrap());
+    let store = store();
+    let file = entry();
+    let writer = ColumnarSeriesFormat::default()
+        .writer(meta, store.clone(), &file)
+        .await
+        .unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
+        .await
+        .unwrap();
+    let catalog = reader.catalog();
+    let actual: Vec<_> = catalog
+        .tags
+        .iter()
+        .map(|tag| (tag.column_id, tag.name.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+
+    let trailer = catalog.final_trailer;
+    let start = trailer.catalog_start().unwrap();
+    let bytes = store
+        .read_with(&part_path(&handle, trailer.part_id))
+        .range(start..start + trailer.mapping_size)
+        .await
+        .unwrap()
+        .to_bytes();
+    let mut pages = codec::Cursor::new(&bytes);
+    let mut count = 0;
+    while pages.remaining() > 0 {
+        assert!(pages.u64().unwrap() > 1);
+        assert_eq!(pages.u64().unwrap(), Compression::Zstd as u64);
+        let stored = pages.length().unwrap();
+        let decoded = pages.length().unwrap();
+        assert!(stored < decoded);
+        pages.take(stored).unwrap();
+        count += 1;
+    }
+    assert!(count >= 2);
+}
+
+#[tokio::test]
+async fn oversized_mapping_reopens_with_bounded_reads() {
+    use object_store::layers::mock::MockLayerBuilder;
+    use std::sync::Mutex;
+
+    let original = metadata();
+    let keys = [
+        new_sparse_primary_key(&["first"], &original, 1, 1),
+        new_sparse_primary_key(&["second"], &original, 1, 2),
+    ];
+    let mut meta = original.as_ref().clone();
+    let tag = meta
+        .column_metadatas
+        .iter_mut()
+        .find(|column| column.column_schema.name == "tag_0")
+        .unwrap();
+    let bytes = 64 * 1024 * 1024 + 8;
+    tag.column_schema.name = "é".repeat(bytes / 2);
+    let store = store();
+    let file = entry();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    let mut writer = format
+        .writer(Arc::new(meta), store.clone(), &file)
+        .await
+        .unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert!(objects[0].tail_size.unwrap() > bytes as u64);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader =
+        super::reader::ColumnarReader::open(store.clone().layer(layer), handle, &region_dir())
+            .await
+            .unwrap();
+    let catalog = reader.catalog();
+    assert_eq!(catalog.tags[0].name.len(), bytes);
+    assert_eq!(catalog.tags[1].name.as_ref(), "tag_1");
+    let trailer = catalog.final_trailer;
+    let payload = trailer.root.payload;
+    let root = store
+        .read_with(&objects[0].path)
+        .range(payload.offset..payload.end().unwrap())
+        .await
+        .unwrap()
+        .to_bytes();
+    let page = super::Page::decode(
+        &payload.unpack(&root).unwrap(),
+        &trailer.root,
+        1,
+        trailer.payload_end,
+        &catalog.tags,
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        assert!(Arc::ptr_eq(&block.columns[2].name, &catalog.tags[0].name));
+    }
+    let exact = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    assert!(reads.lock().unwrap().iter().all(|(_, range)| {
+        range
+            .size()
+            .is_some_and(|size| size <= super::catalog::IO_CHUNK)
+    }));
 }

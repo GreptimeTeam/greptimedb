@@ -14,10 +14,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common_base::memory_limit::MemoryLimit;
 use common_base::readable_size::ReadableSize;
+use common_stat::get_total_memory_readable;
 use datafusion::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
 use serde::{Deserialize, Serialize};
 use session::context::QueryContextRef;
@@ -30,6 +32,25 @@ pub const FLOW_INCREMENTAL_AFTER_SEQS: &str = "flow.incremental_after_seqs";
 pub const FLOW_INCREMENTAL_MODE: &str = "flow.incremental_mode";
 pub const FLOW_RETURN_REGION_SEQ: &str = "flow.return_region_seq";
 pub const FLOW_SINK_TABLE_ID: &str = "flow.sink_table_id";
+/// Memory budget a Flow declares for a query it is about to run, as a decimal
+/// byte count.
+///
+/// The process that executes the query turns this into a process-local memory
+/// pool (see `query::datafusion::DatafusionQueryEngine::flow_memory_scope` for
+/// the payload format and the trust boundary). The pool is nested under the
+/// node-wide `query.memory_pool_size` pool, so a Flow can only use memory the
+/// process could have reserved anyway, and a single over-budget Flow fails its
+/// own query instead of taking the process down.
+///
+/// An absent key means "no budget declared" and the query runs against the
+/// engine memory pool. A present key must be a positive decimal byte count
+/// (optionally quoted-free, whitespace allowed): a caller that declares a bound
+/// has its query refused when the value cannot be enforced, instead of running
+/// unbounded and looking limited.
+pub const FLOW_MAX_MEMORY_BYTES: &str = "flow.max_memory_bytes";
+/// Id of the Flow that issued the query, used to tie memory-pool logs (and
+/// therefore exhaustion errors) to the Flow that caused them.
+pub const FLOW_ID: &str = "flow.flow_id";
 /// Flow scheduler binding for the logical time of one scheduled attempt.
 /// Query planning, SQL/TQL parsing, range-select rewrite and DataFusion
 /// execution read this extension so `now()` is stable for the whole attempt.
@@ -153,6 +174,23 @@ pub struct QueryOptions {
     /// a `true` default routes every query natively and a `false` one still lets one query or one
     /// session ask for it. Default: `false`.
     pub experimental_native_promql: bool,
+    /// Experimental: caches partial aggregation states per time slice, for aggregations
+    /// repeated over sliding time windows such as dashboards. A per-request
+    /// `query.experimental_slice_agg_cache` option overrides it. Default: `false`.
+    pub experimental_slice_agg_cache: bool,
+    /// Experimental: capacity of the slice aggregate cache. Default: 1/16 of the system
+    /// memory, at most `512MiB`; `256MiB` if the system memory is unknown.
+    pub experimental_slice_agg_cache_size: ReadableSize,
+    /// Experimental: slice aggregate cache entries not read for this long are dropped.
+    /// Default: `1h`.
+    #[serde(with = "humantime_serde")]
+    pub experimental_slice_agg_cache_idle_timeout: Duration,
+    /// Hosts that object stores built from SQL statements (`COPY`, `COPY DATABASE`,
+    /// `EXPORT/IMPORT DATABASE` and external tables) may connect to. Empty means no restriction.
+    pub remote_allowed_hosts: Vec<String>,
+    /// Whether such an object store without credentials in its connection options may use the
+    /// server's own credentials.
+    pub allow_server_credentials: bool,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -170,6 +208,14 @@ impl Default for QueryOptions {
             experimental_spill_compression: QuerySpillCompression::Uncompressed,
             experimental_memory_pool_policy: QueryMemoryPoolPolicy::Greedy,
             experimental_native_promql: false,
+            experimental_slice_agg_cache: false,
+            experimental_slice_agg_cache_size: get_total_memory_readable()
+                .map_or(ReadableSize::mb(256), |memory| {
+                    std::cmp::min(memory / 16, ReadableSize::mb(512))
+                }),
+            experimental_slice_agg_cache_idle_timeout: Duration::from_secs(3600),
+            remote_allowed_hosts: Vec::new(),
+            allow_server_credentials: true,
         }
     }
 }
@@ -539,6 +585,46 @@ impl ExtensionOptions for NativePromqlExtension {
             key: "requested".to_string(),
             value: Some(self.requested.to_string()),
             description: "Whether the query requests the native fused-series PromQL route",
+        }]
+    }
+}
+
+/// Whether a query caches partial aggregation states per time slice: the per-request
+/// `query.experimental_slice_agg_cache` option, or the
+/// [`QueryOptions::experimental_slice_agg_cache`] default.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SliceAggCacheExtension {
+    pub(crate) enabled: bool,
+}
+
+impl ConfigExtension for SliceAggCacheExtension {
+    const PREFIX: &'static str = "slice_agg_cache";
+}
+
+impl ExtensionOptions for SliceAggCacheExtension {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn ExtensionOptions> {
+        Box::new(*self)
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> datafusion::error::Result<()> {
+        Err(datafusion_common::DataFusionError::NotImplemented(format!(
+            "SliceAggCacheExtension does not support set key: {key} with value: {value}"
+        )))
+    }
+
+    fn entries(&self) -> Vec<ConfigEntry> {
+        vec![ConfigEntry {
+            key: "enabled".to_string(),
+            value: Some(self.enabled.to_string()),
+            description: "Whether partial aggregation states are cached per time slice",
         }]
     }
 }

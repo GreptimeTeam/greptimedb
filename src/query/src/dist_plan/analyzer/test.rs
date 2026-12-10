@@ -32,7 +32,7 @@ use datafusion::functions_aggregate::min_max::{max, min};
 use datafusion::functions_nested::expr_fn::make_array;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{ExprSchema, JoinType, ScalarValue, TableReference};
+use datafusion_common::{Column, ExprSchema, JoinType, ScalarValue, TableReference};
 use datafusion_expr::expr::{Exists, NullTreatment, ScalarFunction};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
@@ -55,6 +55,7 @@ use promql::extension_plan::{
 use regex::Regex;
 use store_api::data_source::DataSource;
 use store_api::storage::ScanRequest;
+use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::metadata::{
     FilterPushDownType, TableId, TableInfoBuilder, TableInfoRef, TableMeta, TableType,
 };
@@ -74,8 +75,6 @@ fn collect_merge_scan_remote_dyn_filter_producer_ids(
     producer_ids.extend(producer_id_list);
 }
 
-/// The analyzer an engine that plans distributed statements builds: every plan a region receives
-/// from it has to be encodable.
 fn analyzer() -> DistPlannerAnalyzer {
     DistPlannerAnalyzer::default()
 }
@@ -91,11 +90,12 @@ fn ordinary_encodable_plan_reports_encodability() {
         .build()
         .unwrap();
 
-    assert!(
-        DFLogicalSubstraitConvertor
-            .encode(&plan, DefaultSerializer)
-            .is_ok()
-    );
+    let encoded = DFLogicalSubstraitConvertor
+        .encode(&plan, DefaultSerializer)
+        .unwrap();
+    let encoder = DefaultSerializer::encoder();
+    assert_eq!(encoder.encode(&plan).unwrap(), encoded);
+    assert!(encoder.check_encodable(&plan).is_ok());
 
     let rewriter = PlanRewriter::new(&plan);
     assert!(rewriter.whole_plan_encodable);
@@ -1969,25 +1969,35 @@ fn test_simplify_select_now_expression() {
         .build()
         .unwrap();
 
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan.clone(), &config).unwrap();
+    // A `ScheduledTimeExtension` without a scheduled time falls back to the wall clock.
+    let mut scheduled_none = ConfigOptions::default();
+    scheduled_none.extensions.insert(ScheduledTimeExtension {
+        scheduled_time: None,
+    });
 
-    common_telemetry::info!("Analyzed plan: {}", result);
-
-    let result_str = result.to_string();
     // Normalize timestamp values to make test deterministic
     let re = Regex::new(r"TimestampNanosecond\(\d+,").unwrap();
-    let normalized = re.replace_all(&result_str, "TimestampNanosecond(<TIME>,");
+    for (name, config) in [
+        ("default", ConfigOptions::default()),
+        ("scheduled_none", scheduled_none),
+    ] {
+        let result = analyzer().analyze(plan.clone(), &config).unwrap();
 
-    let expected = [
-        "Projection: now()",
-        "  MergeScan [is_placeholder=false, remote_input=[",
-        r#"Projection: TimestampNanosecond(<TIME>, None) AS now()"#,
-        "  TableScan: t",
-        "]]",
-    ]
-    .join("\n");
-    assert_eq!(expected, normalized);
+        common_telemetry::info!("Analyzed plan: {}", result);
+
+        let result_str = result.to_string();
+        let normalized = re.replace_all(&result_str, "TimestampNanosecond(<TIME>,");
+
+        let expected = [
+            "Projection: now()",
+            "  MergeScan [is_placeholder=false, remote_input=[",
+            r#"Projection: TimestampNanosecond(<TIME>, None) AS now()"#,
+            "  TableScan: t",
+            "]]",
+        ]
+        .join("\n");
+        assert_eq!(expected, normalized, "{name}");
+    }
 }
 
 #[test]
@@ -2537,39 +2547,6 @@ fn expand_part_col_aggr_limit() {
     assert_eq!(expected, result.to_string());
 }
 
-#[ignore = "Projection is disabled for https://github.com/apache/arrow-datafusion/issues/6489"]
-#[test]
-fn transform_simple_projection_filter() {
-    let numbers_table = NumbersTable::table(0);
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(numbers_table),
-    )));
-
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
-        .filter(col("number").lt(lit(10)))
-        .unwrap()
-        .project(vec![col("number")])
-        .unwrap()
-        .distinct()
-        .unwrap()
-        .build()
-        .unwrap();
-
-    let config = ConfigOptions::default();
-    let result = analyzer().analyze(plan, &config).unwrap();
-    let expected = [
-        "Distinct:",
-        "  MergeScan [is_placeholder=false]",
-        "    Distinct:",
-        "      Projection: t.number",
-        "        Filter: t.number < Int32(10)",
-        "          TableScan: t",
-    ]
-    .join("\n");
-    assert_eq!(expected, result.to_string());
-}
-
 #[test]
 fn transform_aggregator() {
     let numbers_table = NumbersTable::table(0);
@@ -2792,6 +2769,45 @@ fn remote_dyn_filter_producer_ids_do_not_collide_between_subquery_and_outer_plan
     collect_merge_scan_remote_dyn_filter_producer_ids(&rewritten, &mut producer_ids);
 
     assert_eq!(producer_ids.len(), 2);
+}
+
+/// A subquery whose root is an extension is wrapped in a projection over the extension's columns,
+/// each named as the extension names it: `col` would re-parse a stored name as identifier text.
+#[test]
+fn subquery_over_an_extension_projects_its_mixed_case_field() {
+    let test_table = TestTable::table_with_name(0, "t".to_string());
+    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+        DfTableProviderAdapter::new(test_table),
+    )));
+    let inner = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        .unwrap()
+        .project(vec![col("pk1").alias("Tag"), col("pk2").alias("tag")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let subquery = Subquery {
+        subquery: Arc::new(MergeScanLogicalPlan::new(inner, false).into_logical_plan()),
+        outer_ref_columns: Default::default(),
+        spans: Default::default(),
+    };
+
+    let rewritten = DistPlannerAnalyzer::handle_subquery(subquery).unwrap();
+
+    let LogicalPlan::Projection(projection) = rewritten.subquery.as_ref() else {
+        panic!(
+            "the extension root is projected over: {}",
+            rewritten.subquery
+        );
+    };
+    assert_eq!(
+        projection.expr,
+        vec![
+            Expr::Column(Column::from_name("Tag")),
+            Expr::Column(Column::from_name("tag")),
+        ],
+        "the projection references the two fields it wraps: {}",
+        rewritten.subquery
+    );
 }
 
 #[test]
@@ -3462,49 +3478,6 @@ fn scheduled_current_timestamp_filter_folds_before_remote_pushdown() {
     assert!(
         !remote_section.contains("current_timestamp") && !remote_section.contains("now()"),
         "Remote filter should be folded before pushdown, got:\n{result_str}"
-    );
-}
-
-/// When `ScheduledTimeExtension.scheduled_time` is `None`, the analyzer
-/// must fall back to wall-clock behavior (same as no extension at all).
-#[test]
-fn scheduled_none_falls_back_to_wall_clock() {
-    init_default_ut_logging();
-
-    let test_table = TestTable::table_with_name(0, "t".to_string());
-    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
-        DfTableProviderAdapter::new(test_table),
-    )));
-
-    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
-        .unwrap()
-        .project(vec![now()])
-        .unwrap()
-        .build()
-        .unwrap();
-
-    let mut config = ConfigOptions::default();
-    config.extensions.insert(ScheduledTimeExtension {
-        scheduled_time: None,
-    });
-
-    let result = analyzer().analyze(plan, &config).unwrap();
-    let result_str = result.to_string();
-
-    // Must still simplify now() — remotely a literal, top is now().
-    assert!(
-        result_str.contains("Projection: now()"),
-        "Top-level projection: {result_str}"
-    );
-    let remote_section = if let Some(idx) = result_str.find("remote_input=[") {
-        &result_str[idx..]
-    } else {
-        ""
-    };
-    // The literal must be TimestampNanosecond (since fallback uses wall clock).
-    assert!(
-        remote_section.contains("TimestampNanosecond("),
-        "Remote should contain TimestampNanosecond:\n{result_str}"
     );
 }
 

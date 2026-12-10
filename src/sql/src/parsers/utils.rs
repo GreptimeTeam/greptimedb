@@ -73,8 +73,6 @@ pub fn is_tql(dialect: &dyn Dialect, sql: &str) -> Result<bool> {
 }
 
 pub(crate) fn is_simple_tql_cte_query(query: &Query) -> bool {
-    use crate::parser::ParserContext;
-
     let Some(hybrid_cte) = &query.hybrid_cte else {
         return false;
     };
@@ -94,8 +92,8 @@ pub(crate) fn is_simple_tql_cte_query(query: &Query) -> bool {
         return false;
     };
 
-    let reference = ParserContext::canonicalize_identifier(reference).value;
-    let cte_name = ParserContext::canonicalize_identifier(cte.name.clone()).value;
+    let reference = crate::ast::normalize_ident(&reference);
+    let cte_name = crate::ast::normalize_ident(&cte.name);
     reference == cte_name
 }
 
@@ -441,6 +439,20 @@ fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<Optio
         .into_iter()
         .map(parse_option_string)
         .collect::<Result<HashMap<String, OptionValue>>>()?;
+    #[cfg(feature = "enterprise")]
+    if let Some(value) = options.get(table::requests::SketchWindow::KEY) {
+        value
+            .as_string()
+            .unwrap_or_default()
+            .parse::<table::requests::SketchWindow>()
+            .map_err(|msg| InvalidSqlSnafu { msg }.build())?;
+        ensure!(
+            !options.contains_key(table::requests::LOGICAL_TABLE_METADATA_KEY),
+            InvalidSqlSnafu {
+                msg: "Set index.sketch.time_window on the physical table; logical tables inherit it"
+            }
+        );
+    }
     // Validate before OptionMap can discard non-scalar secret options.
     for (key, value) in &options {
         if ddl_only {

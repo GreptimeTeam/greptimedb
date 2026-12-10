@@ -121,6 +121,23 @@ enable_api_server = false
 ## Defaults to `127.0.0.1:4006`.
 api_server_addr = "127.0.0.1:4006"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+## Both http.addr and the optional http.api_server_addr use these settings.
+## Use HTTPS for /health and /metrics on the main listener when TLS is required.
+## The --tls-* CLI flags do not configure HTTP TLS.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+## Certificate watching is not supported for HTTP, as with gRPC.
+watch = false
+
 ## The gRPC server options.
 [grpc]
 ## The address to bind the gRPC server.
@@ -161,8 +178,6 @@ watch = false
 enable = true
 ## The addr to bind the MySQL server.
 addr = "127.0.0.1:4002"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
@@ -196,11 +211,14 @@ watch = false
 enable = true
 ## The addr to bind the PostgresSQL server.
 addr = "127.0.0.1:4003"
-## The number of server worker threads.
-runtime_size = 2
 ## Server-side keep-alive time.
 ## Set to 0 (default) to disable.
 keep_alive = "0s"
+## Maximum size of a table-less `COPY ... FROM STDIN` payload: the influxdb line protocol, OTLP and Prometheus Remote Write formats, which buffer the whole payload until the copy completes, like an HTTP request body.
+## Table-bound formats (csv, jsonl, arrow) stream and are not bound by it.
+## The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.
+## Set to 0 to disable the limit; nonzero sizes must be at least one byte.
+max_copy_in_payload = "64MB"
 
 ## PostgresSQL server TLS options, see `mysql.tls` section.
 [postgres.tls]
@@ -307,6 +325,12 @@ trace_ingest_chunk_size = 512
 ## Whether to synthesize the `greptime_otel_resource_info` table from OTLP metric
 ## resource attributes, so metrics-only services reach the semantic graph.
 experimental_enable_resource_info = false
+## Whether to store exemplars received via OTLP metrics ingestion (HTTP and PostgreSQL COPY).
+## Exemplar persistence also requires metric-engine ingestion (`prom_store.with_metric_engine = true`).
+## OTel-Arrow gRPC currently ingests without metric-engine mode (`with_metric_engine = false`) and always drops exemplars.
+## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total{protocol="otlp"}`,
+## while previously stored exemplars remain queryable via `query_exemplars`.
+store_exemplars = false
 
 ## Prometheus remote storage options
 [prom_store]
@@ -320,6 +344,15 @@ with_metric_engine = true
 ## - lossy: allow invalid UTF-8 strings, replace invalid characters with REPLACEMENT_CHARACTER(U+FFFD).
 ## - unchecked: same as `lossy`. Kept for compatibility.
 prom_validation_mode = "strict"
+## Whether to store exemplars received via Prometheus Remote Write (v1 and v2, over HTTP and PostgreSQL COPY).
+## Exemplar persistence also requires metric-engine ingestion (`with_metric_engine = true`).
+## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total`,
+## while previously stored exemplars remain queryable via `query_exemplars`.
+## For Remote Write v2 compatibility with v1.3.2, requests still return HTTP success with
+## `X-Prometheus-Remote-Write-Exemplars-Written: 0` when storage is disabled: Prometheus counts
+## unacknowledged exemplars in mixed batches as failures and logs an error, and treats an all-zero
+## response to an exemplar-only batch as a non-retryable failure.
+store_exemplars = false
 
 
 ## The WAL options.
@@ -610,6 +643,36 @@ memory_pool_size = "50%"
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
 
+# --- Experimental: slice aggregate cache ---
+## Cache partial aggregation states per one-hour time slice, so aggregations repeated
+## over sliding time windows, such as dashboards, scan only changed slices.
+## A per-request query.experimental_slice_agg_cache option overrides it.
+#+ experimental_slice_agg_cache = false
+## Memory capacity of the slice aggregate cache.
+## If not set, it's default to 1/16 of OS memory with a max limitation of 512MB.
+## @toml2docs:none-default="Auto"
+#+ experimental_slice_agg_cache_size = "512MB"
+## Cache entries not read for this long are dropped.
+#+ experimental_slice_agg_cache_idle_timeout = "1h"
+# --- End slice aggregate cache ---
+
+## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
+## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
+## external table scans. Unset or empty means no restriction.
+## Entries: `host`, `host:port`, `*.domain` (subdomains only), `*.domain:port`, or `[::1]:9000`.
+## An entry without a port matches any port.
+## Every request is checked, including credential requests, and redirects aren't followed.
+## GCS service account keys also need `oauth2.googleapis.com`; OSS needs `*.oss-<region>.aliyuncs.com`.
+## Credentials from instance metadata are unavailable while the list is set.
+## Don't list metadata services, such as `169.254.169.254`, or internal services: request paths
+## aren't restricted.
+## @toml2docs:none-default
+#+ remote_allowed_hosts = ["minio.internal:9000"]
+## Whether object storage in SQL statements may use the server's own credentials (environment
+## variables, credential files, or instance metadata) when no credentials are given. When false,
+## statements must provide credentials or use OSS `allow_anonymous`.
+allow_server_credentials = true
+
 ## The data storage options.
 [storage]
 ## The working home directory.
@@ -789,30 +852,22 @@ manifest_checkpoint_distance = 10
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Under development; do not enable. Whether to enable series indexes.
-## Indexes are stored on the local filesystem under `{data_home}/series_index`.
+## Build certified series indexes for Narthex regions.
 #+ experimental_enable_series_index = false
 
-## Under development. Select legacy Parquet indexes or paired columnar series and samples.
-#+ experimental_series_index_format = "legacy"
-
-## Approximate series and range index size limit in open regions, shared across workers.
-## Workers periodically refresh usage and skip maintenance when full. In-flight reconciliation
-## can exceed the limit. Closed-region files, temporary output, catalogs, and old snapshots
-## retained by readers are not counted.
-## Minimum: 1KiB. Takes effect on restart.
-#+ experimental_series_index_max_size = "5GiB"
-
-## Whether to build and query range indexes when series indexes are enabled.
-## Obsolete range-index metadata and files are still cleaned up when disabled.
-#+ experimental_enable_range_index = false
-
-## Interval between series-index maintenance runs. Zero uses the default of 5 min.
+## Fallback interval for series-index maintenance. Zero uses the default of five minutes.
 #+ experimental_series_index_maintenance_interval = "5m"
 
-## Requested minimum series-index bucket width (default: 5 days), rounded up to
-## an exact multiple of each region's compaction time window.
+## Minimum age of a sample SST before an automatic series-index build considers it.
+## Zero disables the age check.
+#+ experimental_series_index_grace_period = "5s"
+
+## Series-index window width (default: 5 days). Native series indexes persist the
+## width on first build.
 #+ experimental_series_index_bucket_width = "5days"
+
+## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1.
+#+ experimental_series_index_min_files = 1
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
@@ -970,8 +1025,14 @@ schedule_compaction_after_edit = true
 ## Whether to enable flat format as the default SST format.
 default_flat_format = true
 
-## Whether to enable the experimental two-phase mode for eligible metric series scans.
-experimental_series_scan_v2 = false
+## Answers eligible scalar COUNT queries from SST metadata by default.
+## May read Parquet footers to verify row counts. Non-append files also require
+## proof of uniqueness and the absence of deletes.
+## The SST metadata cache (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
+## `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
+## Partial counts use captured source containers without a single-instant snapshot across partitions.
+## Append-mode scans only use full metadata counts.
+experimental_metadata_aggr = true
 
 ## The options for index in Mito engine.
 [region_engine.mito.index]
@@ -1211,3 +1272,26 @@ ttl = "90d"
 ## is set to "prof:true,prof_active:false". The official image adds this env variable.
 ## Default is true.
 enable_heap_profiling = true
+
+## The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
+[promql_rollup_cache]
+## Whether range queries may be served from the cache.
+enable = false
+## The total memory budget for cached chunks and their annotations.
+## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
+## Uses 32MiB if memory detection is unavailable.
+## @toml2docs:none-default="Auto"
+#+ max_bytes = "256MiB"
+## The target chunk duration. It is global while the step belongs to the query, so planning
+## aligns it down to a whole number of the query's steps, floored at 20 steps: any step is
+## cacheable, the chunk of one step is one fixed length, and a coarse step is never cut into
+## one-point chunks.
+chunk = "5m"
+## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
+## Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends.
+tail = "5m"
+## How long a cached chunk is served, counted from the read that produced it. Nothing probes
+## the source, so this age is the cache's whole freshness rule: a write reaches a served chunk
+## within it, and a late write can stay invisible for that long.
+## Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be.
+ttl = "30m"

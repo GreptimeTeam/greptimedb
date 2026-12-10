@@ -14,21 +14,34 @@
 
 //! Lossless, bounded sample column encodings. Nulls never become NaNs.
 
+use std::ops::Range;
+use std::sync::LazyLock;
+
+use datatypes::arrow::array::UInt8Array;
+
 use crate::error::Result;
 pub(super) use crate::series_index::columnar::codec::{
-    Cursor, PayloadDecoder, checksum, decompress, put_u32, put_u64, put_varint,
+    Cursor, PayloadDecoder, decompress, put_u32, put_u64, put_varint,
 };
-use crate::series_index::samples::{MAX_ROWS, require, unsupported};
+use crate::series_index::format::RegularTimestamps;
+use crate::series_index::samples::{MAX_ROWS, invalid, require, unsupported};
 
-fn zig(x: i64) -> u64 {
+pub(super) fn zig(x: i64) -> u64 {
     ((x as u64) << 1) ^ ((x >> 63) as u64)
 }
-fn unzig(x: u64) -> u64 {
+pub(super) fn unzig(x: u64) -> u64 {
     (x >> 1) ^ (0u64.wrapping_sub(x & 1))
 }
 
+#[cfg(test)]
 pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
-    let mut out = values[0].to_le_bytes().to_vec();
+    let mut out = Vec::new();
+    let encoding = append_time(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
+    out.extend_from_slice(&values[0].to_le_bytes());
     let step = if values.len() == 1 {
         Some(0)
     } else {
@@ -40,14 +53,14 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
                 .windows(2)
                 .all(|v| v[1].checked_sub(v[0]) == Some(step))
     }) {
-        put_u64(&mut out, step as u64);
-        (1, out)
+        put_u64(out, step as u64);
+        1
     } else {
         let mut prior = 0u64;
         for (i, pair) in values.windows(2).enumerate() {
             let delta = (pair[1] as u64).wrapping_sub(pair[0] as u64);
             put_varint(
-                &mut out,
+                out,
                 zig(if i == 0 {
                     delta
                 } else {
@@ -56,20 +69,51 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
             );
             prior = delta;
         }
-        (2, out)
+        2
     }
 }
+#[cfg(test)]
 pub(super) fn encode_sequence(values: &[u64]) -> (u16, Vec<u8>) {
-    let mut out = values[0].to_le_bytes().to_vec();
+    let mut out = Vec::new();
+    let encoding = append_sequence(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_sequence(values: &[u64], out: &mut Vec<u8>) -> u16 {
+    out.extend_from_slice(&values[0].to_le_bytes());
     if values.iter().all(|v| *v == values[0]) {
-        return (3, out);
+        return 3;
     }
     for pair in values.windows(2) {
-        put_varint(&mut out, zig(pair[1].wrapping_sub(pair[0]) as i64));
+        put_varint(out, zig(pair[1].wrapping_sub(pair[0]) as i64));
     }
-    (4, out)
+    4
 }
+pub(super) fn decode_regular_time(bytes: &[u8], rows: usize) -> Result<RegularTimestamps> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid samples number count",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    let first = cursor.u64()? as i64;
+    let step = cursor.u64()? as i64;
+    require(
+        step >= 0 && (rows != 1 || step == 0),
+        "invalid sample timestamp step",
+    )?;
+    let time = RegularTimestamps::new(first, step as u64, rows)
+        .ok_or_else(|| invalid("sample timestamp overflow"))?;
+    cursor.end()?;
+    Ok(time)
+}
+
 pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u64>> {
+    if encoding == 1 {
+        return Ok(decode_regular_time(bytes, rows)?
+            .iter(0..rows)
+            .map(|time| time as u64)
+            .collect());
+    }
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid samples number count",
@@ -81,20 +125,7 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
     let first = c.u64()?;
     let mut values = Vec::with_capacity(rows);
     values.push(first);
-    if encoding == 1 {
-        let step = c.u64()? as i64;
-        require(
-            step >= 0 && (rows != 1 || step == 0),
-            "invalid sample timestamp step",
-        )?;
-        let mut last = first as i64;
-        for _ in 1..rows {
-            last = last
-                .checked_add(step)
-                .ok_or_else(|| super::invalid("sample timestamp overflow"))?;
-            values.push(last as u64);
-        }
-    } else if encoding == 3 {
+    if encoding == 3 {
         values.resize(rows, first);
     } else {
         require(
@@ -115,7 +146,7 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
         }
     }
     c.end()?;
-    if encoding <= 2 {
+    if encoding == 2 {
         require(
             values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
             "unordered sample timestamps",
@@ -124,33 +155,134 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
     Ok(values)
 }
 
+/// Appends a null-free block as eight consecutive byte planes in little-endian order.
+pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
+    out.reserve(values.len() * 8);
+    for byte in 0..8 {
+        out.extend(
+            values
+                .iter()
+                .flatten()
+                .map(|value| value.to_le_bytes()[byte]),
+        );
+    }
+}
+
+/// Reconstructs a contiguous range of Float64 values from the byte planes.
+pub(crate) fn decode_shuffled_float(
+    bytes: &[u8],
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows) && bytes.len() == rows * 8,
+        "invalid shuffled samples float body",
+    )?;
+    require(
+        selected.start <= selected.end && selected.end <= rows,
+        "invalid shuffled samples float range",
+    )?;
+    let planes = std::array::from_fn(|byte| {
+        let start = byte * rows;
+        &bytes[start + selected.start..start + selected.end]
+    });
+    // Amortize the transpose setup over several groups of eight rows.
+    if selected.len() < 32 {
+        return Ok(floats_from_planes(planes).collect());
+    }
+    let parts = planes.map(|plane| plane.as_chunks::<8>());
+    let [a, b, c, d, e, f, g, h] = parts.map(|(words, _)| words);
+    let transpose = |words: [[u8; 8]; 8]| {
+        transpose_byte_planes(words.map(u64::from_le_bytes)).map(f64::from_bits)
+    };
+    let mut values = if selected.len() >= 128 {
+        // Flattening the fixed-size groups retains their allocation, including the
+        // capacity reserved for the short tail.
+        let mut groups = Vec::with_capacity(selected.len().div_ceil(8));
+        groups.extend(
+            (0..a.len()).map(|i| transpose([a[i], b[i], c[i], d[i], e[i], f[i], g[i], h[i]])),
+        );
+        groups.into_flattened()
+    } else {
+        let mut values = Vec::with_capacity(selected.len());
+        for (a, b, c, d, e, f, g, h) in itertools::izip!(a, b, c, d, e, f, g, h) {
+            values.extend(transpose([*a, *b, *c, *d, *e, *f, *g, *h]));
+        }
+        values
+    };
+    values.extend(floats_from_planes(parts.map(|(_, tail)| tail)));
+    Ok(values)
+}
+
+fn floats_from_planes([a, b, c, d, e, f, g, h]: [&[u8]; 8]) -> impl Iterator<Item = f64> + '_ {
+    itertools::izip!(a, b, c, d, e, f, g, h)
+        .map(|(&a, &b, &c, &d, &e, &f, &g, &h)| f64::from_le_bytes([a, b, c, d, e, f, g, h]))
+}
+
+/// Transposes eight little-endian byte planes into eight float bit patterns.
+fn transpose_byte_planes([a, b, c, d, e, f, g, h]: [u64; 8]) -> [u64; 8] {
+    // Interleave groups of one, then two, then four bytes from adjacent planes.
+    let (a, b) = interleave_bytes::<8, 0x00ff_00ff_00ff_00ff>(a, b);
+    let (c, d) = interleave_bytes::<8, 0x00ff_00ff_00ff_00ff>(c, d);
+    let (e, f) = interleave_bytes::<8, 0x00ff_00ff_00ff_00ff>(e, f);
+    let (g, h) = interleave_bytes::<8, 0x00ff_00ff_00ff_00ff>(g, h);
+    let (a, c) = interleave_bytes::<16, 0x0000_ffff_0000_ffff>(a, c);
+    let (b, d) = interleave_bytes::<16, 0x0000_ffff_0000_ffff>(b, d);
+    let (e, g) = interleave_bytes::<16, 0x0000_ffff_0000_ffff>(e, g);
+    let (f, h) = interleave_bytes::<16, 0x0000_ffff_0000_ffff>(f, h);
+    let (a, e) = interleave_bytes::<32, 0x0000_0000_ffff_ffff>(a, e);
+    let (b, f) = interleave_bytes::<32, 0x0000_0000_ffff_ffff>(b, f);
+    let (c, g) = interleave_bytes::<32, 0x0000_0000_ffff_ffff>(c, g);
+    let (d, h) = interleave_bytes::<32, 0x0000_0000_ffff_ffff>(d, h);
+    [a, b, c, d, e, f, g, h]
+}
+
+fn interleave_bytes<const SHIFT: u32, const MASK: u64>(left: u64, right: u64) -> (u64, u64) {
+    let exchanged = ((left >> SHIFT) ^ right) & MASK;
+    (left ^ (exchanged << SHIFT), right ^ exchanged)
+}
+
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_float(values, &mut out);
+    out
+}
+
+pub(super) fn append_float(values: &[Option<u64>], out: &mut Vec<u8>) {
     let nullable = values.iter().any(Option::is_none);
-    let mut out = vec![u8::from(nullable)];
+    let bitmap_start = out.len() + 1;
+    out.push(u8::from(nullable));
     if nullable {
-        out.resize(1 + values.len().div_ceil(8), 0);
+        out.resize(bitmap_start + values.len().div_ceil(8), 0);
         for (i, value) in values.iter().enumerate() {
             if value.is_some() {
-                out[1 + i / 8] |= 1 << (i % 8);
+                out[bitmap_start + i / 8] |= 1 << (i % 8);
             }
         }
     }
     let mut previous = None;
     for &value in values.iter().flatten() {
         if let Some(last) = previous {
-            put_varint(&mut out, value ^ last);
+            put_varint(out, value ^ last);
         } else {
-            put_u64(&mut out, value);
+            put_u64(out, value);
         }
         previous = Some(value);
     }
-    out
 }
 pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<Option<u64>>> {
     require(
         (1..=MAX_ROWS).contains(&rows) && (nulls as usize) < rows,
         "invalid samples float count",
     )?;
+    decode_xor(bytes, rows, nulls as usize)
+}
+/// Decodes an [`encode_float`] body of `rows` values without the block row cap.
+///
+/// The caller bounds `rows`; allocation is still bounded by `bytes`, because every value takes
+/// at least one bitmap bit and every present value at least one byte.
+pub(super) fn decode_xor(bytes: &[u8], rows: usize, nulls: usize) -> Result<Vec<Option<u64>>> {
+    require(nulls < rows, "invalid samples value count")?;
     let mut c = Cursor::new(bytes);
     let bitmap = match c.u8()? {
         0 => {
@@ -168,7 +300,7 @@ pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<
             }
             let present: u32 = bitmap.iter().map(|b| b.count_ones()).sum();
             require(
-                present as usize + nulls as usize == rows,
+                present as usize + nulls == rows,
                 "samples validity count mismatch",
             )?;
             Some(bitmap)
@@ -177,7 +309,7 @@ pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<
     };
     let first = c.u64()?;
     require(
-        rows - nulls as usize - 1 <= c.remaining(),
+        rows - nulls - 1 <= c.remaining(),
         "sample float count exceeds bytes",
     )?;
     let mut previous = None;
@@ -197,29 +329,74 @@ pub(super) fn decode_float(bytes: &[u8], rows: usize, nulls: u32) -> Result<Vec<
     c.end()?;
     Ok(out)
 }
+/// Decodes the existing XOR body for a value block with no nulls.
+pub(super) fn decode_nonnull_float(bytes: &[u8], rows: usize) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid samples value count",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    require(cursor.u8()? == 0, "invalid null-free sample validity")?;
+    let mut value = cursor.u64()?;
+    require(
+        rows - 1 <= cursor.remaining(),
+        "sample float count exceeds bytes",
+    )?;
+    let mut values = Vec::with_capacity(rows);
+    values.push(f64::from_bits(value));
+    for _ in 1..rows {
+        value ^= cursor.varint()?;
+        values.push(f64::from_bits(value));
+    }
+    cursor.end()?;
+    Ok(values)
+}
+
+#[cfg(test)]
 pub(super) fn encode_operations(values: &[u8]) -> (u16, Vec<u8>) {
+    let mut out = Vec::new();
+    let encoding = append_operations(values, &mut out);
+    (encoding, out)
+}
+
+pub(super) fn append_operations(values: &[u8], out: &mut Vec<u8>) -> u16 {
     if values.iter().all(|v| *v == values[0]) {
-        (6, vec![values[0]])
+        out.push(values[0]);
+        6
     } else {
-        (7, values.to_vec())
+        out.extend_from_slice(values);
+        7
     }
 }
-pub(super) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<Vec<u8>> {
+/// Decodes operations, sharing immutable buffers for uniform Put and Delete blocks.
+pub(crate) fn decode_operations(bytes: &[u8], encoding: u16, rows: usize) -> Result<UInt8Array> {
     require(
         (1..=MAX_ROWS).contains(&rows),
         "invalid samples operation count",
     )?;
-    let values = match encoding {
+    match encoding {
         6 => {
             require(bytes.len() == 1, "invalid constant sample operation")?;
-            vec![bytes[0]; rows]
+            let operation = usize::from(bytes[0]);
+            require(operation <= 1, "unknown sample operation")?;
+
+            // Bucket sizes keep the shared buffer capacity proportional to the block size.
+            const BUCKETS: usize = MAX_ROWS.ilog2() as usize + 1;
+            static CONSTANT: LazyLock<[[UInt8Array; BUCKETS]; 2]> = LazyLock::new(|| {
+                std::array::from_fn(|operation| {
+                    std::array::from_fn(|bucket| {
+                        UInt8Array::from_value(operation as u8, 1 << bucket)
+                    })
+                })
+            });
+            let bucket = rows.next_power_of_two().trailing_zeros() as usize;
+            Ok(CONSTANT[operation][bucket].slice(0, rows))
         }
         7 => {
             require(bytes.len() == rows, "invalid sample operation length")?;
-            bytes.to_vec()
+            require(bytes.iter().all(|&v| v <= 1), "unknown sample operation")?;
+            Ok(UInt8Array::from(bytes.to_vec()))
         }
-        _ => return Err(unsupported("samples operation encoding")),
-    };
-    require(values.iter().all(|v| *v <= 1), "unknown sample operation")?;
-    Ok(values)
+        _ => Err(unsupported("samples operation encoding")),
+    }
 }

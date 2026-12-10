@@ -24,7 +24,7 @@ use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use client::client_manager::NodeClients;
 use common_base::Plugins;
 use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE};
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_greptimedb_telemetry::GreptimeDBTelemetryTask;
 use common_grpc::channel_manager::ChannelConfig;
@@ -205,7 +205,6 @@ impl Datanode {
 
     /// Returns the object store log store when the datanode runs on the object
     /// store WAL.
-    #[cfg(any(test, feature = "testing"))]
     pub fn object_store_log_store(&self) -> Option<Arc<ObjectStoreLogStore>> {
         self.object_store_log_store.clone()
     }
@@ -767,6 +766,11 @@ impl DatanodeBuilder {
             file_engine_config,
             object_store_manager.default_object_store().clone(), // TODO: implement custom storage for file engine
             self.local_file_access.clone(),
+            RemoteStorageAccess::new(
+                &self.opts.query.remote_allowed_hosts,
+                self.opts.query.allow_server_credentials,
+            )
+            .context(error::ObjectStoreSnafu)?,
         );
 
         let relational_engine =
@@ -1617,12 +1621,12 @@ mod tests {
         let engine = datanode.region_server.mito_engine().unwrap();
         engine.renew_node_lease(Instant::now() + WAIT);
         // Observe the real close flag without starting network heartbeats.
-        let heartbeat_running = datanode
+        let (heartbeat_running, _shutdown_rx) = datanode
             .heartbeat_task
             .as_ref()
             .unwrap()
-            .running_flag_for_test();
-        heartbeat_running.store(true, Ordering::Release);
+            .try_mark_running()
+            .unwrap();
         let provider = Provider::object_store_provider(
             REGION,
             config.node_prefix(0, FIXED_DIRECTORY_GENERATION),

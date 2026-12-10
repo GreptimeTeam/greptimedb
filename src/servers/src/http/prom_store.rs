@@ -80,6 +80,7 @@ pub struct PromStoreState {
     pub prom_store_handler: PromStoreProtocolHandlerRef,
     pub pipeline_handler: Option<PipelineHandlerRef>,
     pub prom_store_with_metric_engine: bool,
+    pub store_exemplars: bool,
     pub prom_validation_mode: PromValidationMode,
     pub pending_rows_batcher: Option<Arc<LogicalTablePendingRowsBatcher>>,
     /// Shared request-memory limiter used to charge decompressed remote
@@ -242,6 +243,7 @@ async fn ingest_remote_write_v1_inner(
         prom_store_handler,
         pipeline_handler,
         prom_store_with_metric_engine,
+        store_exemplars,
         prom_validation_mode,
         pending_rows_batcher,
         memory_limiter,
@@ -279,6 +281,7 @@ async fn ingest_remote_write_v1_inner(
         is_zstd,
         body,
         *prom_validation_mode,
+        *store_exemplars,
         &mut processor,
         memory_limiter,
         body_reserved_bytes,
@@ -469,12 +472,20 @@ pub(crate) async fn ingest_remote_write_v2(
         prom_store_handler,
         pending_rows_batcher,
         prom_store_with_metric_engine,
+        store_exemplars,
         memory_limiter,
         ..
     } = state;
 
     let mut query_ctx = query_ctx;
-    let req = match decode_remote_write_v2(is_zstd, body, memory_limiter, body_reserved_bytes).await
+    let req = match decode_remote_write_v2(
+        is_zstd,
+        body,
+        *store_exemplars,
+        memory_limiter,
+        body_reserved_bytes,
+    )
+    .await
     {
         Ok(req) => req,
         Err(error) => {
@@ -1134,8 +1145,8 @@ mod exemplar_accounting_tests {
 
     /// Reports written rows without touching counters, with an optional exemplar
     /// failure, so ingestion accounting can be observed in isolation.
-    struct RecordingHandler {
-        fail_exemplars: bool,
+    pub(crate) struct RecordingHandler {
+        pub(crate) fail_exemplars: bool,
     }
 
     #[async_trait]
@@ -1143,16 +1154,16 @@ mod exemplar_accounting_tests {
         async fn pre_write(&self, _: &RowInsertRequests, _: QueryContextRef) -> Result<()> {
             Ok(())
         }
-        async fn check_exemplar_sources(
+        async fn pre_write_exemplars(
             &self,
-            _: &std::collections::BTreeSet<String>,
+            _: &operator::insert::ExemplarBatch,
             _: QueryContextRef,
         ) -> Result<()> {
             Ok(())
         }
         async fn write_exemplars_prepared(
             &self,
-            request: RowInsertRequests,
+            exemplars: operator::insert::ExemplarBatch,
             _: QueryContextRef,
         ) -> Result<Output> {
             if self.fail_exemplars {
@@ -1161,9 +1172,7 @@ mod exemplar_accounting_tests {
                 }
                 .build());
             }
-            Ok(Output::new_with_affected_rows(
-                prom_write_row_count(&request) as usize,
-            ))
+            Ok(Output::new_with_affected_rows(exemplars.len()))
         }
         async fn write_prepared(
             &self,
@@ -1230,6 +1239,7 @@ mod exemplar_accounting_tests {
                 prom_store_handler: handler,
                 pipeline_handler: None,
                 prom_store_with_metric_engine: true,
+                store_exemplars: true,
                 prom_validation_mode: PromValidationMode::Strict,
                 pending_rows_batcher: None,
                 memory_limiter,
@@ -1256,7 +1266,7 @@ mod exemplar_accounting_tests {
         }
         let server = HttpServerBuilder::new(HttpOptions::default())
             .with_memory_limiter(memory_limiter)
-            .with_prom_handler(handler, None, true, PromValidationMode::Strict, None)
+            .with_prom_handler(handler, None, true, true, PromValidationMode::Strict, None)
             .build();
         server
             .build(server.make_app())
@@ -1484,6 +1494,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_mixed_write_requires_exemplar_destination_preflight() {
+        let handler = Arc::new(RecordingPromStoreHandler {
+            events: Default::default(),
+        });
+        let exemplar = crate::exemplar::Exemplar {
+            metric: "exemplar_source".into(),
+            series_labels: Default::default(),
+            labels: Default::default(),
+            timestamp: 1,
+            value: 1.0,
+        };
+        let outcome = exemplar::write(
+            handler.clone(),
+            None,
+            true,
+            vec![test_prom_write_batch("sample")],
+            vec![],
+            [(None, vec![exemplar])].into(),
+            QueryContext::arc(),
+        )
+        .await;
+
+        assert_eq!(outcome.written, [0, 0, 0]);
+        assert!(
+            matches!(outcome.error, Some(error::Error::NotSupported { feat }) if feat == "exemplar destination preflight")
+        );
+        let events = handler.events.lock().unwrap();
+        assert!(
+            events.iter().all(|event| event.starts_with("pre:")),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_async_v2_counts_acceptance_without_confirming_storage() {
         let handler: PromStoreProtocolHandlerRef = Arc::new(RecordingPromStoreHandler {
             events: Default::default(),
@@ -1603,6 +1647,15 @@ mod tests {
             Ok(())
         }
 
+        async fn write_exemplars_prepared(
+            &self,
+            exemplars: operator::insert::ExemplarBatch,
+            _: QueryContextRef,
+        ) -> Result<Output> {
+            self.events.lock().unwrap().push("exemplar".into());
+            Ok(Output::new_with_affected_rows(exemplars.len()))
+        }
+
         async fn write_prepared(
             &self,
             request: RowInsertRequests,
@@ -1704,34 +1757,29 @@ mod tests {
 
     #[async_trait]
     impl PromStoreProtocolHandler for ExemplarMemoryHandler {
-        async fn pre_write(&self, request: &RowInsertRequests, _: QueryContextRef) -> Result<()> {
-            let capacity: usize = request
-                .inserts
-                .iter()
-                .flat_map(|request| &request.rows.as_ref().unwrap().rows)
-                .map(|row| row.values.capacity() * std::mem::size_of::<api::v1::Value>())
-                .sum();
-            assert!(self.limiter.used_bytes() >= capacity as u64);
-            Ok(())
+        async fn pre_write(&self, _: &RowInsertRequests, _: QueryContextRef) -> Result<()> {
+            unreachable!()
         }
 
-        async fn check_exemplar_sources(
+        async fn pre_write_exemplars(
             &self,
-            _: &std::collections::BTreeSet<String>,
+            exemplars: &operator::insert::ExemplarBatch,
             _: QueryContextRef,
         ) -> Result<()> {
+            let estimated =
+                crate::exemplar::estimated_row_bytes(std::iter::once(exemplars.exemplars()))
+                    .unwrap();
+            assert!(self.limiter.used_bytes() >= estimated as u64);
             Ok(())
         }
 
         async fn write_exemplars_prepared(
             &self,
-            request: RowInsertRequests,
+            exemplars: operator::insert::ExemplarBatch,
             ctx: QueryContextRef,
         ) -> Result<Output> {
             *self.progress.lock().unwrap() = Some(ctx.write_progress().unwrap().clone());
-            Ok(Output::new_with_affected_rows(
-                prom_write_row_count(&request) as usize,
-            ))
+            Ok(Output::new_with_affected_rows(exemplars.len()))
         }
 
         async fn write_prepared(
@@ -1792,6 +1840,7 @@ mod tests {
                     .with_prom_handler(
                         handler.clone(),
                         None,
+                        true,
                         true,
                         PromValidationMode::Strict,
                         None,
@@ -1874,6 +1923,7 @@ mod tests {
                 .with_prom_handler(
                     handler.clone(),
                     None,
+                    true,
                     true,
                     PromValidationMode::Strict,
                     None,
@@ -2010,6 +2060,7 @@ mod tests {
                             handler.clone(),
                             None,
                             true,
+                            true,
                             PromValidationMode::Strict,
                             None,
                         )
@@ -2046,8 +2097,7 @@ mod tests {
                     let response = response.await.unwrap();
                     let timed_out =
                         expire && matches!(policy, OnExhaustedPolicy::Wait { .. }) && !fail_fast;
-                    let rejected = distinct_tags
-                        || timed_out
+                    let rejected = timed_out
                         || fail_fast
                         || (contended && matches!(policy, OnExhaustedPolicy::Fail));
                     assert_eq!(
@@ -2091,10 +2141,66 @@ mod tests {
                 }
             }
         }
+
+        // Verify linear row/tag charging still rejects requests exceeding a small quota.
+        let mut small_req = remote::WriteRequest::default();
+        for index in 0..1024 {
+            small_req.timeseries.push(remote::TimeSeries {
+                labels: vec![
+                    remote::Label {
+                        name: "__name__".into(),
+                        value: format!("metric_{index}"),
+                    },
+                    remote::Label {
+                        name: format!("tag_{index}"),
+                        value: "value".into(),
+                    },
+                ],
+                exemplars: vec![remote::Exemplar::default()],
+                ..Default::default()
+            });
+        }
+        let limiter = ServerMemoryLimiter::new(512 * 1024, OnExhaustedPolicy::Fail);
+        let handler = Arc::new(ExemplarMemoryHandler {
+            limiter: limiter.clone(),
+            progress: Mutex::new(None),
+        });
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_memory_limiter(limiter.clone())
+            .with_prom_handler(
+                handler.clone(),
+                None,
+                true,
+                true,
+                PromValidationMode::Strict,
+                None,
+            )
+            .build();
+        let response = server
+            .build(server.make_app())
+            .unwrap()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header(header::CONTENT_TYPE, "application/x-protobuf")
+                    .header(header::CONTENT_ENCODING, DEFAULT_ENCODING)
+                    .body(Body::from(
+                        crate::prom_store::snappy_compress(&small_req.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(handler.progress.lock().unwrap().is_none());
+        assert_eq!(limiter.used_bytes(), 0);
     }
 
-    fn memory_limited_prom_write_app(limiter: ServerMemoryLimiter) -> Router {
+    fn memory_limited_prom_write_app(
+        limiter: ServerMemoryLimiter,
+        store_exemplars: bool,
+    ) -> Router {
         let mut state = test_state();
+        state.store_exemplars = store_exemplars;
         state.memory_limiter = limiter.clone();
         Router::new()
             .route("/write", routing::post(remote_write))
@@ -2137,7 +2243,7 @@ mod tests {
         assert_eq!(frames.len(), 2);
         let limiter = ServerMemoryLimiter::new(5 * 1024, OnExhaustedPolicy::default());
         let started = tokio::time::Instant::now();
-        let response = memory_limited_prom_write_app(limiter.clone())
+        let response = memory_limited_prom_write_app(limiter.clone(), true)
             .oneshot(
                 Request::post("/write")
                     .header(header::CONTENT_TYPE, "application/x-protobuf")
@@ -2190,7 +2296,7 @@ mod tests {
                     let limiter = ServerMemoryLimiter::new(limit, OnExhaustedPolicy::default());
                     let fits = decoder_quota > decoded_bytes;
                     let occupied = fits.then(|| limiter.try_acquire(1024).unwrap());
-                    let app = memory_limited_prom_write_app(limiter.clone());
+                    let app = memory_limited_prom_write_app(limiter.clone(), false);
                     let mut request = Request::builder()
                         .uri("/write")
                         .method("POST")
@@ -2239,33 +2345,201 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_write_v2_ignores_pipeline() {
-        let request = api::greptime_proto::io::prometheus::write::v2::Request {
+        use api::greptime_proto::io::prometheus::write::v2;
+
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_remote_write_v2_ignores_pipeline",
+        ) {
+            return;
+        }
+
+        let empty = v2::Request {
             symbols: vec![String::new()],
             timeseries: Vec::new(),
         };
-        let body =
-            Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-
+        let empty_body =
+            Bytes::from(crate::prom_store::snappy_compress(&empty.encode_to_vec()).unwrap());
         let response = remote_write_v2(
             test_state(),
             RemoteWriteQuery::default(),
             QueryContext::with("greptime", "public"),
             pipeline_info(Some("pipeline")),
             false,
-            body,
+            empty_body,
             0,
         )
         .await
         .unwrap();
-
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(
-            Some("0"),
-            response
-                .headers()
-                .get(REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER)
-                .map(|x| x.to_str().unwrap())
+            response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+            "0"
         );
+
+        let mixed = v2::Request {
+            symbols: vec![
+                String::new(),
+                "__name__".into(),
+                "sample_metric".into(),
+                "hist_metric".into(),
+            ],
+            timeseries: vec![
+                v2::TimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: vec![
+                        v2::Sample {
+                            value: 1.0,
+                            timestamp: 1000,
+                            start_timestamp: 0,
+                        },
+                        v2::Sample {
+                            value: 2.0,
+                            timestamp: 2000,
+                            start_timestamp: 0,
+                        },
+                    ],
+                    exemplars: vec![v2::Exemplar {
+                        value: 1.5,
+                        timestamp: 1000,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                v2::TimeSeries {
+                    labels_refs: vec![1, 3],
+                    histograms: vec![v2::Histogram {
+                        timestamp: 1000,
+                        sum: 1.0,
+                        ..Default::default()
+                    }],
+                    exemplars: vec![
+                        v2::Exemplar {
+                            value: 0.5,
+                            timestamp: 1000,
+                            ..Default::default()
+                        },
+                        v2::Exemplar {
+                            value: 0.75,
+                            timestamp: 2000,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+        };
+        let exemplar_only = v2::Request {
+            symbols: vec![String::new(), "__name__".into(), "sample_metric".into()],
+            timeseries: vec![v2::TimeSeries {
+                labels_refs: vec![1, 2],
+                exemplars: vec![
+                    v2::Exemplar {
+                        value: 0.25,
+                        timestamp: 1000,
+                        ..Default::default()
+                    },
+                    v2::Exemplar {
+                        value: 0.5,
+                        timestamp: 2000,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let mixed_body =
+            Bytes::from(crate::prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap());
+        let exemplar_only_body = Bytes::from(
+            crate::prom_store::snappy_compress(&exemplar_only.encode_to_vec()).unwrap(),
+        );
+
+        let db = "v2_disabled_response_shapes";
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let written_exemplars = crate::metrics::PROM_STORE_REMOTE_WRITE_EXEMPLARS
+            .with_label_values(&[db, REMOTE_WRITE_V2_VERSION]);
+        let state = |store_exemplars| PromStoreState {
+            prom_store_handler: Arc::new(super::exemplar_accounting_tests::RecordingHandler {
+                fail_exemplars: false,
+            }),
+            pipeline_handler: None,
+            prom_store_with_metric_engine: true,
+            store_exemplars,
+            prom_validation_mode: PromValidationMode::Strict,
+            pending_rows_batcher: None,
+            memory_limiter: ServerMemoryLimiter::default(),
+        };
+
+        for (body, store_exemplars, pipeline, status, headers, expected_dropped) in [
+            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and 0 exemplars.
+            (
+                &mixed_body,
+                false,
+                None,
+                StatusCode::NO_CONTENT,
+                ["2", "1", "0"],
+                3,
+            ),
+            // Disabled storage mixed batch + pipeline -> 204, pipeline ignored, exemplars dropped.
+            (
+                &mixed_body,
+                false,
+                Some("pipeline"),
+                StatusCode::NO_CONTENT,
+                ["2", "1", "0"],
+                3,
+            ),
+            // Enabled storage mixed batch + pipeline -> 400 rejecting pipelines with exemplars.
+            (
+                &mixed_body,
+                true,
+                Some("pipeline"),
+                StatusCode::BAD_REQUEST,
+                ["0", "0", "0"],
+                0,
+            ),
+            // Disabled storage exemplar-only batch -> 204 with all-zero headers (v1.3.2 compatibility).
+            (
+                &exemplar_only_body,
+                false,
+                None,
+                StatusCode::NO_CONTENT,
+                ["0", "0", "0"],
+                2,
+            ),
+        ] {
+            let before_dropped = dropped.get();
+            let before_written = written_exemplars.get();
+            let response = remote_write_v2(
+                state(store_exemplars),
+                RemoteWriteQuery {
+                    db: Some(db.into()),
+                    ..Default::default()
+                },
+                QueryContext::with("greptime", "public"),
+                pipeline_info(pipeline),
+                false,
+                body.clone(),
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER],
+                headers[0]
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER],
+                headers[1]
+            );
+            assert_eq!(
+                response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
+                headers[2]
+            );
+            assert_eq!(dropped.get() - before_dropped, expected_dropped);
+            assert_eq!(written_exemplars.get() - before_written, 0);
+        }
     }
 
     fn test_state() -> PromStoreState {
@@ -2273,6 +2547,7 @@ mod tests {
             prom_store_handler: Arc::new(NoopPromStoreHandler),
             pipeline_handler: None,
             prom_store_with_metric_engine: false,
+            store_exemplars: false,
             prom_validation_mode: PromValidationMode::Strict,
             pending_rows_batcher: None,
             memory_limiter: ServerMemoryLimiter::default(),

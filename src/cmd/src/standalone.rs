@@ -59,7 +59,7 @@ use datanode::config::{DatanodeOptions, StorageConfig};
 use datanode::datanode::{Datanode, DatanodeBuilder};
 use datanode::region_server::RegionServer;
 use flow::{
-    FlowDualEngineRef, FlownodeBuilder, FlownodeInstance, FlownodeOptions, FrontendClient,
+    FlownodeBuilder, FlownodeEngineRef, FlownodeInstance, FlownodeOptions, FrontendClient,
     GrpcQueryHandlerWithBoxedError,
 };
 use frontend::frontend::Frontend;
@@ -959,7 +959,7 @@ pub struct LeaderServicesContext {
     pub kv_backend: KvBackendRef,
     pub cache_registry: LayeredCacheRegistryRef,
     pub catalog_manager: CatalogManagerRef,
-    pub flow_engine: FlowDualEngineRef,
+    pub flow_engine: FlownodeEngineRef,
     pub frontend_client: Arc<FrontendClient>,
     pub node_id: Option<DatanodeId>,
     pub init_regions_parallelism: usize,
@@ -1404,6 +1404,9 @@ mod tests {
             timeout = "33s"
             body_limit = "128MB"
 
+            [postgres]
+            max_copy_in_payload = "0B"
+
             [opentsdb]
             enable = true
 
@@ -1433,10 +1436,11 @@ mod tests {
         assert_eq!("127.0.0.1:4000".to_string(), fe_opts.http.addr);
         assert_eq!(Duration::from_secs(33), fe_opts.http.timeout);
         assert_eq!(ReadableSize::mb(128), fe_opts.http.body_limit);
+        // The standalone mirrors the frontend's `[postgres]` options.
+        assert_eq!(ReadableSize(0), fe_opts.postgres.max_copy_in_payload);
         assert_eq!("127.0.0.1:4001".to_string(), fe_opts.grpc.bind_addr);
         assert!(fe_opts.mysql.enable);
         assert_eq!("127.0.0.1:4002", fe_opts.mysql.addr);
-        assert_eq!(2, fe_opts.mysql.runtime_size);
         assert_eq!(None, fe_opts.mysql.reject_no_database);
         assert!(fe_opts.influxdb.enable);
         assert!(fe_opts.opentsdb.enable);

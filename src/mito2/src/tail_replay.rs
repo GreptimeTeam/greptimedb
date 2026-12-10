@@ -12,24 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Background replay of the pending WAL tails of a region into SSTs.
+//! Replay of the WAL tails of a region into SSTs, in the background or for a catchup.
 
 use std::num::NonZeroU64;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common_telemetry::{error, info, warn};
 use futures::TryStreamExt;
-use snafu::ensure;
+use snafu::{IntoError, ensure};
 use store_api::logstore::{LogStore, WalReadUpperBound};
 use store_api::storage::RegionId;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::cache::CacheManagerRef;
 use crate::config::MitoConfig;
-use crate::error::{Error, FlushCancelledSnafu, Result, TailEntryMissingSnafu, UnexpectedSnafu};
+use crate::error::{
+    Error, FlushCancelledSnafu, ReplayNodeWalSnafu, Result, TailEntryMissingSnafu, UnexpectedSnafu,
+};
 use crate::flush::MemtableSstWriter;
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
@@ -50,6 +53,10 @@ use crate::worker::WorkerListener;
 const CHUNK_MEMTABLE_USAGE: usize = 64 * 1024 * 1024;
 /// Replays that read and write at once on a node.
 const MAX_CONCURRENT_TAIL_REPLAYS: usize = 16;
+/// Replays of catchups that read and write at once on a node, apart from the background replays,
+/// which hold their permits for whole tails. It bounds the replay chunks of catchups, and so their
+/// share of the replay memory, however many catchups the node runs at once.
+const MAX_CONCURRENT_CATCHUP_REPLAYS: usize = 8;
 /// The replay chunks of a node may use `1 / TAIL_REPLAY_MEMORY_FACTOR` of the global write
 /// buffer size.
 const TAIL_REPLAY_MEMORY_FACTOR: usize = 8;
@@ -67,24 +74,26 @@ pub(crate) fn should_replay_tails(region: &MitoRegion) -> bool {
 }
 
 /// Releases the WAL of `region` on node `node_id` up to where the region now replays it on
-/// open, keeping the node's remaining tails, after an edit of its pending tails. A failure is
-/// only logged.
-pub(crate) async fn release_wal_after_tails_edit<S: LogStore>(
+/// open, keeping the node's remaining tails, after an edit of its pending tails or a handover's
+/// commit, which may record only a handoff floor or nothing. A failure is only logged.
+pub(crate) async fn release_wal_to_replay_start<S: LogStore>(
     region: &MitoRegion,
     wal: &Wal<S>,
     node_id: Option<u64>,
 ) {
-    let manifest = region.manifest_ctx.manifest().await;
-    let entry_id = cap_wal_release(
-        &manifest.pending_tails,
-        node_id,
-        manifest.wal_replay_start(node_id),
-    );
+    let entry_id = {
+        let manifest = region.manifest_ctx.manifest().await;
+        cap_wal_release(
+            &manifest.pending_tails,
+            node_id,
+            manifest.wal_replay_start(node_id),
+        )
+    };
     if let Err(e) = wal
         .obsolete(region.region_id, entry_id, &region.provider)
         .await
     {
-        error!(e; "Failed to release the WAL of region {} after its pending tails changed", region.region_id);
+        error!(e; "Failed to release the WAL of region {} up to entry {}", region.region_id, entry_id);
     }
 }
 
@@ -101,7 +110,8 @@ pub(crate) async fn release_wal_after_tails_edit<S: LogStore>(
 /// keeps its unread part, which a second edit clears once a lease arrives. A failed round is
 /// retried after a back-off while [should_replay_tails] holds, unless the storage holds a newer
 /// manifest and the region is still a Writable leader at its installed version: then the task
-/// fences the region for a reload and ends. The task always reports its end to the worker.
+/// fences the region for a reload and ends. [Self::run] always reports its end to the worker;
+/// [Self::replay_for_catchup] instead returns the SSTs of one tail to the catchup that commits them.
 pub(crate) struct TailReplayTask<S> {
     pub(crate) region: MitoRegionRef,
     /// Id of this node, whose tails are read from `wal`.
@@ -184,22 +194,9 @@ impl<S: LogStore> TailReplayTask<S> {
     /// Replays the current tails and publishes the result. An error asks for another round.
     async fn replay_round(&self) -> Result<()> {
         let region_id = self.region.region_id;
-        let replay_semaphore = &self.limits.replay_semaphore;
-        let permit = match replay_semaphore.try_acquire() {
-            Ok(permit) => permit,
-            Err(_) => {
-                info!("Region {region_id} waits for a tail replay permit");
-                self.unless_cancelled(async {
-                    replay_semaphore.acquire().await.map_err(|error| {
-                        UnexpectedSnafu {
-                            reason: format!("failed to acquire a tail replay permit: {error}"),
-                        }
-                        .build()
-                    })
-                })
-                .await?
-            }
-        };
+        let permit = self
+            .acquire_permit(&self.limits.replay_semaphore, "tail replay")
+            .await?;
         // Keeps no version past this point: it would hold the region's memtables, and their
         // write buffer memory, after a flush released them.
         let (tails, flushed_entry_id) = {
@@ -230,11 +227,7 @@ impl<S: LogStore> TailReplayTask<S> {
             .collect::<Vec<_>>();
         if !files.is_empty() || remaining != tails {
             let last_entry_id = last_entry_ids.into_iter().flatten().max().unwrap_or(0);
-            let flushed_sequence = files
-                .iter()
-                .filter_map(|file| file.sequence)
-                .map(NonZeroU64::get)
-                .max();
+            let flushed_sequence = max_sequence(&files);
             let edit = RegionEdit {
                 flushed_sequence,
                 files_to_add: files,
@@ -289,6 +282,67 @@ impl<S: LogStore> TailReplayTask<S> {
             after,
             ..tail.clone()
         })
+    }
+
+    /// Replays `tail`, entries of the region on another node, into SSTs for a catchup that commits
+    /// them itself (see [hand_over](crate::region::catchup::hand_over)), holding a permit of the
+    /// node's catchup replays. On any failure its tracked SSTs are deleted on a best-effort basis;
+    /// a failure to read the tail, which includes not reaching an entry the source reported, is
+    /// retryable, as a retry reads the tail again, while other failures keep their own retry hints.
+    pub(crate) async fn replay_for_catchup(&self, tail: &PendingTail) -> Result<ReplayedSource> {
+        let region_id = self.region.region_id;
+        let uncommitted = UncommittedSsts::new(
+            region_id,
+            self.region.access_layer.clone(),
+            Some(self.sst_writer.cache_manager().clone()),
+        );
+        let replayed = {
+            let _permit = self
+                .acquire_permit(&self.limits.catchup_semaphore, "catchup replay")
+                .await?;
+            self.replay_tails(slice::from_ref(tail), &uncommitted).await
+        };
+        match replayed {
+            Ok((files, mut last_entry_ids)) => Ok(ReplayedSource {
+                uncommitted,
+                files,
+                last_entry_id: last_entry_ids.pop().flatten(),
+            }),
+            Err(e) => {
+                uncommitted.cleanup().await;
+                Err(match e {
+                    Error::ReadNodeWal { .. } => ReplayNodeWalSnafu {
+                        region_id,
+                        node_id: tail.node_id,
+                    }
+                    .into_error(Arc::new(e)),
+                    e => e,
+                })
+            }
+        }
+    }
+
+    /// Takes a permit of `semaphore`, the permits of the `kind` replays, unless the task is
+    /// cancelled first.
+    async fn acquire_permit<'a>(
+        &self,
+        semaphore: &'a Semaphore,
+        kind: &str,
+    ) -> Result<SemaphorePermit<'a>> {
+        if let Ok(permit) = semaphore.try_acquire() {
+            return Ok(permit);
+        }
+        info!("Region {} waits for a {kind} permit", self.region.region_id);
+        self.listener.on_replay_permit_wait(self.region.region_id);
+        self.unless_cancelled(async {
+            semaphore.acquire().await.map_err(|error| {
+                UnexpectedSnafu {
+                    reason: format!("failed to acquire a {kind} permit: {error}"),
+                }
+                .build()
+            })
+        })
+        .await
     }
 
     /// Replays `tails` into chunks of SSTs. Returns the SSTs and the last entry id read of
@@ -441,7 +495,7 @@ impl<S: LogStore> TailReplayTask<S> {
                     info!(
                         "Published the replayed WAL tails of region {region_id} in manifest version {manifest_version}"
                     );
-                    release_wal_after_tails_edit(&self.region, &self.wal, self.node_id).await;
+                    release_wal_to_replay_start(&self.region, &self.wal, self.node_id).await;
                     self.listener.on_tail_commit_end(region_id).await;
                     let region = self.region.clone();
                     let tails = tails.to_vec();
@@ -515,6 +569,24 @@ impl<S: LogStore> TailReplayTask<S> {
     }
 }
 
+/// The SSTs a catchup replayed from its source, see [TailReplayTask::replay_for_catchup].
+pub(crate) struct ReplayedSource {
+    /// Tracks the SSTs until their edit commits.
+    pub(crate) uncommitted: UncommittedSsts,
+    pub(crate) files: Vec<FileMeta>,
+    /// The last entry id read; None if the replay read none.
+    pub(crate) last_entry_id: Option<EntryId>,
+}
+
+/// Returns the largest sequence of `files`, which replayed rows take.
+pub(crate) fn max_sequence(files: &[FileMeta]) -> Option<u64> {
+    files
+        .iter()
+        .filter_map(|file| file.sequence)
+        .map(NonZeroU64::get)
+        .max()
+}
+
 /// Sends `notify` about the region `region_id` to its worker.
 pub(crate) async fn notify_worker(
     sender: &Sender<WorkerRequestWithTime>,
@@ -553,6 +625,8 @@ impl Drop for TailReplayEndGuard {
 pub(crate) struct TailReplayLimits {
     /// Replays that read and write at once.
     replay_semaphore: Arc<Semaphore>,
+    /// Replays of catchups that read and write at once.
+    catchup_semaphore: Arc<Semaphore>,
     /// SST writes of the replays, as many as the flushes may run, so a node may write up to
     /// `2 * max_background_flushes` level 0 SSTs at once. Writer buffers are not part of the
     /// replay memory budget.
@@ -563,16 +637,32 @@ pub(crate) struct TailReplayLimits {
 
 impl TailReplayLimits {
     /// Creates the limits of a node from `config`: `MAX_CONCURRENT_TAIL_REPLAYS` replays,
-    /// `max_background_flushes` SST writes and
-    /// `global_write_buffer_size / TAIL_REPLAY_MEMORY_FACTOR` bytes of chunk memory.
+    /// `MAX_CONCURRENT_CATCHUP_REPLAYS` replays of catchups, `max_background_flushes` SST writes
+    /// and `global_write_buffer_size / TAIL_REPLAY_MEMORY_FACTOR` bytes of chunk memory.
     pub(crate) fn new(config: &MitoConfig) -> Self {
         Self {
             replay_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TAIL_REPLAYS)),
+            catchup_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CATCHUP_REPLAYS)),
             write_semaphore: Arc::new(Semaphore::new(config.max_background_flushes)),
             memory: Arc::new(TailReplayMemory::new(
                 config.global_write_buffer_size.as_bytes() as usize / TAIL_REPLAY_MEMORY_FACTOR,
             )),
         }
+    }
+
+    /// Returns whether no catchup replay holds a permit.
+    #[cfg(test)]
+    pub(crate) fn is_catchup_replay_idle(&self) -> bool {
+        self.catchup_semaphore.available_permits() == MAX_CONCURRENT_CATCHUP_REPLAYS
+    }
+
+    /// Takes every permit of the catchup replays until the returned permit drops.
+    #[cfg(test)]
+    pub(crate) fn take_catchup_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.catchup_semaphore
+            .clone()
+            .try_acquire_many_owned(MAX_CONCURRENT_CATCHUP_REPLAYS as u32)
+            .unwrap()
     }
 
     /// Creates a writer of the `region`'s replay chunks, which takes these limits' write
@@ -593,8 +683,9 @@ impl TailReplayLimits {
 }
 
 /// Memtable memory of the replay chunks on a node, out of a `budget`. The chunks share a pool of
-/// half the budget above their floors, and each of the [MAX_CONCURRENT_TAIL_REPLAYS] replays may
-/// always use a floor of an equal share of the other half.
+/// half the budget above their floors, and each of the [MAX_CONCURRENT_TAIL_REPLAYS] replays and
+/// the [MAX_CONCURRENT_CATCHUP_REPLAYS] replays of catchups may always use a floor of an equal
+/// share of the other half, which matters only once the shared half is used up.
 struct TailReplayMemory {
     /// Bytes each replay's chunk may always use without a reservation.
     floor: usize,
@@ -608,7 +699,7 @@ impl TailReplayMemory {
     /// Splits `budget` into the floors and the pool.
     fn new(budget: usize) -> Self {
         Self {
-            floor: budget / (2 * MAX_CONCURRENT_TAIL_REPLAYS),
+            floor: budget / (2 * (MAX_CONCURRENT_TAIL_REPLAYS + MAX_CONCURRENT_CATCHUP_REPLAYS)),
             pool: budget / 2,
             reserved: AtomicUsize::new(0),
         }
@@ -679,26 +770,26 @@ mod tests {
 
     #[test]
     fn test_chunk_reservation_keeps_floor_when_pool_is_exhausted() {
-        // Floor 1 KiB, pool 16 KiB.
-        let memory = TailReplayMemory::new(32 * 1024);
+        // Floor 1 KiB, pool 24 KiB.
+        let memory = TailReplayMemory::new(48 * 1024);
         let mut first = memory.chunk_reservation();
         let mut second = memory.chunk_reservation();
-        assert!(first.grow_to(17 * 1024));
-        assert!(!first.grow_to(17 * 1024 + 1));
+        assert!(first.grow_to(25 * 1024));
+        assert!(!first.grow_to(25 * 1024 + 1));
         // The pool is used up, but another chunk still grows to its floor.
         assert!(second.grow_to(1024));
         assert!(!second.grow_to(1025));
 
         first.clear();
-        assert!(second.grow_to(17 * 1024));
+        assert!(second.grow_to(25 * 1024));
         drop(second);
         assert_eq!(0, memory.reserved.load(Ordering::Relaxed));
     }
 
     #[test]
     fn test_chunk_reservation_grows_by_increments_and_reuses_after_clear() {
-        // Floor 1 KiB, pool 16 KiB.
-        let memory = TailReplayMemory::new(32 * 1024);
+        // Floor 1 KiB, pool 24 KiB.
+        let memory = TailReplayMemory::new(48 * 1024);
         let reserved = || memory.reserved.load(Ordering::Relaxed);
         let mut chunk = memory.chunk_reservation();
         assert!(chunk.grow_to(5 * 1024));

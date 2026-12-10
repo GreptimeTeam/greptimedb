@@ -217,6 +217,8 @@ pub fn new_downgrade_region_reply(
             metadata_last_entry_id: None,
             exists: exist,
             error: legacy_instruction_error(error),
+            has_skip_wal_writes: false,
+            write_fence_unconfirmed: false,
         }],
     )
 }

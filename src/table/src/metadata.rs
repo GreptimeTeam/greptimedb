@@ -16,7 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_catalog::consts::{
+    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, MITO_ENGINE, MITO2_ENGINE,
+};
 use common_macro::ToMetaBuilder;
 use common_query::AddColumnLocation;
 use datafusion_expr::TableProviderFilterPushDown;
@@ -29,7 +31,7 @@ use datatypes::schema::{
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+use store_api::metric_engine_consts::{PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING};
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     COMPACTION_TYPE, COMPACTION_TYPE_TWCS, MAX_ROW_GROUP_ROW_COUNT, MERGE_MODE_KEY,
@@ -406,6 +408,20 @@ impl TableMeta {
                         new_options.extra_options.remove(MERGE_MODE_KEY);
                     }
                 }
+                SetRegionOption::SketchWindow(width) => {
+                    let key = store_api::mito_engine_options::SKETCH_TIME_WINDOW;
+                    ensure!(
+                        !self.options.extra_options.contains_key(
+                            store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY
+                        ),
+                        error::PhysicalTableOptionSnafu { key }
+                    );
+                    if let Some(width) = width {
+                        new_options.extra_options.insert(key.into(), width.clone());
+                    } else {
+                        new_options.extra_options.remove(key);
+                    }
+                }
                 SetRegionOption::AutoFlushInterval(new_interval) => {
                     if let Some(interval) = new_interval {
                         new_options.extra_options.insert(
@@ -703,6 +719,18 @@ impl TableMeta {
                     current_fulltext_options,
                 )?;
             }
+            SetIndexOption::Sketch {
+                column_name,
+                options,
+            } => {
+                options.apply(column_schema).map_err(|error| {
+                    error::InvalidColumnOptionSnafu {
+                        column_name,
+                        msg: error.to_string(),
+                    }
+                    .build()
+                })?;
+            }
             SetIndexOption::Inverted { column_name } => {
                 debug_assert_eq!(column_schema.name, *column_name);
                 column_schema.set_inverted_index(true);
@@ -733,6 +761,15 @@ impl TableMeta {
                     column_name,
                     current_fulltext_options.clone(),
                 )?
+            }
+            UnsetIndexOption::Sketch { column_name, kind } => {
+                kind.apply(column_schema).map_err(|error| {
+                    error::InvalidColumnOptionSnafu {
+                        column_name,
+                        msg: error.to_string(),
+                    }
+                    .build()
+                })?;
             }
             UnsetIndexOption::Inverted { .. } => {
                 column_schema.set_inverted_index(false);
@@ -1474,6 +1511,21 @@ impl TableInfo {
             .options
             .extra_options
             .contains_key(PHYSICAL_TABLE_METADATA_KEY)
+    }
+
+    /// Ordinary Mito tables accept sparse keys directly. The metric engine encodes its own keys.
+    pub fn is_sparse_mito_table(&self) -> bool {
+        matches!(self.meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
+            && self.has_sparse_primary_key_option()
+    }
+
+    /// Whether the table explicitly selects sparse primary-key encoding.
+    pub fn has_sparse_primary_key_option(&self) -> bool {
+        self.meta
+            .options
+            .extra_options
+            .get(PRIMARY_KEY_ENCODING)
+            .is_some_and(|encoding| encoding.eq_ignore_ascii_case("sparse"))
     }
 
     /// Return true if the table's TTL is `instant`.
@@ -3262,6 +3314,95 @@ mod tests {
         assert_eq!(&[1, 0, 3], &new_meta.primary_key_indices[..]);
         assert_eq!(&[2, 4, 5], &new_meta.value_indices[..]);
         assert_eq!(&[1, 5], &new_meta.partition_key_indices[..]);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_alter_sketch_window() {
+        use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
+        use store_api::mito_engine_options::SKETCH_TIME_WINDOW;
+
+        let mut meta = semantic_test_meta();
+        let option = api::v1::Option {
+            key: SKETCH_TIME_WINDOW.into(),
+            value: "10m".into(),
+        };
+        let set = AlterKind::SetTableOptions {
+            options: vec![SetRegionOption::try_from(&option).unwrap()],
+        };
+        let updated = meta
+            .builder_with_alter_kind("metrics", &set)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            updated
+                .options
+                .extra_options
+                .get(SKETCH_TIME_WINDOW)
+                .map(String::as_str),
+            Some("600000ms")
+        );
+
+        let unset = AlterKind::UnsetTableOptions {
+            keys: vec![UnsetRegionOption::SketchWindow],
+        };
+        let reset = updated
+            .builder_with_alter_kind("metrics", &unset)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!reset.options.extra_options.contains_key(SKETCH_TIME_WINDOW));
+
+        meta.options
+            .extra_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        let err = meta.builder_with_alter_kind("logical", &set).err().unwrap();
+        assert_matches!(err, Error::PhysicalTableOption { key, .. } if key == SKETCH_TIME_WINDOW);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_alter_sketch_indexes() {
+        use store_api::region_request::{SketchIndexKind, SketchIndexOptions};
+
+        let meta = semantic_test_meta();
+        let set = AlterKind::SetIndexes {
+            options: [
+                SketchIndexOptions::Hll(12),
+                SketchIndexOptions::Kll(128),
+                SketchIndexOptions::Mg(32),
+            ]
+            .into_iter()
+            .map(|options| SetIndexOption::Sketch {
+                column_name: "host".into(),
+                options,
+            })
+            .collect(),
+        };
+        let updated = meta
+            .builder_with_alter_kind("metrics", &set)
+            .unwrap()
+            .build()
+            .unwrap();
+        let host = updated.schema.column_schema_by_name("host").unwrap();
+        assert_eq!(host.kll_options().unwrap().unwrap().capacity, 128);
+
+        let unset = AlterKind::UnsetIndexes {
+            options: vec![UnsetIndexOption::Sketch {
+                column_name: "host".into(),
+                kind: SketchIndexKind::Kll,
+            }],
+        };
+        let updated = updated
+            .builder_with_alter_kind("metrics", &unset)
+            .unwrap()
+            .build()
+            .unwrap();
+        let host = updated.schema.column_schema_by_name("host").unwrap();
+        assert!(host.kll_options().unwrap().is_none());
+        assert_eq!(host.hll_options().unwrap().unwrap().precision, 12);
+        assert_eq!(host.mg_options().unwrap().unwrap().capacity, 32);
     }
 
     #[test]

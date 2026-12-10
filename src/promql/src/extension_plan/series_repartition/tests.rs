@@ -12,25 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What this node has to get right: where a chunk lands, that a chain crosses it in one piece, what
-//! a stalled output does to the read, what an output learns when the child fails, and that one output
-//! is the degenerate case rather than a special one.
-//!
-//! Some properties need an input that behaves in time rather than only in sequence, so they are tested
-//! with children that hold: partitions that stay silent until the test opens a [`Switch`], which is
-//! how the streams' ownership of the read is checked, by making the input produce nothing before the
-//! plan is dropped.
-//!
-//! That a partition is read on a task of its own is not one of those properties, and is deliberately
-//! not tested as one: it is a structural fact about the read, so it is observed structurally, by
-//! recording the task that polls each partition (see [`Recording`]), rather than by requiring two
-//! tasks to run on two threads at the same instant - which the test cannot require of the runtime.
-//!
-//! The child here is scripted rather than planned: each of its partitions answers a list of steps,
-//! so a test says which series a chunk belongs to, where on the grid it sits and whether it closes
-//! the series instead of relying on where a batch boundary happens to fall. The frames are packed and
-//! unpacked by the same helpers the real path uses, so an assertion about an output stream is an
-//! assertion about what a consumer of this node decodes.
+//! The children here are scripted [`TestChild`]s: each partition answers a list of steps, so a test
+//! states which series a chunk belongs to, where it sits on the grid and whether it closes the series.
+//! Frames are packed and unpacked by the helpers the real path uses. Timing-dependent properties use
+//! partitions that stay silent until the test opens a [`Switch`], rather than sleeps.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -78,7 +63,6 @@ use crate::native::execute::merge_workspace_bytes;
 use crate::vector_match::MatchingLabels;
 use common_query::series_frame::pack_raw_series;
 
-const TEST_FIXTURE_VOLUME: usize = 4;
 const GRID_START: i64 = 0;
 const GRID_STEP: i64 = 1_000;
 const GRID_LEN: u64 = 256;
@@ -245,7 +229,7 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
         .collect();
     let probe_pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let probe_context = task_context(&probe_pool);
-    let probe = Scripted::plan_with_schema(vec![steps.clone()], Arc::clone(&series_schema));
+    let probe = scripted_with_schema(vec![steps.clone()], Arc::clone(&series_schema));
     let mut probe =
         unpack_evaluated_series(probe.execute(0, probe_context).unwrap(), None).unwrap();
     let (decoded, errors) = until_end(&mut probe).await;
@@ -275,7 +259,7 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan_with_schema(vec![steps.clone()], Arc::clone(&series_schema)),
+        scripted_with_schema(vec![steps.clone()], Arc::clone(&series_schema)),
         1,
     );
     let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
@@ -306,7 +290,7 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
 
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
-    let plan = node(Scripted::plan_with_schema(vec![steps], series_schema), 1);
+    let plan = node(scripted_with_schema(vec![steps], series_schema), 1);
     let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
     let mut retained_frames = Vec::new();
     while let Some(frame) = futures::future::poll_fn(|cx| frames.as_mut().poll_next(cx)).await {
@@ -361,12 +345,8 @@ async fn public_frame_retains_large_series_charge_until_remainder_is_dropped() {
 
 /// The charge of a handed-over chunk is released with the chunk.
 ///
-/// The frame path keeps an owner's reservation in the packer's handoff until the batch it backs is
-/// flushed; a chunk handed over in process has no packer, so the reservation travels with the value
-/// instead. Both halves of that are asserted here: while a consumer holds the chunk the pool still
-/// holds its bytes, so it cannot hand them out twice, and the moment the consumer drops the chunk
-/// they are back. A release that ran early would let the pool over-commit; one that never ran would
-/// leak the read - `drop` is the whole of what has to happen, so neither can hide behind a call.
+/// A chunk handed over in process has no packer to hold its reservation, so the reservation travels
+/// with the value: the pool holds the bytes while the consumer holds the chunk, and not after.
 #[tokio::test]
 async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
     const FRAGMENTS: usize = 257;
@@ -398,7 +378,7 @@ async fn a_handed_chunk_holds_its_charge_until_it_is_dropped() {
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan_with_schema(vec![steps], Arc::clone(&series_schema)),
+        scripted_with_schema(vec![steps], Arc::clone(&series_schema)),
         1,
     );
     let mut chunks = series_execution_plan(plan.as_ref())
@@ -496,74 +476,75 @@ fn step_answer(step: Step) -> Result<(Series, bool), BoxedError> {
     }
 }
 
-/// The steps of one partition, as the frame stream that hands them over.
-struct Script {
-    steps: std::vec::IntoIter<Step>,
-}
+type OpenPartition =
+    dyn Fn(usize) -> DataFusionResult<SendableRecordBatchStream> + Send + Sync + 'static;
 
-impl Stream for Script {
-    type Item = Result<(Series, bool), BoxedError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.steps.next().map(step_answer))
-    }
-}
-
-/// A child whose partitions answer scripted steps, each as one evaluated frame.
-struct Scripted {
-    steps: Vec<Vec<Step>>,
-    series_schema: Arc<SeriesSchema>,
+/// A leaf child whose partition `i` is the frame stream `open(i)` returns.
+struct TestChild {
+    open: Box<OpenPartition>,
     properties: Arc<PlanProperties>,
 }
 
-impl Scripted {
-    /// The child plan over `steps`, one partition per list.
-    fn plan(steps: Vec<Vec<Step>>) -> Arc<dyn ExecutionPlan> {
-        Self::plan_with_schema(steps, schema())
+impl TestChild {
+    fn plan(
+        frame: SchemaRef,
+        partitions: usize,
+        open: impl Fn(usize) -> DataFusionResult<SendableRecordBatchStream> + Send + Sync + 'static,
+    ) -> Arc<dyn ExecutionPlan> {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(frame),
+            Partitioning::UnknownPartitioning(partitions),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Arc::new(Self {
+            open: Box::new(open),
+            properties,
+        })
     }
 
-    /// The child plan over `steps` with an explicitly declared evaluated frame schema.
-    fn plan_with_schema(
-        steps: Vec<Vec<Step>>,
+    /// A child over evaluated frames of `series_schema`; partition `i` packs `open(i)`.
+    fn evaluated<S>(
         series_schema: Arc<SeriesSchema>,
-    ) -> Arc<dyn ExecutionPlan> {
+        partitions: usize,
+        open: impl Fn(usize) -> S + Send + Sync + 'static,
+    ) -> Arc<dyn ExecutionPlan>
+    where
+        S: Stream<Item = Result<(Series, bool), BoxedError>> + Send + 'static,
+    {
         let frame = pack_evaluated_series(
             Box::pin(futures::stream::empty()),
             Arc::clone(&series_schema),
         )
         .expect("an evaluated schema declares a frame")
         .schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(steps.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Arc::new(Self {
-            steps,
-            series_schema,
-            properties,
+        Self::plan(frame, partitions, move |partition| {
+            pack_evaluated_series(Box::pin(open(partition)), Arc::clone(&series_schema))
         })
+    }
+
+    fn partitions(&self) -> usize {
+        self.properties.partitioning.partition_count()
     }
 }
 
-impl fmt::Debug for Scripted {
+impl fmt::Debug for TestChild {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Scripted")
-            .field("partitions", &self.steps.len())
+        f.debug_struct("TestChild")
+            .field("partitions", &self.partitions())
             .finish()
     }
 }
 
-impl DisplayAs for Scripted {
+impl DisplayAs for TestChild {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "Scripted: partitions={}", self.steps.len())
+        write!(f, "TestChild: partitions={}", self.partitions())
     }
 }
 
-impl ExecutionPlan for Scripted {
+impl ExecutionPlan for TestChild {
     fn name(&self) -> &str {
-        "Scripted"
+        "TestChild"
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -585,7 +566,7 @@ impl ExecutionPlan for Scripted {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a scripted child has no children");
+        assert!(children.is_empty(), "a test child has no children");
         Ok(self)
     }
 
@@ -594,16 +575,27 @@ impl ExecutionPlan for Scripted {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let steps = self.steps.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("scripted child has no partition {partition}"))
-        })?;
-        pack_evaluated_series(
-            Box::pin(Script {
-                steps: steps.into_iter(),
-            }),
-            Arc::clone(&self.series_schema),
-        )
+        if partition >= self.partitions() {
+            return Err(DataFusionError::Execution(format!(
+                "test child has no partition {partition}"
+            )));
+        }
+        (self.open)(partition)
     }
+}
+
+/// A child whose partitions answer `steps`, one partition per list.
+fn scripted(steps: Vec<Vec<Step>>) -> Arc<dyn ExecutionPlan> {
+    scripted_with_schema(steps, schema())
+}
+
+fn scripted_with_schema(
+    steps: Vec<Vec<Step>>,
+    series_schema: Arc<SeriesSchema>,
+) -> Arc<dyn ExecutionPlan> {
+    TestChild::evaluated(series_schema, steps.len(), move |partition| {
+        futures::stream::iter(steps[partition].clone().into_iter().map(step_answer))
+    })
 }
 
 /// A task context whose memory pool is `pool`, so what the node charges can be read afterwards.
@@ -725,7 +717,37 @@ fn raw_metric(host: &str) -> SeriesLabels {
 struct RawPartition {
     chunks: Vec<RawSeriesChunk>,
     gate: Option<Arc<Switch>>,
+    /// Whether the gate also holds the chunks, not only the end.
     gate_chunks: bool,
+}
+
+impl RawPartition {
+    /// Hands `chunks` over and ends.
+    fn new(chunks: Vec<RawSeriesChunk>) -> Self {
+        Self {
+            chunks,
+            gate: None,
+            gate_chunks: false,
+        }
+    }
+
+    /// Hands `chunks` over, then holds its end until `gate` opens.
+    fn open_until(chunks: Vec<RawSeriesChunk>, gate: &Arc<Switch>) -> Self {
+        Self {
+            chunks,
+            gate: Some(Arc::clone(gate)),
+            gate_chunks: false,
+        }
+    }
+
+    /// Hands nothing over, not even its end, until `gate` opens.
+    fn held_by(chunks: Vec<RawSeriesChunk>, gate: &Arc<Switch>) -> Self {
+        Self {
+            chunks,
+            gate: Some(Arc::clone(gate)),
+            gate_chunks: true,
+        }
+    }
 }
 
 struct RawScript {
@@ -737,7 +759,6 @@ struct RawScript {
     ordering: SeriesOrdering,
     gate: Option<Arc<Switch>>,
     gate_chunks: bool,
-    fail_after_gate: bool,
 }
 
 impl Stream for RawScript {
@@ -759,11 +780,6 @@ impl Stream for RawScript {
             gate.wait(cx);
             return Poll::Pending;
         }
-        if std::mem::take(&mut self.fail_after_gate) {
-            return Poll::Ready(Some(Err(boxed(DataFusionError::Execution(
-                "late raw scripted failure".into(),
-            )))));
-        }
         Poll::Ready(None)
     }
 }
@@ -783,147 +799,57 @@ impl RawSeriesStream for RawScript {
     }
 }
 
-/// A child whose partitions hand over raw chunks, one partition per list.
-struct RawScripted {
+/// A child whose partitions hand over raw chunks with explicit labels.
+fn raw_scripted(partitions: Vec<RawPartition>) -> Arc<dyn ExecutionPlan> {
+    raw_scripted_with_ordering(partitions, SeriesOrdering::Contiguous)
+}
+
+fn raw_scripted_with_ordering(
     partitions: Vec<RawPartition>,
-    series_schema: Arc<SeriesSchema>,
+    ordering: SeriesOrdering,
+) -> Arc<dyn ExecutionPlan> {
+    let frame = common_query::series_frame::raw_series_frame_schema_with_ordering(
+        &raw_schema(),
+        &RawLabelSource::Explicit,
+        ordering,
+    )
+    .expect("a raw schema declares an explicit-label frame");
+    raw_child(frame, partitions, None, ordering)
+}
+
+/// A child whose frames name their labels by their key, as a region's scan does.
+fn raw_keyed(partitions: Vec<RawPartition>) -> Arc<dyn ExecutionPlan> {
+    let decode = host_decode();
+    let frame = common_query::series_frame::frame_schema_with(
+        &raw_schema(),
+        FrameLabelMode::Key,
+        Some(&decode),
+        SeriesOrdering::KeyThenTime,
+    )
+    .expect("a key schema declares a key frame and its ordering");
+    raw_child(frame, partitions, Some(decode), SeriesOrdering::KeyThenTime)
+}
+
+/// The stream's ordering must match the plan's frame: the sequence validator and the receiver both
+/// read it off the frame.
+fn raw_child(
+    frame: SchemaRef,
+    partitions: Vec<RawPartition>,
     decode: Option<LabelDecodeSpec>,
     ordering: SeriesOrdering,
-    fail_after_gate: bool,
-    properties: Arc<PlanProperties>,
-}
-
-impl RawScripted {
-    fn plan(partitions: Vec<RawPartition>) -> Arc<dyn ExecutionPlan> {
-        Self::plan_with_ordering(partitions, SeriesOrdering::Contiguous)
-    }
-
-    /// The child over `partitions` declaring `ordering` for its keys.
-    fn plan_with_ordering(
-        partitions: Vec<RawPartition>,
-        ordering: SeriesOrdering,
-    ) -> Arc<dyn ExecutionPlan> {
-        Self::plan_with_ordering_and_failure(partitions, ordering, false)
-    }
-
-    fn plan_with_ordering_and_failure(
-        partitions: Vec<RawPartition>,
-        ordering: SeriesOrdering,
-        fail_after_gate: bool,
-    ) -> Arc<dyn ExecutionPlan> {
-        let series_schema = raw_schema();
-        let frame = common_query::series_frame::raw_series_frame_schema_with_ordering(
-            &series_schema,
-            &store_api::region_engine::RawLabelSource::Explicit,
-            ordering,
-        )
-        .expect("a raw schema declares an explicit-label frame");
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(partitions.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Arc::new(Self {
-            partitions,
-            series_schema,
-            decode: None,
-            ordering,
-            fail_after_gate,
-            properties,
-        })
-    }
-
-    /// The child over `partitions` whose frames name their labels by their key instead.
-    ///
-    /// This is what a region hands the node when it scanned the series itself, so a test that
-    /// routes by labels has to start from it rather than from an already-labelled frame.
-    fn plan_keyed(partitions: Vec<RawPartition>) -> Arc<dyn ExecutionPlan> {
-        let series_schema = raw_schema();
-        let decode = host_decode();
-        let frame = common_query::series_frame::frame_schema_with(
-            &series_schema,
-            FrameLabelMode::Key,
-            Some(&decode),
-            SeriesOrdering::KeyThenTime,
-        )
-        .expect("a key schema declares a key frame and its ordering");
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(partitions.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Arc::new(Self {
-            partitions,
-            series_schema,
-            decode: Some(decode),
-            ordering: SeriesOrdering::KeyThenTime,
-            fail_after_gate: false,
-            properties,
-        })
-    }
-}
-
-impl fmt::Debug for RawScripted {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RawScripted")
-            .field("partitions", &self.partitions.len())
-            .finish()
-    }
-}
-
-impl DisplayAs for RawScripted {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "RawScripted: partitions={}", self.partitions.len())
-    }
-}
-
-impl ExecutionPlan for RawScripted {
-    fn name(&self) -> &str {
-        "RawScripted"
-    }
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a raw scripted child has no children");
-        Ok(self)
-    }
-    fn execute(
-        &self,
-        partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        let spec = self.partitions.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("raw child has no partition {partition}"))
-        })?;
+) -> Arc<dyn ExecutionPlan> {
+    TestChild::plan(frame, partitions.len(), move |partition| {
+        let spec = partitions[partition].clone();
         pack_raw_series(Box::pin(RawScript {
             chunks: spec.chunks.into_iter(),
-            schema: Arc::clone(&self.series_schema),
-            binding: store_api::region_engine::RawLabelSource::Explicit,
-            decode: self.decode.clone(),
-            // The packed batches have to declare what this child's own plan declares: the
-            // sequence validator and the receiver both read the ordering off the frame, so a
-            // stream that reported a different one would be validated under the wrong contract.
-            ordering: self.ordering,
+            schema: raw_schema(),
+            binding: RawLabelSource::Explicit,
+            decode: decode.clone(),
+            ordering,
             gate: spec.gate,
             gate_chunks: spec.gate_chunks,
-            fail_after_gate: self.fail_after_gate,
         }))
-    }
+    })
 }
 
 /// Every output partition of a raw plan, decoded, with the error it ended with if any.
@@ -953,11 +879,12 @@ async fn drain_raw_all(
 /// unroutable, which is the shape the matching policies exist for.
 #[tokio::test]
 async fn a_key_labelled_raw_input_is_routed() {
-    let child = RawScripted::plan_keyed(vec![RawPartition {
-        chunks: vec![keyed_raw_chunk("a", &[1], vec![Some(1.0)], true)],
-        gate: None,
-        gate_chunks: false,
-    }]);
+    let child = raw_keyed(vec![RawPartition::new(vec![keyed_raw_chunk(
+        "a",
+        &[1],
+        vec![Some(1.0)],
+        true,
+    )])]);
     let plan = Arc::new(raw_node(child, 2));
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
     let outputs = drain_raw_all(&plan, &context).await;
@@ -984,31 +911,21 @@ async fn a_key_labelled_raw_input_is_routed() {
 /// series would. Their labels are only readable after decoding, so this fails if the node routes
 /// before it decodes: the pieces would then land in different owners instead of joining.
 ///
-/// What the owner publishes is one identity, but its frame may present that identity as several
-/// chunks: a merge keeps the source sample segments, and the frame cannot span a segment boundary.
-/// What the consumer relies on is that the pieces of one label set arrive together and that only
-/// the last of them closes the identity.
+/// The frame may present the merged identity as several chunks, one per source segment; only the
+/// last closes it.
 #[tokio::test]
 async fn matching_routes_a_key_labelled_input_by_its_decoded_labels() {
     let policy = MatchingLabels::On(vec![Arc::from("host")]);
-    let child = RawScripted::plan_keyed(vec![
-        RawPartition {
-            chunks: vec![
-                // `is_last` closes this input's contribution, not the series: the other input
-                // still holds a piece of `host="a"`, and the two must reach one owner.
-                keyed_raw_chunk("a", &[1], vec![Some(1.0)], true),
-            ],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![
-                keyed_raw_chunk("a", &[2], vec![Some(3.0)], true),
-                keyed_raw_chunk("b", &[1], vec![Some(2.0)], true),
-            ],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_keyed(vec![
+        RawPartition::new(vec![
+            // `is_last` closes this input's contribution, not the series: the other input
+            // still holds a piece of `host="a"`, and the two must reach one owner.
+            keyed_raw_chunk("a", &[1], vec![Some(1.0)], true),
+        ]),
+        RawPartition::new(vec![
+            keyed_raw_chunk("a", &[2], vec![Some(3.0)], true),
+            keyed_raw_chunk("b", &[1], vec![Some(2.0)], true),
+        ]),
     ]);
     let plan = Arc::new(
         raw_node_with_routing(child, 2, SeriesRouting::Matching(policy))
@@ -1055,17 +972,9 @@ async fn matching_routes_a_key_labelled_input_by_its_decoded_labels() {
 /// decode them to publish them.
 #[tokio::test]
 async fn raw_primary_key_still_groups_a_key_labelled_input_by_its_key() {
-    let child = RawScripted::plan_keyed(vec![
-        RawPartition {
-            chunks: vec![keyed_raw_chunk("a", &[1], vec![Some(1.0)], true)],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![keyed_raw_chunk("a", &[2], vec![Some(3.0)], true)],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_keyed(vec![
+        RawPartition::new(vec![keyed_raw_chunk("a", &[1], vec![Some(1.0)], true)]),
+        RawPartition::new(vec![keyed_raw_chunk("a", &[2], vec![Some(3.0)], true)]),
     ]);
     let plan = Arc::new(raw_node(child, 2));
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
@@ -1714,15 +1623,9 @@ async fn aggregate_state_router_cancelled_consumer_releases_queued_charge() {
 
 /// A router that reads its child's chunks keeps the child's charge on the groups it hands over.
 ///
-/// A `StateChunk::Row` is a zero-copy slice of the batch it was decoded out of, and `state_bytes`
-/// bills only the slice: the parent's buffers are charged to the child's publication, and they are
-/// live for exactly as long as a group cut from it is. A router that released that charge once it had
-/// charged its own figures would leave those buffers charged to nobody while a consumer still holds
-/// them - which is what the frame path avoids by sharing one charge across every row of a batch.
-///
-/// The figure is read at the moment only the group is left: the stream that produced it, the router
-/// and the region under it are gone, so what the pool still counts is what the held group accounts
-/// for.
+/// A `StateChunk::Row` is a zero-copy slice of its parent batch and `state_bytes` bills only the
+/// slice, so the parent's charge must live as long as any row cut from it. The figure is read once the
+/// streams, the router and the region are gone and only the held row is left.
 #[tokio::test]
 async fn a_chunk_fed_state_router_holds_the_parent_batch_until_its_row_is_dropped() {
     const GROUPS: usize = 32;
@@ -1834,14 +1737,8 @@ async fn a_chunk_fed_state_router_holds_the_parent_batch_until_its_row_is_droppe
     );
 }
 
-/// Every contribution of a duplicated state input survives the chunk path as it does the frame path.
-///
-/// `aggregate_state_router_slices_and_preserves_group_validity` states the rule for a frame: two
-/// producers contributing one group at the same grid point are two rows the owner forwards, never a
-/// duplicate collapsed into one. A chunk input is routed by the same rule - the form of the
-/// publication is not the identity of a contribution - so the twin below is that fixture read as
-/// chunks, through `execute_series`, and it has to count the same four rows with the overlapping
-/// point counted twice.
+/// Two producers contributing one group at the same grid point are two rows on the chunk path too,
+/// never a duplicate collapsed into one.
 #[tokio::test]
 async fn a_duplicated_state_input_survives_the_chunk_path_as_it_does_the_frame_path() {
     let series = schema();
@@ -1953,9 +1850,8 @@ async fn a_duplicated_state_input_survives_the_chunk_path_as_it_does_the_frame_p
 /// path has to make the same check: a publication of another kind, layout or grid names state this
 /// node's owners would merge as theirs, which is not a merge any declaration allows.
 ///
-/// The reader is driven directly because no real producer can make that publication: every node in
-/// the chain publishes the same declaration it hands over, which is what makes the check a guard
-/// rather than a filter on ordinary input.
+/// The reader is driven directly because no real producer publishes a declaration other than the
+/// one it hands over.
 #[tokio::test]
 async fn a_state_router_refuses_a_chunk_of_another_state() {
     let series = schema();
@@ -2126,7 +2022,6 @@ async fn drain(
     .await
 }
 
-/// The output partition of `plan` at `partition`, as the frame stream a consumer reads.
 /// The evaluated view of one owner publication, for tests that drive the internal stream.
 fn evaluated(output: ReadyOutput) -> (Series, bool) {
     match output {
@@ -2135,26 +2030,9 @@ fn evaluated(output: ReadyOutput) -> (Series, bool) {
     }
 }
 
-fn output(
-    plan: &Arc<dyn ExecutionPlan>,
-    partition: usize,
-    context: &Arc<TaskContext>,
-) -> SendableEvaluatedSeriesStream {
-    unpack_evaluated_series(
-        plan.execute(partition, Arc::clone(context))
-            .expect("the output executes"),
-        None,
-    )
-    .expect("the output declares an evaluated frame")
-}
-
-/// The output partition of `plan` at `partition`, for a test that keeps the node itself.
-///
-/// [`execution`] reaches the read through the node rather than through the plan a consumer would hold,
-/// so a test that has to look at the tasks behind an output claims it here instead of coercing the
-/// node to the plan it is: the two are the same call, one on a reference the test already has.
-fn output_of(
-    plan: &Arc<SeriesRepartitionExec>,
+/// The output partition of `plan` at `partition`, as the frame stream a consumer reads.
+fn output<P: ExecutionPlan + ?Sized>(
+    plan: &Arc<P>,
     partition: usize,
     context: &Arc<TaskContext>,
 ) -> SendableEvaluatedSeriesStream {
@@ -2187,20 +2065,10 @@ fn summaries(chunks: &[(Series, bool)]) -> Vec<(String, Option<usize>, usize, bo
     chunks.iter().map(summary).collect()
 }
 
-/// Asserts that every chain `chunks` hands over is whole, in the terms the frame validator reads a
-/// chain in.
-///
-/// A chunk that leaves a series open must be followed by the same series' next chunk, at a position
-/// after the last one that chain carried. Another series' chunk in between is what a merge downstream
-/// cannot repair, since it would have to hold two open series to read either; a position that does not
-/// advance is a chunk the merge would have to reorder to read. Ending with a chain open fails too,
-/// because that means the finality of a chunk was lost on the way, and a chunk of no rows fails unless
-/// it is the closing chunk of the chain it belongs to - that being the shape a series ends in when
-/// nothing of it is left.
-///
-/// Identity here is the label set the frame carries and not its rendering: two label sets that print
-/// the same are still two series to a merge - an empty label value is not printed - so comparing the
-/// displayed labels would accept a stream that changed identity mid-chain.
+/// Asserts that every chain `chunks` hands over is whole, as the frame validator reads one: an open
+/// chain is continued by the same identity at an advancing position, no chain is left open, and a
+/// chunk of no rows closes its chain. Identity is the label set, not its rendering, since an empty
+/// label value is not printed.
 fn assert_chains_are_whole(chunks: &[(Series, bool)]) {
     // What the validator keeps of a chain it has not seen close: the identity it opened with, and the
     // last position it carried.
@@ -2307,7 +2175,7 @@ fn labels_elsewhere(routing: &Routing, other: &SeriesLabels) -> SeriesLabels {
 /// the plan can run.
 #[test]
 fn construction_rejects_a_zero_output_count_and_a_plain_child() {
-    let none = SeriesRepartitionExec::try_new(Scripted::plan(vec![Vec::new()]), 0)
+    let none = SeriesRepartitionExec::try_new(scripted(vec![Vec::new()]), 0)
         .expect_err("a node has to have an output");
     assert!(
         none.to_string().contains("at least one output partition"),
@@ -2323,7 +2191,7 @@ fn construction_rejects_a_zero_output_count_and_a_plain_child() {
     );
 }
 
-/// T1: two partitions each hold a piece of one canonical label set, and both pieces reach the output
+/// Two partitions each hold a piece of one canonical label set, and both pieces reach the output
 /// that label set hashes to; another label set reaches the output its own hash names.
 #[tokio::test]
 async fn pieces_of_one_label_set_meet_on_one_output() {
@@ -2337,7 +2205,7 @@ async fn pieces_of_one_label_set_meet_on_one_output() {
     );
     // One label set split over the child's two partitions: the first piece opens and closes on its
     // own, the second continues at a later position. Neither piece alone is the series.
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         vec![
             Step::chunk(chunk(shared.clone(), 0, 2, false)),
             Step::chunk(chunk(shared.clone(), 0, 0, true)),
@@ -2394,17 +2262,15 @@ async fn pieces_of_one_label_set_meet_on_one_output() {
     );
 }
 
-/// T2: two chains of one label set cross the node whole, in the order the read reached them, and a
-/// closing chunk that carries no row survives the round trip.
+/// An input whose only contribution to an identity is an empty closing chunk adds no second close:
+/// the identity is published once, with the other input's rows, and a multi-chunk chain of another
+/// identity merges whole beside it.
 #[tokio::test]
-async fn chains_cross_the_node_whole_and_a_closing_chunk_survives() {
+async fn an_empty_close_from_one_input_adds_no_second_close() {
     let routing = Routing::new(2);
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
-    // Both of these chains hash to the same output, so a node that routed chunk by chunk without
-    // reading one chain to its end would interleave them there - which is the failure this test is
-    // built to see.
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         vec![
             Step::chunk(chunk(shared.clone(), 0, 2, false)),
             Step::chunk(chunk(shared.clone(), 2, 2, true)),
@@ -2418,15 +2284,14 @@ async fn chains_cross_the_node_whole_and_a_closing_chunk_survives() {
     let plan: Arc<dyn ExecutionPlan> = node(child, 2);
 
     let outputs = drain(&plan, &SessionContext::default().task_ctx()).await;
-    let shared_output = routing.output(&shared);
-    let chunks = outputs
-        .into_iter()
-        .nth(shared_output)
-        .expect("an output per partition")
+    let shared_chunks = outputs[routing.output(&shared)]
+        .as_ref()
         .expect("the output decodes");
-    assert_chains_are_whole(&chunks);
-
-    assert_output_contract(&chunks, &[(shared.clone(), vec![0, 1, 2, 3, 8, 9])]);
+    assert_output_contract(shared_chunks, &[(shared.clone(), vec![0, 1, 2, 3, 8, 9])]);
+    let other_chunks = outputs[routing.output(&other)]
+        .as_ref()
+        .expect("the output decodes");
+    assert_output_contract(other_chunks, &[(other.clone(), vec![0])]);
 }
 
 /// An unread output does not prevent routing to another owner, and a completed series is readable
@@ -2438,9 +2303,7 @@ async fn an_unread_owner_does_not_stall_routing_and_outputs_publish_incrementall
     let other = labels_elsewhere(&routing, &shared);
     let stalled = routing.output(&shared);
     let moving = routing.output(&other);
-    // More chains than one queue can hold, so the producer has to stop mid-read rather than finish.
-    let chains = TEST_FIXTURE_VOLUME + 2;
-    let completed = (0..chains)
+    let completed = (0..6)
         .map(|index| labels(&format!("unread-{index}")))
         .filter(|metric| routing.output(metric) == stalled)
         .collect::<Vec<_>>();
@@ -2455,7 +2318,7 @@ async fn an_unread_owner_does_not_stall_routing_and_outputs_publish_incrementall
         .collect::<Vec<_>>();
     steps.push(Step::chunk(chunk(other.clone(), 0, 1, true)));
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![GatedPartition {
             before: steps,
             after: Vec::new(),
@@ -2526,7 +2389,7 @@ async fn an_unread_owner_does_not_stall_routing_and_outputs_publish_incrementall
     );
 }
 
-/// An exactly full output frame releases its completed identity before the next poll yields.
+/// An output frame filled to its row budget releases its completed identity before the next poll.
 #[tokio::test]
 async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_open() {
     let metric = labels("exact-full-frame");
@@ -2559,7 +2422,7 @@ async fn exact_full_frame_releases_completed_identity_while_other_chains_stay_op
             }
         })
         .collect();
-    let child = Gated::plan(
+    let child = gated(
         partitions,
         Arc::clone(&switch),
         Arc::new(AtomicUsize::new(0)),
@@ -2610,7 +2473,7 @@ async fn absent_identity_waits_for_normal_eof_before_publishing_other_input_chai
     let other = labels_routed_to(1, 2).remove(0);
     let input_zero = Arc::new(Switch::default());
     let input_one = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition {
                 before: vec![Step::chunk(chunk(metric.clone(), 0, 2, true))],
@@ -2628,7 +2491,7 @@ async fn absent_identity_waits_for_normal_eof_before_publishing_other_input_chai
     );
     let plan = node(child, 2);
     let context = SessionContext::default().task_ctx();
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     assert!(
         futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Ready(true),
@@ -2699,14 +2562,14 @@ async fn completed_identity_is_published_before_inputs_finish() {
             }
         })
         .collect::<Vec<_>>();
-    let child = Gated::plan(
+    let child = gated(
         partitions,
         Arc::clone(&switch),
         Arc::new(AtomicUsize::new(0)),
     );
     let plan = node(child, 2);
     let owner = routing.output(&metric);
-    let mut stream = output_of(&plan, owner, &context);
+    let mut stream = output(&plan, owner, &context);
     // Each of the three held fragments is two float rows, so what they keep between them is six
     // values: that is the payload the charge has to cover once A is handed off.
     let held_rows = 3 * 2;
@@ -2783,7 +2646,7 @@ async fn completed_identity_is_published_before_inputs_finish() {
 async fn complete_disjoint_publishes_before_gated_input_contributes_or_eof() {
     let metric = labels("disjoint-early");
     let gate = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::open(vec![Step::chunk(chunk(metric.clone(), 0, 1, true))]),
             GatedPartition {
@@ -2797,7 +2660,7 @@ async fn complete_disjoint_publishes_before_gated_input_contributes_or_eof() {
     );
     let plan = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(child, 1).unwrap());
     let context = SessionContext::default().task_ctx();
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     let first = tokio::time::timeout(
         Duration::from_secs(10),
         futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
@@ -2826,7 +2689,7 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
     let grid = grid();
     let raw_schema = raw_schema();
     let raw = NativeType::Samples(Arc::clone(&raw_schema));
-    let output = NativeType::Samples(Arc::new(SeriesSchema {
+    let output_type = NativeType::Samples(Arc::new(SeriesSchema {
         fields: Arc::clone(&raw_schema.fields),
         eval_grid: Some(Arc::clone(&grid)),
     }));
@@ -2837,6 +2700,7 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
                     source_index: 0,
                     output: raw.clone(),
                     ordering: datatypes::series::SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -2848,7 +2712,7 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
                 output_grid: Arc::clone(&grid),
             },
         },
-        output: output.clone(),
+        output: output_type.clone(),
     })
     .unwrap();
     let frame_schema = common_query::series_frame::raw_series_frame_schema_with_ordering(
@@ -2880,23 +2744,15 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
     )
     .unwrap();
     let open = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "instant",
-                Some(labels("instant")),
-                &[0],
-                vec![Some(1.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: Vec::new(),
-            gate: Some(Arc::clone(&open)),
-            gate_chunks: false,
-        },
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "instant",
+            Some(labels("instant")),
+            &[0],
+            vec![Some(1.0)],
+            true,
+        )]),
+        RawPartition::open_until(Vec::new(), &open),
     ]);
     let fused = logical
         .to_execution_plan(vec![(
@@ -2907,7 +2763,7 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
         .unwrap();
     let routed = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(fused, 1).unwrap());
     let context = SessionContext::default().task_ctx();
-    let mut stream = output_of(&routed, 0, &context);
+    let mut stream = output(&routed, 0, &context);
     let first = tokio::time::timeout(
         Duration::from_secs(10),
         futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
@@ -2927,7 +2783,7 @@ async fn fused_instant_complete_disjoint_publishes_before_other_input_eof() {
 async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
     let metric = labels("disjoint-early");
     let gate = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::open(vec![Step::chunk(chunk(metric.clone(), 0, 1, true))]),
             GatedPartition {
@@ -2941,7 +2797,7 @@ async fn merge_inputs_waits_for_gated_input_before_publishing_identity() {
     );
     let plan = Arc::new(SeriesRepartitionExec::try_new(child, 1).unwrap());
     let context = SessionContext::default().task_ctx();
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     assert!(
         futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Ready(true),
@@ -2984,7 +2840,7 @@ async fn complete_disjoint_memory_does_not_grow_with_published_identity_history(
         .collect();
     let finish_first = Arc::new(Switch::default());
     let gate_other = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition {
                 before: steps,
@@ -3003,7 +2859,7 @@ async fn complete_disjoint_memory_does_not_grow_with_published_identity_history(
     let pool = Arc::new(GreedyMemoryPool::new(MEMORY_BUDGET));
     let context = task_context(&pool);
     let plan = Arc::new(SeriesRepartitionExec::try_new_complete_disjoint(child, 1).unwrap());
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     finish_first.open();
     let drain = async {
         for index in 0..IDENTITIES {
@@ -3042,10 +2898,8 @@ async fn complete_disjoint_memory_does_not_grow_with_published_identity_history(
         "the input remains live after its identities drain"
     );
 
-    // The previous implementation retained each published identity key and its history reservation
-    // until stream teardown. This lower bound excludes the group/map overhead, making it conservative:
-    // 2,000 host values of 1,019 bytes alone exceed 1.9 MiB. The 4 MiB pool allows transient queued chains, but the
-    // fully drained state must be far below the retained-history charge.
+    // Retaining every published key would hold at least the 2,000 host values of 1,019 bytes, over
+    // 1.9 MiB. The 4 MiB pool admits that, so the bound below is what catches it.
     let old_history_lower_bound = IDENTITIES * (LABEL_VALUE_LEN - 5);
     assert!(old_history_lower_bound > MEMORY_BUDGET / 4);
     assert!(
@@ -3105,10 +2959,10 @@ async fn single_fragment_large_identity_fits_finite_payload_budget() {
     let pool = Arc::new(GreedyMemoryPool::new(budget));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan_with_schema(vec![vec![Step::Chunk(series, true)]], long_schema),
+        scripted_with_schema(vec![vec![Step::Chunk(series, true)]], long_schema),
         1,
     );
-    let mut output = output_of(&plan, 0, &context);
+    let mut output = output(&plan, 0, &context);
     let (chunks, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output))
         .await
         .expect("single-fragment identity fits its finite pool");
@@ -3138,7 +2992,7 @@ async fn single_fragment_large_identity_fits_finite_payload_budget() {
 async fn eof_before_first_identity_contribution_makes_group_ready() {
     let metric = labels("late-first-chain");
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::open(Vec::new()),
             GatedPartition::held(vec![Step::chunk(chunk(metric.clone(), 7, 1, true))]),
@@ -3148,7 +3002,7 @@ async fn eof_before_first_identity_contribution_makes_group_ready() {
     );
     let plan = node(child, 1);
     let context = SessionContext::default().task_ctx();
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     assert!(
         futures::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Ready(true),
@@ -3165,14 +3019,14 @@ async fn eof_before_first_identity_contribution_makes_group_ready() {
     assert_output_contract(&chunks, &[(metric, vec![7])]);
 }
 
-/// T3, second half: what the producer queues is charged to the execution's pool, and dropping the
+/// What the producer queues is charged to the execution's pool, and dropping the
 /// execution releases it.
 #[tokio::test]
 async fn dropping_the_execution_releases_what_the_producer_reserved() {
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
     let shared = labels("web-1");
-    let child = Scripted::plan(vec![vec![
+    let child = scripted(vec![vec![
         Step::chunk(chunk(shared.clone(), 0, 1, false)),
         Step::chunk(chunk(shared.clone(), 1, 1, false)),
         Step::chunk(chunk(shared.clone(), 2, 1, true)),
@@ -3215,13 +3069,12 @@ async fn dropping_the_execution_releases_what_the_producer_reserved() {
     });
 }
 
-/// T5: one output is the same node, not a special case - every chunk arrives, in one chain after
-/// another, with nothing filtered out.
+/// With one output every chunk arrives, chains whole, with nothing filtered out.
 #[tokio::test]
 async fn one_output_keeps_every_chunk_and_its_chains_whole() {
     let shared = labels("web-1");
     let other = labels("elsewhere-1");
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         vec![
             Step::chunk(chunk(shared.clone(), 0, 2, false)),
             Step::chunk(chunk(shared.clone(), 2, 2, true)),
@@ -3252,10 +3105,6 @@ async fn one_output_keeps_every_chunk_and_its_chains_whole() {
 }
 
 /// A switch a test opens to let gated input streams produce.
-///
-/// Opening it wakes the streams already parked, and a stream polled after the opening sees it
-/// straight away: registering before the second read is what makes an opening that lands between the
-/// two impossible to lose.
 #[derive(Default)]
 struct Switch {
     open: AtomicBool,
@@ -3289,7 +3138,7 @@ impl Switch {
     }
 }
 
-/// One partition of a [`Gated`] child: what it hands over at once, and what it holds back.
+/// One partition of a [`gated`] child: what it hands over at once, and what it holds back.
 /// `switch` overrides the child's shared gate when a test needs independent input progress.
 #[derive(Clone, Default)]
 struct GatedPartition {
@@ -3308,7 +3157,7 @@ impl GatedPartition {
         }
     }
 
-    /// A partition that hands over `steps` as soon as it is polled.
+    /// A partition that hands over `steps` at once; its end still waits for the switch.
     fn open(steps: Vec<Step>) -> Self {
         Self {
             before: steps,
@@ -3318,123 +3167,34 @@ impl GatedPartition {
     }
 }
 
-/// A child whose partitions hold their second half back until `switch` is opened.
-///
-/// The gate is how a test states that the read starts only after the plan is gone: the input is a
-/// real source that has not produced yet, not one that has already answered before the interesting
-/// moment. `dropped` counts the streams a consumer let go of, which is how a test sees the read
-/// cancelling the child it was reading.
-struct Gated {
+/// A child whose partitions hold their `after` steps and their end until their switch opens.
+/// `dropped` counts the partition streams dropped, which is how a test sees the read cancel its child.
+fn gated(
+    partitions: Vec<GatedPartition>,
+    switch: Arc<Switch>,
+    dropped: Arc<AtomicUsize>,
+) -> Arc<dyn ExecutionPlan> {
+    gated_with_schema(partitions, switch, dropped, schema())
+}
+
+fn gated_with_schema(
     partitions: Vec<GatedPartition>,
     switch: Arc<Switch>,
     dropped: Arc<AtomicUsize>,
     series_schema: Arc<SeriesSchema>,
-    properties: Arc<PlanProperties>,
+) -> Arc<dyn ExecutionPlan> {
+    TestChild::evaluated(series_schema, partitions.len(), move |partition| {
+        let steps = partitions[partition].clone();
+        GatedScript {
+            before: steps.before.into_iter(),
+            after: steps.after.into_iter(),
+            switch: steps.switch.unwrap_or_else(|| Arc::clone(&switch)),
+            dropped: Arc::clone(&dropped),
+        }
+    })
 }
 
-impl Gated {
-    /// The child over `partitions`, gated on `switch` and counting drops in `dropped`.
-    fn plan(
-        partitions: Vec<GatedPartition>,
-        switch: Arc<Switch>,
-        dropped: Arc<AtomicUsize>,
-    ) -> Arc<dyn ExecutionPlan> {
-        Self::plan_with_schema(partitions, switch, dropped, schema())
-    }
-
-    /// The same child over an explicit schema, for trees with more than one field.
-    fn plan_with_schema(
-        partitions: Vec<GatedPartition>,
-        switch: Arc<Switch>,
-        dropped: Arc<AtomicUsize>,
-        series_schema: Arc<SeriesSchema>,
-    ) -> Arc<dyn ExecutionPlan> {
-        let frame = pack_evaluated_series(
-            Box::pin(futures::stream::empty()),
-            Arc::clone(&series_schema),
-        )
-        .expect("an evaluated schema declares a frame")
-        .schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(partitions.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Arc::new(Self {
-            partitions,
-            switch,
-            dropped,
-            series_schema,
-            properties,
-        })
-    }
-}
-
-impl fmt::Debug for Gated {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Gated")
-            .field("partitions", &self.partitions.len())
-            .finish()
-    }
-}
-
-impl DisplayAs for Gated {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "Gated: partitions={}", self.partitions.len())
-    }
-}
-
-impl ExecutionPlan for Gated {
-    fn name(&self) -> &str {
-        "Gated"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a gated child has no children");
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        let steps = self.partitions.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("gated child has no partition {partition}"))
-        })?;
-        let switch = steps.switch.unwrap_or_else(|| Arc::clone(&self.switch));
-        pack_evaluated_series(
-            Box::pin(GatedScript {
-                before: steps.before.into_iter(),
-                after: steps.after.into_iter(),
-                switch,
-                dropped: Arc::clone(&self.dropped),
-            }),
-            Arc::clone(&self.series_schema),
-        )
-    }
-}
-
-/// One partition of a [`Gated`] child.
+/// One partition of a [`gated`] child.
 struct GatedScript {
     before: std::vec::IntoIter<Step>,
     after: std::vec::IntoIter<Step>,
@@ -3466,112 +3226,23 @@ impl Drop for GatedScript {
     }
 }
 
-/// The tokio task that first polled each partition of a [`Recording`] child.
+/// The tokio task that first polled each partition of a [`recording`] child.
 type ReadTasks = Arc<Mutex<Vec<Option<tokio::task::Id>>>>;
 
-/// A child whose partitions answer scripted steps, recording the task that first polls each one.
-///
-/// A partition count says how many parts a plan declares, not how many tasks compute them: one task
-/// polling every partition in turn declares the same number. What is recorded here is the task
-/// itself, read from [`tokio::task::try_id`] inside the poll - which is where a child partition is
-/// really read, and hence what the partition count actually bought.
-struct Recording {
-    steps: Vec<Vec<Step>>,
-    polled: ReadTasks,
-    series_schema: Arc<SeriesSchema>,
-    properties: Arc<PlanProperties>,
+/// A child whose partitions answer `steps`, recording the task that first polls each one.
+fn recording(steps: Vec<Vec<Step>>) -> (Arc<dyn ExecutionPlan>, ReadTasks) {
+    let polled: ReadTasks = Arc::new(Mutex::new(vec![None; steps.len()]));
+    let record = Arc::clone(&polled);
+    let child = TestChild::evaluated(schema(), steps.len(), move |partition| RecordingScript {
+        partition,
+        steps: steps[partition].clone().into_iter(),
+        polled: Arc::clone(&record),
+        recorded: false,
+    });
+    (child, polled)
 }
 
-impl Recording {
-    /// The child over `steps`, one partition per list, and the record of which task polled each.
-    fn plan(steps: Vec<Vec<Step>>) -> (Arc<dyn ExecutionPlan>, ReadTasks) {
-        let polled: ReadTasks = Arc::new(Mutex::new(vec![None; steps.len()]));
-        let series_schema = schema();
-        let frame = pack_evaluated_series(
-            Box::pin(futures::stream::empty()),
-            Arc::clone(&series_schema),
-        )
-        .expect("an evaluated schema declares a frame")
-        .schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(steps.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        let child = Arc::new(Self {
-            steps,
-            polled: Arc::clone(&polled),
-            series_schema,
-            properties,
-        });
-        (child, polled)
-    }
-}
-
-impl fmt::Debug for Recording {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Recording")
-            .field("partitions", &self.steps.len())
-            .finish()
-    }
-}
-
-impl DisplayAs for Recording {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "Recording: partitions={}", self.steps.len())
-    }
-}
-
-impl ExecutionPlan for Recording {
-    fn name(&self) -> &str {
-        "Recording"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a recording child has no children");
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        let steps = self.steps.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("recording child has no partition {partition}"))
-        })?;
-        pack_evaluated_series(
-            Box::pin(RecordingScript {
-                partition,
-                steps: steps.into_iter(),
-                polled: Arc::clone(&self.polled),
-                recorded: false,
-            }),
-            Arc::clone(&self.series_schema),
-        )
-    }
-}
-
-/// One partition of a [`Recording`] child.
+/// One partition of a [`recording`] child.
 struct RecordingScript {
     partition: usize,
     steps: std::vec::IntoIter<Step>,
@@ -3617,9 +3288,6 @@ fn execution(plan: &Arc<SeriesRepartitionExec>) -> Arc<SharedExecution> {
 }
 
 /// Whether every input task of the read has stopped.
-///
-/// There is one task per input partition and no single producer, so "the read stopped" is what has to
-/// be read off the tasks themselves: none of them is still running.
 fn producer_stopped(execution: &SharedExecution) -> bool {
     execution.running.lock().unwrap().inputs.live() == 0
 }
@@ -3647,13 +3315,8 @@ async fn evaluated_terminal_error(
     }
 }
 
-/// Everything `stream` hands over until it ends: the chunks it delivered and the errors it reported.
-///
-/// Reading past the first error is what a test of the failure path needs. An error item is terminal,
-/// so a stream that reports one and then answers again is what these tests are looking for - and so
-/// is one that ends without ever reporting one, which is the clean end a failed read must not produce.
-/// It also assumes the stream does end: a failure that leaves an output waiting for a chunk that will
-/// never come is a hang, and the caller's timeout is what turns that into a failure.
+/// Everything `stream` hands over until it ends: the chunks it delivered and the errors it reported,
+/// read past the first error so a non-terminal error shows up. A hang is the caller's timeout to catch.
 async fn until_end(
     stream: &mut SendableEvaluatedSeriesStream,
 ) -> (Vec<(Series, bool)>, Vec<String>) {
@@ -3668,22 +3331,13 @@ async fn until_end(
     }
 }
 
-/// the read drives each input partition on a task of its own.
-///
-/// The child records the task that first polls each of its partitions, and what is asserted is that
-/// the two partitions were polled by two distinct tasks, neither of them the consumer's. That is the
-/// property the node provides - one task per child partition - and it is what a partition count on
-/// its own cannot say: one task polling every partition in turn declares the same count.
-///
-/// Two distinct tasks is deliberately not a claim about simultaneous wall-clock execution: the two
-/// tasks may share a worker thread and be polled one after the other, and the read is correct either
-/// way. Nor does the assertion need two threads to be free at the same instant, which is what ties it
-/// to the scheduling of the runtime the read runs on rather than to the read. What a read that drove
-/// the partitions from one task would record instead is one id for both, or the consumer's own.
+/// The read drives each input partition on a task of its own: the two partitions are first polled by
+/// two distinct tasks, neither of them the consumer's. This does not require the tasks to run at the
+/// same instant.
 #[tokio::test]
 async fn every_input_partition_is_read_on_a_task_of_its_own() {
     let shared = labels("web-1");
-    let (child, polled) = Recording::plan(vec![
+    let (child, polled) = recording(vec![
         vec![Step::chunk(chunk(shared.clone(), 0, 1, true))],
         vec![Step::chunk(chunk(shared.clone(), 4, 1, true))],
     ]);
@@ -3732,13 +3386,9 @@ async fn every_input_partition_is_read_on_a_task_of_its_own() {
     assert_eq!(1, chunks.iter().filter(|(_, closed)| *closed).count());
 }
 
-/// the streams own the read, so dropping the plan does not truncate them.
-///
-/// The input produces nothing at all until the switch is opened, and the switch is opened only after
-/// every plan reference is gone. Before that, an output is polled once and delivers nothing, which is
-/// what makes the read that follows a read of a plan that no longer exists: if dropping the plan had
-/// aborted the producer, the outputs would end here - the answer would be missing every chunk rather
-/// than late.
+/// The streams own the read, so dropping the plan does not truncate them. The input produces nothing
+/// until every plan reference is gone, as `execute_stream_partitioned` drops the plan after handing
+/// out the streams.
 #[tokio::test]
 async fn dropping_the_plan_leaves_the_read_to_its_streams() {
     let routing = Routing::new(2);
@@ -3746,7 +3396,7 @@ async fn dropping_the_plan_leaves_the_read_to_its_streams() {
     let other = labels_elsewhere(&routing, &shared);
     let switch = Arc::new(Switch::default());
     let dropped = Arc::new(AtomicUsize::new(0));
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::held(vec![
                 Step::chunk(chunk(shared.clone(), 0, 2, false)),
@@ -3812,7 +3462,7 @@ async fn dropping_the_plan_leaves_the_read_to_its_streams() {
 async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     let first_metric = labels("eof-ready-first");
     let second_metric = labels("eof-ready-second");
-    let child = Scripted::plan(vec![vec![
+    let child = scripted(vec![vec![
         Step::chunk(chunk(first_metric.clone(), 0, 1, true)),
         Step::chunk(chunk(second_metric.clone(), 0, 1, true)),
     ]]);
@@ -3836,6 +3486,7 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
         1,
         SeriesOrdering::Contiguous,
         super::IdentityCompletion::MergeInputs,
+        false,
     );
     wait_until("both identities and EOF are queued", || {
         producer_stopped(&shared)
@@ -3873,12 +3524,8 @@ async fn eof_readies_two_groups_but_poll_merges_one_at_a_time() {
     assert_eq!(0, pool.reserved(), "finished stream releases all charges");
 }
 
-/// when every output is dropped the read stops, even though the plan is still alive.
-///
-/// The plan is kept for the whole test, as a metrics collector holding a plan would keep it: what
-/// stops the read is the outputs going away, not the plan being freed. Asserted are the three things
-/// that has to release - the reading task, the child it was reading, and the memory the read
-/// reserved.
+/// Dropping every output stops the read and releases its task, its child and its memory, while the
+/// plan stays alive as a metrics collector would keep it.
 #[tokio::test]
 async fn dropping_every_output_stops_the_read_and_releases_it() {
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
@@ -3886,11 +3533,12 @@ async fn dropping_every_output_stops_the_read_and_releases_it() {
     let switch = Arc::new(Switch::default());
     let dropped = Arc::new(AtomicUsize::new(0));
     let shared = labels("web-1");
-    // More closed chains than the two outputs can queue, so the read cannot finish on its own.
-    let steps = (0..TEST_FIXTURE_VOLUME * 3)
+    // The switch is never opened, so both partitions hold their end and the read cannot finish on
+    // its own.
+    let steps = (0..12)
         .map(|index| Step::chunk(chunk(shared.clone(), index, 1, true)))
         .collect::<Vec<_>>();
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::open(steps.clone()),
             GatedPartition::open(steps),
@@ -3929,30 +3577,31 @@ async fn dropping_every_output_stops_the_read_and_releases_it() {
     );
 }
 
-/// a child failure is a terminal item on every output, and the end comes after it.
-///
-/// The second half matters as much as the first: an output that reports the failure and then answers
-/// again would be a stream whose error was not terminal, and one that answers with a chunk before the
-/// error is already covered by the contents. What must never happen is a clean end in place of the
-/// failure, so the error is required on every output.
+/// A partition that fails with its chain open ends every output with the error, never a clean end,
+/// though its peer ended normally; nothing is answered after the error. Three outputs make sure the
+/// error is not only the fate of the output the failed chain was routed to.
 #[tokio::test]
 async fn a_child_failure_is_terminal_on_every_output() {
-    let shared = labels("web-1");
-    let child = Scripted::plan(vec![
-        vec![Step::chunk(chunk(shared.clone(), 0, 2, true)), Step::Error],
-        vec![Step::chunk(chunk(shared.clone(), 8, 1, true)), Step::Error],
+    let child = scripted(vec![
+        vec![
+            Step::chunk(chunk(labels("web-1"), 0, 2, false)),
+            Step::Error,
+        ],
+        vec![Step::chunk(chunk(labels("elsewhere"), 0, 1, true))],
     ]);
     let plan: Arc<dyn ExecutionPlan> = node(child, 3);
     let context = SessionContext::default().task_ctx();
     let mut streams = (0..3)
         .map(|partition| {
-            plan.execute(partition, Arc::clone(&context))
-                .expect("the output executes")
+            let frames = plan
+                .execute(partition, Arc::clone(&context))
+                .expect("the output executes");
+            unpack_evaluated_series(frames, None).expect("the output declares an evaluated frame")
         })
         .collect::<Vec<_>>();
 
     for (partition, stream) in streams.iter_mut().enumerate() {
-        let error = tokio::time::timeout(Duration::from_secs(10), terminal_error(stream))
+        let error = tokio::time::timeout(Duration::from_secs(10), evaluated_terminal_error(stream))
             .await
             .unwrap_or_else(|_| panic!("output partition {partition} never ended"))
             .unwrap_or_else(|| {
@@ -3970,18 +3619,12 @@ async fn a_child_failure_is_terminal_on_every_output() {
     }
 }
 
-/// an output that ends takes nothing else down with it when another output was never executed.
-///
-/// This is DataFusion's ordinary order rather than an unusual one: `CoalescePartitionsExec` executes
-/// and consumes one partition per task, and nothing makes every stream exist before the first one is
-/// read. The input here is empty, so the read finishes while partition 0 alone is handed out, and
-/// reading that partition to its end releases its lease - which is exactly the moment the read must
-/// not be taken as over: partition 1 has not been asked for yet, and its queue is what a later
-/// `execute` comes for. A read that stopped there would answer `execute(1)` with "executed twice" for
-/// a partition that was never executed.
+/// An output that ends does not close the queue of an output never executed yet, as
+/// `CoalescePartitionsExec` executes one partition per task. Otherwise `execute(1)` would answer
+/// "executed twice" for a partition that never was.
 #[tokio::test]
 async fn an_output_that_ends_does_not_close_the_queue_of_an_unclaimed_output() {
-    let plan: Arc<dyn ExecutionPlan> = node(Scripted::plan(vec![Vec::new()]), 2);
+    let plan: Arc<dyn ExecutionPlan> = node(scripted(vec![Vec::new()]), 2);
     let context = SessionContext::default().task_ctx();
 
     let first = output(&plan, 0, &context);
@@ -4011,10 +3654,8 @@ async fn an_output_that_ends_does_not_close_the_queue_of_an_unclaimed_output() {
     );
 }
 
-/// the output claimed last still receives its whole share after a claimed sibling ended.
-///
-/// Partition 0 is read to its end before partition 1 is executed. Its released lease must not discard
-/// the unclaimed sibling queue, whose complete result is verified after the later claim.
+/// The output claimed last still receives its whole share after a claimed sibling ended and released
+/// its lease.
 #[tokio::test]
 async fn an_unclaimed_output_delivers_its_whole_share_after_a_sibling_ended() {
     let routing = Routing::new(2);
@@ -4027,7 +3668,7 @@ async fn an_unclaimed_output_delivers_its_whole_share_after_a_sibling_ended() {
         "the two label sets have to land apart for this test to mean anything"
     );
     // One distinct label set per identity and output; chunks belonging to an identity form one chain.
-    let chains = TEST_FIXTURE_VOLUME - 1;
+    let chains = 3;
     let identities = labels_routed_to(claimed_later, chains);
     let steps = (0..chains)
         .map(|index| Step::chunk(chunk(shared.clone(), index, 1, index + 1 == chains)))
@@ -4038,7 +3679,7 @@ async fn an_unclaimed_output_delivers_its_whole_share_after_a_sibling_ended() {
                 .map(|(index, metric)| Step::chunk(chunk(metric.clone(), index, 1, true))),
         )
         .collect::<Vec<_>>();
-    let plan: Arc<dyn ExecutionPlan> = node(Scripted::plan(vec![steps]), 2);
+    let plan: Arc<dyn ExecutionPlan> = node(scripted(vec![steps]), 2);
     let context = SessionContext::default().task_ctx();
 
     let first = output(&plan, ended_first, &context);
@@ -4080,10 +3721,10 @@ async fn an_unclaimed_output_keeps_the_producer_of_a_claimed_one_running() {
         read_first, claimed_later,
         "the two label sets have to land apart for this test to mean anything"
     );
-    let chains = TEST_FIXTURE_VOLUME + 2;
+    let chains = 6;
     let queued_identities = labels_routed_to(claimed_later, 2 * chains);
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition {
                 before: vec![Step::chunk(chunk(shared.clone(), 0, 1, true))],
@@ -4158,11 +3799,8 @@ async fn an_unclaimed_output_keeps_the_producer_of_a_claimed_one_running() {
     assert_output_contract(&second_chunks, &expected);
 }
 
-/// A task context whose memory pool never refuses a reservation.
-///
-/// The composition below reads further ahead than a bounded pool would allow, and a read that failed
-/// on memory would end with an error instead of showing whether it finishes at all - which is the one
-/// thing this test is about.
+/// A task context whose memory pool never refuses a reservation, for tests about whether a read
+/// finishes rather than what it costs.
 fn unbounded_context() -> Arc<TaskContext> {
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(UnboundedMemoryPool::default()) as Arc<dyn MemoryPool>)
@@ -4171,13 +3809,8 @@ fn unbounded_context() -> Arc<TaskContext> {
     Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)))
 }
 
-/// `count` label sets of distinct series that a two-output node routes to `output`.
-///
-/// Found with the node's own [`Routing`] over candidate labels rather than assumed: which output a
-/// label set belongs on is a hash of it, and a label set hard-coded from watching one run would stop
-/// being a label set of `output` the moment the key or the seed changed, leaving the test about
-/// something else. Reading it off the same function the node reduces with is what keeps the premise
-/// - every chunk lands on `output` - true by construction.
+/// `count` label sets that a two-output node routes to `output`, found with the node's own
+/// [`Routing`] so the premise survives a change of hash.
 fn labels_routed_to(output: usize, count: usize) -> Vec<SeriesLabels> {
     let routing = Routing::new(2);
     let found = (0..)
@@ -4195,30 +3828,15 @@ fn labels_routed_to(output: usize, count: usize) -> Vec<SeriesLabels> {
     found
 }
 
-/// two of these nodes composed do not deadlock while every output of the outer one is drained.
-///
-/// The child produces `SERIES` single-point chains, each with a label set of its own, every one of
-/// them hashing to output 1 of a two-output node - so the inner node's output 0 is empty and output 1
-/// carries all of them. Composed as `outer(inner(child))`, the outer node's input 0 is the inner
-/// node's empty output, and what the read does with that is what this test states.
-///
-/// The input has many more chains than the bounded output queues can hold, so the test needs the
-/// empty inner output to close through independent input-task progress rather than by buffering the
-/// child whole. Both outer outputs are drained concurrently, as required by the node.
-///
-/// Both outputs of the outer node are read at once and each is drained to its end, so nothing here
-/// can be blamed on an output nobody drained - which is the one requirement this node states of its
-/// caller. The count that comes out is asserted against the count that went in, so a passing run is a
-/// run that lost nothing.
-///
-/// Independent input tasks let the outer node route the inner node's non-empty output while its
-/// other task waits for the inner empty output to close, allowing that inner execution to finish.
+/// Two composed nodes finish when the inner node's output 0 is empty: every label set hashes to
+/// output 1, so the outer node's input 0 is an output that only ends once the inner read finishes.
+/// The outer read must keep routing input 1 meanwhile, and lose nothing.
 #[tokio::test]
 async fn composing_two_nodes_does_not_deadlock_when_the_inner_output_is_empty() {
     const SERIES: usize = 4096;
     let routed = labels_routed_to(1, SERIES);
     let source = || {
-        Scripted::plan(vec![
+        scripted(vec![
             routed
                 .iter()
                 .map(|metric| Step::chunk(chunk(metric.clone(), 0, 1, true)))
@@ -4315,10 +3933,10 @@ async fn composing_two_nodes_does_not_deadlock_when_the_inner_output_is_empty() 
 }
 
 #[tokio::test]
-async fn owner_merges_across_inputs_and_sorts_late_positions_until_eof() {
+async fn owner_merges_a_late_earlier_position_into_one_close() {
     let metric = labels("owner-order");
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::open(vec![Step::chunk(chunk(metric.clone(), 10, 1, true))]),
             GatedPartition::held(vec![Step::chunk(chunk(metric.clone(), 0, 1, true))]),
@@ -4379,17 +3997,17 @@ async fn multiple_producers_and_owners_merge_exact_full_label_identities() {
     let mut partitions = vec![Vec::new(), Vec::new(), Vec::new()];
     for metric in identities.iter() {
         for (partition, position) in [0, 10, 20].into_iter().enumerate() {
-            partitions[partition].push(Step::chunk(chunk(metric.clone(), position, 1, true)));
+            partitions[partition].push(Step::chunk(chunk(metric.clone(), position, 2, true)));
         }
     }
-    let plan: Arc<dyn ExecutionPlan> = node(Scripted::plan(partitions), 2);
+    let plan: Arc<dyn ExecutionPlan> = node(scripted(partitions), 2);
     let outputs = drain(&plan, &SessionContext::default().task_ctx()).await;
     for (owner, output) in outputs.iter().enumerate() {
         let chunks = output.as_ref().expect("each owner succeeds");
         let expected = identities
             .iter()
             .filter(|metric| routing.output(metric) == owner)
-            .map(|metric| (metric.clone(), vec![0, 10, 20]))
+            .map(|metric| (metric.clone(), vec![0, 1, 10, 11, 20, 21]))
             .collect::<Vec<_>>();
         assert!(!expected.is_empty(), "each output receives a real identity");
         assert_output_contract(chunks, &expected);
@@ -4407,7 +4025,7 @@ async fn error_after_early_public_chain_is_reported_once_and_releases_pool() {
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
     // Both inputs contribute A before their gates; only input 0 fails after the gate opens.
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition {
                 before: vec![Step::chunk(chunk(metric.clone(), 0, 1, true))],
@@ -4424,7 +4042,7 @@ async fn error_after_early_public_chain_is_reported_once_and_releases_pool() {
         Arc::new(AtomicUsize::new(0)),
     );
     let plan = node(child, 2);
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     let mut emitted = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -4470,7 +4088,7 @@ async fn late_unclaimed_output_receives_first_merge_error_once_after_early_outpu
     };
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         vec![
             Step::chunk(chunk(other.clone(), 0, 1, true)),
             conflicting(1.0),
@@ -4478,7 +4096,7 @@ async fn late_unclaimed_output_receives_first_merge_error_once_after_early_outpu
         vec![conflicting(2.0)],
     ]);
     let plan = node(child, 2);
-    let mut early = output_of(&plan, 0, &context);
+    let mut early = output(&plan, 0, &context);
     let mut emitted = Vec::new();
     let error = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -4556,7 +4174,7 @@ async fn owner_merges_complementary_fields_across_input_positions() {
         )
     };
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan_with_schema(
+    let child = gated_with_schema(
         vec![
             GatedPartition::open(vec![make(0, Some(10.0), None)]),
             GatedPartition {
@@ -4618,7 +4236,7 @@ async fn owner_rejects_conflicting_values_at_same_identity_and_position() {
         SeriesFields::one(Samples::from_float(Float64Array::from(vec![99.0]))),
     )
     .unwrap();
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         vec![Step::Chunk(first, true)],
         vec![Step::Chunk(conflicting, true)],
     ]);
@@ -4628,23 +4246,6 @@ async fn owner_rejects_conflicting_values_at_same_identity_and_position() {
         outputs[0].is_err(),
         "conflicting populated cell is an error"
     );
-}
-
-/// Same-identity input chunks are collected and emitted as one closed series.
-#[tokio::test]
-async fn same_canonical_key_chains_merge_into_one_series() {
-    let metric = labels("same");
-    let child = Scripted::plan(vec![
-        vec![Step::chunk(chunk(metric.clone(), 0, 2, true))],
-        vec![Step::chunk(chunk(metric.clone(), 8, 2, true))],
-    ]);
-    let plan: Arc<dyn ExecutionPlan> = node(child, 2);
-    let outputs = drain(&plan, &SessionContext::default().task_ctx()).await;
-    let owner = Routing::new(2).output(&metric);
-    let chunks = outputs[owner].as_ref().expect("the owner output decodes");
-    assert_output_contract(chunks, &[(metric.clone(), vec![0, 1, 8, 9])]);
-    assert_eq!(1, chunks.iter().filter(|(_, closed)| *closed).count());
-    assert!(outputs[1 - owner].as_ref().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4706,7 +4307,7 @@ async fn canonical_label_key_variants_route_consistently_without_merging_chains(
             );
         }
 
-        let child = Scripted::plan(vec![
+        let child = scripted(vec![
             vec![Step::chunk(chunk(left.clone(), 0, 1, true))],
             vec![Step::chunk(chunk(right.clone(), 4, 1, true))],
         ]);
@@ -4747,13 +4348,8 @@ async fn canonical_label_key_variants_route_consistently_without_merging_chains(
     }
 }
 
-/// two sources whose chains belong on one output land there whole, never inside one another.
-///
-/// Both label sets hash to the same output and both sources have a chain for it. One of the chains is
-/// held open across a gate, so the other source's chain is the only thing that can be delivered; what
-/// must not happen is that the held chain's first chunk sits on the output ahead of the other source's
-/// chain, because two sources' chunks inside one open series is exactly what a downstream frame reader
-/// refuses. What does happen is that the closed chain arrives first, whole, and the held one follows.
+/// Two identities of one output, one held open across a gate: the closed one is delivered whole
+/// first, and the held chain's first chunk never lands inside it, which a frame reader would refuse.
 #[tokio::test]
 async fn two_sources_keep_their_chains_whole_on_one_output() {
     let on_one = labels_routed_to(0, 2);
@@ -4764,7 +4360,7 @@ async fn two_sources_keep_their_chains_whole_on_one_output() {
         "two label sets of one output, found rather than assumed"
     );
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             // The chain that stays open across the gate: its first chunk is handed over at once and
             // the chunk that closes it only after the switch opens.
@@ -4839,19 +4435,13 @@ async fn two_sources_keep_their_chains_whole_on_one_output() {
     );
 }
 
-/// a closing chunk that carries no rows is delivered, and is not mistaken for the end of the
-/// stream.
-///
-/// A series can close with nothing left of it, and that chunk carries the finality and no position. It
-/// is a chunk of its own on the way out - it is how a consumer closes the series - and a stream that is
-/// still going must not be ended by it: the chunk after it is what says the empty one was a chunk and
-/// not the end.
+/// A closing chunk that carries no rows is delivered as a chunk and does not end the stream.
 #[tokio::test]
 async fn an_empty_closing_chunk_is_a_chunk_and_not_the_end() {
     let routing = Routing::new(2);
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         // One source closes a series with nothing left of it, and keeps going afterwards.
         vec![
             Step::chunk(chunk(other.clone(), 0, 0, true)),
@@ -4895,13 +4485,8 @@ async fn an_empty_closing_chunk_is_a_chunk_and_not_the_end() {
     }
 }
 
-/// while one owner's chain is still open, the other owner's output still delivers.
-///
-/// Two label sets on two outputs, one long chain each, and the first one is held open across a gate.
-/// The other output has to deliver its whole chain in that time: the wait on the gated source belongs
-/// to the task reading that source, and no other source's chunks wait with it. What this rules out is
-/// the shape this node used to have - one reader for every input, parked on the gated source and
-/// delivering nothing at all until the chain closed.
+/// While one owner's chain is held open across a gate, the other owner's output still delivers its
+/// whole identity: the wait belongs to the task reading the gated source.
 #[tokio::test]
 async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
     let routing = Routing::new(2);
@@ -4914,7 +4499,7 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
         "the two label sets have to land apart for this test to mean anything"
     );
     let switch = Arc::new(Switch::default());
-    let child = Gated::plan(
+    let child = gated(
         vec![
             GatedPartition::open(vec![
                 Step::chunk(chunk(free.clone(), 0, 2, false)),
@@ -5017,60 +4602,9 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
     );
 }
 
-/// a partition that fails mid-stream ends every output with that error, none of them cleanly.
-///
-/// One of the two input partitions fails after handing over a chunk and the other ends normally, so
-/// one output has data and an end of its own that the failure has to replace. Three outputs make sure
-/// the error is not merely the fate of the output the failed partition was routing to: an output that
-/// ended cleanly would report the series that never arrived as series that do not exist.
-#[tokio::test]
-async fn a_child_partition_that_fails_mid_stream_ends_every_output_with_its_error() {
-    let shared = labels("web-1");
-    let other = labels("elsewhere");
-    let child = Scripted::plan(vec![
-        // This partition fails with its series open.
-        vec![Step::chunk(chunk(shared.clone(), 0, 2, false)), Step::Error],
-        // This one ends normally.
-        vec![Step::chunk(chunk(other.clone(), 0, 1, true))],
-    ]);
-    let plan: Arc<dyn ExecutionPlan> = node(child, 3);
-
-    let outputs = tokio::time::timeout(
-        Duration::from_secs(10),
-        drain(&plan, &SessionContext::default().task_ctx()),
-    )
-    .await
-    .expect("a failed read still ends every output");
-    assert_eq!(3, outputs.len());
-    for (partition, output) in outputs.iter().enumerate() {
-        let error = output
-            .as_ref()
-            .err()
-            .unwrap_or_else(|| panic!("output partition {partition} reported a clean end"));
-        assert!(
-            error.to_string().contains("scripted child failure"),
-            "output partition {partition} ended with {error}"
-        );
-    }
-}
-
-/// two inputs make their own routing decisions, and neither waits for the other to make one.
-///
-/// The child will not hand over a second chunk of a partition until every partition has handed over a
-/// first, so nothing gets past the first chunk of either source unless both are being read at the same
-/// time: a read that took one input's chain to its end before it looked at the other waits forever
-/// there for a chunk that only the other input's own progress can release. Each source's chain is two
-/// chunks long, so that wait lands in the middle of an open chain - the point at which a
-/// chain-continuous reader that drove the inputs itself would have to stop.
-///
-/// The two label sets hash to two different outputs, so what each task does here is a routing decision
-/// of its own: one hash over one chain, sent to one owner. Two outputs means each of them has a
-/// different decision to make and no decision of the other's to wait for, which is the property this
-/// test states; a node with a single output is [`one_output_keeps_every_chunk_and_its_chains_whole`],
-/// where there is nothing to decide and every chunk still arrives.
-///
-/// The gate is this child and not a stopwatch: nothing here depends on two cores happening to run at
-/// the same instant, only on the two inputs being driven, and routed, independently of each other.
+/// Two inputs are read and routed independently. The child hands over no second chunk until every
+/// partition handed over a first, so a read that took one input's chain to its end before reading the
+/// other would stop mid-chain and never finish.
 #[tokio::test]
 async fn two_inputs_are_routed_without_waiting_for_each_other() {
     let routing = Routing::new(2);
@@ -5081,7 +4615,7 @@ async fn two_inputs_are_routed_without_waiting_for_each_other() {
         routing.output(&second),
         "the two label sets have to land apart for this test to mean anything"
     );
-    let child = Together::plan(vec![
+    let child = together(vec![
         vec![
             Step::chunk(chunk(first.clone(), 0, 1, false)),
             Step::chunk(chunk(first.clone(), 1, 1, true)),
@@ -5124,7 +4658,7 @@ async fn two_inputs_are_routed_without_waiting_for_each_other() {
     );
 }
 
-/// The chunks each partition of a [`Together`] child has handed over so far.
+/// The chunks each partition of a [`together`] child has handed over so far.
 #[derive(Default)]
 struct FirstChunks {
     /// Whether each partition handed over its first chunk, by partition.
@@ -5183,105 +4717,18 @@ impl FirstChunks {
 }
 
 /// A child each of whose partitions hands over a second chunk only once every partition handed over a
-/// first.
-///
-/// Progress through one partition's chain requires every partition to have progressed too. This is
-/// a rendezvous between inputs, not a stopwatch: nothing depends on two threads running at once.
-struct Together {
-    steps: Vec<Vec<Step>>,
-    chunks: Arc<FirstChunks>,
-    series_schema: Arc<SeriesSchema>,
-    properties: Arc<PlanProperties>,
+/// first: a rendezvous between inputs that does not depend on two threads running at once.
+fn together(steps: Vec<Vec<Step>>) -> Arc<dyn ExecutionPlan> {
+    let chunks = FirstChunks::new(steps.len());
+    TestChild::evaluated(schema(), steps.len(), move |partition| TogetherScript {
+        partition,
+        steps: steps[partition].clone().into_iter(),
+        chunks: Arc::clone(&chunks),
+        handed: false,
+    })
 }
 
-impl Together {
-    /// The child over `steps`, one partition per list.
-    fn plan(steps: Vec<Vec<Step>>) -> Arc<dyn ExecutionPlan> {
-        let series_schema = schema();
-        let frame = pack_evaluated_series(
-            Box::pin(futures::stream::empty()),
-            Arc::clone(&series_schema),
-        )
-        .expect("an evaluated schema declares a frame")
-        .schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(steps.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        Arc::new(Self {
-            chunks: FirstChunks::new(steps.len()),
-            steps,
-            series_schema,
-            properties,
-        })
-    }
-}
-
-impl fmt::Debug for Together {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Together")
-            .field("partitions", &self.steps.len())
-            .finish()
-    }
-}
-
-impl DisplayAs for Together {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "Together: partitions={}", self.steps.len())
-    }
-}
-
-impl ExecutionPlan for Together {
-    fn name(&self) -> &str {
-        "Together"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a together child has no children");
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        let steps = self.steps.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("together child has no partition {partition}"))
-        })?;
-        pack_evaluated_series(
-            Box::pin(TogetherScript {
-                partition,
-                steps: steps.into_iter(),
-                chunks: Arc::clone(&self.chunks),
-                handed: false,
-            }),
-            Arc::clone(&self.series_schema),
-        )
-    }
-}
-
-/// One partition of a [`Together`] child.
+/// One partition of a [`together`] child.
 struct TogetherScript {
     partition: usize,
     steps: std::vec::IntoIter<Step>,
@@ -5317,113 +4764,25 @@ impl Stream for TogetherScript {
 }
 
 /// A child whose partitions hand over their `before` steps, wait until every partition got that far,
-/// and only then hand over their `after` steps.
-///
-/// The barrier sits between the two halves rather than before a partition's first chunk, which is what
-/// [`Together`] gates: what a test of the failure path needs is two partitions that fail *at once*.
-/// Every partition that gets to the gate is parked until the last one arrives, so the `after` steps of
-/// two partitions are handed over in the same wake - which is the interleaving
-/// [`two_failures_hand_every_output_one_error`] is built on. The gate itself is [`FirstChunks`], the
-/// all-arrived barrier [`Together`] already uses, since "has every partition got here" is what both
-/// need.
-struct Simultaneous {
-    partitions: Vec<GatedPartition>,
-    arrived: Arc<FirstChunks>,
-    series_schema: Arc<SeriesSchema>,
-    properties: Arc<PlanProperties>,
+/// and only then hand over their `after` steps, so the `after` steps of all partitions are released
+/// in the same wake.
+fn simultaneous(partitions: Vec<GatedPartition>) -> (Arc<dyn ExecutionPlan>, Arc<FirstChunks>) {
+    let arrived = FirstChunks::new(partitions.len());
+    let barrier = Arc::clone(&arrived);
+    let child = TestChild::evaluated(schema(), partitions.len(), move |partition| {
+        let steps = partitions[partition].clone();
+        SimultaneousScript {
+            partition,
+            before: steps.before.into_iter(),
+            after: steps.after.into_iter(),
+            arrived: Arc::clone(&barrier),
+            arrived_here: false,
+        }
+    });
+    (child, arrived)
 }
 
-impl Simultaneous {
-    /// The child over `partitions`, and the barrier every one of them waits at.
-    fn plan(partitions: Vec<GatedPartition>) -> (Arc<dyn ExecutionPlan>, Arc<FirstChunks>) {
-        let series_schema = schema();
-        let frame = pack_evaluated_series(
-            Box::pin(futures::stream::empty()),
-            Arc::clone(&series_schema),
-        )
-        .expect("an evaluated schema declares a frame")
-        .schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(partitions.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        let arrived = FirstChunks::new(partitions.len());
-        let child = Arc::new(Self {
-            partitions,
-            arrived: Arc::clone(&arrived),
-            series_schema,
-            properties,
-        });
-        (child, arrived)
-    }
-}
-
-impl fmt::Debug for Simultaneous {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Simultaneous")
-            .field("partitions", &self.partitions.len())
-            .finish()
-    }
-}
-
-impl DisplayAs for Simultaneous {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "Simultaneous: partitions={}", self.partitions.len())
-    }
-}
-
-impl ExecutionPlan for Simultaneous {
-    fn name(&self) -> &str {
-        "Simultaneous"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a simultaneous child has no children");
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        let steps = self.partitions.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("simultaneous child has no partition {partition}"))
-        })?;
-        pack_evaluated_series(
-            Box::pin(SimultaneousScript {
-                partition,
-                before: steps.before.into_iter(),
-                after: steps.after.into_iter(),
-                arrived: Arc::clone(&self.arrived),
-                arrived_here: false,
-            }),
-            Arc::clone(&self.series_schema),
-        )
-    }
-}
-
-/// One partition of a [`Simultaneous`] child.
+/// One partition of a [`simultaneous`] child.
 struct SimultaneousScript {
     partition: usize,
     before: std::vec::IntoIter<Step>,
@@ -5455,12 +4814,8 @@ impl Stream for SimultaneousScript {
     }
 }
 
-/// Every output of `plan`, read to its end at once: the chunks each delivered and the errors each
-/// reported.
-///
-/// All partitions are drained concurrently, which is what an executor does and what a failed read
-/// needs: an input suspends on an output nobody is draining, so an output drained to its end before
-/// the next one is started would wait for a sender that is waiting for that next output.
+/// Every output of `plan`, claimed together and drained concurrently: the chunks each delivered and
+/// the errors each reported.
 async fn every_output_until_end(
     plan: &Arc<SeriesRepartitionExec>,
     context: &Arc<TaskContext>,
@@ -5483,7 +4838,7 @@ async fn every_output_until_end(
 async fn coalesce_local_limit_reads_repartitioned_outputs_without_sibling_error() {
     let first = labels_routed_to(0, 1).remove(0);
     let second = labels_routed_to(1, 1).remove(0);
-    let steps = labels_routed_to(0, 3 * TEST_FIXTURE_VOLUME)
+    let steps = labels_routed_to(0, 12)
         .into_iter()
         .map(|metric| Step::chunk(chunk(metric, 0, 1, true)))
         .chain(std::iter::once(Step::chunk(chunk(
@@ -5494,7 +4849,7 @@ async fn coalesce_local_limit_reads_repartitioned_outputs_without_sibling_error(
         ))))
         .collect();
     let routed: Arc<dyn ExecutionPlan> = node(
-        Fragile::plan(
+        fragile(
             vec![Behaviour::OneAtATime(steps)],
             Arc::new(Switch::default()),
         )
@@ -5538,7 +4893,7 @@ async fn coalesce_local_limit_reads_repartitioned_outputs_without_sibling_error(
 
 #[test]
 fn ensure_cooperative_preserves_direct_repartition_child() {
-    let repartition: Arc<dyn ExecutionPlan> = node(Scripted::plan(vec![Vec::new()]), 2);
+    let repartition: Arc<dyn ExecutionPlan> = node(scripted(vec![Vec::new()]), 2);
     let optimized = EnsureCooperative::new()
         .optimize(repartition, &ConfigOptions::default())
         .expect("EnsureCooperative optimizes the plan");
@@ -5547,11 +4902,13 @@ fn ensure_cooperative_preserves_direct_repartition_child() {
         "EnsureCooperative preserves the bare repartition root"
     );
 }
-/// Regression: a paced producer fills output 0 with closed chains, then fails while output 1 is drained first.
+
+/// The input fails after queueing chains for output 0, which nobody has claimed. The failure drains
+/// that unclaimed queue, and the claimed output 1 must still end with the error.
 #[tokio::test]
-async fn failure_after_filling_another_output_does_not_hang_early_output_drain() {
-    const MESSAGE: &str = "failure after output 0 filled";
-    let mut steps = labels_routed_to(0, TEST_FIXTURE_VOLUME - 1)
+async fn a_claimed_output_reports_a_failure_while_its_sibling_is_unclaimed() {
+    const MESSAGE: &str = "failure after queueing for an unclaimed output";
+    let mut steps = labels_routed_to(0, 3)
         .into_iter()
         .map(|metric| Step::chunk(chunk(metric, 0, 1, true)))
         .collect::<Vec<_>>();
@@ -5562,7 +4919,7 @@ async fn failure_after_filling_another_output_does_not_hang_early_output_drain()
     );
     steps.push(Step::ErrorSaying(MESSAGE));
     let plan = node(
-        Fragile::plan(
+        fragile(
             vec![Behaviour::OneAtATime(steps)],
             Arc::new(Switch::default()),
         )
@@ -5570,45 +4927,26 @@ async fn failure_after_filling_another_output_does_not_hang_early_output_drain()
         2,
     );
     let context = SessionContext::default().task_ctx();
-    let mut output1 = output_of(&plan, 1, &context);
-    let (chunks, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output1))
+    let mut output1 = output(&plan, 1, &context);
+    let (_, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output1))
         .await
-        .expect("output 1 sees the failure despite output 0 being full");
-    let _ = chunks;
+        .expect("output 1 sees the failure while output 0 is unclaimed");
     assert_eq!(1, errors.len());
     assert!(errors[0].contains(MESSAGE));
 }
 
-/// two partitions that fail at the same moment leave every output exactly one error.
-///
-/// Between them the two partitions hand over [`TEST_FIXTURE_VOLUME`] chains per output before they fail,
-/// so both queues are exactly full and then two failures land on a read whose outputs are not being
-/// drained. A failing task cancels its peers while another input may be suspended on a full output;
-/// every output must still learn the elected failure from the shared ending record when senders close.
-///
-/// Both partitions are known to have reached the barrier before either failed, which is what makes
-/// the two failures overlap rather than merely possible: neither can hand its failing step over before
-/// the other has arrived. What is asserted is that the first failure and its error are retained, and
-/// every output ends with exactly one error, never a clean end and never a duplicate.
+/// Two partitions queue chains for both outputs and then fail in the same wake, while neither output
+/// is drained. Every output must report the elected failure exactly once.
 #[tokio::test]
 async fn two_failures_hand_every_output_one_error() {
     const FIRST: &str = "the first partition failed";
     const SECOND: &str = "the second partition failed";
-    assert_eq!(
-        0,
-        TEST_FIXTURE_VOLUME % 2,
-        "the chains of one queue are split evenly between the two partitions"
-    );
-    let half = TEST_FIXTURE_VOLUME / 2;
-    let to_first = labels_routed_to(0, TEST_FIXTURE_VOLUME);
-    let to_second = labels_routed_to(1, TEST_FIXTURE_VOLUME);
+    let half = 2;
+    let to_first = labels_routed_to(0, 2 * half);
+    let to_second = labels_routed_to(1, 2 * half);
 
-    /// The steps of one partition: its half of every output's queue, a place at the barrier, and then
-    /// its failure.
-    ///
-    /// The failure is what comes *after* the barrier, which is the whole point: a partition cannot hand
-    /// it over until every partition has handed over its chains, so the two failures are released into
-    /// the same wake instead of one of them landing while the other task is still reading.
+    /// The partition's chains, then its failure behind the barrier, so neither failure lands while the
+    /// other partition is still reading.
     fn failing(
         first: &[SeriesLabels],
         second: &[SeriesLabels],
@@ -5625,24 +4963,16 @@ async fn two_failures_hand_every_output_one_error() {
         }
     }
 
-    let (child, arrived) = Simultaneous::plan(vec![
+    let (child, arrived) = simultaneous(vec![
         failing(&to_first[..half], &to_second[..half], FIRST),
         failing(&to_first[half..], &to_second[half..], SECOND),
     ]);
     let plan = node(child, 2);
     let context = SessionContext::default().task_ctx();
     // Claim both owners before reading so either partition can observe its terminal failure.
-    let mut streams = Vec::new();
-    for partition in 0..plan.outputs() {
-        streams.push(
-            unpack_evaluated_series(
-                plan.execute(partition, Arc::clone(&context))
-                    .expect("the output executes"),
-                None,
-            )
-            .expect("the output declares an evaluated frame"),
-        );
-    }
+    let mut streams = (0..plan.outputs())
+        .map(|partition| output(&plan, partition, &context))
+        .collect::<Vec<_>>();
     let execution = execution(&plan);
 
     wait_until("both partitions reach the failure path", || arrived.all()).await;
@@ -5685,14 +5015,9 @@ async fn two_failures_hand_every_output_one_error() {
     }
 }
 
-/// a task attached after the failure is swept is aborted instead of waited on.
-///
-/// Partition 0 fails on its first poll, which can happen before the tasks of the partitions after it
-/// are even spawned - and a handle attached after the failure's sweep is one the sweep cannot see.
-/// Stored as live, it waits on a child that never answers while holding a sender to every output, so
-/// the queues never close and both outputs hang here. The other partitions are gated on a switch
-/// nothing opens, so the only way this test finishes is those tasks being aborted: their streams
-/// record the drop an aborted task's future goes through.
+/// A task attached after the failure is swept is aborted instead of waited on. Partition 0 fails on
+/// its first poll, possibly before later partitions' tasks are attached; those wait on a switch
+/// nothing opens and hold a sender to every output, so only aborting them ends the outputs.
 #[tokio::test]
 async fn a_partition_failing_before_its_peers_are_attached_still_ends_every_output() {
     const MESSAGE: &str = "the first partition failed at once";
@@ -5706,7 +5031,7 @@ async fn a_partition_failing_before_its_peers_are_attached_still_ends_every_outp
         (0..10).map(|_| GatedPartition::held(vec![Step::chunk(chunk(shared.clone(), 0, 1, true))])),
     );
     let read_partitions = partitions.len();
-    let child = Gated::plan(partitions, switch, Arc::clone(&dropped));
+    let child = gated(partitions, switch, Arc::clone(&dropped));
     let plan = node(child, 2);
     let context = SessionContext::default().task_ctx();
 
@@ -5790,13 +5115,11 @@ async fn a_task_attached_after_the_failure_is_aborted_and_not_counted() {
     .expect("the attached route task's ReportIfUnreported guard counts it out on abort");
 }
 
-/// a read that finished owes its outputs no error, whatever a failure elsewhere recorded.
-///
-/// A read that finished records `Finished`, and every output ends cleanly once.
+/// A read that finished records `Finished`, and every output ends cleanly.
 #[tokio::test]
 async fn a_finished_read_ends_cleanly_and_owes_no_error() {
     let shared = labels("web-1");
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         vec![Step::chunk(chunk(shared.clone(), 0, 2, true))],
         vec![Step::chunk(chunk(shared.clone(), 8, 2, true))],
     ]);
@@ -5824,16 +5147,14 @@ async fn a_finished_read_ends_cleanly_and_owes_no_error() {
     );
 }
 
-/// a failure recorded before outputs are drained is still reported by every output.
-///
-/// One input fills the output queues and then fails while the outputs are not being drained. The
-/// failure cancels its peers; outputs observe closed queues and must report the recorded terminal
-/// error exactly once rather than ending cleanly.
+/// One input queues chains for both outputs and then fails while neither output is drained. Every
+/// output reports the recorded error exactly once, publishes none of the discarded chains, and the
+/// queued charges are released.
 #[tokio::test]
 async fn a_recorded_failure_reaches_every_output_once() {
     const MESSAGE: &str = "the partition failed";
-    let to_zero = labels_routed_to(0, TEST_FIXTURE_VOLUME);
-    let to_one = labels_routed_to(1, TEST_FIXTURE_VOLUME);
+    let to_zero = labels_routed_to(0, 4);
+    let to_one = labels_routed_to(1, 4);
     let mut steps = to_zero
         .into_iter()
         .zip(to_one)
@@ -5845,7 +5166,7 @@ async fn a_recorded_failure_reaches_every_output_once() {
     // the very charges this test reads, and the retention assertion below could never hold.
     let switch = Arc::new(Switch::default());
     let plan = node(
-        Fragile::plan(vec![Behaviour::Gated(steps)], Arc::clone(&switch)).plan,
+        fragile(vec![Behaviour::Gated(steps)], Arc::clone(&switch)).plan,
         2,
     );
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
@@ -5873,6 +5194,7 @@ async fn a_recorded_failure_reaches_every_output_once() {
                 2,
                 SeriesOrdering::Contiguous,
                 super::IdentityCompletion::MergeInputs,
+                false,
             ))),
         }) as SendableEvaluatedSeriesStream);
     }
@@ -5920,7 +5242,7 @@ async fn a_recorded_failure_reaches_every_output_once() {
     assert_eq!(0, pool.reserved(), "draining releases all queued charges");
 }
 
-/// What one partition of a [`Fragile`] child does when it is polled.
+/// What one partition of a [`fragile`] child does when it is polled.
 #[derive(Clone)]
 enum Behaviour {
     /// Hands `steps` over only once the switch is opened, then ends.
@@ -5930,45 +5252,15 @@ enum Behaviour {
     Panics,
     /// Never answers, so the task reading it stays parked on it until it is aborted.
     Parked,
-    /// Hands one step over per poll, staying pending in between, so each of them becomes a frame
-    /// batch of its own.
-    ///
-    /// The frame boundary coalesces what a producer hands over in one poll into one batch - the
-    /// builder only flushes when the source is pending or done - so a child that hands several chunks
-    /// over back to back reaches a consumer as ONE chunk. A chunk per poll is what keeps them apart,
-    /// and a test about how a chain accumulates is about chunks rather than about batches.
+    /// Hands one step over per poll, staying pending in between. The frame builder flushes only when
+    /// its source is pending or done, so back-to-back chunks would reach the read as one.
     OneAtATime(Vec<Step>),
     /// Delivers one chunk, waits until the test opens the gate, then delivers the rest.
     Gated(Vec<Step>),
 }
 
-/// A child whose partitions stop in ways of their own: one dies or is parked, another stays parked.
-///
-/// A test of what a read does with a producer that dies has to be able to make exactly one producer
-/// die, and to see that the others really were reading and really were stopped. [`Behaviour::Panics`]
-/// is the death nothing in the read reaches, [`Behaviour::Parked`] is the peer that would wait for a
-/// child that never answers, and the counters answer the two questions a timeout cannot: `polled`
-/// says a partition was being read rather than skipped, and `dropped` says the read let the stream of
-/// a parked partition go - which is what an aborted task does.
-struct Fragile {
-    behaviours: Vec<Behaviour>,
-    switch: Arc<Switch>,
-    /// Whether each partition has been polled once, which every partition waits for before it does
-    /// what its behaviour says.
-    ///
-    /// [`Behaviour::Panics`] needs it, and needs it for the peer rather than for itself: a producer
-    /// that dies on its very first poll can die before the task reading the other partition has been
-    /// polled at all, and then the peer is aborted without ever having read anything - which is a read
-    /// that never had a parked input to hang on. Waiting here is what makes the shape the test is
-    /// about exist before the death happens.
-    reading: Arc<FirstChunks>,
-    polled: Vec<Arc<AtomicUsize>>,
-    dropped: Vec<Arc<AtomicUsize>>,
-    series_schema: Arc<SeriesSchema>,
-    properties: Arc<PlanProperties>,
-}
-
-/// A [`Fragile`] child, and the two counters of every one of its partitions.
+/// A child whose partitions stop in ways of their own. `polled` says a partition was being read, and
+/// `dropped` says the read let its stream go, as an aborted task does.
 struct FragileChild {
     plan: Arc<dyn ExecutionPlan>,
     /// How many times each partition was polled.
@@ -5977,117 +5269,46 @@ struct FragileChild {
     dropped: Vec<Arc<AtomicUsize>>,
 }
 
-impl Fragile {
-    /// The child over `behaviours`, one partition per behaviour, gated on `switch`.
-    fn plan(behaviours: Vec<Behaviour>, switch: Arc<Switch>) -> FragileChild {
-        let series_schema = schema();
-        let frame = pack_evaluated_series(
-            Box::pin(futures::stream::empty()),
-            Arc::clone(&series_schema),
-        )
-        .expect("an evaluated schema declares a frame")
-        .schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(frame),
-            Partitioning::UnknownPartitioning(behaviours.len()),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        ));
-        let polled = (0..behaviours.len())
+/// The child over `behaviours`, one partition per behaviour, gated on `switch`.
+fn fragile(behaviours: Vec<Behaviour>, switch: Arc<Switch>) -> FragileChild {
+    let counters = || {
+        (0..behaviours.len())
             .map(|_| Arc::new(AtomicUsize::new(0)))
-            .collect::<Vec<_>>();
-        let dropped = (0..behaviours.len())
-            .map(|_| Arc::new(AtomicUsize::new(0)))
-            .collect::<Vec<_>>();
-        FragileChild {
-            plan: Arc::new(Self {
-                behaviours: behaviours.clone(),
-                switch,
-                reading: FirstChunks::new(behaviours.len()),
-                polled: polled.clone(),
-                dropped: dropped.clone(),
-                series_schema,
-                properties,
-            }),
-            polled,
-            dropped,
-        }
-    }
-}
-
-impl fmt::Debug for Fragile {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Fragile")
-            .field("partitions", &self.behaviours.len())
-            .finish()
-    }
-}
-
-impl DisplayAs for Fragile {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
-        write!(f, "Fragile: partitions={}", self.behaviours.len())
-    }
-}
-
-impl ExecutionPlan for Fragile {
-    fn name(&self) -> &str {
-        "Fragile"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
-    ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        assert!(children.is_empty(), "a fragile child has no children");
-        Ok(self)
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        _context: Arc<TaskContext>,
-    ) -> DataFusionResult<SendableRecordBatchStream> {
-        let behaviour = self.behaviours.get(partition).cloned().ok_or_else(|| {
-            DataFusionError::Execution(format!("fragile child has no partition {partition}"))
-        })?;
+            .collect::<Vec<_>>()
+    };
+    let (polled, dropped) = (counters(), counters());
+    // Every partition waits until all were polled once: a partition that panics on its first poll
+    // could otherwise die before its peer's task ever polled, leaving no parked input to stop.
+    let reading = FirstChunks::new(behaviours.len());
+    let partitions = behaviours.len();
+    let (polls, drops) = (polled.clone(), dropped.clone());
+    let plan = TestChild::evaluated(schema(), partitions, move |partition| {
+        let behaviour = behaviours[partition].clone();
         let steps = match &behaviour {
             Behaviour::Held(steps) | Behaviour::OneAtATime(steps) | Behaviour::Gated(steps) => {
                 steps.clone()
             }
             Behaviour::Panics | Behaviour::Parked => Vec::new(),
         };
-        pack_evaluated_series(
-            Box::pin(FragileScript {
-                partition,
-                behaviour,
-                steps: steps.into_iter(),
-                switch: Arc::clone(&self.switch),
-                reading: Arc::clone(&self.reading),
-                polled: Arc::clone(&self.polled[partition]),
-                dropped: Arc::clone(&self.dropped[partition]),
-                stayed_pending: false,
-            }),
-            Arc::clone(&self.series_schema),
-        )
+        FragileScript {
+            partition,
+            behaviour,
+            steps: steps.into_iter(),
+            switch: Arc::clone(&switch),
+            reading: Arc::clone(&reading),
+            polled: Arc::clone(&polls[partition]),
+            dropped: Arc::clone(&drops[partition]),
+            stayed_pending: false,
+        }
+    });
+    FragileChild {
+        plan,
+        polled,
+        dropped,
     }
 }
 
-/// One partition of a [`Fragile`] child.
+/// One partition of a [`fragile`] child.
 struct FragileScript {
     partition: usize,
     behaviour: Behaviour,
@@ -6210,6 +5431,7 @@ async fn dropping_unpolled_route_future_ends_outputs_and_cancels_peer() {
                         2,
                         SeriesOrdering::Contiguous,
                         super::IdentityCompletion::MergeInputs,
+                        false,
                     ))),
                 }),
                 Arc::clone(&series_schema),
@@ -6322,6 +5544,7 @@ async fn unpolled_route_drop_preserves_an_already_elected_failure() {
                     2,
                     SeriesOrdering::Contiguous,
                     super::IdentityCompletion::MergeInputs,
+                    false,
                 ))),
             }),
             Arc::clone(&schema()),
@@ -6398,7 +5621,7 @@ async fn ready_chain_yields_after_a_charged_prefix_and_drop_releases_it() {
     let (sender, receiver) = mpsc::unbounded_channel();
     let routing = Routing::new(1);
     let senders = [sender];
-    let mut read = Box::pin(read_evaluated_chains(
+    let mut read = Box::pin(read_chains(
         &mut source,
         0,
         &routing,
@@ -6484,6 +5707,7 @@ async fn sibling_failure_aborts_budget_yielded_route_and_releases_prefix() {
             1,
             SeriesOrdering::Contiguous,
             super::IdentityCompletion::MergeInputs,
+            false,
         ))),
     });
     let future = route_partition(
@@ -6542,25 +5766,19 @@ async fn sibling_failure_aborts_budget_yielded_route_and_releases_prefix() {
 
 /// A partition whose task panics ends every output with the read's error, and stops its peers.
 ///
-/// Two inputs and one output. Partition 0's child panics inside its `poll_next`, which unwinds the
-/// task reading it: no arm of [`route_partition`]'s ending match runs, so nothing is recorded and
-/// nothing stops the peer. Partition 1's child never answers, keeping its sender alive and preventing
-/// the output from observing an ending. The timeout makes the missing terminal error visible.
-///
-/// The panic happens on a task of the read, never on this test's, so the unwind is the runtime's to
-/// catch and what the test sees is its effect: the output ends with the read's error instead of
-/// waiting, the parked peer's child is dropped because its task was aborted, and nothing the read
-/// reserved outlives it.
+/// The panic unwinds the task without reaching any arm of [`route_partition`]'s ending match, while
+/// partition 1 never answers and keeps its sender alive. Without the drop guard the output would wait
+/// forever.
 #[tokio::test]
 async fn a_panicking_input_ends_every_output_and_stops_its_peers() {
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
-    let child = Fragile::plan(
+    let child = fragile(
         vec![Behaviour::Panics, Behaviour::Parked],
         Arc::new(Switch::default()),
     );
     let plan = node(child.plan, 1);
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     let execution = execution(&plan);
     wait_until("the parked peer is reading its child", || {
         child.polled[1].load(Ordering::SeqCst) > 0
@@ -6603,26 +5821,18 @@ async fn a_panicking_input_ends_every_output_and_stops_its_peers() {
     .await;
 }
 
-/// a partition whose task is aborted on its own ends every output, and stops its peers.
-///
-/// The same shape as [`a_panicking_input_ends_every_output_and_stops_its_peers`] with the other way a
-/// task disappears: nothing panics, one task is aborted where it stands - as a cancelled query's task
-/// is - and the future it was running is dropped with it. Both partitions stay parked on children that
-/// never answer, so the only thing that can end this read is one of them dying and the read noticing:
-/// the output would otherwise wait for two sources that never speak.
-///
-/// The abort reaches the handle of one partition only. [`Inputs::stop`] cannot state this: it stops
-/// every task and records the read as stopped, so what its outputs report is the stop rather than one
-/// producer that died while its peers were still running.
+/// A partition whose task alone is aborted ends every output, and stops its peers. Both partitions
+/// are parked, so only the read noticing the aborted task can end it. [`Inputs::stop`] would stop
+/// every task instead, which is a different outcome.
 #[tokio::test]
 async fn an_aborted_input_task_ends_every_output_and_stops_its_peers() {
-    let child = Fragile::plan(
+    let child = fragile(
         vec![Behaviour::Parked, Behaviour::Parked],
         Arc::new(Switch::default()),
     );
     let plan = node(child.plan, 1);
     let context = SessionContext::default().task_ctx();
-    let mut stream = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     let execution = execution(&plan);
     wait_until("both partitions are reading their children", || {
         child.polled[0].load(Ordering::SeqCst) > 0 && child.polled[1].load(Ordering::SeqCst) > 0
@@ -6696,7 +5906,7 @@ async fn dropped_output_discards_oversized_chain_and_keeps_live_output() {
     let pool = Arc::new(GreedyMemoryPool::new(byte_budget));
     let context = task_context(&pool);
     let switch = Arc::new(Switch::default());
-    let child = Fragile::plan(
+    let child = fragile(
         vec![Behaviour::Held({
             let mut steps = many_chunks;
             steps.push(Step::chunk(live_chunk));
@@ -6705,8 +5915,8 @@ async fn dropped_output_discards_oversized_chain_and_keeps_live_output() {
         Arc::clone(&switch),
     );
     let plan = node(child.plan, 2);
-    let dropped_output = output_of(&plan, 0, &context);
-    let mut kept_output = output_of(&plan, 1, &context);
+    let dropped_output = output(&plan, 0, &context);
+    let mut kept_output = output(&plan, 1, &context);
     assert_eq!(0, pool.reserved(), "held child has not produced a chunk");
     drop(dropped_output);
     assert_eq!(
@@ -6748,7 +5958,7 @@ async fn discarded_open_chain_is_validated_before_live_chain_routes() {
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
     let switch = Arc::new(Switch::default());
-    let child = Fragile::plan(
+    let child = fragile(
         vec![Behaviour::Gated(vec![
             Step::chunk(chunk(doomed, 0, 1, false)),
             Step::chunk(invalid),
@@ -6756,8 +5966,8 @@ async fn discarded_open_chain_is_validated_before_live_chain_routes() {
         Arc::clone(&switch),
     );
     let plan = node(child.plan, 2);
-    let dropped_output = output_of(&plan, 0, &context);
-    let mut kept_output = output_of(&plan, 1, &context);
+    let dropped_output = output(&plan, 0, &context);
+    let mut kept_output = output(&plan, 1, &context);
     wait_until("valid prefix is flushed and child parks at gate", || {
         pool.reserved() > 0 && child.polled[0].load(Ordering::SeqCst) >= 2
     })
@@ -6802,8 +6012,7 @@ async fn discarded_open_chain_eof_is_still_an_error() {
         Box::pin(futures::stream::iter(vec![Ok((series, false))]));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let reservation = MemoryConsumer::new("discarded-open-eof-test").register(&pool);
-    let result =
-        read_evaluated_chains(&mut input, 0, &Routing::new(1), &[sender], &reservation).await;
+    let result = read_chains(&mut input, 0, &Routing::new(1), &[sender], &reservation).await;
     assert!(
         matches!(result, Stop::Failed(_)),
         "open discarded chain EOF is not clean"
@@ -6819,7 +6028,7 @@ async fn closing_destination_releases_an_open_chain_before_child_resumes() {
     let switch = Arc::new(Switch::default());
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
-    let child = Fragile::plan(
+    let child = fragile(
         vec![Behaviour::Gated(vec![
             Step::chunk(chunk(doomed.clone(), 0, 1, false)),
             Step::chunk(chunk(doomed, 1, 1, true)),
@@ -6828,8 +6037,8 @@ async fn closing_destination_releases_an_open_chain_before_child_resumes() {
         Arc::clone(&switch),
     );
     let plan = node(child.plan, 2);
-    let dropped_output = output_of(&plan, 0, &context);
-    let mut kept_output = output_of(&plan, 1, &context);
+    let dropped_output = output(&plan, 0, &context);
+    let mut kept_output = output(&plan, 1, &context);
     wait_until("open chain is retained and child is gated", || {
         pool.reserved() > 0
     })
@@ -6862,7 +6071,7 @@ async fn dropping_an_output_leaves_surviving_outputs_running() {
     let switch = Arc::new(Switch::default());
     let doomed = labels_routed_to(0, 1).remove(0);
     let survivor = labels_routed_to(1, 1).remove(0);
-    let child = Fragile::plan(
+    let child = fragile(
         vec![
             Behaviour::OneAtATime(vec![
                 Step::chunk(chunk(doomed.clone(), 0, 1, true)),
@@ -6876,8 +6085,8 @@ async fn dropping_an_output_leaves_surviving_outputs_running() {
     let context = SessionContext::default().task_ctx();
     // Both outputs are claimed, so the one that goes away releases a claim on a read that still has
     // another output to serve instead of stopping it.
-    let dropped_output = output_of(&plan, 0, &context);
-    let mut kept_output = output_of(&plan, 1, &context);
+    let dropped_output = output(&plan, 0, &context);
+    let mut kept_output = output(&plan, 1, &context);
     let execution = execution(&plan);
 
     // Dropped while its queue is still empty and its producer parked on the switch, so the chain held
@@ -6919,7 +6128,7 @@ async fn dropping_an_output_leaves_surviving_outputs_running() {
 async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_and_failure() {
     let slices = sliced_chunks(labels("sliced"));
     let probe_context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
-    let probe_child = Scripted::plan(vec![
+    let probe_child = scripted(vec![
         slices
             .iter()
             .cloned()
@@ -6943,7 +6152,7 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
     let pool = Arc::new(GreedyMemoryPool::new(success_budget));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan(vec![
+        scripted(vec![
             slices
                 .iter()
                 .cloned()
@@ -6952,8 +6161,8 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
         ]),
         1,
     );
-    let mut output = output_of(&plan, 0, &context);
-    let (chunks, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output))
+    let mut stream = output(&plan, 0, &context);
+    let (chunks, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut stream))
         .await
         .unwrap();
     assert!(
@@ -6971,7 +6180,7 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
     let pool = Arc::new(GreedyMemoryPool::new(success_budget));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan(vec![
+        scripted(vec![
             slices
                 .iter()
                 .cloned()
@@ -6980,13 +6189,13 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
         ]),
         1,
     );
-    let mut output = output_of(&plan, 0, &context);
-    let first = futures::future::poll_fn(|cx| output.as_mut().poll_next(cx))
+    let mut stream = output(&plan, 0, &context);
+    let first = futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
         .await
         .expect("first slice arrives")
         .expect("first slice succeeds");
     drop(first);
-    drop(output);
+    drop(stream);
     drop(plan);
     wait_until("dropping the output releases slice memory", || {
         pool.reserved() == 0
@@ -7006,7 +6215,7 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
     let pool = Arc::new(GreedyMemoryPool::new(budget));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan(vec![
+        scripted(vec![
             slices
                 .iter()
                 .cloned()
@@ -7015,8 +6224,8 @@ async fn sliced_chunk_memory_is_charged_by_rows_and_released_after_success_drop_
         ]),
         1,
     );
-    let mut output = output_of(&plan, 0, &context);
-    let (_, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output))
+    let mut stream = output(&plan, 0, &context);
+    let (_, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut stream))
         .await
         .unwrap();
     assert_eq!(
@@ -7042,7 +6251,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
     let ceiling = 2 * std::mem::size_of::<Series>() + 2 * 1024;
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         slices
             .into_iter()
             .map(|(series, is_last)| Step::Chunk(series, is_last))
@@ -7066,6 +6275,7 @@ async fn internal_stream_releases_each_chunk_charge_only_when_polled() {
         1,
         SeriesOrdering::Contiguous,
         super::IdentityCompletion::MergeInputs,
+        false,
     );
     wait_until("internal producer finishes", || producer_stopped(&shared)).await;
     // Queue, EOF, and identity-group metadata are charged alongside the retained chunks, so the
@@ -7153,7 +6363,7 @@ async fn public_repartition_interleaved_histogram_tables_stay_linear() {
         )
         .unwrap();
         inputs.push(vec![Step::chunk((float_series, true))]);
-        let child = Scripted::plan(inputs);
+        let child = scripted(inputs);
         let context = unbounded_context();
         let plan = node(child, 1);
         let mut frames = plan.execute(0, Arc::clone(&context)).unwrap();
@@ -7240,7 +6450,7 @@ async fn public_repartition_interleaved_histogram_tables_stay_linear() {
 #[tokio::test]
 async fn packed_child_frame_decodes_all_256_closing_chunks() {
     let metric = labels("packed-child");
-    let child = Scripted::plan(vec![
+    let child = scripted(vec![
         (0..256)
             .map(|position| Step::chunk(chunk(metric.clone(), position, 1, position == 255)))
             .collect(),
@@ -7262,7 +6472,7 @@ async fn packed_child_frame_decodes_all_256_closing_chunks() {
     let plan = node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
-    let mut output = output_of(&plan, 0, &context);
+    let mut output = output(&plan, 0, &context);
     let (chunks, errors) = until_end(&mut output).await;
     assert!(
         errors.is_empty(),
@@ -7292,7 +6502,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
             Step::Chunk(series, position == 255)
         })
         .collect::<Vec<_>>();
-    let child = Scripted::plan(vec![steps]);
+    let child = scripted(vec![steps]);
     let probe_context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
     let mut frames = child.execute(0, Arc::clone(&probe_context)).unwrap();
     let batch = frames
@@ -7373,6 +6583,7 @@ async fn histogram_chain_slices_fit_a_budget_below_the_full_table_charge() {
         1,
         SeriesOrdering::Contiguous,
         super::IdentityCompletion::MergeInputs,
+        false,
     );
     wait_until("histogram producer queues the whole chain", || {
         producer_stopped(&shared)
@@ -7426,12 +6637,12 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
         }
         _ => panic!("histogram sample expected"),
     };
-    let child = Scripted::plan(vec![vec![Step::Chunk(series, is_last)]]);
+    let child = scripted(vec![vec![Step::Chunk(series, is_last)]]);
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
     let plan = node(child, 1);
-    let mut output = output_of(&plan, 0, &context);
-    let result = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output))
+    let mut stream = output(&plan, 0, &context);
+    let result = tokio::time::timeout(Duration::from_secs(10), until_end(&mut stream))
         .await
         .expect("histogram output completes");
     assert!(result.1.is_empty());
@@ -7448,19 +6659,19 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     let pool = Arc::new(GreedyMemoryPool::new(usize::MAX));
     let context = task_context(&pool);
     let plan = node(
-        Scripted::plan(vec![vec![
+        scripted(vec![vec![
             Step::Chunk(first.clone(), false),
             Step::Chunk(second.clone(), true),
         ]]),
         1,
     );
-    let mut output = output_of(&plan, 0, &context);
+    let mut stream = output(&plan, 0, &context);
     let current_execution = execution(&plan);
     wait_until("producer queued both shared-table chunks", || {
         producer_stopped(&current_execution)
     })
     .await;
-    let probe_child = Scripted::plan(vec![vec![
+    let probe_child = scripted(vec![vec![
         Step::Chunk(first.clone(), false),
         Step::Chunk(second.clone(), true),
     ]]);
@@ -7518,12 +6729,12 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
          the two chunks hold",
         pool.reserved()
     );
-    let first = futures::future::poll_fn(|cx| output.as_mut().poll_next(cx))
+    let first = futures::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
         .await
         .unwrap()
         .unwrap();
     drop(first);
-    drop(output);
+    drop(stream);
     drop(plan);
     assert_eq!(
         0,
@@ -7532,7 +6743,7 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     );
 
     let (many, _) = histogram_rows_chunk(labels("histogram-many"), 0, 256);
-    let probe_child = Scripted::plan(vec![vec![Step::Chunk(many.clone(), true)]]);
+    let probe_child = scripted(vec![vec![Step::Chunk(many.clone(), true)]]);
     let probe_context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
     let decoded = unpack_evaluated_series(
         probe_child.execute(0, Arc::clone(&probe_context)).unwrap(),
@@ -7558,35 +6769,19 @@ async fn histogram_table_memory_is_charged_and_released_with_retained_chain() {
     // descriptor and rows on top of that, so it is refused and leaves nothing behind.
     let pool = Arc::new(GreedyMemoryPool::new(table_cost));
     let context = task_context(&pool);
-    let plan = node(Scripted::plan(vec![vec![Step::Chunk(many, true)]]), 1);
-    let mut output = output_of(&plan, 0, &context);
-    let (_, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut output))
+    let plan = node(scripted(vec![vec![Step::Chunk(many, true)]]), 1);
+    let mut stream = output(&plan, 0, &context);
+    let (_, errors) = tokio::time::timeout(Duration::from_secs(10), until_end(&mut stream))
         .await
         .unwrap();
     assert_eq!(1, errors.len(), "underbudget histogram slice is refused");
     assert_eq!(0, pool.reserved(), "refusal releases slice charge");
 }
 
-/// a chain that outgrows the pool ends every output, cancels its peers and releases the memory.
-///
-/// This is what the whole-chain handover costs unless it is charged: a chain is buffered whole before
-/// it is routed, so a child that keeps one series open and never closes it would grow the buffer
-/// without bound. Here the chain is charged to the pool as it grows, and the pool has room for one
-/// chunk of the chain and not for two: the growth that is refused is the one that would have made
-/// the buffer exceed the pool.
-///
-/// The room is counted in the data the chunks hold and not in the figure the read charges them with:
-/// every chunk of the chain is a `Series` descriptor around a single float row, and four of those
-/// descriptors are what the pool is made of, so one chunk fits and the chain of `CHUNKS` does not,
-/// whatever the read goes on to charge for one.
-///
-/// The child hands one chunk over per poll ([`Behaviour::OneAtATime`]) for a reason that is not
-/// cosmetic: what a producer hands over in one poll reaches the read as one chunk, so back-to-back
-/// chunks would coalesce into a single one and there would be no growing chain to refuse.
-///
-/// What is asserted is the whole of it: every output ends with the refusal rather than a clean end,
-/// the partition parked on a child that never answers is cancelled, and the pool is back to nothing
-/// once the read is over - the chain it refused to grow is not left charged for.
+/// A chain is buffered whole before it is routed, so an open chain is charged as it grows. One that
+/// outgrows the pool ends every stream with the refusal, cancels the parked peer and releases what it
+/// held. The pool is sized in `Series` descriptors, one per chunk, so the bound does not depend on the
+/// figure the read charges.
 #[tokio::test]
 async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
     const CHUNKS: usize = 8;
@@ -7601,7 +6796,7 @@ async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
     // per poll -- not for how much one chunk costs.
     let per_chunk = std::mem::size_of::<Series>();
     {
-        let probe = Fragile::plan(
+        let probe = fragile(
             vec![Behaviour::OneAtATime(vec![
                 Step::chunk(chunk(shared.clone(), 0, 1, false)),
                 Step::chunk(chunk(shared.clone(), 1, 1, true)),
@@ -7639,7 +6834,7 @@ async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
     );
     let pool = Arc::new(GreedyMemoryPool::new(pool_size));
     let context = task_context(&pool);
-    let child = Fragile::plan(
+    let child = fragile(
         vec![Behaviour::OneAtATime(steps), Behaviour::Parked],
         Arc::new(Switch::default()),
     );
@@ -7684,16 +6879,17 @@ async fn a_chain_that_outgrows_the_pool_ends_every_output_and_releases_it() {
 #[tokio::test]
 async fn dropping_a_raw_open_chain_cancels_and_releases_its_reservation() {
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![RawPartition {
-        chunks: vec![
-            raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], false),
-            raw_chunk("k", Some(raw_metric("a")), &[2], vec![Some(2.0)], false),
-        ],
-        gate: Some(Arc::clone(&switch)),
-        // The switch stays closed while this partial chunk is delivered and charged; the producer
-        // then parks at EOF until the destination is dropped.
-        gate_chunks: false,
-    }]);
+    // One open chunk, so the drop always lands while the producer is parked at EOF.
+    let child = raw_scripted(vec![RawPartition::open_until(
+        vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1],
+            vec![Some(1.0)],
+            false,
+        )],
+        &switch,
+    )]);
     let plan = raw_node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(8 << 20));
     let context = task_context(&pool);
@@ -7712,39 +6908,6 @@ async fn dropping_a_raw_open_chain_cancels_and_releases_its_reservation() {
 }
 
 #[tokio::test]
-async fn dropping_a_raw_destination_releases_its_partial_chain() {
-    let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![RawPartition {
-        chunks: vec![raw_chunk(
-            "k",
-            Some(raw_metric("a")),
-            &[1],
-            vec![Some(1.0)],
-            false,
-        )],
-        gate: Some(Arc::clone(&switch)),
-        // The switch stays closed while this partial chunk is delivered and charged; the producer
-        // then parks at EOF until the destination is dropped.
-        gate_chunks: false,
-    }]);
-    let plan = raw_node(child, 1);
-    let pool = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let context = task_context(&pool);
-    let frames = plan.execute(0, Arc::clone(&context)).unwrap();
-    let stream = unpack_raw_series(frames, Some(raw_schema())).unwrap();
-    wait_until("raw partial chain is reserved", || pool.reserved() > 0).await;
-    drop(stream);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !producer_stopped(&execution(&plan)) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("dropping the destination stops its raw producer");
-    assert_eq!(0, pool.reserved());
-}
-
-#[tokio::test]
 async fn raw_chain_pool_refusal_releases_partial_reservation() {
     let first = raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], false);
     let second = raw_chunk("k", Some(raw_metric("a")), &[2], vec![Some(2.0)], false);
@@ -7752,11 +6915,10 @@ async fn raw_chain_pool_refusal_releases_partial_reservation() {
     let probe_pool = Arc::new(GreedyMemoryPool::new(8 << 20));
     let probe_switch = Arc::new(Switch::default());
     let probe_plan = raw_node(
-        RawScripted::plan(vec![RawPartition {
-            chunks: vec![first.clone()],
-            gate: Some(Arc::clone(&probe_switch)),
-            gate_chunks: false,
-        }]),
+        raw_scripted(vec![RawPartition::open_until(
+            vec![first.clone()],
+            &probe_switch,
+        )]),
         1,
     );
     let probe_context = task_context(&probe_pool);
@@ -7767,11 +6929,7 @@ async fn raw_chain_pool_refusal_releases_partial_reservation() {
     drop(probe_stream);
     probe_switch.open();
     let pool = Arc::new(GreedyMemoryPool::new(budget));
-    let child = RawScripted::plan(vec![RawPartition {
-        chunks: vec![first, second],
-        gate: None,
-        gate_chunks: false,
-    }]);
+    let child = raw_scripted(vec![RawPartition::new(vec![first, second])]);
     let plan = raw_node(child, 1);
     let context = task_context(&pool);
     let (_, error) = tokio::time::timeout(Duration::from_secs(10), drain_raw(&plan, &context))
@@ -7804,29 +6962,21 @@ async fn raw_matching_routing_groups_by_match_key() {
         )
         .expect("legal labels")
     };
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "ka",
-                Some(with_zone("a")),
-                &[1],
-                vec![Some(1.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "kb",
-                Some(with_zone("b")),
-                &[1],
-                vec![Some(2.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "ka",
+            Some(with_zone("a")),
+            &[1],
+            vec![Some(1.0)],
+            true,
+        )]),
+        RawPartition::new(vec![raw_chunk(
+            "kb",
+            Some(with_zone("b")),
+            &[1],
+            vec![Some(2.0)],
+            true,
+        )]),
     ]);
     let plan = Arc::new(
         raw_node_with_routing(
@@ -7887,11 +7037,7 @@ async fn raw_matching_routing_groups_by_match_key() {
 
 #[test]
 fn raw_canonical_labels_routing_is_refused() {
-    let child = RawScripted::plan(vec![RawPartition {
-        chunks: vec![],
-        gate: None,
-        gate_chunks: false,
-    }]);
+    let child = raw_scripted(vec![RawPartition::new(vec![])]);
     let error = raw_node_with_routing(child, 1, SeriesRouting::CanonicalLabels)
         .expect_err("raw canonical labels routing must remain unsupported");
     assert!(error.to_string().contains("cannot use CanonicalLabels"));
@@ -7900,29 +7046,24 @@ fn raw_canonical_labels_routing_is_refused() {
 #[tokio::test]
 async fn raw_identity_publishes_once_every_input_contributed() {
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k",
-                Some(raw_metric("a")),
-                &[1, 3],
-                vec![Some(1.0), Some(3.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![raw_chunk(
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1, 3],
+            vec![Some(1.0), Some(3.0)],
+            true,
+        )]),
+        RawPartition::open_until(
+            vec![raw_chunk(
                 "k",
                 Some(raw_metric("a")),
                 &[2, 4],
                 vec![Some(2.0), Some(4.0)],
                 true,
             )],
-            gate: Some(Arc::clone(&switch)),
-            gate_chunks: false,
-        },
+            &switch,
+        ),
     ]);
     let plan = raw_node(child, 1);
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
@@ -7950,29 +7091,24 @@ async fn raw_identity_publishes_once_every_input_contributed() {
 #[tokio::test]
 async fn raw_identity_waits_for_an_input_that_has_not_contributed() {
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k",
-                Some(raw_metric("a")),
-                &[1, 3],
-                vec![Some(1.0), Some(3.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![raw_chunk(
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1, 3],
+            vec![Some(1.0), Some(3.0)],
+            true,
+        )]),
+        RawPartition::held_by(
+            vec![raw_chunk(
                 "k",
                 Some(raw_metric("a")),
                 &[2, 4],
                 vec![Some(2.0), Some(4.0)],
                 true,
             )],
-            gate: Some(Arc::clone(&switch)),
-            gate_chunks: true,
-        },
+            &switch,
+        ),
     ]);
     let plan = raw_node(child, 1);
     let context = task_context(&Arc::new(GreedyMemoryPool::new(8 << 20)));
@@ -8003,9 +7139,9 @@ async fn raw_chunks_of_one_batch_are_charged_their_own_slice() {
     const SERIES: usize = 64;
     const ROWS: usize = 64;
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: (0..SERIES)
+    let child = raw_scripted(vec![
+        RawPartition::new(
+            (0..SERIES)
                 .map(|series| {
                     let times: Vec<i64> = (0..ROWS as i64)
                         .map(|row| series as i64 * 1000 + row)
@@ -8020,14 +7156,8 @@ async fn raw_chunks_of_one_batch_are_charged_their_own_slice() {
                     )
                 })
                 .collect(),
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: Vec::new(),
-            gate: Some(Arc::clone(&switch)),
-            gate_chunks: false,
-        },
+        ),
+        RawPartition::open_until(Vec::new(), &switch),
     ]);
     let plan = raw_node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(64 << 20));
@@ -8111,19 +7241,11 @@ async fn raw_histogram_index_arrays_are_charged() {
     )
     .expect("one series' samples are a legal raw chunk");
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![chunk],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![chunk]),
         // An input that has contributed nothing keeps the group unpublished, which is what holds
         // the first input's charges alive to be measured.
-        RawPartition {
-            chunks: Vec::new(),
-            gate: Some(Arc::clone(&switch)),
-            gate_chunks: false,
-        },
+        RawPartition::open_until(Vec::new(), &switch),
     ]);
     let plan = raw_node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(64 << 20));
@@ -8150,29 +7272,24 @@ async fn raw_histogram_index_arrays_are_charged() {
 #[tokio::test]
 async fn an_ordered_frame_publishes_a_key_its_inputs_have_passed() {
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan_with_ordering(
+    let child = raw_scripted_with_ordering(
         vec![
-            RawPartition {
-                chunks: vec![
-                    raw_chunk("a", Some(raw_metric("a")), &[1], vec![Some(1.0)], true),
-                    raw_chunk("b", Some(raw_metric("b")), &[1], vec![Some(2.0)], true),
-                ],
-                gate: None,
-                gate_chunks: false,
-            },
+            RawPartition::new(vec![
+                raw_chunk("a", Some(raw_metric("a")), &[1], vec![Some(1.0)], true),
+                raw_chunk("b", Some(raw_metric("b")), &[1], vec![Some(2.0)], true),
+            ]),
             // Contributes `a` and then stays open: `a` is complete, and nothing has been seen past
             // `b`, so `b` waits.
-            RawPartition {
-                chunks: vec![raw_chunk(
+            RawPartition::open_until(
+                vec![raw_chunk(
                     "a",
                     Some(raw_metric("a")),
                     &[3],
                     vec![Some(3.0)],
                     true,
                 )],
-                gate: Some(Arc::clone(&switch)),
-                gate_chunks: false,
-            },
+                &switch,
+            ),
         ],
         SeriesOrdering::KeyThenTime,
     );
@@ -8216,32 +7333,27 @@ async fn an_ordered_frame_publishes_a_key_its_inputs_have_passed() {
 #[tokio::test]
 async fn an_ordered_watermark_lets_an_identity_publish_without_input_eof() {
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan_with_ordering(
+    let child = raw_scripted_with_ordering(
         vec![
-            RawPartition {
-                chunks: vec![raw_chunk(
-                    "a",
-                    Some(raw_metric("a")),
-                    &[1],
-                    vec![Some(1.0)],
-                    true,
-                )],
-                gate: None,
-                gate_chunks: false,
-            },
+            RawPartition::new(vec![raw_chunk(
+                "a",
+                Some(raw_metric("a")),
+                &[1],
+                vec![Some(1.0)],
+                true,
+            )]),
             // Delivers `b`, which proves this input passed `a`, then stays open so neither input
             // ends before `a` is published.
-            RawPartition {
-                chunks: vec![raw_chunk(
+            RawPartition::open_until(
+                vec![raw_chunk(
                     "b",
                     Some(raw_metric("b")),
                     &[2],
                     vec![Some(2.0)],
                     true,
                 )],
-                gate: Some(Arc::clone(&switch)),
-                gate_chunks: false,
-            },
+                &switch,
+            ),
         ],
         SeriesOrdering::KeyThenTime,
     );
@@ -8266,24 +7378,16 @@ async fn an_ordered_watermark_lets_an_identity_publish_without_input_eof() {
 #[tokio::test]
 async fn an_ordered_identity_waits_for_an_input_that_has_not_passed_the_key() {
     let switch = Arc::new(Switch::default());
-    let child = RawScripted::plan_with_ordering(
+    let child = raw_scripted_with_ordering(
         vec![
-            RawPartition {
-                chunks: vec![raw_chunk(
-                    "a",
-                    Some(raw_metric("a")),
-                    &[1],
-                    vec![Some(1.0)],
-                    true,
-                )],
-                gate: None,
-                gate_chunks: false,
-            },
-            RawPartition {
-                chunks: Vec::new(),
-                gate: Some(Arc::clone(&switch)),
-                gate_chunks: true,
-            },
+            RawPartition::new(vec![raw_chunk(
+                "a",
+                Some(raw_metric("a")),
+                &[1],
+                vec![Some(1.0)],
+                true,
+            )]),
+            RawPartition::held_by(Vec::new(), &switch),
         ],
         SeriesOrdering::KeyThenTime,
     );
@@ -8313,29 +7417,21 @@ async fn an_ordered_identity_waits_for_an_input_that_has_not_passed_the_key() {
 
 #[tokio::test]
 async fn raw_identity_groups_by_primary_key_not_labels() {
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k1",
-                Some(raw_metric("a")),
-                &[1],
-                vec![Some(1.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k2",
-                Some(raw_metric("a")),
-                &[2],
-                vec![Some(2.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "k1",
+            Some(raw_metric("a")),
+            &[1],
+            vec![Some(1.0)],
+            true,
+        )]),
+        RawPartition::new(vec![raw_chunk(
+            "k2",
+            Some(raw_metric("a")),
+            &[2],
+            vec![Some(2.0)],
+            true,
+        )]),
     ]);
     let plan = raw_node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(8 << 20));
@@ -8355,29 +7451,21 @@ async fn raw_identity_groups_by_primary_key_not_labels() {
 
 #[tokio::test]
 async fn raw_pieces_of_one_key_must_agree_on_labels() {
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k",
-                Some(raw_metric("a")),
-                &[1],
-                vec![Some(1.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k",
-                Some(raw_metric("b")),
-                &[2],
-                vec![Some(2.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1],
+            vec![Some(1.0)],
+            true,
+        )]),
+        RawPartition::new(vec![raw_chunk(
+            "k",
+            Some(raw_metric("b")),
+            &[2],
+            vec![Some(2.0)],
+            true,
+        )]),
     ]);
     let plan = raw_node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(8 << 20));
@@ -8393,29 +7481,21 @@ async fn raw_pieces_of_one_key_must_agree_on_labels() {
 
 #[tokio::test]
 async fn a_raw_merge_conflict_fails_the_execution() {
-    let child = RawScripted::plan(vec![
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k",
-                Some(raw_metric("a")),
-                &[1],
-                vec![Some(1.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
-        RawPartition {
-            chunks: vec![raw_chunk(
-                "k",
-                Some(raw_metric("a")),
-                &[1],
-                vec![Some(2.0)],
-                true,
-            )],
-            gate: None,
-            gate_chunks: false,
-        },
+    let child = raw_scripted(vec![
+        RawPartition::new(vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1],
+            vec![Some(1.0)],
+            true,
+        )]),
+        RawPartition::new(vec![raw_chunk(
+            "k",
+            Some(raw_metric("a")),
+            &[1],
+            vec![Some(2.0)],
+            true,
+        )]),
     ]);
     let plan = raw_node(child, 1);
     let pool = Arc::new(GreedyMemoryPool::new(8 << 20));
@@ -8425,7 +7505,7 @@ async fn a_raw_merge_conflict_fails_the_execution() {
     assert!(
         error
             .to_string()
-            .contains("duplicate raw timestamp has conflicting samples")
+            .contains("has two different samples at timestamp 1 ms")
     );
 }
 
@@ -8637,17 +7717,10 @@ async fn the_child_is_read_the_way_the_consumer_reads_this_node() {
     );
 }
 
-/// A merged field is charged for every segment it is made of, not for one view of all of them.
-///
-/// An inner router folds two pieces of one identity into a chunk whose field is two dense segments,
-/// and asking such a field for a single dense view answers `None`. Charging that answer billed the
-/// merged chunk as timestamps alone, so a router that queued it held live bytes nothing accounted
-/// for - and the charge it was merged under was released as soon as the read that produced it ended.
-///
-/// The figure is read at exactly that moment: the inner publication has been read to its end and
-/// dropped, the outer queue has not been consumed, so what the pool still counts is the bytes the
-/// queue is holding. Both are checked against the buffers themselves, so a field that costs
-/// nothing cannot pass on the strength of the timestamps beside it.
+/// A merged field is charged for every segment it is made of. An inner router folds two pieces of one
+/// identity into a field of two dense segments, which has no single dense view. The charge is read
+/// after the inner publication is dropped and before the outer queue is consumed, so the pool counts
+/// only what the queue holds.
 #[tokio::test]
 async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is_gone() {
     const SEGMENT: usize = 4096;
@@ -8664,17 +7737,9 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     // Two inputs, one closed piece of one identity each: what the inner router folds them into is one
     // chunk whose field is the two segments it was merged from.
     let inner = raw_node(
-        RawScripted::plan(vec![
-            RawPartition {
-                chunks: vec![fragment(0)],
-                gate: None,
-                gate_chunks: false,
-            },
-            RawPartition {
-                chunks: vec![fragment(SEGMENT as i64)],
-                gate: None,
-                gate_chunks: false,
-            },
+        raw_scripted(vec![
+            RawPartition::new(vec![fragment(0)]),
+            RawPartition::new(vec![fragment(SEGMENT as i64)]),
         ]),
         1,
     );
@@ -8700,7 +7765,7 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     // The outer node's own queue: filled by its read, and read by nobody.
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let read_ahead = MemoryConsumer::new("OuterQueue").register(&context.runtime_env().memory_pool);
-    let stop = read_raw_chains(&mut stream, 0, &Routing::new(1), &[sender], &read_ahead).await;
+    let stop = read_chains(&mut stream, 0, &Routing::new(1), &[sender], &read_ahead).await;
     if let Stop::Failed(error) = stop {
         panic!("the inner publication could not be read: {error}");
     }

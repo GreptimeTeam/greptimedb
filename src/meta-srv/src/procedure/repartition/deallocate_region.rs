@@ -21,7 +21,7 @@ use common_meta::node_manager::NodeManagerRef;
 use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::{info, warn};
+use common_telemetry::{debug, info};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::storage::{RegionId, TableId};
@@ -82,6 +82,13 @@ impl State for DeallocateRegion {
                 &pending_deallocate_region_ids,
             )
         };
+
+        // A group removes the routes of its retiring sources when it exits staging; only a
+        // procedure persisted by an earlier version still finds them here.
+        if deallocating_regions.is_empty() {
+            ctx.update_deallocate_region_elapsed(timer.elapsed());
+            return Ok((Box::new(RepartitionEnd), Status::executing(false)));
+        }
 
         let table_ref = TableReference::full(
             &ctx.persistent_ctx.catalog_name,
@@ -156,7 +163,7 @@ impl DeallocateRegion {
             .filter_map(|region_id| match region_routes_map.get(region_id) {
                 Some(region_route) => Some(region_route.clone()),
                 None => {
-                    warn!(
+                    debug!(
                         "Region {} not found during deallocate regions for table {:?}",
                         region_id, table_id
                     );

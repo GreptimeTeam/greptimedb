@@ -42,7 +42,7 @@ use catalog::process_manager::ProcessManagerRef;
 use client::RecordBatches;
 use client::error::{ExternalSnafu as ClientExternalSnafu, Result as ClientResult};
 use client::inserter::{InsertOptions, Inserter};
-use common_datasource::object_store::LocalFileAccess;
+use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
 use common_error::ext::BoxedError;
 use common_meta::cache_invalidator::CacheInvalidatorRef;
 use common_meta::key::flow::{FlowMetadataManager, FlowMetadataManagerRef};
@@ -150,6 +150,7 @@ pub struct StatementExecutor {
     origin_frontend_addr: String,
     admin_function_service: AdminFunctionServiceRef,
     pub(crate) local_file_access: LocalFileAccess,
+    pub(crate) remote_storage_access: RemoteStorageAccess,
     #[cfg(feature = "enterprise")]
     create_database_handler: Option<CreateDatabaseHandlerRef>,
     #[cfg(feature = "enterprise")]
@@ -189,6 +190,7 @@ impl StatementExecutor {
         process_manager: Option<ProcessManagerRef>,
         origin_frontend_addr: String,
         local_file_access: LocalFileAccess,
+        remote_storage_access: RemoteStorageAccess,
     ) -> Self {
         let admin_function_service = admin::new_admin_function_service(query_engine.clone());
         Self {
@@ -205,6 +207,7 @@ impl StatementExecutor {
             origin_frontend_addr,
             admin_function_service,
             local_file_access,
+            remote_storage_access,
             #[cfg(feature = "enterprise")]
             create_database_handler: None,
             #[cfg(feature = "enterprise")]
@@ -464,7 +467,8 @@ impl StatementExecutor {
                     .into_inner()
                     .into();
 
-                self.show_create_database(&database, opts.into()).await
+                self.show_create_database(&database, opts.into(), &query_ctx)
+                    .await
             }
             Statement::ShowCreateTable(show) => {
                 let (catalog, schema, table) =
@@ -1064,6 +1068,79 @@ mod tests {
             .collect::<HashMap<_, _>>(),
         );
         timestamp_range_from_option_map(&map, &query_ctx)
+    }
+
+    /// `DROP TABLE` resolves each name with `table_idents_to_full_name` and
+    /// then looks the table up in the catalog; a table ingestion stored as
+    /// `Датчик` must be the one an unquoted `Датчик` refers to.
+    #[tokio::test]
+    async fn test_drop_table_resolves_a_non_ascii_name() {
+        use std::sync::Arc;
+
+        use catalog::memory::MemoryCatalogManager;
+        use catalog::{CatalogManager, RegisterTableRequest};
+        use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+        use session::context::QueryContext;
+        use sql::dialect::GreptimeDbDialect;
+        use sql::parser::{ParseOptions, ParserContext};
+        use sql::statements::statement::Statement;
+        use table::dist_table::DummyDataSource;
+        use table::metadata::FilterPushDownType;
+
+        let table_info = crate::test_util::new_test_table_info(1, "Датчик", [0].into_iter());
+        let table = Arc::new(table::Table::new(
+            Arc::new(table_info),
+            FilterPushDownType::Unsupported,
+            Arc::new(DummyDataSource),
+        ));
+        let catalog_manager = MemoryCatalogManager::with_default_setup();
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "Датчик".to_string(),
+                table_id: 1,
+                table,
+            })
+            .unwrap();
+
+        let stmt = ParserContext::create_with_dialect(
+            "DROP TABLE Датчик",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0);
+        let Statement::DropTable(drop_table) = stmt else {
+            unreachable!()
+        };
+        let query_ctx = QueryContext::arc();
+
+        let mut resolved = Vec::new();
+        for name in drop_table.table_names() {
+            let (catalog, schema, table) =
+                super::table_idents_to_full_name(name, &query_ctx).unwrap();
+            // The lookup `drop_tables` performs: a miss means the drop is
+            // rejected as "table not found" instead of targeting `Датчик`.
+            let found = catalog_manager
+                .table(&catalog, &schema, &table, Some(&query_ctx))
+                .await
+                .unwrap();
+            assert!(
+                found.is_some(),
+                "DROP TABLE must find the table stored as `Датчик`"
+            );
+            resolved.push((catalog, schema, table));
+        }
+
+        assert_eq!(
+            vec![(
+                "greptime".to_string(),
+                "public".to_string(),
+                "Датчик".to_string()
+            )],
+            resolved
+        );
     }
 
     #[test]

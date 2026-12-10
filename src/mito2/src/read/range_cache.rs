@@ -20,24 +20,16 @@ use std::sync::Arc;
 
 #[cfg(any(test, feature = "test"))]
 use async_stream::try_stream;
-use common_time::Timestamp;
-use common_time::range::TimestampRange;
-use common_time::timestamp::TimeUnit;
-use datafusion::execution::memory_pool::MemoryPool;
-use datafusion_expr::expr::Expr;
-use datafusion_expr::{Between, BinaryExpr, Operator};
 #[cfg(test)]
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::value::scalar_value_to_timestamp;
 #[cfg(any(test, feature = "test"))]
 use futures::TryStreamExt;
 use store_api::region_engine::PartitionRange;
 use store_api::storage::{FileId, RegionId, SequenceRange, TimeSeriesRowSelector};
-use table::predicate::is_string_timestamp_literal;
+pub(crate) use table::predicate::implied_time_range_from_exprs;
 
 use crate::cache::CacheStrategy;
-use crate::cache::range_cache::RangeCacheScope;
 #[cfg(test)]
 use crate::cache::range_cache::{RANGE_CACHE_COMPACT_THRESHOLD_BYTES, RangeScanCacheValue};
 use crate::error::Result;
@@ -46,7 +38,6 @@ use crate::read::pruner::PartitionPruner;
 use crate::read::read_columns::ReadColumns;
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::PartitionMetrics;
-use crate::read::series_reader::SeriesRange;
 use crate::region::options::MergeMode;
 #[cfg(any(test, feature = "test"))]
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
@@ -86,8 +77,6 @@ enum RangeScanStage {
     /// Source batches may be split for a later cross-range merge. Keep their
     /// cached batch boundaries separate from ordinary sequential scans.
     DataForCrossRangeMerge,
-    CandidateSeries,
-    SeriesData(SeriesRange),
 }
 
 #[derive(Debug)]
@@ -200,36 +189,6 @@ impl ScanRequestFingerprint {
         }
     }
 
-    fn for_candidate_series(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            time_filters: self.time_filters.clone(),
-            series_row_selector: self.series_row_selector,
-            append_mode: self.append_mode,
-            filter_deleted: self.filter_deleted,
-            merge_mode: self.merge_mode,
-            sequence_range: self.sequence_range,
-            file_reads: self.file_reads.clone(),
-            stage: RangeScanStage::CandidateSeries,
-            partition_expr_version: self.partition_expr_version,
-        }
-    }
-
-    fn for_series_data(&self, range: SeriesRange) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            time_filters: self.time_filters.clone(),
-            series_row_selector: self.series_row_selector,
-            append_mode: self.append_mode,
-            filter_deleted: self.filter_deleted,
-            merge_mode: self.merge_mode,
-            sequence_range: self.sequence_range,
-            file_reads: self.file_reads.clone(),
-            stage: RangeScanStage::SeriesData(range),
-            partition_expr_version: self.partition_expr_version,
-        }
-    }
-
     pub(crate) fn estimated_size(&self) -> usize {
         mem::size_of::<SharedScanRequestFingerprint>()
             + self.file_reads.as_ref().map_or(0, |files| {
@@ -279,224 +238,10 @@ impl RangeScanCacheKey {
     }
 }
 
-/// Returns the timestamp range where all time-only predicates are guaranteed true.
-///
-/// Returns `None` for empty input because there is no time-filter implication
-/// that cache-key normalization or prefilter postponement can use. It also
-/// returns `None` if any expression contains an unsupported shape: `OR`, `NOT`,
-/// `IN`, non-literal RHS, unsupported operator, column-name mismatch, an `=`
-/// literal that cannot be represented exactly in the column unit, or overflow
-/// during bound adjustment.
-///
-/// This is intentionally stricter than `extract_time_range_from_expr` in
-/// `table::predicate`: lower bounds round up and upper bounds round down. If a
-/// partition's file-time range is contained by the returned range, every row in
-/// that partition satisfies the original time predicates.
-///
-/// `IsNull`/`IsNotNull` on the time index are not routed into `time_filters`
-/// today. If that changes, handle them here before stripping time filters from
-/// the cache key.
-pub(crate) fn implied_time_range_from_exprs(
-    ts_col_name: &str,
-    ts_col_unit: TimeUnit,
-    exprs: &[&Expr],
-) -> Option<TimestampRange> {
-    if exprs.is_empty() {
-        return None;
-    }
-
-    let mut acc = TimestampRange::min_to_max();
-    for expr in exprs {
-        let r = implied_time_range_from_expr(ts_col_name, ts_col_unit, expr)?;
-        acc = acc.and(&r);
-    }
-    Some(acc)
-}
-
-fn implied_time_range_from_expr(
-    ts_col_name: &str,
-    ts_col_unit: TimeUnit,
-    expr: &Expr,
-) -> Option<TimestampRange> {
-    match expr {
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
-            Operator::And => {
-                let l = implied_time_range_from_expr(ts_col_name, ts_col_unit, left)?;
-                let r = implied_time_range_from_expr(ts_col_name, ts_col_unit, right)?;
-                Some(l.and(&r))
-            }
-            Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
-                implied_from_cmp(ts_col_name, ts_col_unit, left, *op, right)
-            }
-            // `OR` would require a strict intersection over a union of half-planes
-            // (not the loose-span union provided by `TimestampRange::or`), so we
-            // refuse it. Any other operator is unsupported.
-            _ => None,
-        },
-        Expr::Between(Between {
-            expr,
-            negated,
-            low,
-            high,
-        }) => {
-            if *negated {
-                return None;
-            }
-            implied_from_between(ts_col_name, ts_col_unit, expr, low, high)
-        }
-        // Includes `IsNull`, `IsNotNull`, `Not`, `InList`, function calls, etc.
-        _ => None,
-    }
-}
-
-fn match_ts_column_literal<'a>(
-    ts_col_name: &str,
-    left: &'a Expr,
-    right: &'a Expr,
-) -> Option<(Timestamp, bool)> {
-    let (col, scalar, reverse) = match (left, right) {
-        (Expr::Column(c), Expr::Literal(s, _)) => (c, s, false),
-        (Expr::Literal(s, _), Expr::Column(c)) => (c, s, true),
-        _ => return None,
-    };
-    if col.name != ts_col_name {
-        return None;
-    }
-    // Reject string literals: their conversion needs a timezone we do not have,
-    // and the existing extractor in `table::predicate` rejects them too.
-    if is_string_timestamp_literal(scalar) {
-        return None;
-    }
-    scalar_value_to_timestamp(scalar, None).map(|t| (t, reverse))
-}
-
-fn implied_from_cmp(
-    ts_col_name: &str,
-    ts_col_unit: TimeUnit,
-    left: &Expr,
-    op: Operator,
-    right: &Expr,
-) -> Option<TimestampRange> {
-    let (ts, reverse) = match_ts_column_literal(ts_col_name, left, right)?;
-    // Normalize to "column OP literal".
-    let op = if reverse {
-        match op {
-            Operator::Lt => Operator::Gt,
-            Operator::LtEq => Operator::GtEq,
-            Operator::Gt => Operator::Lt,
-            Operator::GtEq => Operator::LtEq,
-            Operator::Eq => Operator::Eq,
-            _ => return None,
-        }
-    } else {
-        op
-    };
-
-    match op {
-        Operator::GtEq => {
-            // ts >= L. Round the lower bound up in the column unit.
-            let b = ts.convert_to_ceil(ts_col_unit)?;
-            Some(TimestampRange::from_start(b))
-        }
-        Operator::Gt => {
-            // ts > L. floor(L) + 1 is the tight lower bound in the column unit.
-            let v = ts.convert_to(ts_col_unit)?.value().checked_add(1)?;
-            Some(TimestampRange::from_start(Timestamp::new(v, ts_col_unit)))
-        }
-        Operator::LtEq => {
-            // ts <= L. Round the upper bound down in the column unit.
-            let b = ts.convert_to(ts_col_unit)?;
-            Some(TimestampRange::until_end(b, true))
-        }
-        Operator::Lt => {
-            // ts < L. `ts < ceil(L)` is the tight bound: equal to `ts < L` when
-            // L is exactly representable, and `ts <= floor(L)` otherwise.
-            let b = ts.convert_to_ceil(ts_col_unit)?;
-            Some(TimestampRange::until_end(b, false))
-        }
-        Operator::Eq => {
-            // ts = L. Only provable when L is exactly representable.
-            let f = ts.convert_to(ts_col_unit)?;
-            let c = ts.convert_to_ceil(ts_col_unit)?;
-            if f.value() != c.value() {
-                return None;
-            }
-            Some(TimestampRange::single(f))
-        }
-        _ => None,
-    }
-}
-
-fn implied_from_between(
-    ts_col_name: &str,
-    ts_col_unit: TimeUnit,
-    expr: &Expr,
-    low: &Expr,
-    high: &Expr,
-) -> Option<TimestampRange> {
-    let Expr::Column(c) = expr else {
-        return None;
-    };
-    if c.name != ts_col_name {
-        return None;
-    }
-    let (low_s, high_s) = match (low, high) {
-        (Expr::Literal(l, _), Expr::Literal(h, _)) => (l, h),
-        _ => return None,
-    };
-    if is_string_timestamp_literal(low_s) || is_string_timestamp_literal(high_s) {
-        return None;
-    }
-    let low_ts = scalar_value_to_timestamp(low_s, None)?;
-    let high_ts = scalar_value_to_timestamp(high_s, None)?;
-    // BETWEEN low AND high is equivalent to ts >= low AND ts <= high.
-    let lo = low_ts.convert_to_ceil(ts_col_unit)?;
-    let hi = high_ts.convert_to(ts_col_unit)?;
-    Some(TimestampRange::new_inclusive(Some(lo), Some(hi)))
-}
-
 /// Builds a cache key for the given partition range if it is eligible for caching.
 pub(crate) fn build_range_cache_key(
     stream_ctx: &StreamContext,
     part_range: &PartitionRange,
-    partition_pruner: Option<&PartitionPruner>,
-) -> Option<RangeScanCacheKey> {
-    build_range_cache_key_inner(stream_ctx, part_range, None, partition_pruner)
-}
-
-/// Builds a cache key for a candidate-series partition-range result.
-pub(crate) fn build_candidate_range_cache_key(
-    stream_ctx: &StreamContext,
-    part_range: &PartitionRange,
-    partition_pruner: &PartitionPruner,
-) -> Option<RangeScanCacheKey> {
-    build_range_cache_key_inner(
-        stream_ctx,
-        part_range,
-        Some(RangeScanStage::CandidateSeries),
-        Some(partition_pruner),
-    )
-}
-
-/// Builds a cache key for a two-phase series-data partition-range result.
-pub(crate) fn build_series_range_cache_key(
-    stream_ctx: &StreamContext,
-    part_range: &PartitionRange,
-    range: SeriesRange,
-    partition_pruner: &PartitionPruner,
-) -> Option<RangeScanCacheKey> {
-    build_range_cache_key_inner(
-        stream_ctx,
-        part_range,
-        Some(RangeScanStage::SeriesData(range)),
-        Some(partition_pruner),
-    )
-}
-
-fn build_range_cache_key_inner(
-    stream_ctx: &StreamContext,
-    part_range: &PartitionRange,
-    stage: Option<RangeScanStage>,
     partition_pruner: Option<&PartitionPruner>,
 ) -> Option<RangeScanCacheKey> {
     if !stream_ctx.input.cache_strategy.has_range_result_cache() {
@@ -569,22 +314,11 @@ fn build_range_cache_key_inner(
         }
         _ => false,
     };
-    let scan = if covers {
+    let mut scan = if covers {
         fingerprint.without_time_filters()
     } else {
         fingerprint.clone()
     };
-    let mut scan = match stage {
-        Some(RangeScanStage::CandidateSeries) => scan.for_candidate_series(),
-        Some(RangeScanStage::SeriesData(assignment)) => scan.for_series_data(assignment),
-        Some(RangeScanStage::DataForCrossRangeMerge) => {
-            let mut scan = scan;
-            scan.stage = RangeScanStage::DataForCrossRangeMerge;
-            scan
-        }
-        Some(RangeScanStage::Data) | None => scan,
-    };
-
     scan.file_reads = Some(Arc::new(file_reads));
     Some(RangeScanCacheKey {
         region_id: stream_ctx.input.region_metadata().region_id,
@@ -607,32 +341,6 @@ impl CachedRangeReader<'_> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
     {
-        self.build_in_scope(RangeCacheScope::default(), build).await
-    }
-
-    /// Shares active scans only with readers using the same query memory pool.
-    pub(crate) async fn build_with_memory_pool<F, Fut>(
-        self,
-        memory_pool: &Arc<dyn MemoryPool>,
-        build: F,
-    ) -> Result<(BoxedRecordBatchStream, usize)>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
-    {
-        self.build_in_scope(RangeCacheScope::for_memory_pool(memory_pool), build)
-            .await
-    }
-
-    async fn build_in_scope<F, Fut>(
-        self,
-        scope: RangeCacheScope,
-        build: F,
-    ) -> Result<(BoxedRecordBatchStream, usize)>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
-    {
         let Some(key) = self.key else {
             return build().await;
         };
@@ -646,7 +354,6 @@ impl CachedRangeReader<'_> {
             key,
             self.metrics,
             files,
-            scope,
             build,
         )
         .await
@@ -665,31 +372,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
 {
-    get_or_load_range_result_in_scope(
-        strategy,
-        key,
-        part_metrics,
-        RangeCacheScope::default(),
-        build,
-    )
-    .await
-}
-
-/// Isolates active sources that reserve memory from a query-specific pool.
-/// Pool identity affects active sharing only, never completed-result reuse.
-#[cfg(any(test, feature = "test"))]
-pub(crate) async fn get_or_load_range_result_in_scope<F, Fut>(
-    strategy: &CacheStrategy,
-    key: RangeScanCacheKey,
-    part_metrics: &PartitionMetrics,
-    scope: RangeCacheScope,
-    build: F,
-) -> Result<(BoxedRecordBatchStream, usize)>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(BoxedRecordBatchStream, usize)>>,
-{
-    load_shared_range(strategy, key, part_metrics, Vec::new(), scope, build).await
+    load_shared_range(strategy, key, part_metrics, Vec::new(), build).await
 }
 
 async fn load_shared_range<F, Fut>(
@@ -697,7 +380,6 @@ async fn load_shared_range<F, Fut>(
     key: RangeScanCacheKey,
     part_metrics: &PartitionMetrics,
     files: Vec<crate::sst::file::FileHandle>,
-    scope: RangeCacheScope,
     build: F,
 ) -> Result<(BoxedRecordBatchStream, usize)>
 where
@@ -712,7 +394,6 @@ where
             key,
             part_metrics.range_cache_metrics_reporter(),
             files,
-            scope,
             build,
         )
         .await
@@ -791,7 +472,7 @@ mod tests {
     use common_time::timestamp::TimeUnit;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion_common::ScalarValue;
-    use datafusion_expr::{Expr, col, lit};
+    use datafusion_expr::{Between, Expr, col, ident, lit};
     use smallvec::smallvec;
     use store_api::storage::{FileId, RegionId};
 
@@ -1212,30 +893,11 @@ mod tests {
         let (ctx, part_range) =
             new_stream_context(vec![col("k0").eq(lit("foo"))], None, partition_range).await;
 
-        let ctx = Arc::new(ctx);
-        let pruner = Arc::new(crate::read::pruner::Pruner::new(ctx.clone(), 0));
-        let partition = PartitionPruner::new(pruner, std::slice::from_ref(&part_range));
         let data_key = build_range_cache_key(&ctx, &part_range, None).unwrap();
-        let candidate_key = build_candidate_range_cache_key(&ctx, &part_range, &partition).unwrap();
-        let range_0 = SeriesRange::new(0, 2).unwrap();
-        let range_1 = SeriesRange::new(1, 2).unwrap();
-        let series_key_0 =
-            build_series_range_cache_key(&ctx, &part_range, range_0, &partition).unwrap();
-        let series_key_1 =
-            build_series_range_cache_key(&ctx, &part_range, range_1, &partition).unwrap();
-
         let merge_key = data_key.clone().for_cross_range_merge();
         assert_ne!(merge_key, data_key);
-        assert_ne!(merge_key.scan, candidate_key.scan);
-        assert_ne!(merge_key.scan, series_key_0.scan);
         assert_eq!(merge_key.row_groups, data_key.row_groups);
         assert_eq!(merge_key, data_key.clone().for_cross_range_merge());
-        assert_ne!(data_key.scan, candidate_key.scan);
-        assert_ne!(candidate_key.scan, series_key_0.scan);
-        assert_eq!(data_key.row_groups, candidate_key.row_groups);
-        assert_ne!(data_key.scan, series_key_0.scan);
-        assert_ne!(series_key_0.scan, series_key_1.scan);
-        assert_eq!(data_key.row_groups, series_key_0.row_groups);
     }
 
     #[tokio::test]
@@ -1483,6 +1145,17 @@ mod tests {
     }
 
     #[test]
+    fn test_implied_time_range_dotted_mixed_case_column() {
+        // `col()` would split `Tag.X` into the qualified column `tag."x"`.
+        let expr = ident("Tag.X").gt_eq(ts_lit(1000));
+
+        assert_eq!(
+            Some(TimestampRange::from_start(ms_ts(1000))),
+            implied_time_range_from_exprs("Tag.X", TimeUnit::Millisecond, &[&expr])
+        );
+    }
+
+    #[test]
     fn test_selector_after_merge_changes_fingerprint() {
         let ordinary = test_scan_fingerprint(
             vec!["k0 = 'foo'".to_string()],
@@ -1518,8 +1191,6 @@ mod tests {
         );
 
         let reset = fingerprint.without_time_filters();
-        let candidate = fingerprint.for_candidate_series();
-        let series_data = fingerprint.for_series_data(SeriesRange::new(0, 1).unwrap());
 
         assert_eq!(reset.read_columns(), fingerprint.read_columns());
         assert_eq!(reset.read_column_types(), fingerprint.read_column_types());
@@ -1529,14 +1200,6 @@ mod tests {
         assert_eq!(
             fingerprint.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-        assert_eq!(
-            candidate.series_row_selector,
-            fingerprint.series_row_selector
-        );
-        assert_eq!(
-            series_data.series_row_selector,
-            fingerprint.series_row_selector
         );
         assert_eq!(reset.append_mode, fingerprint.append_mode);
         assert_eq!(reset.filter_deleted, fingerprint.filter_deleted);
@@ -1945,20 +1608,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_shared_stream_does_not_poison_a_later_request() {
-        let pool_a: Arc<dyn MemoryPool> =
-            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
-        let pool_b: Arc<dyn MemoryPool> =
-            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
-        let scope_a = RangeCacheScope::for_memory_pool(&pool_a);
-        let scope_b = RangeCacheScope::for_memory_pool(&pool_b);
         let strategy = test_cache_strategy();
         let (key, metrics) = test_cache_context(&strategy);
-        let (mut failed, _) = get_or_load_range_result_in_scope(
-            &strategy,
-            key.clone(),
-            &metrics,
-            scope_a,
-            || async {
+        let (mut failed, _) =
+            get_or_load_range_result(&strategy, key.clone(), &metrics, || async {
                 let source = futures::stream::iter(vec![
                     Ok(make_batch(&[7])),
                     Err(crate::error::UnexpectedSnafu {
@@ -1967,29 +1620,16 @@ mod tests {
                     .build()),
                 ]);
                 Ok((Box::pin(source) as BoxedRecordBatchStream, 3))
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         // Keep a second reader alive so the failed generation remains registered.
-        let (mut existing, _) = get_or_load_range_result_in_scope(
-            &strategy,
-            key.clone(),
-            &metrics,
-            scope_a,
-            || async { panic!("existing reader must share the source") },
-        )
-        .await
-        .unwrap();
-        let (other_pool, _) = get_or_load_range_result_in_scope(
-            &strategy,
-            key.clone(),
-            &metrics,
-            scope_b,
-            || async { Ok((source_stream(vec![make_batch(&[8])]), 1)) },
-        )
-        .await
-        .unwrap();
+        let (mut existing, _) =
+            get_or_load_range_result(&strategy, key.clone(), &metrics, || async {
+                panic!("existing reader must share the source")
+            })
+            .await
+            .unwrap();
         assert_eq!(failed.try_next().await.unwrap().unwrap(), make_batch(&[7]));
         let error = failed.try_next().await.unwrap_err();
         let crate::error::Error::LoadRangeResult { source, .. } = error else {
@@ -2000,22 +1640,14 @@ mod tests {
             if reason == "transient source error")
         );
         let expected = make_batch(&[1, 2, 3]);
-        let (mut retry, _) = get_or_load_range_result_in_scope(
-            &strategy,
-            key.clone(),
-            &metrics,
-            scope_a,
-            || async {
-                Ok((
-                    Box::pin(futures::stream::iter([Ok(expected.clone())]))
-                        as BoxedRecordBatchStream,
-                    3,
-                ))
-            },
-        )
+        // The failed source is still pinned by the existing reader. The retry opens its
+        // own ordinary stream when the failed source refuses new subscribers.
+        let (retry, _) = get_or_load_range_result(&strategy, key, &metrics, || async {
+            Ok((source_stream(vec![expected.clone()]), 3))
+        })
         .await
         .unwrap();
-        assert_eq!(retry.try_next().await.unwrap().unwrap(), expected);
+        assert_eq!(retry.try_collect::<Vec<_>>().await.unwrap(), vec![expected]);
         assert_eq!(
             existing.try_next().await.unwrap().unwrap(),
             make_batch(&[7])
@@ -2027,21 +1659,6 @@ mod tests {
         assert!(
             matches!(source.as_ref(), crate::error::Error::Unexpected { reason, .. }
             if reason == "transient source error")
-        );
-        assert_eq!(
-            other_pool.try_collect::<Vec<_>>().await.unwrap(),
-            vec![make_batch(&[8])]
-        );
-        wait_cached(&strategy, &key).await;
-        let (cached, _) =
-            get_or_load_range_result_in_scope(&strategy, key, &metrics, scope_a, || async {
-                panic!("completed result must be reusable across pools")
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            cached.try_collect::<Vec<_>>().await.unwrap(),
-            vec![make_batch(&[8])]
         );
     }
 

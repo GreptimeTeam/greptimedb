@@ -24,11 +24,9 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `memtable` | `src/mito2/src/memtable/` | In-memory write buffers (time-series / bulk / partition) |
 | `flush` | `src/mito2/src/flush.rs` | `FlushScheduler`, `WriteBufferManager`, memtable → SST |
 | `compaction` | `src/mito2/src/compaction/` | Compaction scheduler (`scheduler.rs` + `scheduler/`), TWCS picker, strict-window manual picker, compactor, memory control |
-| `compaction/multi_region` | `src/mito2/src/compaction/multi_region.rs` | Enterprise lossless routing by a captured table partition rule; selected SSTs to per-region outputs, without manifest publication |
-| `engine/table_compaction` | `src/mito2/src/engine/table_compaction.rs` | Enterprise conditional publication of table-compaction results: shared-input snapshot, verified-output checks, and the manifest-locked swap of shared inputs for L0 outputs |
 | `access_layer` | `src/mito2/src/access_layer.rs` | SST read/write over the object store |
 | `sst` | `src/mito2/src/sst/` | Parquet format, file metadata, index layout |
-| `series_index` | `src/mito2/src/series_index/` | Format interfaces (`format.rs`), index writer/searcher, sample artifacts and source coverage (`artifact.rs`), bucket planning, catalogs, reconciliation (`maintenance.rs`), and deferred purge |
+| `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
 | `read` | `src/mito2/src/read/` | `ScanRegion`, merge, dedup, projection, streaming |
 | `manifest` | `src/mito2/src/manifest/` | `RegionManifestManager`, manifest actions/edits |
 | `cache` | `src/mito2/src/cache.rs` | Write/file/page caches |
@@ -36,7 +34,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `schedule` | `src/mito2/src/schedule/` | Local/remote background job scheduling |
 | `remap_manifest` | `src/mito2/src/remap_manifest.rs` | Manifest path remapping for region copy/migration |
 | `config` | `src/mito2/src/config.rs` | `MitoConfig` tuning knobs |
-| `tail_replay` | `src/mito2/src/tail_replay.rs`, `src/mito2/src/worker/handle_tail_replay.rs` | Background replay of pending WAL tails into SSTs, published with one manifest edit |
+| `tail_replay` | `src/mito2/src/tail_replay.rs`, `src/mito2/src/worker/handle_tail_replay.rs` | Replay of WAL tails into SSTs: pending tails in the background, published with one manifest edit, or a source's tail for a metadata-path catchup, which commits the SSTs itself (`replay_for_catchup`) |
 | `temp_file_sweeper` | `src/mito2/src/temp_file_sweeper.rs` | Reclaims temporary files a crashed writer left in a region, triggered when the region becomes a writable leader or a create opens an existing region (under the `hdfs-object-store` feature) |
 | `test_util` | `src/mito2/src/test_util.rs` | `TestEnv` and builders (under the `test` feature) |
 
@@ -59,10 +57,6 @@ and TSID first, then non-null labels in label-name order.
 immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
-
-Compaction SST scans share a read path. Multi-region compaction retains raw
-versions and routes each row before merging. Sparse routing temporarily
-materializes only the columns used by the partition rule.
 
 Internal series merges use the query runtime pool forwarded through
 `QueryScanContext`; reader and output-batch accounting uses the separate scan
@@ -89,31 +83,40 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
-  follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest; publication uses ordinary file edits after locked input
-  checks. Shared SSTs require Enterprise capability. Compatibility fixtures:
-  `tests/compatibility/manifest/table_compaction/` and
+  follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
+  A missing `json_path` denotes a whole-column index. Keep it backward compatible.
+  Compaction task state does not belong in the manifest. Compatibility fixtures:
+  `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
-- **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+- **SST layout** (`sst/`): readers must stay compatible with existing files.
+  [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
+  Arrow IPC with a shared part tail. The region manifest records each part and
+  tail size for reads, cache, copy, and cleanup.
+  Metadata COUNT (`read/scan_region/aggr.rs`) uses the footer for both file-local
+  uniqueness and all-Put evidence. Only writers that fold versions may add
+  `greptimedb.deduped`. LastNonNull can retain delete barriers, so it requires
+  all-Put output before adding the marker. In non-append regions, a multi-row
+  SST also needs `FileMeta::dedup_marker_trusted`. Old manifests default this
+  field to false. External imports cannot establish trust, and internal file
+  transfers preserve it.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
-- **Series-index disk limit**: tasks estimate usage from entry sizes in open-region snapshots
-  and defer new builds when the shared estimate is full. Cleanup still prunes obsolete
-  range entries and expires series indexes to reclaim published usage. Concurrent builds may
-  overshoot; closed-region files are not counted. Series handles and the SST purger own file deletion.
-- **Series format PoC**: samples are rebuildable local SST sidecars. Optional writer interfaces (`format.rs`) integrate with reconciliation, catalog publication, and deferred purge. Defaults retain the original Parquet writer and disable samples. The opt-in columnar backend (`series_index/columnar.rs`) implements streaming OpenDAL writes and pinned format reads; its wire contract is in `docs/formats/mito-series.md`. Artifact objects record paths and sizes, including the manifest, so reads need no stat. Codecs currently run inline pending scheduling benchmarks. Sample payload reads coalesce nearby selected ranges in bounded, memory-accounted windows; boundary blocks keep timestamp-first pruning. Aligned native payload blocks share the page-cache budget with Parquet, with generation/namespace isolation and no shared lock held across I/O. Columnar stage timings and read counters are exported through Mito metrics. Columnar `SeriesScan` raw reads use scanner-wide preparation in `read/series_scan/prepared.rs`; ordinary record-batch scans retain their SST path. Native reader metadata shares the decoded SST cache reservation; maintenance readers bypass this cache. The paired `experimental_series_index_format` setting selects legacy or columnar artifacts.
-- **Series-index coverage** (`series_index/catalog.rs`): `SeriesIndexEntry` stores
-  compaction-window width and SST summaries keyed by aligned start in both catalogs and Parquet footers.
-- **Local index cache**: startup checks a root layout version before workers start; missing or incompatible versions reset the whole rebuildable cache, including catalogs and range indexes. Samples use one generation directory; source SST identity stays in metadata.
-- **Columnar samples**: `series_index/samples.rs` implements opt-in sample artifacts,
-  including nullable Float64 fields and preserved sequence/delete rows. Its wire
-  contract is `docs/formats/mito-samples.md`; time/ID bounds may overlap across
-  leaves and parts. Both columnar backends share cancellation-safe output ownership
-  in `series_index/artifact_writer.rs`. Format readers do not apply query visibility; the prepared-source adapter applies visibility and the existing merge/dedup pipeline. Eligible sample merges use identity-only keys and omit tag columns; candidates retain memory-accounted series batch/row labels, and the raw adapter attaches explicit labels with region-qualified identities. Scanner preflight declares that representation so lazy streams and planned frames agree. Non-separable tag/sample residuals retain the full flat schema. Manual reconciliation covers all snapshot SSTs regardless of maintenance eligibility, but retains the soft disk limit. Manual builds validate columnar sample and tag schemas before reuse. Columnar reconciliation consolidates snapshot SSTs into UTC-day sample generations; catalogs record all source IDs. Grouped reads require complete daily coverage and all sources still visible, open each artifact once, and fall back for source-sequence-pruned scans. SST replacement invalidates a whole affected generation; catalog publication and reader handles govern retirement.
+- **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
+  Narthex files and publishes index replacements through a region manifest edit.
+  The last numbered series part holds the inline catalog. The region manifest
+  owns part sizes and certified coverage. Reader handles pin retired files.
+- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
+  schema and required artifacts before skipping sample keys. Samples and live memtables
+  determine visibility. The series and sample wire formats are documented in
+  `docs/formats/mito-series.md` and `docs/formats/mito-samples.md`.
+  Partition rules on non-tag columns apply to sample rows. Tag-only rules apply during series discovery.
 - **Request types** (`request.rs`): usually tied to proto definitions consumed by `datanode`.
 - **WAL/memtable encoding** (`wal/`, `memtable/`): breaks replay if changed incompatibly.
+
+The grouped Narthex samples layout, including key frames, dense Float64 codecs,
+and Arrow IPC pages, is specified in [mito-samples.md](../../docs/formats/mito-samples.md).
 
 ## Testing
 
@@ -131,9 +134,14 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
+- Narthex series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.
+- Encoded Narthex bulk parts already contain the final samples manifest and part
+  objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
+  so cleanup for a rejected upload must finish before the retry.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Physical COPY follows Parquet's
@@ -150,20 +158,26 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   each manifest version has one fixed object name, created conditionally. A late
   create can succeed again once checkpoint cleanup frees the name, so a commit
   checks its result (`ensure_version_not_checkpointed` in `manifest/storage.rs`).
+  A conditional open lists checkpoints, fetches deltas, then lists checkpoints again. It
+  fails retryably if a checkpoint now covers the replay start. A gap triggers the same check
+  before fetching deltas, allowing recovery of legacy histories with gaps when no checkpoint
+  covers the replay start. Cleanup may only delete deltas below a checkpoint.
 - In those regions a commit after the region's Leader deadline sends nothing, and a version
   conflict fences the region (`ManifestContext::fence_for_reload`): no lease or catchup promotes
   it until the worker swaps in an instance reloaded from the new manifest
   (`worker/handle_reload.rs`). A tail replay round that fails while the storage holds a newer
   manifest fences a writable leader the same way. Never await a worker sender while holding a
-  manifest guard. The catchup commit (`ManifestContext::commit_catchup`) is the exception: it
-  commits as a Follower without the deadline check, and a conflict fails the catchup retryably
-  without fencing the region; a retry reopens it from the newer manifest.
+  manifest guard. The catchup commit (`ManifestContext::commit_catchup_locked`, which
+  `commit_catchup` wraps) is the exception: it commits as a Follower without the deadline
+  check, and a conflict fails the catchup retryably without fencing the region; a retry reopens
+  it from the newer manifest.
 - Pending tails (`RegionManifest::pending_tails`) are WAL ranges a region still has
   to recover; the flushed entry id never prunes them. Opening a region replays its
-  WAL after `RegionManifest::wal_replay_start`. The WAL releases at open, after
-  a flush, and on close stay below this node's tails (`cap_wal_release`); truncate,
-  drop, offline cleanup and catchup release without that cap. Handoff floors are
-  dropped once the flushed entry id reaches them, in
+  WAL after `RegionManifest::wal_replay_start`, and so does a catchup's replay. The WAL
+  releases at open, after a flush, on close, after a catchup's replay and after a handover
+  stay below this node's tails (`cap_wal_release`), and so does the bound
+  `wal_release_bound` returns; truncate, drop and offline cleanup
+  release without that cap. Handoff floors are dropped once the flushed entry id reaches them, in
   `RegionManifestBuilder::try_build`. While a
   region has pending tails, scans and memtable/SST stats fail with
   `RegionPendingTails`, and so do truncate, entering staging, a repartition flush,
@@ -171,6 +185,38 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   without a default or changing options; compaction pauses. These checks run
   before any region state changes. Full-listing GC skips a region that has pending
   tails or whose manifest `has_update()` reports newer, or fails to check.
+- A catchup with `set_writable` and the source's last entry, of a region whose manifest is
+  published conditionally and that does not await the Leader lease of a promotion by a catchup
+  with the same candidate lease id (`AwaitedPromotion` from `begin_catchup`), hands the region over
+  without replaying (a metadata-path region excepted, below): see `hand_over` and
+  `HANDOVER_SEQUENCE_GAP` in `region/catchup.rs`. It
+  refuses an awaiting region that is still a leader after `begin_catchup`, or an instance whose
+  tail replay has not reported its end. A Follower with rows that passes the checks in
+  `handle_catchup_request` is reopened without them only when the latest manifest's
+  `wal_replay_start` for this node reaches its last entry id, so a restart of this node would skip
+  them too, and, for a takeover, is the version it began from (`reopen_region`); otherwise the
+  handover is refused. The worker applies the committed edit (`handle_handed_over`). A manifest
+  sync and a
+  follower's skip-WAL change are refused while the instance is in a catchup, or is fenced while
+  the worker holds a catchup or reload registration for the region (`is_catching_up_or_reloading`);
+  a follower opened after a close is not refused for its predecessor's catchup.
+  A takeover (no reported entry) is prepared by `prepare_takeovers` in `engine.rs` (manifest
+  version, one heartbeat request, one WAL listing per source, even after ALTER enables skip_wal)
+  and waits for its candidate lease (`GrantedLeases::wait_for_candidate_lease`) before it
+  commits after that version. A region at a `PathType::Metadata` path (a metric engine's metadata
+  region) records no tail: its handover or takeover replays the source's range into SSTs first
+  and commits them with its floor (`MitoRegion::replays_source_before_writable`,
+  `TailReplayTask::replay_for_catchup`); stopping the region cancels the replay.
+- A downgrade's flush (`RegionFlushReason::Downgrading`) of a region whose manifest is published
+  conditionally writes nothing unless the memtable may hold rows written without the WAL
+  (`MitoRegion::downgrade_needs_flush`); the next leader recovers the logged rows from a tail of
+  this node: a handover up to the reported last entry, which is durable; a takeover up to the bound
+  its listing of this node's WAL returns, which misses entries an `enqueued` WAL has not yet
+  uploaded. A change to Follower reports the last entry id only once the provider's durability
+  barrier passes it (`set_role_state_gracefully` in `worker.rs`); for the object store WAL, once
+  the entries through it are uploaded. A change to Follower or DowngradingLeader whose reply
+  nobody awaits is dropped when the worker picks it up or, unless a pending reload refuses it
+  first, under the manifest lock.
 - A leader that is writable, altering or editing replays its pending tails in one
   background task (`tail_replay.rs`), started by the worker when a lease, catchup or
   role change makes the region writable, or when it registers a region created or opened
@@ -194,9 +240,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
-- Explicit truncate retires shared references too (`worker/handle_truncate.rs`):
-  `All` removes all data; `ByTimeRanges` removes fully contained files. Other
-  regions/readers still protect the shared objects. Stale compaction results must
+- Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
+  `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.
@@ -216,9 +261,11 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   key. Execution success or failure must not rewrite waiting ages. TWCS discovery
   must not mutate scheduler state.
 - Compaction admission is engine-wide (`compaction/scheduler/coordinator.rs`),
-  but pick/DDL state remains worker-owned. Repick only after every batch unit's
-  `Released`; FIFO submission is not admission and pipeline children share the
-  parent unit's slot. Keep service accounting across batches until region unload.
+  for local work; pick/DDL state remains worker-owned. Regular remote TWCS submits
+  one job per independent unit (`scheduler/remote.rs`), with the Datanode guarding
+  and publishing its manifest edit. Repick only after every unit's `Released`,
+  including per-unit local fallback. FIFO submission is not admission, and pipeline
+  children share the parent unit's slot. Keep service accounting across batches until region unload.
 - In flat batches, equal `__primary_key` dictionary keys imply the same series, but
   not the reverse: `wrap_pk_binary_to_dict` gives every row its own key. Compare key
   bytes when grouping rows by series.
@@ -236,25 +283,37 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   `ManifestContext::update_locked` refuses its commits unless they are staged or the region is
   downgrading (a close that must flush downgrades first); only a replay of tails
   (`TailsEditor::Replay`) skips the check, a discard does not, and ending staging checks it
-  before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit as a
-  Follower; fire its hook only after every manifest guard is dropped, including the old instance's
-  read guard held by `handle_caught_up_again`. No flush or compaction trigger starts work for a
-  waiting region except a downgrade's flush. The lease that ends the wait wakes the worker
+  before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit (a
+  handover's edit through `commit_catchup_locked`) as a Follower; fire its hook only after
+  every manifest guard is dropped, including the old instance's read guard held by
+  `handle_caught_up_again`. Both observe the catchup's reply receiver once, under the
+  manifest write lock (`commit_catchup` also without conditional publication), and fail
+  if it is already closed; a receiver dropped after that observation does not stop the
+  commit or the promotion. A catchup that makes a region writable calls one of them
+  before it commits or promotes; its promotion, including `handle_handed_over`, does not
+  observe the receiver again. No flush or compaction trigger starts work for a waiting
+  region except a downgrade's flush. The lease that ends the wait wakes the worker
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
-  region is then a writable leader, start a compaction, build missing indexes, re-issue the
-  index build retries the wait refused and persist backfilled metadata. A catchup of a waiting
-  region catches it up again into an unregistered replacement while the region stays registered,
-  demoted unless it is in a transient leader state. The replacement replaces it only if the
-  replay succeeds, the region took no write and made no commit meanwhile and, for a catchup that
-  makes it writable, the replacement's catchup commit succeeds; otherwise the region keeps its
-  memtable for the next Leader lease (`catch_up_again`, `handle_caught_up_again`); the datanode
-  upgrade handler sends that catchup unless `RegionEngine::is_confirmed_leader` is true, so an
-  engine wrapping mito must implement that method from mito's answers (the metric engine requires
-  both regions of the pair). A Follower lease that carries a `candidate_lease_id` leaves a waiting
-  region alone (`ManifestContext::demote_candidate`); other Follower leases demote it.
+  region is then a writable leader, start a compaction. The missing indexes, the refused index
+  build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker
+  sweeps after each batch (`sweep_deferred_lease_work`). A catchup of a waiting region with the
+  candidate lease id of the catchup that promoted it catches it up again into an unregistered
+  replacement while the region stays registered, demoted unless it is in a transient leader state.
+  The replacement replaces it only if the replay succeeds, the region took no write and made no
+  commit meanwhile and, for a catchup that makes it writable, the replacement's catchup commit
+  succeeds; otherwise the region keeps its memtable for the next Leader lease (`catch_up_again`,
+  `handle_caught_up_again`); the datanode upgrade handler sends that catchup unless
+  `RegionEngine::is_confirmed_leader` is true, so an engine wrapping mito must implement that
+  method from mito's answers (the metric engine requires both regions of the pair).
+  A non-promoting catchup of a waiting region takes `catch_up_again` regardless of candidate id.
+  After any takeover check, a catchup with `set_writable` and a different or missing id
+  returns `RegionBusy` if the region is still a leader (e.g. Editing or Downgrading).
+  On a Follower it asks the tail replay to end and proceeds as for a region with no pending
+  promotion. A Follower lease carrying a `candidate_lease_id` leaves a waiting region alone
+  (`ManifestContext::demote_candidate`); other Follower leases demote it.
 - The latest lease each region received (`GrantedLeases` in `lease.rs`) lives outside the
   region instance, so a reopen during catchup keeps it. Every path that removes a region from
-  a worker's region map must also remove its record and its kept index build retries:
+  a worker's region map must also remove its record and its deferred lease work:
   `RegionWorkerLoop::remove_region` (`worker/handle_close.rs`, also used after a close-time
   flush), `drop_region` (`worker/handle_drop.rs`) and `RegionWorkerLoop::clean` (`worker.rs`).
 
@@ -262,3 +321,6 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 Update this file when you add/rename a top-level module, change the write/read
 path entry points, or alter a persisted format (manifest, SST, WAL).
+
+A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
+absent, and needs manifest fixture coverage.

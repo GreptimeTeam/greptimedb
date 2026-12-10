@@ -145,6 +145,9 @@ impl PermissionAction {
     }
 }
 
+/// Cluster administration, authorized independently of database access.
+pub const METASRV_ADMIN: PermissionAction = PermissionAction::write("metasrv.admin");
+
 pub const COPY_TO: PermissionAction = PermissionAction::read("copy.to");
 pub const PROMQL_QUERY: PermissionAction = PermissionAction::read("promql.query");
 pub const LOG_QUERY: PermissionAction = PermissionAction::read("log.query");
@@ -171,6 +174,7 @@ pub const SEMANTIC_GRAPH_QUERY: PermissionAction = PermissionAction::read("seman
 /// Downstream crates may define additional actions with [`PermissionAction::read`] and
 /// [`PermissionAction::write`].
 pub const ALL_ACTIONS: &[PermissionAction] = &[
+    METASRV_ADMIN,
     COPY_TO,
     PROMQL_QUERY,
     LOG_QUERY,
@@ -195,6 +199,24 @@ pub enum PermissionReq<'a> {
     GrpcRequest(&'a Request),
     SqlStatement(&'a Statement),
     Action(PermissionAction),
+    /// Accesses a catalog-scoped pipeline management endpoint.
+    ///
+    /// For read actions, `name` is `None` for untargeted checks such as inline `_dryrun`,
+    /// which succeed when the caller may read any pipeline in `catalog`.
+    Pipeline {
+        catalog: &'a str,
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
+    /// Accesses a catalog-scoped dashboard management endpoint.
+    ///
+    /// For read actions, `name` is `None` for the initial list-endpoint gate before per-item
+    /// filtering, which succeeds when the caller may read any dashboard in `catalog`.
+    Dashboard {
+        catalog: &'a str,
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
     /// Enumerates a schema's metadata without accessing any table data.
     SchemaRead {
         catalog: &'a str,
@@ -215,7 +237,9 @@ impl<'a> PermissionReq<'a> {
                 !matches!(query_request.query, Some(Query::InsertIntoPlan(_)))
             }
             PermissionReq::SqlStatement(stmt) => stmt.is_readonly(),
-            PermissionReq::Action(action) => action.access_mode() == AccessMode::Read,
+            PermissionReq::Action(action)
+            | PermissionReq::Pipeline { action, .. }
+            | PermissionReq::Dashboard { action, .. } => action.access_mode() == AccessMode::Read,
             PermissionReq::SchemaRead { .. } => true,
 
             PermissionReq::GrpcRequest(_) | PermissionReq::BulkInsert { .. } => false,
@@ -306,6 +330,7 @@ pub trait PermissionChecker: Send + Sync {
         _user_info: UserInfoRef,
         _req: PermissionReq,
         targets: &PermissionTableTargets,
+        _current_schema: Option<&str>,
     ) -> Result<TableTargetPrecheck> {
         if !self.uses_table_targets() {
             return Ok(TableTargetPrecheck::NeedsPhysicalResolution(Vec::new()));
@@ -340,6 +365,7 @@ pub trait PermissionChecker: Send + Sync {
         user_info: UserInfoRef,
         req: PermissionReq,
         targets: PermissionTableTargets,
+        current_schema: Option<&str>,
     ) -> Result<PermissionResp>;
 }
 
@@ -400,12 +426,15 @@ impl PermissionChecker for Option<&PermissionCheckerRef> {
         user_info: UserInfoRef,
         req: PermissionReq,
         targets: &PermissionTableTargets,
+        current_schema: Option<&str>,
     ) -> Result<TableTargetPrecheck> {
         match self {
-            Some(checker) => match checker.precheck_table_targets(user_info, req, targets)? {
-                TableTargetPrecheck::Reject => PermissionDeniedSnafu.fail(),
-                other => Ok(other),
-            },
+            Some(checker) => {
+                match checker.precheck_table_targets(user_info, req, targets, current_schema)? {
+                    TableTargetPrecheck::Reject => PermissionDeniedSnafu.fail(),
+                    other => Ok(other),
+                }
+            }
             None => Ok(TableTargetPrecheck::Allow),
         }
     }
@@ -415,11 +444,15 @@ impl PermissionChecker for Option<&PermissionCheckerRef> {
         user_info: UserInfoRef,
         req: PermissionReq,
         targets: PermissionTableTargets,
+        current_schema: Option<&str>,
     ) -> Result<PermissionResp> {
         match self {
-            Some(checker) => check_permission_result(
-                checker.check_permission_with_table_targets(user_info, req, targets),
-            ),
+            Some(checker) => check_permission_result(checker.check_permission_with_table_targets(
+                user_info,
+                req,
+                targets,
+                current_schema,
+            )),
             None => Ok(PermissionResp::Allow),
         }
     }
@@ -477,6 +510,7 @@ impl PermissionChecker for DefaultPermissionChecker {
         user_info: UserInfoRef,
         req: PermissionReq,
         _targets: PermissionTableTargets,
+        _current_schema: Option<&str>,
     ) -> Result<PermissionResp> {
         self.check_permission(user_info, req)
     }
@@ -519,6 +553,7 @@ mod tests {
             _user_info: UserInfoRef,
             req: PermissionReq,
             targets: PermissionTableTargets,
+            _current_schema: Option<&str>,
         ) -> Result<PermissionResp> {
             if !matches!(req, PermissionReq::Action(PROM_STORE_READ)) {
                 return Ok(PermissionResp::Reject);
@@ -709,6 +744,37 @@ mod tests {
                 action.name()
             );
 
+            if matches!(action, PIPELINE_QUERY | PIPELINE_INSERT | PIPELINE_DELETE) {
+                for name in [None, Some("etl")] {
+                    let pipeline_req = PermissionReq::Pipeline {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        pipeline_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
+            if matches!(action, DASHBOARD_QUERY | DASHBOARD_SAVE | DASHBOARD_DELETE) {
+                for name in [None, Some("ops")] {
+                    let dashboard_req = PermissionReq::Dashboard {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        dashboard_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
+
             for (permission_mode, allowed) in [
                 (PermissionMode::ReadOnly, access_mode == AccessMode::Read),
                 (PermissionMode::WriteOnly, access_mode == AccessMode::Write),
@@ -737,6 +803,7 @@ mod tests {
                 crate::userinfo_by_name(None),
                 PermissionReq::Action(PROM_STORE_READ),
                 resolved_targets("allowed"),
+                None,
             )
             .unwrap();
         assert!(matches!(allowed, PermissionResp::Allow));
@@ -746,6 +813,7 @@ mod tests {
                 crate::userinfo_by_name(None),
                 PermissionReq::Action(PROM_STORE_READ),
                 PermissionTableTargets::resolved(Vec::new()),
+                None,
             )
             .unwrap();
         assert!(matches!(empty, PermissionResp::Allow));
@@ -754,6 +822,7 @@ mod tests {
             crate::userinfo_by_name(None),
             PermissionReq::Action(PROM_STORE_WRITE),
             PermissionTableTargets::resolved(Vec::new()),
+            None,
         );
         assert!(matches!(
             rejected_operation,
@@ -764,6 +833,7 @@ mod tests {
             crate::userinfo_by_name(None),
             PermissionReq::Action(PROM_STORE_READ),
             resolved_targets("denied"),
+            None,
         );
         assert!(matches!(rejected, Err(Error::PermissionDenied { .. })));
 
@@ -774,6 +844,7 @@ mod tests {
                 PermissionTableTarget::new("greptime", "public", "allowed"),
                 PermissionTableTarget::new("greptime", "public", "denied"),
             ]),
+            None,
         );
         assert!(matches!(mixed, Err(Error::PermissionDenied { .. })));
 
@@ -781,6 +852,7 @@ mod tests {
             crate::userinfo_by_name(None),
             PermissionReq::Action(PROM_STORE_READ),
             resolved_targets("error"),
+            None,
         );
         assert!(matches!(error, Err(Error::InternalState { msg }) if msg == "testing"));
 
@@ -810,6 +882,7 @@ mod tests {
                 crate::userinfo_by_name(None),
                 PermissionReq::Action(PROM_STORE_READ),
                 PermissionTableTargets::Unresolved,
+                None,
             )
             .unwrap();
         assert!(matches!(allowed, PermissionResp::Allow));
@@ -841,7 +914,7 @@ mod tests {
             let user = DefaultUserInfo::with_name_and_permission("test_user", permission);
             let direct = checker.check_permission(user.clone(), req.clone()).unwrap();
             let targeted = checker
-                .check_permission_with_table_targets(user, req, resolved_targets("metrics"))
+                .check_permission_with_table_targets(user, req, resolved_targets("metrics"), None)
                 .unwrap();
 
             assert_eq!(
@@ -863,20 +936,31 @@ mod tests {
                 .precheck_table_targets(
                     ro_user.clone(),
                     PermissionReq::Action(PROMQL_QUERY),
-                    &targets
+                    &targets,
+                    None
                 )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(Vec::new())
         );
         assert_eq!(
             default_checker
-                .precheck_table_targets(ro_user, PermissionReq::Action(PROM_STORE_WRITE), &targets)
+                .precheck_table_targets(
+                    ro_user,
+                    PermissionReq::Action(PROM_STORE_WRITE),
+                    &targets,
+                    None
+                )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(Vec::new())
         );
         assert_eq!(
             default_checker
-                .precheck_table_targets(rw_user, PermissionReq::Action(PROM_STORE_WRITE), &targets)
+                .precheck_table_targets(
+                    rw_user,
+                    PermissionReq::Action(PROM_STORE_WRITE),
+                    &targets,
+                    None
+                )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(Vec::new())
         );
@@ -896,6 +980,7 @@ mod tests {
                 _: UserInfoRef,
                 _: PermissionReq,
                 _: PermissionTableTargets,
+                _: Option<&str>,
             ) -> Result<PermissionResp> {
                 Ok(PermissionResp::Reject)
             }
@@ -906,6 +991,7 @@ mod tests {
                     crate::userinfo_by_name(None),
                     PermissionReq::Action(PROM_STORE_WRITE),
                     &targets,
+                    None,
                 )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(Vec::new())
@@ -924,6 +1010,7 @@ mod tests {
                     crate::userinfo_by_name(None),
                     PermissionReq::Action(PROM_STORE_READ),
                     &mixed_targets,
+                    None,
                 )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(vec![0, 2])
@@ -934,6 +1021,7 @@ mod tests {
                     crate::userinfo_by_name(None),
                     PermissionReq::Action(PROM_STORE_READ),
                     &PermissionTableTargets::Unresolved,
+                    None,
                 )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(Vec::new())
@@ -946,6 +1034,7 @@ mod tests {
                     crate::userinfo_by_name(None),
                     PermissionReq::Action(PROM_STORE_READ),
                     &mixed_targets,
+                    None,
                 )
                 .unwrap(),
             TableTargetPrecheck::NeedsPhysicalResolution(vec![0, 2])
@@ -962,6 +1051,7 @@ mod tests {
                 _: UserInfoRef,
                 _: PermissionReq,
                 _: &PermissionTableTargets,
+                _: Option<&str>,
             ) -> Result<TableTargetPrecheck> {
                 Ok(TableTargetPrecheck::Reject)
             }
@@ -971,6 +1061,7 @@ mod tests {
                 _: UserInfoRef,
                 _: PermissionReq,
                 _: PermissionTableTargets,
+                _: Option<&str>,
             ) -> Result<PermissionResp> {
                 Ok(PermissionResp::Reject)
             }
@@ -981,6 +1072,7 @@ mod tests {
             crate::userinfo_by_name(None),
             PermissionReq::Action(PROM_STORE_WRITE),
             &targets,
+            None,
         );
         assert!(matches!(rejected, Err(Error::PermissionDenied { .. })));
 
@@ -991,6 +1083,7 @@ mod tests {
                     crate::userinfo_by_name(None),
                     PermissionReq::Action(PROM_STORE_WRITE),
                     &PermissionTableTargets::Unresolved,
+                    None,
                 )
                 .unwrap(),
             TableTargetPrecheck::Allow

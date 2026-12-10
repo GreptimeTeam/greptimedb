@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
-use common_error::ext::ErrorExt;
+use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
 use common_time::util::current_time_millis;
@@ -43,12 +43,14 @@ use store_api::ManifestVersion;
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::region_engine::{
-    RegionEngine, RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
+    RegionEngine, RegionManifestInfo, RegionRole, SetRegionRoleStateResponse,
+    SettableRegionRoleState, SyncRegionFromResponse,
 };
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionCatchupRequest, RegionCleanUpRequest, RegionCloseRequest,
-    RegionCompactRequest, RegionDropRequest, RegionFlushRequest, RegionOpenRequest, RegionRequest,
-    RegionTruncateRequest, StagingPartitionDirective,
+    RegionCompactRequest, RegionDropRequest, RegionFlushReason, RegionFlushRequest,
+    RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
+    StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId, ScanRequest};
 use tokio::sync::{Notify, oneshot};
@@ -67,8 +69,8 @@ use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::file::FileMeta;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, flush_region, nop_action,
-    put_rows, reopen_region, rows_schema,
+    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, encode_delta, flush_region,
+    nop_action, publish_delta, put_rows, reopen_region, rows_schema, set_skip_wal_request,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -100,7 +102,7 @@ fn object_store_provider(region_id: RegionId) -> Provider {
     Provider::object_store_provider(region_id, node_prefix())
 }
 
-fn open_request(table_dir: String) -> RegionOpenRequest {
+pub(crate) fn open_request(table_dir: String) -> RegionOpenRequest {
     RegionOpenRequest {
         engine: String::new(),
         table_dir,
@@ -122,9 +124,19 @@ pub(crate) async fn create_region(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> (String, Vec<api::v1::ColumnSchema>) {
-    let request = CreateRequestBuilder::new()
+    create_region_at(engine, region_id, PathType::Bare).await
+}
+
+/// As [create_region], at a path of `path_type`.
+pub(crate) async fn create_region_at(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    path_type: PathType,
+) -> (String, Vec<api::v1::ColumnSchema>) {
+    let mut request = CreateRequestBuilder::new()
         .insert_option(WAL_OPTIONS_KEY, &wal_options()[WAL_OPTIONS_KEY])
         .build();
+    request.path_type = path_type;
     let table_dir = request.table_dir.clone();
     let schema = rows_schema(&request);
     engine
@@ -154,6 +166,20 @@ async fn create_region_with_rows(
     table_dir
 }
 
+/// Syncs the manifest of `region_id` to `version`, failing if the sync waits more than 10 s.
+async fn sync_within_timeout(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    version: ManifestVersion,
+) -> Result<SyncRegionFromResponse, BoxedError> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.sync_region(region_id, RegionManifestInfo::mito(version, 0, 0).into()),
+    )
+    .await
+    .unwrap()
+}
+
 async fn close_region(engine: &MitoEngine, region_id: RegionId) {
     engine
         .handle_request(
@@ -175,6 +201,28 @@ pub(crate) async fn count_rows(engine: &MitoEngine, region_id: RegionId) -> usiz
         .iter()
         .map(|batch| batch.num_rows())
         .sum()
+}
+
+/// Returns every row of the region as a table. The scan order is unspecified, so
+/// compare tables through [`sorted_lines`].
+pub(crate) async fn scan_rows(engine: &MitoEngine, region_id: RegionId) -> String {
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .pretty_print()
+        .unwrap()
+}
+
+/// Returns the lines of a table that [scan_rows] printed in sorted order, since the order of a
+/// scan's rows is unspecified.
+pub(crate) fn sorted_lines(table: &str) -> Vec<&str> {
+    let mut lines: Vec<_> = table.lines().collect();
+    lines.sort_unstable();
+    lines
 }
 
 /// Returns the ids of the entries the store still hands out for `region_id`.
@@ -515,9 +563,18 @@ pub(crate) async fn create_leased_region_on(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> (String, Vec<ColumnSchema>, Instant) {
+    create_leased_region_at(engine, region_id, PathType::Bare).await
+}
+
+/// As [create_leased_region_on], at a path of `path_type`.
+pub(crate) async fn create_leased_region_at(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    path_type: PathType,
+) -> (String, Vec<ColumnSchema>, Instant) {
     engine.require_write_lease();
     engine.freeze_lease_clock(Instant::now());
-    let (table_dir, schema) = create_region(engine, region_id).await;
+    let (table_dir, schema) = create_region_at(engine, region_id, path_type).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     engine
         .set_region_role_with_lease(
@@ -539,34 +596,54 @@ pub(crate) async fn count_ssts(store: &ObjectStore, region_dir: &str) -> usize {
         .count()
 }
 
+/// What the old leader commits late.
+enum StaleCommit {
+    /// The manifest commit of a region request.
+    Request(RegionRequest),
+    /// The staged edit, committed when a Leader role change ends staging.
+    EndStaging,
+}
+
 /// A commit is stale because the Leader deadline of its writer passes while it is written, or,
 /// with `awaiting_leader_lease`, because a catchup made its writer writable and no Leader lease
-/// confirmed it; the cases cover the commits such a writer still makes: the flushes of its
-/// downgrade and of its close.
+/// confirmed it. The cases cover the commits a stale writer still makes: a flush, a compaction,
+/// a truncate, or the staged edit of a Leader role change while the deadline passes; a flush
+/// while downgrading, or the flush of a close, while it awaits the lease. Meanwhile a new
+/// holder commits the same version with a catchup, acknowledges rows that stay in the WAL, and
+/// checkpoint cleanup deletes the version's name.
 #[rstest]
-#[case::flush(RegionRequest::Flush(RegionFlushRequest::default()), 1, false)]
-#[case::compaction(
-    RegionRequest::Compact(RegionCompactRequest {
-        options: compact_request::Options::StrictWindow(StrictWindow { window_seconds: 3600 }),
-        ..Default::default()
-    }),
+#[case::flush(
+    StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
     1,
     false
 )]
-#[case::truncate(RegionRequest::Truncate(RegionTruncateRequest::All), 0, false)]
-#[case::downgrade_flush_awaiting_leader_lease(
-    RegionRequest::Flush(RegionFlushRequest::default()),
+#[case::compaction(
+    StaleCommit::Request(RegionRequest::Compact(RegionCompactRequest {
+        options: compact_request::Options::StrictWindow(StrictWindow { window_seconds: 3600 }),
+        ..Default::default()
+    })),
+    1,
+    false
+)]
+#[case::truncate(
+    StaleCommit::Request(RegionRequest::Truncate(RegionTruncateRequest::All)),
+    0,
+    false
+)]
+#[case::end_staging(StaleCommit::EndStaging, 0, false)]
+#[case::flush_while_downgrading_awaiting_leader_lease(
+    StaleCommit::Request(RegionRequest::Flush(RegionFlushRequest::default())),
     1,
     true
 )]
 #[case::close_flush_awaiting_leader_lease(
-    RegionRequest::Close(RegionCloseRequest { flush_on_close: true }),
+    StaleCommit::Request(RegionRequest::Close(RegionCloseRequest { flush_on_close: true })),
     1,
     true
 )]
 #[tokio::test]
 async fn test_stale_commit_on_deleted_delta_name_conflicts(
-    #[case] commit: RegionRequest,
+    #[case] commit: StaleCommit,
     #[case] new_ssts: usize,
     #[case] awaiting_leader_lease: bool,
 ) {
@@ -575,6 +652,8 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     // makes the region await its Leader lease commits version 3.
     let blocked_version = if awaiting_leader_lease { 4 } else { 3 };
     let (blocker, layer) = CheckpointTaskBlocker::block_delta_write(blocked_version);
+    // Armed only for the late commit, so a setup step that writes the blocked version fails.
+    blocker.set_armed(false);
     let mut env = TestEnv::with_prefix("stale-manifest-commit")
         .await
         .with_mock_layer(layer);
@@ -592,16 +671,19 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     if awaiting_leader_lease {
         promote_to_await_leader_lease(&old_leader, region_id).await;
     }
+    let region = old_leader.get_region(region_id).unwrap();
+    if matches!(commit, StaleCommit::EndStaging) {
+        stage_file_edit(&old_leader, &region).await;
+    }
     put_rows(&old_leader, region_id, rows(6)).await;
     // A close turns the region downgrading itself.
-    if awaiting_leader_lease && !matches!(commit, RegionRequest::Close(_)) {
+    if awaiting_leader_lease && !matches!(commit, StaleCommit::Request(RegionRequest::Close(_))) {
         old_leader
             .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
             .await
             .unwrap();
     }
 
-    let region = old_leader.get_region(region_id).unwrap();
     let (manifest, checkpoint) = {
         let mut manager = region.manifest_ctx.manifest_manager.write().await;
         manager.wait_for_pending_checkpoint().await;
@@ -614,11 +696,35 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     let ssts = count_ssts(&store, &region_dir).await;
 
+    assert_eq!(blocked_version, next_manifest_version(&region).await);
+    blocker.set_armed(true);
     let engine = old_leader.clone();
-    let commit = tokio::spawn(async move { engine.handle_request(region_id, commit).await });
-    blocker.wait_until_blocked().await;
+    let mut commit = tokio::spawn(async move {
+        match commit {
+            StaleCommit::Request(request) => {
+                engine.handle_request(region_id, request).await.map(|_| ())
+            }
+            StaleCommit::EndStaging => match engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Leader)
+                .await
+                .unwrap()
+            {
+                SetRegionRoleStateResponse::Success(_) => Ok(()),
+                SetRegionRoleStateResponse::InvalidTransition(error) => Err(error),
+                SetRegionRoleStateResponse::NotFound => panic!("The region is not found"),
+            },
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = blocker.wait_until_blocked() => {}
+            result = &mut commit => panic!("The commit returned before its write: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
     let version = region.version_control.current().version;
-    let entry_ids = stored_entry_ids(&log_store, region_id).await;
+    let last_entry_id = region.version_control.current().last_entry_id;
 
     let new_holder = env
         .create_engine_with_log_store(checkpoint_every_commit_config(), log_store.clone())
@@ -626,16 +732,34 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     new_holder.require_write_lease();
     let open = RegionRequest::Open(open_request(table_dir.clone()));
     new_holder.handle_request(region_id, open).await.unwrap();
+    // The empty edit of a catchup commits the blocked version, and a Leader lease promotes it.
+    promote_to_await_leader_lease(&new_holder, region_id).await;
+    let held = new_holder.get_region(region_id).unwrap();
+    assert_eq!(blocked_version + 1, next_manifest_version(&held).await);
+    let promoted = new_holder
+        .set_region_role_with_lease(
+            region_id,
+            RegionRole::Leader,
+            Instant::now(),
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    assert!(promoted);
+    // Acknowledged in the default durable mode, the rows stay in the WAL.
+    put_rows(&new_holder, region_id, rows(9)).await;
     let delta = gen_path(
         &manifest_dir(&region_dir),
         &delta_file(blocked_version),
         CompressionType::Gzip,
     );
+    assert!(store.exists(&delta).await.unwrap());
     {
-        let held = new_holder.get_region(region_id).unwrap();
+        // The catchup's commit starts no checkpoint, and cleanup keeps the deltas above the
+        // previous checkpoint, so the checkpoint of the second no-op commit deletes the blocked
+        // version's name.
         let mut manager = held.manifest_ctx.manifest_manager.write().await;
-        assert_eq!(blocked_version - 1, manager.last_version());
-        while manager.last_version() < blocked_version || store.exists(&delta).await.unwrap() {
+        for _ in 0..2 {
             manager
                 .update_with_verification(nop_action(), false, true, || false)
                 .await
@@ -643,6 +767,33 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
             manager.wait_for_pending_checkpoint().await;
         }
     }
+    assert!(!store.exists(&delta).await.unwrap());
+    let held_manifest = held.manifest_ctx.manifest().await;
+    // The old leader's rows 0..9 and the new holder's rows 9..12.
+    let expected_rows = sorted_lines(
+        "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| 0     | 0.0     | 1970-01-01T00:00:00 |
+| 1     | 1.0     | 1970-01-01T00:00:01 |
+| 2     | 2.0     | 1970-01-01T00:00:02 |
+| 3     | 3.0     | 1970-01-01T00:00:03 |
+| 4     | 4.0     | 1970-01-01T00:00:04 |
+| 5     | 5.0     | 1970-01-01T00:00:05 |
+| 6     | 6.0     | 1970-01-01T00:00:06 |
+| 7     | 7.0     | 1970-01-01T00:00:07 |
+| 8     | 8.0     | 1970-01-01T00:00:08 |
+| 9     | 9.0     | 1970-01-01T00:00:09 |
+| 10    | 10.0    | 1970-01-01T00:00:10 |
+| 11    | 11.0    | 1970-01-01T00:00:11 |
++-------+---------+---------------------+",
+    );
+    let rows = scan_rows(&new_holder, region_id).await;
+    assert_eq!(expected_rows, sorted_lines(&rows));
+    let entry_ids = stored_entry_ids(&log_store, region_id).await;
+    // The WAL still holds the old leader's last rows.
+    assert!(entry_ids.contains(&last_entry_id), "{entry_ids:?}");
 
     if awaiting_leader_lease {
         assert!(region.manifest_ctx.awaits_leader_lease());
@@ -681,8 +832,13 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
     assert!(store.exists(&delta).await.unwrap());
     assert_eq!(entry_ids, stored_entry_ids(&log_store, region_id).await);
 
+    // The reopen loads the new holder's checkpoint, which covers the late delta, so these checks
+    // show only that the new holder is unaffected; the conflict above shows the guard.
     reopen_region(&new_holder, region_id, table_dir, false, wal_options()).await;
-    assert_eq!(9, count_rows(&new_holder, region_id).await);
+    let reopened = new_holder.get_region(region_id).unwrap();
+    assert_eq!(*held_manifest, *reopened.manifest_ctx.manifest().await);
+    let rows = scan_rows(&new_holder, region_id).await;
+    assert_eq!(expected_rows, sorted_lines(&rows));
 }
 
 #[tokio::test]
@@ -842,6 +998,9 @@ pub(crate) async fn put_range(
     put_rows(engine, region_id, rows).await;
 }
 
+/// The candidate lease id of the test catchups, all of one migration unless a test says otherwise.
+pub(crate) const CANDIDATE_LEASE_ID: u64 = 7;
+
 pub(crate) async fn wait_until(condition: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !condition() {
@@ -869,28 +1028,6 @@ pub(crate) async fn next_manifest_version(region: &MitoRegionRef) -> u64 {
         + 1
 }
 
-/// Stores `bytes` as manifest version `version` of the region, as another writer would.
-pub(crate) async fn publish_delta(
-    store: &ObjectStore,
-    region_dir: &str,
-    version: u64,
-    bytes: Vec<u8>,
-) {
-    let path = gen_path(
-        &manifest_dir(region_dir),
-        &delta_file(version),
-        CompressionType::Gzip,
-    );
-    store.write(&path, bytes).await.unwrap();
-}
-
-pub(crate) async fn encode_delta(action_list: RegionMetaActionList) -> Vec<u8> {
-    CompressionType::Gzip
-        .encode(&action_list.encode().unwrap()[..])
-        .await
-        .unwrap()
-}
-
 /// Enters staging with a new partition expression, which saves a staging manifest.
 fn enter_staging_request() -> RegionRequest {
     let partition_expr = col("field_0")
@@ -901,6 +1038,50 @@ fn enter_staging_request() -> RegionRequest {
     RegionRequest::EnterStaging(EnterStagingRequest {
         partition_directive: StagingPartitionDirective::UpdatePartitionExpr(partition_expr),
     })
+}
+
+/// Enters staging and stages an edit that adds a file the region already has.
+async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
+    let region_id = region.region_id;
+    let file = region
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    engine
+        .handle_request(region_id, enter_staging_request())
+        .await
+        .unwrap();
+    let partition_expr = region
+        .manifest_ctx
+        .staging_partition_info()
+        .unwrap()
+        .partition_expr()
+        .unwrap()
+        .to_string();
+    let (sender, receiver) = oneshot::channel();
+    engine
+        .inner
+        .workers
+        .submit_to_worker(
+            region_id,
+            WorkerRequest::EditRegion(
+                RegionEditRequest::new(
+                    region_id,
+                    edit_files(vec![file.as_ref().clone()], vec![]),
+                    false,
+                    sender,
+                )
+                .for_staging(partition_expr),
+            ),
+        )
+        .await
+        .unwrap();
+    receiver.await.unwrap().unwrap();
 }
 
 /// Fences the region as a version conflict does, without notifying its worker.
@@ -1033,45 +1214,7 @@ async fn test_end_of_staging_after_deadline_sends_nothing() {
     put_range(&engine, region_id, &schema, 0, 3).await;
     flush_region(&engine, region_id, None).await;
     let region = engine.get_region(region_id).unwrap();
-    let file = region
-        .manifest_ctx
-        .manifest()
-        .await
-        .files
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    engine
-        .handle_request(region_id, enter_staging_request())
-        .await
-        .unwrap();
-    let partition_expr = region
-        .manifest_ctx
-        .staging_partition_info()
-        .unwrap()
-        .partition_expr()
-        .unwrap()
-        .to_string();
-    let (sender, receiver) = oneshot::channel();
-    engine
-        .inner
-        .workers
-        .submit_to_worker(
-            region_id,
-            WorkerRequest::EditRegion(
-                RegionEditRequest::new(
-                    region_id,
-                    edit_files(vec![file.as_ref().clone()], vec![]),
-                    false,
-                    sender,
-                )
-                .for_staging(partition_expr),
-            ),
-        )
-        .await
-        .unwrap();
-    receiver.await.unwrap().unwrap();
+    stage_file_edit(&engine, &region).await;
     let version = next_manifest_version(&region).await;
 
     engine.freeze_lease_clock(deadline);
@@ -1138,7 +1281,14 @@ async fn test_fenced_region_refuses_downgrade(#[case] state: SettableRegionRoleS
     let mut env = TestEnv::with_prefix("downgrade-fenced-region").await;
     let region_id = RegionId::new(1, 1);
     let (engine, _log_store, _, _, _) = create_leased_region(&mut env, region_id).await;
-    fence(&engine.get_region(region_id).unwrap()).await;
+    let region = engine.get_region(region_id).unwrap();
+    fence(&region).await;
+    // The refusal comes before asking whether the caller gave up.
+    let result = region.set_role_state_gracefully(state, async {}, || unreachable!());
+    assert_eq!(
+        StatusCode::RegionBusy,
+        result.await.unwrap_err().status_code()
+    );
 
     let response = engine
         .set_region_role_state_gracefully(region_id, state)
@@ -1161,6 +1311,7 @@ async fn test_fenced_region_refuses_upgrade() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     let error = engine.handle_request(region_id, catchup).await.unwrap_err();
@@ -1200,6 +1351,7 @@ async fn test_fence_or_lease_during_catchup_reopen(#[case] lease: bool) {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             ..Default::default()
         });
         tokio::spawn(async move { engine.handle_request(region_id, request).await })
@@ -1241,21 +1393,36 @@ async fn test_fence_or_lease_during_catchup_reopen(#[case] lease: bool) {
 /// promote the region the catchup reopened; the catchup promotes it when it ends.
 #[tokio::test]
 async fn test_leader_lease_during_handoff_does_not_promote() {
-    let mut env = TestEnv::with_prefix("lease-during-handoff").await;
+    let mut env = TestEnv::with_prefix("lease-during-handoff")
+        .await
+        .with_node_id(1);
     let region_id = RegionId::new(1, 1);
-    let (engine, log_store, _, schema, deadline) = create_leased_region(&mut env, region_id).await;
-    // Rows left in the memtable make the catchup reopen the region.
+    let (engine, log_store, table_dir, schema, deadline) =
+        create_leased_region(&mut env, region_id).await;
     put_range(&engine, region_id, &schema, 0, 3).await;
+    flush_region(&engine, region_id, None).await;
     engine
         .set_region_role(region_id, RegionRole::Follower)
         .unwrap();
     let old = engine.get_region(region_id).unwrap();
+    // A version another writer published makes the catchup reopen the region.
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    let version = next_manifest_version(&old).await;
+    publish_delta(
+        &store,
+        &region_dir,
+        version,
+        encode_delta(nop_action()).await,
+    )
+    .await;
     let reported_entry_id = old.version().flushed_entry_id;
     log_store.hold_creates();
     let catchup = {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: Some(reported_entry_id),
             ..Default::default()
         });
@@ -1308,6 +1475,7 @@ async fn test_catchup_commits_the_next_version_before_it_promotes() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     engine.handle_request(region_id, catchup).await.unwrap();
@@ -1340,7 +1508,12 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     publish_delta(&store, &region_dir, version, encode_delta(other).await).await;
 
-    let error = region.manifest_ctx.commit_catchup().await.err().unwrap();
+    let error = region
+        .manifest_ctx
+        .commit_catchup(|| false)
+        .await
+        .err()
+        .unwrap();
     assert!(error.retry_hint().is_retryable(), "{error:?}");
     assert!(region.is_follower());
     assert!(!region.manifest_ctx.is_reload_pending());
@@ -1355,6 +1528,7 @@ async fn test_catchup_commit_conflict_keeps_the_region_a_follower() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     engine.handle_request(region_id, catchup).await.unwrap();
@@ -1385,7 +1559,12 @@ async fn test_catchup_commit_covered_by_a_checkpoint_conflicts() {
     );
     store.write(&checkpoint, Vec::<u8>::new()).await.unwrap();
 
-    let error = region.manifest_ctx.commit_catchup().await.err().unwrap();
+    let error = region
+        .manifest_ctx
+        .commit_catchup(|| false)
+        .await
+        .err()
+        .unwrap();
     assert!(
         matches!(error, Error::ManifestVersionConflict { .. }),
         "{error:?}"
@@ -1408,7 +1587,12 @@ async fn test_catchup_commit_of_a_stopping_region_commits_nothing() {
     let version = next_manifest_version(&region).await;
     region.manifest_ctx.mark_stopped_for_test();
 
-    let error = region.manifest_ctx.commit_catchup().await.err().unwrap();
+    let error = region
+        .manifest_ctx
+        .commit_catchup(|| false)
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(error, Error::RegionStopped { .. }), "{error:?}");
     assert_eq!(version, next_manifest_version(&region).await);
 }
@@ -1417,7 +1601,9 @@ async fn test_catchup_commit_of_a_stopping_region_commits_nothing() {
 /// leaves the region a Follower; the next catchup makes the region writable.
 #[tokio::test]
 async fn test_catchup_whose_handoff_fails_can_be_retried() {
-    let mut env = TestEnv::with_prefix("catchup-handoff-fails").await;
+    let mut env = TestEnv::with_prefix("catchup-handoff-fails")
+        .await
+        .with_node_id(1);
     let region_id = RegionId::new(1, 1);
     let (engine, log_store, _, _, _) = create_leased_region(&mut env, region_id).await;
     engine
@@ -1428,6 +1614,7 @@ async fn test_catchup_whose_handoff_fails_can_be_retried() {
     let catchup = || {
         RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: Some(region.version().flushed_entry_id),
             ..Default::default()
         })
@@ -1458,7 +1645,9 @@ async fn test_catchup_whose_handoff_fails_can_be_retried() {
 /// the catchup commits for, so the catchup fails without committing.
 #[tokio::test]
 async fn test_catchup_of_a_region_promoted_meanwhile_commits_nothing() {
-    let mut env = TestEnv::with_prefix("catchup-promoted-meanwhile").await;
+    let mut env = TestEnv::with_prefix("catchup-promoted-meanwhile")
+        .await
+        .with_node_id(1);
     let region_id = RegionId::new(1, 1);
     let (engine, log_store, _, _, _) = create_leased_region(&mut env, region_id).await;
     engine
@@ -1471,6 +1660,7 @@ async fn test_catchup_of_a_region_promoted_meanwhile_commits_nothing() {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             entry_id: Some(region.version().flushed_entry_id),
             ..Default::default()
         });
@@ -1508,6 +1698,7 @@ async fn test_catchup_without_conditional_publication_commits_nothing() {
 
     let catchup = RegionRequest::Catchup(RegionCatchupRequest {
         set_writable: true,
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
         ..Default::default()
     });
     engine.handle_request(region_id, catchup).await.unwrap();
@@ -1557,9 +1748,10 @@ async fn test_leader_lease_after_catchup_without_promotion_promotes(#[case] end:
         .unwrap();
     let mut env = TestEnv::with_prefix("lease-after-catchup")
         .await
-        .with_mock_layer(layer);
+        .with_mock_layer(layer)
+        .with_node_id(1);
     let region_id = RegionId::new(1, 1);
-    let (engine, _log_store, _, schema, deadline) = create_leased_region(&mut env, region_id).await;
+    let (engine, log_store, _, schema, deadline) = create_leased_region(&mut env, region_id).await;
     put_range(&engine, region_id, &schema, 0, 3).await;
     // Only `ReopenFails` leaves rows in the memtable, which makes the catchup reopen the region.
     if end != CatchupEnd::ReopenFails {
@@ -1569,25 +1761,37 @@ async fn test_leader_lease_after_catchup_without_promotion_promotes(#[case] end:
         .set_region_role(region_id, RegionRole::Follower)
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
+    let version = next_manifest_version(&region).await;
+    let flushed_entry_id = region.version().flushed_entry_id;
     let request = RegionCatchupRequest {
         set_writable: end != CatchupEnd::NotSetWritable,
-        // With `Failed`, a source that reported an entry the replay cannot reach fails the catchup.
-        entry_id: (end == CatchupEnd::Failed).then(|| region.version().flushed_entry_id + 1),
+        candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+        entry_id: match end {
+            // The catchup cannot hand over the entry its unknown source reported.
+            CatchupEnd::Failed => Some(flushed_entry_id + 1),
+            // A catchup that does not make the region writable hands nothing over.
+            CatchupEnd::NotSetWritable => Some(flushed_entry_id),
+            CatchupEnd::ReopenFails => None,
+        },
         ..Default::default()
     };
     fail_manifest_reads.store(end == CatchupEnd::ReopenFails, Ordering::Relaxed);
+    // The failed catchup fails before the hand-off, which would fail with a storage error.
+    if end == CatchupEnd::Failed {
+        log_store.fail_creates();
+    }
     let caught_up = engine
         .handle_request(region_id, RegionRequest::Catchup(request))
         .await;
     fail_manifest_reads.store(false, Ordering::Relaxed);
+    log_store.allow_creates();
     match end {
         CatchupEnd::Failed => {
             let error = caught_up.unwrap_err();
             assert!(
                 matches!(
                     error.as_any().downcast_ref::<crate::error::Error>(),
-                    Some(crate::error::Error::Unexpected { reason, .. })
-                        if reason.contains("expected to replay to")
+                    Some(crate::error::Error::InvalidRequest { .. })
                 ),
                 "{error:?}"
             );
@@ -1605,6 +1809,7 @@ async fn test_leader_lease_after_catchup_without_promotion_promotes(#[case] end:
     }
     assert!(Arc::ptr_eq(&region, &engine.get_region(region_id).unwrap()));
     assert!(region.is_follower());
+    assert_eq!(version, next_manifest_version(&region).await);
 
     let promoted = engine
         .set_region_role_with_lease(
@@ -1706,6 +1911,9 @@ async fn test_conflicting_backfill_asks_for_reload() {
     ));
 }
 
+/// A manifest sync and a follower's skip-WAL change are refused while the reload runs, which
+/// reopens the region with the options it read when it began, and the reloaded instance accepts
+/// the change.
 #[tokio::test]
 async fn test_reload_waits_for_held_upload() {
     let mut env = TestEnv::with_prefix("reload-waits-for-upload").await;
@@ -1725,10 +1933,39 @@ async fn test_reload_waits_for_held_upload() {
         .unwrap()
         .unwrap();
     assert!(!is_replaced(&engine, &old));
+    let version = old.manifest_ctx.manifest_version().await;
+    let sync_error = sync_within_timeout(&engine, region_id, version)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        StatusCode::RegionBusy,
+        sync_error.status_code(),
+        "{sync_error:?}"
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.handle_request(region_id, set_skip_wal_request(true)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
     log_store.seal_open_batch().await.unwrap();
 
     wait_until(|| is_replaced(&engine, &old)).await;
     assert_eq!(3, count_rows(&engine, region_id).await);
+    engine
+        .handle_request(region_id, set_skip_wal_request(true))
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .options
+            .skip_wal
+    );
 }
 
 #[tokio::test]
@@ -1837,14 +2074,147 @@ impl RegionHook for BlockingManifestHook {
     }
 }
 
-/// The catchup's empty edit fires the manifest hook after the manifest lock is released and
-/// before the region is promoted; a close while the hook runs leaves the region unpromoted.
+/// A catchup's edit fires the manifest hook after the manifest lock is released and before the
+/// region is promoted: the empty edit of a replay, or a handover's floor in the closed case,
+/// where a close while the hook runs leaves the region unpromoted. While the hook runs, the
+/// catchup refuses a manifest sync and a follower's option change, and a follower opened after
+/// the close accepts both.
 #[rstest]
 #[case::promoted(false)]
 #[case::closed(true)]
 #[tokio::test]
 async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool) {
-    let mut env = TestEnv::with_prefix("catchup-commit-hook").await;
+    let mut env = TestEnv::with_prefix("catchup-commit-hook")
+        .await
+        .with_node_id(1);
+    let hook = Arc::new(BlockingManifestHook::default());
+    let plugins = Plugins::new();
+    plugins.insert::<RegionHookRef>(hook.clone());
+    let engine = env
+        .create_engine_with_log_store_and_plugins(
+            MitoConfig::default(),
+            new_log_store().await,
+            plugins,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, _, _) = create_leased_region_on(&engine, region_id).await;
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let version = next_manifest_version(&region).await;
+    hook.armed.store(true, Ordering::Relaxed);
+    let catchup = {
+        let engine = engine.clone();
+        // The closed case hands the region over, with a reported entry.
+        let request = RegionRequest::Catchup(RegionCatchupRequest {
+            set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            entry_id: close.then_some(0),
+            ..Default::default()
+        });
+        tokio::spawn(async move { engine.handle_request(region_id, request).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), hook.entered.notified())
+        .await
+        .unwrap();
+    let (held_version, actions) = hook.held.lock().unwrap().take().unwrap();
+    assert_eq!(version, held_version);
+    if close {
+        // The handover's edit records only this node's handoff floor.
+        assert!(
+            matches!(actions.actions.as_slice(), [RegionMetaAction::Edit(edit)]
+                if edit.wal_recovery.handoff_floor.as_ref().is_some_and(|floor| floor.node_id == 1)
+                    && edit.wal_recovery.pending_tails.is_none()
+                    && edit.committed_sequence.is_none()),
+            "{actions:?}"
+        );
+    } else {
+        assert_eq!(
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
+            actions
+        );
+    }
+    // The hook runs without the manifest lock, before the promotion.
+    let manager = tokio::time::timeout(
+        Duration::from_secs(10),
+        region.manifest_ctx.manifest_manager.read(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(version, manager.manifest().manifest_version);
+    drop(manager);
+    assert!(region.is_follower());
+    let sync_error = sync_within_timeout(&engine, region_id, version)
+        .await
+        .unwrap_err();
+    let alter_error = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.handle_request(region_id, set_skip_wal_request(true)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        StatusCode::RegionBusy,
+        sync_error.status_code(),
+        "{sync_error:?}"
+    );
+    assert_eq!(
+        StatusCode::RegionBusy,
+        alter_error.status_code(),
+        "{alter_error:?}"
+    );
+    if close {
+        close_region(&engine, region_id).await;
+        // A follower opened after the close is not refused for the closed instance's catchup,
+        // which is still registered.
+        engine
+            .handle_request(region_id, RegionRequest::Open(open_request(table_dir)))
+            .await
+            .unwrap();
+        let worker = engine.inner.workers.worker(region_id);
+        assert!(worker.catchup_regions().is_region_exists(region_id));
+        let reopened = engine.get_region(region_id).unwrap();
+        let current = reopened.manifest_ctx.manifest_version().await;
+        sync_within_timeout(&engine, region_id, current)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.handle_request(region_id, set_skip_wal_request(true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(reopened.version().options.skip_wal);
+    }
+
+    hook.release.notify_one();
+    let caught_up = catchup.await.unwrap();
+    if close {
+        let error = caught_up.unwrap_err();
+        assert_eq!(StatusCode::RegionNotFound, error.status_code());
+        assert!(region.is_follower());
+    } else {
+        caught_up.unwrap();
+        assert!(region.is_writable());
+    }
+}
+
+/// A catchup whose caller gives up after the catchup committed, here while the commit's hook runs,
+/// still applies its edit and makes the region writable: the receiver is observed only before the
+/// commit.
+#[rstest]
+#[case::replayed(false)]
+#[case::handed_over(true)]
+#[tokio::test]
+async fn test_catchup_abandoned_after_its_commit_still_promotes(#[case] handover: bool) {
+    let mut env = TestEnv::with_prefix("catchup-abandoned-after-commit")
+        .await
+        .with_node_id(1);
     let hook = Arc::new(BlockingManifestHook::default());
     let plugins = Plugins::new();
     plugins.insert::<RegionHookRef>(hook.clone());
@@ -1867,44 +2237,30 @@ async fn test_catchup_commit_fires_the_hook_after_unlocking(#[case] close: bool)
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            entry_id: handover.then_some(0),
             ..Default::default()
         });
         tokio::spawn(async move { engine.handle_request(region_id, request).await })
     };
-
     tokio::time::timeout(Duration::from_secs(10), hook.entered.notified())
         .await
         .unwrap();
-    let (held_version, actions) = hook.held.lock().unwrap().take().unwrap();
+    let (held_version, _) = hook.held.lock().unwrap().take().unwrap();
     assert_eq!(version, held_version);
-    assert_eq!(
-        RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
-        actions
-    );
-    // The hook runs without the manifest lock, before the promotion.
-    let manager = tokio::time::timeout(
-        Duration::from_secs(10),
-        region.manifest_ctx.manifest_manager.read(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(version, manager.manifest().manifest_version);
-    drop(manager);
-    assert!(region.is_follower());
-    if close {
-        close_region(&engine, region_id).await;
-    }
 
+    // The caller gives up, which drops the catchup's reply receiver.
+    catchup.abort();
+    assert!(catchup.await.unwrap_err().is_cancelled());
     hook.release.notify_one();
-    let caught_up = catchup.await.unwrap();
-    if close {
-        let error = caught_up.unwrap_err();
-        assert_eq!(StatusCode::RegionNotFound, error.status_code());
-        assert!(region.is_follower());
-    } else {
-        caught_up.unwrap();
-        assert!(region.is_writable());
-    }
+
+    wait_until(|| {
+        !region.manifest_ctx.is_catching_up() && !engine.is_region_catching_up(region_id)
+    })
+    .await;
+    assert!(Arc::ptr_eq(&region, &engine.get_region(region_id).unwrap()));
+    assert!(region.is_writable());
+    assert_eq!(version + 1, next_manifest_version(&region).await);
 }
 
 /// A catchup again fires the hook of its commit once it holds no manifest lock, so a hook that
@@ -1932,6 +2288,7 @@ async fn test_catchup_again_fires_the_hook_without_manifest_locks() {
         let engine = engine.clone();
         let request = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             ..Default::default()
         });
         tokio::spawn(async move { engine.handle_request(region_id, request).await })
@@ -2239,45 +2596,7 @@ async fn test_end_of_staging_conflict_reloads_region() {
     put_range(&engine, region_id, &schema, 0, 3).await;
     flush_region(&engine, region_id, None).await;
     let old = engine.get_region(region_id).unwrap();
-    let file = old
-        .manifest_ctx
-        .manifest()
-        .await
-        .files
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    engine
-        .handle_request(region_id, enter_staging_request())
-        .await
-        .unwrap();
-    let partition_expr = old
-        .manifest_ctx
-        .staging_partition_info()
-        .unwrap()
-        .partition_expr()
-        .unwrap()
-        .to_string();
-    let (sender, receiver) = oneshot::channel();
-    engine
-        .inner
-        .workers
-        .submit_to_worker(
-            region_id,
-            WorkerRequest::EditRegion(
-                RegionEditRequest::new(
-                    region_id,
-                    edit_files(vec![file.as_ref().clone()], vec![]),
-                    false,
-                    sender,
-                )
-                .for_staging(partition_expr),
-            ),
-        )
-        .await
-        .unwrap();
-    receiver.await.unwrap().unwrap();
+    stage_file_edit(&engine, &old).await;
     let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
     let version = next_manifest_version(&old).await;
     let store = env.get_object_store().unwrap();
@@ -2296,4 +2615,267 @@ async fn test_end_of_staging_conflict_reloads_region() {
 
     assert!(response.is_invalid_transition(), "{response:?}");
     wait_until(|| is_replaced(&engine, &old)).await;
+}
+
+/// A downgrade's flush of a region whose manifest is published conditionally writes the memtable
+/// only if it holds rows that are not in the WAL, also once its options skip the WAL, and the
+/// region reports its last entry once the WAL holds it.
+#[rstest]
+#[case::logged(false, false)]
+#[case::skip_wal(true, false)]
+#[case::logged_then_skip_wal_option(false, true)]
+#[tokio::test]
+async fn test_downgrade_flushes_only_with_skip_wal_rows(
+    #[case] skip_wal: bool,
+    #[case] skip_wal_option: bool,
+) {
+    let mut env = TestEnv::with_prefix("downgrade-flushes-skip-wal-rows").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+    let put = RegionPutRequest {
+        skip_wal,
+        rows: Rows {
+            schema,
+            rows: build_rows(0, 3),
+        },
+        hint: None,
+        partition_expr_version: None,
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
+    if skip_wal_option {
+        engine
+            .handle_request(region_id, set_skip_wal_request(true))
+            .await
+            .unwrap();
+    }
+    assert_eq!(skip_wal, engine.has_skip_wal_writes(region_id));
+
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    // A flush of the logged rows would wait for the held upload.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.handle_request(region_id, RegionRequest::Flush(flush)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    assert_eq!(usize::from(skip_wal), count_ssts(&store, &region_dir).await);
+    assert!(!engine.has_skip_wal_writes(region_id));
+
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = region.version_control.current().last_entry_id;
+    let to_follower = || {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+        })
+    };
+    let wait_for_durability_waits = |count| {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            log_store.wait_for_durability_waits(count),
+        )
+    };
+    let mut followers = vec![to_follower()];
+    if !skip_wal {
+        wait_for_durability_waits(1).await.unwrap().unwrap();
+        // The wait holds no worker, which still answers the region's requests.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.handle_request(region_id, RegionRequest::Flush(Default::default())),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        // A region that is already a Follower waits as well.
+        followers.push(to_follower());
+        wait_for_durability_waits(2).await.unwrap().unwrap();
+        assert!(followers.iter().all(|follower| !follower.is_finished()));
+        log_store.seal_open_batch().await.unwrap();
+        assert_eq!(
+            vec![last_entry_id],
+            stored_entry_ids(&log_store, region_id).await
+        );
+    }
+    for follower in followers {
+        let response = follower.await.unwrap().unwrap();
+        let SetRegionRoleStateResponse::Success(success) = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(Some(last_entry_id), success.last_entry_id());
+    }
+}
+
+/// A change to Follower whose last entry cannot become durable fails, and the region stays a
+/// Follower.
+#[tokio::test]
+async fn test_follower_change_fails_if_its_last_entry_cannot_become_durable() {
+    let mut env = TestEnv::with_prefix("follower-change-wal-crash").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+
+    let follower = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        log_store.wait_for_durability_waits(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    log_store.crash().await;
+
+    let response = follower.await.unwrap().unwrap();
+    assert!(response.is_invalid_transition(), "{response:?}");
+    assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
+}
+
+/// A downgrade's flush of a memtable that holds logged and skip-WAL rows persists both.
+#[tokio::test]
+async fn test_downgrade_flush_persists_logged_and_skip_wal_rows() {
+    let mut env = TestEnv::with_prefix("downgrade-flush-mixed-rows").await;
+    let (engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
+    for (skip_wal, start) in [(false, 0), (true, 3)] {
+        let put = RegionPutRequest {
+            skip_wal,
+            rows: Rows {
+                schema: schema.clone(),
+                rows: build_rows(start, start + 3),
+            },
+            hint: None,
+            partition_expr_version: None,
+        };
+        engine
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+    }
+
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Flush(flush))
+        .await
+        .unwrap();
+    let version = engine.get_region(region_id).unwrap().version();
+    assert!(version.memtables.is_empty());
+    let rows: u64 = version.ssts.levels()[0]
+        .files()
+        .map(|file| file.meta_ref().num_rows)
+        .sum();
+    assert_eq!(6, rows);
+}
+
+/// A region on the object store WAL whose writes need no lease publishes its manifest
+/// unconditionally, so its downgrade still flushes the rows it logged.
+#[tokio::test]
+async fn test_downgrade_without_write_leases_flushes_logged_rows() {
+    let mut env = TestEnv::with_prefix("downgrade-unleased-flush").await;
+    let (engine, _log_store) = new_engine(&mut env).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+
+    let response = engine
+        .set_region_role_state_gracefully(region_id, SettableRegionRoleState::DowngradingLeader)
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, SetRegionRoleStateResponse::Success(_)),
+        "{response:?}"
+    );
+    let flush = RegionFlushRequest {
+        reason: Some(RegionFlushReason::Downgrading),
+        ..Default::default()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Flush(flush))
+        .await
+        .unwrap();
+    let store = env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&table_dir, region_id, PathType::Bare);
+    assert_eq!(1, count_ssts(&store, &region_dir).await);
+}
+
+/// A change to Follower waits for its last entry to become durable without holding the region,
+/// and stops waiting once nobody waits for its reply; the change, made under the manifest lock
+/// while its caller still waited, stays complete.
+#[tokio::test]
+async fn test_abandoned_follower_change_stops_waiting() {
+    let mut env = TestEnv::with_prefix("abandoned-follower-change").await;
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(MitoConfig::default(), &held_wal_config())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema, _) = create_leased_region_on(&engine, region_id).await;
+    put_range(&engine, region_id, &schema, 0, 3).await;
+    let region = engine.get_region(region_id).unwrap();
+    let region_references = Arc::strong_count(&region);
+    // The durability barrier and its wait each hold the log store.
+    let references = Arc::strong_count(&log_store);
+
+    let follower = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Follower)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        log_store.wait_for_durability_waits(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(Arc::strong_count(&log_store) > references);
+    wait_until(|| Arc::strong_count(&region) <= region_references).await;
+    follower.abort();
+
+    wait_until(|| Arc::strong_count(&log_store) <= references).await;
+    assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
 }

@@ -406,6 +406,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        if request.reason == Some(RegionFlushReason::Downgrading) && !region.downgrade_needs_flush()
+        {
+            sender.send(Ok(0));
+            return;
+        }
+
         let reason = resolve_flush_reason(request.reason, region.is_downgrading());
         let mut task =
             self.new_flush_task(&region, reason, request.row_group_size, self.config.clone());
@@ -513,11 +519,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         };
 
-        region.version_control.apply_edit(
-            Some(request.edit.clone()),
-            &request.memtables_to_remove,
-            region.file_purger.clone(),
-        );
+        self.apply_published_edit(&region, request.edit.clone(), &request.memtables_to_remove)
+            .await;
 
         // The flush has committed its manifest. Count only its Parquet output, before
         // WAL cleanup (which can fail after the commit).

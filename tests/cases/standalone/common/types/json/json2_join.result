@@ -46,7 +46,7 @@ admin flush_table('json2_join_same_name_right');
 | 0                                               |
 +-------------------------------------------------+
 
--- Conflicting hints for same-named JSON2 columns preserve both values as Variant.
+-- Each scan reads the same JSON path with its own type.
 select json_get(r.j, 'a')::string, json_get(l.j, 'a')::int64
 from json2_join_same_name_left l
 join json2_join_same_name_right r
@@ -57,6 +57,18 @@ on l.k = r.k;
 +-------------------------+---------------------------------------------------+
 | right                   | 1                                                 |
 +-------------------------+---------------------------------------------------+
+
+-- Only snapshot the scan projections and JSON2 read types.
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select l.ts from json2_join_same_name_left l
+join json2_join_same_name_right r on l.k = r.k
+where json_get(l.j, 'a')::bigint = 1 and json_get(r.j, 'a') = 'right';
+
+projection=["ts", "k", "j"] json_target_types={"j":{"a":"I64"}}
+projection=["k", "j"] json_target_types={"j":{"a":"String"}}
+
 
 select
     l.j as left_json,
@@ -70,6 +82,219 @@ on l.k = r.k;
 +----------------------------+---------------------------------------------+
 | {"a":1,"left_only":"kept"} | {"a":"right","right_only":"should be kept"} |
 +----------------------------+---------------------------------------------+
+
+-- Keep the complete left value while extracting one path on the right.
+select l.j as left_json, json_get(r.j, 'a') as right_a
+from json2_join_same_name_left l
+join json2_join_same_name_right r
+on l.k = r.k;
+
++----------------------------+---------+
+| left_json                  | right_a |
++----------------------------+---------+
+| {"a":1,"left_only":"kept"} | right   |
++----------------------------+---------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select l.j as left_json, json_get(r.j, 'a') as right_a
+from json2_join_same_name_left l
+join json2_join_same_name_right r
+on l.k = r.k;
+
+projection=["k", "j"] json_target_types={"j":"Variant"}
+projection=["k", "j"] json_target_types={"j":{"a":"String"}}
+
+
+-- Two aliases of the same table read different paths from the same JSON2 column.
+select json_get(l.j, 'a')::int64 as n, json_get(r.j, 'left_only') as label
+from json2_join_same_name_left l
+join json2_join_same_name_left r on l.k = r.k;
+
++---+-------+
+| n | label |
++---+-------+
+| 1 | kept  |
++---+-------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select json_get(l.j, 'a')::int64 as n, json_get(r.j, 'left_only') as label
+from json2_join_same_name_left l
+join json2_join_same_name_left r on l.k = r.k;
+
+projection=["k", "j"] json_target_types={"j":{"a":"I64"}}
+projection=["k", "j"] json_target_types={"j":{"left_only":"String"}}
+
+
+-- The outer query reads two renamed columns from the join projection.
+select json_get(p.numeric_payload, 'a')::int64 as n,
+       json_get(p.text_payload, 'a') as label
+from (
+    select r.j as text_payload, l.j as numeric_payload
+    from json2_join_same_name_left l
+    join json2_join_same_name_right r on l.k = r.k
+) p;
+
++---+-------+
+| n | label |
++---+-------+
+| 1 | right |
++---+-------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select json_get(p.numeric_payload, 'a')::int64 as n,
+       json_get(p.text_payload, 'a') as label
+from (
+    select r.j as text_payload, l.j as numeric_payload
+    from json2_join_same_name_left l
+    join json2_join_same_name_right r on l.k = r.k
+) p;
+
+projection=["k", "j"] json_target_types={"j":{"a":"I64"}}
+projection=["k", "j"] json_target_types={"j":{"a":"String"}}
+
+
+-- UNION ALL takes its output name from the first input and matches the second by position.
+select u.src, json_get(u.payload, 'a')::string as value
+from (
+    select 'left' as src, j as payload from json2_join_same_name_left
+    union all
+    select 'right' as src, j as other_payload from json2_join_same_name_right
+) u
+order by u.src;
+
++-------+-------+
+| src   | value |
++-------+-------+
+| left  | 1     |
+| right | right |
++-------+-------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select u.src, json_get(u.payload, 'a')::string as value
+from (
+    select 'left' as src, j as payload from json2_join_same_name_left
+    union all
+    select 'right' as src, j as other_payload from json2_join_same_name_right
+) u
+order by u.src;
+
+projection=["j"] json_target_types={"j":{"a":"String"}}
+projection=["j"] json_target_types={"j":{"a":"String"}}
+
+
+-- Arithmetic can extract its operands remotely. The conditional right path stays local.
+select 1 + json_get(l.j, 'a')::bigint as n,
+       case when l.k = 'a' then json_get(r.j, 'a') end as label
+from json2_join_same_name_left l
+join json2_join_same_name_right r on l.k = r.k;
+
++---+-------+
+| n | label |
++---+-------+
+| 2 | right |
++---+-------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select 1 + json_get(l.j, 'a')::bigint as n,
+       case when l.k = 'a' then json_get(r.j, 'a') end as label
+from json2_join_same_name_left l
+join json2_join_same_name_right r on l.k = r.k;
+
+projection=["k", "j"] json_target_types={"j":{"a":"I64"}}
+projection=["k", "j"] json_target_types={"j":"Variant"}
+
+
+-- A NULL branch inherits the concrete JSON2 type in either position.
+select payload, payload is null as is_null from (
+    select 1 as src, j as payload from json2_join_same_name_left
+    union all
+    select 2, null
+) u order by src;
+
++----------------------------+---------+
+| payload                    | is_null |
++----------------------------+---------+
+| {"a":1,"left_only":"kept"} | false   |
+|                            | true    |
++----------------------------+---------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select payload, payload is null as is_null from (
+    select 1 as src, j as payload from json2_join_same_name_left
+    union all
+    select 2, null
+) u order by src;
+
+projection=["j"] json_target_types={"j":"Variant"}
+
+
+select payload, payload is null as is_null from (
+    (select 1 as src, null as payload from json2_join_same_name_right order by ts limit 1)
+    union all
+    select 2, j from json2_join_same_name_left
+) u order by src;
+
++----------------------------+---------+
+| payload                    | is_null |
++----------------------------+---------+
+|                            | true    |
+| {"a":1,"left_only":"kept"} | false   |
++----------------------------+---------+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select payload, payload is null as is_null from (
+    (select 1 as src, null as payload from json2_join_same_name_right order by ts limit 1)
+    union all
+    select 2, j from json2_join_same_name_left
+) u order by src;
+
+projection=["j"] json_target_types={"j":"Variant"}
+
+
+-- Extract a path after UNION has supplied typed NULLs.
+select src, json_get(payload, 'a')::bigint as n from (
+    select 1 as src, null as payload
+    union all
+    select 2, j from json2_join_same_name_left
+    union all
+    select 3, null
+) u order by src;
+
++-----+---+
+| src | n |
++-----+---+
+| 1   |   |
+| 2   | 1 |
+| 3   |   |
++-----+---+
+
+-- SQLNESS REPLACE (?m)^.*Scan:\sregion=.*?"projection":\s(\[[^\]]*\]).*?"json_target_types":\s(\S+?),\s.*$ projection=$1 json_target_types=$2
+-- SQLNESS REPLACE (?m)^[|+].*(?:\n|$)
+EXPLAIN ANALYZE VERBOSE
+select src, json_get(payload, 'a')::bigint as n from (
+    select 1 as src, null as payload
+    union all
+    select 2, j from json2_join_same_name_left
+    union all
+    select 3, null
+) u order by src;
+
+projection=["j"] json_target_types={"j":{"a":"I64"}}
+
 
 drop table json2_join_same_name_left;
 

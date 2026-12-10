@@ -24,11 +24,15 @@ use async_trait::async_trait;
 use catalog::error::Result as CatalogResult;
 use catalog::{CatalogManager, CatalogManagerRef};
 use common_catalog::consts::FILE_ENGINE;
+use common_catalog::consts::RELATIONAL_ENGINE;
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
 use datafusion::datasource::TableProvider;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datatypes::arrow::datatypes::SchemaRef;
@@ -46,6 +50,7 @@ use table::table::adapter::{dictionary_encode_string_columns, supports_pk_dictio
 use table::table::scan::RegionScanExec;
 
 use crate::error::{GetRegionMetadataSnafu, Result};
+use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
 use crate::options::{FlowIncrementalMode, FlowQueryExtensions};
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
@@ -148,6 +153,32 @@ impl fmt::Debug for DummyTableProvider {
     }
 }
 
+impl DummyTableProvider {
+    /// Adds the time index to a scan that the slice aggregate cache may rewrite but whose
+    /// projection drops it, since the cache groups rows by time slice. Returns the original
+    /// projection, which the caller restores on top of the scan.
+    fn carry_time_index_for_slicing(
+        &self,
+        state: &dyn Session,
+        request: &mut ScanRequest,
+    ) -> Option<Vec<usize>> {
+        if !slice_agg_cache_enabled(state.config_options()) {
+            return None;
+        }
+        let projection = request.projection.as_mut()?;
+        let ts_index = self.metadata.time_index_column_pos();
+        if projection.contains(&ts_index) {
+            return None;
+        }
+        let ts = self.metadata.time_index_column();
+        let unit = ts.column_schema.data_type.as_timestamp()?.unit();
+        slicing_range(&request.filters, &ts.column_schema.name, unit)?;
+        let original = projection.clone();
+        projection.push(ts_index);
+        Some(original)
+    }
+}
+
 #[async_trait]
 impl TableProvider for DummyTableProvider {
     fn schema(&self) -> SchemaRef {
@@ -166,7 +197,7 @@ impl TableProvider for DummyTableProvider {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -175,6 +206,7 @@ impl TableProvider for DummyTableProvider {
         request.projection = projection.cloned();
         request.filters = filters.to_vec();
         request.limit = limit;
+        let sliced_projection = self.carry_time_index_for_slicing(state, &mut request);
         if let Some(query_ctx) = &self.query_ctx {
             let is_sink_scan = is_sink_scan(query_ctx, self.region_id)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -200,7 +232,23 @@ impl TableProvider for DummyTableProvider {
         if let Some(query_ctx) = &self.query_ctx {
             scan_exec.set_explain_verbose(query_ctx.explain_verbose());
         }
-        Ok(Arc::new(scan_exec))
+        let scan_exec: Arc<dyn ExecutionPlan> = Arc::new(scan_exec);
+        let Some(projection) = sliced_projection else {
+            return Ok(scan_exec);
+        };
+        let scan_schema = scan_exec.schema();
+        let exprs = projection
+            .iter()
+            .map(|&index| {
+                let name = &self.metadata.column_metadatas[index].column_schema.name;
+                let position = scan_schema.index_of(name)?;
+                Ok((
+                    Arc::new(Column::new(name, position)) as Arc<dyn PhysicalExpr>,
+                    name.clone(),
+                ))
+            })
+            .collect::<datafusion::error::Result<Vec<_>>>()?;
+        Ok(Arc::new(ProjectionExec::try_new(exprs, scan_exec)?))
     }
 
     fn supports_filters_pushdown(
@@ -209,6 +257,15 @@ impl TableProvider for DummyTableProvider {
     ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
         // File readers may use predicates for pruning without filtering individual rows.
         if self.is_file_engine() {
+            return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
+        }
+
+        // The relational engine never evaluates filters (zero pushdown): its
+        // synthetic `greptime_timestamp` time index is always `Timestamp(0)`, so
+        // a `Tag`/`Timestamp` simple predicate must not be declared `Exact` —
+        // that would let DataFusion drop the residual filter while the engine
+        // returns unfiltered rows.
+        if self.is_relational_engine() {
             return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
         }
 
@@ -271,6 +328,11 @@ impl DummyTableProvider {
         self.engine.name() == FILE_ENGINE
     }
 
+    /// Whether this provider backs a relational (external table) region.
+    pub(crate) fn is_relational_engine(&self) -> bool {
+        self.engine.name() == RELATIONAL_ENGINE
+    }
+
     /// Sets the ordering hint of the query to the provider.
     pub fn with_ordering_hint(&self, order_opts: &[OrderOption]) {
         self.scan_request.lock().unwrap().output_ordering = Some(order_opts.to_vec());
@@ -303,6 +365,25 @@ impl DummyTableProvider {
 
     pub(crate) fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
         self.scan_request.lock().unwrap().json_type_hint = hint;
+    }
+
+    /// Whether this Mito-backed scan still needs a count hint. Optimizer passes
+    /// may revisit the same aggregate; an already hinted provider is left alone.
+    pub(crate) fn needs_metadata_aggr_hint(&self) -> bool {
+        self.aggregates_from_mito() && !self.scan_request.lock().unwrap().metadata_aggr_hint
+    }
+
+    /// Requests exact-count preparation from engines that scan through Mito.
+    /// The metric engine forwards the request to its data region, whose count
+    /// must absorb the added table-id filter before it is published.
+    pub(crate) fn with_metadata_aggr_hint(&self) {
+        if self.aggregates_from_mito() {
+            self.scan_request.lock().unwrap().metadata_aggr_hint = true;
+        }
+    }
+
+    fn aggregates_from_mito(&self) -> bool {
+        matches!(self.engine.name(), "mito" | "metric")
     }
 
     /// Gets the scan request of the provider.
@@ -663,6 +744,27 @@ mod tests {
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
         FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
     };
+
+    #[test]
+    fn test_relational_engine_filters_never_exact() {
+        use datafusion_expr::{col, lit};
+
+        let provider =
+            crate::optimizer::test_util::mock_relational_table_provider(RegionId::new(1, 1));
+        // `k0` (Tag) and `ts` (Timestamp) predicates would be declared `Exact`
+        // for a regular engine. The relational engine must never declare
+        // `Exact`: its synthetic time index is always `Timestamp(0)`, so
+        // dropping the residual filter would silently return unfiltered rows.
+        let filters = [
+            col("k0").eq(lit("tag")),
+            col("ts").gt(lit(1_i64)),
+            col("v0").gt(lit(1.0_f64)),
+        ];
+        let result = provider
+            .supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(result, vec![TableProviderFilterPushDown::Inexact; 3]);
+    }
 
     #[test]
     fn test_nullable_label_filter_pushdown() {

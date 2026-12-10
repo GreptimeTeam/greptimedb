@@ -41,6 +41,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   github-script-tests:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
@@ -769,6 +773,9 @@ jobs:
             kafka: true
             values: "with-remote-wal.yaml"
         include:
+          # The merge guard from #10646 still materialises a refused merge through a strict-window
+          # compaction, so the targets cap how often merges happen (MERGE_PROBABILITY) instead of
+          # cutting the action count; the chaos job below never forces a materialisation.
           - group:
               name: "Repartition"
               id: "repartition"

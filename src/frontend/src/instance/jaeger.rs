@@ -30,7 +30,7 @@ use common_query::{Output, OutputData};
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::util;
 use common_telemetry::warn;
-use datafusion::common::ScalarValue;
+use datafusion::common::{Column, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionContext;
@@ -455,7 +455,7 @@ async fn build_trace_dataframe(
     let col_names = table_info
         .meta
         .field_column_names()
-        .map(|s| format!("\"{}\"", s))
+        .cloned()
         .collect::<HashSet<String>>();
 
     let df_context = create_df_context(instance.query_engine())?;
@@ -731,12 +731,12 @@ fn flatten_tag_filters(
             }
 
             // TODO(shuiyisong): add more precise mapping from key to col name
-            let span_key = format!("\"span_attributes.{}\"", key);
-            let resource_key = format!("\"resource_attributes.{}\"", key);
+            let span_key = format!("span_attributes.{key}");
+            let resource_key = format!("resource_attributes.{key}");
             match value {
                 JsonValue::String(value) => {
                     check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                        col(k).eq(lit(value))
+                        Expr::Column(Column::from_name(k)).eq(lit(value))
                     })
                 }
                 JsonValue::Number(value) => {
@@ -744,23 +744,23 @@ fn flatten_tag_filters(
                         // safe to unwrap as checked previously
                         let value = value.as_f64().unwrap();
                         check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                            col(k).eq(lit(value))
+                            Expr::Column(Column::from_name(k)).eq(lit(value))
                         })
                     } else {
                         let value = value.as_i64().unwrap();
                         check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                            col(k).eq(lit(value))
+                            Expr::Column(Column::from_name(k)).eq(lit(value))
                         })
                     }
                 }
                 JsonValue::Bool(value) => {
                     check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                        col(k).eq(lit(value))
+                        Expr::Column(Column::from_name(k)).eq(lit(value))
                     })
                 }
                 JsonValue::Null => {
                     check_col_and_build_expr(span_key, resource_key, &key, col_names, |k| {
-                        col(k).is_null()
+                        Expr::Column(Column::from_name(k)).is_null()
                     })
                 }
                 // not supported at the moment
@@ -811,4 +811,30 @@ async fn trace_ids_from_output(output: Output) -> ServerResult<Vec<String>> {
     }
 
     Ok(vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flattened attribute column is named after the attribute key verbatim. A key is not
+    /// identifier text: a quote in it cannot be written by quoting, so it names that column.
+    #[test]
+    fn flatten_tag_filters_names_the_stored_attribute_column() {
+        let col_names = ["span_attributes.a\"b"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<HashSet<String>>();
+
+        let tag = flatten_tag_filters(
+            HashMap::from([("a\"b".to_string(), JsonValue::String("quote".to_string()))]),
+            &col_names,
+        )
+        .unwrap();
+
+        assert_eq!(
+            tag,
+            vec![Expr::Column(Column::from_name("span_attributes.a\"b")).eq(lit("quote"))]
+        );
+    }
 }

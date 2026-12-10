@@ -16,12 +16,15 @@
 //! covering the full ingestion path (parser -> insert -> storage).
 
 use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_telemetry::init_default_ut_logging;
 use datatypes::arrow;
+use frontend::service_config::PostgresOptions;
 use futures::SinkExt;
 use tokio_postgres::NoTls;
+use tokio_postgres::error::SqlState;
 
-use crate::test_util::{StorageType, setup_pg_server};
+use crate::test_util::{StorageType, setup_pg_server, setup_pg_server_with_postgres_options};
 
 async fn connect(port: u16) -> tokio_postgres::Client {
     let url = format!("host=127.0.0.1 port={port} dbname=public connect_timeout=5");
@@ -1069,7 +1072,10 @@ async fn test_postgres_copy_in_influxdb_multiline_quoted_field() {
     server.shutdown().await.unwrap();
 }
 
-/// The payload is bounded by the HTTP write endpoints' own body limit.
+/// A table-less payload is bounded by `postgres.max_copy_in_payload`,
+/// 64 MiB by default: one byte over fails as bad copy data naming the
+/// bound, before the buffered payload is handed to the line-protocol
+/// pipeline, and the connection stays usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_postgres_copy_in_influxdb_payload_limit() {
     init_default_ut_logging();
@@ -1077,45 +1083,134 @@ async fn test_postgres_copy_in_influxdb_payload_limit() {
     let port = server.bind_addr().unwrap().port();
     let client = connect(port).await;
 
-    // The HTTP write endpoints' default body limit (64 MiB) — kept in
-    // sync with servers::http::DEFAULT_BODY_LIMIT.
+    // A seed row, so "nothing of the rejected payload was written" is
+    // observable on a table that exists.
+    feed_copy_in(
+        &client,
+        "COPY FROM STDIN WITH (FORMAT influxdb)",
+        vec![Bytes::from_static(b"m,host=seed v=0 1\n")],
+    )
+    .await
+    .unwrap();
+
+    // Several 1 MiB chunks over the default bound, none containing a
+    // record boundary.
     let limit = 64 * 1024 * 1024;
-    // Several chunks over the limit, none containing a record boundary.
-    let chunk = vec![b'x'; 1024 * 1024];
-    let mut sent = 0usize;
-    let mut sink = Box::pin(
-        client
-            .copy_in("COPY FROM STDIN WITH (FORMAT influxdb)")
-            .await
-            .unwrap(),
-    );
-    while sent <= limit {
-        sink.as_mut()
-            .send(Bytes::from(chunk.clone()))
-            .await
-            .unwrap();
-        sent += chunk.len();
+    let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+    let mut chunks = Vec::new();
+    while chunks.len() * chunk.len() <= limit {
+        chunks.push(chunk.clone());
     }
-    // The cap fires mid-stream; the error surfaces when the copy
+    // The bound fires mid-stream; the error surfaces when the copy
     // completes (the sink buffers sends locally).
-    let error = sink
-        .as_mut()
-        .finish()
+    let error = feed_copy_in(&client, "COPY FROM STDIN WITH (FORMAT influxdb)", chunks)
         .await
         .expect_err("expected the oversized payload to fail");
+    let db_error = error.as_db_error().expect("expected a db error");
+    assert_eq!(*db_error.code(), SqlState::BAD_COPY_FILE_FORMAT, "{error}");
     assert!(
-        error
-            .as_db_error()
-            .map(|d| d.message().contains("exceeds"))
-            .unwrap_or(false),
+        db_error
+            .message()
+            .contains("exceeds the 64.0MiB limit; split the import into multiple COPY statements"),
         "unexpected error: {error}"
     );
 
-    // The connection stays usable.
-    let messages = client.simple_query("SELECT 1").await.unwrap();
-    assert!(!messages.is_empty());
+    // Only the seed row exists, and the connection stays usable.
+    let rows = count_rows(&client, "SELECT count(*) FROM m").await;
+    assert_eq!(rows, 1);
 
     server.shutdown().await.unwrap();
+}
+
+/// `postgres.max_copy_in_payload` is honored end to end: a payload one
+/// byte over the configured bound is rejected whole, and 0 removes the
+/// bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_influxdb_payload_bound_configurable() {
+    init_default_ut_logging();
+    const BOUND: usize = 1024 * 1024;
+    // Valid line protocol a little over the bound, sent in several chunks.
+    let mut lines = String::new();
+    let mut expected: i64 = 0;
+    while lines.len() <= BOUND {
+        lines.push_str(&format!(
+            "m,host=h{expected} v={expected} {}\n",
+            1_000 + expected
+        ));
+        expected += 1;
+    }
+    let payload = Bytes::from(lines);
+    let chunks: Vec<Bytes> = (0..payload.len())
+        .step_by(64 * 1024)
+        .map(|start| payload.slice(start..(start + 64 * 1024).min(payload.len())))
+        .collect();
+
+    let (_guard, server) = setup_pg_server_with_postgres_options(
+        StorageType::File,
+        "pg_copy_in_influxdb_cap_configured",
+        PostgresOptions {
+            max_copy_in_payload: ReadableSize::mb(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    let error = feed_copy_in(
+        &client,
+        "COPY FROM STDIN WITH (FORMAT influxdb)",
+        chunks.clone(),
+    )
+    .await
+    .expect_err("expected the configured bound to reject the payload");
+    let db_error = error.as_db_error().expect("expected a db error");
+    assert_eq!(*db_error.code(), SqlState::BAD_COPY_FILE_FORMAT, "{error}");
+    assert!(
+        db_error.message().contains("exceeds the 1.0MiB limit"),
+        "unexpected error: {error}"
+    );
+    // The same connection is usable, and the rejected COPY never created m.
+    assert_eq!(
+        count_rows(&client, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'm'").await,
+        0
+    );
+    server.shutdown().await.unwrap();
+
+    let (_guard, server) = setup_pg_server_with_postgres_options(
+        StorageType::File,
+        "pg_copy_in_influxdb_cap_unbounded",
+        PostgresOptions {
+            max_copy_in_payload: ReadableSize(0),
+            ..Default::default()
+        },
+    )
+    .await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    let rows = feed_copy_in(&client, "COPY FROM STDIN WITH (FORMAT influxdb)", chunks)
+        .await
+        .unwrap();
+    assert_eq!(rows, expected as u64);
+    assert_eq!(
+        count_rows(&client, "SELECT count(*) FROM m").await,
+        expected
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// Runs a `count(*)` query and returns the single resulting value.
+async fn count_rows(client: &tokio_postgres::Client, sql: &str) -> i64 {
+    let messages = client.simple_query(sql).await.unwrap();
+    let mut counts = messages.iter().filter_map(|message| match message {
+        tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::parse::<i64>),
+        _ => None,
+    });
+    let count = counts
+        .next()
+        .expect("one count row")
+        .expect("a valid count");
+    assert!(counts.next().is_none(), "exactly one count row");
+    count
 }
 
 /// The regression for the retired line-splitter's failure mode: with
@@ -1777,6 +1872,7 @@ async fn test_postgres_copy_in_prom_write_batching_parity() {
             _: auth::UserInfoRef,
             req: auth::PermissionReq,
             targets: auth::PermissionTableTargets,
+            _current_schema: Option<&str>,
         ) -> auth::error::Result<auth::PermissionResp> {
             if matches!(req, auth::PermissionReq::Action(auth::PROM_STORE_WRITE)) {
                 assert!(
@@ -2055,7 +2151,14 @@ async fn test_postgres_copy_in_prom_write_memory_quota() {
         64 * 1024,
         common_memory_manager::OnExhaustedPolicy::default(),
     ))
-    .with_prom_remote_write(fe.clone(), Some(fe.clone()), true, Default::default(), None);
+    .with_prom_remote_write(
+        fe.clone(),
+        Some(fe.clone()),
+        true,
+        false,
+        Default::default(),
+        None,
+    );
     use servers::server::Server;
     let mut pg_server = Box::new(pg_server) as Box<dyn Server>;
     pg_server
@@ -2379,13 +2482,274 @@ async fn test_postgres_copy_in_prom_write_shared_receive_quota() {
     server.shutdown().await.unwrap();
 }
 
+/// CSV and JSONL reserve their decoder working set, including incomplete
+/// records, and release it on quota/parse errors, CopyFail and disconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_quota() {
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+    use std::time::Duration;
+
+    init_default_ut_logging();
+    let limiter = ServerMemoryLimiter::new(
+        32 * 1024 * 1024,
+        common_memory_manager::OnExhaustedPolicy::Fail,
+    );
+    let server = quota_test_server_with_limiter("pg_copy_table_quota", limiter.clone()).await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+    client
+        .simple_query("CREATE TABLE copy_quota (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+
+    for (format, prefix, valid, invalid) in [
+        ("csv", "\"", "a,2024-01-01\n", "a,not-a-timestamp\n"),
+        (
+            "jsonl",
+            "{\"host\":\"",
+            "{\"host\":\"a\",\"ts\":\"2024-01-01\"}\n",
+            "{\"host\":\"a\",\"ts\":\"not-a-timestamp\"}\n",
+        ),
+    ] {
+        let sql = format!("COPY copy_quota FROM STDIN WITH (FORMAT {format})");
+        // One unfinished field across many messages used to grow uncharged.
+        // Newlines in a quoted CSV field, like spaces in a JSON string, are data.
+        let retained = if format == "csv" { "\n" } else { " " };
+        let payload = format!("{prefix}{}", retained.repeat(2 * 1024 * 1024));
+        let error = feed_copy_in(
+            &client,
+            &sql,
+            payload
+                .as_bytes()
+                .chunks(4096)
+                .map(Bytes::copy_from_slice)
+                .collect(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .to_lowercase()
+                .contains("memory"),
+            "{error}"
+        );
+        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "quota error: {format}");
+
+        let blank = if format == "csv" {
+            "\r\n\r\n"
+        } else {
+            " \t\r\n"
+        };
+        let padded = format!("{valid}{}{valid}", blank.repeat(512 * 1024));
+        assert_eq!(
+            feed_copy_in(&client, &sql, vec![Bytes::from(padded)])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(limiter.used_bytes(), 0);
+
+        let error = feed_copy_in(
+            &client,
+            &sql,
+            vec![Bytes::copy_from_slice(invalid.as_bytes())],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.as_db_error().is_some());
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "parse error: {format}");
+
+        // A large partial record remains charged between CopyData messages.
+        let mut first = Box::pin(client.copy_in(&sql).await.unwrap());
+        let baseline = limiter.used_bytes();
+        assert!(baseline > 0);
+        first
+            .as_mut()
+            .send(Bytes::from(format!("{prefix}{}", "x".repeat(1024 * 1024))))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.used_bytes() <= limiter.limit_bytes() - baseline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second_client = connect(port).await;
+        let error = match second_client.copy_in::<_, Bytes>(&sql).await {
+            Ok(_) => panic!("concurrent {format} COPY must exceed the shared quota"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .to_lowercase()
+                .contains("memory"),
+            "{error}"
+        );
+        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        drop(first); // CopyFail
+        client.simple_query("SELECT 1").await.unwrap();
+        assert_eq!(limiter.used_bytes(), 0, "CopyFail: {format}");
+
+        assert_eq!(
+            feed_copy_in(
+                &client,
+                &sql,
+                vec![Bytes::copy_from_slice(valid.as_bytes())]
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(limiter.used_bytes(), 0, "success: {format}");
+
+        // Abort the transport rather than sending CopyFail.
+        let (disconnect_client, connection) =
+            tokio_postgres::connect(&format!("host=127.0.0.1 port={port} dbname=public"), NoTls)
+                .await
+                .unwrap();
+        let connection = tokio::spawn(connection);
+        let sink = disconnect_client.copy_in::<_, Bytes>(&sql).await.unwrap();
+        assert!(limiter.used_bytes() > 0);
+        connection.abort();
+        let _ = connection.await;
+        drop(sink);
+        drop(disconnect_client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while limiter.used_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// A second connection waiting to start must leave the available permits for
+/// the first connection's frame and decoder growth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_waiting_connection() {
+    use common_memory_manager::OnExhaustedPolicy;
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+    use std::time::Duration;
+
+    let limiter = ServerMemoryLimiter::new(32 * 1024 * 1024, OnExhaustedPolicy::default());
+    let server = quota_test_server_with_limiter("pg_copy_table_wait", limiter.clone()).await;
+    let port = server.bind_addr().unwrap().port();
+    let a = connect(port).await;
+    let b = connect(port).await;
+    a.simple_query("CREATE TABLE copy_wait (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+    let sql = "COPY copy_wait FROM STDIN WITH (FORMAT csv)";
+    let mut first = Box::pin(a.copy_in(sql).await.unwrap());
+    let other = limiter
+        .acquire(limiter.limit_bytes() - limiter.used_bytes() - 2 * 1024)
+        .await
+        .unwrap();
+    let second = b.copy_in::<_, Bytes>(sql);
+    tokio::pin!(second);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    first
+        .as_mut()
+        .send(Bytes::from_static(b"ok,2024-01-01\n"))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), first.as_mut().finish())
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    drop(second.await.unwrap());
+    b.simple_query("SELECT 1").await.unwrap();
+    drop(other);
+    assert_eq!(limiter.used_bytes(), 0);
+    server.shutdown().await.unwrap();
+}
+
+/// A single frame can contain several batches. Admission follows the peak
+/// batch, and successful completion releases even retained decoder capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_in_table_memory_multi_batch() {
+    use servers::request_memory_limiter::ServerMemoryLimiter;
+
+    let limiter = ServerMemoryLimiter::new(
+        64 * 1024 * 1024,
+        common_memory_manager::OnExhaustedPolicy::Fail,
+    );
+    let server = quota_test_server_with_limiter("pg_copy_table_batches", limiter.clone()).await;
+    let client = connect(server.bind_addr().unwrap().port()).await;
+    client
+        .simple_query("CREATE TABLE copy_batches (host STRING, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+    for (format, record) in [
+        ("csv", "a,2024-01-01\n"),
+        ("jsonl", "{\"host\":\"a\",\"ts\":\"2024-01-01\"}\n"),
+    ] {
+        let sql = format!("COPY copy_batches FROM STDIN WITH (FORMAT {format})");
+        let count = 3 * 32768 + 1;
+        let rows = feed_copy_in(&client, &sql, vec![Bytes::from(record.repeat(count))])
+            .await
+            .unwrap();
+        assert_eq!(rows, count as u64);
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+    server.shutdown().await.unwrap();
+}
+
 /// A pg server with a tiny shared request-memory limiter carrying the
 /// given policy, wired like the frontend does.
 async fn quota_test_server(
     name: &str,
     policy: common_memory_manager::OnExhaustedPolicy,
 ) -> std::sync::Arc<Box<dyn servers::server::Server>> {
+    quota_test_server_with_otlp_exemplars(name, policy, false).await
+}
+
+async fn quota_test_server_with_otlp_exemplars(
+    name: &str,
+    policy: common_memory_manager::OnExhaustedPolicy,
+    otlp_store_exemplars: bool,
+) -> std::sync::Arc<Box<dyn servers::server::Server>> {
+    start_custom_pg_server(
+        name,
+        servers::request_memory_limiter::ServerMemoryLimiter::new(64 * 1024, policy),
+        otlp_store_exemplars,
+    )
+    .await
+}
+
+async fn quota_test_server_with_limiter(
+    name: &str,
+    limiter: servers::request_memory_limiter::ServerMemoryLimiter,
+) -> std::sync::Arc<Box<dyn servers::server::Server>> {
+    start_custom_pg_server(name, limiter, false).await
+}
+
+async fn start_custom_pg_server(
+    name: &str,
+    limiter: servers::request_memory_limiter::ServerMemoryLimiter,
+    otlp_store_exemplars: bool,
+) -> std::sync::Arc<Box<dyn servers::server::Server>> {
     let instance = crate::standalone::GreptimeDbStandaloneBuilder::new(name)
+        .with_otlp_store_exemplars(otlp_store_exemplars)
         .build()
         .await;
     let fe = instance.fe_instance().clone();
@@ -2416,11 +2780,8 @@ async fn quota_test_server(
     )
     .with_influxdb_handler(fe.clone())
     .with_otlp_handler(fe.clone(), true)
-    .with_memory_limiter(servers::request_memory_limiter::ServerMemoryLimiter::new(
-        64 * 1024,
-        policy,
-    ))
-    .with_prom_remote_write(fe.clone(), Some(fe.clone()), true, Default::default(), None);
+    .with_prom_remote_write(fe.clone(), Some(fe), true, false, Default::default(), None)
+    .with_memory_limiter(limiter);
     use servers::server::Server;
     let mut pg_server = Box::new(pg_server) as Box<dyn Server>;
     pg_server
@@ -2430,103 +2791,304 @@ async fn quota_test_server(
     std::sync::Arc::new(pg_server)
 }
 
-/// COPY preserves the v2 pipeline+exemplars restriction: the same
-/// payload and options rejected by HTTP ("pipelines with exemplars")
-/// are rejected over COPY too, not silently ingested without the
-/// pipeline.
+/// HTTP and COPY preserve the v1/v2 pipeline+exemplars contract across `store_exemplars`:
+/// - v1 with storage off runs the pipeline on samples while dropping exemplars;
+///   with storage on it rejects `"pipelines with exemplars"`.
+/// - v2 with storage off ignores the pipeline and returns the aggregate metric
+///   row count (`samples + histograms`); with storage on it rejects
+///   `"pipelines with exemplars"` for retained exemplars, and without a pipeline
+///   returns `samples + histograms + exemplars`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Exemplar writes require pre-encoded keys: https://github.com/GreptimeTeam/greptimedb/issues/10598"]
 async fn test_postgres_copy_in_prom_write_v2_pipeline_exemplar_rejection() {
-    use api::greptime_proto::io::prometheus::write::v2::{Exemplar, Request, Sample, TimeSeries};
+    use api::greptime_proto::io::prometheus::write::v2::{
+        Exemplar, Histogram, Request, Sample, TimeSeries,
+    };
+    use api::prom_store::remote;
+    use frontend::server::Services;
+    use http::StatusCode;
     use prost::Message;
+    use servers::http::HTTP_SERVER;
+    use servers::http::test_helpers::TestClient;
+    use servers::query_handler::PipelineHandler;
+    use session::context::QueryContext;
+
+    if servers::metrics::isolate_process_global_counter_test(
+        module_path!(),
+        "test_postgres_copy_in_prom_write_v2_pipeline_exemplar_rejection",
+    ) {
+        return;
+    }
 
     init_default_ut_logging();
-    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_in_pw_v2_pipex").await;
-    let port = server.bind_addr().unwrap().port();
-    let client = connect(port).await;
 
-    // One series with a sample and an exemplar; the exemplar makes the
-    // pipeline combination invalid.
-    let mut symbols = vec![String::new()];
-    let push = |symbols: &mut Vec<String>, s: &str| -> u32 {
-        match symbols.iter().position(|x| x == s) {
-            Some(i) => i as u32,
-            None => {
-                symbols.push(s.to_string());
-                (symbols.len() - 1) as u32
+    let pipeline_yaml = r#"
+processors:
+  - letter:
+      field: job
+      method: upper
+transform:
+  - field: job
+    type: string
+    index: tag
+  - field: greptime_value
+    type: float64
+  - field: greptime_timestamp
+    type: epoch, ms
+    index: timestamp
+"#;
+
+    let build_v1_body = |metric: &str| {
+        let request = remote::WriteRequest {
+            timeseries: vec![remote::TimeSeries {
+                labels: vec![
+                    remote::Label {
+                        name: "__name__".into(),
+                        value: metric.into(),
+                    },
+                    remote::Label {
+                        name: "job".into(),
+                        value: "api".into(),
+                    },
+                ],
+                samples: vec![remote::Sample {
+                    value: 1.0,
+                    timestamp: 1_700_000_000_000,
+                }],
+                exemplars: vec![
+                    remote::Exemplar {
+                        labels: vec![remote::Label {
+                            name: "trace_id".into(),
+                            value: "t1".into(),
+                        }],
+                        value: 0.5,
+                        timestamp: 1_700_000_000_000,
+                    },
+                    remote::Exemplar {
+                        labels: vec![remote::Label {
+                            name: "trace_id".into(),
+                            value: "t2".into(),
+                        }],
+                        value: 0.75,
+                        timestamp: 1_700_000_000_001,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        servers::prom_store::snappy_compress(&request.encode_to_vec()).unwrap()
+    };
+    let copy_v1_body = build_v1_body("copy_pw_v1_pipe_metric");
+    let http_v1_body = build_v1_body("http_pw_v1_pipe_metric");
+
+    let build_v2_body = |ts: i64| {
+        let mut symbols = vec![String::new()];
+        let push = |symbols: &mut Vec<String>, s: &str| -> u32 {
+            match symbols.iter().position(|x| x == s) {
+                Some(i) => i as u32,
+                None => {
+                    symbols.push(s.to_string());
+                    (symbols.len() - 1) as u32
+                }
             }
+        };
+        let name_ref = push(&mut symbols, "__name__");
+        let sample_metric_ref = push(&mut symbols, "copy_pw_v2_exemplar_metric");
+        let hist_metric_ref = push(&mut symbols, "copy_pw_v2_exemplar_hist");
+        let job_ref = push(&mut symbols, "job");
+        let api_ref = push(&mut symbols, "api");
+        let trace_ref = push(&mut symbols, "trace_id");
+        let trace_value_ref = push(&mut symbols, "trace-1");
+        let request = Request {
+            symbols,
+            timeseries: vec![
+                TimeSeries {
+                    labels_refs: vec![name_ref, sample_metric_ref, job_ref, api_ref],
+                    samples: vec![Sample {
+                        value: 1.0,
+                        timestamp: ts,
+                        ..Default::default()
+                    }],
+                    histograms: Vec::new(),
+                    exemplars: vec![Exemplar {
+                        labels_refs: vec![trace_ref, trace_value_ref],
+                        value: 1.0,
+                        timestamp: ts,
+                    }],
+                    metadata: None,
+                },
+                TimeSeries {
+                    labels_refs: vec![name_ref, hist_metric_ref, job_ref, api_ref],
+                    samples: Vec::new(),
+                    histograms: vec![Histogram {
+                        timestamp: ts,
+                        sum: 1.0,
+                        ..Default::default()
+                    }],
+                    exemplars: vec![Exemplar {
+                        labels_refs: vec![trace_ref, trace_value_ref],
+                        value: 0.5,
+                        timestamp: ts,
+                    }],
+                    metadata: None,
+                },
+            ],
+        };
+        servers::prom_store::snappy_compress(&request.encode_to_vec()).unwrap()
+    };
+
+    let dropped_v1 =
+        servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v1"]);
+    let dropped_v2 =
+        servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+
+    for store_exemplars in [false, true] {
+        let mut instance = crate::standalone::GreptimeDbStandaloneBuilder::new(&format!(
+            "pg_copy_in_pw_v2_pipex_{store_exemplars}"
+        ))
+        .build()
+        .await;
+        let fe = instance.fe_instance().clone();
+        fe.insert_pipeline(
+            "upper_job",
+            "application/x-yaml",
+            pipeline_yaml,
+            QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+        let mut opts = instance.opts.clone();
+        opts.http.addr = "127.0.0.1:0".into();
+        opts.postgres.addr = "127.0.0.1:0".into();
+        opts.grpc.bind_addr = "127.0.0.1:0".into();
+        opts.mysql.enable = false;
+        opts.prom_store.store_exemplars = store_exemplars;
+        let mut servers = Services::new(opts, fe, Default::default()).build().unwrap();
+        servers.start_all().await.unwrap();
+        let http_client = TestClient::from_addr(servers.addr(HTTP_SERVER).unwrap());
+        let client = connect(servers.addr("POSTGRES_SERVER").unwrap().port()).await;
+
+        let v2_body = build_v2_body(1_700_000_000_000);
+        if !store_exemplars {
+            // HTTP v1 executes pipeline, drops exemplars, and writes uppercased job tag.
+            let before_http_v1 = dropped_v1.get();
+            let http_resp = http_client
+                .post("/v1/prometheus/write")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .header("x-greptime-pipeline-name", "upper_job")
+                .body(http_v1_body.clone())
+                .send()
+                .await;
+            assert_eq!(
+                http_resp.status(),
+                StatusCode::NO_CONTENT,
+                "{}",
+                http_resp.text().await
+            );
+            assert_eq!(dropped_v1.get() - before_http_v1, 2);
+
+            // COPY v1 executes pipeline, drops exemplars, and returns sample row count.
+            let before_v1 = dropped_v1.get();
+            let v1_rows = feed_copy_in(
+                &client,
+                "COPY FROM STDIN WITH (FORMAT promwrite, pipeline_name 'upper_job')",
+                vec![Bytes::from(copy_v1_body.clone())],
+            )
+            .await
+            .unwrap();
+            assert_eq!(v1_rows, 1);
+            assert_eq!(dropped_v1.get() - before_v1, 2);
+            for table in ["http_pw_v1_pipe_metric", "copy_pw_v1_pipe_metric"] {
+                let rows = client
+                    .query(&format!("SELECT job FROM {table}"), &[])
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get::<_, String>(0), "API");
+            }
+
+            // COPY v2 accepts metric rows, ignores pipeline, and returns aggregate metric count.
+            let before_v2 = dropped_v2.get();
+            let v2_rows = feed_copy_in(
+                &client,
+                "COPY FROM STDIN WITH (FORMAT promwrite, version 2, pipeline_name 'upper_job')",
+                vec![Bytes::from(v2_body)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(v2_rows, 2);
+            assert_eq!(dropped_v2.get() - before_v2, 2);
+            let rows = client
+                .query("SELECT job FROM copy_pw_v2_exemplar_metric", &[])
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get::<_, String>(0), "api");
+            let exemplar_tables = client
+                .query(
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_metrics_exemplars'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(exemplar_tables[0].get::<_, i64>(0), 0);
+        } else {
+            // HTTP v1 and COPY v1/v2 reject pipeline_name when exemplars are retained.
+            let http_resp = http_client
+                .post("/v1/prometheus/write")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "snappy")
+                .header("x-greptime-pipeline-name", "upper_job")
+                .body(http_v1_body.clone())
+                .send()
+                .await;
+            assert_eq!(http_resp.status(), StatusCode::BAD_REQUEST);
+            let text = http_resp.text().await;
+            assert!(
+                text.contains("pipelines with exemplars"),
+                "unexpected HTTP error body: {text}"
+            );
+
+            for (sql, body) in [
+                (
+                    "COPY FROM STDIN WITH (FORMAT promwrite, pipeline_name 'upper_job')",
+                    copy_v1_body.clone(),
+                ),
+                (
+                    "COPY FROM STDIN WITH (FORMAT promwrite, version 2, pipeline_name 'upper_job')",
+                    v2_body,
+                ),
+            ] {
+                let error = feed_copy_in(&client, sql, vec![Bytes::from(body)])
+                    .await
+                    .unwrap_err();
+                let message = error
+                    .as_db_error()
+                    .map(|d| d.message().to_string())
+                    .unwrap_or_default();
+                assert!(
+                    message.contains("pipelines with exemplars"),
+                    "unexpected error for `{sql}`: {error}"
+                );
+            }
+
+            // Without the pipeline option, v2 ingests samples + histograms + exemplars.
+            let rows = feed_copy_in(
+                &client,
+                "COPY FROM STDIN WITH (FORMAT promwrite, version 2)",
+                vec![Bytes::from(build_v2_body(1_700_000_000_001))],
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows, 4);
         }
-    };
-    let name_ref = push(&mut symbols, "__name__");
-    let value_ref = push(&mut symbols, "copy_pw_v2_exemplar_metric");
-    let trace_ref = push(&mut symbols, "trace_id");
-    let trace_value_ref = push(&mut symbols, "trace-1");
-    let request = Request {
-        symbols,
-        timeseries: vec![TimeSeries {
-            labels_refs: vec![name_ref, value_ref],
-            samples: vec![Sample {
-                value: 1.0,
-                timestamp: 1_700_000_000_000,
-                ..Default::default()
-            }],
-            histograms: Vec::new(),
-            exemplars: vec![Exemplar {
-                labels_refs: vec![trace_ref, trace_value_ref],
-                value: 1.0,
-                timestamp: 1_700_000_000_000,
-            }],
-            metadata: None,
-        }],
-    };
-    let body = servers::prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
 
-    let error = feed_copy_in(
-        &client,
-        "COPY FROM STDIN WITH (FORMAT promwrite, version 2, pipeline_name 'some_pipeline')",
-        vec![Bytes::from(body)],
-    )
-    .await
-    .unwrap_err();
-    let message = error
-        .as_db_error()
-        .map(|d| d.message().to_string())
-        .unwrap_or_default();
-    assert!(
-        message.contains("pipelines with exemplars"),
-        "unexpected error: {error}"
-    );
-
-    // Without the pipeline option the same payload ingests.
-    let request = Request {
-        symbols: request.symbols,
-        timeseries: vec![TimeSeries {
-            labels_refs: vec![name_ref, value_ref],
-            samples: vec![Sample {
-                value: 1.0,
-                timestamp: 1_700_000_000_001,
-                ..Default::default()
-            }],
-            histograms: Vec::new(),
-            exemplars: vec![Exemplar {
-                labels_refs: vec![trace_ref, trace_value_ref],
-                value: 1.0,
-                timestamp: 1_700_000_000_001,
-            }],
-            metadata: None,
-        }],
-    };
-    let body = servers::prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
-    let rows = feed_copy_in(
-        &client,
-        "COPY FROM STDIN WITH (FORMAT promwrite, version 2)",
-        vec![Bytes::from(body)],
-    )
-    .await
-    .unwrap();
-    assert!(rows > 0);
-
-    server.shutdown().await.unwrap();
+        drop(client);
+        drop(http_client);
+        servers.shutdown_all().await.unwrap();
+        instance.guard.remove_all().await;
+    }
 }
 
 /// Chunked delivery has the same receive-quota behavior as a single
@@ -2660,12 +3222,20 @@ async fn test_postgres_copy_in_otlp_held_body_quota() {
     };
     use prost::Message;
 
+    if servers::metrics::isolate_process_global_counter_test(
+        module_path!(),
+        "test_postgres_copy_in_otlp_held_body_quota",
+    ) {
+        return;
+    }
+
     init_default_ut_logging();
-    let server = quota_test_server(
+    let server = quota_test_server_with_otlp_exemplars(
         "pg_copy_in_otlp_held_body",
         common_memory_manager::OnExhaustedPolicy::Wait {
             timeout: Duration::from_secs(30),
         },
+        true,
     )
     .await;
     let client = connect(server.bind_addr().unwrap().port()).await;
@@ -2706,6 +3276,7 @@ async fn test_postgres_copy_in_otlp_held_body_quota() {
         request,
         &mut session::protocol_ctx::OtlpMetricCtx {
             with_metric_engine: true,
+            store_exemplars: true,
             ..Default::default()
         },
     )
@@ -2717,8 +3288,45 @@ async fn test_postgres_copy_in_otlp_held_body_quota() {
     assert!(expansion < 64 * 1024);
     assert!(body.len() + expansion > 64 * 1024);
 
-    assert_copy_rejects_held_body(&client, "COPY FROM STDIN WITH (FORMAT otlp)", body).await;
+    assert_copy_rejects_held_body(&client, "COPY FROM STDIN WITH (FORMAT otlp)", body.clone())
+        .await;
     server.shutdown().await.unwrap();
+
+    // With default-off exemplar storage under the same tight quota, the payload succeeds,
+    // drops the exemplar, writes the metric row, and skips creating `greptime_metrics_exemplars`.
+    let default_off_server = quota_test_server(
+        "pg_copy_in_otlp_held_body_default_off",
+        common_memory_manager::OnExhaustedPolicy::Wait {
+            timeout: Duration::from_secs(30),
+        },
+    )
+    .await;
+    let default_off_client = connect(default_off_server.bind_addr().unwrap().port()).await;
+    let dropped = servers::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["otlp"]);
+    let before = dropped.get();
+    let rows = feed_copy_in(
+        &default_off_client,
+        "COPY FROM STDIN WITH (FORMAT otlp)",
+        vec![Bytes::from(body)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(dropped.get() - before, 1);
+    let metric_rows = default_off_client
+        .query("SELECT COUNT(*) FROM copy_otlp_held_body", &[])
+        .await
+        .unwrap();
+    assert_eq!(metric_rows[0].get::<_, i64>(0), 1);
+    let exemplar_tables = default_off_client
+        .query(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_metrics_exemplars'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(exemplar_tables[0].get::<_, i64>(0), 0);
+    default_off_server.shutdown().await.unwrap();
 }
 
 async fn assert_copy_rejects_held_body(client: &tokio_postgres::Client, sql: &str, body: Vec<u8>) {

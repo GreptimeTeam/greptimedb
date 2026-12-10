@@ -9,7 +9,7 @@ default = []
 test = ["common-test-util", "rstest", "rstest_reuse", "rskafka"]
 testing = ["test"]
 test-shared-fs-region-migration = []
-enterprise = ["datatypes/enterprise", "tokio-util/rt"]
+enterprise = ["datatypes/enterprise", "store-api/enterprise"]
 hdfs-object-store = ["object-store/hdfs-object-store"]
 
 [lints]
@@ -90,7 +90,6 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-twox-hash.workspace = true
 uuid.workspace = true
 winner_tree.workspace = true
 zstd.workspace = true
@@ -126,6 +125,11 @@ required-features = ["test"]
 
 [[bench]]
 name = "bench_compaction_picker"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
+name = "bench_metadata_aggr_overlap"
 harness = false
 required-features = ["testing"]
 
