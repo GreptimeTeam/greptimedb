@@ -10913,6 +10913,309 @@
           ],
           "title": "Compaction Input/Output Bytes",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "L0 input rows removed per second by remote compaction edits applied on each datanode, including expired L0 files.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "rowsps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 163
+          },
+          "id": 574,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance, pod) (rate(greptime_mito_remote_compaction_l0_input_rows_total{instance=~\"$datanode\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "[{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Published Remote L0 Input Rows",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "L0 input files removed per second by remote compaction edits applied on each datanode, including expired L0 files.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 163
+          },
+          "id": 575,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance, pod) (rate(greptime_mito_remote_compaction_l0_input_files_total{instance=~\"$datanode\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "[{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Published Remote L0 Input Files",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "L0 input bytes removed per second by remote compaction edits applied on each datanode, including expired L0 files.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "Bps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 163
+          },
+          "id": 576,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance, pod) (rate(greptime_mito_remote_compaction_l0_input_bytes_total{instance=~\"$datanode\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "[{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Published Remote L0 Input Bytes",
+          "type": "timeseries"
         }
       ],
       "title": "Flush and Compaction",
@@ -10925,6 +11228,941 @@
         "w": 24,
         "x": 0,
         "y": 139
+      },
+      "id": 566,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Completed CreateJob calls per second by datanode and RPC result.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 140
+          },
+          "id": 571,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance, pod, result) (rate(greptime_datanode_remote_compaction_create_job_seconds_count{instance=~\"$datanode\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "{{result}} [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Datanode Dispatch Rate",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Time spent resolving the scheduler and submitting a remote job, grouped by datanode and RPC result.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 140
+          },
+          "id": 572,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (instance, pod, le, result) (rate(greptime_datanode_remote_compaction_create_job_seconds_bucket{instance=~\"$datanode\"}[$__rate_interval])))",
+              "instant": false,
+              "legendFormat": "{{result}} [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Datanode Dispatch P95",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Dispatch attempts per second by scheduler pod and outcome. A successful dispatch means the Compactor accepted the job.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 148
+          },
+          "id": 577,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance, pod, result) (rate(greptime_remote_job_scheduler_dispatch_total[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "{{result}} [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Scheduler Dispatch Results",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Time to discover a live Compactor through Metasrv (find_compactor) and to submit the job to that Compactor (execute_job), by scheduler pod.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 148
+          },
+          "id": 578,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (instance, pod, stage, le) (rate(greptime_remote_job_scheduler_stage_seconds_bucket[$__rate_interval])))",
+              "instant": false,
+              "legendFormat": "{{stage}} [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Scheduler Stage P95",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Jobs currently executing and the configured background job limit per Compactor.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 156
+          },
+          "id": 567,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "greptime_compactor_running_jobs{instance=~\"$compactor\"}",
+              "instant": false,
+              "legendFormat": "running [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "greptime_compactor_max_background_jobs{instance=~\"$compactor\"}",
+              "instant": false,
+              "legendFormat": "slots [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Running Jobs and Slots",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Jobs waiting for a local execution slot on each Compactor.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 156
+          },
+          "id": 568,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "greptime_compactor_queued_jobs{instance=~\"$compactor\"}",
+              "instant": false,
+              "legendFormat": "[{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Queued Jobs",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Jobs starting execution per second on each Compactor.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 164
+          },
+          "id": 569,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance, pod) (rate(greptime_compactor_queue_wait_seconds_count{instance=~\"$compactor\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "[{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Job Start Rate",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "95th percentile of time between submission and the start of execution, grouped by Compactor. Idle intervals have no samples.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 164
+          },
+          "id": 570,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (instance, pod, le) (rate(greptime_compactor_queue_wait_seconds_bucket{instance=~\"$compactor\"}[$__rate_interval])))",
+              "instant": false,
+              "legendFormat": "[{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Queue Wait P95",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "description": "Time spent opening a region, merging SSTs, and notifying the scheduler of the result. The region opens before the job enters the local execution queue.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "auto",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green"
+                  },
+                  {
+                    "color": "red",
+                    "value": 80
+                  }
+                ]
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 172
+          },
+          "id": 573,
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "hideZeros": false,
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.6.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${metrics}"
+              },
+              "editorMode": "code",
+              "expr": "histogram_quantile(0.95, sum by (instance, pod, le, stage) (rate(greptime_compactor_job_stage_seconds_bucket{instance=~\"$compactor\"}[$__rate_interval])))",
+              "instant": false,
+              "legendFormat": "{{stage}} [{{instance}}]-[{{pod}}]",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Compactor Job Stage P95",
+          "type": "timeseries"
+        }
+      ],
+      "title": "Remote Compactor",
+      "type": "row"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 140
       },
       "id": 549,
       "panels": [
@@ -10991,7 +12229,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 164,
+            "y": 165,
             "w": 8,
             "h": 6
           },
@@ -11106,7 +12344,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 164,
+            "y": 165,
             "w": 8,
             "h": 6
           },
@@ -11234,7 +12472,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 164,
+            "y": 165,
             "w": 8,
             "h": 6
           },
@@ -11349,7 +12587,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 170,
+            "y": 171,
             "w": 8,
             "h": 6
           },
@@ -11464,7 +12702,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 170,
+            "y": 171,
             "w": 8,
             "h": 6
           },
@@ -11566,7 +12804,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 170,
+            "y": 171,
             "w": 8,
             "h": 6
           },
@@ -11668,7 +12906,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 176,
+            "y": 177,
             "w": 8,
             "h": 6
           },
@@ -11743,7 +12981,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 140
+        "y": 141
       },
       "id": 451,
       "panels": [
@@ -11810,7 +13048,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 165,
+            "y": 166,
             "w": 8,
             "h": 8
           },
@@ -11925,7 +13163,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 165,
+            "y": 166,
             "w": 8,
             "h": 8
           },
@@ -12068,7 +13306,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 165,
+            "y": 166,
             "w": 8,
             "h": 8
           },
@@ -12182,7 +13420,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 173,
+            "y": 174,
             "w": 8,
             "h": 8
           },
@@ -12281,7 +13519,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 173,
+            "y": 174,
             "w": 8,
             "h": 8
           },
@@ -12380,7 +13618,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 173,
+            "y": 174,
             "w": 8,
             "h": 8
           },
@@ -12479,7 +13717,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 181,
+            "y": 182,
             "w": 8,
             "h": 8
           },
@@ -12595,7 +13833,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 181,
+            "y": 182,
             "w": 8,
             "h": 8
           },
@@ -12711,7 +13949,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 181,
+            "y": 182,
             "w": 8,
             "h": 8
           },
@@ -12814,7 +14052,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 189,
+            "y": 190,
             "w": 8,
             "h": 8
           },
@@ -12917,7 +14155,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 189,
+            "y": 190,
             "w": 8,
             "h": 8
           },
@@ -13033,7 +14271,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 189,
+            "y": 190,
             "w": 8,
             "h": 8
           },
@@ -13136,7 +14374,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 197,
+            "y": 198,
             "w": 8,
             "h": 8
           },
@@ -13324,7 +14562,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 197,
+            "y": 198,
             "w": 8,
             "h": 8
           },
@@ -13424,7 +14662,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 197,
+            "y": 198,
             "w": 8,
             "h": 8
           },
@@ -13471,7 +14709,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 141
+        "y": 142
       },
       "id": 553,
       "panels": [
@@ -13525,7 +14763,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 166,
+            "y": 167,
             "w": 24,
             "h": 18
           },
@@ -13646,7 +14884,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 184,
+            "y": 185,
             "w": 8,
             "h": 11
           },
@@ -13713,7 +14951,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 184,
+            "y": 185,
             "w": 8,
             "h": 11
           },
@@ -13791,7 +15029,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 184,
+            "y": 185,
             "w": 8,
             "h": 11
           },
@@ -13867,7 +15105,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 142
+        "y": 143
       },
       "id": 554,
       "panels": [
@@ -13934,7 +15172,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 167,
+            "y": 168,
             "w": 8,
             "h": 8
           },
@@ -14036,7 +15274,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 167,
+            "y": 168,
             "w": 8,
             "h": 8
           },
@@ -14105,7 +15343,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 167,
+            "y": 168,
             "w": 8,
             "h": 8
           },
@@ -14172,7 +15410,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 175,
+            "y": 176,
             "w": 8,
             "h": 8
           },
@@ -14264,7 +15502,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 175,
+            "y": 176,
             "w": 8,
             "h": 8
           },
@@ -14371,7 +15609,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 175,
+            "y": 176,
             "w": 8,
             "h": 8
           },
@@ -14473,7 +15711,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 183,
+            "y": 184,
             "w": 8,
             "h": 8
           },
@@ -14588,7 +15826,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 183,
+            "y": 184,
             "w": 8,
             "h": 8
           },
@@ -14690,7 +15928,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 183,
+            "y": 184,
             "w": 8,
             "h": 8
           },
@@ -14739,7 +15977,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 143
+        "y": 144
       },
       "id": 452,
       "panels": [
@@ -14807,7 +16045,7 @@
             "h": 10,
             "w": 24,
             "x": 0,
-            "y": 168
+            "y": 169
           },
           "id": 505,
           "options": {
@@ -14907,7 +16145,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 178
+            "y": 179
           },
           "id": 506,
           "options": {
@@ -15007,7 +16245,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 178
+            "y": 179
           },
           "id": 507,
           "options": {
@@ -15120,7 +16358,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 178
+            "y": 179
           },
           "id": 508,
           "options": {
@@ -15220,7 +16458,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 185
+            "y": 186
           },
           "id": 509,
           "options": {
@@ -15333,7 +16571,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 185
+            "y": 186
           },
           "id": 510,
           "options": {
@@ -15434,7 +16672,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 185
+            "y": 186
           },
           "id": 511,
           "options": {
@@ -15548,7 +16786,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 192
+            "y": 193
           },
           "id": 512,
           "options": {
@@ -15648,7 +16886,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 192
+            "y": 193
           },
           "id": 513,
           "options": {
@@ -15761,7 +16999,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 192
+            "y": 193
           },
           "id": 514,
           "options": {
@@ -15864,7 +17102,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 199
+            "y": 200
           },
           "id": 515,
           "options": {
@@ -15910,7 +17148,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 144
+        "y": 145
       },
       "id": 552,
       "panels": [
@@ -15979,7 +17217,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 169
+            "y": 170
           },
           "id": 494,
           "options": {
@@ -16106,7 +17344,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 169
+            "y": 170
           },
           "id": 497,
           "options": {
@@ -16207,7 +17445,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 169
+            "y": 170
           },
           "id": 498,
           "options": {
@@ -16308,7 +17546,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 177
+            "y": 178
           },
           "id": 516,
           "options": {
@@ -16407,7 +17645,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 177
+            "y": 178
           },
           "id": 517,
           "options": {
@@ -16506,7 +17744,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 177
+            "y": 178
           },
           "id": 518,
           "options": {
@@ -16605,7 +17843,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 185
+            "y": 186
           },
           "id": 519,
           "options": {
@@ -16649,7 +17887,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 145
+        "y": 146
       },
       "id": 453,
       "panels": [
@@ -16716,7 +17954,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 170
+            "y": 171
           },
           "id": 520,
           "options": {
@@ -16811,7 +18049,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 170
+            "y": 171
           },
           "id": 522,
           "options": {
@@ -16920,7 +18158,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 170
+            "y": 171
           },
           "id": 558,
           "options": {
@@ -17044,7 +18282,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 178
+            "y": 179
           },
           "id": 559,
           "options": {
@@ -17168,7 +18406,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 178
+            "y": 179
           },
           "id": 560,
           "options": {
@@ -17279,7 +18517,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 178
+            "y": 179
           },
           "id": 561,
           "options": {
@@ -17390,7 +18628,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 186
+            "y": 187
           },
           "id": 562,
           "options": {
@@ -17488,7 +18726,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 186
+            "y": 187
           },
           "id": 563,
           "options": {
@@ -17586,7 +18824,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 186
+            "y": 187
           },
           "id": 564,
           "options": {
@@ -17630,7 +18868,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 146
+        "y": 147
       },
       "id": 461,
       "panels": [
@@ -17696,7 +18934,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 171,
+            "y": 172,
             "w": 8,
             "h": 6
           },
@@ -17794,7 +19032,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 171,
+            "y": 172,
             "w": 8,
             "h": 6
           },
@@ -17920,7 +19158,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 171,
+            "y": 172,
             "w": 8,
             "h": 6
           },
@@ -18020,7 +19258,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 177,
+            "y": 178,
             "w": 8,
             "h": 6
           },
@@ -18146,7 +19384,7 @@
           },
           "gridPos": {
             "x": 8,
-            "y": 177,
+            "y": 178,
             "w": 8,
             "h": 6
           },
@@ -18246,7 +19484,7 @@
           },
           "gridPos": {
             "x": 16,
-            "y": 177,
+            "y": 178,
             "w": 8,
             "h": 6
           },
@@ -18372,7 +19610,7 @@
           },
           "gridPos": {
             "x": 0,
-            "y": 183,
+            "y": 184,
             "w": 8,
             "h": 6
           },
@@ -18536,6 +19774,30 @@
         "query": {
           "qryType": 1,
           "query": "label_values(greptime_app_version{app=\"greptime-flownode\"},instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 1,
+        "regex": "",
+        "type": "query"
+      },
+      {
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "definition": "label_values(greptime_compactor_max_background_jobs,instance)",
+        "hide": 0,
+        "includeAll": true,
+        "multi": true,
+        "name": "compactor",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(greptime_compactor_max_background_jobs,instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
