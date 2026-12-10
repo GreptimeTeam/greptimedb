@@ -36,6 +36,7 @@ use crate::service::admin::util::{ErrorHandler, to_json_response, to_not_found_r
 #[derive(Clone)]
 pub struct ProcedureManagerHandler {
     pub manager: RuntimeSwitchManagerRef,
+    pub metasrv: Arc<Metasrv>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,6 +88,7 @@ impl ProcedureManagerHandler {
     pub(crate) async fn pause_procedure_manager(
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
+        util::ensure_leader(&self.metasrv)?;
         self.manager
             .pasue_procedure()
             .await
@@ -101,6 +103,7 @@ impl ProcedureManagerHandler {
     pub(crate) async fn resume_procedure_manager(
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
+        util::ensure_leader(&self.metasrv)?;
         self.manager
             .resume_procedure()
             .await

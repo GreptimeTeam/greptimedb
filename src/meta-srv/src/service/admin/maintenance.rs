@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
@@ -27,12 +28,14 @@ use crate::error::{
     self, MissingRequiredParameterSnafu, ParseBoolSnafu, Result, RuntimeSwitchManagerSnafu,
     UnsupportedSnafu,
 };
+use crate::metasrv::Metasrv;
 use crate::service::admin::HttpHandler;
-use crate::service::admin::util::{ErrorHandler, to_json_response, to_not_found_response};
+use crate::service::admin::util::{self, ErrorHandler, to_json_response, to_not_found_response};
 
 #[derive(Clone)]
 pub struct MaintenanceHandler {
     pub manager: RuntimeSwitchManagerRef,
+    pub metasrv: Arc<Metasrv>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,6 +97,7 @@ impl MaintenanceHandler {
     }
 
     pub(crate) async fn set_maintenance(&self) -> crate::Result<MaintenanceResponse> {
+        util::ensure_leader(&self.metasrv)?;
         self.manager
             .set_maintenance_mode()
             .await
@@ -104,6 +108,7 @@ impl MaintenanceHandler {
     }
 
     pub(crate) async fn unset_maintenance(&self) -> crate::Result<MaintenanceResponse> {
+        util::ensure_leader(&self.metasrv)?;
         self.manager
             .unset_maintenance_mode()
             .await

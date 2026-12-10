@@ -180,7 +180,7 @@ mod tests {
 
     use super::*;
     use crate::metasrv::builder::MetasrvBuilder;
-    use crate::service::admin::admin_axum_router;
+    use crate::service::admin::{admin_axum_router, make_admin_service};
 
     struct TestElection(AtomicBool);
 
@@ -468,6 +468,74 @@ mod tests {
             .await
         );
         metasrv.procedure_manager().stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_http_follower_rejects_runtime_switch_and_sequence_changes() {
+        let election = Arc::new(TestElection(AtomicBool::new(false)));
+        let metasrv = Arc::new(
+            MetasrvBuilder::new()
+                .election(Some(election))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let switches = metasrv.runtime_switch_manager().clone();
+        switches.set_recovery_mode().await.unwrap();
+        let next_table_id = metasrv.table_id_allocator().peek().await.unwrap();
+        let app = admin_axum_router(metasrv.clone());
+        for (uri, body) in [
+            ("/admin/maintenance/enable", ""),
+            ("/admin/procedure-manager/pause", ""),
+            ("/admin/recovery/disable", ""),
+            (
+                "/admin/sequence/table/set-next-id",
+                r#"{"next_table_id": 2048}"#,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                response.status(),
+                "{uri}"
+            );
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("not leader"),
+                "{uri}"
+            );
+        }
+        // The deprecated admin service on the gRPC port shares these handlers.
+        let response = make_admin_service(metasrv.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/admin/maintenance?enable=true")
+                    .body(tonic::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(StatusCode::OK, response.status());
+
+        assert!(!switches.maintenance_mode().await.unwrap());
+        assert!(!switches.is_procedure_paused().await.unwrap());
+        assert!(switches.recovery_mode().await.unwrap());
+        assert_eq!(
+            next_table_id,
+            metasrv.table_id_allocator().peek().await.unwrap()
+        );
     }
 
     #[tokio::test]
