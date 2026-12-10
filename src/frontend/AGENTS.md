@@ -95,8 +95,9 @@ including caches owned by pipeline and protocol handlers.
 
 - **OTLP metrics** (`instance/otlp.rs`): authorize source tables before schema
   preflight can reject points or expose their schemas. Skip and count exemplars
-  when metric-engine ingestion is disabled or the source is an ordinary table,
-  retaining metric rows. Authorize retained exemplar writes before accessing
+  when `otlp.store_exemplars` is disabled, metric-engine ingestion is disabled,
+  or the source is an ordinary table, retaining metric rows. Authorize retained
+  exemplar writes before accessing
   the exemplar destination or reserving expansion memory.
   Reserve exemplar expansion with the transport's memory limiter before building
   rows; retain the permit through `WriteProgress` until writes complete.
@@ -159,6 +160,9 @@ cargo nextest run -p frontend
   local `RegionServer` adapter vs `NodeClients` RPC), MetaClient usage, and
   whether heartbeat matters. The builder defaults local invalidation to its
   layered cache registry; callers may supply a custom invalidator.
+- Distributed rolling upgrades proceed `metasrv -> datanode -> frontend`:
+  `frontend` upgrades last and may rely on `metasrv` and `datanode` already
+  running the new version.
 
 ## Maintenance contract
 

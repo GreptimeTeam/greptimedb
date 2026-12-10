@@ -119,6 +119,7 @@ impl OpenTelemetryProtocolHandler for Instance {
             .cloned()
             .unwrap_or_default();
         metric_ctx.resource_info = self.otlp_resource_info;
+        metric_ctx.store_exemplars = self.otlp_store_exemplars;
 
         let mut prepared = otlp::metrics::prepare_metrics(request, &mut metric_ctx)?;
         // Authorize source tables before preflight can expose schemas or discard points.

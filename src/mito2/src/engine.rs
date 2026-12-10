@@ -15,6 +15,8 @@
 //! Mito region engine.
 
 #[cfg(test)]
+mod abandoned_catchup_test;
+#[cfg(test)]
 mod alter_test;
 #[cfg(test)]
 mod append_mode_test;
@@ -99,6 +101,7 @@ mod remap_manifests_test;
 
 #[cfg(test)]
 mod apply_staging_manifest_test;
+mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
@@ -130,6 +133,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
@@ -175,7 +179,7 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
@@ -556,6 +560,18 @@ impl MitoEngine {
             .map(|region| region.region_statistic())
     }
 
+    /// Refreshes each live region's heartbeat sample while the caller is running.
+    /// Returns false if the refresh was interrupted.
+    pub fn refresh_region_storage_stats_while(&self, running: impl Fn() -> bool) -> bool {
+        for region in self.inner.workers.region_weak_refs() {
+            if !running() {
+                return false;
+            }
+            MitoRegion::refresh_storage_stats(&region);
+        }
+        running()
+    }
+
     /// Returns primary key encoding of the region.
     pub fn get_primary_key_encoding(&self, region_id: RegionId) -> Option<PrimaryKeyEncoding> {
         self.find_region(region_id)
@@ -665,6 +681,11 @@ impl MitoEngine {
     #[cfg(test)]
     pub(crate) fn get_region(&self, id: RegionId) -> Option<crate::region::MitoRegionRef> {
         self.find_region(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.inner.workers.stalling_count(region_id)
     }
 
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {
@@ -1786,6 +1807,29 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
+    fn index_snapshot(
+        &self,
+        region_id: RegionId,
+    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(Box::new(index_snapshot::MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.ssts.clone(),
+            manager,
+        )))
+    }
+
     fn name(&self) -> &str {
         MITO_ENGINE_NAME
     }
@@ -1935,6 +1979,11 @@ impl RegionEngine for MitoEngine {
         self.get_region_statistic(region_id)
     }
 
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        self.find_region(region_id)
+            .map(|region| region.heartbeat_statistic())
+    }
+
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<(), BoxedError> {
         self.inner
             .set_region_role(region_id, role)
@@ -1984,6 +2033,19 @@ impl RegionEngine for MitoEngine {
         };
         self.inner.notify_if_can_no_longer_replay(&region, previous);
         Ok(true)
+    }
+
+    async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .workers
+            .submit_to_worker(
+                region_id,
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender },
+            )
+            .await
+            .map_err(BoxedError::new)?;
+        receiver.await.context(RecvSnafu).map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(

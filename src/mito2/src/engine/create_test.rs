@@ -49,6 +49,164 @@ use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, reopen_region, rows_schema,
 };
 
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn create_carries_sketch_window_on_time_index() {
+    use store_api::mito_engine_options::SketchWindow;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    for (id, width) in [(1, Some("10m")), (2, None)] {
+        let region_id = RegionId::new(1, id);
+        let mut request = CreateRequestBuilder::new().build();
+        if let Some(width) = width {
+            request
+                .options
+                .insert(SketchWindow::KEY.into(), width.into());
+        }
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let metadata = engine.get_region(region_id).unwrap().metadata();
+        for column in &metadata.column_metadatas {
+            let options = column.column_schema.metadata();
+            let explicit =
+                width.is_some() && column.column_id == metadata.time_index_column().column_id;
+            assert_eq!(
+                options.get(SketchWindow::KEY).map(String::as_str),
+                explicit.then_some("600000ms")
+            );
+            if column.column_id == metadata.time_index_column().column_id {
+                assert_eq!(
+                    SketchWindow::from_options(options).unwrap().milliseconds(),
+                    if explicit { 600_000 } else { 300_000 }
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn alter_sketch_window_survives_reopen() {
+    use store_api::mito_engine_options::SketchWindow;
+    use store_api::region_request::{
+        AlterKind, RegionAlterRequest, SetRegionOption, UnsetRegionOption,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows(0, 2),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(&engine, region_id, rows).await;
+
+    let set = SetRegionOption::try_from(&api::v1::Option {
+        key: SketchWindow::KEY.to_owned(),
+        value: "10m".to_owned(),
+    })
+    .unwrap();
+    for (kind, expected, millis) in [
+        (
+            AlterKind::SetRegionOptions { options: vec![set] },
+            Some("600000ms"),
+            600_000,
+        ),
+        (
+            AlterKind::UnsetRegionOptions {
+                keys: vec![UnsetRegionOption::try_from(SketchWindow::KEY).unwrap()],
+            },
+            None,
+            300_000,
+        ),
+    ] {
+        let alter = RegionRequest::Alter(RegionAlterRequest { kind });
+        engine.handle_request(region_id, alter).await.unwrap();
+        // Pass no options when reopening: the window must come from the persisted region metadata.
+        reopen_region(
+            &engine,
+            region_id,
+            table_dir.clone(),
+            true,
+            Default::default(),
+        )
+        .await;
+        let snapshot = engine.index_snapshot(region_id).unwrap();
+        let options = snapshot
+            .metadata()
+            .time_index_column()
+            .column_schema
+            .metadata();
+        assert_eq!(options.get(SketchWindow::KEY).map(String::as_str), expected);
+        assert_eq!(
+            SketchWindow::from_options(options).unwrap().milliseconds(),
+            millis
+        );
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn sync_columns_preserves_sketch_window() {
+    use store_api::mito_engine_options::SketchWindow;
+    use store_api::region_request::{AlterKind, RegionAlterRequest};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build();
+    request
+        .options
+        .insert(SketchWindow::KEY.into(), "10m".into());
+    let mut columns = request.column_metadatas.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let sync = |column_metadatas| {
+        RegionRequest::Alter(RegionAlterRequest {
+            kind: AlterKind::SyncColumns { column_metadatas },
+        })
+    };
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.metadata().schema_version;
+    engine
+        .handle_request(region_id, sync(columns.clone()))
+        .await
+        .unwrap();
+    assert_eq!(version, region.metadata().schema_version);
+
+    let mut field = columns
+        .iter()
+        .find(|column| column.semantic_type == api::v1::SemanticType::Field)
+        .unwrap()
+        .clone();
+    field.column_id = columns.iter().map(|column| column.column_id).max().unwrap() + 1;
+    field.column_schema.name = "added_field".into();
+    columns.push(field);
+    engine
+        .handle_request(region_id, sync(columns))
+        .await
+        .unwrap();
+    let metadata = region.metadata();
+    assert!(metadata.column_by_name("added_field").is_some());
+    let options = metadata.time_index_column().column_schema.metadata();
+    assert_eq!(
+        SketchWindow::from_options(options).unwrap().milliseconds(),
+        600_000
+    );
+}
+
 #[tokio::test]
 async fn test_engine_create_validates_extension_options_before_manifest() {
     use crate::sst::index::IndexBuildType;

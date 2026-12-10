@@ -43,6 +43,33 @@ use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, Narthe
 use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 
+#[test]
+fn varint_boundaries_and_truncated_values() {
+    let mut encoded = Vec::new();
+    let mut values = vec![0, u64::MAX];
+    for shift in (7..64).step_by(7) {
+        values.extend([(1 << shift) - 1, 1 << shift]);
+    }
+    for &value in &values {
+        codec::put_varint(&mut encoded, value);
+    }
+    let mut cursor = codec::Cursor::new(&encoded);
+    for value in values {
+        assert_eq!(cursor.varint().unwrap(), value);
+    }
+    cursor.end().unwrap();
+
+    for len in 0..10 {
+        assert!(codec::Cursor::new(&[0x80; 10][..len]).varint().is_err());
+    }
+    for last in [2, 0x80, 0xff] {
+        let mut overflow = [0x80; 10];
+        overflow[9] = last;
+        assert!(codec::Cursor::new(&overflow).varint().is_err());
+    }
+    assert_eq!(codec::Cursor::new(&[0x80, 0]).varint().unwrap(), 0);
+}
+
 fn metadata() -> RegionMetadataRef {
     Arc::new(sst_region_metadata_with_encoding(
         PrimaryKeyEncoding::Sparse,
@@ -1639,8 +1666,7 @@ async fn large_repeated_tags_across_small_batches() {
 #[test]
 fn reusable_payload_decoder_preserves_bounds_and_recovers_after_errors() {
     let mut decoder = codec::PayloadDecoder::default();
-    // Counting the contexts a decoder builds is the only way to observe its reuse: a stream owns
-    // one decoder, so it must build one context and keep it for every block it decodes.
+    // A preceding test cannot affect the first decode on this thread.
     let contexts = codec::contexts_built();
     let plain = b"already uncompressed";
     let borrowed = decoder.decompress(plain, 0, plain.len()).unwrap();
@@ -1684,15 +1710,13 @@ fn reusable_payload_decoder_preserves_bounds_and_recovers_after_errors() {
         smaller
     );
 
-    // One modern frame per payload is what the writer emits and what the retained context is charged
-    // for, so a payload carrying a second frame is refused rather than decoded into memory the
-    // context's own size does not describe.
+    // The writer emits one modern frame per payload. Reject an extra frame before decompression.
     let mut concatenated = compressed.clone();
     concatenated.extend_from_slice(&smaller_frame);
     let expected = [first.as_slice(), smaller.as_slice()].concat();
     let error = decoder
         .decompress(&concatenated, 1, expected.len())
-        .expect_err("a second frame after the first is not a payload this reader charges for");
+        .expect_err("a second frame is invalid");
     assert!(error.to_string().contains("one zstd frame"), "{error}");
     concatenated.push(255);
     assert!(
@@ -1704,12 +1728,10 @@ fn reusable_payload_decoder_preserves_bounds_and_recovers_after_errors() {
         decoder.decompress(&compressed, 1, first.len()).unwrap(),
         first
     );
-    // Every block above, the failing ones included, reused the context the first compressed block
-    // built: one decoder costs its stream one context however many blocks it decodes.
     assert_eq!(
         contexts + 1,
         codec::contexts_built(),
-        "one decoder builds one context for all its blocks"
+        "one thread builds one context for all its blocks"
     );
 }
 
@@ -1751,56 +1773,89 @@ fn legacy_frames_are_refused_before_they_reach_the_context() {
 }
 
 #[test]
-fn released_payload_decoder_drops_context_and_bounds_scratch() {
-    let mut decoder = codec::PayloadDecoder::default();
+fn payload_decoders_share_thread_context_and_release_large_output() {
+    let mut first = codec::PayloadDecoder::default();
+    let mut second = codec::PayloadDecoder::default();
     let contexts = codec::contexts_built();
-    // An uncompressed payload never builds a context.
-    decoder.decompress(b"plain", 0, 5).unwrap();
-    assert!(!decoder.holds_context());
+    first.decompress(b"plain", 0, 5).unwrap();
     assert_eq!(contexts, codec::contexts_built());
 
     let large = vec![7u8; 4 * 1024 * 1024];
     let frame = codec::compress(&large, Compression::Zstd, 3).unwrap();
-    assert_eq!(decoder.decompress(&frame, 1, large.len()).unwrap(), large);
-    assert!(decoder.holds_context());
-    assert_eq!(
-        contexts + 1,
-        codec::contexts_built(),
-        "the first compressed block builds the stream's only context"
-    );
-    assert!(decoder.retained_output_bytes() > codec::RELEASED_OUTPUT_BYTES);
+    assert_eq!(first.decompress(&frame, 1, large.len()).unwrap(), large);
+    assert_eq!(contexts + 1, codec::contexts_built());
+    assert!(first.retained_output_bytes() > codec::RELEASED_OUTPUT_BYTES);
+    first.release();
+    assert!(first.retained_output_bytes() <= codec::RELEASED_OUTPUT_BYTES);
 
-    decoder.release();
-    // Releasing before a wait for I/O gives the context back and bounds the scratch, while the
-    // decoder itself stays: the next block rebuilds the context instead of the caller.
-    assert!(!decoder.holds_context());
-    assert!(decoder.retained_output_bytes() <= codec::RELEASED_OUTPUT_BYTES);
-    assert_eq!(
-        contexts + 1,
-        codec::contexts_built(),
-        "releasing a decoder builds nothing"
-    );
-    assert_eq!(decoder.decompress(&frame, 1, large.len()).unwrap(), large);
-    assert!(decoder.holds_context());
-    assert_eq!(
-        contexts + 2,
-        codec::contexts_built(),
-        "the released context is rebuilt once for the next block"
-    );
-    decoder.release();
-
-    // A modest buffer survives the release, so consecutive blocks of one stream share it.
     let small = vec![3u8; 1024];
-    let small_frame = codec::compress(&small, Compression::Zstd, 3).unwrap();
-    assert_eq!(
-        decoder.decompress(&small_frame, 1, small.len()).unwrap(),
-        small
-    );
-    assert_eq!(contexts + 3, codec::contexts_built());
-    let retained = decoder.retained_output_bytes();
+    let frame = codec::compress(&small, Compression::Zstd, 3).unwrap();
+    assert_eq!(second.decompress(&frame, 1, small.len()).unwrap(), small);
+    assert_eq!(contexts + 1, codec::contexts_built());
+    let retained = second.retained_output_bytes();
     assert!(retained >= small.len());
-    decoder.release();
-    assert_eq!(retained, decoder.retained_output_bytes());
+    second.release();
+    assert_eq!(retained, second.retained_output_bytes());
+}
+
+#[tokio::test]
+async fn compressed_mapping_pages_round_trip() {
+    use store_api::metadata::RegionMetadataBuilder;
+
+    let original = metadata();
+    let template = original.primary_key_columns().nth(2).unwrap();
+    let mut builder = RegionMetadataBuilder::from_existing(original.as_ref().clone());
+    let mut primary_key = original.primary_key.clone();
+    let suffix = "x".repeat(20 * 1024);
+    let mut expected = crate::series_index::writer::tag_columns(&original);
+    for id in 1000..1064 {
+        let mut tag = template.clone();
+        tag.column_id = id;
+        tag.column_schema.name = format!("label_{id}_{suffix}");
+        expected.push((id, Arc::from(tag.column_schema.name.as_str())));
+        builder.push_column_metadata(tag);
+        primary_key.push(id);
+    }
+    builder.primary_key(primary_key);
+    let meta = Arc::new(builder.build().unwrap());
+    let store = store();
+    let file = entry();
+    let writer = ColumnarSeriesFormat::default()
+        .writer(meta, store.clone(), &file)
+        .await
+        .unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
+        .await
+        .unwrap();
+    let catalog = reader.catalog();
+    let actual: Vec<_> = catalog
+        .tags
+        .iter()
+        .map(|tag| (tag.column_id, tag.name.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+
+    let trailer = catalog.final_trailer;
+    let start = trailer.catalog_start().unwrap();
+    let bytes = store
+        .read_with(&part_path(&handle, trailer.part_id))
+        .range(start..start + trailer.mapping_size)
+        .await
+        .unwrap()
+        .to_bytes();
+    let mut pages = codec::Cursor::new(&bytes);
+    let mut count = 0;
+    while pages.remaining() > 0 {
+        assert!(pages.u64().unwrap() > 1);
+        assert_eq!(pages.u64().unwrap(), Compression::Zstd as u64);
+        let stored = pages.length().unwrap();
+        let decoded = pages.length().unwrap();
+        assert!(stored < decoded);
+        pages.take(stored).unwrap();
+        count += 1;
+    }
+    assert!(count >= 2);
 }
 
 #[tokio::test]

@@ -182,7 +182,8 @@ The metadata is a tree that maps identifier ranges to column locations:
 - The **root page** is the tree's entrypoint, referenced by the trailer. It is
   either a leaf or an internal page; there is no separate root page encoding.
 
-Version 1 supports depths 1 and 2 only; internal pages cannot occur below the root.
+Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+depth 2 for an internal root. Internal pages cannot occur below the root.
 
 Each page is encoded and compressed independently. The diagrams below show its
 **decoded bytes**. The stored bytes are the compressed form of that entire page;
@@ -419,8 +420,9 @@ It must never be interpreted as null or silently decoded with a default codec.
 
 ## Format limits
 
-Version 1 permits metadata depths 0, 1, and 2. At most 1,365 leaf references
-fit in the root; an artifact may use additional parts when that limit is reached.
+Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+depth 2 for an internal root. At most 1,365 leaf references fit in the root. An
+artifact may use additional parts when that limit is reached.
 Part size and block packing choices do not alter the wire layout.
 
 An individual column chunk is capped at 64 MiB decoded and 64 MiB plus 1 MiB

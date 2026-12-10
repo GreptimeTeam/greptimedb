@@ -905,15 +905,13 @@ impl fmt::Display for FileType {
 impl FileType {
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
-        match s {
-            _ if s.ends_with(".series") => {
-                Some(Self::Series(s.strip_suffix(".series")?.parse().ok()?))
-            }
-            _ if s.ends_with(".samples") => {
-                Some(Self::Samples(s.strip_suffix(".samples")?.parse().ok()?))
-            }
-            other => crate::sst::location::SstObjectType::parse(other).map(Self::from),
+        if let Some(part) = s.strip_suffix(".series") {
+            return part.parse().ok().map(Self::Series);
         }
+        if let Some(part) = s.strip_suffix(".samples") {
+            return part.parse().ok().map(Self::Samples);
+        }
+        crate::sst::location::SstObjectType::parse(s).map(Self::from)
     }
 
     /// Returns the metric label for this file type.

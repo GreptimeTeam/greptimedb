@@ -39,8 +39,8 @@ pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use common_base::Plugins;
@@ -77,8 +77,8 @@ use crate::memtable::{MemtableBuilderProvider, MemtableId};
 use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
-    CatchupRegions, CatchupRegionsRef, MitoRegionRef, OpeningRegions, OpeningRegionsRef, RegionMap,
-    RegionMapRef,
+    CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
+    OpeningRegionsRef, RegionMap, RegionMapRef,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, BulkInsertRequest, DdlRequest, OptionOutputTx,
@@ -277,6 +277,7 @@ impl WorkerGroup {
 
         let workers = (0..config.num_workers)
             .map(|id| {
+                let id_string = id.to_string();
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -307,6 +308,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
                 }
                 .start()
             })
@@ -480,6 +482,12 @@ impl WorkerGroup {
             .flat_map(|worker| worker.regions.list_regions())
     }
 
+    pub(crate) fn region_weak_refs(&self) -> impl Iterator<Item = Weak<MitoRegion>> + use<'_> {
+        self.workers
+            .iter()
+            .flat_map(|worker| worker.regions.region_weak_refs())
+    }
+
     pub(crate) fn object_store_manager(&self) -> &ObjectStoreManagerRef {
         &self.object_store_manager
     }
@@ -590,6 +598,13 @@ impl WorkerGroup {
         let wal = Wal::new(log_store);
         let workers = (0..config.num_workers)
             .map(|id| {
+                #[cfg(test)]
+                let stalling_count = IntGauge::new("test_write_stalling", "test").unwrap();
+                #[cfg(not(test))]
+                let stalling_count = {
+                    let id_string = id.to_string();
+                    WRITE_STALLING.with_label_values(&[&id_string])
+                };
                 WorkerStarter {
                     id: id as WorkerId,
                     config: config.clone(),
@@ -620,6 +635,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    stalling_count,
                 }
                 .start()
             })
@@ -648,6 +664,11 @@ impl WorkerGroup {
     /// Returns the purge scheduler.
     pub(crate) fn purge_scheduler(&self) -> &SchedulerRef {
         &self.purge_scheduler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.worker(region_id).stalling_count.get()
     }
 }
 
@@ -763,6 +784,7 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
+    stalling_count: IntGauge,
 }
 
 impl<S: LogStore> WorkerStarter<S> {
@@ -790,6 +812,8 @@ impl<S: LogStore> WorkerStarter<S> {
         );
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
+        #[cfg(test)]
+        let worker_stalling_count = self.stalling_count.clone();
         let mut worker_thread = RegionWorkerLoop {
             id: self.id,
             config: self.config.clone(),
@@ -836,7 +860,7 @@ impl<S: LogStore> WorkerStarter<S> {
             last_periodical_check_millis: now,
             flush_sender: self.flush_sender,
             flush_receiver: self.flush_receiver,
-            stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
+            stalling_count: self.stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
             region_edit_queues: RegionEditQueues::default(),
@@ -871,6 +895,8 @@ impl<S: LogStore> WorkerStarter<S> {
             running,
             #[cfg(test)]
             memtable_compact_dispatcher: self.memtable_compact_dispatcher.clone(),
+            #[cfg(test)]
+            stalling_count: worker_stalling_count,
         })
     }
 }
@@ -899,6 +925,8 @@ pub(crate) struct RegionWorker {
     /// Dispatcher for bulk memtable compactions, shared by all workers in the group.
     /// Kept only so tests can check that every worker holds the same one.
     memtable_compact_dispatcher: Arc<CompactDispatcher>,
+    #[cfg(test)]
+    stalling_count: IntGauge,
 }
 
 impl RegionWorker {
@@ -1593,6 +1621,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 WorkerRequest::EditRegion(request) => {
                     self.handle_incoming_region_edit(request);
                 }
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender } => {
+                    self.finalize_lease_promotion(region_id, sender);
+                }
                 WorkerRequest::PauseCompaction { region_id, sender } => {
                     self.compaction_scheduler
                         .pause_compaction(region_id, sender);
@@ -1890,6 +1921,39 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
+    /// Saves the metadata the opener backfilled for a region a Leader lease promoted, like the
+    /// Leader case of `set_role_state_gracefully` but without its role change, which would end
+    /// a staging session entered since the lease.
+    fn finalize_lease_promotion(&mut self, region_id: RegionId, sender: oneshot::Sender<()>) {
+        let Some(region) = self.regions.get_region(region_id) else {
+            let _ = sender.send(());
+            return;
+        };
+        #[cfg(feature = "hdfs-object-store")]
+        let sweep_older_than = self.config.gc.unknown_file_lingering_time;
+        #[cfg(feature = "hdfs-object-store")]
+        let sweep_limiter = self.sweep_limiter.clone();
+        let request_sender = self.sender.clone();
+        common_runtime::spawn_global(async move {
+            handle_catchup::persist_backfilled_metadata_and_notify_if_fenced(
+                &request_sender,
+                &region,
+            )
+            .await;
+            // A staging session may still be writing its staging files.
+            #[cfg(feature = "hdfs-object-store")]
+            if region.may_finish_deferred_lease_work() {
+                temp_file_sweeper::spawn_region_sweep(
+                    region.access_layer(),
+                    region_id,
+                    sweep_older_than,
+                    sweep_limiter,
+                );
+            }
+            let _ = sender.send(());
+        });
+    }
+
     /// Handles `set_region_role_gracefully`.
     async fn set_role_state_gracefully(
         &mut self,
@@ -1897,11 +1961,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region_role_state: SettableRegionRoleState,
         mut sender: oneshot::Sender<SetRegionRoleStateResponse>,
     ) {
+        let downgrade = region_role_state.is_downgrade();
+        // A downgrade whose caller gave up is dropped here, before it fences writes, or under the
+        // manifest lock, keeping the fence set here; the migration may have rolled back since.
+        if downgrade && sender.is_closed() {
+            info!("Region {region_id} drops a change to {region_role_state:?} nobody waits for");
+            return;
+        }
         if let Some(region) = self.regions.get_region(region_id) {
-            if matches!(
-                region_role_state,
-                SettableRegionRoleState::Follower | SettableRegionRoleState::DowngradingLeader
-            ) {
+            if downgrade {
                 // Fence writes here: writes the worker handles later see
                 // Downgrading, and earlier ones have finished. This only
                 // changes a writable or staging leader, but always fences
@@ -1921,10 +1989,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // We need to do this in background as we need the manifest lock.
             common_runtime::spawn_global(async move {
                 let drain = drain_ended_staging(&request_sender, region_id);
-                let result = region
-                    .set_role_state_gracefully(region_role_state, drain)
+                let result = match region
+                    .set_role_state_gracefully(region_role_state, drain, || sender.is_closed())
                     .await
-                    .map(|()| region.version_control.current().last_entry_id);
+                {
+                    Ok(false) => {
+                        info!(
+                            "Region {region_id} drops a change to {region_role_state:?} nobody waits for"
+                        );
+                        return;
+                    }
+                    result => result.map(|_| region.version_control.current().last_entry_id),
+                };
                 if let Err(e) = &result {
                     error!(e; "Failed to set region {} role state to {:?}", region_id, region_role_state);
                 }

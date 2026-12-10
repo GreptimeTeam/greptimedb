@@ -1404,6 +1404,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("The catchup of region {} is abandoned by its caller", region_id))]
+    CatchupAbandoned {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to get schema metadata"))]
     GetSchemaMetadata {
         source: common_meta::error::Error,
@@ -1675,6 +1682,7 @@ impl Error {
             | Error::RegionLeaseExpired { .. }
             | Error::RegionLeaseNotReceived { .. }
             | Error::EndStagingPending { .. }
+            | Error::CatchupAbandoned { .. }
             | Error::SerdeJson { .. }
             | Error::CompressObject { .. } => false,
             Error::OpenDal { error, .. } => !matches!(
@@ -1868,7 +1876,7 @@ impl ErrorExt for Error {
             | DecodePrimaryKeyRange { .. } => StatusCode::Internal,
             RegionBusy { .. } | EndStagingPending { .. } => StatusCode::RegionBusy,
             GetSchemaMetadata { source, .. } => source.status_code(),
-            Timeout { .. } => StatusCode::Cancelled,
+            Timeout { .. } | CatchupAbandoned { .. } => StatusCode::Cancelled,
 
             DecodeArrowRowGroup { .. } => StatusCode::Internal,
 

@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 testing = []
+enterprise = ["store-api/enterprise"]
 
 [lints]
 workspace = true

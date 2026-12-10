@@ -2016,12 +2016,19 @@ impl SimpleFilterContext {
                             // widened time index unit) can make columns with
                             // the same id have different types across SSTs;
                             // evaluating the original filter may raise an
-                            // invalid cross-type comparison. Timestamp
-                            // predicates are not re-applied above this scan,
-                            // so cast them into the file's unit instead of
-                            // dropping them; other mismatches keep the
-                            // conservative skip (the query layer re-applies
-                            // those predicates).
+                            // invalid cross-type comparison.
+                            //
+                            // Only the time index (SemanticType::Timestamp) is
+                            // safe to evaluate against the file's raw unit: it
+                            // is pushed down as Exact and is restricted to
+                            // widening. Field predicates are Inexact and are
+                            // re-applied after FlatCompatBatch::compat, which
+                            // converts invalid/overflowing values to NULL;
+                            // evaluating them against raw SST values here
+                            // would drop rows the upper filter cannot recover.
+                            if column.semantic_type != SemanticType::Timestamp {
+                                return None;
+                            }
                             match filter.cast_timestamp_unit(&sst_column.column_schema.data_type) {
                                 Some(TimestampUnitCast::Filter(filter)) => {
                                     MaybeFilter::Filter(filter)
@@ -2508,6 +2515,26 @@ impl ParquetReader {
             selection,
             reader,
             fetch_metrics,
+        })
+    }
+
+    /// Physical type of a materialized JSON leaf in this SST, before query projection.
+    pub(crate) fn json_path_type(
+        &self,
+        col_id: ColumnId,
+        path: &[String],
+    ) -> Option<&arrow_schema::DataType> {
+        let column = self.metadata().column_by_id(col_id)?;
+        if !column.column_schema.data_type.is_json2() {
+            return None;
+        }
+        let schema = self.context.reader_builder().arrow_metadata.schema();
+        let root = schema.field_with_name(&column.column_schema.name).ok()?;
+        path.iter().try_fold(root.data_type(), |ty, segment| {
+            let arrow_schema::DataType::Struct(fields) = ty else {
+                return None;
+            };
+            fields.find(segment).map(|(_, field)| field.data_type())
         })
     }
 

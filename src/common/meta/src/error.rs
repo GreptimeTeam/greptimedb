@@ -403,6 +403,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Candidate discovery failed to list object store prefix {path}"))]
+    ElectionCandidateStorage {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Metasrv election leader lease expired"))]
     ElectionLeaderLeaseExpired {
         #[snafu(implicit)]
@@ -1360,7 +1369,8 @@ impl ErrorExt for Error {
             }
             AuthorityReadHead { source, .. } => source.status_code(),
             AuthorityCapability { .. } | AuthorityProbe { .. } => StatusCode::Unsupported,
-            AuthorityMissing { .. }
+            ElectionCandidateStorage { .. }
+            | AuthorityMissing { .. }
             | AuthorityMetadata { .. }
             | AuthorityStorage { .. }
             | AuthorityOpen { .. }
@@ -1537,9 +1547,9 @@ impl ErrorExt for Error {
             ConnectEtcd { error, .. } | EtcdFailed { error, .. } | EtcdTxnFailed { error, .. } => {
                 retry_hint_from_etcd_error(error)
             }
-            WriteObject { error, .. } | ReadObject { error, .. } => {
-                retry_hint_from_opendal_error(error)
-            }
+            WriteObject { error, .. }
+            | ReadObject { error, .. }
+            | ElectionCandidateStorage { error, .. } => retry_hint_from_opendal_error(error),
             BuildKafkaClient { error, .. }
             | BuildKafkaCtrlClient { error, .. }
             | KafkaPartitionClient { error, .. }
