@@ -569,7 +569,7 @@ impl FulltextIndexApplier {
 
     /// Converts terms, `LIKE` patterns and `OR` groups to predicates.
     ///
-    /// Each term token or `LIKE` token becomes its own predicate, so those are ANDed.
+    /// Each term token or `LIKE` token becomes its own predicate, so those are conjoined.
     /// Each `OR` group becomes one predicate whose list holds one probe per branch,
     /// which the bloom filter applier reads as a disjunction.
     fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
@@ -1287,7 +1287,7 @@ mod tests {
         assert_eq!(
             conjuncts,
             vec![BTreeSet::from([b"gamma".to_vec()])],
-            "terms stay ANDed conjuncts"
+            "terms stay as separate conjuncts"
         );
 
         // The same probes under `AND` must stay two conjuncts instead of one disjunction.

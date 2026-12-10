@@ -42,7 +42,7 @@ pub struct FulltextRequest {
     pub terms: Vec<FulltextTerm>,
     pub likes: Vec<FulltextLike>,
     /// Each inner `Vec` is one disjunction: a row group is prunable only if it
-    /// contains none of its branches. Groups are ANDed with each other and with
+    /// contains none of its branches. Groups are conjoined with each other and with
     /// `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
 }
