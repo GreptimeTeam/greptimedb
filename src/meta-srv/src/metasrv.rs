@@ -549,7 +549,7 @@ impl Default for MetasrvOptions {
 
 impl MetasrvOptions {
     /// Rejects backend-specific options that do not apply to the selected `backend`,
-    /// so a tuning the operator expects to be in effect is never silently ignored.
+    /// so a setting the operator expects to take effect is never silently ignored.
     pub fn validate(&self) -> Result<()> {
         #[cfg(feature = "mysql_kvbackend")]
         ensure!(
