@@ -19,6 +19,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -75,8 +76,13 @@ impl EnsureGlobalLimitForFetch {
             let required_input_distribution = plan.input_distribution_requirements();
             let required_input_ordering = plan.required_input_ordering();
             let maintains_input_order = plan.maintains_input_order();
+            let child_global_fetch = match provided_global_fetch(&plan) {
+                Some(fetch) => Some(fetch),
+                None if plan.is::<ProjectionExec>() => parent.global_fetch,
+                None => None,
+            };
             let child_parent = ParentContext {
-                global_fetch: provided_global_fetch(&plan),
+                global_fetch: child_global_fetch,
                 required_ordering: None,
                 required_distribution: Distribution::UnspecifiedDistribution,
                 partitioning_to_restore: None,
@@ -623,6 +629,27 @@ mod tests {
             .collect();
 
         assert_eq!(values, vec![10]);
+    }
+
+    #[test]
+    fn passes_global_fetch_through_projection() {
+        let (input, ordering) = ordered_input();
+        let sort = Arc::new(
+            SortExec::new(ordering.clone(), input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let projection = project_a(sort);
+        let merge = Arc::new(SortPreservingMergeExec::new(ordering, projection).with_fetch(Some(1)))
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(merge, ParentContext::default()).unwrap();
+        let projection = optimized.children()[0];
+        let child = projection.children()[0];
+
+        assert!(projection.is::<ProjectionExec>());
+        assert!(child.is::<SortExec>());
     }
 
     #[test]
