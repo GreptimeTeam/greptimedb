@@ -770,10 +770,11 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         ..Default::default()
     };
     // A cold descriptor read must also surface invalid local metadata while the remote is healthy.
+    let final_part = file.meta_ref().narthex_objects(&region_dir).unwrap().len() as u32 - 1;
     let manifest_key = crate::cache::file_cache::IndexKey::new(
         id,
         file.meta_ref().file_id,
-        crate::cache::file_cache::FileType::Series(None),
+        crate::cache::file_cache::FileType::Series(final_part),
     );
     let manifest_path = disk.cache_file_path(manifest_key);
     let mut manifest = local.read(&manifest_path).await.unwrap().to_vec();
@@ -790,9 +791,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .err()
         .expect("invalid cached manifest must fail decoding");
     assert!(
-        error
-            .to_string()
-            .contains("series manifest is not readable"),
+        error.to_string().contains("invalid series header magic"),
         "{error}"
     );
     assert!(disk.contains_key(&manifest_key));
@@ -1321,18 +1320,6 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
         .access_layer
         .object_store()
         .delete(part)
-        .await
-        .unwrap();
-    assert_eq!(scan().await?, rows);
-    // An index that cannot be opened still falls back to sample discovery.
-    let manifest = objects
-        .iter()
-        .find(|object| object.path.ends_with("manifest.json"))
-        .unwrap();
-    region
-        .access_layer
-        .object_store()
-        .delete(&manifest.path)
         .await
         .unwrap();
     assert_eq!(scan().await?, rows);

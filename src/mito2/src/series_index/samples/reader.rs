@@ -331,7 +331,7 @@ impl SamplesReader {
             let reader = ObjectReader::open(
                 cache,
                 Some(&handle),
-                crate::cache::file_cache::FileType::Samples(Some(part_id)),
+                crate::cache::file_cache::FileType::Samples(part_id),
                 &store,
                 &path,
                 part.file_size,
@@ -532,7 +532,7 @@ impl SamplesReader {
                     let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                         let part_open_started = Instant::now();
                         let result =
-                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await;
+                        ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await;
                         metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
                         result
                     }).await?;
@@ -646,7 +646,7 @@ impl SamplesReader {
                 let path = location::narthex_part_path(&prefix, part.part_id as usize, "samples");
                 // One lazy reader per accessed part, shared across this query's streams.
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
-                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(Some(part.part_id)), &store, &path, samples.parts[part.part_id as usize].file_size).await
+                    ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
                 let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
                 let metadata_started = Instant::now();

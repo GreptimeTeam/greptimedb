@@ -875,9 +875,9 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
     let region_dir = layer.build_region_dir(region_id);
     let prefix = location::narthex_file_dir(&region_dir, id);
     let paths = [
-        format!("{prefix}manifest.json"),
-        format!("{prefix}part-0"),
-        format!("{prefix}part-1"),
+        location::narthex_part_path(&prefix, 0, "series"),
+        location::narthex_part_path(&prefix, 1, "series"),
+        location::narthex_part_path(&prefix, 2, "series"),
     ];
     for path in &paths {
         layer
@@ -1090,8 +1090,8 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
     assert_eq!(files, vec![removed]);
 
     let write_cache = engine.cache_manager().write_cache().cloned().unwrap();
-    let unjudged_key = IndexKey::new(region_id, id, FileType::Series(Some(1)));
-    for part in [Some(0), Some(1)] {
+    let unjudged_key = IndexKey::new(region_id, id, FileType::Series(1));
+    for part in [0, 1] {
         write_cache
             .file_cache()
             .put(
@@ -1241,11 +1241,13 @@ async fn test_narthex_artifact_gc_requires_age_for_every_object() {
     let id = FileId::random();
     let prefix =
         crate::sst::location::narthex_file_dir(&layer.build_region_dir(env.meta.region_id), id);
-    let old = write_and_list_entry(layer.object_store(), &format!("{prefix}part-0")).await;
+    let first = location::narthex_part_path(&prefix, 0, "series");
+    let second = location::narthex_part_path(&prefix, 1, "series");
+    let old = write_and_list_entry(layer.object_store(), &first).await;
     // A missing timestamp must withhold the entire artifact even if another
     // part has a known, sufficiently old timestamp.
     let memory = ObjectStore::new(services::Memory::default()).unwrap();
-    let unknown = write_and_list_entry(&memory, &format!("{prefix}manifest.json")).await;
+    let unknown = write_and_list_entry(&memory, &second).await;
     let threshold = chrono::Utc::now() + chrono::Duration::days(1);
     assert!(should_delete_file(
         false, false, false, false, false, &old, threshold

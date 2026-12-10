@@ -343,8 +343,8 @@ pub(crate) fn series_windows_cover(
 /// Immutable narthex series index. Coverage identifies samples; it does not own them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSeriesIndexMeta {
-    /// Encoded size of manifest.json.
-    pub manifest_size: u64,
+    /// Bytes from the start of the final part catalog to EOF.
+    pub catalog_tail_size: u64,
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexPartMeta; 1]>,
     /// Fixed time window and sequence watermark covered by this index.
@@ -659,7 +659,7 @@ impl FileMeta {
         }
     }
 
-    /// Returns the authoritative object path, using the first part for Narthex samples.
+    /// Returns the authoritative object path, using the first part for Narthex files.
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
         match &self.format {
             FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
@@ -670,13 +670,13 @@ impl FileMeta {
                 if matches!(format, FileFormat::NarthexSamples(_)) {
                     location::narthex_part_path(&file_dir, 0, "samples")
                 } else {
-                    location::narthex_manifest_path(&file_dir)
+                    location::narthex_part_path(&file_dir, 0, "series")
                 }
             }
         }
     }
 
-    /// Resolves the ordered part inventory and manifest against the physical owner's directory.
+    /// Resolves the ordered part inventory against the physical owner's directory.
     pub(crate) fn narthex_objects(
         &self,
         region_dir: &str,
@@ -703,19 +703,17 @@ impl FileMeta {
             }
             FileFormat::NarthexSeriesIndex(meta) => {
                 let dir = location::narthex_file_dir(region_dir, self.file_id);
-                let mut objects = Vec::with_capacity(meta.parts.len() + 1);
-                objects.extend(
+                Some(
                     meta.parts
                         .iter()
                         .enumerate()
-                        .map(|(id, part)| part_object(&dir, "series", id, part.file_size, None)),
-                );
-                objects.push(ArtifactObject {
-                    path: location::narthex_manifest_path(&dir),
-                    file_size: meta.manifest_size,
-                    tail_size: None,
-                });
-                Some(objects)
+                        .map(|(id, part)| {
+                            let tail =
+                                (id + 1 == meta.parts.len()).then_some(meta.catalog_tail_size);
+                            part_object(&dir, "series", id, part.file_size, tail)
+                        })
+                        .collect(),
+                )
             }
         }
     }
@@ -736,14 +734,25 @@ impl FileMeta {
                 })
             }
             FileFormat::NarthexSeriesIndex(meta) => {
-                if meta.parts.is_empty() {
+                use crate::series_index::columnar::{SERIES_HEADER_SIZE, SERIES_TRAILER_SIZE};
+                let Some(final_part) = meta.parts.last() else {
+                    return false;
+                };
+                if meta.catalog_tail_size <= SERIES_TRAILER_SIZE
+                    || final_part
+                        .file_size
+                        .checked_sub(meta.catalog_tail_size)
+                        .is_none_or(|start| start < SERIES_HEADER_SIZE)
+                    || meta.parts.len() > u32::MAX as usize
+                {
                     return false;
                 }
-                meta.parts
-                    .iter()
-                    .try_fold(meta.manifest_size, |total, part| {
-                        total.checked_add(part.file_size)
-                    })
+                meta.parts.iter().try_fold(0u64, |total, part| {
+                    if part.file_size <= SERIES_HEADER_SIZE + SERIES_TRAILER_SIZE {
+                        return None;
+                    }
+                    total.checked_add(part.file_size)
+                })
             }
         };
         size == Some(self.file_size)
@@ -1542,10 +1551,7 @@ impl UncommittedSsts {
                         && let Some(cache) =
                             self.cache_manager.as_ref().and_then(|c| c.write_cache())
                     {
-                        for part in (0..parts)
-                            .map(|i| Some(i as u32))
-                            .chain(std::iter::once(None))
-                        {
+                        for part in 0..parts as u32 {
                             cache
                                 .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
                                 .await;
@@ -1755,17 +1761,18 @@ mod tests {
                 end: 10,
                 max_sequence: 7,
             },
-            manifest_size: 5,
+            catalog_tail_size: 150,
             parts: smallvec::smallvec![
-                NarthexPartMeta { file_size: 11 },
-                NarthexPartMeta { file_size: 7 }
+                NarthexPartMeta { file_size: 200 },
+                NarthexPartMeta { file_size: 250 }
             ],
         }));
-        for (format, extension, manifest_size) in
-            [(samples, "samples", None), (series, "series", Some(5))]
-        {
+        for (format, extension, sizes) in [
+            (samples, "samples", [11, 7]),
+            (series, "series", [200, 250]),
+        ] {
             let meta = FileMeta {
-                file_size: 18 + manifest_size.unwrap_or(0),
+                file_size: sizes.iter().sum(),
                 format,
                 ..Default::default()
             };
@@ -1776,13 +1783,10 @@ mod tests {
                 .into_iter()
                 .map(|object| (object.path, object.file_size))
                 .collect();
-            let mut expected = vec![
-                (format!("{dir}part-0.{extension}"), 11),
-                (format!("{dir}part-1.{extension}"), 7),
+            let expected = vec![
+                (format!("{dir}part-0.{extension}"), sizes[0]),
+                (format!("{dir}part-1.{extension}"), sizes[1]),
             ];
-            if let Some(size) = manifest_size {
-                expected.push((format!("{dir}manifest.json"), size));
-            }
             assert_eq!(entries, expected);
         }
     }

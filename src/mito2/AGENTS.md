@@ -104,7 +104,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
 - **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
-  Narthex files and publishes index replacements through a region manifest edit. Expiry respects the certified window. Reader handles pin retired files until the last reader releases them.
+  Narthex files and publishes index replacements through a region manifest edit.
+  The last numbered series part holds the inline catalog. The region manifest
+  owns part sizes and certified coverage. Reader handles pin retired files.
 - **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
   schema and required artifacts before skipping sample keys. Samples and live memtables
   determine visibility. The series and sample wire formats are documented in

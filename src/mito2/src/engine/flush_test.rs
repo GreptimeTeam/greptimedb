@@ -218,7 +218,7 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     let key = crate::cache::file_cache::IndexKey::new(
         id,
         file_id,
-        crate::cache::file_cache::FileType::Samples(Some(0)),
+        crate::cache::file_cache::FileType::Samples(0),
     );
     assert_eq!(disk.get(key).await.is_some(), landed);
     assert_eq!(
