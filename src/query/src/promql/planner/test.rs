@@ -8129,8 +8129,42 @@ async fn native_fused_segment_preserves_time_partitioned_source_fields() {
     }
 }
 
-/// A two-source whole-vector statement uses two per-source prefix segments under one parent, and
-/// each segment binds its own source metric.
+fn multi_source_aggregate_scans<'a>(
+    plan: &'a LogicalPlan,
+    metrics: [&str; 2],
+) -> [&'a datafusion::logical_expr::TableScan; 2] {
+    let root = find_fused_series(plan).expect("the plan has a native multi-source fused root");
+    let [max, other] = root.children() else {
+        panic!("expected two root segments: {plan}");
+    };
+    let final_max = find_fused_series(max).expect("the max branch has a fused segment");
+    assert!(
+        matches!(&final_max.tree().root().expr, NativeExpr::Aggregate { op, .. }
+            if op.kind == AggregateKind::Max && op.stage == AggregateStage::Final),
+        "the max branch should finalize the partial aggregate: {plan}"
+    );
+    let partial_max = partial_below(final_max).expect("final max reads one partial segment");
+    assert!(
+        matches!(&partial_max.tree().root().expr, NativeExpr::Aggregate { op, .. }
+            if op.kind == AggregateKind::Max && op.stage == AggregateStage::Partial),
+        "the max branch should fold at its source: {plan}"
+    );
+    assert_eq!(Some(metrics[0]), final_max.binding().metric_name.as_deref());
+    let other = find_fused_series(other).expect("the second branch has a fused segment");
+    let sources = [partial_max, other];
+    assert_eq!(
+        metrics.map(Some),
+        sources.map(|segment| segment.binding().metric_name.as_deref())
+    );
+    sources.map(|segment| {
+        let [LogicalPlan::TableScan(scan)] = segment.children() else {
+            panic!("each source segment should bind one scan: {plan}");
+        };
+        scan
+    })
+}
+
+/// Two metric sources on the same physical table keep distinct scan filters through segmentation.
 #[tokio::test]
 async fn native_fused_multi_source_aggregate_segmentation_plan() {
     let provider = build_test_table_provider_with_tsid(
@@ -8145,45 +8179,22 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
     let plan =
         build_native_fused_plan_with_provider("sum(max by (tag_0) (m)) / sum(n)", true, provider)
             .await;
-    let fused = find_fused_series(&plan).expect("the plan has a native multi-source fused root");
-    assert_eq!(
-        2,
-        fused.children().len(),
-        "expected two root children: {plan:?}"
-    );
-    for (child, expected_metric) in fused.children().iter().zip(["m", "n"]) {
-        let LogicalPlan::Extension(Extension { node }) = child else {
-            panic!("expected segment FusedSeries for {expected_metric}: {plan:?}");
-        };
-        let segment = node
-            .as_any()
-            .downcast_ref::<FusedSeries>()
-            .unwrap_or_else(|| {
-                panic!("expected segment FusedSeries for {expected_metric}: {plan:?}")
-            });
-        assert_eq!(
-            Some(expected_metric),
-            segment.binding().metric_name.as_deref(),
-            "segment metric binding should match its source: {plan:?}"
-        );
-        assert_eq!(
-            1,
-            segment.children().len(),
-            "segment should have one bare scan: {plan:?}"
-        );
-        let LogicalPlan::TableScan(scan) = &segment.children()[0] else {
-            panic!("segment should bind directly to its TableScan: {plan:?}");
-        };
-        assert_eq!(
-            "phy",
-            scan.table_name.table().to_string(),
-            "segment should bind directly to the shared physical table scan: {plan:?}"
+    let scans = multi_source_aggregate_scans(&plan, ["m", "n"]);
+    for (scan, table_id) in scans.into_iter().zip([1024u32, 1025]) {
+        assert_eq!("phy", scan.table_name.table());
+        let filter = col(datafusion_common::Column::new(
+            Some(scan.table_name.clone()),
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+        ))
+        .eq(datafusion::logical_expr::lit(table_id));
+        assert!(
+            scan.filters.contains(&filter),
+            "missing filter {filter}: {plan}"
         );
     }
 }
 
-/// Two sources on two physical tables: each segment binds its own table's scan, not the first
-/// source's scan for both.
+/// Two sources on two physical tables keep a distinct scan per branch.
 #[tokio::test]
 async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
     let plan = build_native_fused_plan_with_provider(
@@ -8192,35 +8203,9 @@ async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
         native_two_table_provider(vec![]).await,
     )
     .await;
-    let fused = find_fused_series(&plan).expect("the plan has a native multi-source fused root");
-    let mut bound = Vec::new();
-    for child in fused.children() {
-        let LogicalPlan::Extension(Extension { node }) = child else {
-            panic!("expected a segment FusedSeries: {plan:?}");
-        };
-        let segment = node
-            .as_any()
-            .downcast_ref::<FusedSeries>()
-            .unwrap_or_else(|| panic!("expected a segment FusedSeries: {plan:?}"));
-        let metric = segment
-            .binding()
-            .metric_name
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| panic!("segment binds no metric: {plan:?}"));
-        let [LogicalPlan::TableScan(scan)] = segment.children() else {
-            panic!("a segment binds exactly one scan: {plan:?}");
-        };
-        bound.push((metric, scan.table_name.table().to_string()));
-    }
-    assert_eq!(
-        vec![
-            ("some_metric".to_string(), "some_metric".to_string()),
-            ("other_metric".to_string(), "other_metric".to_string()),
-        ],
-        bound,
-        "each segment binds the scan of the table its metric lives in: {plan:?}"
-    );
+    let tables = ["some_metric", "other_metric"];
+    let scans = multi_source_aggregate_scans(&plan, tables);
+    assert_eq!(tables, scans.map(|scan| scan.table_name.table()));
 }
 
 /// Nested aggregates and their wrappers publish expression names, including segmented trees that
