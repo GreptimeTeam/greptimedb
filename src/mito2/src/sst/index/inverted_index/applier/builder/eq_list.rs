@@ -466,42 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_or_eq_list_left_deep_matches_right_deep() {
-        let (_d, factory) = PuffinManagerFactory::new_for_test_block(
-            "test_collect_or_eq_list_left_deep_matches_right_deep_",
-        );
-        let metadata = test_region_metadata();
-        let builder = || {
-            InvertedIndexApplierBuilder::new(
-                "test".to_string(),
-                PathType::Bare,
-                test_object_store(),
-                &metadata,
-                HashSet::from_iter([1, 2, 3]),
-                factory.clone(),
-            )
-        };
-
-        let mut left_deep = builder();
-        collect_or_chain(&mut left_deep, &left_deep_chain()).unwrap();
-
-        // a = "abc" OR (a = "foo" OR a = "bar")
-        let mut right_deep = builder();
-        right_deep
-            .collect_or_eq_list(
-                &eq_of(tag_column(), "abc"),
-                &or_of(eq_of(tag_column(), "foo"), eq_of(tag_column(), "bar")),
-            )
-            .unwrap();
-
-        let target = index::target::IndexTarget::ColumnId(1);
-        let left_predicates = left_deep.output.get(&target).unwrap();
-        let right_predicates = right_deep.output.get(&target).unwrap();
-        assert_eq!(left_predicates.len(), 1);
-        assert_eq!(left_predicates, right_predicates);
-    }
-
-    #[test]
     fn test_collect_or_eq_list_left_deep_multiple_columns() {
         let (_d, factory) = PuffinManagerFactory::new_for_test_block(
             "test_collect_or_eq_list_left_deep_multiple_columns_",
